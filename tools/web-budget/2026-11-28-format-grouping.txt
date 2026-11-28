@@ -3,5 +3,5 @@
 The module's code order, not its code (#899, audit 11-28 L3: one grouping of a table's files by format for both scans).
 Into main's 4375c5a5 (measured on CI's modules, brotli 11 as web_check.mjs runs it): its wasm 3,360 B under main's
 (59,976,118 against 59,979,478) and its gzip 1,968 B under, its brotli 63.9 KB over (9,506,897 against 9,442,976), as
-#798's and #837's were: brotli's window finds fewer matches when the same code lands in another order. Into the next
-main (#900 in): its brotli 9,509,948. The budget was 43.6 KB above main, so this is the rest plus 3 KB of room.
+#798's and #837's were: brotli's window finds fewer matches when the same code lands in another order. A second run on
+the same main measured 9,509,948. The budget was 43.6 KB above main, so this is the rest plus 3 KB of room.
