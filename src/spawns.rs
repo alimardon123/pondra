@@ -87,10 +87,15 @@ struct Started {
     /// How many before the finished ones are let go: twice what was left last time, so a task costs
     /// O(1) on average however many stay running (1,000 connections open).
     prune_at: usize,
+    /// Has it ended (`end`)? Then a task it is given from now on ends at once: what is stopped starts nothing more.
+    ended: bool,
 }
 
 impl Started {
     fn track(&mut self, t: tokio::task::AbortHandle) {
+        if self.ended {
+            return t.abort(); // (a task its node starts as it stops, a log writer a failing statement starts, say: `end`)
+        }
         if self.tasks.len() >= self.prune_at {
             self.tasks.retain(|h| !h.is_finished());
             self.prune_at = 64.max(2 * self.tasks.len());
@@ -98,9 +103,12 @@ impl Started {
         self.tasks.push(t);
     }
 
-    /// Ends every one but the task asking. (On a page a task has no id, and the one asking is the page's own call, not a
-    /// task: every one ends.)
+    /// Ends every one but the task asking, and every one it is given from now on. (On a page a task has no id, and the one
+    /// asking is the page's own call, not a task: every one ends.) A task started after the end ran on for ever: a
+    /// statement that failed as its node stopped (at a crash point) started its log writer then, which waits for lines
+    /// holding its lake, and the lake its catalog's files, so a process that stopped node after node ran out of files.
     fn end(&mut self) {
+        self.ended = true;
         #[cfg(not(target_arch = "wasm32"))]
         let me = tokio::task::try_id();
         for t in std::mem::take(&mut self.tasks) {
@@ -218,8 +226,10 @@ impl Tasks {
         t
     }
 
-    /// Ends every task this node started, but the one asking (`Node::stop`, before its catalog closes and its term is
-    /// given back: a keep-alive left running would mark it alive again).
+    /// Ends every task this node started, but the one asking, and every one it starts from now on (`Node::stop`, before its
+    /// catalog closes and its term is given back: a keep-alive left running would mark it alive again). Each start of a
+    /// node is a new list (`NodeState`), so nothing that ends here is started again on it; what must outlive the end, a
+    /// catalog's close, runs untracked (`node::run::Held::stop`).
     pub fn abort_all(&self) { self.started.lock().unwrap_or_else(|e| e.into_inner()).end() }
 }
 
@@ -232,5 +242,37 @@ impl Carry for Node {
         F::Output: Send,
     {
         as_node(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    /// A node's list, once ended, starts nothing more: whichever way a task is started after `abort_all`, it never runs,
+    /// and its handle says it was cancelled. (A log writer started then held its lake for the rest of the process.)
+    #[tokio::test]
+    async fn a_task_started_after_its_node_ended_its_tasks_never_runs() {
+        let tasks = Tasks::new(crate::lifecycle::unhosted()).kept_on_one_runtime(true);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counted = |ran: &Arc<AtomicUsize>| {
+            let ran = ran.clone();
+            async move {
+                ran.fetch_add(1, SeqCst);
+                std::future::pending::<()>().await
+            }
+        };
+        let before = tasks.spawn_node(Vital::Own, std::future::pending::<()>());
+        tasks.abort_all();
+        assert!(before.await.unwrap_err().is_cancelled(), "a task started before the end ends with it");
+        let after = [tasks.spawn_node(Vital::Stop, counted(&ran)), tasks.spawn_as(Node, counted(&ran)), tasks.aside(Node, counted(&ran))];
+        for (way, task) in ["spawn_node", "spawn_as", "aside"].into_iter().zip(after) {
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task).await.unwrap_or_else(|_| panic!("{way}: a task started after the end ran on"));
+            assert!(ended.unwrap_err().is_cancelled(), "{way}: a task started after the end ends at once");
+        }
+        assert_eq!(ran.load(SeqCst), 0, "none of them ran");
+        assert!(tasks.started.lock().unwrap().tasks.is_empty(), "an ended list keeps none");
     }
 }
