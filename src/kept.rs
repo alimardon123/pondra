@@ -82,9 +82,9 @@ static REFUSED: &[Refused] = &[
     kept(&["COMMENT", "ON", "DASHBOARD"], DASHBOARD),
     kept(&["GRANT", "EXECUTE", "ON"], GRANT_EXECUTE), // (a bare `GRANT execute TO u` grants a role, as it did)
     kept(&["REVOKE", "EXECUTE", "ON"], GRANT_EXECUTE),
-    Refused { words: &["GRANT"], says: Says::Read(grant_on), code: "0A000", extension: EXTENSION },
-    Refused { words: &["REVOKE"], says: Says::Read(grant_on), code: "0A000", extension: EXTENSION },
-    Refused { words: &["EXECUTE", "PIPELINE"], says: Says::Read(execute_pipeline), code: "0A000", extension: EXTENSION },
+    Refused { words: &["GRANT"], says: Says::Read(grant_on, "GRANT SELECT ON PIPELINE nightly TO analyst"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["REVOKE"], says: Says::Read(grant_on, "REVOKE SELECT ON DASHBOARD sales FROM analyst"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["EXECUTE", "PIPELINE"], says: Says::Read(execute_pipeline, "EXECUTE PIPELINE nightly"), code: "0A000", extension: EXTENSION },
     kept(&["LISTEN"], LISTEN),
     kept(&["UNLISTEN"], LISTEN),
     kept(&["NOTIFY"], LISTEN),

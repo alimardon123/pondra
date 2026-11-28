@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions and pondra.settings tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements and pondra.settings tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -453,6 +453,27 @@ functions are in [`pondra.routines`](#routines-and-tasks).
 
 ```sql
 SELECT name, kind FROM pondra.functions WHERE source = 'postgres' ORDER BY name;
+```
+
+## Statements
+
+`pondra.statements` lists every statement this build reads by its leading words, one row each,
+and every statement it refuses by them, with what to write instead: 1.1's (`CREATE PIPELINE`,
+`LISTEN`) and other databases' (`PRAGMA`, `SHOW TABLES LIKE`, `SET @x`). The core's statements
+that aren't entries yet (`SELECT`, `INSERT`, `CREATE TABLE`) aren't listed.
+
+| Column | Meaning |
+|---|---|
+| `statement` | its leading words, `…` where a name goes: `CREATE TABLE … CLONE` |
+| `extension` | the part of Pondra that adds it: `core`, or an extension's name (`connections`, `kept` for 1.1's refusals, `dialect_stmts` for other databases') |
+| `about` | what it does; null for a refused one |
+| `right` | what the caller must be: `admin`, or `what it names` (the rights on the objects it names) |
+| `needs` | what a form must offer to run it (`listening`: a node started with `pondra serve`); a form without it refuses the statement by name |
+| `refused` | for a refused one, what it says: the statement to write instead. Null for the rest |
+| `code` | a refused one's SQLSTATE (`0A000`) |
+
+```sql
+SELECT statement, refused FROM pondra.statements WHERE refused IS NOT NULL ORDER BY statement;
 ```
 
 ## Settings

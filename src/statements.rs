@@ -241,6 +241,35 @@ pub(crate) fn claims(sql: &str) -> bool {
     crate::registry::get().find::<Statements>().is_some_and(|s| s.of(sql).is_some())
 }
 
+/// `pondra.statements`' columns: a statement's words (`…` a name), the extension that adds it, what it does, the right
+/// it needs and what a form must offer to run it; or, for one refused by its words (`refusals.rs`), what it says and
+/// its SQLSTATE.
+pub(crate) const COLUMNS: &[(&str, crate::lists::Cell)] = {
+    use crate::lists::Cell::Text;
+    &[("statement", Text), ("extension", Text), ("about", Text), ("right", Text), ("needs", Text), ("refused", Text), ("code", Text)]
+};
+
+/// `pondra.statements`' rows, by their words: every entry of the statements section, and every refused one. A column
+/// that doesn't apply is null.
+pub(crate) fn rows(r: &Registry) -> Vec<Value> {
+    let words = |w: &[&str]| w.iter().map(|w| if *w == "*" { "…" } else { w }).collect::<Vec<_>>().join(" ");
+    let right = |r: &Right| match r {
+        Right::Admin => "admin",
+        Right::FromStmt => "what it names", // (`rights::asks`, from what the statement says)
+    };
+    let taken = r.find::<Statements>().into_iter().flat_map(|s| s.all.iter()).map(|s| {
+        let needs: Vec<String> = s.needs.iter().map(|n| format!("{n:?}").to_lowercase()).collect();
+        serde_json::json!({"statement": words(s.words), "extension": s.extension, "about": s.about, "right": right(&s.right), "needs": needs, "refused": null, "code": null})
+    });
+    let taken_words = |w: &[&str]| r.find::<Statements>().is_some_and(|s| s.all.iter().any(|t| t.words == w)); // (taken: the refusal is gone)
+    let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.all()).filter(|e| !taken_words(e.words)).map(|e| {
+        serde_json::json!({"statement": words(e.words), "extension": e.extension, "about": null, "right": null, "needs": null, "refused": e.said(), "code": e.code})
+    });
+    let mut out: Vec<Value> = taken.chain(refused).collect();
+    out.sort_by(|a, b| a["statement"].as_str().cmp(&b["statement"].as_str()));
+    out
+}
+
 /// How many words the entry that takes `sql` has in `r` (0: none does), for the refusals section: a refused entry
 /// decides only with longer words (`refusals::refusal`).
 pub(crate) fn taken_in(r: &Registry, sql: &str) -> usize {
@@ -378,6 +407,25 @@ mod tests {
         lake.node.serving.send_replace(true);
         assert_eq!(carry_out_in(&r, &lake, &words, tree).await?, json!({"made": "x", "big": false}));
         Ok(())
+    }
+
+    /// pondra.statements lists the section's entries, the core's and an extension's, and the refused ones with what each
+    /// says, 1.1's and other databases' alike; each statement once.
+    #[test]
+    fn the_list_holds_taken_and_refused_statements() {
+        let rows = crate::lists::rows(crate::lists::all().iter().find(|l| l.name == "statements").expect("pondra.statements"));
+        let row = |words: &str| rows.iter().find(|r| r["statement"] == words).unwrap_or_else(|| panic!("{words} listed"));
+        let connection = row("CREATE CONNECTION");
+        assert!(connection["right"] == "admin" && connection["refused"].is_null() && !connection["about"].as_str().unwrap_or("").is_empty(), "{connection}");
+        assert_eq!(row("CREATE TABLE … CLONE")["extension"], CORE);
+        let pipelines = row("SHOW PIPELINES");
+        assert!(pipelines["refused"].as_str().is_some_and(|w| w.starts_with("SHOW PIPELINES: pipelines come in 1.1")) && pipelines["code"] == "0A000" && pipelines["right"].is_null(), "{pipelines}");
+        assert_eq!(row("PRAGMA")["refused"], "PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders");
+        assert!(row("PREPARE … FROM")["refused"].as_str().is_some_and(|w| w.starts_with("PREPARE … FROM is MySQL's")));
+        let mut words: Vec<&str> = rows.iter().filter_map(|r| r["statement"].as_str()).collect();
+        let all = words.len();
+        words.dedup();
+        assert_eq!(words.len(), all, "each statement once");
     }
 
     /// An extension's statement has words of its own: none begins as one the core reads, whether the core reads it as

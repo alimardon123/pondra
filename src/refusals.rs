@@ -28,8 +28,19 @@ pub enum Says {
     /// These words, `{}` being the entry's.
     Fixed(&'static str),
     /// A reader's, of the statement's text: None where the entry's words begin a statement it doesn't refuse (`GRANT
-    /// SELECT ON pipeline TO r` is a table's grant).
-    Read(fn(&str) -> Option<String>),
+    /// SELECT ON pipeline TO r` is a table's grant). Then a statement it refuses, whose words are the entry's, for the
+    /// list to show what it says (`pondra.statements`; a test checks the entry refuses it).
+    Read(fn(&str) -> Option<String>, &'static str),
+}
+
+impl Refused {
+    /// What it says, as `pondra.statements` lists it: its words', or its example's.
+    pub(crate) fn said(&self) -> String {
+        match self.says {
+            Says::Fixed(s) => s.replace("{}", &self.words.join(" ")),
+            Says::Read(read, example) => read(example).unwrap_or_default(),
+        }
+    }
 }
 
 /// The refusals section: each entry once by its words.
@@ -60,6 +71,11 @@ impl Refusals {
         self.all.push(r);
     }
 
+    /// Every entry, in the order its extensions added them.
+    pub(crate) fn all(&self) -> &[&'static Refused] {
+        &self.all
+    }
+
     /// The entry `sql` is refused by, and what it says: the longest entry whose words begin it and that says something
     /// of it, longer than any taken entry's words that begin it (`taken`, the statements section's). A statement is
     /// tokenized only where an entry's first word starts it and its other words are in it (a byte scan), so a CREATE
@@ -78,7 +94,7 @@ impl Refusals {
         entries.into_iter().find_map(|r| {
             let said = match r.says {
                 Says::Fixed(s) => Some(s.replace("{}", &r.words.join(" "))),
-                Says::Read(read) => read(sql),
+                Says::Read(read, _) => read(sql),
             };
             said.map(|s| (r, s))
         })
@@ -117,7 +133,7 @@ mod tests {
     static LIKE: Refused = Refused { words: &["LIST", "THINGS", "LIKE"], says: Says::Fixed("{} is another database's: write LIST THINGS"), code: "0A000", extension: "theirs" };
     static PLAN: Refused = Refused { words: &["MAKE", "PLAN"], says: Says::Fixed("{}: plans come later"), code: "0A000", extension: "later" };
     static NAMED: Refused = Refused { words: &["MAKE", "*", "FROM"], says: Says::Fixed("MAKE … FROM is theirs"), code: "0A000", extension: "theirs" };
-    static PLANS: Refused = Refused { words: &["SHOW", "PLANS"], says: Says::Read(|sql| (!sql.contains("mine")).then(|| "SHOW PLANS: plans come later".to_string())), code: "0A000", extension: "later" };
+    static PLANS: Refused = Refused { words: &["SHOW", "PLANS"], says: Says::Read(|sql| (!sql.contains("mine")).then(|| "SHOW PLANS: plans come later".to_string()), "SHOW PLANS"), code: "0A000", extension: "later" };
 
     /// A registry with LIST THINGS taken, its LIKE refused, and LATER's refusals (SHOW PLANS: a refusal may begin with a core word), and MAKE PLAN taken before them, after them or not at all.
     fn registry(plans: Option<bool>) -> Registry {
@@ -160,6 +176,21 @@ mod tests {
             assert_eq!(crate::statements::taken_in(&r, "MAKE PLAN p"), 2);
             assert!(refusal_in(&r, "MAKE PLAN p").is_none(), "taken, registered first: {first}");
             assert!(refusal_in(&r, "SHOW PLANS").is_some(), "the extension's other refusals stay");
+        }
+    }
+
+    /// Each reader's example is a statement its own entry refuses, so what the list shows is what that entry says.
+    #[test]
+    fn each_readers_example_is_its_own() {
+        let r = crate::registry::get();
+        let all = r.find::<Refusals>().expect("every build has the section").all();
+        assert!(all.iter().any(|e| e.extension == "kept") && all.iter().any(|e| e.extension == "dialect_stmts"));
+        for e in all {
+            if let Says::Read(_, example) = e.says {
+                let by = refusal_in(r, example).map(|(by, _)| by.words.join(" "));
+                assert_eq!(by, Some(e.words.join(" ")), "{example}: refused by its own entry");
+                assert!(!e.said().is_empty());
+            }
         }
     }
 

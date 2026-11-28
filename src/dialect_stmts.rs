@@ -41,43 +41,43 @@ pub(crate) fn user_variable(v: &str) -> String { format!("SET @{v} is MySQL's fo
 /// the list that says what is refused reads them. What each says is `headed`'s, which reads past the words (the name a
 /// DESCRIBE TABLE gives, a SHOW's kind, a SET's option).
 static REFUSED: &[Refused] = &[
-    theirs(&["PRAGMA"]),
-    theirs(&["UPSERT"]),
-    theirs(&["CREATE", "EXTENSION"]),
-    theirs(&["CREATE", "STREAM"]),
-    theirs(&["CREATE", "OR", "REPLACE", "STREAM"]),
-    theirs(&["CREATE", "CLUSTERED"]),
-    theirs(&["CREATE", "NONCLUSTERED"]),
-    theirs(&["CREATE", "UNIQUE", "CLUSTERED"]),
-    theirs(&["CREATE", "UNIQUE", "NONCLUSTERED"]),
-    theirs(&["DESC", "TABLE"]),
-    theirs(&["DESCRIBE", "TABLE"]),
-    theirs(&["EXPLAIN", "EXTENDED"]),
-    theirs(&["EXPLAIN", "FORMATTED"]),
-    theirs(&["EXPLAIN", "CODEGEN"]),
-    theirs(&["EXPLAIN", "COST"]),
-    theirs(&["EXPLAIN", "USING"]),
-    theirs(&["EXPLAIN", "FORMAT"]), // (MySQL's FORMAT=, not Pondra's FORMAT tree)
-    theirs(&["SHOW", "TABLES", "LIKE"]),
-    theirs(&["SHOW", "TABLES", "IN"]),
-    theirs(&["SHOW", "TABLES", "FROM"]),
-    theirs(&["SHOW", "FULL", "TABLES"]),
-    theirs(&["SHOW", "TERSE"]),
-    theirs(&["SHOW", "VOLUMES"]),
-    theirs(&["SHOW", "*", "DROPPED"]),
-    theirs(&["SHOW", "*", "HISTORY"]),
-    theirs(&["SET"]), // (MySQL's `SET @x`, SQL Server's `SET NOCOUNT ON`; any other SET is Pondra's)
-    theirs(&["PREPARE", "*", "FROM"]),
-    theirs(&["DECLARE"]), // (SQL Server's `DECLARE @x`, BigQuery's `DECLARE x … DEFAULT`)
-    theirs(&["REPLACE", "INTO"]),
+    theirs(&["PRAGMA"], "PRAGMA table_info('orders')"),
+    theirs(&["UPSERT"], "UPSERT INTO orders VALUES (1, 'new')"),
+    theirs(&["CREATE", "EXTENSION"], "CREATE EXTENSION IF NOT EXISTS pg_trgm"),
+    theirs(&["CREATE", "STREAM"], "CREATE STREAM orders_stream ON TABLE orders"),
+    theirs(&["CREATE", "OR", "REPLACE", "STREAM"], "CREATE OR REPLACE STREAM orders_stream ON TABLE orders"),
+    theirs(&["CREATE", "CLUSTERED"], "CREATE CLUSTERED INDEX ix ON orders (id)"),
+    theirs(&["CREATE", "NONCLUSTERED"], "CREATE NONCLUSTERED INDEX ix ON orders (customer_id)"),
+    theirs(&["CREATE", "UNIQUE", "CLUSTERED"], "CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)"),
+    theirs(&["CREATE", "UNIQUE", "NONCLUSTERED"], "CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)"),
+    theirs(&["DESC", "TABLE"], "DESC TABLE customers"),
+    theirs(&["DESCRIBE", "TABLE"], "DESCRIBE TABLE customers"),
+    theirs(&["EXPLAIN", "EXTENDED"], "EXPLAIN EXTENDED SELECT 1"),
+    theirs(&["EXPLAIN", "FORMATTED"], "EXPLAIN FORMATTED SELECT 1"),
+    theirs(&["EXPLAIN", "CODEGEN"], "EXPLAIN CODEGEN SELECT 1"),
+    theirs(&["EXPLAIN", "COST"], "EXPLAIN COST SELECT 1"),
+    theirs(&["EXPLAIN", "USING"], "EXPLAIN USING TEXT SELECT 1"),
+    theirs(&["EXPLAIN", "FORMAT"], "EXPLAIN FORMAT=JSON SELECT 1"), // (MySQL's FORMAT=, not Pondra's FORMAT tree)
+    theirs(&["SHOW", "TABLES", "LIKE"], "SHOW TABLES LIKE 'ord%'"),
+    theirs(&["SHOW", "TABLES", "IN"], "SHOW TABLES IN sales"),
+    theirs(&["SHOW", "TABLES", "FROM"], "SHOW TABLES FROM sales"),
+    theirs(&["SHOW", "FULL", "TABLES"], "SHOW FULL TABLES LIKE 'ord%'"),
+    theirs(&["SHOW", "TERSE"], "SHOW TERSE TABLES HISTORY"),
+    theirs(&["SHOW", "VOLUMES"], "SHOW VOLUMES IN main.raw"),
+    theirs(&["SHOW", "*", "DROPPED"], "SHOW TABLES DROPPED"),
+    theirs(&["SHOW", "*", "HISTORY"], "SHOW TABLES HISTORY"),
+    theirs(&["SET"], "SET @min_amount = 50"), // (MySQL's `SET @x`, SQL Server's `SET NOCOUNT ON`; any other SET is Pondra's)
+    theirs(&["PREPARE", "*", "FROM"], "PREPARE by_status FROM 'SELECT id FROM orders WHERE status = ?'"),
+    theirs(&["DECLARE"], "DECLARE @n INT = 5"), // (SQL Server's `DECLARE @x`, BigQuery's `DECLARE x … DEFAULT`)
+    theirs(&["REPLACE", "INTO"], "REPLACE INTO orders (id, note) VALUES (1, 'refund')"),
 ];
 
 /// The extension this module's refused entries are of.
 const EXTENSION: &str = "dialect_stmts";
 
-/// A refused entry of this module's: `headed` says what.
-const fn theirs(words: &'static [&'static str]) -> Refused {
-    Refused { words, says: Says::Read(read), code: "0A000", extension: EXTENSION }
+/// A refused entry of this module's, and a statement it refuses: `headed` says what.
+const fn theirs(words: &'static [&'static str], example: &'static str) -> Refused {
+    Refused { words, says: Says::Read(read, example), code: "0A000", extension: EXTENSION }
 }
 
 /// The extension of other databases' statements: its entries in the refusals section (`REFUSED`), in every build.
