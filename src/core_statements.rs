@@ -17,6 +17,8 @@ pub static CORE_STATEMENTS: crate::registry::BuiltIn = crate::registry::BuiltIn 
     register: |r| {
         let s = r.section_mut::<Statements>();
         ENTRIES.iter().for_each(|e| s.add(e));
+        // (pondra.statements: the section's entries and the refused ones, `statements::rows`)
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "statements", columns: crate::statements::COLUMNS, rows: crate::statements::rows });
     },
 };
 
