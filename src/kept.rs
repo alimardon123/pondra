@@ -82,22 +82,25 @@ static REFUSED: &[Refused] = &[
     kept(&["COMMENT", "ON", "DASHBOARD"], DASHBOARD),
     kept(&["GRANT", "EXECUTE", "ON"], GRANT_EXECUTE), // (a bare `GRANT execute TO u` grants a role, as it did)
     kept(&["REVOKE", "EXECUTE", "ON"], GRANT_EXECUTE),
-    Refused { words: &["GRANT"], says: Says::Read(grant_on), code: "0A000", extension: "kept" },
-    Refused { words: &["REVOKE"], says: Says::Read(grant_on), code: "0A000", extension: "kept" },
-    Refused { words: &["EXECUTE", "PIPELINE"], says: Says::Read(execute_pipeline), code: "0A000", extension: "kept" },
+    Refused { words: &["GRANT"], says: Says::Read(grant_on), code: "0A000", extension: EXTENSION },
+    Refused { words: &["REVOKE"], says: Says::Read(grant_on), code: "0A000", extension: EXTENSION },
+    Refused { words: &["EXECUTE", "PIPELINE"], says: Says::Read(execute_pipeline), code: "0A000", extension: EXTENSION },
     kept(&["LISTEN"], LISTEN),
     kept(&["UNLISTEN"], LISTEN),
     kept(&["NOTIFY"], LISTEN),
 ];
 
+/// The extension this module's refused entries are of.
+const EXTENSION: &str = "kept";
+
 /// A refused entry of this module's, saying `says`.
 const fn kept(words: &'static [&'static str], says: &'static str) -> Refused {
-    Refused { words, says: Says::Fixed(says), code: "0A000", extension: "kept" }
+    Refused { words, says: Says::Fixed(says), code: "0A000", extension: EXTENSION }
 }
 
 /// The extension of 1.1's refused statements: its entries in the refusals section (`REFUSED`), in every build.
 pub static KEPT: BuiltIn = BuiltIn {
-    name: "kept",
+    name: EXTENSION,
     requires: &[],
     register: |r| {
         for e in REFUSED {
@@ -120,7 +123,7 @@ pub fn refusal(sql: &str) -> Option<String> {
     if let Some(why) = function_kept(sql) {
         return Some(why);
     }
-    crate::refusals::refusal(sql).map(|(_, why)| why)
+    crate::refusals::refusal(sql, EXTENSION).map(|(_, why)| why)
 }
 
 /// The names kept free for later, refused where a statement spells one: a type of `TYPES` anywhere (a column's or a cast's),

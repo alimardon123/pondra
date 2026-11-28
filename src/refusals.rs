@@ -12,7 +12,8 @@ use crate::words::Words;
 
 /// A statement refused by its leading words. It has no reader, run or right: what it says is its refusal.
 pub struct Refused {
-    /// Its leading words, upper-cased, matched on the statement's tokens as a statement entry's are (no names: `*`).
+    /// Its leading words, upper-cased, matched on the statement's tokens as a statement entry's are: `*` a name, never
+    /// first (`PREPARE * FROM`).
     pub words: &'static [&'static str],
     /// What it says.
     pub says: Says,
@@ -52,21 +53,21 @@ impl Section for Refusals {
 }
 
 impl Refusals {
-    /// Adds an entry. Refused when the registry is built: words not upper-cased, or a name among them.
+    /// Adds an entry. Refused when the registry is built: words not upper-cased, or a name first.
     pub fn add(&mut self, r: &'static Refused) {
         let words = r.words.join(" ");
-        assert!(!r.words.is_empty() && r.words.iter().all(|w| *w == w.to_uppercase() && *w != "*"), "a refused statement's words are upper-cased words: {words}");
+        assert!(r.words.first().is_some_and(|w| *w != "*") && r.words.iter().all(|w| *w == w.to_uppercase()), "a refused statement's words are upper-cased, a name never first: {words}");
         self.all.push(r);
     }
 
-    /// What `sql` is refused with by its words, and its SQLSTATE: the longest entry whose words begin it and that says
-    /// something of it, longer than any taken entry's words that begin it (`taken`, the statements section's). A
-    /// statement is tokenized only where an entry's first word starts it and its other words are in it (a byte scan), so
-    /// a CREATE TABLE pays nothing.
-    fn refusal(&self, sql: &str, taken: impl Fn(&str) -> usize) -> Option<(&'static str, String)> {
+    /// The entry `sql` is refused by, and what it says: the longest entry whose words begin it and that says something
+    /// of it, longer than any taken entry's words that begin it (`taken`, the statements section's). A statement is
+    /// tokenized only where an entry's first word starts it and its other words are in it (a byte scan), so a CREATE
+    /// TABLE pays nothing.
+    fn refusal(&self, sql: &str, taken: impl Fn(&str) -> usize) -> Option<(&'static Refused, String)> {
         let first = crate::text::head(sql).to_ascii_uppercase();
-        let spelled = |r: &Refused| r.words[0] == first && r.words[1..].iter().all(|w| crate::text::contains_ci(sql, w));
-        let mut entries: Vec<&Refused> = self.all.iter().copied().filter(|r| spelled(r)).collect();
+        let spelled = |r: &Refused| r.words[0] == first && r.words[1..].iter().all(|w| *w == "*" || crate::text::contains_ci(sql, w));
+        let mut entries: Vec<&'static Refused> = self.all.iter().copied().filter(|r| spelled(r)).collect();
         if entries.is_empty() {
             return None;
         }
@@ -79,17 +80,19 @@ impl Refusals {
                 Says::Fixed(s) => Some(s.replace("{}", &r.words.join(" "))),
                 Says::Read(read) => read(sql),
             };
-            said.map(|s| (r.code, s))
+            said.map(|s| (r, s))
         })
     }
 }
 
-/// What `sql` is refused with by its words, and its SQLSTATE (`Refusals::refusal`), in this build's registry.
-pub(crate) fn refusal(sql: &str) -> Option<(&'static str, String)> {
-    refusal_in(crate::registry::get(), sql)
+/// What `sql` is refused with by its words, and its SQLSTATE, in this build's registry, when the entry that decides
+/// (`Refusals::refusal`) is `extension`'s: each extension's Refuse pass, triggered by its entries' first words, says its
+/// own, so where two extensions' entries begin a statement the longer decides at either pass.
+pub(crate) fn refusal(sql: &str, extension: &str) -> Option<(&'static str, String)> {
+    refusal_in(crate::registry::get(), sql).filter(|(r, _)| r.extension == extension).map(|(r, why)| (r.code, why))
 }
 
-fn refusal_in(r: &Registry, sql: &str) -> Option<(&'static str, String)> {
+fn refusal_in(r: &Registry, sql: &str) -> Option<(&'static Refused, String)> {
     r.find::<Refusals>()?.refusal(sql, |sql| taken_in(r, sql))
 }
 
@@ -113,11 +116,15 @@ mod tests {
     static MAKE_PLAN: Statement = Statement { words: &["MAKE", "PLAN"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a plan", extension: "plans" };
     static LIKE: Refused = Refused { words: &["LIST", "THINGS", "LIKE"], says: Says::Fixed("{} is another database's: write LIST THINGS"), code: "0A000", extension: "theirs" };
     static PLAN: Refused = Refused { words: &["MAKE", "PLAN"], says: Says::Fixed("{}: plans come later"), code: "0A000", extension: "later" };
+    static NAMED: Refused = Refused { words: &["MAKE", "*", "FROM"], says: Says::Fixed("MAKE … FROM is theirs"), code: "0A000", extension: "theirs" };
     static PLANS: Refused = Refused { words: &["SHOW", "PLANS"], says: Says::Read(|sql| (!sql.contains("mine")).then(|| "SHOW PLANS: plans come later".to_string())), code: "0A000", extension: "later" };
 
     /// A registry with LIST THINGS taken, its LIKE refused, and LATER's refusals (SHOW PLANS: a refusal may begin with a core word), and MAKE PLAN taken before them, after them or not at all.
     fn registry(plans: Option<bool>) -> Registry {
-        static THEIRS: BuiltIn = BuiltIn { name: "theirs", requires: &[], register: |r| r.section_mut::<Refusals>().add(&LIKE) };
+        static THEIRS: BuiltIn = BuiltIn { name: "theirs", requires: &[], register: |r| {
+            r.section_mut::<Refusals>().add(&LIKE);
+            r.section_mut::<Refusals>().add(&NAMED);
+        } };
         static LATER: BuiltIn = BuiltIn { name: "later", requires: &[], register: |r| {
             r.section_mut::<Refusals>().add(&PLAN);
             r.section_mut::<Refusals>().add(&PLANS);
@@ -136,20 +143,22 @@ mod tests {
     #[test]
     fn the_longer_words_decide_and_a_taken_statement_is_not_refused() {
         let r = registry(None);
-        let said = |sql: &str| refusal_in(&r, sql).map(|(code, why)| format!("{code} {why}"));
+        let said = |sql: &str| refusal_in(&r, sql).map(|(e, why)| format!("{} {why}", e.code));
         assert_eq!(said("list things like 'a%'").as_deref(), Some("0A000 LIST THINGS LIKE is another database's: write LIST THINGS"));
         assert_eq!(said("LIST THINGS"), None, "the taken entry's");
         assert_eq!(said("-- a plan\nmake plan p").as_deref(), Some("0A000 MAKE PLAN: plans come later"));
         assert_eq!(said("SHOW PLANS").as_deref(), Some("0A000 SHOW PLANS: plans come later"));
         assert_eq!(said("SHOW PLANS mine"), None, "its reader refuses none");
         assert_eq!(said("SELECT 'make plan'"), None);
+        assert_eq!(said("MAKE crm.p FROM 'x'").as_deref(), Some("0A000 MAKE … FROM is theirs"), "a name where its words have one");
+        assert_eq!(said("MAKE p AS 'x'"), None);
         assert_eq!(said("LIST \"THINGS\" LIKE 'a'"), None, "a quoted name is no word");
         assert_eq!(said("SHOW PLANS FOR x").as_deref(), Some("0A000 SHOW PLANS: plans come later"), "its words begin it");
         // (an extension takes MAKE PLAN: registered before the refusal or after, it is that extension's)
         for first in [true, false] {
             let r = registry(Some(first));
             assert_eq!(crate::statements::taken_in(&r, "MAKE PLAN p"), 2);
-            assert_eq!(refusal_in(&r, "MAKE PLAN p"), None, "taken, registered first: {first}");
+            assert!(refusal_in(&r, "MAKE PLAN p").is_none(), "taken, registered first: {first}");
             assert!(refusal_in(&r, "SHOW PLANS").is_some(), "the extension's other refusals stay");
         }
     }
