@@ -18,6 +18,7 @@
 //! the caller, before the tree is rewritten: a first pass collects the questions, a second takes
 //! the answers in the same order (`Asks`).
 use crate::expander::grouped; // (a call written as an expression: in parentheses inside an operator)
+use crate::refusals::{Named, RefusedName};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::*;
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
@@ -49,7 +50,7 @@ const TAKES_BYTEA: &[&str] = crate::pg_bytea::TAKES_BYTEA;
 /// trigger that holds every text its look finds.
 pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     use crate::passes::{Hook, Parse, Pass, Run};
-    let tables = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|(n, _, _)| *n)).chain(crate::dialect_fns::OURS.iter().map(|(n, _, _)| *n)).chain(TAKES_BYTEA.iter().copied());
+    let tables = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).chain(crate::dialect_fns::OURS.iter().map(|f| f.name)).chain(TAKES_BYTEA.iter().copied());
     let mut forms = vec![
         "fetch", "all", "max_by", "min_by", "arg_max", "arg_min", "string_split", "str_split", "json", "jsonb", "json_value", "get_json_object", "tablesample", "sample", "pondra_sample",
         "pivot", "unpivot", "rename", "apply", "list_apply", "array_apply", "columns", "filter", "list", "split", "lateral", "strftime", "strptime", "epoch", "regexp_extract", "datediff",
@@ -130,12 +131,12 @@ fn wants_forms(sql: &str) -> bool {
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
     // DECLARE: `year`, `long` or `money` as a column's name sends a query through no parse)
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
-        let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|(n, _, _)| *n)).collect();
+        let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).collect();
         let t = format!(r"(?:{}|timestamp_ntz|time\s+with\s+time\s+zone|vector)", names.join("|")); // (and pgvector's VECTOR(n): `vector`)
         Regex::new(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b")).expect("a regex")
     });
     // (another database's function Pondra refuses by name: the names `dialect_fns::OURS` lists, as calls)
-    static OURS_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", crate::dialect_fns::OURS.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join("|"))).expect("a regex"));
+    static OURS_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", crate::dialect_fns::OURS.iter().map(|f| f.name).collect::<Vec<_>>().join("|"))).expect("a regex"));
     // (a materialized view whose query is in parentheses, dbt's `AS (SELECT …)`: nothing else in its
     // text is a friendly form, so `unparen` is what it needs)
     static PAREN_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?materialized\s+view\b.*?\bas\s*\(").expect("a regex"));
@@ -1158,14 +1159,35 @@ const DUCKDB_TYPES: &[(&str, &str)] = &[("datetime", "TIMESTAMP"), ("bpchar", "V
     ("timestamp_s", "TIMESTAMP(0)"), ("timestamp_ms", "TIMESTAMP(3)"), ("timestamp_ns", "TIMESTAMP(9)"), ("blob", "BYTEA"),
     ("varbinary", "BYTEA"), ("binary", "BYTEA")];
 
-/// Types Pondra doesn't have, refused by name (0A000) with what to write: (name, whose, what Pondra has).
-const OTHER_TYPES: &[(&str, &str, &str)] = &[("hugeint", "DuckDB's 128-bit integer", "DECIMAL(38, 0)"), ("uhugeint", "DuckDB's 128-bit integer", "DECIMAL(38, 0)"),
-    ("varint", "DuckDB's integer of any size", "DECIMAL(38, 0)"), ("bit", "a bit string in Postgres and DuckDB, and SQL Server's boolean", "BOOLEAN, or BYTEA for bits"),
-    ("bitstring", "DuckDB's bit string", "BYTEA"), ("varbit", "Postgres's bit string", "BYTEA"), ("timetz", "a time of day with a zone", "TIME, or TIMESTAMPTZ for an instant"),
-    ("datetime2", "SQL Server's", "TIMESTAMP"), ("smalldatetime", "SQL Server's", "TIMESTAMP"), ("datetimeoffset", "SQL Server's", "TIMESTAMPTZ"),
-    ("uniqueidentifier", "SQL Server's", "UUID"), ("money", "SQL Server's and Postgres's", "DECIMAL(19, 4)"), ("smallmoney", "SQL Server's", "DECIMAL(10, 4)"),
-    ("tinytext", "MySQL's", "TEXT"), ("mediumtext", "MySQL's", "TEXT"), ("longtext", "MySQL's", "TEXT"), ("tinyblob", "MySQL's", "BYTEA"),
-    ("mediumblob", "MySQL's", "BYTEA"), ("longblob", "MySQL's", "BYTEA"), ("year", "MySQL's", "SMALLINT")];
+/// Types Pondra doesn't have, each refused by name (0A000) with what to write (`{}` the name), and listed by the refusals
+/// section.
+pub(crate) static OTHER_TYPES: &[RefusedName] = &[
+    other("hugeint", "{} is DuckDB's 128-bit integer: write DECIMAL(38, 0)"),
+    other("uhugeint", "{} is DuckDB's 128-bit integer: write DECIMAL(38, 0)"),
+    other("varint", "{} is DuckDB's integer of any size: write DECIMAL(38, 0)"),
+    other("bit", "{} is a bit string in Postgres and DuckDB, and SQL Server's boolean: write BOOLEAN, or BYTEA for bits"),
+    other("bitstring", "{} is DuckDB's bit string: write BYTEA"),
+    other("varbit", "{} is Postgres's bit string: write BYTEA"),
+    other("timetz", "{} is a time of day with a zone: write TIME, or TIMESTAMPTZ for an instant"),
+    other("datetime2", "{} is SQL Server's: write TIMESTAMP"),
+    other("smalldatetime", "{} is SQL Server's: write TIMESTAMP"),
+    other("datetimeoffset", "{} is SQL Server's: write TIMESTAMPTZ"),
+    other("uniqueidentifier", "{} is SQL Server's: write UUID"),
+    other("money", "{} is SQL Server's and Postgres's: write DECIMAL(19, 4)"),
+    other("smallmoney", "{} is SQL Server's: write DECIMAL(10, 4)"),
+    other("tinytext", "{} is MySQL's: write TEXT"),
+    other("mediumtext", "{} is MySQL's: write TEXT"),
+    other("longtext", "{} is MySQL's: write TEXT"),
+    other("tinyblob", "{} is MySQL's: write BYTEA"),
+    other("mediumblob", "{} is MySQL's: write BYTEA"),
+    other("longblob", "{} is MySQL's: write BYTEA"),
+    other("year", "{} is MySQL's: write SMALLINT"),
+];
+
+/// One of `OTHER_TYPES`.
+const fn other(name: &'static str, says: &'static str) -> RefusedName {
+    RefusedName { kind: Named::Type, name, says, code: "0A000", extension: "engine" }
+}
 
 /// Postgres's names for types DataFusion doesn't read as written, as the names it reads (and a few of BigQuery's and
 /// Snowflake's, and DuckDB's own aliases, `DUCKDB_TYPES`); a type Pondra doesn't have is refused by name (`OTHER_TYPES`).
@@ -1175,8 +1197,8 @@ fn spell(t: &mut DataType) -> Result<()> {
         if let Some((_, ours)) = DUCKDB_TYPES.iter().find(|(n, _)| *n == lower) {
             return Ok(Some(datatype(ours)?));
         }
-        if let Some((n, whose, ours)) = OTHER_TYPES.iter().find(|(n, _, _)| *n == lower) {
-            return Err(crate::codes::coded("0A000", format!("{} is {whose}: write {ours}", n.to_uppercase())));
+        if let Some(refused) = OTHER_TYPES.iter().find(|t| t.name == lower) {
+            return Err(refused.error());
         }
         Ok(None)
     };
