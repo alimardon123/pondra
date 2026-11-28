@@ -1,8 +1,10 @@
 //! The statements 1.1 brings, refused by name in 0.80 at every door and form (ADR-072): pipelines, dashboards, the grants on
-//! them, and `GRANT EXECUTE` (connections are the `connections` extension's now: `connect.rs`). One list, read at the front (`front::expand`, which every node door and the
-//! page pass through), so a word added here is refused at every door in the same words. A pipeline's STEP, PARALLEL and
-//! WAIT FOR are refused where a statement starts: here, and in a script before any of it runs (`script.rs`, with its
-//! line). A statement that starts with none of the heads below is not read further, and a query pays nothing.
+//! them, and `GRANT EXECUTE` (connections are the `connections` extension's now: `connect.rs`). They are entries of the
+//! registry's refusals section (`refusals.rs`, extension `kept`), read at the front (`front::expand`, which every node
+//! door and the page pass through), so a statement added here is refused at every door in the same words, and the
+//! extension that takes its words in 1.1 replaces its refusal. A pipeline's STEP, PARALLEL and WAIT FOR are refused
+//! where a statement starts: here, and in a script before any of it runs (`script.rs`, with its line). A statement that
+//! starts with no entry's first word is not read further, and a query pays nothing.
 //! The names kept free for later (`CREATE TABLE … USING x`, `HALFVEC(n)` and the other AI types) are refused here too, by name, and only a
 //! statement that spells one of them is tokenised. The list also holds what Postgres has and Pondra doesn't yet: advisory
 //! locks, and LISTEN, UNLISTEN and NOTIFY. Migration tools send those first, so the answer says what to write instead. A
@@ -10,6 +12,8 @@
 //! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`): refused where one is called or made, and as the name
 //! of a function a Flight server runs (`POST /functions/<name>`).
 
+use crate::refusals::{Refused, Refusals, Says};
+use crate::registry::BuiltIn;
 use crate::text::contains_ci;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
@@ -57,34 +61,53 @@ pub(crate) const ON_FAILURE: &str = "ON FAILURE [OF step] and ALWAYS are a pipel
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 pub(crate) const ON_FILES: &str = "ON FILES and ON CHANGE OF start a pipeline, coming in 1.1: a task runs on SCHEDULE '…' or AFTER task";
 
-/// The statements refused by their first words (`text::first_words`, upper-cased), and what each says.
-const REFUSED: &[(&[&str], &str)] = &[
-    (&["CREATE", "PIPELINE"], PIPELINE),
-    (&["CREATE", "OR", "REPLACE", "PIPELINE"], PIPELINE),
-    (&["ALTER", "PIPELINE"], PIPELINE),
-    (&["DROP", "PIPELINE"], PIPELINE),
-    (&["SHOW", "CREATE", "PIPELINE"], PIPELINE),
-    (&["SHOW", "PIPELINES"], PIPELINE),
-    (&["EXPLAIN", "PIPELINE"], PIPELINE),
-    (&["COMMENT", "ON", "PIPELINE"], PIPELINE),
-    (&["CREATE", "DASHBOARD"], DASHBOARD),
-    (&["CREATE", "OR", "REPLACE", "DASHBOARD"], DASHBOARD),
-    (&["ALTER", "DASHBOARD"], DASHBOARD),
-    (&["DROP", "DASHBOARD"], DASHBOARD),
-    (&["SHOW", "CREATE", "DASHBOARD"], DASHBOARD),
-    (&["SHOW", "DASHBOARDS"], DASHBOARD),
-    (&["COMMENT", "ON", "DASHBOARD"], DASHBOARD),
-    (&["GRANT", "EXECUTE", "ON"], GRANT_EXECUTE), // (a bare `GRANT execute TO u` grants a role, as it did)
-    (&["REVOKE", "EXECUTE", "ON"], GRANT_EXECUTE),
-    (&["LISTEN"], LISTEN),
-    (&["UNLISTEN"], LISTEN),
-    (&["NOTIFY"], LISTEN),
+/// The statements refused by their words, each an entry of the registry's refusals section (`refusals.rs`), so the list
+/// that says what is refused reads them: `{}` is the entry's words. A GRANT, a REVOKE and an EXECUTE PIPELINE name their
+/// object further on, so a reader decides (`grant_on`, `execute_pipeline`).
+static REFUSED: &[Refused] = &[
+    kept(&["CREATE", "PIPELINE"], PIPELINE),
+    kept(&["CREATE", "OR", "REPLACE", "PIPELINE"], PIPELINE),
+    kept(&["ALTER", "PIPELINE"], PIPELINE),
+    kept(&["DROP", "PIPELINE"], PIPELINE),
+    kept(&["SHOW", "CREATE", "PIPELINE"], PIPELINE),
+    kept(&["SHOW", "PIPELINES"], PIPELINE),
+    kept(&["EXPLAIN", "PIPELINE"], PIPELINE),
+    kept(&["COMMENT", "ON", "PIPELINE"], PIPELINE),
+    kept(&["CREATE", "DASHBOARD"], DASHBOARD),
+    kept(&["CREATE", "OR", "REPLACE", "DASHBOARD"], DASHBOARD),
+    kept(&["ALTER", "DASHBOARD"], DASHBOARD),
+    kept(&["DROP", "DASHBOARD"], DASHBOARD),
+    kept(&["SHOW", "CREATE", "DASHBOARD"], DASHBOARD),
+    kept(&["SHOW", "DASHBOARDS"], DASHBOARD),
+    kept(&["COMMENT", "ON", "DASHBOARD"], DASHBOARD),
+    kept(&["GRANT", "EXECUTE", "ON"], GRANT_EXECUTE), // (a bare `GRANT execute TO u` grants a role, as it did)
+    kept(&["REVOKE", "EXECUTE", "ON"], GRANT_EXECUTE),
+    Refused { words: &["GRANT"], says: Says::Read(grant_on), code: "0A000", extension: "kept" },
+    Refused { words: &["REVOKE"], says: Says::Read(grant_on), code: "0A000", extension: "kept" },
+    Refused { words: &["EXECUTE", "PIPELINE"], says: Says::Read(execute_pipeline), code: "0A000", extension: "kept" },
+    kept(&["LISTEN"], LISTEN),
+    kept(&["UNLISTEN"], LISTEN),
+    kept(&["NOTIFY"], LISTEN),
 ];
 
-/// The first words a refused statement can start with: a statement that starts with none of them is not read further.
-const HEADS: &[&str] = &["create", "alter", "drop", "show", "explain", "comment", "grant", "revoke", "execute", "listen", "unlisten", "notify"];
+/// A refused entry of this module's, saying `says`.
+const fn kept(words: &'static [&'static str], says: &'static str) -> Refused {
+    Refused { words, says: Says::Fixed(says), code: "0A000", extension: "kept" }
+}
 
-/// What is refused in `sql`, if it is one of 1.1's statements: the words that say what to write instead. None for any other.
+/// The extension of 1.1's refused statements: its entries in the refusals section (`REFUSED`), in every build.
+pub static KEPT: BuiltIn = BuiltIn {
+    name: "kept",
+    requires: &[],
+    register: |r| {
+        for e in REFUSED {
+            r.section_mut::<Refusals>().add(e);
+        }
+    },
+};
+
+/// What is refused in `sql`, if it is one of 1.1's statements, or a name kept free: the words that say what to write
+/// instead. None for any other.
 pub fn refusal(sql: &str) -> Option<String> {
     let first = crate::text::head(sql);
     if matches!(first.as_str(), "step" | "parallel" | "wait") {
@@ -97,16 +120,7 @@ pub fn refusal(sql: &str) -> Option<String> {
     if let Some(why) = function_kept(sql) {
         return Some(why);
     }
-    if !HEADS.contains(&first.as_str()) {
-        return None;
-    }
-    // (a GRANT, a REVOKE and an EXECUTE name their object further on, so they read the whole statement)
-    let whole = matches!(first.as_str(), "grant" | "revoke" | "execute");
-    let words = crate::text::first_words(sql, if whole { usize::MAX } else { 4 });
-    match REFUSED.iter().find(|(pattern, _)| crate::text::begins(&words, pattern)) {
-        Some((pattern, what)) => Some(what.replace("{}", &pattern.join(" "))),
-        None => grant_on(&words).or_else(|| execute_pipeline(&words)),
-    }
+    crate::refusals::refusal(sql).map(|(_, why)| why)
 }
 
 /// The names kept free for later, refused where a statement spells one: a type of `TYPES` anywhere (a column's or a cast's),
@@ -220,7 +234,8 @@ fn is_name(word: &str) -> bool {
 
 /// `GRANT` or `REVOKE` … ON PIPELINE name or … ON DASHBOARD name, where the name follows the first
 /// ON. `GRANT SELECT ON pipeline TO r` is a table's grant, as it was.
-fn grant_on(words: &[String]) -> Option<String> {
+fn grant_on(sql: &str) -> Option<String> {
+    let words = crate::text::first_words(sql, usize::MAX);
     let verb = words.first()?;
     if verb != "GRANT" && verb != "REVOKE" {
         return None;
@@ -236,8 +251,8 @@ fn grant_on(words: &[String]) -> Option<String> {
 
 /// `EXECUTE PIPELINE name`, with a name after the word. `EXECUTE pipeline` and `EXECUTE pipeline (1)` are a prepared statement
 /// called pipeline, as Postgres's EXECUTE is, and stay so.
-fn execute_pipeline(words: &[String]) -> Option<String> {
-    match words {
+fn execute_pipeline(sql: &str) -> Option<String> {
+    match crate::text::first_words(sql, 3).as_slice() {
         [execute, pipeline, name, ..] if execute == "EXECUTE" && pipeline == "PIPELINE" && is_name(name) => Some(PIPELINE.replace("{}", "EXECUTE PIPELINE")),
         _ => None,
     }
@@ -258,10 +273,13 @@ pub fn pipeline_part(word: &str, next: Option<&str>) -> Option<&'static str> {
 /// the name a Flight server's function is registered under (`POST /functions/<name>`).
 pub fn function_named(name: &str) -> Option<&'static str> { FUNCTIONS.iter().find(|(kept, _)| name.eq_ignore_ascii_case(kept)).map(|(_, says)| *says) }
 
-/// The front's pass of this module (`passes.rs`): `refused`, triggered by a statement's first word, a kept type's name, or
-/// a kept function's (a lock's `advisory`, `pg_notify`).
+/// The front's pass of this module (`passes.rs`): `refused`, triggered by a refused entry's first word, a pipeline's
+/// part, a kept type's name, or a kept function's (a lock's `advisory`, `pg_notify`).
 pub(crate) fn pass() -> crate::passes::Pass {
-    let words = HEADS.iter().copied().chain(["step", "parallel", "wait"]).chain(TYPES.iter().map(|(n, _)| *n)).collect();
+    let mut heads: Vec<&'static str> = REFUSED.iter().map(|e| e.words[0]).collect();
+    (heads.sort_unstable(), heads.dedup());
+    let heads = heads.into_iter().map(|h| -> &'static str { Box::leak(h.to_lowercase().into_boxed_str()) });
+    let words = heads.chain(["step", "parallel", "wait"]).chain(TYPES.iter().map(|(n, _)| *n)).collect();
     let marks = ["advisory", "pg_notify"].into_iter().chain(FUNCTIONS.iter().map(|(n, _)| *n)).map(|m| -> &'static [&'static str] { Box::leak(Box::new([m])) }).collect();
     crate::passes::Pass { name: "kept.refused", order: 10, words, marks, run: crate::passes::Run::Refuse(refused) }
 }
@@ -283,6 +301,7 @@ mod tests {
         assert!(refusal("CREATE PIPELINE p AS BEGIN STEP a AS SELECT 1; END").unwrap().starts_with("CREATE PIPELINE: pipelines come in 1.1"));
         assert!(refusal("create or replace pipeline p as begin end").unwrap().starts_with("CREATE OR REPLACE PIPELINE: pipelines come in 1.1"));
         assert!(refusal("SHOW PIPELINES").unwrap().starts_with("SHOW PIPELINES: pipelines come in 1.1"));
+        assert!(refusal("-- notes\ncomment on pipeline p is 'nightly'").unwrap().starts_with("COMMENT ON PIPELINE: pipelines come in 1.1"), "longer than the core's COMMENT ON");
         assert!(refusal("DROP DASHBOARD sales").unwrap().starts_with("DROP DASHBOARD: dashboards come in 1.1"));
         assert!(refusal("GRANT SELECT ON PIPELINE p TO r").unwrap().starts_with("GRANT ON PIPELINE: pipelines come in 1.1"));
         assert!(refusal("GRANT SELECT, INSERT ON DASHBOARD d TO r").unwrap().starts_with("GRANT ON DASHBOARD: dashboards come in 1.1"));
@@ -314,6 +333,7 @@ mod tests {
             "CREATE TABLE pipeline (a INT)",
             "CREATE TABLE dashboard (a INT)",
             "SELECT * FROM pipeline",
+            "COMMENT ON TABLE pipeline IS 'x'",
             "GRANT SELECT ON pipeline TO r",
             "REVOKE SELECT ON pipeline FROM r",
             "GRANT SELECT ON TABLE pipeline TO r",

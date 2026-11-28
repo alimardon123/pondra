@@ -137,6 +137,7 @@ intervals engine
 json_rows engine
 keys_below engine
 kept engine
+refusals engine
 lateral engine
 lateral_join engine
 late_rows engine
