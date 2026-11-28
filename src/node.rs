@@ -1213,9 +1213,15 @@ mod tests {
                     assert!(why.contains(words) && (code.is_empty() || got == code), "{twice}: {got} {why}");
                 }
                 assert_eq!(rows(t).await, ["2:4:b", "3:4:c", "4:40:d", "5:-:none", "6:9:new"], "{t}: nothing written");
+                // (dbt's MERGE: a NOT MATCHED clause's bare names are the source's, the one table it sees, though the target has them too)
+                let dbt = format!("merge into {t} as DBT_INTERNAL_DEST using (VALUES (6, 60, 'six'), (9, 90, 'nine')) as DBT_INTERNAL_SOURCE(id, v, s) \
+                    on (DBT_INTERNAL_SOURCE.id = DBT_INTERNAL_DEST.id) when matched then update set v = DBT_INTERNAL_SOURCE.v \
+                    when not matched then insert (id, v, s) values (id, v, s)");
+                run(dbt).await.unwrap_or_else(|e| panic!("{t}: {e:?}"));
+                assert_eq!(rows(t).await, ["2:4:b", "3:4:c", "4:40:d", "5:-:none", "6:60:new", "9:90:nine"], "{t}");
             }
             run("INSERT INTO k VALUES (2, 1, 'u'), (4, 2, 'u'), (7, 7, 'n') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, s = EXCLUDED.s WHERE k.v > 10".into()).await.unwrap();
-            assert_eq!(rows("k").await, ["2:4:b", "3:4:c", "4:2:u", "5:-:none", "6:9:new", "7:7:n"]);
+            assert_eq!(rows("k").await, ["2:4:b", "3:4:c", "4:2:u", "5:-:none", "6:60:new", "7:7:n", "9:90:nine"]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

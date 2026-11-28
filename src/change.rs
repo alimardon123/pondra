@@ -157,12 +157,27 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
     let target = crate::text::object(name);
     let alias = alias.as_ref().map(|a| crate::text::ident(&a.name)).unwrap_or_else(|| target.rsplit('.').next().unwrap_or(&target).to_string()); // (unquoted: lower case, as SQL reads it)
     let column = |o: &ast::ObjectName| o.0.last().and_then(|p| p.as_ident()).map(|i| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() });
+    // (the name a NOT MATCHED clause's bare names are qualified with, `sourced`: the source's alias, or its table's name)
+    let source = match &m.source {
+        ast::TableFactor::Table { name, alias, .. } => alias.as_ref().map(|a| a.name.clone()).or_else(|| name.0.last().and_then(|p| p.as_ident()).cloned()),
+        ast::TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.clone()),
+        _ => None,
+    };
     let mut clauses = vec![];
     for c in &m.clauses {
         let kind = match c.clause_kind {
             ast::MergeClauseKind::Matched => Kind::Matched,
             ast::MergeClauseKind::NotMatched | ast::MergeClauseKind::NotMatchedByTarget => Kind::NotMatched,
             ast::MergeClauseKind::NotMatchedBySource => Kind::NotMatchedBySource,
+        };
+        // (a NOT MATCHED clause sees the source alone: its bare names are the source's, `INSERT (a) VALUES (a)` as dbt writes it)
+        let text = |e: &ast::Expr| match kind {
+            Kind::NotMatched => {
+                let mut e = e.clone();
+                sourced(&mut e, source.as_ref());
+                e.to_string()
+            }
+            _ => e.to_string(),
         };
         let action = match &c.action {
             ast::MergeAction::Delete { .. } => Action::Delete,
@@ -171,13 +186,56 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
                 _ => None,
             }).collect::<Option<_>>()?),
             ast::MergeAction::Insert(i) => match &i.kind {
-                ast::MergeInsertKind::Values(v) if v.rows.len() == 1 => Action::Insert(i.columns.iter().map(column).collect::<Option<_>>()?, v.rows[0].content.iter().map(|e| e.to_string()).collect()),
+                ast::MergeInsertKind::Values(v) if v.rows.len() == 1 => Action::Insert(i.columns.iter().map(column).collect::<Option<_>>()?, v.rows[0].content.iter().map(text).collect()),
                 _ => return None,
             },
         };
-        clauses.push(Clause { kind, when: c.predicate.as_ref().map(|p| p.to_string()), action });
+        clauses.push(Clause { kind, when: c.predicate.as_ref().map(text), action });
     }
     Some(Merge { sql: m.to_string(), target, alias, source: m.source.to_string(), on: m.on.to_string(), clauses, semi: false, upsert: None })
+}
+
+/// A NOT MATCHED clause's bare names (`state`) are the source's, the one table it sees, as in Postgres: each is written as
+/// the source's (`s.state`) where `source` names it, so it reads the same in a join that sees the target too (`one_pass`).
+/// A subquery's names are its own, a lambda's parameters stay bare, and the word DEFAULT stays. Whether a bare name is left.
+fn sourced(e: &mut ast::Expr, source: Option<&ast::Ident>) -> bool {
+    use std::ops::ControlFlow::{self, Continue};
+    struct Bare<'a> {
+        source: Option<&'a ast::Ident>,
+        depth: usize,
+        left: bool,
+    }
+    impl ast::VisitorMut for Bare<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+            self.depth += 1;
+            Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+            if matches!(e, ast::Expr::Lambda(_)) {
+                self.depth += 1;
+            }
+            Continue(())
+        }
+        fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+            match e {
+                ast::Expr::Lambda(_) => self.depth -= 1,
+                ast::Expr::Identifier(i) if self.depth == 0 && !(i.quote_style.is_none() && crate::rules::rows::is_word(&i.value)) => match self.source {
+                    Some(s) => *e = ast::Expr::CompoundIdentifier(vec![s.clone(), i.clone()]),
+                    None => self.left = true,
+                },
+                _ => {}
+            }
+            Continue(())
+        }
+    }
+    let mut v = Bare { source, depth: 0, left: false };
+    let _ = crate::walk::visit_mut(e, &mut v);
+    v.left
 }
 
 /// `UPDATE t [AS a] SET … FROM s WHERE …` and `DELETE FROM t [AS a] USING s WHERE …` as the MERGE
@@ -842,7 +900,12 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::Int64Type;
     use futures::StreamExt;
-    if m.semi || m.clauses.iter().any(|c| c.kind == Kind::NotMatchedBySource) || scope.filtered(table) || usize::from(twice) + m.clauses.len() < 2 {
+    // (a NOT MATCHED clause's bare name is the source's, read as such only where it sees the source alone: `sourced` left one)
+    let bare = |c: &Clause| match (&c.action, c.kind) {
+        (Action::Insert(_, values), Kind::NotMatched) => c.when.iter().chain(values).filter(|t| !crate::rules::rows::is_word(t)).any(|t| expr(t).is_none_or(|mut e| sourced(&mut e, None))),
+        _ => false,
+    };
+    if m.semi || m.clauses.iter().any(|c| c.kind == Kind::NotMatchedBySource || bare(c)) || scope.filtered(table) || usize::from(twice) + m.clauses.len() < 2 {
         return Ok(None);
     }
     let writes = m.clauses.iter().map(|c| writes(meta, what, table, c)).collect::<Result<Vec<_>>>()?;
