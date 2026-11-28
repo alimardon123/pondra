@@ -449,10 +449,13 @@ SELECT name, follows, kind FROM pondra.flows WHERE name = 'sold_by_item';
 `aggregate`, `window` or `table`) and `source`, which part of Pondra gives it: `datafusion` for the
 engine's built-in functions, `engine` for Pondra's own, `spark`, `postgres`, `match_recognize` or `ai`.
 Where two parts name one function, the later one's is the function, as `source` says. Your own
-functions are in [`pondra.routines`](#routines-and-tasks).
+functions are in [`pondra.routines`](#routines-and-tasks). It lists the names refused where they
+are called too, each with what it says in `refused` (null for the rest), and its `kind` null:
+other databases' (`PARSE_JSON`, `MONTHS_BETWEEN`) and the ones kept free for 1.1 (`ai_agent`).
 
 ```sql
 SELECT name, kind FROM pondra.functions WHERE source = 'postgres' ORDER BY name;
+SELECT name, refused FROM pondra.functions WHERE refused IS NOT NULL;
 ```
 
 ## Statements

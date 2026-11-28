@@ -43,20 +43,60 @@ impl Refused {
     }
 }
 
-/// The refusals section: each entry once by its words.
+/// A type's or a function's name, refused where it is written (a column's or a cast's type, a call), with what to write
+/// instead. Its module reads it where it reads the name; the section holds it for the lists (`pondra.functions`).
+pub struct RefusedName {
+    /// What it names.
+    pub kind: Named,
+    /// The name, lower-cased.
+    pub name: &'static str,
+    /// What it says, `{}` being the name upper-cased.
+    pub says: &'static str,
+    /// Its SQLSTATE.
+    pub code: &'static str,
+    /// The extension that adds it.
+    pub extension: &'static str,
+}
+
+/// What a refused name names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Named {
+    Type,
+    Function,
+}
+
+impl RefusedName {
+    /// What it says.
+    pub(crate) fn said(&self) -> String {
+        self.says.replace("{}", &self.name.to_uppercase())
+    }
+
+    /// It, refused: its SQLSTATE and words, as an error every door answers.
+    pub(crate) fn error(&self) -> anyhow::Error {
+        crate::codes::coded(self.code, self.said())
+    }
+}
+
+/// The refusals section: each entry once by its words, and each name once by its kind.
 #[derive(Default)]
 pub struct Refusals {
     all: Vec<&'static Refused>,
+    names: Vec<&'static RefusedName>,
 }
 
 impl Section for Refusals {
     const NAME: &'static str = "refusals";
 
-    // (two of the same words: the second would never be read)
+    // (two of the same words, or two of a name: the second would never be read)
     fn check(&self, _: &Registry) -> Result<(), String> {
         for (i, r) in self.all.iter().enumerate() {
             if let Some(o) = self.all[..i].iter().find(|o| o.words == r.words) {
                 return Err(format!("{} is refused twice ({} and {})", r.words.join(" "), o.extension, r.extension));
+            }
+        }
+        for (i, n) in self.names.iter().enumerate() {
+            if let Some(o) = self.names[..i].iter().find(|o| o.kind == n.kind && o.name == n.name) {
+                return Err(format!("the {:?} name {} is refused twice ({} and {})", n.kind, n.name, o.extension, n.extension).to_lowercase());
             }
         }
         Ok(())
@@ -69,6 +109,17 @@ impl Refusals {
         let words = r.words.join(" ");
         assert!(r.words.first().is_some_and(|w| *w != "*") && r.words.iter().all(|w| *w == w.to_uppercase()), "a refused statement's words are upper-cased, a name never first: {words}");
         self.all.push(r);
+    }
+
+    /// Adds a refused name. Refused when the registry is built: a name not lower-cased.
+    pub fn add_name(&mut self, n: &'static RefusedName) {
+        assert!(!n.name.is_empty() && n.name == n.name.to_lowercase(), "a refused name is lower-cased: {}", n.name);
+        self.names.push(n);
+    }
+
+    /// Every refused name, in the order its extensions added them.
+    pub(crate) fn names(&self) -> &[&'static RefusedName] {
+        &self.names
     }
 
     /// Every entry, in the order its extensions added them.
@@ -192,6 +243,25 @@ mod tests {
                 assert!(!e.said().is_empty());
             }
         }
+    }
+
+    /// A refused name says its words with the name upper-cased, and a name is refused once of its kind.
+    #[test]
+    fn a_name_is_refused_once() {
+        static WIDE: RefusedName = RefusedName { kind: Named::Type, name: "wideint", says: "{} is theirs: write BIGINT", code: "0A000", extension: "theirs" };
+        static WIDE_FN: RefusedName = RefusedName { kind: Named::Function, name: "wideint", says: "{} is theirs", code: "42883", extension: "theirs" };
+        static AGAIN: RefusedName = RefusedName { kind: Named::Type, name: "wideint", says: "{} again", code: "0A000", extension: "again" };
+        assert_eq!(WIDE.said(), "WIDEINT is theirs: write BIGINT");
+        assert_eq!(crate::codes::of(&WIDE_FN.error()), "42883");
+        static BOTH: BuiltIn = BuiltIn { name: "theirs", requires: &[], register: |r| {
+            r.section_mut::<Refusals>().add_name(&WIDE);
+            r.section_mut::<Refusals>().add_name(&WIDE_FN);
+        } };
+        Registry::build(&[&BOTH]); // (a type and a function may share a name)
+        static TWICE: BuiltIn = BuiltIn { name: "again", requires: &[], register: |r| r.section_mut::<Refusals>().add_name(&AGAIN) };
+        let twice = std::panic::catch_unwind(|| Registry::build(&[&BOTH, &TWICE])).map(|_| ()).unwrap_err();
+        let said = twice.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(said.contains("the type name wideint is refused twice (theirs and again)"), "{said}");
     }
 
     #[test]

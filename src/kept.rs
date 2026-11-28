@@ -12,7 +12,7 @@
 //! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`): refused where one is called or made, and as the name
 //! of a function a Flight server runs (`POST /functions/<name>`).
 
-use crate::refusals::{Refused, Refusals, Says};
+use crate::refusals::{Named, Refused, RefusedName, Refusals, Says};
 use crate::registry::BuiltIn;
 use crate::text::contains_ci;
 use datafusion::sql::sqlparser::tokenizer::Token;
@@ -22,18 +22,24 @@ const USING: &str = "CREATE TABLE … USING {}: tables kept in another format co
 /// The types kept free for after 1.0 (ADR-051), each a word written before `(`, and what it says: a vector is VECTOR(n)
 /// (`friendly::vector`: FLOAT[n]) and a tensor FLOAT[] until then. 1.1 gives them their meaning without changing what
 /// anything meant (designs/ai-data-plan.md).
-const TYPES: &[(&str, &str)] = &[
-    ("halfvec", "HALFVEC(n): half-precision vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
-    ("sparsevec", "SPARSEVEC(n): sparse vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
-    ("tensor", "TENSOR(…): tensors come after 1.0 (ADR-051); a tensor is a FLOAT[] list until then"),
+static TYPES: &[RefusedName] = &[
+    kept_name(Named::Type, "halfvec", "HALFVEC(n): half-precision vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
+    kept_name(Named::Type, "sparsevec", "SPARSEVEC(n): sparse vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
+    kept_name(Named::Type, "tensor", "TENSOR(…): tensors come after 1.0 (ADR-051); a tensor is a FLOAT[] list until then"),
 ];
 /// The function names kept free for 1.1, and what each says. 1.1 gives each its meaning without changing what anything
 /// meant, so none can be called, made (`CREATE FUNCTION`, `CREATE PROCEDURE`) or registered before then. `ai_agent`: a
 /// model that calls the lake's tools in a loop, called from a task (designs/ai-data-plan.md §9).
-const FUNCTIONS: &[(&str, &str)] = &[(
+static FUNCTIONS: &[RefusedName] = &[kept_name(
+    Named::Function,
     "ai_agent",
     "ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server",
 )];
+
+/// A name of this module's kept free, saying `says` (0A000).
+const fn kept_name(kind: Named, name: &'static str, says: &'static str) -> RefusedName {
+    RefusedName { kind, name, says, code: "0A000", extension: EXTENSION }
+}
 
 /// What a pipeline's statements say; `{}` is the statement's words.
 const PIPELINE: &str = "{}: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)";
@@ -106,6 +112,9 @@ pub static KEPT: BuiltIn = BuiltIn {
         for e in REFUSED {
             r.section_mut::<Refusals>().add(e);
         }
+        for n in TYPES.iter().chain(FUNCTIONS) {
+            r.section_mut::<Refusals>().add_name(n);
+        }
     },
 };
 
@@ -140,7 +149,7 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
         return Some(USING.replace("{}", &format));
     }
     let typed = |i: usize| matches!(tokens.get(i + 1), Some(Token::LParen)) && !names_a_relation(&tokens, i);
-    (0..tokens.len()).filter(|&i| typed(i)).find_map(|i| TYPES.iter().find(|(name, _)| is_word(&tokens[i], name))).map(|(_, says)| says.to_string())
+    (0..tokens.len()).filter(|&i| typed(i)).find_map(|i| TYPES.iter().find(|t| is_word(&tokens[i], t.name))).map(|t| t.said())
 }
 
 /// What a function named in `sql` says, when it is one Postgres has and Pondra doesn't yet: `pg_notify`, or an advisory
@@ -149,7 +158,7 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
 /// statement that spells one of them is tokenised, so the rest pay nothing; a string or a column named so is no call,
 /// and the tokens show it.
 fn function_kept(sql: &str) -> Option<String> {
-    if !contains_ci(sql, "advisory") && !contains_ci(sql, "pg_notify") && !FUNCTIONS.iter().any(|(name, _)| contains_ci(sql, name)) {
+    if !contains_ci(sql, "advisory") && !contains_ci(sql, "pg_notify") && !FUNCTIONS.iter().any(|f| contains_ci(sql, f.name)) {
         return None;
     }
     let tokens = crate::text::tokens(sql)?.solid_tokens();
@@ -157,7 +166,7 @@ fn function_kept(sql: &str) -> Option<String> {
     let called = |i: usize| matches!(tokens.get(i + 1), Some(Token::LParen)) && !names_a_relation(&tokens, i) && !before(&tokens, i).is_some_and(|t| is_word(t, "as"));
     (0..tokens.len()).filter(|&i| called(i)).find_map(|i| match &tokens[i] {
         // (a quoted name is the same name only as it is stored, lower case: `"ai_agent"(…)` is the function, `"AI_AGENT"` another)
-        Token::Word(word) if word.quote_style.is_some() => FUNCTIONS.iter().find(|(name, _)| word.value == *name).map(|(_, says)| says.to_string()),
+        Token::Word(word) if word.quote_style.is_some() => FUNCTIONS.iter().find(|f| word.value == f.name).map(|f| f.said()),
         Token::Word(word) => {
             let name = word.value.to_lowercase();
             if let Some(says) = function_named(&name) {
@@ -274,7 +283,7 @@ pub fn pipeline_part(word: &str, next: Option<&str>) -> Option<&'static str> {
 
 /// What a function named `name` says, when the name is kept free (`FUNCTIONS`), in any case: for a call's name, and for
 /// the name a Flight server's function is registered under (`POST /functions/<name>`).
-pub fn function_named(name: &str) -> Option<&'static str> { FUNCTIONS.iter().find(|(kept, _)| name.eq_ignore_ascii_case(kept)).map(|(_, says)| *says) }
+pub fn function_named(name: &str) -> Option<&'static str> { FUNCTIONS.iter().find(|f| name.eq_ignore_ascii_case(f.name)).map(|f| f.says) } // (no `{}` in its words)
 
 /// The front's pass of this module (`passes.rs`): `refused`, triggered by a refused entry's first word, a pipeline's
 /// part, a kept type's name, or a kept function's (a lock's `advisory`, `pg_notify`).
@@ -282,8 +291,8 @@ pub(crate) fn pass() -> crate::passes::Pass {
     let mut heads: Vec<&'static str> = REFUSED.iter().map(|e| e.words[0]).collect();
     (heads.sort_unstable(), heads.dedup());
     let heads = heads.into_iter().map(|h| -> &'static str { Box::leak(h.to_lowercase().into_boxed_str()) });
-    let words = heads.chain(["step", "parallel", "wait"]).chain(TYPES.iter().map(|(n, _)| *n)).collect();
-    let marks = ["advisory", "pg_notify"].into_iter().chain(FUNCTIONS.iter().map(|(n, _)| *n)).map(|m| -> &'static [&'static str] { Box::leak(Box::new([m])) }).collect();
+    let words = heads.chain(["step", "parallel", "wait"]).chain(TYPES.iter().map(|t| t.name)).collect();
+    let marks = ["advisory", "pg_notify"].into_iter().chain(FUNCTIONS.iter().map(|f| f.name)).map(|m| -> &'static [&'static str] { Box::leak(Box::new([m])) }).collect();
     crate::passes::Pass { name: "kept.refused", order: 10, words, marks, run: crate::passes::Run::Refuse(refused) }
 }
 
@@ -436,8 +445,10 @@ mod tests {
         let list = crate::lists::all().iter().find(|l| l.name == "functions").expect("the engine lists its functions");
         let rows = crate::lists::rows(list);
         assert!(rows.iter().any(|r| r["name"] == "ai_complete"), "the list has the ai functions");
-        for (name, _) in FUNCTIONS {
-            assert!(!rows.iter().any(|r| r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))), "{name} is a function already");
+        for f in FUNCTIONS {
+            let named: Vec<_> = rows.iter().filter(|r| r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(f.name))).collect();
+            assert!(named.iter().all(|r| !r["refused"].is_null()), "{} is a function already", f.name);
+            assert!(named.iter().any(|r| r["refused"] == f.said() && r["source"] == "kept"), "{} is listed as refused", f.name);
         }
     }
 

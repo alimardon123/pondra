@@ -17,34 +17,41 @@
 //! Another database's name for a function Pondra doesn't have is refused by name, with what to write (`OURS`). So is SQL
 //! Server's `FORMAT(value, 'pattern')`, which Postgres's `format` takes the other way round.
 use crate::friendly::{part_word, quote, string_of as string}; // (`string`: a string literal's text)
+use crate::refusals::{Named, RefusedName};
 use anyhow::Result;
 use std::sync::LazyLock;
 use datafusion::sql::sqlparser::ast::{Expr, ValueWithSpan};
 
-/// Other databases' functions Pondra doesn't have, as (name, whose, what to write). `call` refuses each by name, and
-/// `friendly`'s look (its `forms` pass) looks for them, so the list is kept in one place.
-pub(crate) const OURS: &[(&str, &str, &str)] = &[
-    ("parse_json", "Snowflake", "JSON is text here: payload->>'a', json_extract(payload, '$.a.b')"),
-    ("try_parse_json", "Snowflake", "JSON is text here: payload->>'a', json_extract(payload, '$.a.b')"),
-    ("json_unquote", "MySQL", "payload->>'$.a' or json_extract_string(payload, '$.a')"),
-    ("try_to_number", "Snowflake", "TRY_CAST(s AS DECIMAL(38, 0))"),
-    ("try_to_decimal", "Snowflake", "TRY_CAST(s AS DECIMAL(38, 0))"),
-    ("try_to_numeric", "Snowflake", "TRY_CAST(s AS DECIMAL(38, 0))"),
-    ("try_to_double", "Snowflake", "TRY_CAST(s AS DOUBLE)"),
-    ("try_to_date", "Snowflake", "TRY_CAST(s AS DATE)"),
-    ("try_to_timestamp", "Snowflake", "TRY_CAST(s AS TIMESTAMP)"),
-    ("regexp_contains", "BigQuery", "regexp_like(s, re)"),
-    ("timestamp_sub", "BigQuery", "ts - INTERVAL 1 HOUR"),
-    ("timestamp_add", "BigQuery", "ts + INTERVAL 1 HOUR"),
-    ("percentile_approx", "Spark", "approx_percentile_cont(x, p)"),
-    ("months_between", "Spark", "date_diff('month', a, b) (whole month boundaries; Spark's is fractional)"),
+/// Other databases' functions Pondra doesn't have, each refused by name with what to write (`{}` the name). `call`
+/// refuses each, `friendly`'s look (its `forms` pass) looks for them, and the refusals section lists them
+/// (`pondra.functions`), so the list is kept in one place.
+pub(crate) static OURS: &[RefusedName] = &[
+    ours("parse_json", "{} is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')"),
+    ours("try_parse_json", "{} is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')"),
+    ours("json_unquote", "{} is MySQL's: write payload->>'$.a' or json_extract_string(payload, '$.a')"),
+    ours("try_to_number", "{} is Snowflake's: write TRY_CAST(s AS DECIMAL(38, 0))"),
+    ours("try_to_decimal", "{} is Snowflake's: write TRY_CAST(s AS DECIMAL(38, 0))"),
+    ours("try_to_numeric", "{} is Snowflake's: write TRY_CAST(s AS DECIMAL(38, 0))"),
+    ours("try_to_double", "{} is Snowflake's: write TRY_CAST(s AS DOUBLE)"),
+    ours("try_to_date", "{} is Snowflake's: write TRY_CAST(s AS DATE)"),
+    ours("try_to_timestamp", "{} is Snowflake's: write TRY_CAST(s AS TIMESTAMP)"),
+    ours("regexp_contains", "{} is BigQuery's: write regexp_like(s, re)"),
+    ours("timestamp_sub", "{} is BigQuery's: write ts - INTERVAL 1 HOUR"),
+    ours("timestamp_add", "{} is BigQuery's: write ts + INTERVAL 1 HOUR"),
+    ours("percentile_approx", "{} is Spark's: write approx_percentile_cont(x, p)"),
+    ours("months_between", "{} is Spark's: write date_diff('month', a, b) (whole month boundaries; Spark's is fractional)"),
 ];
+
+/// One of `OURS`: a name a call spells, refused with 42883 as Postgres refuses a function it hasn't.
+const fn ours(name: &'static str, says: &'static str) -> RefusedName {
+    RefusedName { kind: Named::Function, name, says, code: "42883", extension: "engine" }
+}
 
 /// The text `name(args)` is, or None: not one of these, or not with these arguments.
 pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     // (a plain call of any arity: the name is refused, with what to write)
-    if let Some((_, whose, ours)) = OURS.iter().find(|(n, _, _)| *n == name) {
-        return Err(crate::codes::coded("42883", format!("{} is {whose}'s: write {ours}", name.to_uppercase())));
+    if let Some(refused) = OURS.iter().find(|f| f.name == name) {
+        return Err(refused.error());
     }
     let epoch = |x: &Expr| format!("date_part('epoch', {x})");
     // (a moment as whole microseconds since 1970, exactly: its minute's epoch is a whole number a Float64 holds, and

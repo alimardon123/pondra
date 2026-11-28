@@ -147,6 +147,10 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: functions });
+        // (other databases' types and functions, refused by name where they are read: `friendly::spell`, `dialect_fns::call`)
+        for n in crate::friendly::OTHER_TYPES.iter().chain(crate::dialect_fns::OURS) {
+            r.section_mut::<crate::refusals::Refusals>().add_name(n);
+        }
         #[cfg(feature = "lake")] // (the functions of the lake a session queries: `Lake::session_with`)
         {
             let lake = r.section_mut::<LakeFunctions>();
@@ -225,7 +229,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
 /// and the set that gives it, its `source` (`datafusion` for DataFusion's own, else its extension's: `engine`, `spark`, `postgres`…).
 const FUNCTION_COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::Text;
-    &[("name", Text), ("kind", Text), ("source", Text)]
+    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text)]
 };
 
 /// One row per function a session has, made as `session` makes one: DataFusion's, then each set in turn, a name the
@@ -256,7 +260,12 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
             }
         }
     }
-    set.into_iter().map(|((name, kind), (set, _))| serde_json::json!({"name": name, "kind": kind, "source": set})).collect()
+    let mut rows: Vec<serde_json::Value> = set.iter().map(|((name, kind), (set, _))| serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null})).collect();
+    // (and the names refused where they are called, with what each says: none is a function, a test checks)
+    let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.names()).filter(|n| n.kind == crate::refusals::Named::Function);
+    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said()})));
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    rows
 }
 
 fn own(mut ctx: SessionContext) -> SessionContext {
@@ -717,6 +726,23 @@ mod tests {
             assert!(ctx.udf(f).is_ok(), "{f}");
         }
         assert!(ctx.udwf("pondra_match").is_ok());
+    }
+
+    /// The function names refused by name are listed as refused, with what each says, and none is a function a session
+    /// has: a set that takes one takes its refusal out too.
+    #[test]
+    fn refused_function_names_are_no_function() {
+        let rows = crate::lists::rows(crate::lists::all().iter().find(|l| l.name == "functions").expect("the engine lists its functions"));
+        let names = crate::registry::get().section::<crate::refusals::Refusals>().names();
+        let functions: Vec<_> = names.iter().filter(|n| n.kind == crate::refusals::Named::Function).collect();
+        assert!(functions.iter().any(|n| n.name == "parse_json") && functions.iter().any(|n| n.name == "ai_agent"));
+        for n in functions {
+            let listed: Vec<_> = rows.iter().filter(|r| r["name"] == n.name).collect();
+            assert!(listed.len() == 1 && listed[0]["refused"] == n.said(), "{}: {listed:?}", n.name);
+        }
+        let parse_json = rows.iter().find(|r| r["name"] == "parse_json").expect("parse_json");
+        assert_eq!(parse_json["refused"], "PARSE_JSON is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')");
+        assert!(names.iter().any(|n| n.kind == crate::refusals::Named::Type && n.name == "hugeint" && n.said() == "HUGEINT is DuckDB's 128-bit integer: write DECIMAL(38, 0)"));
     }
 
     /// `pondra.functions` lists what a session has, each function under the set that gave it.
