@@ -20,6 +20,13 @@
 //! - MySQL's executable comment `/*! … */` anywhere outside a string or another comment (`text::hint`): the parser reads
 //!   its words as code and Postgres and DuckDB as a comment, so `SELECT /*! 1 + */ 2` would be 3, and the `DROP` of
 //!   `SELECT 1 /*! ; DROP TABLE t */` a statement of its own.
+//!
+//! The ones a statement's leading words name (PRAGMA, UPSERT, DESCRIBE TABLE, SHOW TABLES LIKE, SET @x, …) are entries of
+//! the registry's refusals section (`REFUSED`, extension `dialect_stmts`), so the list of what is refused reads them and
+//! an extension that takes their words replaces them. The clauses (APPLY, OUTPUT, OPTION, `[name]`, FLATTEN, DATABASE(),
+//! the forms of a DELETE, UPDATE or ALTER TABLE) are read here, anywhere in a statement.
+use crate::refusals::{Refused, Refusals, Says};
+use crate::registry::BuiltIn;
 use datafusion::sql::sqlparser::tokenizer::Token;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -30,14 +37,77 @@ const SQL_SERVER_SETS: &[&str] = &["NOCOUNT", "ANSI_NULLS", "QUOTED_IDENTIFIER",
 /// The words for MySQL's `SET @v = …` (`set.rs` says them too, for a SET it reads).
 pub(crate) fn user_variable(v: &str) -> String { format!("SET @{v} is MySQL's for a variable: here a variable is ${v} = …, and ${v} reads it") }
 
-/// The front's pass of this module (`passes.rs`): `refused`, triggered by MySQL's `/*!` and by a word or a bracket of
-/// `refusal`'s look.
+/// The statements refused by their leading words, each an entry of the registry's refusals section (`refusals.rs`), so
+/// the list that says what is refused reads them. What each says is `headed`'s, which reads past the words (the name a
+/// DESCRIBE TABLE gives, a SHOW's kind, a SET's option).
+static REFUSED: &[Refused] = &[
+    theirs(&["PRAGMA"]),
+    theirs(&["UPSERT"]),
+    theirs(&["CREATE", "EXTENSION"]),
+    theirs(&["CREATE", "STREAM"]),
+    theirs(&["CREATE", "OR", "REPLACE", "STREAM"]),
+    theirs(&["CREATE", "CLUSTERED"]),
+    theirs(&["CREATE", "NONCLUSTERED"]),
+    theirs(&["CREATE", "UNIQUE", "CLUSTERED"]),
+    theirs(&["CREATE", "UNIQUE", "NONCLUSTERED"]),
+    theirs(&["DESC", "TABLE"]),
+    theirs(&["DESCRIBE", "TABLE"]),
+    theirs(&["EXPLAIN", "EXTENDED"]),
+    theirs(&["EXPLAIN", "FORMATTED"]),
+    theirs(&["EXPLAIN", "CODEGEN"]),
+    theirs(&["EXPLAIN", "COST"]),
+    theirs(&["EXPLAIN", "USING"]),
+    theirs(&["EXPLAIN", "FORMAT"]), // (MySQL's FORMAT=, not Pondra's FORMAT tree)
+    theirs(&["SHOW", "TABLES", "LIKE"]),
+    theirs(&["SHOW", "TABLES", "IN"]),
+    theirs(&["SHOW", "TABLES", "FROM"]),
+    theirs(&["SHOW", "FULL", "TABLES"]),
+    theirs(&["SHOW", "TERSE"]),
+    theirs(&["SHOW", "VOLUMES"]),
+    theirs(&["SHOW", "*", "DROPPED"]),
+    theirs(&["SHOW", "*", "HISTORY"]),
+    theirs(&["SET"]), // (MySQL's `SET @x`, SQL Server's `SET NOCOUNT ON`; any other SET is Pondra's)
+    theirs(&["PREPARE", "*", "FROM"]),
+    theirs(&["DECLARE"]), // (SQL Server's `DECLARE @x`, BigQuery's `DECLARE x … DEFAULT`)
+    theirs(&["REPLACE", "INTO"]),
+];
+
+/// The extension this module's refused entries are of.
+const EXTENSION: &str = "dialect_stmts";
+
+/// A refused entry of this module's: `headed` says what.
+const fn theirs(words: &'static [&'static str]) -> Refused {
+    Refused { words, says: Says::Read(read), code: "0A000", extension: EXTENSION }
+}
+
+/// The extension of other databases' statements: its entries in the refusals section (`REFUSED`), in every build.
+pub static DIALECT_STMTS: BuiltIn = BuiltIn {
+    name: EXTENSION,
+    requires: &[],
+    register: |r| {
+        for e in REFUSED {
+            r.section_mut::<Refusals>().add(e);
+        }
+    },
+};
+
+/// What an entry of `REFUSED` says of `sql`, one statement: `headed`'s words.
+fn read(sql: &str) -> Option<String> {
+    let tokens = crate::text::tokens(sql)?.solid_tokens();
+    tokens.split(|t| *t == Token::SemiColon).next().and_then(headed)
+}
+
+/// The front's pass of this module (`passes.rs`): `refused`, triggered by MySQL's `/*!`, by a refused entry's first word,
+/// and by a word or a bracket of a clause's look (`refusal`).
 pub(crate) fn pass() -> crate::passes::Pass {
+    let mut heads: Vec<&'static str> = REFUSED.iter().map(|e| e.words[0]).collect();
+    (heads.sort_unstable(), heads.dedup());
+    let heads = heads.into_iter().map(|h| -> &'static str { Box::leak(h.to_lowercase().into_boxed_str()) });
+    let clauses = ["delete", "update", "alter", "apply", "output", "flatten", "database", "schema", "user", "current_user", "session_user", "system_user", "option", "pivot", "unpivot"];
     crate::passes::Pass {
         name: "dialect_stmts.refused",
         order: 20,
-        words: vec!["desc", "describe", "explain", "show", "clustered", "nonclustered", "set", "prepare", "declare", "delete", "update", "alter", "apply", "output", "flatten", "database",
-            "schema", "user", "current_user", "session_user", "system_user", "replace", "option", "stream", "pragma", "upsert", "extension", "pivot", "unpivot"],
+        words: heads.chain(clauses).collect(),
         marks: vec![&["/*!"], &["]", "."], &[".", "["], &["[dbo]"], &["from", "["], &["join", "["], &["into", "["], &["update", "["], &["table", "["]],
         run: crate::passes::Run::Refuse(refused),
     }
@@ -65,27 +135,32 @@ pub fn hint_refused(sql: &str) -> anyhow::Result<()> {
     }
 }
 
-/// The words of the refusal, or None. A text with none of these words is not tokenized.
+/// The words of the refusal, or None: of each statement of `sql`, a clause of another database's (`clauses`), or the
+/// refusals section's entry its words begin, where it is this module's (`refusals::refusal`). A statement with none
+/// of a clause's words is tokenized here not at all, and the section tokenizes only one that spells an entry's words.
 fn refusal(sql: &str) -> Option<String> {
     if crate::text::hint(sql).is_some() {
         return Some(HINT.to_string());
     }
     static LOOK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?is)\b(?:desc|describe)\s+table\b|\bexplain\s+(?:extended|formatted|codegen|cost|using|format\s*=)|\bshow\s+(?:full\s+)?tables\s+(?:like|in|from)\b",
-            r"|\bshow\s+(?:terse\s+)?\w+\s+(?:dropped|history)\b|\bshow\s+volumes\b",
-            r"|\b(?:non)?clustered\b|\bset\s+(?:@|\w+\s+(?:on|off)\b|identity_insert\b|statistics\b)|\bprepare\s+\w+\s+from\b|\bdeclare\s+@|\bdeclare\b[^;]*\bdefault\b",
-            r"|\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify)\b|\b(?:cross|outer)\s+apply\b",
+            r"(?is)\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify)\b|\b(?:cross|outer)\s+apply\b",
             r"|\]\s*\.|\.\s*\[|\[dbo\]|\b(?:from|join|into|update|table)\s+\[",
             r"|\boutput\s+(?:inserted|deleted)\s*\.|\bflatten\s*\(\s*input\b|\b(?:database|schema|user|current_user|session_user|system_user)\s*\(\s*\)",
-            r"|\breplace\s+into\b|\boption\s*\(|\bcreate\s+(?:or\s+replace\s+)?stream\b|\bpragma\b|\bupsert\b|\bcreate\s+extension\b|\b(?:un)?pivot\b[^;]*\bin\s*\(\s*\["))
+            r"|\boption\s*\(|\b(?:un)?pivot\b[^;]*\bin\s*\(\s*\["))
             .expect("a regex")
     });
-    if !LOOK.is_match(sql) {
-        return None;
+    let clause = LOOK.is_match(sql);
+    if !clause && !sql.contains(';') {
+        return crate::refusals::refusal(sql, EXTENSION).map(|(_, why)| why); // (one statement, the front's: by its words)
     }
-    let tokens = crate::text::tokens(sql)?.solid_tokens();
-    tokens.split(|t| *t == Token::SemiColon).find_map(statement)
+    let tokens = crate::text::tokens(sql)?;
+    let solid = tokens.solid();
+    solid.split(|t| *t.token == Token::SemiColon).filter(|p| !p.is_empty()).find_map(|p| {
+        let s: Vec<Token> = p.iter().map(|t| t.token.clone()).collect();
+        let text = &sql[p[0].start..p[p.len() - 1].end];
+        clause.then(|| clauses(&s)).flatten().or_else(|| crate::refusals::refusal(text, EXTENSION).map(|(_, why)| why))
+    })
 }
 
 /// Where a statement starts: DuckDB's and SQLite's `PRAGMA …` (`PRAGMA table_info('t')` is `DESCRIBE t`; a setting is
@@ -164,13 +239,12 @@ fn name(s: &[Token], mut i: usize) -> (String, usize) {
     (if parts.is_empty() { "t".into() } else { parts.join(".") }, i)
 }
 
-fn statement(s: &[Token]) -> Option<String> {
+/// A clause of another database's anywhere in the statement `s`, or a MySQL or SQL Server form of a DELETE, an UPDATE or
+/// an ALTER TABLE, which are Pondra's statements with the clause.
+fn clauses(s: &[Token]) -> Option<String> {
     let w = |i: usize| word(s.get(i));
     let is = |i: usize, x: &str| w(i).as_deref() == Some(x);
     let first = w(0).unwrap_or_default();
-    if let Some(why) = start(s, &first) {
-        return Some(why);
-    }
     let mut depth = 0i32; // (how deep in parentheses token `i` is)
     // (the depth just inside a `PIVOT (` or `UNPIVOT (`, with which, and just inside its `IN (`)
     let (mut pivot, mut listed): (Option<(i32, bool)>, Option<i32>) = (None, None);
@@ -255,6 +329,34 @@ fn statement(s: &[Token]) -> Option<String> {
         }
     }
     match first.as_str() {
+        "DELETE" if !is(1, "FROM") && is(2, "FROM") => Some(format!("DELETE {} FROM … JOIN is MySQL's and SQL Server's: write DELETE FROM t USING other WHERE … (the join's condition in the WHERE)", name(s, 1).0)),
+        "UPDATE" => {
+            let set = (1..s.len()).find(|&i| is(i, "SET"))?;
+            (1..set).any(|i| is(i, "JOIN")).then(|| format!("UPDATE … JOIN … SET is MySQL's: write UPDATE {} SET … FROM other WHERE … (the join's condition in the WHERE)", name(s, 1).0))
+        }
+        "ALTER" if is(1, "TABLE") => {
+            let at = if is(2, "IF") && is(3, "EXISTS") { 4 } else { 2 };
+            let (t, after) = name(s, at);
+            match w(after).as_deref() {
+                Some("CHANGE") => Some(format!("ALTER TABLE … CHANGE is MySQL's: write ALTER TABLE {t} RENAME COLUMN a TO b, then ALTER TABLE {t} ALTER COLUMN b TYPE type")),
+                Some("MODIFY") => Some(format!("ALTER TABLE … MODIFY is MySQL's: write ALTER TABLE {t} ALTER COLUMN c TYPE type (SET NOT NULL, SET DEFAULT v; AFTER b or FIRST moves it)")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// What a statement `s` of another database's says, by its leading words (`REFUSED`'s): `start`'s, or the name, kind or
+/// option past its words.
+fn headed(s: &[Token]) -> Option<String> {
+    let w = |i: usize| word(s.get(i));
+    let is = |i: usize, x: &str| w(i).as_deref() == Some(x);
+    let first = w(0)?;
+    if let Some(why) = start(s, &first) {
+        return Some(why);
+    }
+    match first.as_str() {
         "DESC" | "DESCRIBE" if is(1, "TABLE") => Some(format!("DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE {}", name(s, 2).0)),
         "EXPLAIN" => {
             let how = w(1)?;
@@ -316,20 +418,6 @@ fn statement(s: &[Token]) -> Option<String> {
             }
             _ => None,
         },
-        "DELETE" if !is(1, "FROM") && is(2, "FROM") => Some(format!("DELETE {} FROM … JOIN is MySQL's and SQL Server's: write DELETE FROM t USING other WHERE … (the join's condition in the WHERE)", name(s, 1).0)),
-        "UPDATE" => {
-            let set = (1..s.len()).find(|&i| is(i, "SET"))?;
-            (1..set).any(|i| is(i, "JOIN")).then(|| format!("UPDATE … JOIN … SET is MySQL's: write UPDATE {} SET … FROM other WHERE … (the join's condition in the WHERE)", name(s, 1).0))
-        }
-        "ALTER" if is(1, "TABLE") => {
-            let at = if is(2, "IF") && is(3, "EXISTS") { 4 } else { 2 };
-            let (t, after) = name(s, at);
-            match w(after).as_deref() {
-                Some("CHANGE") => Some(format!("ALTER TABLE … CHANGE is MySQL's: write ALTER TABLE {t} RENAME COLUMN a TO b, then ALTER TABLE {t} ALTER COLUMN b TYPE type")),
-                Some("MODIFY") => Some(format!("ALTER TABLE … MODIFY is MySQL's: write ALTER TABLE {t} ALTER COLUMN c TYPE type (SET NOT NULL, SET DEFAULT v; AFTER b or FIRST moves it)")),
-                _ => None,
-            }
-        }
         _ => None,
     }
 }

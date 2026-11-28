@@ -333,6 +333,7 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
     static BUILT_IN: &[&dyn registry::Extension] = &[
         &settings::SETTINGS,
         &kept::KEPT,
+        &dialect_stmts::DIALECT_STMTS,
         #[cfg(feature = "lake")]
         &objects::CATALOG,
         #[cfg(feature = "lake")]
