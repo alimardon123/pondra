@@ -1275,7 +1275,7 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
         false => None,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
-    let (puts, from) = set_aside(lake, name, &meta, kept).await?;
+    let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
     let copies = crate::delta::Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
     let gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
     lake.cat.commit(puts, &gone).await?;
@@ -1405,18 +1405,24 @@ pub async fn folder_used(lake: &Lake, folder: &str) -> Result<Vec<(String, Use)>
 /// its changed rows' old versions; taken out of every share (`shares::tables_moved`). The caller's commit deletes the table's own
 /// entries and its published states (`delta::Copies`), and deletes their objects after it: until then other engines still
 /// find the table's copies, so nothing is unpublished here. Returns the puts, and the shares it left.
-pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Option<String>)> {
     let mut puts = vec![];
+    let mut aside = None;
     if kept {
         let at_ms = crate::log::now_ms();
         let keep_ms = meta.retention_secs.map_or(KEEP_MS, |s| s * 1000);
         let deleted = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted(name))).await?;
-        puts.push((format!("dt/{name}/{at_ms:020}"), json(&Dropped { at_ms, keep_ms, meta: meta.clone(), deleted, by: crate::auth::name() })));
+        let key = format!("dt/{name}/{at_ms:020}");
+        puts.push((key.clone(), json(&Dropped { at_ms, keep_ms, meta: meta.clone(), deleted, by: crate::auth::name() })));
+        aside = Some(key);
     }
     let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?; // (UNDROP doesn't share it again)
     puts.extend(unshared);
-    Ok((puts, from))
+    Ok((puts, from, aside))
 }
+
+/// The name a table set aside at `key` (`dt/{name}/{at}`) had when it was.
+pub(crate) fn aside_name(key: &str) -> Option<&str> { key.strip_prefix("dt/")?.rsplit_once('/').map(|(name, _)| name) }
 
 /// A drop's answer, with the shares it took the table out of.
 pub(crate) fn left_shares(mut out: Value, shares: Vec<String>) -> Value {
@@ -1516,6 +1522,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.garbage.clear(); // (the source's to delete, not ours)
         m.garbage_deletes.clear();
         m.replaced.clear();
+        m.in_place_of = None; // (a clone's past starts at the clone)
         if source == from {
             m.past_from = Some((at, now));
         }

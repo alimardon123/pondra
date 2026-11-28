@@ -84,6 +84,13 @@ follows), and records from where the table is still whole (`TableMeta::past_from
 moment is refused by name. Keyed tables are refused, since compaction keeps only each key's newest
 version.
 
+A table CREATE OR REPLACE makes goes on with the past of the one it replaced (I2, 2026-11-28). The old
+one is set aside for its retention, as a drop sets one aside for UNDROP, and the new entry names it
+(`TableMeta::in_place_of`). `t AT (…)` before the replace reads it, its own columns and its changed
+rows' old versions, back through earlier replaces, and `RESTORE` to then works when the columns are
+the same. Once it is gone (its retention ended, or UNDROP took it back), that moment is refused,
+saying so. A clone's past starts at the clone.
+
 **4. `RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF`, Delta's words) is one MERGE**
 from `t AT (…)` (`past::restore`, where SQL comes in, so every door has it): matched by `_row_id`, a
 row whose values differ gets the old ones (and keeps its id), a row made since goes (`WHEN NOT

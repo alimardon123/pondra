@@ -4,7 +4,8 @@
 //!   go in; `t` is as it was until then, so a failed or stopped statement leaves it so (`replacing`);
 //! - the leader, in one commit (`Ddl::ReplaceTable` into `replace`), moves the staged table's entries to `t`, keeping the
 //!   folder they have so the published copies stay where other engines read them, and sets the old `t` aside as a drop
-//!   does, so UNDROP brings it back;
+//!   does, so UNDROP brings it back, and the new `t` names it (`in_place_of`): `t AT (…)` before the replace reads it, while it
+//!   is kept (I2);
 //! - the formats the new table publishes go on from the old state (Iceberg's snapshots are let go: `iceberg::reset`) and
 //!   are published after the commit; a format the new table can't publish is taken out of `t`'s copies, so no engine
 //!   reads the old rows as `t`;
@@ -140,14 +141,15 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str) -> Result<Val
     let mark = mark([old.as_ref(), old_del.as_ref(), new_del.as_ref(), Some(&new)]);
     let (at, now) = (lake.visible(), crate::log::now_ms());
     let kept = old.as_ref().is_some_and(|m| keeps(name, m, false));
-    let (mut puts, shares) = match &old {
+    let (mut puts, shares, aside) = match &old {
         Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); entry.publish = vec![]; entry }, kept).await?,
-        None => (vec![], vec![]),
+        None => (vec![], vec![], None),
     };
     let stamp = |m: &mut TableMeta| {
         m.tiered = mark;
         m.made = Some((at, now));
         m.past_from = Some((at, now));
+        m.in_place_of = aside.clone(); // (its past before `made` is the old one's, while that is kept: `past::table`)
     };
     let (moved, mut gone) = move_entry(lake, staged, name, stamp).await?;
     puts.extend(moved);

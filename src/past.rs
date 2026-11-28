@@ -62,45 +62,44 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
         }
         bail!("no table {t}");
     };
-    if !meta.key.is_empty() {
-        return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table keeps only each key's newest version, so only append tables are read as they were")));
-    }
-    ensure!(meta.history.is_none(), "{t} AT (…): a history view keeps every version already (__start_at, __end_at)");
+    readable(t, &meta)?;
     let at = when(home, &spec, scope).await?;
+    let Was { meta, deleted: kept, name: local, upto } = was(lake, t, meta, local, &at, upto).await?;
+    let kept: Option<Option<Arc<TableMeta>>> = kept.map(|d| d.map(Arc::new)); // (Some: a table set aside, and its `$deleted` kept with it)
+    readable(t, &meta)?; // (the table it replaced, when the asked time is before that)
     if let Some((v, ms)) = kept_since(&meta) {
-        let refused = match at {
-            At::Version(n) => n < v as i64,
-            At::Time(us) => us < ms as i64 * 1000,
-        };
-        let since = chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
-        ensure!(!refused, "{t} AT (…): its past is kept from version {v} ({since}) on (its retention: ALTER TABLE {t} SET (retention = '7 days') keeps more from now on)");
+        ensure!(!before(&at, v, ms), "{t} AT (…): its past is kept from version {v} ({}) on (its retention: ALTER TABLE {t} SET (retention = '7 days') keeps more from now on)", stamp(ms));
     }
     if let Some((v, ms)) = meta.made {
         // (strictly before `v`: at `v` itself the table may already be there, as after CREATE TABLE)
-        let before = match at {
-            At::Version(n) => n < v as i64,
-            At::Time(us) => us < ms as i64 * 1000,
-        };
-        let made = chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
-        ensure!(!before, "{t} AT (…): {t} was made at version {v} ({made}); it has no past before that");
+        ensure!(!before(&at, v, ms), "{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms));
     }
     let ts = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
     let user: Vec<Expr> = meta.columns().map(|(c, _)| ident(c)).collect();
     let shown = |more: Vec<Expr>| user.iter().cloned().chain(more).collect::<Vec<_>>();
     let system = || if sys { [ROW_ID, VERSION, CREATED, UPDATED].map(col).to_vec() } else { vec![] };
-    let rows = ctx.read_table(crate::query::table_view(lake, ctx, &local, &meta, true, upto, scope).await?)?;
+    let rows = match &kept {
+        None => crate::query::table_view(lake, ctx, &local, &meta, true, upto, scope).await?,
+        Some(d) => crate::query::aside_view(lake, &local, &meta, d.clone(), upto, scope).await?,
+    };
+    let rows = ctx.read_table(rows)?;
     let made = match at {
         At::Version(n) => col(VERSION).lt_eq(lit(n)),
         At::Time(us) => col(UPDATED).lt_eq(ts(us)),
     };
     let mut out = rows.filter(made)?.select(shown(system()))?;
     let deleted = crate::sys::deleted(&local);
-    let dmeta = match meta.changed {
-        true => lake.cat.meta(&table_key(&deleted)).await?,
-        false => None,
+    let dmeta = match (meta.changed, &kept) {
+        (false, _) => None,
+        (true, Some(d)) => d.clone(), // (kept aside with the table it is the changed rows of)
+        (true, None) => lake.cat.meta(&table_key(&deleted)).await?,
     };
     if let Some(dmeta) = dmeta {
-        let d = ctx.read_table(crate::query::table_view(lake, ctx, &deleted, &dmeta, true, upto, scope).await?)?;
+        let d = match kept.is_some() {
+            false => crate::query::table_view(lake, ctx, &deleted, &dmeta, true, upto, scope).await?,
+            true => crate::query::aside_view(lake, &deleted, &dmeta, None, upto, scope).await?,
+        };
+        let d = ctx.read_table(d)?;
         let old = match at {
             At::Version(n) => d.clone().filter(col("_old_version").lt_eq(lit(n)).and(col(VERSION).gt(lit(n))))?,
             At::Time(us) => {
@@ -123,6 +122,52 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     }
     Ok((named, crate::query::named(ctx, out.into_view(), &meta, false)?, attached))
 }
+
+/// Whether `meta`, `t`'s entry, is one read as it was: an append table, not a history view.
+fn readable(t: &str, meta: &TableMeta) -> Result<()> {
+    if !meta.key.is_empty() {
+        return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table keeps only each key's newest version, so only append tables are read as they were")));
+    }
+    ensure!(meta.history.is_none(), "{t} AT (…): a history view keeps every version already (__start_at, __end_at)");
+    Ok(())
+}
+
+/// The table `t` was at `at`: its entry, or, when `at` is before a CREATE OR REPLACE made it, the entry it took the place
+/// of (kept aside for its retention, as a drop keeps one: `replace::replace`), as far back as its replaces go (I2).
+struct Was {
+    meta: Arc<TableMeta>,
+    deleted: Option<Option<TableMeta>>, // (a replaced one's changed rows, kept with it; None: the live table's, read by name)
+    name: String,                       // (the name its rows in the log are under)
+    upto: Option<u64>,                  // (the newest log rows to read: a replaced one's end at the replace)
+}
+
+async fn was(lake: &Lake, t: &str, mut meta: Arc<TableMeta>, mut name: String, at: &At, mut upto: Option<u64>) -> Result<Was> {
+    let mut deleted = None;
+    while let (Some((v, ms)), Some(key)) = (meta.made, meta.in_place_of.clone()) {
+        if !before(at, v, ms) {
+            break;
+        }
+        let Some(old) = lake.cat.get::<crate::ddl::Dropped>(&key).await? else {
+            bail!("{t} AT (…): CREATE OR REPLACE made {t} anew at version {v} ({}), and the table it replaced is no longer kept (it is kept for its retention, until UNDROP takes it back)", stamp(ms));
+        };
+        name = crate::ddl::aside_name(&key).unwrap_or(&name).to_string();
+        upto = Some(upto.map_or(v, |u| u.min(v)));
+        deleted = Some(old.deleted);
+        meta = Arc::new(old.meta);
+    }
+    Ok(Was { meta, deleted, name, upto })
+}
+
+/// Whether `at` is strictly before version `v`, made at `ms`.
+fn before(at: &At, v: u64, ms: u64) -> bool {
+    match at {
+        At::Version(n) => *n < v as i64,
+        At::Time(us) => *us < ms as i64 * 1000,
+    }
+}
+
+/// A time in ms, as an error names it.
+fn stamp(ms: u64) -> String { chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default() }
 
 /// The version (and time, in ms) before which `meta`'s past is no longer whole: a purge has let
 /// old versions go (`TableMeta::past_from`). A table changed before this was kept (legacy) is whole

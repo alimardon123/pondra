@@ -268,14 +268,14 @@ pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 /// `at`: the commit the whole query reads as of, up to which `{t}$deleted` is read — a slice of a
 /// spread query may read none of the table's log itself (`upto` 0), but its files hold rows
 /// changed since.
-async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, at: Option<u64>, scope: &crate::rights::Scope) -> Result<DataFrame> {
+async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, at: Option<u64>, kept: Option<&Arc<TableMeta>>, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
     let upto = upto.or(Some(lake.visible()));
     let at = at.or(upto); // (as of one commit: a change writes both. `at.or` of the `upto` given, None,
     // read every old row while the table's own were read to `visible`: a reader whose view is behind
     // its catalog's entries lost a changed row, `harness.py attached`)
-    let dead = dead(lake, ctx, name, meta, at, scope).await?;
+    let dead = dead(lake, ctx, name, meta, at, kept, scope).await?;
     if dead.is_empty() {
         return raw(lake, ctx, name, meta, upto, scope).await;
     }
@@ -290,13 +290,18 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 }
 
 /// A changed table's old rows (`_row_id`, `_version`), sorted, from the changes after its last
-/// purge up to commit `at` (`{t}$deleted`'s files may be newer than the query's snapshot).
-async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, scope: &crate::rights::Scope) -> Result<Vec<(i64, i64)>> {
+/// purge up to commit `at` (`{t}$deleted`'s files may be newer than the query's snapshot). `kept`: the `{t}$deleted` kept with
+/// a table set aside (`aside_view`), in place of the catalog's.
+async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, kept: Option<&Arc<TableMeta>>, scope: &crate::rights::Scope) -> Result<Vec<(i64, i64)>> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
     use datafusion::arrow::array::AsArray;
     let deleted = crate::sys::deleted(name);
-    let Some(dmeta) = lake.cat.meta(&table_key(&deleted)).await? else { return Ok(vec![]) };
+    let dmeta = match kept {
+        Some(d) => Some(d.clone()),
+        None => lake.cat.meta(&table_key(&deleted)).await?,
+    };
+    let Some(dmeta) = dmeta.filter(|d| d.columns().next().is_some()) else { return Ok(vec![]) }; // (an empty one: none kept)
     let within = col(VERSION).gt(lit(meta.purged() as i64)).and(col(VERSION).lt_eq(lit(at.unwrap_or(u64::MAX >> 1) as i64)));
     let dmeta = with_sys(&dmeta);
     let files = crate::manifest::pruned(lake, &dmeta, None, &[within.clone()], &dmeta.schema()?).await?;
@@ -734,6 +739,20 @@ pub async fn table_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Ar
 
 /// `table_view` for a meta that is not the catalog's, or not one a query keeps (an ext table's, a copy made for the
 /// call): its facts are worked out for this call and not kept.
+/// A table set aside (a replaced one, `past::was`), read as `table_view` reads a live append table with its system columns:
+/// its rows in the log under `name` to `upto`, and its changed rows' old versions from `deleted`, kept with it, not the
+/// catalog's `{name}$deleted` (another table's now, or none).
+pub async fn aside_view(lake: &Lake, name: &str, meta: &Arc<TableMeta>, deleted: Option<Arc<TableMeta>>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    let facts = facts(lake, meta, true).await?;
+    let (meta, changed) = (Arc::new(crate::sys::with_sys(meta)), deleted.is_some());
+    let meta = match meta.changed == changed {
+        true => meta,
+        false => Arc::new({ let mut entry = (*meta).clone(); entry.changed = changed; entry }), // (set aside before any change made its `$deleted`)
+    };
+    let deleted = Some(deleted.unwrap_or_default()); // (none: no row of it is an old one)
+    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted }))
+}
+
 pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     let facts = match meta.key.is_empty() {
         true => Some(Arc::new(facts_once(lake, &meta, false).await?)),
@@ -752,7 +771,7 @@ async fn view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMet
         return upsert_view(lake, ctx, name, &meta, upto, scope).await; // (by event time: every source's rows grouped by key, below)
     }
     if let Some(facts) = facts {
-        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone() }));
+        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None }));
     }
     let (tail, files) = sources(lake, ctx, name, &meta, upto, scope).await?;
     let logged = tail.is_some(); // (rows in the log after its files: the mark of a table with none stays where it was, `tier::expire`)
@@ -916,6 +935,7 @@ pub struct Pruned {
     pub range: Option<crate::ranges::Range>, // a distributed query's slice by a key's range: only its rows
     pub own: std::sync::OnceLock<(datafusion::common::Statistics, Arc<std::collections::HashMap<String, crate::hot::Known>>)>, // a slice's own, worked out once (`sized`)
     pub scope: crate::rights::Scope, // whom it is planned for: the external files a scan reads are theirs to read (`ext`)
+    pub deleted: Option<Arc<TableMeta>>, // its `{t}$deleted`, when it isn't the catalog's under its name: a table set aside, kept with it (`past::was`)
 }
 
 impl std::fmt::Debug for Pruned {
@@ -946,7 +966,7 @@ impl Pruned {
             ctx.state_ref().write().config_mut().options_mut().set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false").map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         }
         let df = match meta.changed {
-            true => current(&self.lake, &ctx, &self.name, meta, upto, self.at, scope).await.map_err(e)?,
+            true => current(&self.lake, &ctx, &self.name, meta, upto, self.at, self.deleted.as_ref(), scope).await.map_err(e)?,
             false => raw(&self.lake, &ctx, &self.name, meta, upto, scope).await.map_err(e)?,
         };
         let df = match range {
@@ -991,7 +1011,7 @@ impl TableProvider for Pruned {
         // past it, kept both versions of the row: `harness.py attached`.)
         let upto = Some(self.upto.unwrap_or_else(|| self.lake.visible()));
         let mut changed = self.meta.changed;
-        if !changed && self.meta.key.is_empty() && self.meta.ext.is_none() {
+        if !changed && self.deleted.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() {
             changed = self.lake.cat.get_raw(&crate::store::table_key(&crate::sys::deleted(&self.name))).await.map_err(e)?.is_some();
         }
         let all: Vec<usize> = (0..self.facts.schema.fields().len()).collect();
