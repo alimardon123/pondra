@@ -708,7 +708,10 @@ async fn a_task_graph_through_a_leader_stop_writes_each_row_once() {
         c.start(2).await.unwrap();
         c.until("every member knows the three", Duration::from_secs(30), || async { c.known(1).await == 3 && c.known(2).await == 3 }).await.unwrap();
         c.sql(0, "CREATE TABLE flog (task VARCHAR, v BIGINT)").await.unwrap();
+        // (suspended: its own ticks fall on the clock's hours, and over many seeds the sim's clock passes one mid-graph,
+        // a second run of the graph that wrote `fload`'s row again. `EXECUTE TASK` runs the whole graph all the same)
         c.sql(0, "CREATE TASK froot SCHEDULE '1 hour' AS SELECT 1").await.unwrap();
+        c.sql(0, "ALTER TASK froot SUSPEND").await.unwrap();
         c.sql(0, "CREATE TASK fload AFTER froot AS BEGIN INSERT INTO flog VALUES ('fload', 1); RETURN 7; END").await.unwrap();
         c.sql(0, "CREATE TASK freport AFTER fload AS INSERT INTO flog VALUES ('freport', pondra.result('fload'))").await.unwrap();
         let started = c.sql(1, "EXECUTE TASK froot").await;
@@ -732,7 +735,8 @@ async fn a_task_graph_through_a_leader_stop_writes_each_row_once() {
         .unwrap();
         let lead = found.get().unwrap_or_else(|| panic!("seed {seed}: no leader found\n{}", c.met()));
         let flog = c.sql(lead, "SELECT task, v FROM flog ORDER BY task").await.unwrap();
-        assert_eq!(flog, serde_json::json!([{"task": "fload", "v": 1}, {"task": "freport", "v": 7}]), "seed {seed}: flog on member {}\n{}", lead + 1, c.met());
+        let ran = || async { c.sql(lead, "SELECT id, status FROM pondra.runs WHERE routine IN ('froot', 'fload', 'freport') ORDER BY id").await.map(|r| rows(&r).iter().map(|r| format!("{} {}", r["id"], r["status"])).collect::<Vec<_>>()) };
+        assert_eq!(flog, serde_json::json!([{"task": "fload", "v": 1}, {"task": "freport", "v": 7}]), "seed {seed}: flog on member {}, runs {:?}\n{}", lead + 1, ran().await, c.met());
         let runs = c.sql(lead, "SELECT routine, status FROM pondra.runs WHERE routine IN ('froot', 'fload', 'freport') ORDER BY routine").await.unwrap();
         let statuses = serde_json::Value::Array(rows(&runs).iter().map(|r| r["status"].clone()).collect());
         assert_eq!(statuses, serde_json::json!(["ok", "ok", "ok"]), "seed {seed}: the runs of the graph on member {}\n{}", lead + 1, c.met());
