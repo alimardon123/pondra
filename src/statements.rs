@@ -152,7 +152,7 @@ const CORE_WORDS: &[&[&str]] = &[
     &["INSTALL"], &["LOAD"], &["UNINSTALL"], &["CALL"], &["DO"], &["SET"], &["RESET"], &["SHOW"], &["DESCRIBE"], &["USE"],
     &["EXPLAIN"], &["BEGIN"], &["START"], &["COMMIT"], &["ROLLBACK"], &["END"], &["CHECKPOINT"], &["EXPORT"], &["IMPORT"],
     &["CREATE", "TABLE"], &["CREATE", "EXTERNAL"], &["CREATE", "VIEW"], &["CREATE", "MATERIALIZED"], &["CREATE", "SCHEMA"],
-    &["CREATE", "DATABASE"], &["CREATE", "MACRO"], &["CREATE", "PIPELINE"],
+    &["CREATE", "DATABASE"], &["CREATE", "MACRO"],
     &["ALTER", "TABLE"], &["ALTER", "VIEW"], &["ALTER", "MATERIALIZED"], &["ALTER", "SCHEMA"],
     &["DROP", "TABLE"], &["DROP", "VIEW"], &["DROP", "MATERIALIZED"], &["DROP", "SCHEMA"], &["DROP", "DATABASE"],
     &["DROP", "FUNCTION"], &["DROP", "PROCEDURE"], &["DROP", "TEMPORARY"],
@@ -239,6 +239,12 @@ impl Statements {
 /// (`statement::in_language`).
 pub(crate) fn claims(sql: &str) -> bool {
     crate::registry::get().find::<Statements>().is_some_and(|s| s.of(sql).is_some())
+}
+
+/// How many words the entry that takes `sql` has in `r` (0: none does), for the refusals section: a refused entry
+/// decides only with longer words (`refusals::refusal`).
+pub(crate) fn taken_in(r: &Registry, sql: &str) -> usize {
+    r.find::<Statements>().and_then(|s| s.of(sql)).map_or(0, |(s, _)| s.words.len())
 }
 
 /// `sql` as one of the section's statements, for `write::parse`: what it says (an extension's, for the leader to carry

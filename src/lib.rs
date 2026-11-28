@@ -64,6 +64,8 @@ mod walk;
 mod grouping;
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
+// The statements refused by their words, each with what to write instead: the registry's refusals section.
+mod refusals;
 pub mod extension;
 pub mod ext_names;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
@@ -330,6 +332,7 @@ mod table_record;
 pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
     static BUILT_IN: &[&dyn registry::Extension] = &[
         &settings::SETTINGS,
+        &kept::KEPT,
         #[cfg(feature = "lake")]
         &objects::CATALOG,
         #[cfg(feature = "lake")]

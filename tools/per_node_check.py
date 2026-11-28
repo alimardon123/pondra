@@ -138,7 +138,6 @@ PROCESS = {
     "vend.rs:MADE": "each bucket's URL signer, made from the process's environment's credentials (as `from_env` reads them): the same for any lake here",
     "memory_lake.rs:PROCESS": "the spill disk is the machine's: every lake in memory in this process counts its bytes on disk in one count (a lake that goes gives its bytes back in its drop)",
     "oom.rs:POINTERS": "a thread's own allocation counters (jemalloc's), found once a thread: they belong to the thread, not to a node",
-    "oom.rs:TEST_ALLOCATOR": "the unit tests' allocator, jemalloc as the node's (main.rs), so the meter has counters to read",
     "oom.rs:TRACER": "DataFusion's one join-set tracer for the process, set once: it reads the task-local of whichever request spawns",
     "sso.rs:KEYS": "each identity provider's published keys, by its issuer's url: public, and the same for any node here",
     "sso.rs:FETCHING": "one fetch at a time of an issuer's keys, by its url: the same for any node here",
@@ -197,11 +196,11 @@ STD_CLOCK = re.compile(r"\bstd::time::(?:Instant|SystemTime)\b|\bstd::time::\{[^
 
 
 def tests_cut(text):
-    """The source with each `#[cfg(test)]` item blanked (lines kept, so line numbers hold)."""
+    """The source with each `#[cfg(test)]` (or `#[cfg(all(test, …))]`) item blanked (lines kept, so line numbers hold)."""
     lines = text.split("\n")
     out, i = [], 0
     while i < len(lines):
-        if lines[i].strip() == "#[cfg(test)]":
+        if lines[i].strip() == "#[cfg(test)]" or lines[i].strip().startswith("#[cfg(all(test, "):
             depth, seen, j = 0, False, i
             while j < len(lines):
                 depth += lines[j].count("{") - lines[j].count("}")
