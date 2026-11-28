@@ -450,8 +450,9 @@ SELECT name, follows, kind FROM pondra.flows WHERE name = 'sold_by_item';
 engine's built-in functions, `engine` for Pondra's own, `spark`, `postgres`, `match_recognize` or `ai`.
 Where two parts name one function, the later one's is the function, as `source` says. Your own
 functions are in [`pondra.routines`](#routines-and-tasks). It lists the names refused where they
-are called too, each with what it says in `refused` (null for the rest), and its `kind` null:
-other databases' (`PARSE_JSON`, `MONTHS_BETWEEN`) and the ones kept free for 1.1 (`ai_agent`).
+are called too, each with what it says in `refused` and its SQLSTATE in `code` (both null for the
+rest), and its `kind` null: other databases' (`PARSE_JSON`, `MONTHS_BETWEEN`) and the ones kept free
+for 1.1 (`ai_agent`).
 
 ```sql
 SELECT name, kind FROM pondra.functions WHERE source = 'postgres' ORDER BY name;
@@ -473,6 +474,7 @@ that aren't entries yet (`SELECT`, `INSERT`, `CREATE TABLE`) aren't listed.
 | `right` | what the caller must be: `admin`, or `what it names` (the rights on the objects it names) |
 | `needs` | what a form must offer to run it (`listening`: a node started with `pondra serve`); a form without it refuses the statement by name |
 | `refused` | for a refused one, what it says: the statement to write instead. Null for the rest |
+| `example` | for a refused one whose message reads the statement, the statement that `refused` is said of (`PRAGMA table_info('orders')`) |
 | `code` | a refused one's SQLSTATE (`0A000`) |
 
 ```sql

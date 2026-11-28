@@ -226,10 +226,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
 };
 
 /// `pondra.functions`' columns: a function's name, whether it is a `scalar`, `aggregate`, `window` or `table` function,
-/// and the set that gives it, its `source` (`datafusion` for DataFusion's own, else its extension's: `engine`, `spark`, `postgres`…).
+/// and the set that gives it, its `source` (`datafusion` for DataFusion's own, else its extension's: `engine`, `spark`, `postgres`…);
+/// a name refused where it is called has what it says in `refused` and its SQLSTATE in `code`.
 const FUNCTION_COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::Text;
-    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text)]
+    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text), ("code", Text)]
 };
 
 /// One row per function a session has, made as `session` makes one: DataFusion's, then each set in turn, a name the
@@ -260,10 +261,10 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
             }
         }
     }
-    let mut rows: Vec<serde_json::Value> = set.iter().map(|((name, kind), (set, _))| serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null})).collect();
+    let mut rows: Vec<serde_json::Value> = set.iter().map(|((name, kind), (set, _))| serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null, "code": null})).collect();
     // (and the names refused where they are called, with what each says: none is a function, a test checks)
     let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.names()).filter(|n| n.kind == crate::refusals::Named::Function);
-    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said()})));
+    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code})));
     rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     rows
 }
@@ -738,7 +739,7 @@ mod tests {
         assert!(functions.iter().any(|n| n.name == "parse_json") && functions.iter().any(|n| n.name == "ai_agent"));
         for n in functions {
             let listed: Vec<_> = rows.iter().filter(|r| r["name"] == n.name).collect();
-            assert!(listed.len() == 1 && listed[0]["refused"] == n.said(), "{}: {listed:?}", n.name);
+            assert!(listed.len() == 1 && listed[0]["refused"] == n.said() && listed[0]["code"] == n.code, "{}: {listed:?}", n.name);
         }
         let parse_json = rows.iter().find(|r| r["name"] == "parse_json").expect("parse_json");
         assert_eq!(parse_json["refused"], "PARSE_JSON is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')");
