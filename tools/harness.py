@@ -18227,6 +18227,27 @@ def objects():
         renamed_ok and undrop[0] == 200 and undone == [{"a": 10}, {"a": 20}, {"a": 30}] and renamed == [{"a": 5}]
     checks["a CREATE OR REPLACE TABLE sent again with its job answers duplicate, its rows once"] = \
         first[0] == 200 and again[0] == 200 and isinstance(again[2], dict) and again[2].get("duplicate") is True and job_rows == [{"n": 3}]
+    # The past goes on across a replace (I2, `past::was`): AT before it reads the old rows, an UPDATE's old version too; after
+    # it, the new table. A clone's past starts at the clone. Once the old table is UNDROPped, AT before the replace says why
+    # it can't be read.
+    q("CREATE TABLE rh (a BIGINT)")
+    q("INSERT INTO rh VALUES (1), (2)")
+    v1 = q("SELECT max(_version) AS v FROM rh")[0]["v"]
+    q("INSERT INTO rh VALUES (3)")
+    v2 = q("SELECT max(_version) AS v FROM rh")[0]["v"]
+    q("UPDATE rh SET a = 30 WHERE a = 3")
+    http("CREATE OR REPLACE TABLE rh AS SELECT 7 AS a, 8 AS b")
+    past = [read(f"SELECT a FROM rh AT (VERSION => {v}) ORDER BY a") for v in (v1, v2)]
+    now = read("SELECT a, b FROM rh")
+    http("CREATE TABLE rh_c CLONE rh")
+    clone_past = read(f"SELECT a FROM rh_c AT (VERSION => {v1})")
+    http("ALTER TABLE rh RENAME TO rh_now")
+    http("UNDROP TABLE rh")
+    gone_past = read(f"SELECT a FROM rh_now AT (VERSION => {v1})")
+    info["replace_past"] = {"v": [v1, v2], "past": past, "now": now, "clone": clone_past, "gone": gone_past}
+    checks["a replaced table's past goes on: AT before the replace reads the old rows (an UPDATE's old version too), the new ones after; a clone's starts at the clone; once the old table is UNDROPped, AT before says it is no longer kept"] = \
+        past == [[{"a": 1}, {"a": 2}], [{"a": 1}, {"a": 2}, {"a": 3}]] and now == [{"a": 7, "b": 8}] and str(clone_past).startswith("ERR") \
+        and "no longer kept" in str(gone_past)
     # A published table replaced (`replace::replace`, `write::create_table`): the new table takes the old one's folder, so Delta and
     # Iceberg readers find its copies where they were (no `pubr__2`), the same Delta log and Iceberg metadata go on, and the new
     # rows are read from both. Then the old table is UNDROPped beside the new one in that folder: publishing it there is refused.

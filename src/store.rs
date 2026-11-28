@@ -943,6 +943,11 @@ pub struct TableMeta {
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_by: Option<String>,
+    /// The entry this table took the place of (CREATE OR REPLACE), kept aside for its retention (`dt/{name}/{at}`, as a
+    /// drop keeps one): `t AT (…)` before `made` reads it (I2, `past::table`). None: made anew, or the one it replaced
+    /// wasn't kept (a retention of 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_place_of: Option<String>,
     /// A clone's (`CREATE TABLE c CLONE t`, ADR-043): the folders of other tables whose files it
     /// lists too. Files there go only by the orphan sweep, which counts every table listing them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
