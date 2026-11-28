@@ -242,12 +242,18 @@ pub fn published(f: &crate::data_file::DataFile) -> Result<()> {
 
 /// `files` by their formats, in the order each format is first met (one group for a table whose files share one).
 pub fn by_format<'a>(files: impl IntoIterator<Item = &'a crate::data_file::DataFile>) -> Result<Vec<(&'static dyn TableFileFormat, Vec<&'a crate::data_file::DataFile>)>> {
-    let mut out: Vec<(&'static dyn TableFileFormat, Vec<&crate::data_file::DataFile>)> = vec![];
-    for f in files {
-        let format = of(f)?;
+    grouped(files, |f| of(f))
+}
+
+/// `items` by the format `format_of` gives each, in the order each format is first met: the one grouping of every scan of
+/// a table's files, entries or planned ones.
+pub fn grouped<T, E>(items: impl IntoIterator<Item = T>, format_of: impl Fn(&T) -> std::result::Result<&'static dyn TableFileFormat, E>) -> std::result::Result<Vec<(&'static dyn TableFileFormat, Vec<T>)>, E> {
+    let mut out: Vec<(&'static dyn TableFileFormat, Vec<T>)> = vec![];
+    for item in items {
+        let format = format_of(&item)?;
         match out.iter_mut().find(|(g, _)| g.name() == format.name()) {
-            Some((_, group)) => group.push(f),
-            None => out.push((format, vec![f])),
+            Some((_, group)) => group.push(item),
+            None => out.push((format, vec![item])),
         }
     }
     Ok(out)
@@ -366,6 +372,12 @@ mod tests {
         for given in [None, Some(schema.clone())] {
             assert_eq!(read(&ctx, f, paths.clone(), given).await.unwrap().count().await.unwrap(), 20);
         }
+        // (the listing takes the session's settings when it scans: its files split by target_partitions, their stats kept)
+        let two = datafusion::prelude::SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(2).with_collect_statistics(true));
+        let plan = read(&two, f, paths.clone(), Some(schema.clone())).await.unwrap().create_physical_plan().await.unwrap();
+        assert_eq!(datafusion::physical_plan::ExecutionPlanProperties::output_partitioning(&plan).partition_count(), 2);
+        let stats = datafusion::physical_plan::StatisticsContext::new().compute(plan.as_ref(), &datafusion::physical_plan::StatisticsArgs::new()).unwrap();
+        assert_eq!(stats.num_rows, datafusion::common::stats::Precision::Exact(20));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

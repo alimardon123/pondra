@@ -480,13 +480,7 @@ impl TableProvider for Files {
             return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(projected)));
         }
         // (a table whose files are in more than one format: one scan of each format's, side by side)
-        let mut by_format: Vec<(&'static dyn crate::file_formats::TableFileFormat, Vec<File>)> = vec![];
-        for f in files {
-            match by_format.iter_mut().find(|(g, _)| g.name() == f.format.name()) {
-                Some((_, group)) => group.push(f),
-                None => by_format.push((f.format, vec![f])),
-            }
-        }
+        let by_format = crate::file_formats::grouped(files, |f| Ok::<_, datafusion::error::DataFusionError>(f.format))?;
         let mut plans = vec![];
         for (format, files) in by_format {
             plans.push(self.plan(state, format, files, &schema, projection, limit).await?);
