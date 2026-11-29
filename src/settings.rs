@@ -378,7 +378,7 @@ pub static SETTINGS: crate::registry::BuiltIn = crate::registry::BuiltIn {
     requires: &[],
     register: |r| {
         r.section_mut::<Settings>().add(CORE);
-        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "settings", columns: COLUMNS, rows });
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "settings", columns: COLUMNS, rows: crate::lists::Rows::Built(rows) });
     },
 };
 

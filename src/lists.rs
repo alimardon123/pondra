@@ -3,7 +3,7 @@
 //! each one a table the same way. A docs page is made from the same rows (`rows`), so a list and its page can't disagree,
 //! and no list is written by hand.
 use crate::registry::{Registry, Section};
-use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
+use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use serde_json::Value;
 use std::sync::Arc;
@@ -15,14 +15,24 @@ pub enum Cell {
     Text,
     /// true or false, anything else NULL.
     Flag,
+    /// A number (a double), anything else NULL.
+    Number,
 }
 
-/// One list: `pondra.<name>`, its columns in order, and its rows, each a JSON object of those columns, read from the
-/// registry the list is in.
+/// Where a list's rows come from.
+pub enum Rows {
+    /// The build's: read from the registry the list is in, the same on every node (functions, settings, statements).
+    Built(fn(&Registry) -> Vec<Value>),
+    /// The node's now: read from the lake a query runs on, each time a query names the list (`pondra.metrics`). The lake
+    /// comes as `Any`, since this floor names no lake: the function knows its type.
+    Now(fn(&dyn std::any::Any) -> Vec<Value>),
+}
+
+/// One list: `pondra.<name>`, its columns in order, and its rows, each a JSON object of those columns.
 pub struct List {
     pub name: &'static str,
     pub columns: &'static [(&'static str, Cell)],
-    pub rows: fn(&Registry) -> Vec<Value>,
+    pub rows: Rows,
 }
 
 /// The registry's lists section: every `pondra.*` list a section gives, each name once.
@@ -56,31 +66,43 @@ pub fn mentioned(sql: &str) -> Vec<&'static List> {
     all().iter().filter(|l| s.contains(&format!("pondra.{}", l.name))).collect()
 }
 
-/// A list's rows now, as a docs page reads them.
+/// A list's rows now, as a docs page reads them: a node's list has none without its lake.
 pub fn rows(list: &List) -> Vec<Value> {
-    (list.rows)(crate::registry::get())
+    match list.rows {
+        Rows::Built(rows) => rows(crate::registry::get()),
+        Rows::Now(_) => vec![],
+    }
+}
+
+/// A list's rows as a query on `lake` reads them.
+pub fn rows_on(list: &List, lake: &dyn std::any::Any) -> Vec<Value> {
+    match list.rows {
+        Rows::Built(rows) => rows(crate::registry::get()),
+        Rows::Now(rows) => rows(lake),
+    }
 }
 
 /// These rows as a batch of the list's columns, typed as it says: a list with no rows keeps its columns.
 pub fn batch(list: &List, rows: &[Value]) -> datafusion::error::Result<RecordBatch> {
-    let fields: Vec<Field> = list.columns.iter().map(|&(name, cell)| Field::new(name, match cell { Cell::Text => DataType::Utf8, Cell::Flag => DataType::Boolean }, true)).collect();
+    let fields: Vec<Field> = list.columns.iter().map(|&(name, cell)| Field::new(name, match cell { Cell::Text => DataType::Utf8, Cell::Flag => DataType::Boolean, Cell::Number => DataType::Float64 }, true)).collect();
     let columns: Vec<ArrayRef> = list
         .columns
         .iter()
         .map(|&(name, cell)| match cell {
             Cell::Text => Arc::new(rows.iter().map(|r| text(&r[name])).collect::<StringArray>()) as ArrayRef,
             Cell::Flag => Arc::new(rows.iter().map(|r| r[name].as_bool()).collect::<BooleanArray>()) as ArrayRef,
+            Cell::Number => Arc::new(rows.iter().map(|r| r[name].as_f64()).collect::<Float64Array>()) as ArrayRef,
         })
         .collect();
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// The lists `sql` names, as tables of the `pondra` schema.
-pub fn tables(sql: &str) -> datafusion::error::Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
+/// The lists `sql` names, as tables of the `pondra` schema, as a query on `lake` reads them.
+pub fn tables(sql: &str, lake: &dyn std::any::Any) -> datafusion::error::Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
     mentioned(sql)
         .into_iter()
         .map(|l| {
-            let b = batch(l, &rows(l))?;
+            let b = batch(l, &rows_on(l, lake))?;
             Ok((l.name, Arc::new(datafusion::datasource::MemTable::try_new(b.schema(), vec![vec![b]])?) as Arc<dyn datafusion::catalog::TableProvider>))
         })
         .collect()
@@ -111,9 +133,10 @@ mod tests {
     /// A list's rows become its columns, typed: lists joined, null as NULL.
     #[test]
     fn a_list_is_its_columns() {
-        let r = Registry::build(&[&BuiltIn { name: "words", requires: &[], register: |r| r.section_mut::<Lists>().add(List { name: "words", columns: COLUMNS, rows: words }) }]);
+        let r = Registry::build(&[&BuiltIn { name: "words", requires: &[], register: |r| r.section_mut::<Lists>().add(List { name: "words", columns: COLUMNS, rows: Rows::Built(words) }) }]);
         let list = &r.section::<Lists>().all()[0];
-        let b = batch(list, &(list.rows)(&r)).unwrap();
+        let Rows::Built(rows) = list.rows else { panic!("the build's") };
+        let b = batch(list, &rows(&r)).unwrap();
         assert_eq!(b.schema().fields().iter().map(|f| (f.name().as_str(), f.data_type().clone())).collect::<Vec<_>>(), [("name", DataType::Utf8), ("also", DataType::Utf8), ("on", DataType::Boolean)]);
         let also = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!((also.value(0), also.value(1), also.is_null(2)), ("a, b", "", true));
@@ -125,7 +148,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "two lists are named pondra.words")]
     fn a_name_is_one_lists() {
-        let add = |r: &mut Registry| r.section_mut::<Lists>().add(List { name: "words", columns: COLUMNS, rows: words });
+        let add = |r: &mut Registry| r.section_mut::<Lists>().add(List { name: "words", columns: COLUMNS, rows: Rows::Built(words) });
         Registry::build(&[&BuiltIn { name: "a", requires: &[], register: add }, &BuiltIn { name: "b", requires: &[], register: add }]);
     }
 

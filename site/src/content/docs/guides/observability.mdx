@@ -188,6 +188,8 @@ spent in queries, the queries it spread across the nodes, the files a query read
 by their ranges, and the requests it made to the bucket. `pondra_object_requests_total` is split by
 `op` (`write`, `list`, `delete`, `read`): what a bucket bills and rate-limits. With tokens on, a read
 token is needed to read `/metrics`. [Deploy](/pondra/guides/deploy/) shows a Prometheus scrape of a cluster.
+The same metrics are rows of [`pondra.metrics`](/pondra/sql/system-tables/#metrics), for a client or a form that
+reads by SQL.
 
 ## The state of a node: GET /stats
 

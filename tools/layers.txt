@@ -182,6 +182,7 @@ set engine
 set_all engine
 skew engine
 spill engine
+node_metrics engine
 spmd engine
 statement engine
 statements engine
@@ -229,6 +230,7 @@ kafka_wire extensions:kafka
 flight extensions:flight
 live extensions:http
 server extensions:http
+prometheus extensions:http
 matcher extensions:match_recognize
 matches extensions:match_recognize
 pattern extensions:match_recognize

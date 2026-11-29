@@ -179,8 +179,8 @@ pub static CATALOG: crate::registry::BuiltIn = crate::registry::BuiltIn {
             prefixes.add(p);
         }
         r.section_mut::<crate::records::Rights>().add(RIGHTS);
-        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "kinds", columns: COLUMNS, rows });
-        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "prefixes", columns: crate::records::COLUMNS, rows: crate::records::rows });
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "kinds", columns: COLUMNS, rows: crate::lists::Rows::Built(rows) });
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "prefixes", columns: crate::records::COLUMNS, rows: crate::lists::Rows::Built(crate::records::rows) });
     },
 };
 

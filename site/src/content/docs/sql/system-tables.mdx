@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements and pondra.settings tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -500,6 +500,26 @@ says what each one does.
 
 ```sql
 SELECT variable, type, default_value FROM pondra.settings WHERE name LIKE 'memory%';
+```
+
+## Metrics
+
+`pondra.metrics` reads the node's metrics as they are now, one row a sample: the same metrics
+[`GET /metrics`](/pondra/guides/observability/#counters-for-prometheus-get-metrics) says in Prometheus' text, so a
+Postgres, Flight or MCP client, and a node in a program's process, in memory or in a page, reads them by SQL. What
+only a served node has (its role, the cluster, its leader's commits, jemalloc's count, the tables' totals) is in
+`/metrics` alone.
+
+| Column | Meaning |
+|---|---|
+| `name` | the metric's name without `pondra_`: `object_requests_total` |
+| `kind` | `counter` (only grows from the node's start) or `gauge` (a level now) |
+| `labels` | a sample's labels as `name=value`, joined with `, ` (`op=write`; `bucket=…, lake=…`); null for none |
+| `value` | the sample's value, a double |
+| `help` | what it counts |
+
+```sql
+SELECT labels, value FROM pondra.metrics WHERE name = 'object_requests_total' ORDER BY labels;
 ```
 
 <Aside type="caution">

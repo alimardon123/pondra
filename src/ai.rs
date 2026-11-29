@@ -42,7 +42,16 @@ pub static AI: crate::registry::BuiltIn = crate::registry::BuiltIn {
             ctx
         });
         r.section_mut::<Settings>().add(SETTINGS);
+        r.section_mut::<crate::node_metrics::Entries>().add(&REQUESTS);
     },
+};
+
+/// Its requests to the endpoint, a metric of the node's (`node_metrics`): the process's counts, as the endpoint is.
+static REQUESTS: crate::node_metrics::Metric = crate::node_metrics::Metric {
+    name: "ai_requests_total",
+    kind: crate::node_metrics::Kind::Counter,
+    help: "requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again",
+    read: |_| [("answered", &CALLS), ("failed", &FAILED), ("retried", &RETRIED)].into_iter().map(|(r, c)| (vec![("result", r.to_string())], c.load(Relaxed) as f64)).collect(),
 };
 
 /// The endpoint the AI functions call, and how (the registry's settings section, `settings.rs`).

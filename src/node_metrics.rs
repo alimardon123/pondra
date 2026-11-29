@@ -1,0 +1,219 @@
+//! A node's metrics as entries (O3, design §6): each one's name, kind, what it is and how to read its samples from the
+//! lake a node runs, in the registry's metrics section. `GET /metrics` (`prometheus::render`) and `pondra.metrics` both
+//! walk the section, so nothing lists a metric twice, and every form reads its own node's by SQL. An extension adds its
+//! own (the `ai` extension's requests, the hosts' bucket turns). What only a served node has (its role, the cluster, its
+//! leader's commits, jemalloc's count and the tables' lines) stays the door's.
+use crate::metrics::{RUNNING, WAITING};
+use crate::registry::{Registry, Section};
+use crate::store::Lake;
+use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Prometheus' two kinds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Counter,
+    Gauge,
+}
+
+impl Kind {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Counter => "counter",
+            Kind::Gauge => "gauge",
+        }
+    }
+}
+
+/// One sample: its labels, each a name and its value, and its value.
+pub type Sample = (Vec<(&'static str, String)>, f64);
+
+/// One metric, `pondra_<name>` in Prometheus' text.
+pub struct Metric {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub help: &'static str,
+    /// Its samples now, from the lake's node.
+    pub read: fn(&Lake) -> Vec<Sample>,
+}
+
+/// The registry's metrics section: every metric a node says, each name once, in the order the extensions added them.
+#[derive(Default)]
+pub struct Entries(Vec<&'static Metric>);
+
+impl Section for Entries {
+    const NAME: &'static str = "metrics";
+
+    fn check(&self, _: &Registry) -> Result<(), String> {
+        match self.0.iter().enumerate().find(|(i, m)| self.0[..*i].iter().any(|n| n.name == m.name)) {
+            Some((_, m)) => Err(format!("the metric {} is added twice", m.name)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Entries {
+    pub fn add(&mut self, metric: &'static Metric) {
+        self.0.push(metric);
+    }
+
+    pub fn all(&self) -> &[&'static Metric] {
+        &self.0
+    }
+}
+
+/// One unlabelled sample.
+fn one(v: f64) -> Vec<Sample> {
+    vec![(vec![], v)]
+}
+
+fn get(c: &AtomicU64) -> f64 {
+    c.load(Relaxed) as f64
+}
+
+/// A sample for each value of one label.
+fn by<K: Into<String>>(label: &'static str, them: impl IntoIterator<Item = (K, f64)>) -> Vec<Sample> {
+    them.into_iter().map(|(k, v)| (vec![(label, k.into())], v)).collect()
+}
+
+const fn counter(name: &'static str, help: &'static str, read: fn(&Lake) -> Vec<Sample>) -> Metric {
+    Metric { name, kind: Kind::Counter, help, read }
+}
+
+const fn gauge(name: &'static str, help: &'static str, read: fn(&Lake) -> Vec<Sample>) -> Metric {
+    Metric { name, kind: Kind::Gauge, help, read }
+}
+
+/// The core's metrics: the node's counters (`metrics::Metrics`), its queries' turns, its memory, hot columns and caches.
+static CORE: &[Metric] = &[
+    gauge("visible_segment", "newest log segment readable here", |l| one(l.visible() as f64)),
+    counter("rows_in_total", "rows taken into the log here", |l| one(get(&l.node.metrics.rows_in))),
+    counter("queries_total", "SQL queries run here", |l| one(get(&l.node.metrics.queries))),
+    counter("query_errors_total", "SQL queries that failed", |l| one(get(&l.node.metrics.query_errors))),
+    gauge("queries_running", "SQL queries running here now, each on one of PONDRA_QUERIES' turns", |_| one(get(&RUNNING))),
+    gauge("queries_waiting", "SQL queries waiting here for a turn", |_| one(get(&WAITING))),
+    counter("query_seconds_total", "time spent in SQL queries", |l| one(get(&l.node.metrics.query_us) / 1e6)),
+    counter("spread_queries_total", "queries run across the cluster from here", |l| one(get(&l.node.metrics.spread))),
+    counter("shuffled_queries_total", "…of them with a shuffle", |l| one(get(&l.node.metrics.shuffled))),
+    counter("ranged_queries_total", "…of them with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
+    counter("files_scanned_total", "Parquet files queries read", |l| one(get(&l.node.metrics.files_scanned))),
+    counter("catalog_records_total", "catalog records this node read and wrote", |l| {
+        let m = &l.node.metrics;
+        by("op", [("read", get(&m.catalog_reads)), ("write", get(&m.catalog_writes))])
+    }),
+    counter("files_skipped_total", "Parquet files queries skipped by min/max, unopened", |l| one(get(&l.node.metrics.files_skipped))),
+    counter(
+        "object_requests_total",
+        "requests this node made of its bucket, past the SSD tier: writes (a multipart upload's start, parts and end each one), lists, deletes and reads, as a bucket bills and rate-limits them",
+        |l| {
+            let m = &l.node.metrics;
+            by("op", [("write", get(&m.object_writes)), ("list", get(&m.object_lists)), ("delete", get(&m.object_deletes)), ("read", get(&m.object_reads))])
+        },
+    ),
+    counter("background_failures_total", "background jobs (tiering, publishing, emission, tasks, checkpoints) that failed; a rising count is a stall to look at", |l| {
+        by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
+    }),
+    counter("shuffle_spilled_bytes_total", "shuffle rows written to this node's disk", |l| one(get(&l.node.metrics.spilled))),
+    gauge("shuffle_disk_bytes", "shuffle buckets on this node's disk now", |l| one(crate::spill::held_by(&l.node) as f64)),
+    gauge("shuffle_skew", "worst bucket vs the average one in a shuffle here (1 = even)", |l| one(get(&l.node.metrics.skew) / 100.0)),
+    counter("skew_splits_total", "hot partitions of shuffled joins shared out over the nodes", |l| one(get(&l.node.metrics.skew_splits))),
+    counter("shuffle_received_bytes_total", "shuffle bytes this node's steps read", |l| one(get(&l.node.metrics.received))),
+    counter("wire_bytes_total", "bytes other nodes sent this node, compressed as sent", |l| one(get(&l.node.metrics.wire))),
+    counter("shuffle_wait_seconds_total", "time this node's steps waited for other nodes' buckets", |l| one(get(&l.node.metrics.wait_us) / 1e6)),
+    counter(
+        "queries_stopped_for_memory_total",
+        "queries stopped (answered 53200) because the node was nearly out of memory (PONDRA_MEMORY_MAX_GB); a first try stopped and run again frugally is not counted, one that can't be run again is",
+        |l| one(get(&l.node.metrics.stopped_for_memory)),
+    ),
+    counter(
+        "readings_past_a_day_total",
+        "statements still reading a day after they began, whose files expiry no longer keeps: a session kept by mistake, or a query a day long",
+        |l| one(get(&l.node.metrics.readings_past_a_day)),
+    ),
+    gauge("memory_limit_bytes", "query memory limit (spills beyond it)", |l| one(l.memory().1 as f64)),
+    gauge("memory_reserved_bytes", "query memory in use", |l| one(l.memory().0 as f64)),
+    gauge("hot_bytes", "decoded columns kept in memory (hot.rs)", |l| one(l.hot().usage().0 as f64)),
+    gauge("hot_limit_bytes", "the most the hot columns may hold (PONDRA_HOT_GB)", |l| one(l.hot().usage().1 as f64)),
+    gauge("hot_loading_files", "files whose columns are being decoded into memory, or wait to be", |l| one(l.hot().usage().2 as f64)),
+    counter("hot_batches_skipped_total", "batches of hot columns scans skipped by their ranges", |l| one(get(&l.node.metrics.hot_skipped))),
+    counter(
+        "files_planned_from_footers_total",
+        "table files a plan read the footer of: ones written before their catalog entries kept their columns' sizes (others are planned from their entries)",
+        |l| one(get(&l.node.metrics.footers_planned)),
+    ),
+    // (one line a cache the node's line counts, by its name: `Ledger::charge`)
+    gauge(
+        "cache_bytes",
+        "what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index",
+        |l| by("cache", l.cached_bytes().into_iter().map(|(c, b)| (c, b as f64))),
+    ),
+    gauge("resident_bytes", "resident memory of the process", |l| one(l.node.machine.resident().unwrap_or(0) as f64)),
+];
+
+/// Adds the core's metrics, and `pondra.metrics` over the section (the engine's register).
+pub fn register(r: &mut Registry) {
+    for m in CORE {
+        r.section_mut::<Entries>().add(m);
+    }
+    r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "metrics", columns: COLUMNS, rows: crate::lists::Rows::Now(rows) });
+}
+
+/// `pondra.metrics`' columns: a metric's name (without `pondra_`), its kind, a sample's labels (`op=write`; null for
+/// none), its value and what it is.
+const COLUMNS: &[(&str, crate::lists::Cell)] = {
+    use crate::lists::Cell::{Number, Text};
+    &[("name", Text), ("kind", Text), ("labels", Text), ("value", Number), ("help", Text)]
+};
+
+/// Every metric's samples now on `lake`, one row each.
+fn rows(lake: &dyn std::any::Any) -> Vec<Value> {
+    let Some(lake) = lake.downcast_ref::<Lake>() else { return vec![] };
+    let mut out = vec![];
+    for m in crate::registry::get().section::<Entries>().all() {
+        for (labels, value) in (m.read)(lake) {
+            let labels: Value = match labels.is_empty() {
+                true => Value::Null,
+                false => labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ").into(),
+            };
+            out.push(serde_json::json!({"name": m.name, "kind": m.kind.word(), "labels": labels, "value": value, "help": m.help}));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn lake() -> std::sync::Arc<Lake> {
+        Lake::open(&format!("memory://metrics-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory")
+    }
+
+    /// `pondra.metrics` reads the node's own counters as they are now, one row a sample, labels as `name=value`.
+    #[tokio::test]
+    async fn the_list_reads_the_nodes_counters_now() {
+        let lake = lake().await;
+        crate::metrics::add(&lake.node.metrics.object_writes, 7);
+        let list = crate::lists::all().iter().find(|l| l.name == "metrics").expect("pondra.metrics");
+        let rows = crate::lists::rows_on(list, lake.as_ref());
+        let row = |name: &str, labels: Value| rows.iter().find(|r| r["name"] == name && r["labels"] == labels).unwrap_or_else(|| panic!("{name} {labels}")).clone();
+        let writes = row("object_requests_total", "op=write".into());
+        assert!(writes["value"].as_f64().is_some_and(|v| v >= 7.0) && writes["kind"] == "counter", "{writes}");
+        assert_eq!(row("queries_running", Value::Null)["kind"], "gauge");
+        assert!(rows.iter().any(|r| r["name"] == "ai_requests_total" && r["labels"] == "result=answered"), "an extension's metric is listed too");
+        let b = crate::lists::batch(list, &rows).expect("its columns");
+        assert_eq!(b.schema().field(3).data_type(), &datafusion::arrow::datatypes::DataType::Float64);
+        assert!(crate::lists::rows(list).is_empty(), "a docs page has no node's lake to read");
+    }
+
+    /// A metric's name is one metric's.
+    #[test]
+    fn a_metric_is_added_once() {
+        static TWICE: Metric = counter("rows_in_total", "again", |_| one(0.0));
+        let mut e = Entries::default();
+        CORE.iter().for_each(|m| e.add(m));
+        assert!(e.check(crate::registry::get()).is_ok());
+        e.add(&TWICE);
+        assert_eq!(e.check(crate::registry::get()), Err("the metric rows_in_total is added twice".to_string()));
+    }
+}
