@@ -123,6 +123,26 @@ async fn writers_whose_clocks_are_ahead_never_take_a_live_leaders_lake() {
     }
 }
 
+/// A delete made by a process with no node of its own (`pondra serve <folder>`'s DROP DATABASE … PURGE, and its sweep of
+/// dropped databases), on a machine whose clock is a minute ahead of the bucket's, never deletes a lake a live leader
+/// holds. On its own clock the leader's alive mark looked a minute old, past its 30 s lease, and every object of the led
+/// lake was deleted under it. It judges the mark on the bucket's time, read for it (`terms::age`; 11-29 audit H2).
+#[tokio::test(start_paused = true)]
+async fn a_delete_on_a_machine_ahead_of_the_bucket_never_takes_a_live_leaders_lake() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.bucket().behind(60_000);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        let deleted = crate::ddl::delete_lake(&c.dir(0), None).await;
+        let why = format!("{:#}", deleted.expect_err("a led lake is never deleted"));
+        assert!(why.contains("another process leads the lake"), "seed {seed}: {why}\n{}", c.met());
+        assert_eq!(c.role(0).await.as_deref(), Some("leader"), "seed {seed}: it still leads\n{}", c.met());
+        assert_eq!(count(&c, 0, "t").await, Some(1), "seed {seed}: its rows are there\n{}", c.met());
+    }
+}
+
 /// A follower that never heard its leader (it may be outside the cluster's network) never deposes a live one: with the
 /// leader frozen before the follower's first beat, it takes over only once the leader's alive mark is stale (30 s).
 #[tokio::test(start_paused = true)]

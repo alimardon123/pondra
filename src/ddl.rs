@@ -789,7 +789,10 @@ pub fn full(dir: &str) -> Result<String> {
 }
 
 /// Refused while a process leads the lake at `dir` (reached as `reaches` say, the asking node's: `store::open_store`):
-/// what deletes it, or marks it dropped, stops that process first.
+/// what deletes it, or marks it dropped, stops that process first. Its leader's mark is judged on that lake's bucket's
+/// clock, read for it (`terms::age` with no node), never on this machine's alone: a minute ahead, a live leader's mark
+/// looked a minute old and its lake was deleted under it (11-29 audit H2). Nor on the asking node's reading of its own
+/// lake's bucket, which this other lake's may not share, and which is left as it is (audit M2).
 pub async fn unled(dir: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<()> {
     let store = crate::store::open_store(dir, reaches)?.1;
     if let crate::terms::Holder::Led(t) | crate::terms::Holder::Recording(t) = crate::terms::holder(&store, None).await? {
