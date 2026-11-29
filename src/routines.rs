@@ -858,7 +858,7 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
         let (tag, warning) = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await?; // (on the heap: procedures call procedures deep)
-        warning.iter().for_each(|w| heard(&format!("WARNING: {w}")));
+        warning.iter().for_each(|w| heard(crate::answer::Notice::warning(w.clone())));
         return Ok(Answer::done(j!({"transaction": tag.to_lowercase()})));
     }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
@@ -1074,7 +1074,7 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
     let mut last = None;
     for (i, (step, notice)) in steps.iter().enumerate() {
         if let Some(n) = notice {
-            heard(n);
+            heard(crate::answer::Notice::notice(n.as_str()));
         }
         last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")))).await?);
     }
@@ -1281,20 +1281,32 @@ pub fn exact(col: &dyn datafusion::arrow::array::Array, i: usize) -> Result<Stri
 }
 
 tokio::task_local! {
-    /// What the procedures a request calls print, for its caller (`with_notices`).
-    static NOTICES: Arc<Mutex<Vec<String>>>;
+    /// Where the notices a request's statements say are heard, for its caller (`with_notices`).
+    static NOTICES: Ear;
 }
 
-/// A notice for the request being answered (what a procedure or a file run printed).
-pub fn heard(n: &str) { let _ = NOTICES.try_with(|all| all.lock().unwrap().push(n.to_string())); }
+/// What a request's statements have said so far (`answer::Notice`), in order: a door takes them when it writes its answer's
+/// headers (`take`), and those said later go on to the run log of the procedure that said them.
+#[derive(Clone, Default)]
+pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>);
 
-/// Run `f`, and collect the notices its procedures send (what they print): the Postgres port sends
-/// them as NOTICE, HTTP as the `x-pondra-notices` header, MCP with the tool's answer.
-pub async fn with_notices<F: std::future::Future>(f: F) -> (F::Output, Vec<String>) {
-    let heard = Arc::new(Mutex::new(vec![]));
-    let out = NOTICES.scope(heard.clone(), f).await;
-    let heard = std::mem::take(&mut *heard.lock().unwrap());
-    (out, heard)
+impl Ear {
+    /// `f`, its notices heard here.
+    pub fn scope<F: std::future::Future>(&self, f: F) -> impl std::future::Future<Output = F::Output> + use<F> { NOTICES.scope(self.clone(), f) } // (no type named: the page's tokio has none)
+
+    /// What it has heard so far, taken.
+    pub fn take(&self) -> Vec<crate::answer::Notice> { std::mem::take(&mut *self.0.lock().unwrap()) }
+}
+
+/// A notice for the request being answered (what a procedure or a file run printed, a RAISE, a write's note).
+pub fn heard(n: crate::answer::Notice) { let _ = NOTICES.try_with(|ear| ear.0.lock().unwrap().push(n)); }
+
+/// Run `f`, and collect the notices its statements say: the Postgres port sends each with its severity, HTTP and Flight
+/// as the `x-pondra-notices` header, MCP with the tool's answer.
+pub async fn with_notices<F: std::future::Future>(f: F) -> (F::Output, Vec<crate::answer::Notice>) {
+    let ear = Ear::default();
+    let out = ear.scope(f).await;
+    (out, ear.take())
 }
 
 /// A Python procedure, on a worker of this node's (`python.rs`): handed its body, the arguments
@@ -1314,7 +1326,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
     let kind = crate::python::Use::Procedure { nested: crate::python::holding() }; // (called by a procedure that holds a slot: it takes none)
     let mut notice = |n: String| {
         let n = lease.redact(&n);
-        let _ = NOTICES.try_with(|all| all.lock().unwrap().push(n.clone()));
+        self::heard(crate::answer::Notice::printed(n.clone()));
         heard.push(n);
     };
     let whose = if name == "do" { String::new() } else { format!("{name}: ") }; // (a DO block has no name)

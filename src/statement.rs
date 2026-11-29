@@ -352,18 +352,18 @@ pub fn failed_for_memory(who: crate::auth::Principal, headers: &http::HeaderMap,
 
 /// What the statement's procedures printed, for the caller: a JSON list of lines (all of it in ASCII, the first 32 KB of
 /// it; the run log has the rest), as the text of the `x-pondra-notices` header. None when nothing was said.
-pub fn notices(heard: &[String]) -> Option<String> {
+pub fn notices(heard: &[crate::answer::Notice]) -> Option<String> {
     if heard.is_empty() {
         return None;
     }
     let (mut kept, mut size) = (vec![], 0);
-    for n in heard {
+    for n in heard.iter().map(ToString::to_string) {
         size += n.len() + 4;
         if size > 32 << 10 {
             kept.push("…".to_string());
             break;
         }
-        kept.push(n.clone());
+        kept.push(n);
     }
     let text = serde_json::to_string(&kept).ok()?;
     let ascii: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect();
@@ -374,7 +374,7 @@ pub fn notices(heard: &[String]) -> Option<String> {
 /// statements said, and its session, which the door says it holds while it has temporary tables (`temp::Sessions::holds`).
 pub struct Said {
     pub reply: anyhow::Result<Reply>,
-    pub heard: Vec<String>,
+    pub heard: Vec<crate::answer::Notice>,
     pub session: Option<String>,
 }
 
@@ -429,18 +429,21 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     // `auth::caller`)
     let applying = crate::protect::APPLYING.try_with(|_| ()).is_ok();
     let applied = async move { if applying { crate::protect::APPLYING.scope((), go).await } else { go.await } };
-    let mut go = Box::pin(crate::query::traced(crate::routines::with_notices(crate::python::holder(vars.is_some(), applied)))); // (a lent token's code holds a slot: what it calls takes none; boxed: a statement's future is big; traced with PONDRA_TRACE_QUERY)
-    let (out, heard) = tokio::select! {
+    let ear = crate::routines::Ear::default(); // (what its statements say: the answer's header)
+    let mut go = Box::pin(crate::query::traced(ear.scope(crate::python::holder(vars.is_some(), applied)))); // (a lent token's code holds a slot: what it calls takes none; boxed: a statement's future is big; traced with PONDRA_TRACE_QUERY)
+    let out = tokio::select! {
         biased;
         done = &mut go => done,
         Ok(h) = &mut handed => {
             // Its answer goes in pieces as its plan makes them (`query::send_rest`): the rest of the request, the
             // pieces and the statement's end, is polled on the queries' runtime while its client reads; the plan's
             // partition tasks stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
+            // What it said before its first piece is in the header; what it says later, its procedures' run log has.
             node.tasks.aside(crate::auth::caller(), crate::panics::work(&node, true, go));
-            return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard: vec![], session };
+            return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard: ear.take(), session };
         }
     };
+    let heard = ear.take();
     match handed.try_recv() {
         Ok(h) => Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }, // (handed over as the request ended: its rows still come in pieces)
         Err(_) => Said { reply: out, heard, session },

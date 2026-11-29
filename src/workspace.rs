@@ -210,7 +210,7 @@ async fn python(app: &App, name: &str, code: &str, vars: Option<&RecordBatch>, s
     let parts = vec![crate::answer::ipc(&[vars.cloned().unwrap_or_else(|| RecordBatch::new_empty(std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty())))])?];
     let mut notice = |n: String| {
         let n = lease.redact(&n);
-        crate::routines::heard(&n);
+        crate::routines::heard(crate::answer::Notice::printed(n.clone()));
         heard.push(n);
     };
     let (answer, parts) = crate::python::ask_session(&app.lake, session, head, parts, None, &mut notice).await.map_err(|e| anyhow::anyhow!("{}", lease.redact(&format!("{e:#}"))))?;

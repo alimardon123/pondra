@@ -481,18 +481,21 @@ enum Sent {
 
 /// A statement's answer as Flight data. Its work (`f`, which runs in `query::PIECES`, so a query may hand its answer to the
 /// stream in pieces as its plan makes them) is `worked` as every statement is, and the answer is then its whole form
-/// (`whole`, or `sent_as_kept` for the bytes the results cache keeps) or its pieces (`piece_stream`).
-async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: F) -> Result<Out<FlightData>, Status>
+/// (`whole`, or `sent_as_kept` for the bytes the results cache keeps) or its pieces (`piece_stream`). What it said before
+/// its first row is in the response's `x-pondra-notices` header, as HTTP's (`statement::notices`).
+async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: F) -> Result<Response<Out<FlightData>>, Status>
 where
     F: std::future::Future<Output = Result<Flown, Status>> + Send + 'static,
 {
     let held = lake.node.clone(); // (the body's count, and the rest of the statement's, are this node's)
+    let ear = crate::routines::Ear::default(); // (what the statement says before its first row: the response's headers, as HTTP's)
+    let heard = ear.clone();
     let sent = worked(w, lake, session, async move {
         let (hand, mut handed) = tokio::sync::oneshot::channel();
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
         // over, the rest runs aside: then those two go on it, and only then, as an HTTP request's do)
         let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
-        let mut go = Box::pin(crate::query::PIECES.scope(crate::query::Pieces::new(hand), f));
+        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(crate::query::Pieces::new(hand), f)));
         tokio::select! {
             biased;
             done = &mut go => match handed.try_recv() {
@@ -507,11 +510,15 @@ where
         }
     })
     .await?;
-    Ok(match sent {
+    let mut out = Response::new(match sent {
         Sent::Whole(Flown::Batches(schema, batches), busy) => whole(w, schema, batches, busy),
         Sent::Whole(Flown::Ipc(bytes), busy) => sent_as_kept(w, bytes, busy),
         Sent::Pieces(h, busy) => piece_stream(w, h, busy),
-    })
+    });
+    if let Some(n) = crate::statement::notices(&ear.take()).and_then(|t| t.parse().ok()) {
+        out.metadata_mut().insert("x-pondra-notices", n); // (later ones go to the run log of the procedure that said them)
+    }
+    Ok(out)
 }
 
 /// A statement's whole answer as Flight data, encoded as the client reads it: its pieces (`answer::pieces`) through one
@@ -963,7 +970,7 @@ impl FlightSqlService for Sql {
         let who = crate::routines::Who::signed(caller(&req), role, false);
         let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), who.name(), txn)?;
         // (boxed: a statement's future is large, and each layer of `answered`'s and `worked`'s would copy it by value)
-        Ok(Response::new(answered(w, app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { answer(&app, &sql, who).await })).await?))
+        answered(w, app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { answer(&app, &sql, who).await })).await
     }
 
     async fn do_action_begin_transaction(&self, _: ActionBeginTransactionRequest, req: Request<Action>) -> Result<ActionBeginTransactionResult, Status> {
@@ -1246,7 +1253,7 @@ impl FlightService for Door {
                 (Some(sql), _) => {
                     let app = app.clone();
                     let who = crate::routines::Who::signed(signed, role, false);
-                    Ok(Response::new(answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, who).await })).await?))
+                    answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, who).await })).await
                 }
                 (None, Some(table)) => {
                     let name = crate::auth::catalog_name(&table);

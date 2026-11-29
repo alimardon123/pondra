@@ -946,7 +946,7 @@ pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Val
         }
     };
     if let Some(n) = out["notice"].as_str() {
-        crate::routines::heard(n); // (told through the door the statement came in by)
+        crate::routines::heard(crate::answer::Notice::notice(n)); // (told through the door the statement came in by)
     }
     Ok(out)
 }
@@ -1830,7 +1830,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     if let Some(note) = Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
-            crate::routines::heard(&note); // (IF NOT EXISTS left the table as it was: nothing ran)
+            crate::routines::heard(crate::answer::Notice::notice(note)); // (IF NOT EXISTS left the table as it was: nothing ran)
         }
         return Ok(out);
     }
@@ -2481,7 +2481,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         };
         app.settle(&d).await?;
         if let Some(n) = out["notice"].as_str() {
-            crate::routines::heard(n);
+            crate::routines::heard(crate::answer::Notice::notice(n));
         }
     }
     Ok(out)
