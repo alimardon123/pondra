@@ -223,7 +223,7 @@ async fn choose_python(axum::extract::ConnectInfo(peer): axum::extract::ConnectI
 /// `POST /python/format` `{"code": …}`: the code formatted by the node's Python, as ruff (or black)
 /// formats it: the console's Format for Python files and cells. The code is only read, never run.
 async fn format_python(State(app): State<App>, Json(b): Json<Value>) -> Result<Json<Value>, E> {
-    crate::python::ready("Formatting Python uses the node's Python (its ruff or black)")?;
+    crate::python::ready("formatting Python (with the node's ruff or black)")?;
     let head = j!({"op": "format", "code": b["code"].as_str().unwrap_or_default()});
     let (said, _) = crate::python::ask(&app.lake, "", crate::python::Use::Function, head, vec![], Some(std::time::Duration::from_secs(30)), &mut |_| {}).await?;
     Ok(Json(j!({"code": said["code"]})))

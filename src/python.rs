@@ -25,7 +25,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 static EXE: OnceLock<Option<String>> = OnceLock::new();
 
 /// The Python this node runs routines with (`--python`), set once at start.
-pub fn init(exe: Option<String>) { let _ = EXE.set(exe); }
+pub fn init(exe: Option<String>) {
+    let _ = EXE.set(exe);
+    crate::needs::offer_python(runs()); // (what a statement's `needs` reads)
+}
 
 /// Does this node run Python (`--python`)?
 pub fn runs() -> bool { EXE.get().is_some_and(|e| e.is_some()) }
@@ -34,10 +37,10 @@ pub fn runs() -> bool { EXE.get().is_some_and(|e| e.is_some()) }
 /// none is checked when it is first used instead, where the error says why.
 pub async fn found() -> bool { runs() && exe().await.is_ok() }
 
-/// Ready to run `what` (a routine's name and kind), or why not: no `--python`.
+/// Ready to run `what` (what runs Python, as its refusal names it: `the Python function f`), or why not: no `--python`.
 pub fn ready(what: &str) -> Result<()> {
     if !runs() {
-        return Err(crate::codes::coded("0A000", format!("{what}, so this node needs Python: it was started without --python (start it with --python <python>, or --python auto)")));
+        return Err(crate::needs::lacking(what, crate::needs::Need::Python));
     }
     Ok(())
 }
@@ -147,7 +150,7 @@ async fn probe(paths: Vec<String>) -> Vec<Value> {
 
 #[cfg(target_arch = "wasm32")]
 async fn probe(paths: Vec<String>) -> Vec<Value> {
-    paths.into_iter().map(|path| json!({"ok": false, "error": "a page runs no Python: a browser starts no processes", "path": path})).collect()
+    paths.into_iter().map(|path| json!({"ok": false, "error": crate::needs::lacking("Python", crate::needs::Need::Processes).to_string(), "path": path})).collect()
 }
 
 /// The Python in use, and how it came to be: for the console's Python menu.
@@ -363,7 +366,7 @@ async fn install(packages: &str) -> Result<String> {
 
 #[cfg(target_arch = "wasm32")]
 async fn install(_: &str) -> Result<String> {
-    Err(crate::codes::coded("0A000", "a page runs no Python: a browser starts no processes"))
+    Err(crate::needs::lacking("Python", crate::needs::Need::Processes))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -485,7 +488,7 @@ async fn spawn(path: Option<&str>) -> Result<Worker> {
 
 #[cfg(target_arch = "wasm32")]
 async fn spawn(_: Option<&str>) -> Result<Worker> {
-    Err(crate::codes::coded("0A000", "a page runs no Python: a browser starts no processes"))
+    Err(crate::needs::lacking("Python", crate::needs::Need::Processes))
 }
 
 impl Lent {

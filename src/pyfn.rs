@@ -104,7 +104,7 @@ fn head(name: &str, r: &Routine, table: bool) -> serde_json::Value {
 
 /// Rows through a worker: the arguments' batch out, the answer back (as `out`'s columns).
 async fn ask(workers: &crate::python::Workers, name: &str, r: &Routine, table: bool, args: RecordBatch, out: SchemaRef) -> Result<Vec<RecordBatch>> {
-    crate::python::ready(&format!("{name} is a Python function"))?;
+    crate::python::ready(&format!("the Python function {name}"))?;
     let limit = std::time::Duration::try_from_secs_f64(r.with.timeout.unwrap_or(60.0)).unwrap_or(std::time::Duration::from_secs(60));
     let parts = vec![crate::answer::ipc(&[args])?, crate::answer::ipc(&[RecordBatch::new_empty(out)])?];
     let mut log = |n: String| eprintln!("function {name}: {n}");

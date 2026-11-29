@@ -2173,7 +2173,7 @@ fn folder(url: &str) -> Result<(String, Store, Option<(String, Store)>)> {
 /// A page has no folders: its lake is in memory or in a bucket.
 #[cfg(target_arch = "wasm32")]
 fn folder(_: &str) -> Result<(String, Store, Option<(String, Store)>)> {
-    Err(crate::codes::coded("0A000", "a page opens no folder: its lake is in memory or in a bucket"))
+    Err(crate::needs::lacking("a lake in a folder", crate::needs::Need::Disk))
 }
 
 // Lakes held in this process's memory (`memory://`, DuckDB's `:memory:`) live in `memory.rs`, which

@@ -280,7 +280,7 @@ pub async fn lead_once(dir: &str, values: &crate::settings::Values, reaches: &cr
 /// A page starts no process, so it leads no lake but its own.
 #[cfg(not(feature = "doors"))]
 pub async fn lead_once(_dir: &str, _values: &crate::settings::Values, _reaches: &crate::reaches::Reaches) -> anyhow::Result<()> {
-    Err(crate::codes::coded("0A000", "a page leads no lake: a browser starts no processes (a node leads one in a process of its own)"))
+    Err(crate::needs::lacking("leading a lake", crate::needs::Need::Processes))
 }
 
 /// The member's App over its opened lake (`Node::start`, and a page's open): its SQL attachments synced, the

@@ -1300,8 +1300,8 @@ pub async fn with_notices<F: std::future::Future>(f: F) -> (F::Output, Vec<Strin
 /// what it says (notices, errors).
 async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Outcome> {
     crate::python::ready(&match name {
-        "do" => "DO LANGUAGE python (a console's Python cell) runs Python on the node".to_string(),
-        _ => format!("{name} is a Python procedure"),
+        "do" => "DO LANGUAGE python (a console's Python cell)".to_string(),
+        _ => format!("the Python procedure {name}"),
     })?;
     let lease = crate::auth::lend(&app.lake, who.role, who.files); // (ends when this does)
     let url = format!("http://{}", app.members.me().replace("0.0.0.0", "127.0.0.1"));

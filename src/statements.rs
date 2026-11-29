@@ -100,31 +100,14 @@ pub(crate) fn undrops_entry(d: &crate::ddl::Ddl) -> bool {
     matches!(d, crate::ddl::Ddl::UndropKept { kind, .. } if statements.and_then(|s| s.named(&dropping(kind))).is_some())
 }
 
-/// Something a form offers or lacks (docs/forms.json's forms), from the facts a node has today; step 2's lifecycle facts
-/// take this over.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Need {
-    /// A port it listens on: a node that serves (`pondra serve`), not one in a program's process or a page.
-    Listening,
-    /// The network: every form reaches it.
-    Network,
-}
+pub use crate::needs::Need;
 
-impl Need {
-    /// What it is, and which node has it.
-    fn word(self) -> &'static str {
-        match self {
-            Need::Listening => "a port to listen on, which this node doesn't have: a node started with pondra serve has one",
-            Need::Network => "the network, which this node can't reach",
-        }
-    }
-}
-
-/// Whether the lake's node offers `need`: a port to listen on is its own, once it serves (`NodeState::serving`).
+/// Whether the lake's node offers `need`: a port to listen on is its own, once it serves (`NodeState::serving`); the rest
+/// are its process's (`needs::offered`).
 fn offered(lake: &Lake, need: Need) -> bool {
     match need {
         Need::Listening => *lake.node.serving.borrow(),
-        Need::Network => true,
+        _ => crate::needs::offered(need),
     }
 }
 
@@ -311,7 +294,7 @@ async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value) -> Re
     let s = r.find::<Statements>().and_then(|s| s.named(words)).with_context(|| format!("{words}: this node's build has no extension that adds it"))?;
     // (the leader's lake's node: a statement that needs a port is refused where the node that would serve it is)
     if let Some(need) = s.needs.iter().find(|n| !offered(lake, **n)) {
-        return Err(crate::codes::coded("0A000", format!("{words} needs {}", need.word())));
+        return Err(crate::needs::lacking(&words, *need));
     }
     match s.run {
         Run::Leader(f) => f(lake, tree).await,
