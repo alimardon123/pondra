@@ -123,9 +123,6 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         w.expect("replace")?;
         true
     };
-    if w.is("temp") || w.is("temporary") {
-        return Ok(Stmt::Invalid("CREATE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)".into()));
-    }
     w.expect("sequence")?;
     let if_not_exists = w.is("if") && {
         w.expect_all(&["not", "exists"])?;
