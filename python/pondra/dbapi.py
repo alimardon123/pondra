@@ -18,7 +18,7 @@ import json
 import re
 import time
 
-from .client import PondraError, _code, _has_arrow, connect as _connect
+from .client import PondraError, _code, _has_arrow, connect as _connect, error_kind
 
 apilevel = "2.0"
 threadsafety = 1  # threads may share this module, not a connection
@@ -69,16 +69,16 @@ class NotSupportedError(DatabaseError):
     pass
 
 
-# A node's SQLSTATE class decides the PEP 249 class; any other class is a plain DatabaseError.
-_BY_CLASS = {"23": IntegrityError, "22": DataError, "42": ProgrammingError, "3F": ProgrammingError, "0A": NotSupportedError,
-             "40": OperationalError, "53": OperationalError, "55": OperationalError, "57": OperationalError, "08": OperationalError}
+# The kinds client.ERROR_KINDS names, as this module's classes; a SQLSTATE class not in it is a plain DatabaseError.
+_KIND_CLASS = {"IntegrityError": IntegrityError, "DataError": DataError, "ProgrammingError": ProgrammingError, "NotSupportedError": NotSupportedError,
+               "OperationalError": OperationalError}
 
 
 def _error(e):
     """A client's error as the PEP 249 error of its SQLSTATE class (a network error is an OperationalError)."""
     if isinstance(e, PondraError):
         code = e.sqlstate or ""
-        return _BY_CLASS.get(code[:2], DatabaseError)(str(e), code)
+        return _KIND_CLASS.get(error_kind(code), DatabaseError)(str(e), code)
     return OperationalError(str(e))
 
 
