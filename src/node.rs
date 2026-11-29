@@ -1278,7 +1278,6 @@ mod tests {
                 assert_eq!(rows(t).await, ["2:4:b", "3:4:c", "4:40:d", "5:-:none", "6:9:new"], "{t}");
                 for (twice, code, words) in [
                     (format!("MERGE INTO {t} USING (VALUES (2), (2)) AS s(id) ON {t}.id = s.id WHEN MATCHED THEN UPDATE SET v = 0 WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)"), "21000", "MERGE command cannot affect row a second time"),
-                    (format!("MERGE INTO {t} USING (VALUES (3, 1), (3, 2)) AS s(id, x) ON {t}.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'z')"), "21000", "MERGE command cannot affect row a second time"),
                     (format!("UPDATE {t} SET v = 0 FROM (VALUES (4), (4)) AS s(id) WHERE {t}.id = s.id"), "", "matches more than one source row"),
                     // (a NOT MATCHED clause sees the source alone: the target's columns aren't NULL there, they aren't in scope)
                     (format!("MERGE INTO {t} USING (VALUES (8, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, {t}.v, 'z')"), "", "No field named"),
@@ -1296,6 +1295,27 @@ mod tests {
             }
             run("INSERT INTO k VALUES (2, 1, 'u'), (4, 2, 'u'), (7, 7, 'n') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, s = EXCLUDED.s WHERE k.v > 10".into()).await.unwrap();
             assert_eq!(rows("k").await, ["2:4:b", "3:4:c", "4:2:u", "5:-:none", "6:60:new", "7:7:n", "9:90:nine"]);
+            // As lazy as Postgres (11-29 audit M1): a clause's WHEN is worked out only for the rows of its kind no earlier clause
+            // took, so a NOT MATCHED's `10 / s.d` never meets a matched row's 0, nor a second MATCHED's `100 / (v - 4)` a row the
+            // first took. A volatile WHEN goes the per-clause way, drawn once. (L1) A target row two source rows match is
+            // refused only when a WHEN MATCHED takes it twice: one only NOT MATCHED clauses look at, or a second match no clause
+            // takes, changes nothing.
+            for (t, key) in [("mk", " PRIMARY KEY"), ("ma", "")] {
+                run(format!("CREATE TABLE {t} (id BIGINT{key}, v BIGINT, s TEXT DEFAULT 'none')")).await.unwrap();
+                run(format!("INSERT INTO {t} VALUES (1, 4, 'a'), (2, 4, 'b'), (3, 40, 'c')")).await.unwrap();
+                for sql in [
+                    format!("MERGE INTO {t} USING (VALUES (1, 0), (11, 2)) AS s(id, d) ON {t}.id = s.id WHEN MATCHED THEN UPDATE SET s = 'm' WHEN NOT MATCHED AND 10 / s.d > 1 THEN INSERT VALUES (s.id, s.d, 'n')"),
+                    format!("MERGE INTO {t} USING (VALUES (2), (3)) AS s(id) ON {t}.id = s.id WHEN MATCHED AND {t}.v = 4 THEN UPDATE SET s = 'four' WHEN MATCHED AND 100 / ({t}.v - 4) > 0 THEN UPDATE SET v = 41"),
+                    format!("MERGE INTO {t} USING (VALUES (1, 5), (1, 6)) AS s(id, x) ON {t}.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'z')"),
+                    format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 2)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 5"),
+                    format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND random() < 2 THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'r')"),
+                ] {
+                    run(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                }
+                assert_eq!(rows(t).await, ["1:4:m", "2:5:four", "3:41:c", "11:3:n"], "{t}");
+                let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
+                assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
+            }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
