@@ -1163,7 +1163,9 @@ CHECKPOINT;
 ## Refused by name
 
 Pondra refuses these by name, so a statement never runs and quietly does something else. Where the
-text is the node's own, it is shown in code:
+text is the node's own, it is shown in code. The [statements](#other-databases-statements-and-11s)
+and [functions](#other-databases-functions) other databases have, and the ones kept free for 1.1,
+follow this table, as the node lists them.
 
 | Statement | What happens |
 |---|---|
@@ -1224,15 +1226,11 @@ text is the node's own, it is shown in code:
 | `ALTER TABLE t ALTER COLUMN c SET NOT NULL` while a row has NULL in `c` | refused, naming the rows: `column "c" of relation "t" contains null values (1 rows): UPDATE t SET c = … WHERE c IS NULL first` |
 | `SET name = value` sent alone over HTTP | refused (`55000`): a setting is a session's. Send `x-pondra-session: <id>` with the statements that use it, or use a client's session |
 | `ALTER VIEW v AS SELECT …` | not implemented, the same message; use `CREATE OR REPLACE VIEW v AS SELECT …` |
-| `PRAGMA table_info('t')`, and DuckDB's and SQLite's other `PRAGMA`s | refused (`0A000`), naming Pondra's statement: `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE t` (`SHOW TABLES`, `SHOW DATABASES`, `SET` and `SHOW` for a setting) |
-| `DESCRIBE TABLE t`, `EXPLAIN EXTENDED …`, `EXPLAIN USING TEXT …`, `EXPLAIN FORMAT=JSON …`, `SHOW TABLES LIKE …` | Snowflake's, Spark's and MySQL's, refused (`0A000`) naming Pondra's: `DESCRIBE t`, `EXPLAIN VERBOSE` (or `EXPLAIN ANALYZE`), `EXPLAIN FORMAT pgjson`, and `information_schema.tables` to pick tables by name |
-| `CROSS APPLY (…)`, `OUTER APPLY (…)`, `[dbo].[orders]`, `PIVOT (… FOR status IN ([paid], [shipped]))`, `SET NOCOUNT ON`, `DECLARE @x INT`, `CREATE NONCLUSTERED INDEX` | SQL Server's, refused (`0A000`) naming Pondra's: `CROSS JOIN LATERAL (…) AS x`, `LEFT JOIN LATERAL (…) AS x ON true`, `"dbo"."orders"`, `IN ('paid', 'shipped')`, nothing to set, `DECLARE $x = value`, `CREATE INDEX` |
-| `SET @x = 50`, `PREPARE p FROM '…'`, `UPDATE t JOIN u … SET …`, `DELETE t FROM t JOIN u …`, `ALTER TABLE t CHANGE …`, `DECLARE x INT64 DEFAULT 5` | MySQL's and BigQuery's, refused (`0A000`) naming Pondra's: `$x = 50` (a variable), `PREPARE p AS …` with `$1`, `UPDATE t SET … FROM u WHERE …`, `DELETE FROM t USING u WHERE …`, `RENAME COLUMN` then `ALTER COLUMN … TYPE` |
-| `REPLACE INTO t …`, `DATABASE()`, `USER()` | MySQL's, refused (`0A000`) naming Pondra's: `INSERT OR REPLACE INTO t …` (or `ON CONFLICT … DO UPDATE`), `current_database()`, `current_user` |
+| `CROSS APPLY (…)`, `OUTER APPLY (…)`, `[dbo].[orders]`, `PIVOT (… FOR status IN ([paid], [shipped]))` | SQL Server's, refused (`0A000`) naming Pondra's: `CROSS JOIN LATERAL (…) AS x`, `LEFT JOIN LATERAL (…) AS x ON true`, `"dbo"."orders"`, `IN ('paid', 'shipped')` |
+| `UPDATE t JOIN u … SET …`, `DELETE t FROM t JOIN u …`, `ALTER TABLE t CHANGE …` | MySQL's, refused (`0A000`) naming Pondra's: `UPDATE t SET … FROM u WHERE …`, `DELETE FROM t USING u WHERE …`, `RENAME COLUMN` then `ALTER COLUMN … TYPE` |
+| `DATABASE()`, `USER()` | MySQL's, refused (`0A000`) naming Pondra's: `current_database()`, `current_user` |
 | `INSERT … OUTPUT inserted.id …`, `… OPTION (MAXRECURSION 10)` | SQL Server's, refused (`0A000`) rather than run without the clause: `RETURNING id`, and nothing (`WITH RECURSIVE` stops when a pass adds no rows) |
-| `CREATE STREAM s ON TABLE t`, `LATERAL FLATTEN(INPUT => …)` | Snowflake's, refused (`0A000`) naming Pondra's: `GET /watch/t?changes=true` follows a table's changes, and `unnest(…)` in the `FROM` |
-| `UPSERT INTO t …` | CockroachDB's, refused (`0A000`) naming Pondra's two upserts: `INSERT OR REPLACE INTO t …`, or `INSERT INTO t … ON CONFLICT (key) DO UPDATE SET …` |
-| `CREATE EXTENSION name` | refused (`0A000`), naming Pondra's way: `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (for `uuid-ossp` and `pgcrypto`, the functions built in) |
+| `LATERAL FLATTEN(INPUT => …)` | Snowflake's, refused (`0A000`) naming Pondra's: `unnest(…)` in the `FROM` |
 | `CREATE TRIGGER`, `LOCK TABLE`, `VACUUM`, `CLOSE ALL` | not implemented over HTTP, the same message. The [Postgres port](/pondra/reference/postgres/) takes `CLOSE` and ignores it |
 | `ALTER TABLE t SET TBLPROPERTIES (k = v)` with a name not listed | refused, naming it: `k: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by and retention, and other engines' properties (write.delete.mode = 'merge-on-read')` |
 | `COPY … TO` a path on the node's machine | refused unless the program that started the node sends it |
@@ -1242,3 +1240,91 @@ text is the node's own, it is shown in code:
 | `RIGHT JOIN LATERAL` or `FULL JOIN LATERAL` | refused, SQLSTATE `0A000`: `LATERAL syntax is not supported for FULL OUTER and RIGHT … joins` |
 | `generate_series(1, t.n) WITH ORDINALITY` over a column of the same `FROM` | taken: each row's elements are numbered from 1, as Postgres numbers them |
 | `jsonb_to_recordset(…) WITH ORDINALITY AS x(a int)`, a record's column list with `WITH ORDINALITY` | refused, SQLSTATE `42601`: `WITH ORDINALITY cannot be used with a column definition list`, as Postgres refuses it (`ROWS FROM()` isn't taken) |
+
+### Other databases' statements, and 1.1's
+
+Each statement here is refused (its SQLSTATE in brackets) with the words to write instead, wherever it
+stands in a script. The node lists them with what it takes in
+[`pondra.statements`](/pondra/sql/system-tables/#statements), and this table is written from it.
+
+{/* refused:statements */}
+| Statement | What it says |
+|---|---|
+| `ALTER DASHBOARD` | `ALTER DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ALTER PIPELINE` | `ALTER PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `CREATE DASHBOARD` | `CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `CREATE EXTENSION IF NOT EXISTS pg_trgm` | `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (`0A000`) |
+| `CREATE NONCLUSTERED INDEX ix ON orders (customer_id)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `CREATE OR REPLACE DASHBOARD` | `CREATE OR REPLACE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `CREATE OR REPLACE PIPELINE` | `CREATE OR REPLACE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE OR REPLACE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE PIPELINE` | `CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `DECLARE @n INT = 5` | `DECLARE @n is SQL Server's: write DECLARE $n = value, then $n` (`0A000`) |
+| `DESC TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
+| `DESCRIBE TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
+| `DROP DASHBOARD` | `DROP DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `DROP PIPELINE` | `DROP PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `EXECUTE PIPELINE nightly` | `EXECUTE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `EXPLAIN CODEGEN SELECT 1` | `EXPLAIN CODEGEN is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN COST SELECT 1` | `EXPLAIN COST is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN EXTENDED SELECT 1` | `EXPLAIN EXTENDED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN FORMAT=JSON SELECT 1` | `EXPLAIN FORMAT=JSON is MySQL's: write EXPLAIN FORMAT pgjson query for JSON, or EXPLAIN FORMAT tree query` (`0A000`) |
+| `EXPLAIN FORMATTED SELECT 1` | `EXPLAIN FORMATTED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN PIPELINE` | `EXPLAIN PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `EXPLAIN USING TEXT SELECT 1` | `EXPLAIN USING TEXT is Snowflake's: write EXPLAIN query, or EXPLAIN FORMAT pgjson query for JSON` (`0A000`) |
+| `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `GRANT SELECT ON PIPELINE nightly TO analyst` | `GRANT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `LISTEN` | `LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
+| `NOTIFY` | `NOTIFY: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
+| `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |
+| `PREPARE by_status FROM 'SELECT id FROM orders WHERE status = ?'` | `PREPARE … FROM is MySQL's: write PREPARE by_status AS statement, with $1, $2 … for its ? marks` (`0A000`) |
+| `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
+| `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `SET @min_amount = 50` | `SET @min_amount is MySQL's for a variable: here a variable is $min_amount = …, and $min_amount reads it` (`0A000`) |
+| `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `SHOW CREATE PIPELINE` | `SHOW CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `SHOW DASHBOARDS` | `SHOW DASHBOARDS: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `SHOW FULL TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW PIPELINES` | `SHOW PIPELINES: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `SHOW TABLES DROPPED` | `SHOW TABLES DROPPED is Databricks': SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
+| `SHOW TABLES FROM sales` | `SHOW TABLES FROM … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
+| `SHOW TABLES IN sales` | `SHOW TABLES IN … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
+| `SHOW VOLUMES IN main.raw` | `SHOW VOLUMES is Databricks': here a volume's files are the lake's own (files/), SELECT * FROM files() lists them, and SELECT * FROM pondra.dropped WHERE kind = 'file' those deleted, with the UNDROP FILE that brings each back` (`0A000`) |
+| `UNLISTEN` | `UNLISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
+| `UPSERT INTO orders VALUES (1, 'new')` | `UPSERT is CockroachDB's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
+{/* /refused:statements */}
+
+### Other databases' functions
+
+Each function name here is refused where it is called, with the function to call instead, as
+[`pondra.functions`](/pondra/sql/system-tables/#functions) lists it.
+
+{/* refused:functions */}
+| Function | What it says |
+|---|---|
+| `ai_agent` | `ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server` (`0A000`) |
+| `json_unquote` | `JSON_UNQUOTE is MySQL's: write payload->>'$.a' or json_extract_string(payload, '$.a')` (`42883`) |
+| `months_between` | `MONTHS_BETWEEN is Spark's: write date_diff('month', a, b) (whole month boundaries; Spark's is fractional)` (`42883`) |
+| `parse_json` | `PARSE_JSON is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')` (`42883`) |
+| `percentile_approx` | `PERCENTILE_APPROX is Spark's: write approx_percentile_cont(x, p)` (`42883`) |
+| `regexp_contains` | `REGEXP_CONTAINS is BigQuery's: write regexp_like(s, re)` (`42883`) |
+| `timestamp_add` | `TIMESTAMP_ADD is BigQuery's: write ts + INTERVAL 1 HOUR` (`42883`) |
+| `timestamp_sub` | `TIMESTAMP_SUB is BigQuery's: write ts - INTERVAL 1 HOUR` (`42883`) |
+| `try_parse_json` | `TRY_PARSE_JSON is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')` (`42883`) |
+| `try_to_date` | `TRY_TO_DATE is Snowflake's: write TRY_CAST(s AS DATE)` (`42883`) |
+| `try_to_decimal` | `TRY_TO_DECIMAL is Snowflake's: write TRY_CAST(s AS DECIMAL(38, 0))` (`42883`) |
+| `try_to_double` | `TRY_TO_DOUBLE is Snowflake's: write TRY_CAST(s AS DOUBLE)` (`42883`) |
+| `try_to_number` | `TRY_TO_NUMBER is Snowflake's: write TRY_CAST(s AS DECIMAL(38, 0))` (`42883`) |
+| `try_to_numeric` | `TRY_TO_NUMERIC is Snowflake's: write TRY_CAST(s AS DECIMAL(38, 0))` (`42883`) |
+| `try_to_timestamp` | `TRY_TO_TIMESTAMP is Snowflake's: write TRY_CAST(s AS TIMESTAMP)` (`42883`) |
+{/* /refused:functions */}

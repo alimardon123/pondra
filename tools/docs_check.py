@@ -6,6 +6,7 @@ against a fresh node, so the docs can't fall behind the code.
   python3 tools/docs_check.py site/src/content/docs/guides/views.mdx
   python3 tools/docs_check.py --links              # every link between pages lands on a page and a heading
   python3 tools/docs_check.py --write-glossary     # docs/glossary.md and the site's glossary, written from GET /kinds
+  python3 tools/docs_check.py --write-refused      # statements.mdx's refused tables, written from pondra.statements and pondra.functions
 
 A page gets its own lake and a node on the ports the docs use: HTTP 8080, Postgres 5432, Kafka
 9092, Flight 8815 (and Python functions on). Its frontmatter's `setup:` SQL runs first, unseen.
@@ -324,6 +325,70 @@ def kinds_rows():
         shutil.rmtree(work, ignore_errors=True)
 
 
+# The tables of what is refused by name (statements.mdx), each between `{/* refused:<name> */}` and
+# `{/* /refused:<name> */}`, written from the lists the registry gives: a refusal added to the code is in
+# them, and one taken out goes (step 12, PR 5).
+REFUSED_PAGE = os.path.join(ROOT, "site", "src", "content", "docs", "sql", "statements.mdx")
+REFUSED_TABLES = {  # name: (the rows' query, the first column's heading)
+    "statements": ("SELECT coalesce(example, statement) AS name, refused, code FROM pondra.statements WHERE refused IS NOT NULL ORDER BY name", "Statement"),
+    "functions": ("SELECT name, refused, code FROM pondra.functions WHERE refused IS NOT NULL ORDER BY name", "Function"),
+}
+
+
+def code_span(text):
+    """`text` as inline code in a table's cell: its `|` escaped, in a fence longer than any run of backticks in it."""
+    text = text.replace("|", "\\|")
+    ticks = "`" * (max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{ticks}{pad}{text}{pad}{ticks}"
+
+
+def refused_table(rows, heading):
+    """One refused table: each row's name and what it says, with its SQLSTATE."""
+    lines = [f"| {heading} | What it says |", "|---|---|"]
+    lines += [f"| {code_span(r['name'])} | {code_span(r['refused'])} (`{r['code']}`) |" for r in rows]
+    return "\n".join(lines)
+
+
+def refused_rows():
+    """Each refused table's rows, from a node of its own on a lake made for the moment."""
+    busy = [n for n, p in PORTS.items() if not free(p)]
+    if busy:
+        raise RuntimeError(f"ports in use: {busy} (stop what holds them)")
+    work = tempfile.mkdtemp(prefix="pondra-refused-")
+    node, _ = start_node(work)
+    try:
+        if not wait_http(f"http://127.0.0.1:{PORTS['http']}/stats"):
+            raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
+        return {name: json.loads(sql(q)) for name, (q, _) in REFUSED_TABLES.items()}
+    finally:
+        stop_node(node)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def refused_page(text, rows):
+    """`text` (statements.mdx) with each refused table written again from `rows`; an error if a table's markers aren't there."""
+    for name, (_, heading) in REFUSED_TABLES.items():
+        start, end = f"{{/* refused:{name} */}}", f"{{/* /refused:{name} */}}"
+        if text.count(start) != 1 or text.count(end) != 1:
+            raise RuntimeError(f"{os.path.relpath(REFUSED_PAGE, ROOT)} has no one {start} … {end}")
+        before, rest = text.split(start)
+        _, after = rest.split(end)
+        text = f"{before}{start}\n{refused_table(rows[name], heading)}\n{end}{after}"
+    return text
+
+
+def refused_checks():
+    """statements.mdx's refused tables as a page's report: out of date when they aren't what the lists say now."""
+    text = open(REFUSED_PAGE, encoding="utf-8").read()
+    try:
+        ok = refused_page(text, refused_rows()) == text
+        error = "out of date: python3 tools/docs_check.py --write-refused"
+    except RuntimeError as e:
+        ok, error = False, str(e)
+    return [{"page": REFUSED_PAGE, "ran": 0, "ok": ok, **({} if ok else {"error": error})}]
+
+
 def glossary_checks():
     """Each glossary file as a page's report: out of date (or missing) when it isn't what GET /kinds says now."""
     reports = []
@@ -493,6 +558,7 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--offset", type=int, default=0, help="move every port by this much (and the examples' too), to run beside another check")
     ap.add_argument("--write-glossary", action="store_true", help="write docs/glossary.md and the site's glossary from GET /kinds, and stop")
+    ap.add_argument("--write-refused", action="store_true", help="write statements.mdx's refused tables from pondra.statements and pondra.functions, and stop")
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
     a = ap.parse_args()
@@ -504,6 +570,11 @@ def main():
         for path, text in zip(GLOSSARY_FILES, glossary(kinds_rows())):
             open(path, "w", encoding="utf-8").write(text)
             print(f"wrote {os.path.relpath(path, ROOT)}", flush=True)
+        sys.exit(0)
+    if a.write_refused:
+        text = open(REFUSED_PAGE, encoding="utf-8").read()
+        open(REFUSED_PAGE, "w", encoding="utf-8").write(refused_page(text, refused_rows()))
+        print(f"wrote {os.path.relpath(REFUSED_PAGE, ROOT)}", flush=True)
         sys.exit(0)
     everything = not a.paths and not a.coverage and not a.links
     if everything:
@@ -532,6 +603,12 @@ def main():
         for r in glossary_checks():
             results.append(r)
             print(f"{'ok  ' if r['ok'] else 'FAIL'} {os.path.relpath(r['page'], ROOT)} (generated from GET /kinds)", flush=True)
+            if not r["ok"]:
+                print(f"     {r['error']}\n", flush=True)
+    if everything or any(os.path.abspath(p) == REFUSED_PAGE for p in a.paths):
+        for r in refused_checks():
+            results.append(r)
+            print(f"{'ok  ' if r['ok'] else 'FAIL'} {os.path.relpath(r['page'], ROOT)} (its refused tables, from pondra.statements and pondra.functions)", flush=True)
             if not r["ok"]:
                 print(f"     {r['error']}\n", flush=True)
     if everything or a.coverage:

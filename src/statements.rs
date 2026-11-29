@@ -242,11 +242,11 @@ pub(crate) fn claims(sql: &str) -> bool {
 }
 
 /// `pondra.statements`' columns: a statement's words (`…` a name), the extension that adds it, what it does, the right
-/// it needs and what a form must offer to run it; or, for one refused by its words (`refusals.rs`), what it says and
-/// its SQLSTATE.
+/// it needs and what a form must offer to run it; or, for one refused by its words (`refusals.rs`), what it says, the
+/// statement that is said of when it reads what follows the words (`example`), and its SQLSTATE.
 pub(crate) const COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::Text;
-    &[("statement", Text), ("extension", Text), ("about", Text), ("right", Text), ("needs", Text), ("refused", Text), ("code", Text)]
+    &[("statement", Text), ("extension", Text), ("about", Text), ("right", Text), ("needs", Text), ("refused", Text), ("example", Text), ("code", Text)]
 };
 
 /// `pondra.statements`' rows, by their words: every entry of the statements section, and every refused one. A column
@@ -259,11 +259,15 @@ pub(crate) fn rows(r: &Registry) -> Vec<Value> {
     };
     let taken = r.find::<Statements>().into_iter().flat_map(|s| s.all.iter()).map(|s| {
         let needs: Vec<String> = s.needs.iter().map(|n| format!("{n:?}").to_lowercase()).collect();
-        serde_json::json!({"statement": words(s.words), "extension": s.extension, "about": s.about, "right": right(&s.right), "needs": needs, "refused": null, "code": null})
+        serde_json::json!({"statement": words(s.words), "extension": s.extension, "about": s.about, "right": right(&s.right), "needs": needs, "refused": null, "example": null, "code": null})
     });
     let taken_words = |w: &[&str]| r.find::<Statements>().is_some_and(|s| s.all.iter().any(|t| t.words == w)); // (taken: the refusal is gone)
     let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.all()).filter(|e| !taken_words(e.words)).map(|e| {
-        serde_json::json!({"statement": words(e.words), "extension": e.extension, "about": null, "right": null, "needs": null, "refused": e.said(), "code": e.code})
+        let example = match e.says {
+            crate::refusals::Says::Read(_, example) => Some(example),
+            crate::refusals::Says::Fixed(_) => None,
+        };
+        serde_json::json!({"statement": words(e.words), "extension": e.extension, "about": null, "right": null, "needs": null, "refused": e.said(), "example": example, "code": e.code})
     });
     let mut out: Vec<Value> = taken.chain(refused).collect();
     out.sort_by(|a, b| a["statement"].as_str().cmp(&b["statement"].as_str()));
@@ -420,7 +424,9 @@ mod tests {
         assert_eq!(row("CREATE TABLE … CLONE")["extension"], CORE);
         let pipelines = row("SHOW PIPELINES");
         assert!(pipelines["refused"].as_str().is_some_and(|w| w.starts_with("SHOW PIPELINES: pipelines come in 1.1")) && pipelines["code"] == "0A000" && pipelines["right"].is_null(), "{pipelines}");
+        assert!(pipelines["example"].is_null(), "{pipelines}");
         assert_eq!(row("PRAGMA")["refused"], "PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders");
+        assert_eq!(row("PRAGMA")["example"], "PRAGMA table_info('orders')");
         assert!(row("PREPARE … FROM")["refused"].as_str().is_some_and(|w| w.starts_with("PREPARE … FROM is MySQL's")));
         let mut words: Vec<&str> = rows.iter().filter_map(|r| r["statement"].as_str()).collect();
         let all = words.len();
