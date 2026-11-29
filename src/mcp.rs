@@ -17,7 +17,6 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use datafusion::arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const ROWS: usize = 1000; // at most this many rows per answer: an agent reads them all
@@ -362,50 +361,37 @@ impl Rows {
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let (out, heard) = crate::routines::with_notices(run(app, who, sql, job.map(String::from))).await;
-    answer(out, heard).await
+    answer(out, heard)
 }
 
-/// `sql` as POST /sql runs it (`routines::script`), as `role`: each statement audited once, by the
+/// `sql` as POST /sql runs it (`statement::run`), as `role`: each statement audited once, by the
 /// runner. Sent with no session, a script of several statements is one of its own, which ends
 /// with it (a transaction left open too), as POST /sql makes it.
-async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Answer> {
+async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Whole> {
     // A transaction word alone, with no session, has nothing to hold it: refused by name. Several statements in one call
-    // (BEGIN; …; COMMIT) run as one script, in a session of their own, so they are a transaction.
-    let parts = crate::routines::split(sql).len();
-    if crate::temp::current().is_none() && parts == 1 && crate::text::control(sql).is_some() {
+    // (BEGIN; …; COMMIT) run as one script, in a session of their own (`statement::run`), so they are a transaction.
+    if crate::temp::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
         return Err(crate::codes::coded("0A000", "a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives"));
     }
+    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    let own = (crate::temp::current().is_none() && parts > 1).then(|| crate::temp::of_script(who.name()));
-    // (named, so the future borrows values that live as long as it does)
-    let (params, views) = (HashMap::new(), HashMap::new());
-    let go = crate::routines::script(app, sql, &params, &views, who, job);
-    let out = match &own {
-        Some(s) => crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(s.clone())), go).await,
-        None => go.await,
-    };
-    own.inspect(|s| {
-        if let Some(at) = crate::temp::sessions(&app.lake) {
-            at.end(s);
-        }
-    });
-    out
+    crate::statement::run(app, req, how, who, &crate::statement::Rows).await?.whole()
 }
 
-/// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`).
+/// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`). Its `CALL` is the tool's own
+/// Pondra SQL, so no session's language reads it (`statement::run_rows`).
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
+    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let how = crate::statement::How { job, spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    let (out, heard) = crate::routines::with_notices(crate::routines::one(app, sql, who, job.map(String::from))).await;
-    answer(out, heard).await
+    let (out, heard) = crate::routines::with_notices(crate::statement::run_rows(app, req, how, who)).await;
+    answer(out, heard)
 }
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-async fn answer(out: Result<crate::answer::Answer>, heard: Vec<crate::answer::Notice>) -> Result<String> {
+fn answer(whole: Result<crate::answer::Whole>, heard: Vec<crate::answer::Notice>) -> Result<String> {
     let heard: Vec<String> = heard.iter().map(ToString::to_string).collect();
-    let whole = match out {
-        Ok(answer) => answer.whole().await,
-        Err(e) => Err(e),
-    };
     match whole.map(|w| (w.status.said, w.rows)) {
         Ok((None, batches)) => Rows { notices: heard, ..Rows::of(&batches, ROWS)? }.text(),
         Ok((Some(mut v), _)) => {
