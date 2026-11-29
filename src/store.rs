@@ -1585,12 +1585,12 @@ const RECENT: Duration = Duration::from_secs(30); // replayed to (re)connecting 
 const RECENT_BYTES: usize = 64 << 20; // …within this much memory (past it, a reconnecting
 // follower reads from its own view until it has caught up, instead of the leader buffering more)
 
-/// Query read cache in memory, MB (env PONDRA_CACHE_MB, default 1024).
-pub(crate) fn cache_mb() -> usize { crate::env::value("PONDRA_CACHE_MB") }
+/// Query read cache in memory, MB (env PONDRA_MEMORY_CACHE_MB, default 1024).
+pub(crate) fn cache_mb() -> usize { crate::env::value("PONDRA_MEMORY_CACHE_MB") }
 
-/// Did the user give the read caches (a bucket's byte ranges, lookups' row groups) a budget of their own, `PONDRA_CACHE_MB`?
+/// Did the user give the read caches (a bucket's byte ranges, lookups' row groups) a budget of their own, `PONDRA_MEMORY_CACHE_MB`?
 /// Then they keep it beside the whole line for queries and caches (`ledger::Charged::inside`).
-pub(crate) fn own_cache_budget() -> bool { crate::env::get("PONDRA_CACHE_MB").is_some() }
+pub(crate) fn own_cache_budget() -> bool { crate::env::get("PONDRA_MEMORY_CACHE_MB").is_some() }
 
 /// The folder the node's SSD tiers and replica logs go under: `PONDRA_CACHE_DIR` when set (the operator's own
 /// choice), else `pondra-cache-{uid}` in the temp dir, made 0700 and used only while it is this user's alone

@@ -61,7 +61,7 @@ pub struct User {
 /// nothing to the lake, whatever it is granted), `max_rows` (`MAX_ROWS 1000`: an answer it is sent has at most that
 /// many rows, cut and said so: `App::run_query`), and `max_memory` (`MAX_MEMORY '2 GB'`, in bytes: what its running
 /// statements on a node hold together, at most; past it a spilling operator spills and anything else is refused naming
-/// it: `memory`). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_TIMEOUT` (seconds).
+/// it: `memory`). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_STATEMENT_TIMEOUT` (as `statement_timeout` is written).
 /// A principal is held to the tightest of its own, its roles' and public's (`tightest`); a superuser to none. None is
 /// unset, so a user with none sees no change.
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Debug)]
@@ -1518,7 +1518,7 @@ pub fn quota(lake: &Lake, by: Option<&crate::auth::Principal>) -> Quota {
     let session = crate::settings::limit(&crate::set::shown("statement_timeout").unwrap_or_else(|| crate::env::text("PONDRA_STATEMENT_TIMEOUT")));
     let Some((user, limits)) = by.and_then(|p| Some((p.name.clone(), p.scope.limits()?))) else { return Quota { turns: None, timeout: session, user: String::new(), by_session: session.is_some() } };
     let most = limits.max_queries.map(u64::from).or_else(|| crate::env::parse::<u64>("PONDRA_USER_QUERIES")).filter(|n| *n > 0).map(|n| n.min(10_000) as u32);
-    let timeout = limits.timeout_secs.map(std::time::Duration::from_secs).or_else(|| crate::env::secs_given("PONDRA_USER_TIMEOUT")).filter(|t| !t.is_zero());
+    let timeout = limits.timeout_secs.map(std::time::Duration::from_secs).or_else(|| crate::env::get("PONDRA_USER_STATEMENT_TIMEOUT").and_then(|v| crate::settings::limit(&v))).filter(|t| !t.is_zero());
     // (the shorter of the session's and the user's is in force)
     let (timeout, by_session) = match (session, timeout) {
         (Some(s), Some(t)) if s >= t => (Some(t), false),

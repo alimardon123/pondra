@@ -1,7 +1,7 @@
 //! Shuffle buckets that don't have to fit in memory.
 //!
 //! A step's output for another node is held in memory while it is small and written to this
-//! node's scratch disk beyond that — Arrow IPC, one file per piece (`PONDRA_SPILL_MB`). The next
+//! node's scratch disk beyond that — Arrow IPC, one file per piece (`PONDRA_SHUFFLE_MEMORY_MB`). The next
 //! step reads it back a piece at a time, here or over HTTP, so what a shuffle can move is bounded
 //! by disk, not by memory. A piece is the unit everywhere: it is what is written and what crosses
 //! the wire (length-prefixed, `Frames`); a partition of the next step reads a `chain` of them, in
@@ -18,9 +18,9 @@ use futures::{StreamExt, TryStreamExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Rows held in memory before they go to disk (`PONDRA_SPILL_MB`, 64 by default).
+/// Rows held in memory before they go to disk (`PONDRA_SHUFFLE_MEMORY_MB`, 64 by default).
 fn piece() -> usize {
-    crate::env::value::<usize>("PONDRA_SPILL_MB") << 20
+    crate::env::value::<usize>("PONDRA_SHUFFLE_MEMORY_MB") << 20
 }
 
 /// Where node `here` keeps what it spills: `shuffle` in the process's own spill folder (`store::spill_folder`: this

@@ -150,7 +150,7 @@ Useful `serve` flags (give every node the same ones: any of them may lead):
   must reach this node at another address than `--addr`'s host).
 - `--flight 0.0.0.0:8815`: also speak Arrow Flight and Flight SQL.
 - `--memory-gb 24`: memory for queries and every cache together, as DuckDB's `memory_limit`, except a
-  cache given a budget of its own (`PONDRA_HOT_GB`, `PONDRA_CACHE_MB`, `PONDRA_PAGES_MB`); a query that
+  cache given a budget of its own (`PONDRA_HOT_GB`, `PONDRA_MEMORY_CACHE_MB`, `PONDRA_PAGES_MB`); a query that
   needs more takes it from the caches, then sorts, aggregations and joins spill to the temp
   directory. Unset, queries and the caches share 85% of the memory line (320 MB under a small one, never
   under 70%: 72% of the machine's memory), as DuckDB's queries have 80% of it, and the caches give way: the
@@ -366,7 +366,7 @@ differences entirely.
 | `ranges.rs` | Slicing big tables by the ranges of a key they share (cut where the biggest one's bytes split evenly; each node keeps the rows in its range, NULLs in the first), so joins and aggregations on that key run where the rows are |
 | `skew.rs` | Hot keys in a shuffled join: a partition much bigger than the rest stays split where it was hashed, and its other side goes to every node |
 | `sketch.rs` | Distinct values per column: a HyperLogLog sketch per file, folded into its table's at commit, for the join order |
-| `spill.rs` | What a shuffle moves, in pieces (`PONDRA_SPILL_MB`): held in memory while small, written to the node's scratch disk beyond, sent length-prefixed and read back a piece at a time, buckets chained in order — so a shuffle, and what the coordinator gathers, is bounded by disk rather than memory |
+| `spill.rs` | What a shuffle moves, in pieces (`PONDRA_SHUFFLE_MEMORY_MB`): held in memory while small, written to the node's scratch disk beyond, sent length-prefixed and read back a piece at a time, buckets chained in order — so a shuffle, and what the coordinator gathers, is bounded by disk rather than memory |
 | `manifest.rs` | Table metadata that stays small: per-file column ranges, the oldest files sealed into immutable manifests behind one list object, pruning of manifests and files by a query's filters |
 | `flight.rs` | Arrow Flight and Flight SQL: exactly-once `DoPut`, SQL and the log as columnar streams, ADBC's statements, ingest and catalog |
 | `metrics.rs` | `GET /metrics` in Prometheus' format |

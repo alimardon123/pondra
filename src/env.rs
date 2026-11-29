@@ -33,6 +33,9 @@ pub fn give<K: AsRef<str>, V: Into<String>>(options: impl IntoIterator<Item = (K
     let mut named: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (key, value) in options {
         let (key, name) = (key.as_ref().to_string(), full(key.as_ref()));
+        if let Some(why) = crate::settings::renamed(&key) {
+            anyhow::bail!(why);
+        }
         match who(&name) {
             Some(Node) => {}
             Some(Command) => anyhow::bail!("{key} is the command line's, not a node's setting"),
@@ -48,6 +51,19 @@ pub fn give<K: AsRef<str>, V: Into<String>>(options: impl IntoIterator<Item = (K
     let changed: Vec<String> = named.iter().filter(|(name, (_, value))| get(name).unwrap_or_default() != *value)
         .map(|(name, (key, _))| format!("{key} ({})", get(name).map_or("not set".into(), |v| format!("{v} now")))).collect();
     anyhow::ensure!(changed.is_empty(), "a process's settings are fixed by its first open, so {} can't change: open in a new process for others", changed.join(", "));
+    Ok(())
+}
+
+/// Refuses to go on while the process's environment holds a name a setting had (`settings::renamed`), as `give` refuses
+/// one given: read by nothing now, a value set under it would be dropped unseen. Run as a command or a library starts,
+/// before anything reads a setting.
+pub fn refuse_renamed() -> anyhow::Result<()> {
+    renamed_in(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+}
+
+fn renamed_in(names: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let old: Vec<String> = names.filter(|k| k.starts_with("PONDRA_")).filter_map(|k| crate::settings::renamed(&k)).collect();
+    anyhow::ensure!(old.is_empty(), "{}", old.join("; "));
     Ok(())
 }
 
@@ -154,7 +170,7 @@ pub fn query_memory(own: impl FnOnce() -> usize) -> usize {
 
 /// The whole line for the queries and the caches together, when `PONDRA_MEMORY_GB` sets it (`ledger::Ledger`): the queries
 /// hold no line of their own then, and a grow past it takes cache bytes back before it spills, as DuckDB's `memory_limit`
-/// holds its buffers and its operators to one number. A cache given a budget of its own (`PONDRA_HOT_GB`, `PONDRA_CACHE_MB`)
+/// holds its buffers and its operators to one number. A cache given a budget of its own (`PONDRA_HOT_GB`, `PONDRA_MEMORY_CACHE_MB`)
 /// keeps it beside the line (`ledger::Charged::inside`). Unset, the whole line is the memory watch's trim line, and the queries
 /// may hold all of it too, the caches giving way (`store::root_whole`); on either line, a spiller they don't make room for
 /// spills. This is the process's, for a reader with no node at hand: a node's budget reads its own (`store::lake_pool`).
@@ -295,21 +311,28 @@ mod tests {
         let wrong = give([("pondra_cache_gbs", "4")]).unwrap_err().to_string();
         assert!(wrong.contains("did you mean PONDRA_CACHE_GB?"), "{wrong}");
         assert!(!give([("color", "red")]).unwrap_err().to_string().contains("did you mean"));
+        // (a name a setting had, in each spelling, refused naming the one it has now: in the environment too)
+        assert_eq!(give([("cache_mb", "512")]).unwrap_err().to_string(), "cache_mb is now memory_cache_mb: a setting's old name is refused, not read");
+        assert!(give([("PONDRA_USER_TIMEOUT", "30")]).unwrap_err().to_string().starts_with("PONDRA_USER_TIMEOUT is now PONDRA_USER_STATEMENT_TIMEOUT:"));
+        let held = |names: &[&str]| renamed_in(names.iter().map(|n| n.to_string()));
+        assert!(held(&["PATH", "PONDRA_MEMORY_GB", "SPILL_MB"]).is_ok(), "a setting's name now, and no Pondra name, pass");
+        assert_eq!(held(&["PONDRA_SPILL_MB", "PONDRA_CACHE_MB"]).unwrap_err().to_string(),
+            "PONDRA_SPILL_MB is now PONDRA_SHUFFLE_MEMORY_MB: a setting's old name is refused, not read; PONDRA_CACHE_MB is now PONDRA_MEMORY_CACHE_MB: a setting's old name is refused, not read");
         assert!(GIVEN.get().is_none(), "a refused give fixes nothing");
 
         // Given wins over the environment, and given empty is unset (the environment unread).
         std::env::set_var("PONDRA_SKEW_MB", "9");
-        std::env::set_var("PONDRA_SPILL_MB", "7");
+        std::env::set_var("PONDRA_SHUFFLE_MEMORY_MB", "7");
         std::env::set_var("PONDRA_PUBLISH", "delta");
         give([("memory-gb", "4"), ("PONDRA_SKEW_MB", "12"), ("publish", "")]).unwrap();
         assert_eq!(or("PONDRA_MEMORY_GB", 0.0), 4.0);
         assert_eq!(or("PONDRA_SKEW_MB", 0u64), 12);
-        assert_eq!(or("PONDRA_SPILL_MB", 0u64), 7, "what wasn't given is the environment's");
+        assert_eq!(or("PONDRA_SHUFFLE_MEMORY_MB", 0u64), 7, "what wasn't given is the environment's");
         assert_eq!(get("PONDRA_PUBLISH"), None);
         assert_eq!(given().count(), 3);
 
         // A second give may repeat what is in effect, never change it.
-        give([("memory_gb", "4"), ("spill_mb", "7")]).unwrap();
+        give([("memory_gb", "4"), ("shuffle_memory_mb", "7")]).unwrap();
         let changed = give([("memory_gb", "8"), ("cache_gb", "2"), ("skew_mb", "12")]).unwrap_err().to_string();
         assert!(changed.contains("cache_gb (not set), memory_gb (4 now) can't change"), "{changed}");
     }

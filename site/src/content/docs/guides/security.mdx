@@ -446,7 +446,7 @@ for one machine never seals them, since a node on another machine couldn't open 
 
 A user may be held to a **quota** on each node: `MAX_QUERIES n`, how many of its statements run at
 once (the rest wait their turn, 30 seconds at most), and `STATEMENT_TIMEOUT`, how long one may run
-before it is stopped. `PONDRA_USER_QUERIES` and `PONDRA_USER_TIMEOUT` (seconds) set them for every
+before it is stopped. `PONDRA_USER_QUERIES` and `PONDRA_USER_STATEMENT_TIMEOUT` (as `statement_timeout` is written) set them for every
 user without its own; `0` lifts one. Tokens and superusers have none.
 
 ```python

@@ -467,6 +467,18 @@ def _settings():
     return out
 
 
+def _was():
+    """Every name a setting had (`.was(&["PONDRA_…"])` in a settings table): {old: new}."""
+    out = {}
+    for base, _, files in os.walk(os.path.join(ROOT, "src")):
+        for f in files:
+            if f.endswith(".rs"):
+                text = open(os.path.join(base, f), encoding="utf-8").read()
+                for new, olds in re.findall(r'\b(?:node|command|starter|test)\("(PONDRA_[A-Z0-9_]+)"[^\n]*?\.was\(&\[([^\]]*)\]\)', text):
+                    out |= {old: new for old in re.findall(r'"(PONDRA_[A-Z0-9_]+)"', olds)}
+    return out
+
+
 def _variables():
     """Every PONDRA_* variable a user may set: the node's settings but its tests' hooks, and what a client reads."""
     out = {n for n, who in _settings().items() if who != "Test"}
@@ -494,7 +506,8 @@ def coverage():
         "reference/frames.mdx": sorted(n for n in _public("python/pondra/frame.py", {"Frame", "Expr", "_Str", "_Dt", "GroupBy", "Merge"}) if not word(n, _text("reference/frames.mdx"))),
         "reference/javascript.mdx": sorted(n for n in set(re.findall(r"^\s{2}(?:async\s+)?\*?([a-zA-Z]\w*)\s*\(", open(os.path.join(ROOT, "js", "index.js"), encoding="utf-8").read(), re.M)) - {"constructor", "if", "for", "while", "switch", "catch"} if not word(n, _text("reference/javascript.mdx"))),
         "reference/environment.mdx": sorted(v for v in _variables() if not word(v, env))
-        + sorted(f"{v} (no such setting)" for v in set(re.findall(r"^\| `(PONDRA_[A-Z0-9_]+)`", env, re.M)) - set(_settings()) - _variables()),
+        + sorted(f"{v} (no such setting)" for v in set(re.findall(r"^\| `(PONDRA_[A-Z0-9_]+)`", env, re.M)) - set(_settings()) - _variables())
+        + sorted(f"{old} as {new} (Renamed)" for old, new in _was().items() if not re.search(rf"^\| ~~`{old}`~~ \| `{new}`", env, re.M)),
     }
     checks = {p: [n for n in missing if n not in UNLISTED] for p, missing in checks.items()}
     return [{"page": os.path.join(DOCS, p), "ran": 0, "ok": not missing, **({} if not missing else {"error": "doesn't name: " + ", ".join(missing)})} for p, missing in checks.items()]

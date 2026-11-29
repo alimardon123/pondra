@@ -1510,7 +1510,7 @@ hot keys shared out, distinct values counted** (ADR-016):
 its own** (ADR-014):
 
 1. **A shuffle is bounded by disk, not by memory.** Rows going from one node to another are held
-   in pieces (`PONDRA_SPILL_MB`, 64 MB); a piece past that size is written to the node's scratch
+   in pieces (`PONDRA_SHUFFLE_MEMORY_MB`, 64 MB); a piece past that size is written to the node's scratch
    folder, sent length-prefixed, and read back a piece at a time by whoever needs it. Nothing —
    the stage that makes it, the wire, the coordinator that finishes the query — ever holds a whole
    bucket. Three nodes shuffling 4 million distinct keys with the piece size set to 1 MB: the
