@@ -403,12 +403,15 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     if leader && lives {
         let (l, c, tokens) = (app.lake.clone(), app.members.clone(), app.auth.on()); // (beside serving, not before it: C5)
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+            // (what failed is said, unless the node's stop closed the catalog under it: a process that opens and closes a
+            // lake at once stops this mid-step, and a library prints nothing while all goes well, `inprocess_check.py quiet`)
+            let say = |what: String| if !l.cat.closed() { eprintln!("{what}") };
             let made = users::kept(&l).await == "none";
             match users::make_keys(&l).await {
-                Err(e) => eprintln!("the lake's keys (sessions', the nodes'): {e:#}"), // (sessions' signing key, and the nodes' own: `users.rs`)
+                Err(e) => say(format!("the lake's keys (sessions', the nodes'): {e:#}")), // (sessions' signing key, and the nodes' own: `users.rs`)
                 // (into every node's view at once: a node restarted before the next checkpoint
                 // couldn't check the nodes' key, and held its new leader's calls 10 s)
-                Ok(()) if made => l.cat.checkpoint().await.unwrap_or_else(|e| eprintln!("checkpoint: {e:#}")),
+                Ok(()) if made => l.cat.checkpoint().await.unwrap_or_else(|e| say(format!("checkpoint: {e:#}"))),
                 Ok(()) => {}
             }
             if backup::frozen(&l) {
@@ -417,22 +420,22 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             if tokens {
                 // (once, and for good: a node started by hand without them is then never open: `users::signed`)
                 if let Err(e) = users::mark_signed(&l).await {
-                    eprintln!("the lake's tokens aren't remembered: {e:#}");
+                    say(format!("the lake's tokens aren't remembered: {e:#}"));
                 }
             }
             match ext::rewrap(&l).await {
                 Ok(0) => {}
                 Ok(n) => eprintln!("rewrapped {n} secret{} with the master key in use now", if n == 1 { "" } else { "s" }),
-                Err(e) => eprintln!("secrets not rewrapped: {e:#}"),
+                Err(e) => say(format!("secrets not rewrapped: {e:#}")),
             }
             // (sealed once every node can read them sealed: tried each minute until then)
             let mut said = false;
             while let Err(e) = async { users::seal_keys(&l).await?; branch::seal_keys(&l).await }.await {
-                if !c.is_leader() {
+                if !c.is_leader() || l.cat.closed() {
                     break;
                 }
                 if !std::mem::replace(&mut said, true) {
-                    eprintln!("the lake's keys stay as they are for now: {e:#}");
+                    say(format!("the lake's keys stay as they are for now: {e:#}"));
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
