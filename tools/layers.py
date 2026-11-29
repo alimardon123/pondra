@@ -12,6 +12,10 @@ The page's target is counted the same way: each module's lines that name `target
 `module -> wasm32` with that many uses. The page's platform lives in web/, so the core names its target nowhere once
 step 2 and the later steps have moved each line (§9): a module that starts naming it fails, as does one naming it more.
 
+`unsafe` is counted the same way (Krishiv review U1, his yes 11-29): each module's `unsafe` words in code are an edge
+`module -> unsafe`, so only the modules the baseline names may hold any, and none more than it counts; step 16's crate
+cut makes it `#![forbid(unsafe_code)]` in each crate that has none.
+
   python3 tools/layers.py                  # report: counts by rule, every edge
   python3 tools/layers.py --baseline       # CI: fail on an edge the baseline doesn't have, or more uses along one
   python3 tools/layers.py --write-baseline # after a step removes edges, record what is left
@@ -58,6 +62,15 @@ WASM32 = re.compile(r'target_arch\s*=\s*"wasm32"')
 def wasm32_lines(files):
     """How many lines of these files name the page's target, in code (a `//` comment's mention doesn't count)."""
     return sum(1 for f in files for line in open(f, encoding="utf-8") if WASM32.search(line.split("//", 1)[0]))
+
+
+UNSAFE = re.compile(r"\bunsafe\b")
+
+
+def unsafe_uses(files):
+    """How many times these files say `unsafe` in code: a block, a function, an impl, an attribute (`#[unsafe(…)]`); a
+    comment's or a string's mention doesn't count (`strip_comments`)."""
+    return sum(len(UNSAFE.findall(strip_comments(open(f, encoding="utf-8").read()))) for f in files)
 
 
 def braces(text, start):
@@ -195,6 +208,9 @@ def main():
         n = wasm32_lines(files)
         if n:
             edges[f"{name} -> wasm32"] = ("names the page's target (its platform is web/'s: §9)", n)
+        n = unsafe_uses(files)
+        if n:
+            edges[f"{name} -> unsafe"] = ("holds unsafe code (only the modules the baseline names: U1)", n)
     if "--write-baseline" in sys.argv:
         with open(BASELINE, "w") as out:
             out.write("# Uses that break the floors, as main has them (tools/layers.py --write-baseline): each edge and how many\n")

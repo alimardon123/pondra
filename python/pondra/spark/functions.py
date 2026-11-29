@@ -5,6 +5,7 @@ Each builds a `Column` — its SQL, and the name PySpark would give its column (
 concatenation with a null is null, `dayofweek` counts from Sunday = 1, …).
 """
 from . import Column, UserDefinedFunction, _col, _lit
+from .errors import FALLBACK
 
 
 def col(name):
@@ -29,6 +30,12 @@ def _f(name, *cols, sql=None, label=None):
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
     inner = ", ".join(c.sql for c in cs)
     return Column(f"{sql or name}({inner})", label or f"{name}({', '.join(c._name for c in cs)})")
+
+
+def array_remove(col, element):
+    """Every element equal to `element` goes (SQL's array_remove drops the first one only)."""
+    x, e = _col(col), (element if isinstance(element, Column) else _lit(element))
+    return Column(f"array_remove_all({x.sql}, {e.sql})", f"array_remove({x._name}, {e._name})")
 
 
 def udf(f=None, returnType="string", *, useArrow=None):
@@ -353,4 +360,5 @@ def __getattr__(name):
     has none (`format_string`, `pmod`, `parse_url`, …); a name both have is DataFusion's meaning."""
     if name.startswith("_"):
         raise AttributeError(name)
+    FALLBACK.add(name)  # (a node without it refuses it by name: errors.for_node_error)
     return lambda *cols: _f(name, *cols)

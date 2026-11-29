@@ -159,7 +159,9 @@ pub(crate) fn refusal(sql: &str, extension: &str) -> Option<(&'static str, Strin
     refusal_in(crate::registry::get(), sql).filter(|(r, _)| r.extension == extension).map(|(r, why)| (r.code, why))
 }
 
-fn refusal_in(r: &Registry, sql: &str) -> Option<(&'static Refused, String)> {
+/// The entry `sql` is refused by in `r`, and what it says, whichever extension's it is: for the statements section, which
+/// says the refusals of the extensions whose statements it reads (`statements::matched`).
+pub(crate) fn refusal_in(r: &Registry, sql: &str) -> Option<(&'static Refused, String)> {
     r.find::<Refusals>()?.refusal(sql, |sql| taken_in(r, sql))
 }
 

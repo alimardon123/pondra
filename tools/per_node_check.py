@@ -63,6 +63,7 @@ PROCESS = {
     "budget.rs:GATES": "a bucket's turns (C5) are the machine's: the store limits requests per bucket, so every lake in this process that uses the bucket backs off together when it says slow down",
     "budget.rs:URGENT": "a bucket's few urgent turns (a claimer's mark, the inbox's bell) are the machine's, as its other turns are",
     "budget.rs:SHARES": "a branch's base's share of a bucket's turns, by the base's path: the machine's, as the bucket's turns are",
+    "vortex.rs:SESSION": "Vortex's session (a build with the `vortex` feature): its encodings, its Arrow conversions and the runtime its reads run on, the same for every lake; nothing of a lake's own",
     "cache.rs:OUTSIDE": "files outside the lakes, kept by the version each was listed at (invariant 96): nothing of a lake's own",
     "cli.rs:ERROR_LINES": "the process's logger, set by the command (`log` keeps one a process): it holds nothing",
     "codes.rs:SEEN": "the SQLSTATE codes other nodes answered with, each kept once as a &'static: the same five letters for every node",
@@ -175,7 +176,8 @@ PLAIN = {"std", "sync", "collections", "time", "path", "num", "borrow", "regex",
          "NonZeroUsize", "static",
          "crate", "registry", "BuiltIn",  # (a built-in extension's `registry::BuiltIn`: its names and a function, nothing to change)
          "languages", "Language",  # (a language of the registry's, `languages::Language`: its names and a function too)
-         "node_metrics", "Metric"}  # (a metric of the registry's, `node_metrics::Metric`: its words and how to read it, as well)
+         "node_metrics", "Metric",  # (a metric of the registry's, `node_metrics::Metric`: its words and how to read it, as well)
+         "Refused"}  # (a refused statement of the registry's, `refusals::Refused`: its words and what it says)
 # Where a `"PONDRA_…"` name isn't a setting anything reads, by file, with the reason.
 NOT_READ = {
     "ci.rs": "GitHub secrets' names, which `pondra ci init` sets for a repository's workflows",

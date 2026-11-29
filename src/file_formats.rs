@@ -22,6 +22,8 @@ use datafusion::common::ScalarValue;
 use std::collections::BTreeMap;
 
 pub mod parquet;
+#[cfg(feature = "vortex")]
+pub mod vortex; // (built with the `vortex` feature only)
 
 /// One file format a table's data files may be kept in.
 pub trait TableFileFormat: Sync + std::fmt::Debug {
@@ -272,7 +274,8 @@ mod tests {
     fn parquet_is_the_default_and_its_file_keeps_ranges() {
         let f = default();
         assert_eq!((f.name(), f.ending()), ("parquet", "parquet"));
-        assert!(named("parquet").is_some() && named("vortex").is_none());
+        assert!(named("parquet").is_some() && named("lance").is_none());
+        assert_eq!(named("vortex").is_some(), cfg!(feature = "vortex"), "Vortex's entry: only in a build with its feature");
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
         let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![Some(3), None, Some(-2)])), Arc::new(StringArray::from(vec!["b", "a", "c"]))];
         let mut w = f.writer(schema.clone(), &[]).unwrap();
@@ -291,18 +294,18 @@ mod tests {
     #[test]
     fn a_files_format_is_its_entrys() {
         let file = |path: &str, format: &str| crate::data_file::DataFile { path: path.into(), format: format.into(), ..Default::default() };
-        let (a, b, c) = (file("a", ""), file("b", "vortex"), file("c", ""));
+        let (a, b, c) = (file("a", ""), file("b", "lance"), file("c", ""));
         assert_eq!(of(&a).unwrap().name(), "parquet");
         assert_eq!(recorded(of(&a).unwrap()), "", "Parquet goes unsaid");
-        let err = of(&b).err().expect("no vortex here").to_string();
-        assert!(err.contains("b: a file in the vortex format"), "{err}");
+        let err = of(&b).err().expect("no lance here").to_string();
+        assert!(err.contains("b: a file in the lance format"), "{err}");
         let groups = by_format([&a, &c]).unwrap();
         assert_eq!(groups.iter().map(|(f, g)| (f.name(), g.iter().map(|f| f.path.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>(), [("parquet", vec!["a", "c"])]);
         assert!(by_format([&a, &b]).is_err());
         assert!(!serde_json::to_string(&a).unwrap().contains("format"), "an entry written as before");
         assert!(published(&a).is_ok());
         let held = published(&b).err().expect("held out of a publish").to_string();
-        assert!(held.contains("b: a file in the vortex format, which other engines don't read"), "{held}");
+        assert!(held.contains("b: a file in the lance format, which other engines don't read"), "{held}");
     }
 
     /// Parquet under another name: a second format, for a table whose files are in two.
