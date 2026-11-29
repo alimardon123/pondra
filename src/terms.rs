@@ -214,9 +214,10 @@ const READ_AGAIN: Duration = Duration::from_secs(60);
 /// ahead, is judged again once the node has read the bucket's clock (`read_bucket`), unless it did in the last
 /// `READ_AGAIN`: a machine whose clock is ahead must not take a live leader for gone and claim its lake (a `pondra sql`
 /// write fenced a live server so, and a member starting deposed it), nor one behind wait out a dead leader's mark. With
-/// no node, which keeps no reading, the bucket's clock is read for that mark alone: `pondra serve <folder>`'s DROP
-/// DATABASE and its sweep judge so before they delete a lake (`ddl::unled`), and on this machine's clock a minute ahead a
-/// live leader's mark looked a minute old (11-29 audit H2).
+/// no node, which keeps no reading, the bucket's clock is read for that mark alone: DROP DATABASE, its PURGE, a branch's
+/// drop and `pondra serve <folder>`'s sweep judge so before they delete a lake (`ddl::unled`; an asking node's reading is
+/// of its own lake's bucket), and on this machine's clock a minute ahead a live leader's mark looked a minute old (11-29
+/// audit H2).
 async fn age(store: &Store, at: chrono::DateTime<chrono::Utc>, node: Option<&NodeState>) -> i64 {
     let age = || node.map_or(crate::log::now_ms() as i64, |n| (n.bucket_us() / 1000) as i64) - at.timestamp_millis();
     let a = age();

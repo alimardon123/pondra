@@ -296,7 +296,7 @@ pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Ar
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
     let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take)), node)).await;
     if out.is_err() {
-        let _ = crate::ddl::delete_lake(&to, Some(node)).await; // (nothing half made stays)
+        let _ = crate::ddl::delete_lake(&to, reaches).await; // (nothing half made stays)
     }
     out
 }

@@ -230,7 +230,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let away = lake.node.reaches.of(&base); // (a base on another server: its key and its leader's URL, ADR-058)
     let dir = crate::ddl::full(&dir.unwrap_or_else(|| crate::ddl::beside(&lake.url, name)))?;
     ensure!(same_kind(&dir, &base), "a branch lives where its base does: {base} is {}", if crate::store::served(&base) { "a node's lake" } else if base.contains("://") { "in a bucket" } else { "a folder on this machine" });
-    let gone = crate::ddl::let_go(&dir, name, Some(&lake.node)).await?; // (a dropped one there, kept to be undropped: this one takes its place)
+    let gone = crate::ddl::let_go(&dir, name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: this one takes its place)
     if crate::ddl::has_catalog(&dir, Some(&lake.node.reaches)).await? {
         ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from);
         return Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await; // (an ATTACH plans nothing)
@@ -281,7 +281,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         Ok(v) => v,
         Err(e) => {
             // (nothing half made stays: the lake made for it, and the pins)
-            let _ = crate::ddl::delete_lake(&dir, Some(&lake.node)).await;
+            let _ = crate::ddl::delete_lake(&dir, Some(&lake.node.reaches)).await;
             for (b, key) in pinned {
                 let _ = unpin_in(lake, &b, &dir, key.as_deref()).await;
             }
@@ -558,7 +558,7 @@ pub async fn sweep(lake: &Lake) -> Result<()> {
     let now = crate::log::now_ms();
     for (key, p) in lake.cat.scan::<Pin>("pn/", "pn0").await? {
         if crate::undrop::lake_kept(&p.lake, Some(&lake.node.reaches)).await.ok().flatten().is_some_and(|k| now >= k.until()) {
-            if let Err(e) = crate::ddl::delete_lake(&p.lake, Some(&lake.node)).await {
+            if let Err(e) = crate::ddl::delete_lake(&p.lake, Some(&lake.node.reaches)).await {
                 eprintln!("letting dropped branch {} go: {e:#}", p.lake);
                 continue;
             }
