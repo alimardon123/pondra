@@ -18503,7 +18503,7 @@ def objects():
     checks["macros, secrets, external tables, a session's temporary tables, views and secrets: IF NOT EXISTS, OR REPLACE, both refused"] = \
         macros == [[{"x": 2}], [{"x": 4}], 500] and secrets == [True, 409, [{"scope": "http://127.0.0.1:9/c/"}], 500] \
         and externals == [True, 409, [{"a": 1}], [{"a": "1"}], 400] and temps == [200, 200, {"secret": "ts", "temporary": True, "exists": True}, [{"a": 1}], [{"a": 3}], 500, 500, 500, 500]
-    checks["OR REPLACE of a schema, a database, a user or a role: refused, saying what it would drop"] = all(k[0] == 500 for k in kept) \
+    checks["OR REPLACE of a schema, a database, a user or a role: refused by its words (501, 0A000), saying what it would drop"] = all(k[0] == 501 for k in kept) \
         and all("everything in it" in str(k[2]) for k in kept[:2]) and all("rights given to it" in str(k[2]) for k in kept[2:])
     # DETACH: rows stay, the flow stops, what follows keeps following the table
     q("ALTER MATERIALIZED VIEW eu DETACH")
@@ -19557,8 +19557,8 @@ def enums():
     q("CREATE TABLE people (id INT, name TEXT, feeling mood)")
     q("CREATE TABLE t2 (id INT, size ENUM('s', 'm', 'l'))")
     info["types"] = [same, again, bad_types, temp_enum]
-    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat 409, the rest 500)"] = \
-        same[0] == 200 and again[0] == 409 and all(r[0] == 500 for r in bad_types) and temp_enum[0] == 500
+    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat 409, OR REPLACE by its words 501, the rest 500)"] = \
+        same[0] == 200 and again[0] == 409 and all(r[0] == 500 for r in bad_types[:2]) and bad_types[2][0] == 501 and temp_enum[0] == 500
     # Labels and NULL go in from every door; SELECT reads them back as text
     q("INSERT INTO people VALUES (1, 'Ann', 'happy'), (2, 'Bo', 'sad'), (3, 'Cy', NULL)")
     q("INSERT INTO people SELECT id + 10, name, feeling FROM people WHERE id = 2")
