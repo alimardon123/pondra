@@ -227,19 +227,38 @@ pub fn trees() -> &'static Trees {
     crate::registry::get().section::<Trees>()
 }
 
-/// The front:
+/// What the front makes of a statement (step 8): the text it runs as, for the audit, the results cache's key and what a
+/// caller shows, and its tree where the front wrote one (`tree`, the statement context's kept parse of `text`). None: the
+/// text is the statement as it came, which the run parses once (`context::parse`). Phase 6 plans from it
+/// (`App::query_front`).
+pub struct Expanded {
+    pub text: String,
+    pub tree: Option<crate::context::Parsed>,
+}
+
+impl Expanded {
+    /// A statement's text as it is, with no tree of the front's.
+    pub fn of_text(text: String) -> Expanded { Expanded { text, tree: None } }
+}
+
+/// The front, as text: `expand_front`'s.
 pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<String, String>) -> Result<String> {
+    Ok(expand_front(host, sql, views).await?.text)
+}
+
+/// The front:
+pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<String, String>) -> Result<Expanded> {
     // (the registry's passes, each where its trigger is in the text, `passes.rs`: first the refusals, by name and with what
     // to write (1.1's statements, `kept.rs`; another database's, `dialect_stmts.rs`; MATCH_RECOGNIZE's SUBSET, `pattern.rs`))
     let passes = crate::passes::get();
     passes.refuse(sql)?;
     let sql = &match Host::own(host, sql).await? {
-        Own::Answer(q) => return Ok(q),
+        Own::Answer(q) => return Ok(Expanded::of_text(q)),
         Own::Go(sql) => sql,
     };
     // (`SUMMARIZE t` is the front's for every host, so a page and a node answer it alike)
     if let Some(q) = crate::friendly::summarize(host, sql).await? {
-        return Ok(q);
+        return Ok(Expanded::of_text(q));
     }
     // (then the text's passes, in order: `spark_sql('…')` as Pondra's SQL; `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
     // measure, a subquery before MATCH_RECOGNIZE: each as SQL that parses)
@@ -249,7 +268,7 @@ pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<Stri
     let named = |n: &String| crate::text::mentions(sql, n);
     let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::expander::FROM_FIRST.is_match(sql) || crate::ext_names::mentions(sql)
         || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(");
-    let as_written = || Ok(crate::expander::named_apart(sql).unwrap_or_else(|| sql.to_string()));
+    let as_written = || Ok(Expanded::of_text(crate::expander::named_apart(sql).unwrap_or_else(|| sql.to_string())));
     let measure_views = Host::measure_views(host, sql).await?;
     let measured = crate::measures::wanted(sql, &measure_views); // (a view with measures read, or a measure named)
     let mut wants = passes.wants(sql);
@@ -262,7 +281,7 @@ pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<Stri
         Ok(stmts) => stmts,
         // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives)
         Err(e) if crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
-        Err(_) => return if expands { Ok(sql.to_string()) } else { as_written() },
+        Err(_) => return if expands { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::generic(sql).is_err();
@@ -293,7 +312,9 @@ pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<Stri
     if !changed {
         return as_written();
     }
-    Ok(crate::text::text_kept(stmts)) // (kept as the printed text's parse: the engine plans from the tree, `parsed::keep`)
+    let text = crate::text::text_kept(stmts); // (kept as the printed text's parse: the engine plans from the tree, `parsed::keep`)
+    let tree = crate::context::already(&text);
+    Ok(Expanded { text, tree })
 }
 
 #[cfg(test)]

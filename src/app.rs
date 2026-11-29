@@ -189,6 +189,14 @@ fn excluded(query: &str, error: &str) -> bool {
 impl App {
     pub fn log(&self) -> anyhow::Result<&Log> { self.log.as_deref().ok_or_else(|| anyhow::anyhow!("read-only node")) }
 
+    /// Phase 6's entry (step 8, l6/step8-run-plan.md): a statement as the front made it (`front::Expanded`), its `$n`
+    /// bound to `params`, planned and run. Until it plans from `front.tree` (L1's part), it runs `front.text`, whose
+    /// tree the statement's context keeps, so the engine plans it without parsing it again.
+    pub async fn query_front(&self, front: &crate::front::Expanded, params: &[datafusion::scalar::ScalarValue], spread: Option<&str>, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
+        anyhow::ensure!(params.is_empty(), "typed parameters are bound in phase 6, which takes none yet");
+        self.query(&front.text, spread, scope).await
+    }
+
     /// Run a query for `scope` (its asker's: `routines::Who`): across the cluster when the tables are big (`spread`: "1"
     /// always, "0" never).
     pub async fn query(&self, query: &str, spread: Option<&str>, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {

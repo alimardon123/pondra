@@ -622,9 +622,15 @@ fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 ///
 /// The current session's search path is written in first (`path.rs`), so every door, a task's body
 /// and a spread query see full names. Stored SQL is read with `expand_stored` instead.
-pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
+pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { Ok(expand_front(lake, sql, scope).await?.text) }
+
+/// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
+pub(crate) async fn expand_front(lake: &Lake, sql: &str, scope: &Scope) -> Result<crate::front::Expanded> {
     let sql = crate::path::door(lake, sql, &std::collections::HashSet::new()).await?;
-    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?)) // (a macro's `current_*`: its caller's, as `prepare`)
+    let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
+    let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
+    let tree = front.tree.filter(|_| text == front.text);
+    Ok(crate::front::Expanded { text, tree })
 }
 
 /// `expand` for SQL that is already stored (a view's, a file's query): read as it was made, without
