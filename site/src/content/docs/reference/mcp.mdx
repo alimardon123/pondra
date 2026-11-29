@@ -70,7 +70,8 @@ Every request is a JSON-RPC message in a `POST`. A `GET` answers `405`.
 A tool that fails is not a protocol error: it answers with `"isError": true` and the reason as the
 text, which the agent can read and act on (`no tool nosuch`, `this token may not write`, or the
 SQL error), after Postgres's code for it: `SQLSTATE 23514: new row for relation "t" violates check
-constraint …` ([error codes](/pondra/reference/postgres/#error-codes)).
+constraint …` ([error codes](/pondra/reference/postgres/#error-codes)). For a syntax error in a
+`query` or `write`, the text also shows the line it stood on and a `^` under the spot, as psql does.
 
 A `write` of `BEGIN`, `COMMIT` or `ROLLBACK` with no session is refused (`SQLSTATE 0A000`): a transaction needs
 one. Send several statements in one `write` call with no session, `BEGIN; …; COMMIT`, and they run as one transaction.

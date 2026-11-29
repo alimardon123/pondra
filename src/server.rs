@@ -1393,8 +1393,9 @@ impl IntoResponse for E {
     }
 }
 
-/// An error as a response: its words are the body, its SQLSTATE the `x-pondra-sqlstate` header, and its status the one
-/// its code stands for, unless the caller gives its own (a database server answers its own errors this way too).
+/// An error as a response: its words are the body, its SQLSTATE the `x-pondra-sqlstate` header, where it stood in the
+/// statement `x-pondra-position` (`codes::at`), and its status the one its code stands for, unless the caller gives its
+/// own (a database server answers its own errors this way too).
 /// The words are told as to a caller not shown code (`codes::unquoted`), and the full ones ride along as `Told` for
 /// `guard`, which knows who asked: an answer made away from a request is never told more than that.
 pub fn error_response(status: Option<StatusCode>, e: &anyhow::Error) -> Response {
@@ -1402,6 +1403,9 @@ pub fn error_response(status: Option<StatusCode>, e: &anyhow::Error) -> Response
     let told = crate::codes::unquoted(&full);
     let status = status.unwrap_or_else(|| StatusCode::from_u16(mapped).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     let mut r = (status, [("x-pondra-sqlstate", code)], told.clone()).into_response();
+    if let Some(position) = crate::codes::at(e) {
+        r.headers_mut().insert("x-pondra-position", position.into()); // (where in the statement it stood, E1)
+    }
     if full != told {
         r.extensions_mut().insert(Told(full));
     }
@@ -1428,6 +1432,15 @@ fn told_to(shows_code: bool, mut r: Response) -> Response {
 #[cfg(test)]
 mod tests {
     async fn said(r: axum::response::Response) -> String { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() }
+
+    /// An error that stood at a spot in its statement says where, beside its SQLSTATE (E1); one that didn't, nothing.
+    #[test]
+    fn an_error_response_says_where_it_stood() {
+        let r = super::error_response(None, &crate::codes::At::on(crate::codes::coded("42601", "syntax error: x"), 15));
+        assert_eq!(r.headers()["x-pondra-sqlstate"], "42601");
+        assert_eq!(r.headers()["x-pondra-position"], "15");
+        assert!(super::error_response(None, &anyhow::anyhow!("no table t")).headers().get("x-pondra-position").is_none());
+    }
 
     /// An error's quoted lines (a procedure's traceback) are told only to a caller shown code, and cut for any other: the
     /// guard decides by the principal it signed in (`told_to`), and an answer made away from it is told as to no one.

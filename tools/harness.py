@@ -16852,6 +16852,22 @@ def begin():
         codes[what] = (st, pg)
     want = {"no table": "42P01", "no column": "42703", "syntax": "42601", "check": "23514", "divide": "22012"}
     checks["SQLSTATE over HTTP (x-pondra-sqlstate) and the Postgres port, as Postgres's"] = all(codes[k] == (v, v) for k, v in want.items())
+    # Where a syntax error stood (E1): its position in the text as sent, from 1, as Postgres's P counts; a script's from
+    # its own start; none for an error at no spot of the text.
+    def stood(stmt):
+        c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
+        c.request("POST", "/sql", stmt.encode())
+        r = c.getresponse(); r.read()
+        return r.getheader("x-pondra-position")
+    places = {s: stood(s) for s in ("SELEC 1", "SELECT 1 FORM accounts", "SELECT 1;\nSELECT 2 3", "SELECT (1", "SELECT nope FROM accounts")}
+    try:
+        con.sql("SELECT 1 FORM accounts").collect()  # (a query runs when asked)
+        py_at = None
+    except pondra.PondraError as e:
+        py_at = e.position
+    stood_info = [places, py_at]
+    checks["…and where a syntax error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
+        "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": None} and py_at == 15
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
@@ -16863,6 +16879,7 @@ def begin():
     # SQLAlchemy and psycopg send. Each part uses names of its own (the tag), so the parts don't meet.
     import pandas as pd, sqlalchemy as sa
     dsn, tag, info = f"host=127.0.0.1 port={pga} user=u dbname=lake", uuid.uuid4().hex[:8], {}
+    info["stood"] = stood_info
     ids = lambda t: sorted(r["id"] for r in q(f"SELECT id FROM {t}"))
     def seed(c, name, end):  # BEGIN, CREATE TABLE, three INSERTs, then `end`: the notices the connection got
         notes = []

@@ -183,13 +183,18 @@ fn worded<T>(req: &Request<T>) -> Worded { Worded::of(&caller(req).scope) }
 impl Worded {
     fn of(scope: &crate::rights::Scope) -> Self { Worded(scope.shows_code()) }
 
-    /// An error as a gRPC status: the nearest code to its SQLSTATE, which rides along in `x-pondra-sqlstate`, and its words
-    /// as every door tells them (`codes::answer`).
+    /// An error as a gRPC status: the nearest code to its SQLSTATE, which rides along in `x-pondra-sqlstate`, where it stood in
+    /// its statement (`x-pondra-position`, if it says), and its words as every door tells them (`codes::answer`).
     fn status(self, e: impl Into<anyhow::Error>) -> Status {
         let e = e.into();
         let (_, code, words) = crate::codes::answer(&e, self.0); // (the code and words every door gives)
         let mut s = Status::new(grpc(code), words);
         s.metadata_mut().insert("x-pondra-sqlstate", tonic::metadata::MetadataValue::from_static(code));
+        if let Some(position) = crate::codes::at(&e) {
+            if let Ok(value) = tonic::metadata::MetadataValue::try_from(position.to_string()) {
+                s.metadata_mut().insert("x-pondra-position", value); // (where in the statement it stood, E1)
+            }
+        }
         s
     }
 
@@ -1393,6 +1398,13 @@ mod tests {
         let mut own = Status::unimplemented("no");
         own.metadata_mut().insert("x-pondra-sqlstate", tonic::metadata::MetadataValue::from_static("42P01"));
         assert_eq!(header(coded(own)), "42P01");
+    }
+
+    #[test]
+    fn a_syntax_error_carries_its_position_in_its_header() {
+        let position = |e: anyhow::Error| Worded(true).status(e).metadata().get("x-pondra-position").map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(position(crate::codes::At::on(crate::codes::coded("42601", "syntax error: x"), 15)).as_deref(), Some("15"));
+        assert_eq!(position(crate::codes::coded("42601", "syntax error: x")), None, "an error with no place carries none");
     }
 
     #[test]

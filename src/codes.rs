@@ -4,13 +4,14 @@
 //! `PondraError.sqlstate`. So a client can tell a constraint from a syntax error, and retry what a
 //! conflict refused (40001), without reading words. A typed error says its code; DataFusion's and
 //! the rest are known by their words; anything else is XX000 (internal_error), as in Postgres.
+//! An error may also say where in its statement's text it stood (`At`, E1), which each door says once beside the code.
 
 /// The SQLSTATE of an error.
 pub fn of(e: &anyhow::Error) -> &'static str {
-    if let Some(v) = e.chain().find_map(|c| c.downcast_ref::<Violation>()) {
+    if let Some(v) = links(e).into_iter().find_map(|c| c.downcast_ref::<Violation>()) {
         return v.1; // check_violation (a table's CHECK, a view's expectation), or an enum's invalid_text_representation
     }
-    if let Some(c) = e.chain().find_map(|c| c.downcast_ref::<Coded>()) {
+    if let Some(c) = links(e).into_iter().find_map(|c| c.downcast_ref::<Coded>()) {
         return c.0;
     }
     if let Some(code) = machine(e) {
@@ -32,7 +33,7 @@ fn machine(e: &anyhow::Error) -> Option<&'static str> {
     use std::io::ErrorKind as K;
     #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
     let mut bucket = None; // (a store's Generic error: the bucket's own, unless what it carries says otherwise)
-    for c in e.chain() {
+    for c in links(e) {
         if let Some(io) = c.downcast_ref::<std::io::Error>() {
             return match io.kind() {
                 K::NotFound => None,
@@ -193,7 +194,7 @@ pub struct Coded(pub &'static str, pub String);
 /// where `of` finds it again as the error's source (a function's own error is 38000 at every door, not an internal one);
 /// the rest go in words. A Python function's and an extension's both (`pyfn.rs`, `extension.rs`).
 pub fn for_datafusion(e: anyhow::Error) -> datafusion::error::DataFusionError {
-    match e.chain().find_map(|c| c.downcast_ref::<Coded>()) {
+    match links(&e).into_iter().find_map(|c| c.downcast_ref::<Coded>()) {
         Some(c) => datafusion::error::DataFusionError::External(Box::new(Coded(c.0, format!("{e:#}")))),
         None => datafusion::error::DataFusionError::Execution(format!("{e:#}")),
     }
@@ -218,6 +219,94 @@ impl std::fmt::Display for Violation {
 }
 
 impl std::error::Error for Violation {}
+
+/// Where in its statement's own text an error stood (E1, l6/e1-plan.md): its position in characters from the text's
+/// start, the first at 1, as Postgres's `P` field counts. An error carries it only where the spot is known in the text
+/// its caller sent (`parsed::located`), and each door says it once, beside the SQLSTATE (`x-pondra-position`), in no
+/// new words. It stands in the error's chain in place of the error it carries, which says the same words and whose
+/// causes follow it, so `{e}`, `{e:#}` and `words` read as they did; `of` and the rest that look for a typed error
+/// look through it (`links`).
+pub struct At {
+    position: usize,
+    error: anyhow::Error,
+}
+
+impl At {
+    /// `error`, standing at `position` in its statement's text.
+    pub fn on(error: anyhow::Error, position: usize) -> anyhow::Error { anyhow::Error::new(At { position, error }) }
+}
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.error) } // (its first words only: the rest are its causes)
+}
+
+impl std::fmt::Debug for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("At").field("position", &self.position).field("error", &self.error).finish() }
+}
+
+impl std::error::Error for At {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.error.chain().nth(1) }
+}
+
+/// Where `e` stood in its statement's text (`At`): its position from 1, in characters; None where it isn't known.
+pub fn at(e: &anyhow::Error) -> Option<usize> { e.chain().find_map(|c| c.downcast_ref::<At>()).map(|a| a.position) }
+
+/// `e`'s chain with an `At` read as the error it carries, so a typed error under one is still found.
+fn links(e: &anyhow::Error) -> Vec<&(dyn std::error::Error + 'static)> {
+    let mut out = vec![];
+    for c in e.chain() {
+        match c.downcast_ref::<At>() {
+            Some(a) => {
+                out.extend(links(&a.error));
+                break;
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where sqlparser's words say it stopped: `Some((line, column))` for `… at Line: l, Column: c`, `Some(None)` for the
+/// text's end (`found: EOF`), None when they say nowhere. The last place said is the one.
+pub fn stopped(said: &str) -> Option<Option<(u64, u64)>> {
+    if said.contains("found: EOF") {
+        return Some(None);
+    }
+    let at = |key: &str| said.rsplit_once(key).and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+    Some(Some((at("at Line: ")?, at(", Column: ")?)))
+}
+
+/// The position in `sql` (from 1, in characters) of sqlparser's `line` and `column` (both from 1, a column in
+/// characters, as its tokenizer counts them), or of the text's end (None: one past its last character that isn't a
+/// space, as Postgres says "at end of input"). None: no such place in `sql`.
+pub fn position(sql: &str, place: Option<(u64, u64)>) -> Option<usize> {
+    let Some((line, column)) = place else { return Some(sql.trim_end().chars().count() + 1) };
+    let (line, column) = (usize::try_from(line).ok()?.checked_sub(1)?, usize::try_from(column).ok()?);
+    let mut lines = sql.split('\n');
+    let before: usize = lines.by_ref().take(line).map(|l| l.chars().count() + 1).sum();
+    let this = lines.next()?.chars().count();
+    (column >= 1 && column <= this + 1).then_some(before + column)
+}
+
+/// The spot at `position` in `sql`, drawn as psql draws it: `LINE {n}: ` and the line that holds it, then a `^` under its
+/// character (or one past the line's last, for the end of input). None where `position` is 0 or past the text's end + 1.
+pub fn caret(sql: &str, position: usize) -> Option<String> {
+    if position == 0 || position > sql.chars().count() + 1 {
+        return None;
+    }
+    let mut start = 0;
+    for (i, line) in sql.split('\n').enumerate() {
+        let len = line.chars().count();
+        if position <= start + len + 1 {
+            let column = position - start;
+            let prefix = format!("LINE {}: ", i + 1);
+            let shown = line.strip_suffix('\r').unwrap_or(line);
+            return Some(format!("{prefix}{shown}\n{}^", " ".repeat(prefix.chars().count() + column - 1)));
+        }
+        start += len + 1;
+    }
+    None
+}
 
 /// A code another node answered with (`x-pondra-sqlstate`), as one of this node's: five digits or
 /// capital letters, each kept once (a code is `&'static`). XX000 says nothing, so it is none.
@@ -471,6 +560,36 @@ mod tests {
         let quoted = Parser::parse_sql(&GenericDialect {}, "SELECT \"a\" FROM").unwrap_err();
         let e = anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(quoted), None));
         assert!(!super::words(&e).contains("\\") && super::words(&e).matches("syntax error").count() == 1, "{}", super::words(&e));
+    }
+
+    /// An error that says where it stood reads as it did, keeps its code, and is found under a context added after it.
+    #[test]
+    fn an_error_says_where_it_stood_in_the_words_it_had() {
+        let e = || super::coded("23514", "a CHECK refused it").context("writing t");
+        let at = super::At::on(e(), 7);
+        assert_eq!((format!("{at}"), format!("{at:#}"), super::words(&at)), (format!("{}", e()), format!("{:#}", e()), super::words(&e())));
+        assert_eq!((super::of(&at), super::at(&at), super::at(&e())), ("23514", Some(7), None));
+        let later = at.context("statement 2");
+        assert_eq!((super::of(&later), super::at(&later)), ("23514", Some(7)));
+        assert!(matches!(super::for_datafusion(later), datafusion::error::DataFusionError::External(_)), "still coded for DataFusion");
+        assert_eq!(super::stopped("Expected: an SQL statement, found: SELEC at Line: 1, Column: 1"), Some(Some((1, 1))));
+        assert_eq!((super::stopped("Expected: ), found: EOF"), super::stopped("no table t")), (Some(None), None));
+        let position = super::position;
+        assert_eq!(position("SELEC 1", Some((1, 1))), Some(1));
+        assert_eq!(position("SELECT 1,\n  2 3", Some((2, 5))), Some(15), "the lines before, each with its newline");
+        assert_eq!(position("SELECT 'é' x y", Some((1, 14))), Some(14), "characters, not bytes");
+        assert_eq!(position("SELECT (1  \n", None), Some(10), "the end: one past the last character that isn't a space");
+        assert_eq!((position("SELECT 1", Some((2, 1))), position("SELECT 1", Some((1, 10))), position("SELECT 1", Some((1, 9)))), (None, None, Some(9)));
+    }
+
+    #[test]
+    fn a_caret_is_drawn_under_the_spot_as_psql_draws_it() {
+        let caret = super::caret;
+        assert_eq!(caret("SELEC 1", 1).as_deref(), Some("LINE 1: SELEC 1\n        ^"));
+        assert_eq!(caret("SELECT 1;\nSELECT 2 3", 20).as_deref(), Some("LINE 2: SELECT 2 3\n                 ^"), "LINE 2, under the 3");
+        assert_eq!(caret("SELECT 'é' x y", 14).as_deref(), Some("LINE 1: SELECT 'é' x y\n                     ^"), "under the y, counting characters");
+        assert_eq!(caret("SELECT (1", 10).as_deref(), Some("LINE 1: SELECT (1\n                 ^"), "one past the end");
+        assert_eq!((caret("SELEC 1", 0), caret("SELEC 1", 99), caret("SELECT 1;\nSELECT 2 3", 99)), (None, None, None));
     }
 
     #[test]
