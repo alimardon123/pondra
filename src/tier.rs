@@ -282,10 +282,12 @@ async fn without_struct_ids(lake: &Lake, table: &str, meta: &mut TableMeta, at_m
 }
 
 /// Do a file's struct columns' fields have their field ids (`field_ids`)? Its Parquet footer says. A file whose size
-/// its record doesn't keep is taken as having none (rewriting it costs a write, nothing else).
+/// its record doesn't keep is taken as having none (rewriting it costs a write, nothing else), and so is one in another
+/// format (`DataFile::format`), kept from before the table went back to Parquet to publish: it has no Parquet footer,
+/// and other engines don't read it until it is rewritten in Parquet (`file_formats::published`).
 async fn struct_ids(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: DataFile) -> Result<bool> {
     use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY as ID;
-    if f.bytes == 0 {
+    if f.bytes == 0 || !f.format.is_empty() {
         return Ok(false);
     }
     let url = datafusion::datasource::listing::ListingTableUrl::parse(lake.full(&f.path))?;
@@ -1836,6 +1838,8 @@ mod tests {
         assert_eq!(first.into_iter().chain(second).collect::<Vec<_>>(), [older.clone()], "two rounds of one footer find the older file");
         let ctx = lake.session();
         assert!(!struct_ids(&lake, &ctx, meta.files[1].clone()).await? && struct_ids(&lake, &ctx, meta.files[0].clone()).await?);
+        let other = DataFile { path: format!("data/{}/kept.lance", meta.folder("t")), rows: 2, bytes: 9, format: "lance".into(), ..Default::default() };
+        assert!(!struct_ids(&lake, &ctx, other).await?, "a file in another format: rewritten in Parquet, its bytes unread");
         assert!(maintain(&lake, "t", &["me".to_string()], "me", false).await?);
         let after = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
         assert!(after.struct_ids && after.struct_ids_after.is_none() && !unchecked(&after));
