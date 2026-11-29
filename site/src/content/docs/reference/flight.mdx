@@ -34,7 +34,9 @@ checked here.
 
 An error is a gRPC status near its meaning (`NOT_FOUND` for no such table, `FAILED_PRECONDITION`
 for a `CHECK`, `ABORTED` for a conflict…), with Postgres's code in its metadata as
-`x-pondra-sqlstate`. ADBC shows it in the error's `details`.
+`x-pondra-sqlstate`. ADBC shows it in the error's `details`. A syntax error also carries
+`x-pondra-position`: where it stood in the statement as sent, counting characters from 1, as
+Postgres's position does.
 
 Flight SQL's other commands are not implemented: prepared statements (so bound parameters too), keys,
 savepoints, and cancelling a query. Each answers `Unimplemented`. Put values in the SQL text instead.

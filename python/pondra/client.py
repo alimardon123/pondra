@@ -79,11 +79,13 @@ def _json_rows(out):
 
 class PondraError(RuntimeError):
     """An error from a node: its words, and `sqlstate`, Postgres's code for it (`23514` a CHECK,
-    `42P01` no such table, `40001` a conflict worth trying again…; `XX000` anything else)."""
+    `42P01` no such table, `40001` a conflict worth trying again…; `XX000` anything else).
+    `position` is where in the statement it stood, in characters from 1 as Postgres counts
+    them (`x-pondra-position`), or None where the node doesn't say."""
 
-    def __init__(self, message, sqlstate=None, status=None):
+    def __init__(self, message, sqlstate=None, status=None, position=None):
         super().__init__(message)
-        self.sqlstate, self.status = sqlstate or "XX000", status
+        self.sqlstate, self.status, self.position = sqlstate or "XX000", status, position
 
 
 # A node's SQLSTATE class names the kind of error a client raises: dbapi.py's PEP 249 classes and
@@ -298,7 +300,8 @@ class Pondra:
                 self._heard(e.headers)
                 self._holds(url, path, e.headers)
                 code = e.headers.get("x-pondra-sqlstate") if e.headers else None
-                error = PondraError(f"{e.code}: {e.body.decode(errors='replace')}", code, e.code)
+                at = e.headers.get("x-pondra-position") if e.headers else None
+                error = PondraError(f"{e.code}: {e.body.decode(errors='replace')}", code, e.code, int(at) if at and at.isdigit() else None)
                 unrun = e.code == 503 and e.headers.get("retry-after") or code == "57P03"  # (stopping, or a leader cut off: it ran nothing)
                 if not (unrun or again and (e.code in (502, 504) or code in _TRY_AGAIN)):
                     raise error from None

@@ -54,9 +54,11 @@ pub enum Answer<O> {
 }
 
 /// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as `wire` encodes it. It is read in
-/// a context of its own (`context::scope`), and a script's statements each in theirs (`routines::one`).
+/// a context of its own (`context::scope`), and a script's statements each in theirs (`routines::one`). An error that
+/// stood at a spot in the text as sent says where (`parsed::located`, E1).
 pub async fn run<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
-    crate::context::scope(run_in(app, req, how, who, wire)).await
+    let sent = req.sql.clone();
+    crate::context::scope(run_in(app, req, how, who, wire)).await.map_err(|e| crate::parsed::located(&sent, e))
 }
 
 async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {

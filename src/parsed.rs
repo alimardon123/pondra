@@ -124,14 +124,39 @@ pub(crate) fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> {
 /// Where in the text a parse error stood, as sqlparser says it (`at Line: l, Column: c`; the text's end for `found:
 /// EOF`), to compare two errors: (0, 0) when it says nowhere.
 fn reached(e: &ParserError) -> (u64, u64) {
-    let said = e.to_string();
-    if said.contains("found: EOF") {
-        return (u64::MAX, u64::MAX);
+    match crate::codes::stopped(&e.to_string()) {
+        Some(Some(place)) => place,
+        Some(None) => (u64::MAX, u64::MAX),
+        None => (0, 0),
     }
-    let at = |key: &str| said.rsplit_once(key).and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
-    match (at("at Line: "), at(", Column: ")) {
-        (Some(l), Some(c)) => (l, c),
-        _ => (0, 0),
+}
+
+/// `e` with the spot it stood at in `sql`, the text its caller sent (`codes::At`), when it is the parser's error and a
+/// parse of `sql` itself stops there with the same words (generic's, as the engine parses, or the front's, `pondra`).
+/// So a spot is said only in the caller's own text: never in one a text pass rewrote, a language translated or a
+/// script cut into statements (each statement's parse counts from its own start, the whole text's from the script's).
+/// Else `e` as it is. On an error's way out only, so no statement that runs pays for it.
+pub(crate) fn located(sql: &str, e: anyhow::Error) -> anyhow::Error {
+    // (the parser's words without their place: `Expected: …, found: x` of `… at Line: 1, Column: 8`)
+    fn unplaced(said: &str) -> Option<&str> {
+        match said.rsplit_once(" at Line: ") {
+            Some((words, _)) => Some(words),
+            None => said.contains("found: EOF").then_some(said),
+        }
+    }
+    if crate::codes::at(&e).is_some() {
+        return e;
+    }
+    let words = crate::codes::words(&e);
+    let Some(said) = words.split_once("syntax error: ").and_then(|(_, said)| unplaced(said)) else { return e };
+    let stood = [generic(sql).err(), pondra(sql).err()].into_iter().flatten().find_map(|theirs| {
+        let theirs = theirs.to_string();
+        let theirs = theirs.strip_prefix("sql parser error: ").unwrap_or(&theirs);
+        (unplaced(theirs) == Some(said)).then(|| crate::codes::stopped(theirs)).flatten()
+    });
+    match stood.and_then(|place| crate::codes::position(sql, place)) {
+        Some(position) => crate::codes::At::on(e, position),
+        None => e,
     }
 }
 
@@ -162,6 +187,24 @@ pub(crate) fn checked() -> bool { crate::env::front_checked() }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A parse error says where it stood in the text as sent: where that text's own parse stops with the same words, a
+    /// script's counted from its start; nowhere when the text as sent stops elsewhere, or parses.
+    #[test]
+    fn a_parse_error_says_where_it_stood_in_the_text_as_sent() {
+        let failed = |sql: &str| anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(generic(sql).unwrap_err()), None));
+        let at = |sent: &str, parsed: &str| crate::codes::at(&located(sent, failed(parsed)));
+        assert_eq!(at("SELEC 1", "SELEC 1"), Some(1));
+        assert_eq!(at("SELECT 1 FORM t", "SELECT 1 FORM t"), Some(15));
+        assert_eq!(at("SELECT 1;\nSELECT 2 3", "SELECT 2 3"), Some(20), "a script's second statement: from the script's start");
+        assert_eq!(at("SELECT (1", "SELECT (1"), Some(10), "the end");
+        assert_eq!(at("SELECT 1", "SELEC 1"), None, "the text as sent parses: the spot is in another text");
+        assert_eq!(at("SELECT (1", "SELEC 1"), None, "it stops elsewhere, in other words");
+        assert_eq!(crate::codes::at(&located("SELECT 1", anyhow::anyhow!("no table t"))), None, "not the parser's");
+        let twice = located("SELECT 1 FORM t", crate::codes::At::on(failed("SELEC 1"), 3));
+        assert_eq!(crate::codes::at(&twice), Some(3), "a spot said already stays");
+        assert_eq!(crate::codes::words(&located("SELEC 1", failed("SELEC 1"))), crate::codes::words(&failed("SELEC 1")), "in the same words");
+    }
 
     #[test]
     fn a_text_parses_as_sqlparser_parses_it_again_and_again() {

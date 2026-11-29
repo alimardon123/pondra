@@ -67,7 +67,7 @@ def for_node_error(e):
         cls = _BY_KIND.get(_error_kind(e.sqlstate))
     if cls is None or type(e) is not PondraError:
         return e
-    return cls(str(e), e.sqlstate, e.status)
+    return cls(str(e), e.sqlstate, e.status, e.position)
 
 
 def surfacing(fn):

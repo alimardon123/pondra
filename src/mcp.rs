@@ -182,7 +182,12 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
             // (a tool error, which the agent sees and can act on: Postgres's code and the words every door gives, a
             // routine's code cut for a caller who may not see it)
             let (_, code, words) = crate::codes::answer(&e, who.scope.shows_code());
-            (format!("SQLSTATE {code}: {words}"), true)
+            // (a `query` or `write` that stood at a spot in its SQL shows the line, and a `^` under the spot, as psql does)
+            let spot = match params["name"].as_str() {
+                Some("query" | "write") => crate::codes::at(&e).and_then(|p| crate::codes::caret(arg("sql"), p)),
+                _ => None,
+            };
+            (format!("SQLSTATE {code}: {words}{}", spot.map(|c| format!("\n{c}")).unwrap_or_default()), true)
         }
     };
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": error}))

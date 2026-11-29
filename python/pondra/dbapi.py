@@ -32,9 +32,10 @@ class Warning(Exception):  # noqa: A001 (PEP 249's name)
 
 
 class Error(Exception):
-    def __init__(self, message="", sqlstate=None):
+    def __init__(self, message="", sqlstate=None, position=None):
         super().__init__(message)
         self.sqlstate = self.pgcode = sqlstate  # (psycopg's .sqlstate; psycopg2's .pgcode: both kept)
+        self.position = position  # (where in the statement it stood, from 1: psycopg's .diag.statement_position)
 
 
 class InterfaceError(Error):
@@ -78,7 +79,7 @@ def _error(e):
     """A client's error as the PEP 249 error of its SQLSTATE class (a network error is an OperationalError)."""
     if isinstance(e, PondraError):
         code = e.sqlstate or ""
-        return _KIND_CLASS.get(_error_kind(code), DatabaseError)(str(e), code)
+        return _KIND_CLASS.get(_error_kind(code), DatabaseError)(str(e), code, e.position)
     return OperationalError(str(e))
 
 
