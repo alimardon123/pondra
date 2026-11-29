@@ -813,8 +813,10 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         if let Some(done) = one_pass(lake, table, meta, m, what, twice, upto, scope).await? {
             return done.ok_or_else(&matched_twice);
         }
-        if twice {
-            let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID));
+        // (a target row a WHEN MATCHED takes for two source rows: one no clause takes changes nothing, as in `one_pass`)
+        let takes: Vec<String> = m.clauses.iter().filter(|c| c.kind == Kind::Matched).map(|c| format!("WHEN coalesce(({}), false) THEN 1", c.when.as_deref().unwrap_or("true"))).collect();
+        if twice && !takes.is_empty() {
+            let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE {} END = 1 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
             let ctx = session(lake, &twice, upto, scope).await?;
             if ctx.sql(&twice).await?.count().await? > 0 {
                 return Err(matched_twice());
@@ -914,13 +916,17 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     let matched = format!("{a}.{} IS NOT NULL", q(ROW_ID)); // (a target row's id is never NULL: NULL is a source row no row matched)
     let every_matched = m.clauses.iter().all(|c| c.kind == Kind::Matched);
     let olds = m.clauses.iter().any(|c| c.kind == Kind::Matched);
-    // Each clause's condition: its kind, its own WHEN, and no earlier clause of its kind's, so a value is worked out only
-    // for the rows its clause takes (a CASE's THEN is evaluated on the rows its WHEN holds for).
-    let conds: Vec<String> = m.clauses.iter().enumerate().map(|(i, c)| {
-        let earlier: Vec<String> = m.clauses[..i].iter().filter(|e| e.kind == c.kind).map(|e| format!(" AND NOT coalesce(({}), false)", e.when.as_deref().unwrap_or("true"))).collect();
-        let kind = if c.kind == Kind::Matched { matched.clone() } else { format!("NOT ({matched})") };
-        format!("({kind}) AND coalesce(({}), false){}", c.when.as_deref().unwrap_or("true"), earlier.concat())
-    }).collect();
+    // Clause i's CASE, as lazy as Postgres is: a row takes the first clause of its kind whose WHEN holds, and a clause's WHEN is
+    // worked out only for the rows of its kind no earlier clause of its kind took, its value only for the rows it takes. A
+    // CASE's WHEN is evaluated on the rows no earlier WHEN held for, and its THEN on those its WHEN holds for, where an AND
+    // works out both of its sides on every row (a WHEN NOT MATCHED's `10 / s.d > 1` on a matched row whose d is 0: 11-29 audit M1).
+    let when = |c: &Clause| format!("coalesce(({}), false)", c.when.as_deref().unwrap_or("true"));
+    let taken = |i: usize, then: &str| {
+        let c = &m.clauses[i];
+        let other = if c.kind == Kind::Matched { format!("NOT ({matched})") } else { matched.clone() };
+        let earlier: String = m.clauses[..i].iter().filter(|e| e.kind == c.kind).map(|e| format!(" WHEN {} THEN NULL", when(e))).collect();
+        format!("CASE WHEN {other} THEN NULL{earlier} WHEN {} THEN ({then}) END", when(c))
+    };
     let new = |i: usize, c: &str| q(&format!("__n{i:03}_{c}")); // (fixed width: clause 1's `1_x` is never clause 11's `_x`)
     let mut items = vec![];
     if olds {
@@ -929,15 +935,19 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     } else {
         items.push(format!("{a}.{} AS {}", q(ROW_ID), q(&format!("__s{ROW_ID}")))); // (for `twice` alone)
     }
-    for (i, (w, cond)) in writes.iter().zip(&conds).enumerate() {
+    for (i, w) in writes.iter().enumerate() {
         match w {
-            Writes::Set(set) => items.extend(cols.iter().filter_map(|c| set.iter().find(|(n, _)| n == c).map(|(_, e)| format!("CASE WHEN {cond} THEN ({}) END AS {}", crate::rules::rows::value(meta, c, e), new(i, c))))),
-            Writes::Row(values) => items.extend(cols.iter().zip(values).map(|(c, v)| format!("CASE WHEN {cond} THEN ({}) END AS {}", crate::rules::rows::value(meta, c, v), new(i, c)))),
+            Writes::Set(set) => items.extend(cols.iter().filter_map(|c| set.iter().find(|(n, _)| n == c).map(|(_, e)| format!("{} AS {}", taken(i, &crate::rules::rows::value(meta, c, e)), new(i, c))))),
+            Writes::Row(values) => items.extend(cols.iter().zip(values).map(|(c, v)| format!("{} AS {}", taken(i, &crate::rules::rows::value(meta, c, v)), new(i, c)))),
             Writes::Delete => {}
         }
     }
-    let which: Vec<String> = conds.iter().enumerate().map(|(i, c)| format!("WHEN {c} THEN {i}")).collect();
-    items.push(format!("CASE {} END AS __clause", which.join(" ")));
+    // (the clause a row takes, each kind's WHENs worked out only on its own rows, in order)
+    let of_kind = |k: Kind| {
+        let whens: Vec<String> = m.clauses.iter().enumerate().filter(|(_, c)| c.kind == k).map(|(i, c)| format!("WHEN {} THEN {i}", when(c))).collect();
+        if whens.is_empty() { "NULL".to_string() } else { format!("CASE {} END", whens.join(" ")) }
+    };
+    items.push(format!("CASE WHEN {matched} THEN {} ELSE {} END AS __clause", of_kind(Kind::Matched), of_kind(Kind::NotMatched)));
     let from = if every_matched { format!("FROM {t} JOIN {s} ON {on}") } else { format!("FROM {s} LEFT JOIN {t} ON {on}") };
     let sql = format!("SELECT {} {from}", items.join(", "));
     let ctx = session(lake, &sql, upto, scope).await?;
@@ -949,17 +959,21 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         let alone = format!("SELECT {} FROM {s} WHERE coalesce(({}), false)", values.join(", "), c.when.as_deref().unwrap_or("true"));
         ctx.sql(&crate::asof::as_of(&alone)?).await?;
     }
-    let mut answer = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?.execute_stream().await?;
+    let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
+    // A WHEN that may answer differently each time it is worked out (`random() < 0.5`) would be drawn again for each column's
+    // CASE, and a row could take one clause with another's values: it goes the per-clause way, drawn once (11-29 audit M1).
+    let drawn_again = match planned.logical_plan() {
+        datafusion::logical_expr::LogicalPlan::Projection(p) => p.expr.iter().any(|e| e.is_volatile() && !matches!(e, datafusion::logical_expr::Expr::Alias(a) if a.name.starts_with("__n"))),
+        _ => true,
+    };
+    if drawn_again {
+        return Ok(None);
+    }
+    let mut answer = planned.execute_stream().await?;
     let (mut old, mut new_rows) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
     let mut seen = std::collections::HashSet::new();
     while let Some(b) = answer.next().await {
         let b = b?;
-        if twice {
-            let ids = b.column_by_name(&format!("__s{ROW_ID}")).and_then(|c| c.as_primitive_opt::<Int64Type>()).context("__s_row_id?")?;
-            if ids.iter().flatten().any(|id| !seen.insert(id)) {
-                return Ok(Some(None));
-            }
-        }
         let clause = b.column_by_name("__clause").context("__clause?")?;
         for (i, w) in writes.iter().enumerate() {
             let take = datafusion::arrow::compute::kernels::cmp::eq(clause, &datafusion::arrow::array::Int64Array::new_scalar(i as i64))?;
@@ -967,6 +981,14 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
                 continue;
             }
             let rows = datafusion::arrow::compute::filter_record_batch(&b, &take)?;
+            // A target row changed twice, by a WHEN MATCHED that takes a second source row's match, is refused, as Postgres
+            // refuses it; a match no clause takes, or one only NOT MATCHED clauses look at, changes nothing (11-29 audit L1).
+            if twice && m.clauses[i].kind == Kind::Matched {
+                let ids = rows.column_by_name(&format!("__s{ROW_ID}")).and_then(|c| c.as_primitive_opt::<Int64Type>()).context("__s_row_id?")?;
+                if ids.iter().flatten().any(|id| !seen.insert(id)) {
+                    return Ok(Some(None));
+                }
+            }
             if !matches!(w, Writes::Row(_)) {
                 old[i].push(part(&rows, meta, "__o_", true)?);
             }
