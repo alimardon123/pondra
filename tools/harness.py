@@ -11879,7 +11879,7 @@ def users():
         and "signed out" in str(put_said["dropped"][1]) and put_said["rows"] == [{"n": 2}] or put_said
     # (signed in again as at every door, `signin::again`, step 7 piece 5: once its sign-in is stale, a credential that signed
     # in once is no guess. Its refusal is audited once, "sign in again", not also as a wrong sign-in counted and paused)
-    flo_log = lambda: as_(A.port, boss, "SELECT statement FROM pondra.audit WHERE \"user\" = 'flo' AND door = 'flight' AND outcome = 'refused' ORDER BY at")
+    flo_log = lambda: as_(A.port, boss, "SELECT statement FROM pondra.audit WHERE \"user\" = 'flo' AND door = 'flight' AND outcome = 'refused' AND statement LIKE 'sign in%' ORDER BY at")  # (not the batch it refused)
     for _ in range(40):  # (written a moment later, in batches)
         if isinstance(flo_said := flo_log(), list) and flo_said:
             break
