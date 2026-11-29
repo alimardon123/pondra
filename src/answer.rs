@@ -32,27 +32,21 @@ pub struct Format {
     whole: Encode,
 }
 
-/// An answer's bytes from its parts: its schema, its rows and its status. These are the parts of step 8's answer
-/// stream, so the stream takes the entries as they are.
-type Encode = fn(&SchemaRef, &[RecordBatch], &Status<'_>) -> Result<Vec<u8>>;
-
-/// What an answer says besides its rows. Step 8's stream adds what a statement that isn't a query says (the rows it
-/// changed, its notices, its tag); today it says where a typed answer's rows are kept for its later pages.
-pub struct Status<'a> {
-    pub keep: Keep<'a>,
-}
+/// An answer's bytes from its parts: its schema, its rows and its status (`Answer`'s), and where a typed answer's rows
+/// are kept for its later pages.
+type Encode = fn(&SchemaRef, &[RecordBatch], &Status, Keep<'_>) -> Result<Vec<u8>>;
 
 /// The formats, JSON first: an answer is JSON when no format is named, or one this build doesn't have.
 const FORMATS: &[Format] = &[
-    Format { name: "json", content_type: "application/json", shape: Some(Shape::Json), whole: |_, b, _| json(b) },
-    Format { name: "table", content_type: "text/plain", shape: None, whole: |_, b, _| Ok(pretty_format_batches(&b.iter().map(|b| as_text(b, false).map(|t| t.into_owned())).collect::<Result<Vec<_>>>()?)?.to_string().into_bytes()) },
-    Format { name: "typed", content_type: "application/json", shape: None, whole: |_, b, status| typed(b, SHOWN, status.keep) },
-    Format { name: "arrow", content_type: "application/vnd.apache.arrow.stream", shape: Some(Shape::Arrow), whole: |_, b, _| arrow_stream(b) },
-    Format { name: "csv", content_type: "text/csv; charset=utf-8", shape: Some(Shape::Csv(b',')), whole: |_, b, _| csv(b, b',') },
-    Format { name: "tsv", content_type: "text/tab-separated-values; charset=utf-8", shape: Some(Shape::Csv(b'\t')), whole: |_, b, _| csv(b, b'\t') },
-    Format { name: "ndjson", content_type: "application/x-ndjson", shape: Some(Shape::Lines), whole: |_, b, _| json_lines(b) },
-    Format { name: "parquet", content_type: "application/vnd.apache.parquet", shape: None, whole: |_, b, _| parquet(b) },
-    Format { name: "xlsx", content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", shape: None, whole: |_, b, _| crate::xlsx::workbook(b) },
+    Format { name: "json", content_type: "application/json", shape: Some(Shape::Json), whole: |_, b, _, _| json(b) },
+    Format { name: "table", content_type: "text/plain", shape: None, whole: |_, b, _, _| Ok(pretty_format_batches(&b.iter().map(|b| as_text(b, false).map(|t| t.into_owned())).collect::<Result<Vec<_>>>()?)?.to_string().into_bytes()) },
+    Format { name: "typed", content_type: "application/json", shape: None, whole: |_, b, _, keep| typed(b, SHOWN, keep) },
+    Format { name: "arrow", content_type: "application/vnd.apache.arrow.stream", shape: Some(Shape::Arrow), whole: |_, b, _, _| arrow_stream(b) },
+    Format { name: "csv", content_type: "text/csv; charset=utf-8", shape: Some(Shape::Csv(b',')), whole: |_, b, _, _| csv(b, b',') },
+    Format { name: "tsv", content_type: "text/tab-separated-values; charset=utf-8", shape: Some(Shape::Csv(b'\t')), whole: |_, b, _, _| csv(b, b'\t') },
+    Format { name: "ndjson", content_type: "application/x-ndjson", shape: Some(Shape::Lines), whole: |_, b, _, _| json_lines(b) },
+    Format { name: "parquet", content_type: "application/vnd.apache.parquet", shape: None, whole: |_, b, _, _| parquet(b) },
+    Format { name: "xlsx", content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", shape: None, whole: |_, b, _, _| crate::xlsx::workbook(b) },
 ];
 
 /// The format `name`s (`?format=`): its entry, JSON's when none is named or this build has none of that name.
@@ -250,6 +244,81 @@ fn joined(mut out: Vec<u8>, more: Vec<u8>) -> Vec<u8> {
 /// A piece's rows as newline-delimited JSON (`render`'s own writer, one line a row).
 fn lines(b: &RecordBatch) -> anyhow::Result<Vec<u8>> { json_lines([b]) }
 
+// ---------------------------------------------------------------- the answer stream
+//
+// What a statement answers, at every door and to every caller (step 8's phase 8, l3/answer-stream-prep.md): its schema
+// before any row, then its parts in order, the last its `End`. A door pulls the parts and writes them; a caller that
+// wants the whole answer (MCP, a procedure's caller, a run's record) takes it whole (`Answer::whole`). A part goes in with
+// its writer: rows and the end now, notices and encoded bytes with their pieces.
+
+/// What a statement answers: its schema, then its parts.
+pub struct Answer {
+    pub schema: SchemaRef,
+    pub parts: futures::stream::BoxStream<'static, Result<Part>>,
+}
+
+/// One part of an answer.
+pub enum Part {
+    Rows(RecordBatch),
+    End(Status),
+}
+
+/// What an answer says once its rows are done: what a statement that isn't a query answers (`said`: a write's rows and
+/// job, a checkpoint's, a CALL's), which a door sends instead of rows (Postgres's command tag, HTTP's JSON).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub said: Option<Value>,
+}
+
+/// An answer taken whole.
+#[derive(Clone, Debug)]
+pub struct Whole {
+    pub schema: SchemaRef,
+    pub rows: Vec<RecordBatch>,
+    pub status: Status,
+}
+
+impl Answer {
+    /// Rows already made, their schema the first batch's (an empty one when there are none).
+    pub fn rows(rows: Vec<RecordBatch>) -> Answer { Whole::rows(rows).answer() }
+
+    /// What a statement that isn't a query answered: no rows, and `said`.
+    pub fn done(said: Value) -> Answer { Whole::done(said).answer() }
+
+    /// The whole answer: its rows, and its status (the default when the stream ended with none).
+    pub async fn whole(self) -> Result<Whole> {
+        use futures::StreamExt;
+        let (mut rows, mut status, mut parts) = (vec![], Status::default(), self.parts);
+        while let Some(part) = parts.next().await {
+            match part? {
+                Part::Rows(b) => rows.push(b),
+                Part::End(s) => status = s,
+            }
+        }
+        Ok(Whole { schema: self.schema, rows, status })
+    }
+}
+
+impl Whole {
+    /// `Answer::rows`, whole.
+    pub fn rows(rows: Vec<RecordBatch>) -> Whole {
+        let schema = rows.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+        Whole { schema, rows, status: Status::default() }
+    }
+
+    /// `Answer::done`, whole.
+    pub fn done(said: Value) -> Whole { Whole { schema: Arc::new(Schema::empty()), rows: vec![], status: Status { said: Some(said) } } }
+
+    /// Does it answer with rows, as a query does? Not when it says what a statement did (`Status::said`).
+    pub fn is_rows(&self) -> bool { self.status.said.is_none() }
+
+    /// The answer again, its parts as they were.
+    pub fn answer(self) -> Answer {
+        let parts = self.rows.into_iter().map(|b| Ok(Part::Rows(b))).chain([Ok(Part::End(self.status))]);
+        Answer { schema: self.schema, parts: Box::pin(futures::stream::iter(parts)) }
+    }
+}
+
 // ---------------------------------------------------------------- the kinds
 //
 // What a statement was, as its answer says it: a door makes Postgres's command tag from it, and a client sees that tag.
@@ -403,7 +472,7 @@ pub type Keep<'a> = &'a (dyn Fn(&[RecordBatch]) -> Option<String> + Sync);
 /// DuckDB, no JSON parsing); or a file of them to download: CSV, TSV, NDJSON, Parquet, Excel.
 pub fn render(batches: &[RecordBatch], format: Option<&str>, keep: Keep<'_>) -> anyhow::Result<bytes::Bytes> {
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
-    Ok(bytes::Bytes::from((self::format(format).whole)(&schema, batches, &Status { keep })?))
+    Ok(bytes::Bytes::from((self::format(format).whole)(&schema, batches, &Status::default(), keep)?))
 }
 
 /// An Arrow stream: the pieces a door sends an answer in, one after another (the same bytes as they make).
@@ -846,6 +915,23 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Fields};
     use datafusion::arrow::ipc::reader::StreamReader;
     use std::io::Cursor;
+
+    /// An answer's parts come back whole as they went in: rows with their schema and no `said`, or a statement's `said`
+    /// with no rows; and taken whole, then made an answer again, it is the same.
+    #[tokio::test]
+    async fn an_answer_taken_whole_is_its_rows_or_what_it_said() -> Result<()> {
+        let rows = Answer::rows(vec![sample(2), sample(3)]).whole().await?;
+        assert!(rows.is_rows());
+        assert_eq!((rows.schema.fields().len(), rows.rows.iter().map(|b| b.num_rows()).sum::<usize>()), (sample(1).num_columns(), 5));
+        let again = rows.clone().answer().whole().await?;
+        assert_eq!((again.rows.len(), again.status, again.schema), (2, Status::default(), rows.schema));
+        let done = Answer::done(j!({"rows": 3})).whole().await?;
+        assert!(!done.is_rows() && done.rows.is_empty() && done.schema.fields().is_empty());
+        assert_eq!(done.status.said, Some(j!({"rows": 3})));
+        let none = Answer::rows(vec![]).whole().await?;
+        assert!(none.is_rows() && none.schema.fields().is_empty(), "no batches: rows, of an empty schema");
+        Ok(())
+    }
 
     /// An answer cut at n rows (`MAX_ROWS`) keeps its first n, across batches, and its schema says where it was cut, as its
     /// Arrow stream and its typed form do; one of n rows or fewer is as it was.

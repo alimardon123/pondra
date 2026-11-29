@@ -22,7 +22,7 @@
 //! - **Typed.** A variable declared with a type casts every value it takes to it; one declared
 //!   without casts a value given to its default's type. A variable holds one value (a number, a
 //!   string, a date, …), worked out once, as its caller, when it is set.
-use crate::routines::Outcome;
+use crate::answer::Answer;
 use crate::app::App;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, RecordBatch};
@@ -235,12 +235,12 @@ pub fn names(sql: &str) -> Vec<String> {
 
 /// Carry out a `DECLARE`, an assignment or a `RESET VARIABLE`: the value worked out once, as the
 /// caller, and kept.
-pub async fn apply(app: &App, c: Change, scope: &crate::rights::Scope) -> Result<Outcome> {
+pub async fn apply(app: &App, c: Change, scope: &crate::rights::Scope) -> Result<Answer> {
     let (name, var) = match c {
         Change::Reset(name) => {
             take(&name);
             vars(|m| m.remove(&name))?;
-            return Ok(Outcome::Done(j!({"variable": name, "reset": true})));
+            return Ok(Answer::done(j!({"variable": name, "reset": true})));
         }
         Change::Set { name, value } => {
             ensure!(!value.is_empty(), "${name} = what? (`${name} = current_date - 1`)");
@@ -281,7 +281,7 @@ pub async fn apply(app: &App, c: Change, scope: &crate::rights::Scope) -> Result
         }
     };
     vars(|m| m.insert(name.clone(), var.clone()))?;
-    Ok(Outcome::Done(j!({"variable": name, "value": var.shown, "type": var.ty})))
+    Ok(Answer::done(j!({"variable": name, "value": var.shown, "type": var.ty})))
 }
 
 /// The type a value is cast to: SQL's (declared) or Arrow's (a default's).

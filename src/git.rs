@@ -9,7 +9,8 @@
 use crate::ext;
 use crate::files::{APPLIES, VERSIONS};
 use crate::lake_files::under_files;
-use crate::routines::{Outcome, Who};
+use crate::answer::Answer;
+use crate::routines::Who;
 use crate::app::App;
 use crate::store::{Changed, Lake};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -467,7 +468,7 @@ fn named_by(verb: &str) -> &'static [&'static str] {
 
 /// Runs one of the five as its caller: the folder by position, the rest by name (`git_commit`'s
 /// message may come second, as in `git_commit('sales', 'Discounts by channel')`).
-pub async fn call(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Result<Outcome> {
+pub async fn call(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Result<Answer> {
     let lower = name.to_ascii_lowercase();
     let verb = lower.rsplit('.').next().unwrap_or_default();
     let a = crate::text::args(name, args)?;
@@ -490,11 +491,11 @@ pub async fn call(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
     }
     let (lake, secret) = (&app.lake, text(&v, "secret"));
     Ok(match verb {
-        "git_status" => Outcome::Rows(vec![batch(&status(lake, &folder).await?)?]),
-        "git_checkout" => Outcome::Done(checkout(lake, &folder, &v, secret, who.name(), &who.scope).await?),
-        "git_commit" => Outcome::Done(commit(lake, &folder, &v, secret, who.name(), &who.scope).await?),
-        "git_pull" => Outcome::Done(pull(lake, &folder, secret, who.name(), &who.scope).await?),
-        _ => Outcome::Done(pull_request(lake, &folder, &v, secret, &who.scope).await?),
+        "git_status" => Answer::rows(vec![batch(&status(lake, &folder).await?)?]),
+        "git_checkout" => Answer::done(checkout(lake, &folder, &v, secret, who.name(), &who.scope).await?),
+        "git_commit" => Answer::done(commit(lake, &folder, &v, secret, who.name(), &who.scope).await?),
+        "git_pull" => Answer::done(pull(lake, &folder, secret, who.name(), &who.scope).await?),
+        _ => Answer::done(pull_request(lake, &folder, &v, secret, &who.scope).await?),
     })
 }
 

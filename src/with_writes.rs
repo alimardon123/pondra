@@ -9,7 +9,8 @@
 
 use crate::app::App;
 use crate::returning;
-use crate::routines::{self, Outcome, Who};
+use crate::answer::Answer;
+use crate::routines::{self, Who};
 use crate::text::{ident, object, write_of};
 use anyhow::Result;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
@@ -224,7 +225,7 @@ impl WithWrites {
 
 /// Runs a WITH that writes: the checks that need the node, then its steps and rest in one transaction (the caller's, or one of
 /// its own: `txn::as_one`). A statement with no step to run first is a lone write, and runs as one.
-pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Result<Outcome> {
+pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Result<Answer> {
     names(app, w, &who.scope).await?;
     if w.steps.is_empty() {
         return Box::pin(routines::one_of(app, &w.rest, who, job)).await; // (a lone write: its own checks, and its job's)
@@ -280,7 +281,7 @@ pub async fn columns(app: &App, w: &WithWrites, scope: &crate::rights::Scope) ->
 
 /// The statement's steps, in order, then its rest: each part's rows bound by its name (`query::SENT`) for the parts after it. It
 /// runs in the transaction `run` gives it, so every part's writes land together, or none do.
-async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Outcome> {
+async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
     let mut sent = crate::query::SENT.try_with(|t| t.as_ref().clone()).unwrap_or_default();
     for step in &w.steps {
         let scope = Arc::new(sent.clone());
@@ -288,9 +289,9 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Outcome> {
             Step::Write { name, sql, returns, columns } => {
                 let out = crate::query::SENT.scope(scope, Box::pin(routines::one_of(app, sql, who.clone(), None))).await?;
                 if *returns {
-                    let rows = match out {
-                        Outcome::Rows(rows) => rows,
-                        Outcome::Done(_) => vec![],
+                    let rows = match out.whole().await? {
+                        w if w.is_rows() => w.rows,
+                        _ => vec![],
                     };
                     sent.push((name.clone(), renamed(rows, name, columns)?));
                 }
@@ -305,7 +306,7 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Outcome> {
     crate::query::SENT.scope(scope, async {
         match w.rest_writes() {
             true => Box::pin(routines::one_of(app, &w.rest, who, None)).await,
-            false => Ok(Outcome::Rows(rows_of(app, &w.rest, who).await?)),
+            false => Ok(Answer::rows(rows_of(app, &w.rest, who).await?)),
         }
     })
     .await

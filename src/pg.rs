@@ -645,27 +645,25 @@ impl Backend {
         }
         if crate::routines::runs_procedure(&sql) {
             let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            return match crate::routines::one(&self.app, &sql, who, None).await.map_err(self.err())? {
-                crate::routines::Outcome::Rows(batches) => {
-                    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-                    Ok(Response::Query(rows(&schema, batches, format)?))
-                }
-                crate::routines::Outcome::Done(_) => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
+            let whole = async { crate::routines::one(&self.app, &sql, who, None).await?.whole().await };
+            return match whole.await.map_err(self.err())? {
+                w if w.is_rows() => Ok(Response::Query(rows(&w.schema, w.rows, format)?)),
+                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
             };
         }
         if let Some(w) = crate::with_writes::of(&sql) {
             // a WITH that writes (`WITH m AS (DELETE … RETURNING *) INSERT …`): its steps, then its answer, under its command's tag
             let w = w.map_err(self.err())?;
             let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            return Ok(match Box::pin(crate::with_writes::run(&self.app, &w, who, None)).await.map_err(self.err())? {
-                crate::routines::Outcome::Rows(batches) => {
-                    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-                    let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
-                    let mut answer = rows(&schema, batches, format)?;
+            let whole = async { Box::pin(crate::with_writes::run(&self.app, &w, who, None)).await?.whole().await };
+            return Ok(match whole.await.map_err(self.err())? {
+                w2 if w2.is_rows() => {
+                    let schema = crate::pg_types::typed(&w2.schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
+                    let mut answer = rows(&schema, w2.rows, format)?;
                     answer.command_tag = w.kind().prefix();
                     Response::Query(answer)
                 }
-                crate::routines::Outcome::Done(v) => Response::Execution(tag(&w.kind(), Some(v["rows"].as_u64().unwrap_or(0)))),
+                w2 => Response::Execution(tag(&w.kind(), Some(w2.status.said.as_ref().and_then(|v| v["rows"].as_u64()).unwrap_or(0)))),
             });
         }
         if let Some(r) = crate::returning::of(&sql) {
