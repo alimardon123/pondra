@@ -668,7 +668,7 @@ pub async fn open_page(store: Option<crate::store::Store>, life: Arc<PageLife>) 
     let node = crate::node_state::NodeState::new(life.clone());
     let here = node.clone(); // (what a failed open ends: the tasks it started, `end_page`)
     let store = crate::store::counted(crate::memory_lake::store(&url), &node.metrics); // (its term's claims and marks the page's: `Counted`)
-    let lead = if owned { crate::members::Alone::lead_owned(&store, &node).await } else { crate::members::Alone::lead(&store, &node).await };
+    let lead = if owned { crate::members::Alone::lead_owned(&store, node.at(&url)).await } else { crate::members::Alone::lead(&store, node.at(&url)).await };
     let (alone, marks) = match lead {
         Ok(led) => led,
         Err(e) => {
@@ -899,7 +899,7 @@ mod tests {
     async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) {
         let url = format!("memory://catalog-counts-{}", uuid::Uuid::new_v4().simple());
         let node = super::native(true); // (a guest's: `node::start_app` starts no loops)
-        let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), &node).await.unwrap();
+        let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
         let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
         let app = super::start_app(lake, alone, None, &super::Start::default()).await.unwrap();
         (app, marks)
