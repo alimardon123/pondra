@@ -60,7 +60,7 @@ impl Alone {
                 bail!("this lake is being written by a one-off writer (a backup, or another form alone): wait for it to finish, or lead another lake")
             }
             bail!("this lake is led by the node at {}, which this process can't lead beside: stop that node, or lead another lake", t.addr)
-        }, &node.claims)
+        }, node)
         .await?;
         Ok(led(store, term, &node.tasks))
     }
@@ -68,7 +68,7 @@ impl Alone {
     /// Lead the lake on `store` alone, at once: the next term over the newest, alive or not (`terms::claim_owned`). Only for a
     /// store no other process writes (a kept page's folder, under its Web Lock). Its term is marked and released as `lead`'s.
     pub async fn lead_owned(store: &Store, node: &crate::node_state::NodeState) -> Result<(Arc<Alone>, JoinHandle<()>)> {
-        Ok(led(store, terms::claim_owned(store, &node.claims).await?, &node.tasks))
+        Ok(led(store, terms::claim_owned(store, node).await?, &node.tasks))
     }
 
     /// One that claims nothing (a store with no create-if-absent put): term 0, its own leader.

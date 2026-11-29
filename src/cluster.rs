@@ -25,7 +25,7 @@ use crate::members::{self, Members};
 use crate::lifecycle::Guest;
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
-use crate::terms::{alive, claim, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, mark_alive, open_lock, say, stepped_down, superseded, wait_for, Holder, Term, LEASE};
+use crate::terms::{alive, claim, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Holder, Term, LEASE};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -99,10 +99,11 @@ impl Cluster {
                 Holder::Led(t) | Holder::Free(Some(t)) if t.addr == addr && !stepped_down(store, t.n).await => {
                     if coming_back(&t, Some(&node.claims)) {
                         relock(&t, &node);
+                        reread_clock(store, t.n, &node).await;
                         taken_back = true;
                         break t;
                     }
-                    if let Some(t) = claim(store, t.n + 1, addr, &node.claims).await? {
+                    if let Some(t) = claim(store, t.n + 1, addr, &node).await? {
                         break t; // (or someone else just did: look again)
                     }
                 }
@@ -115,7 +116,7 @@ impl Cluster {
                 }
                 Holder::Recording(t) => wait_for(store, &t, Some(&node.claims)).await, // a `pondra sql` INSERT is recording: wait
                 Holder::Free(t) => {
-                    if let Some(t) = claim(store, t.map_or(1, |t| t.n + 1), addr, &node.claims).await? {
+                    if let Some(t) = claim(store, t.map_or(1, |t| t.n + 1), addr, &node).await? {
                         break t; // (or someone else just did: look again)
                     }
                 }
@@ -165,7 +166,7 @@ impl Cluster {
                     if !may_lead {
                         return Err(not_led());
                     }
-                    if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", &node.claims).await? {
+                    if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", &node).await? {
                         return Ok(made("", term, false, true, false, false, node.clone()));
                     }
                     // (someone else claimed it just now: look again)
@@ -288,7 +289,7 @@ impl Cluster {
                     match latest(&store).await {
                         Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]),
                         Ok(_) if reached.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) => {
-                            if claim(&store, self.leader.n + 1, &self.addr, &self.node.claims).await.is_ok() {
+                            if claim(&store, self.leader.n + 1, &self.addr, &self.node).await.is_ok() {
                                 self.node.life.restart("the leader can't reach the bucket: the next term was claimed", &[]);
                             }
                         }
@@ -316,7 +317,7 @@ impl Cluster {
                     // A leader that stepped down is gone for good: the next term at once.
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
                         if !matches!(latest(&store).await, Ok(Some(t)) if t.n > self.leader.n) {
-                            claim(&store, self.leader.n + 1, &self.addr, &self.node.claims).await.ok();
+                            claim(&store, self.leader.n + 1, &self.addr, &self.node).await.ok();
                         }
                         self.node.life.restart("the leader stepped down", &[]);
                     }
@@ -327,7 +328,7 @@ impl Cluster {
                         Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]), // follow it
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
                         Ok(_) => {
-                            claim(&store, self.leader.n + 1, &self.addr, &self.node.claims).await.ok(); // we win the term, or someone else does
+                            claim(&store, self.leader.n + 1, &self.addr, &self.node).await.ok(); // we win the term, or someone else does
                             self.node.life.restart("the leader stopped answering (and no peer hears it): the next term was claimed", &[]);
                         }
                         Err(_) => {} // can't reach the bucket either: wait

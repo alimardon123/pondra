@@ -72,6 +72,33 @@ async fn a_frozen_leader_is_fenced_and_rejoins_as_a_follower() {
     }
 }
 
+/// A new leader whose machine's clock is two minutes behind the last leader's (past SlateDB's 10 s of grace) still writes,
+/// and keeps leading: its term claim read the bucket's clock in its own record's stamp, and its catalog ticks on that
+/// (`terms::read_clock`). On its own clock, its catalog's first write was refused (a tick behind the catalog's last), and
+/// so was the first after each restart.
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_whose_clock_is_behind_the_last_ones_still_writes() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        c.faults(1).clock_off(-120_000);
+        c.start(1).await.unwrap();
+        c.until("the follower hears its leader", Duration::from_secs(10), || async { c.known(1).await == 2 }).await.unwrap();
+        c.kill(0);
+        c.until("the follower takes over", Duration::from_secs(90), || async { c.role(1).await.as_deref() == Some("leader") }).await.unwrap();
+        let term = c.stats(1).await.map(|s| s["term"].clone());
+        let wrote = c.sql(1, "INSERT INTO t VALUES (2)").await;
+        assert!(wrote.is_ok(), "seed {seed}: the new leader's write: {wrote:?}\n{}", c.met());
+        c.until("it reads both rows", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(2) }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await; // (its catalog's flushes and upkeep tick too)
+        assert_eq!(c.role(1).await.as_deref(), Some("leader"), "seed {seed}: it still leads\n{}", c.met());
+        assert_eq!(c.stats(1).await.map(|s| s["term"].clone()), term, "seed {seed}: in the term it took: it never restarted\n{}", c.met());
+        assert_eq!(count(&c, 1, "t").await, Some(2), "seed {seed}: both rows, once");
+    }
+}
+
 /// A follower that never heard its leader (it may be outside the cluster's network) never deposes a live one: with the
 /// leader frozen before the follower's first beat, it takes over only once the leader's alive mark is stale (30 s).
 #[tokio::test(start_paused = true)]
