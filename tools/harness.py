@@ -12561,7 +12561,14 @@ def max_rows():
     # (ADBC's reader takes its schema from the FlightInfo, planned before any row is: the cut is in the DoGet stream's, read here as sent)
     try:
         import pyarrow.flight as pafl
-        client = pafl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}")
+        heard = []  # (the headers of each call's response)
+        class Ear(pafl.ClientMiddlewareFactory):
+            def start_call(self, _info):
+                class Headers(pafl.ClientMiddleware):
+                    def received_headers(self, headers):
+                        heard.append(headers)
+                return Headers()
+        client = pafl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}", middleware=[Ear()])
         bearer = client.authenticate_basic_token("ann", PW)
         opts = pafl.FlightCallOptions(headers=[bearer])
         def pb_ld(num, data):
@@ -12572,14 +12579,19 @@ def max_rows():
             return bytes([num << 3 | 2]) + bytes(out + bytes([n])) + data
         cmd = pb_ld(1, b"type.googleapis.com/arrow.flight.protocol.sql.CommandStatementQuery") + pb_ld(2, pb_ld(1, b"SELECT id FROM t"))
         got = client.get_flight_info(pafl.FlightDescriptor.for_command(cmd), opts)
+        heard.clear()
         reader = client.do_get(got.endpoints[0].ticket, opts)
         fl["stream: rows"] = reader.read_all().num_rows
         fl["stream: pondra.cut"] = (reader.schema.metadata or {}).get(b"pondra.cut")
+        said = [v for h in heard for v in h.get("x-pondra-notices", [])]
+        fl["stream: notices"] = [n for v in said for n in json.loads(v if isinstance(v, str) else v.decode())]
     except Exception as e:
         info["exceptions"].append(f"flight stream: {e}"[:300])
     info["flight"] = fl
     checks["over Flight SQL as ann, SELECT id FROM t answers 3 rows"] = fl.get("rows") == 3
     checks["...and the DoGet stream's schema metadata pondra.cut is b'3' (as sent: ADBC's table takes the FlightInfo's schema)"] = fl.get("stream: pondra.cut") == b"3" and fl.get("stream: rows") == 3
+    checks["...and its response headers' x-pondra-notices hold the line WARNING: the answer is cut at 3 rows, as HTTP's do"] = \
+        any(n.startswith(CUT3) for n in fl.get("stream: notices") or [])
 
     # MCP's query tool as ann: its text is JSON, with a notices list holding the WARNING and 3 rows
     mq = mcp_query(ann, "SELECT id FROM t ORDER BY id")

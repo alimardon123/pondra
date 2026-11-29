@@ -1299,13 +1299,13 @@ impl Step for Say {
                     let text = format(all.first().cloned().flatten().as_deref().unwrap_or(""), all.get(1..).unwrap_or_default());
                     match level.as_deref() {
                         None => return Err(crate::codes::coded("P0001", text)),
-                        Some("warning") => crate::routines::heard(&format!("WARNING: {text}")),
-                        Some(_) => crate::routines::heard(&text),
+                        Some("warning") => crate::routines::heard(crate::answer::Notice::warning(text)),
+                        Some(_) => crate::routines::heard(crate::answer::Notice::notice(text)),
                     }
                 }
                 Say::Print(e) => {
                     let text = r.texts(std::slice::from_ref(e)).await?.pop().flatten();
-                    crate::routines::heard(text.as_deref().unwrap_or("NULL"));
+                    crate::routines::heard(crate::answer::Notice::notice(text.as_deref().unwrap_or("NULL")));
                 }
                 Say::Assert(cond, text) => {
                     if !r.truth(cond).await? {

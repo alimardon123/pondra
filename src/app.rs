@@ -319,7 +319,7 @@ impl App {
                 let batches = match cap {
                     Some(n) => match crate::answer::cut(batches, n)? {
                         (batches, true) => {
-                            crate::routines::heard(&crate::answer::cut_said(n)); // (said at every door: `answer::cut`)
+                            crate::routines::heard(crate::answer::cut_said(n)); // (said at every door: `answer::cut`)
                             batches
                         }
                         (batches, false) => batches,

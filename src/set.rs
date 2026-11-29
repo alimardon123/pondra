@@ -73,7 +73,7 @@ pub enum Done {
 pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Done> {
     if let Some(said) = crate::extension::statement(lake, sql).await {
         let said = said?; // (DuckDB's INSTALL and LOAD: no session needed; the notice goes to the client as the others do)
-        crate::routines::heard(&said.notice);
+        crate::routines::heard(crate::answer::Notice::notice(said.notice));
         return Ok(Done::Said(Kind::new(said.tag)));
     }
     if let Some(done) = current(lake, sql, scope).await? {
@@ -120,7 +120,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                 return Err(crate::codes::coded("0A000", "SET TRANSACTION SNAPSHOT isn't built here"));
             }
             if let Some(w) = crate::txn::modes(&modes, for_session)? {
-                crate::routines::heard(&format!("WARNING: {w}"));
+                crate::routines::heard(crate::answer::Notice::warning(w));
             }
             Done::Said(Kind::new("SET"))
         }

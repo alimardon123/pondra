@@ -564,7 +564,7 @@ impl Backend {
             let answer = crate::txn::command(&self.app, word, statement).await;
             crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
             let (words, warning) = answer.map_err(self.err())?;
-            warning.iter().for_each(|w| crate::routines::heard(&format!("WARNING: {w}")));
+            warning.iter().for_each(|w| crate::routines::heard(crate::answer::Notice::warning(w.clone())));
             // (the client sees each one in ReadyForQuery's status: a savepoint leaves the transaction open, ROLLBACK TO
             // reopens it after a failure, and only BEGIN and COMMIT or ROLLBACK start and end it)
             let kind = Kind::new(words);
@@ -710,11 +710,8 @@ impl Backend {
         };
         let (out, heard) = crate::panics::work(&self.app.lake.node, true, Box::pin(run)).await.unwrap_or_else(|m| (Err(self.err()(anyhow::anyhow!(m))), vec![])); // (stoppable for memory: `oom.rs`)
         for n in heard {
-            let (severity, code, n) = match n.strip_prefix("WARNING: ") {
-                Some(w) => ("WARNING", "01000", w.to_string()), // (a cut answer's: `answer::cut_said`)
-                None => ("NOTICE", "00000", n),
-            };
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new(severity.into(), code.into(), n).into())).await; // (a client gone: the answer fails too)
+            // (each with its own severity and code: a WARNING is a WARNING, a cut answer's among them, `answer::cut_said`)
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text).into())).await; // (a client gone: the answer fails too)
         }
         if trace() {
             eprintln!("pg told: {} µs: {}", t0.elapsed().as_micros(), sql.chars().take(60).collect::<String>());

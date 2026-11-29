@@ -870,7 +870,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
             let check = format!("SELECT 1 AS t WHERE ({})", results(&app.lake, cond, tick.at).await);
             let check = async { crate::routines::script(app, &check, &tick.params, &views, who.clone(), None).await?.whole().await };
             let (out, said) = crate::routines::with_notices(CALLER.scope(caller.clone(), check)).await;
-            heard.extend(said);
+            heard.extend(said.iter().map(ToString::to_string));
             out.map(|w| !(w.is_rows() && w.rows.iter().any(|b| b.num_rows() > 0))).map_err(|e| e.context("WHEN"))
         }
     };
@@ -889,7 +889,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
                     }
                 })
                 .await;
-                heard.extend(said);
+                heard.extend(said.iter().map(ToString::to_string));
                 match out {
                     Err(e) if tries < task.with.retries => {
                         tries += 1;
@@ -913,7 +913,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
         if let Some(p) = &task.with.on_failure {
             let call = format!("CALL {p}('{}', '{}')", name.replace('\'', "''"), format!("{e:#}").replace('\'', "''"));
             let (said, more) = crate::routines::with_notices(CALLER.scope(caller.clone(), crate::routines::script(app, &call, &HashMap::new(), &views, who.clone(), None))).await;
-            heard.extend(more);
+            heard.extend(more.iter().map(ToString::to_string));
             if let Err(f) = said {
                 heard.push(format!("on_failure {p}: {f:#}"));
             }

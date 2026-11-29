@@ -311,7 +311,7 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
         return Ok(text);
     }
     // (what it said, a cut answer's WARNING among them, `answer::cut_said`: put in as written, never parsed back, as `Rows` says)
-    let said = serde_json::to_string(&heard)?;
+    let said = serde_json::to_string(&heard.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     Ok(match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
         Some(inside) if inside.trim().is_empty() => format!("{{\"notices\":{said}}}"),
         Some(inside) => format!("{{{inside},\"notices\":{said}}}"),
@@ -395,7 +395,8 @@ async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<
 }
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-async fn answer(out: Result<crate::answer::Answer>, heard: Vec<String>) -> Result<String> {
+async fn answer(out: Result<crate::answer::Answer>, heard: Vec<crate::answer::Notice>) -> Result<String> {
+    let heard: Vec<String> = heard.iter().map(ToString::to_string).collect();
     let whole = match out {
         Ok(answer) => answer.whole().await,
         Err(e) => Err(e),
