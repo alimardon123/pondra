@@ -162,18 +162,19 @@ fn forgets(sql: &str) -> Option<Forget> {
 
 /// How a connection's sign-in is checked again (`Backend::signed`). Postgres checks a role's privileges at every statement, so
 /// a REVOKE, a DROP USER, NOLOGIN, a new password, or a revoked or expired token reaches a connection already open, as it
-/// reaches HTTP's next request and a stream's next check (`server::until_revoked`). None: the nodes' own tokens, which
-/// `until_revoked` never ends either.
+/// reaches HTTP's next request and ends a stream with its commit (`rights::follow_until`). None: the nodes' own tokens,
+/// which `follow_until` never ends either.
 #[derive(Clone)]
 enum Again {
     /// Anyone, at a lake nothing locked (no tokens, no users): ended once the lake is locked (a `CREATE USER`), as
-    /// `until_revoked` ends a stream; before, the connection kept its superuser rights (11-06 audit M2).
+    /// `rights::follow_until` ends a stream; before, the connection kept its superuser rights (11-06 audit M2).
     Open,
     /// A user signed in by its password: its role and grants read again; ended once it no longer signs in or its password is
     /// another.
     User { user: String, verifier: Option<crate::users::Verifier> },
-    /// A token as the password (a user's `pt_`, an identity provider's): signed in with again.
-    Token { user: String, token: String },
+    /// A token: as the password (a user's `pt_`, an identity provider's), or OAUTHBEARER's. Signed in with again
+    /// (`signin::again`), as it was the first time.
+    Token(crate::auth::Credential),
 }
 
 
@@ -355,7 +356,7 @@ impl Startup {
             // (one sign-in at every door, `signin::Attempt::bearer`: whom the token signs in, the audit, 400 ms, never counted)
             Some(token) => match crate::signin::Attempt::at(app, "postgres", from).bearer(&user, &token).await {
                 Ok(who) => {
-                    let again = Again::Token { user: user.clone(), token: token.to_string() };
+                    let again = Again::Token(crate::auth::Credential::Token(token.to_string()));
                     self.backend.signed_in(who.at("postgres", from), Some(again));
                     return self.ready(client).await;
                 }
@@ -431,7 +432,7 @@ impl StartupHandler for Startup {
                 // (a token signs in its own principal whatever the name, and is signed in with again: never the name's own
                 // rights, which a passwordless user's empty verifier would match, 11-22 audit H1)
                 let again = match token {
-                    true => Again::Token { user: user.clone(), token: password.clone() },
+                    true => Again::Token(credential),
                     false => Again::User { verifier: crate::users::verifier(&app.lake, &user).await, user: user.clone() },
                 };
                 self.backend.signed_in(who.at("postgres", from), Some(again));
@@ -563,7 +564,7 @@ impl Backend {
             let answer = crate::txn::command(&self.app, word, statement).await;
             crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
             let (words, warning) = answer.map_err(self.err())?;
-            warning.iter().for_each(|w| crate::routines::heard(&format!("WARNING: {w}")));
+            warning.iter().for_each(|w| crate::routines::heard(crate::answer::Notice::warning(w.clone())));
             // (the client sees each one in ReadyForQuery's status: a savepoint leaves the transaction open, ROLLBACK TO
             // reopens it after a failure, and only BEGIN and COMMIT or ROLLBACK start and end it)
             let kind = Kind::new(words);
@@ -644,27 +645,25 @@ impl Backend {
         }
         if crate::routines::runs_procedure(&sql) {
             let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            return match crate::routines::one(&self.app, &sql, who, None).await.map_err(self.err())? {
-                crate::routines::Outcome::Rows(batches) => {
-                    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-                    Ok(Response::Query(rows(&schema, batches, format)?))
-                }
-                crate::routines::Outcome::Done(_) => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
+            let whole = async { crate::routines::one(&self.app, &sql, who, None).await?.whole().await };
+            return match whole.await.map_err(self.err())? {
+                w if w.is_rows() => Ok(Response::Query(rows(&w.schema, w.rows, format)?)),
+                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
             };
         }
         if let Some(w) = crate::with_writes::of(&sql) {
             // a WITH that writes (`WITH m AS (DELETE … RETURNING *) INSERT …`): its steps, then its answer, under its command's tag
             let w = w.map_err(self.err())?;
             let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            return Ok(match Box::pin(crate::with_writes::run(&self.app, &w, who, None)).await.map_err(self.err())? {
-                crate::routines::Outcome::Rows(batches) => {
-                    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-                    let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
-                    let mut answer = rows(&schema, batches, format)?;
+            let whole = async { Box::pin(crate::with_writes::run(&self.app, &w, who, None)).await?.whole().await };
+            return Ok(match whole.await.map_err(self.err())? {
+                w2 if w2.is_rows() => {
+                    let schema = crate::pg_types::typed(&w2.schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
+                    let mut answer = rows(&schema, w2.rows, format)?;
                     answer.command_tag = w.kind().prefix();
                     Response::Query(answer)
                 }
-                crate::routines::Outcome::Done(v) => Response::Execution(tag(&w.kind(), Some(v["rows"].as_u64().unwrap_or(0)))),
+                w2 => Response::Execution(tag(&w.kind(), Some(w2.status.said.as_ref().and_then(|v| v["rows"].as_u64()).unwrap_or(0)))),
             });
         }
         if let Some(r) = crate::returning::of(&sql) {
@@ -711,11 +710,8 @@ impl Backend {
         };
         let (out, heard) = crate::panics::work(&self.app.lake.node, true, Box::pin(run)).await.unwrap_or_else(|m| (Err(self.err()(anyhow::anyhow!(m))), vec![])); // (stoppable for memory: `oom.rs`)
         for n in heard {
-            let (severity, code, n) = match n.strip_prefix("WARNING: ") {
-                Some(w) => ("WARNING", "01000", w.to_string()), // (a cut answer's: `answer::cut_said`)
-                None => ("NOTICE", "00000", n),
-            };
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new(severity.into(), code.into(), n).into())).await; // (a client gone: the answer fails too)
+            // (each with its own severity and code: a WARNING is a WARNING, a cut answer's among them, `answer::cut_said`)
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text).into())).await; // (a client gone: the answer fails too)
         }
         if trace() {
             eprintln!("pg told: {} µs: {}", t0.elapsed().as_micros(), sql.chars().take(60).collect::<String>());
@@ -770,7 +766,7 @@ impl Backend {
 
     /// Signed in as `who`, checked again as `again` says (the nodes' own and an open lake's anyone: never).
     fn signed_in(&self, who: crate::auth::Principal, again: Option<Again>) {
-        let token = matches!(again, Some(Again::Token { .. }));
+        let token = matches!(again, Some(Again::Token(_)));
         *self.named.lock().unwrap() = token.then(|| who.name.clone()).filter(|n| !n.is_empty());
         let again = again.filter(|_| !who.operator);
         *self.who.lock().unwrap() = Some(who);
@@ -801,16 +797,13 @@ impl Backend {
 
     /// `signed`'s sign-in, due: whoever `again` signs in now (an open lake's anyone: as it was), or why it can't.
     async fn sign_in_again(&self, again: Again) -> std::result::Result<crate::auth::Principal, String> {
-        let (lake, auth) = (&self.app.lake, &self.app.auth);
+        let lake = &self.app.lake;
         match &again {
             Again::Open => match self.app.open().await {
                 true => Ok(self.who()),
                 false => Err("the lake now signs its users in (CREATE USER, or a token): connect again and sign in".into()),
             },
-            Again::Token { user, token } => match crate::users::sign_in(lake, auth, user, token).await {
-                Some(p) => Ok(p),
-                None => Err(crate::sso::why(lake, token).await.unwrap_or_else(|| "its token was revoked or has expired".into())),
-            },
+            Again::Token(credential) => crate::signin::again(&self.app, credential).await,
             // (a password signed it in, so it had a verifier: none now, or none then, signs no one in)
             Again::User { user, verifier } => match crate::users::verifier(lake, user).await {
                 Some(v) if Some(&v) == verifier.as_ref() => crate::users::principal(lake, user).await.map_err(|e| format!("{e:#}")),
@@ -1070,9 +1063,11 @@ fn session_command(sql: &str) -> Option<Response> {
         }
         "SHOW" if show_column(sql).is_some() => {
             let (name, column) = show_column(sql)?;
-            setting(&column, &crate::txn::shown(&name).or_else(|| crate::set::shown(&name)).unwrap_or_else(|| match name.as_str() {
-                "search_path" => "public".into(), // (no session path: this lake's public, as Postgres's `"$user", public` in its usual setup)
-                "language" => "pondra".into(), // (a session here reads Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
+            // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
+            // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
+            let now = if name == "language" { crate::set::shown(&name) } else { crate::set::now(&column) };
+            setting(&column, &now.unwrap_or_else(|| match name.as_str() {
+                "language" => "pondra".into(),
                 s if s.contains("standard_conforming_strings") => "on".into(),
                 s if s.contains("transaction") => "read committed".into(),
                 s if s.contains("server_version") => "16.0".into(),

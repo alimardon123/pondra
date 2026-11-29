@@ -182,7 +182,12 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
             // (a tool error, which the agent sees and can act on: Postgres's code and the words every door gives, a
             // routine's code cut for a caller who may not see it)
             let (_, code, words) = crate::codes::answer(&e, who.scope.shows_code());
-            (format!("SQLSTATE {code}: {words}"), true)
+            // (a `query` or `write` that stood at a spot in its SQL shows the line, and a `^` under the spot, as psql does)
+            let spot = match params["name"].as_str() {
+                Some("query" | "write") => crate::codes::at(&e).and_then(|p| crate::codes::caret(arg("sql"), p)),
+                _ => None,
+            };
+            (format!("SQLSTATE {code}: {words}{}", spot.map(|c| format!("\n{c}")).unwrap_or_default()), true)
         }
     };
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": error}))
@@ -311,7 +316,7 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
         return Ok(text);
     }
     // (what it said, a cut answer's WARNING among them, `answer::cut_said`: put in as written, never parsed back, as `Rows` says)
-    let said = serde_json::to_string(&heard)?;
+    let said = serde_json::to_string(&heard.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     Ok(match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
         Some(inside) if inside.trim().is_empty() => format!("{{\"notices\":{said}}}"),
         Some(inside) => format!("{{{inside},\"notices\":{said}}}"),
@@ -357,13 +362,13 @@ impl Rows {
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let (out, heard) = crate::routines::with_notices(run(app, who, sql, job.map(String::from))).await;
-    answer(out, heard)
+    answer(out, heard).await
 }
 
 /// `sql` as POST /sql runs it (`routines::script`), as `role`: each statement audited once, by the
 /// runner. Sent with no session, a script of several statements is one of its own, which ends
 /// with it (a transaction left open too), as POST /sql makes it.
-async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::routines::Outcome> {
+async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Answer> {
     // A transaction word alone, with no session, has nothing to hold it: refused by name. Several statements in one call
     // (BEGIN; …; COMMIT) run as one script, in a session of their own, so they are a transaction.
     let parts = crate::routines::split(sql).len();
@@ -391,14 +396,19 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::routines::with_notices(crate::routines::one(app, sql, who, job.map(String::from))).await;
-    answer(out, heard)
+    answer(out, heard).await
 }
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-fn answer(out: Result<crate::routines::Outcome>, heard: Vec<String>) -> Result<String> {
-    match out {
-        Ok(crate::routines::Outcome::Rows(batches)) => Rows { notices: heard, ..Rows::of(&batches, ROWS)? }.text(),
-        Ok(crate::routines::Outcome::Done(mut v)) => {
+async fn answer(out: Result<crate::answer::Answer>, heard: Vec<crate::answer::Notice>) -> Result<String> {
+    let heard: Vec<String> = heard.iter().map(ToString::to_string).collect();
+    let whole = match out {
+        Ok(answer) => answer.whole().await,
+        Err(e) => Err(e),
+    };
+    match whole.map(|w| (w.status.said, w.rows)) {
+        Ok((None, batches)) => Rows { notices: heard, ..Rows::of(&batches, ROWS)? }.text(),
+        Ok((Some(mut v), _)) => {
             if !heard.is_empty() {
                 v["notices"] = json!(heard);
             }

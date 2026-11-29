@@ -22,7 +22,8 @@
 //! - **`pondra.routines`, `pondra.tasks`**: the catalog's functions, procedures and tasks, as
 //!   tables (`SHOW FUNCTIONS`, `SHOW PROCEDURES`, `SHOW TASKS` read them).
 use crate::auth::Role;
-use crate::routines::{Outcome, Who};
+use crate::answer::Answer;
+use crate::routines::Who;
 use crate::expander::{Kind, Routine};
 use crate::app::App;
 use crate::store::{json, table_key, Lake, TableMeta};
@@ -109,7 +110,7 @@ impl Run {
 
     /// The call's line, ended; the answer says when it is in the log (a task waits for it before
     /// its tick is done, so a tick that wrote is never missing from the log).
-    pub fn end(self, app: &App, out: &Result<Outcome>, notices: Vec<String>) -> tokio::sync::oneshot::Receiver<()> {
+    pub fn end(self, app: &App, out: &Result<Answer>, notices: Vec<String>) -> tokio::sync::oneshot::Receiver<()> {
         self.ended(app, if out.is_ok() { "ok" } else { "failed" }, out.as_ref().err().map(|e| format!("{e:#}")), notices)
     }
 
@@ -662,7 +663,7 @@ async fn values(app: &App, task: &Task, given: HashMap<String, serde_json::Value
 
 /// `EXECUTE TASK name (…)`: its values worked out once, here, as the caller, then the leader
 /// claims a tick for it now (`Ddl::ExecuteTask`).
-pub async fn execute(app: &App, name: String, args: Vec<(String, String)>, who: Who) -> Result<Outcome> {
+pub async fn execute(app: &App, name: String, args: Vec<(String, String)>, who: Who) -> Result<Answer> {
     let asked = |params: HashMap<String, serde_json::Value>| crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::ExecuteTask { name: name.clone(), params }]);
     crate::rights::may_run(who.role, &asked(HashMap::new()))?; // (before its values: a caller who may not run it runs none of their queries)
     let mut params = HashMap::new();
@@ -679,7 +680,7 @@ pub async fn execute(app: &App, name: String, args: Vec<(String, String)>, who: 
     if let Some(task) = task {
         params = values(app, &task, params, &who.scope).await;
     }
-    Ok(Outcome::Done(crate::write::on_node_as(app, asked(params), None, who.files, &who.asker()).await?))
+    Ok(Answer::done(crate::write::on_node_as(app, asked(params), None, who.files, &who.asker()).await?))
 }
 
 /// Leader: claim a tick now for `EXECUTE TASK` (the scheduler runs it, and what follows it).
@@ -867,9 +868,10 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
         None => Ok(false),
         Some(cond) => {
             let check = format!("SELECT 1 AS t WHERE ({})", results(&app.lake, cond, tick.at).await);
-            let (out, said) = crate::routines::with_notices(CALLER.scope(caller.clone(), crate::routines::script(app, &check, &tick.params, &views, who.clone(), None))).await;
-            heard.extend(said);
-            out.map(|o| !matches!(o, Outcome::Rows(b) if b.iter().any(|b| b.num_rows() > 0))).map_err(|e| e.context("WHEN"))
+            let check = async { crate::routines::script(app, &check, &tick.params, &views, who.clone(), None).await?.whole().await };
+            let (out, said) = crate::routines::with_notices(CALLER.scope(caller.clone(), check)).await;
+            heard.extend(said.iter().map(ToString::to_string));
+            out.map(|w| !(w.is_rows() && w.rows.iter().any(|b| b.num_rows() > 0))).map_err(|e| e.context("WHEN"))
         }
     };
     let out = match skip {
@@ -879,7 +881,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
             let sql = results(&app.lake, &task.sql, tick.at).await;
             let mut tries = 0;
             loop {
-                let go = CALLER.scope(caller.clone(), crate::routines::script(app, &sql, &tick.params, &views, who.clone(), Some(job.clone())));
+                let go = CALLER.scope(caller.clone(), async { crate::routines::script(app, &sql, &tick.params, &views, who.clone(), Some(job.clone())).await?.whole().await });
                 let (out, said) = crate::routines::with_notices(async {
                     match task.with.timeout {
                         Some(s) => tokio::time::timeout(Duration::from_secs(s), go).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {s} s"))),
@@ -887,7 +889,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
                     }
                 })
                 .await;
-                heard.extend(said);
+                heard.extend(said.iter().map(ToString::to_string));
                 match out {
                     Err(e) if tries < task.with.retries => {
                         tries += 1;
@@ -911,7 +913,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
         if let Some(p) = &task.with.on_failure {
             let call = format!("CALL {p}('{}', '{}')", name.replace('\'', "''"), format!("{e:#}").replace('\'', "''"));
             let (said, more) = crate::routines::with_notices(CALLER.scope(caller.clone(), crate::routines::script(app, &call, &HashMap::new(), &views, who.clone(), None))).await;
-            heard.extend(more);
+            heard.extend(more.iter().map(ToString::to_string));
             if let Err(f) = said {
                 heard.push(format!("on_failure {p}: {f:#}"));
             }
@@ -919,7 +921,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
     }
     let (status, result) = match &out {
         Ok(None) => ("skipped", None),
-        Ok(Some(Outcome::Rows(b))) => ("ok", b.iter().find(|b| b.num_rows() > 0 && b.num_columns() > 0).and_then(|b| crate::vars::of_column(b.column(0).slice(0, 1).as_ref()).ok()).map(|v| v.sql)),
+        Ok(Some(w)) if w.is_rows() => ("ok", w.rows.iter().find(|b| b.num_rows() > 0 && b.num_columns() > 0).and_then(|b| crate::vars::of_column(b.column(0).slice(0, 1).as_ref()).ok()).map(|v| v.sql)),
         Ok(Some(_)) => ("ok", None),
         Err(_) => ("failed", None),
     };

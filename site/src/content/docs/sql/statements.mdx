@@ -279,7 +279,7 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Create a transient table | `CREATE TRANSIENT TABLE t (…)`: the same as `CREATE TABLE`, for SQL written for Snowflake |
 | Create from a query | `CREATE TABLE t AS SELECT …`, `CREATE TABLE t (a INT, b VARCHAR) AS VALUES …`, or `SELECT … INTO t FROM …` |
 | Add a column | `ALTER TABLE t ADD COLUMN [IF NOT EXISTS] c type [FIRST \| AFTER b]`. It comes last unless `FIRST` or `AFTER` says where. The rows there read NULL, so the column takes its type alone: add a constraint after (`ADD CONSTRAINT`), and fill it with `UPDATE` before `SET NOT NULL`. A materialized view that reads the table with a `*` keeps its own columns and rows, and `SHOW CREATE` then gives its `*` with `EXCLUDE (c)`; a task that reads the table with a `*`, or writes into it by position, does just what it did |
-| Move a column | `ALTER TABLE t ALTER COLUMN c FIRST` or `ALTER COLUMN c AFTER b`. Only the order SQL lists the columns in changes: `SELECT *`, `DESCRIBE`, `SHOW CREATE`, an `INSERT` with no column list, `COPY` and Delta and Iceberg readers all follow it, and no file is rewritten. A view or materialized view that reads the table with a `*` lists the new order too, in the same step, and a materialized view keeps its rows (one that keeps windows once, sessions or a history keeps its own order). A task that reads the table with a `*`, or writes into it by position, does just what it did: the columns it uses are written out in their old order. Nothing that reads the table stops a move, and the answer's `readers` says what each reader did |
+| Move a column | `ALTER TABLE t ALTER [COLUMN] c FIRST` or `ALTER TABLE t ALTER [COLUMN] c AFTER b`. Only the order SQL lists the columns in changes: `SELECT *`, `DESCRIBE`, `SHOW CREATE`, an `INSERT` with no column list, `COPY` and Delta and Iceberg readers all follow it, and no file is rewritten. A view or materialized view that reads the table with a `*` lists the new order too, in the same step, and a materialized view keeps its rows (one that keeps windows once, sessions or a history keeps its own order). A task that reads the table with a `*`, or writes into it by position, does just what it did: the columns it uses are written out in their old order. Nothing that reads the table stops a move, and the answer's `readers` says what each reader did |
 | Rename a column | `ALTER TABLE t RENAME COLUMN a TO b`. Its key, `UNIQUE` and `CHECK`s follow it; a dropped column takes its `UNIQUE` and `CHECK`s along |
 | Rename a table | `ALTER TABLE t RENAME TO u` |
 | Drop a column | `ALTER TABLE t DROP COLUMN [IF EXISTS] c` |
@@ -570,7 +570,7 @@ one script's (statements sent together over HTTP).
 | Statement | Syntax |
 |---|---|
 | Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE '+08:00'` |
-| Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` |
+| Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)) |
 | Set back | `RESET name`, `RESET ALL` |
 | Use a schema or database | `USE s`, `USE db`, `USE db.s`; `USE DATABASE db`, `USE SCHEMA s` when a name is both |
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
@@ -583,6 +583,13 @@ one script's (statements sent together over HTTP).
   (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`,
   `datafusion.sql_parser.dialect`, …), checked as it is set. The session's queries are planned with
   it; they run on its node, and aren't answered from the results other queries left.
+- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout` and `statement_timeout`
+  (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
+  `default_transaction_isolation`, `client_encoding`, `standard_conforming_strings`, `autocommit`, `role`,
+  `timezone`, `threads`, `language`. A value not of its kind is refused (`22023`), naming what it takes, and so is
+  one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as
+  if unset. A node's own setting is refused by its name (`SET memory_gb = 4`) and by another engine's
+  (`memory_limit`, `max_memory`, `temp_directory`), saying how a node is given it (`55P02`).
 - Any other name without a dot is Postgres's (`extra_float_digits`, `application_name`, …): kept,
   and shown by `SHOW`, since clients set many as they connect.
 - `default_table_format` and `default_file_format` are what a new table is made in when its `CREATE TABLE`
@@ -774,9 +781,9 @@ DROP SCHEMA sales CASCADE;
 | Stored view | `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] v [(c1, c2, … \| PRIMARY KEY (…) NOT ENFORCED, UNIQUE (…) NOT ENFORCED, FOREIGN KEY (…) REFERENCES t (…) NOT ENFORCED)] AS SELECT …`: a query run over the tables as they are when read. It keeps its query as written, its `--` and `/* … */` comments and line breaks with it, and `SHOW CREATE` gives it so; when that text can't be kept (a view naming its columns in a list), the answer's notice says so and `SHOW CREATE` gives the query as it reads. A select list may name a measure with `expr AS MEASURE name` ([measures and key facts](/pondra/guides/measures/)). `OR REPLACE` is how a stored view's query changes; `ALTER VIEW … AS SELECT` is refused |
 | Key facts | `ALTER VIEW v ADD [CONSTRAINT [IF NOT EXISTS] name] PRIMARY KEY (…) \| UNIQUE (…) \| FOREIGN KEY (…) REFERENCES t (…) NOT ENFORCED` and `ALTER VIEW v DROP CONSTRAINT [IF EXISTS] name`: facts about the view's rows, never checked. A materialized view takes the same with `ALTER MATERIALIZED VIEW` ([measures and key facts](/pondra/guides/measures/#key-facts-on-views)) |
 | Materialized view | `CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] v [(CONSTRAINT c CHECK \| EXPECT (condition) [ON VIOLATION DROP ROW \| FAIL], …)] [WITH (option = value, …)] AS SELECT … FROM t … [EMIT FINAL]`: kept up to date as rows arrive; it may follow another materialized view ([Flows](/pondra/guides/flows/)). Its query may read a CTE (`WITH t AS (…)`) or a plain view: each is written in where it is read, as a subquery, and a plain view as it is when the materialized view is made. While the materialized view reads a plain view, that view can't be replaced, renamed or dropped (`2BP01`, naming the materialized view), and `SHOW CREATE` shows the query as written, its comments and line breaks too. A write in its `WITH` is refused (`0A000`). `EMIT FINAL` keeps each group of a time bucket (or `SESSION(ts, INTERVAL …)`) once it is over ([windows](/pondra/guides/windows/#windows-each-group-once-its-over)) |
-| Temporary | `CREATE [OR REPLACE] TEMP TABLE [IF NOT EXISTS] t AS SELECT …`, `CREATE [OR REPLACE] TEMP VIEW [IF NOT EXISTS] v AS SELECT …`, and `CREATE [OR REPLACE] TEMP FUNCTION` or `TEMP MACRO` ([temporary functions](/pondra/guides/functions-and-procedures/#temporary-functions)): a session's own |
-| Rename | `ALTER VIEW v RENAME TO w`: a stored view, not a materialized one |
-| Move a column | `ALTER VIEW v ALTER COLUMN c FIRST` or `AFTER b`, and `ALTER MATERIALIZED VIEW v ALTER COLUMN c FIRST` or `AFTER b`. The view's query is written with its columns in the new order: each select list, every branch of a `UNION`, every row of a `VALUES`, and an `ORDER BY 2` or `GROUP BY 1` follows the column it names. It is kept only once it plans to the same columns in the new order, and `SHOW CREATE` gives it. The query as written moves too: each item takes its comments (on the lines above it, inside it, and after it on its line) where it goes; when they can't be moved, the answer's notice says so and `SHOW CREATE` gives the query as it reads. A materialized view keeps its rows and the query it runs, and so does `CREATE OR REPLACE MATERIALIZED VIEW` of the same query with only its columns in another order (and the same options); any other change works its rows out again. A view or materialized view with a `*` that reads it follows, as for a table. Refused for a view whose own `*` lists a table's columns (move the table's column instead), and for a materialized view that keeps windows once (`EMIT FINAL`), sessions or `MATCH_RECOGNIZE` matches |
+| Temporary | `CREATE [OR REPLACE] TEMP TABLE [IF NOT EXISTS] t AS SELECT …`, `CREATE [OR REPLACE] TEMP VIEW [IF NOT EXISTS] v AS SELECT …`, and `CREATE [OR REPLACE] TEMP FUNCTION` (or `CREATE [OR REPLACE] TEMPORARY FUNCTION`) or `TEMP MACRO` ([temporary functions](/pondra/guides/functions-and-procedures/#temporary-functions)): a session's own |
+| Rename | `ALTER [MATERIALIZED] VIEW [IF EXISTS] v RENAME TO w`: a stored view. A materialized view keeps its name: drop it, and create it under the new one |
+| Move a column | `ALTER [MATERIALIZED] VIEW v ALTER [COLUMN] c FIRST` or `ALTER [MATERIALIZED] VIEW v ALTER [COLUMN] c AFTER b`. The view's query is written with its columns in the new order: each select list, every branch of a `UNION`, every row of a `VALUES`, and an `ORDER BY 2` or `GROUP BY 1` follows the column it names. It is kept only once it plans to the same columns in the new order, and `SHOW CREATE` gives it. The query as written moves too: each item takes its comments (on the lines above it, inside it, and after it on its line) where it goes; when they can't be moved, the answer's notice says so and `SHOW CREATE` gives the query as it reads. A materialized view keeps its rows and the query it runs, and so does `CREATE OR REPLACE MATERIALIZED VIEW` of the same query with only its columns in another order (and the same options); any other change works its rows out again. A view or materialized view with a `*` that reads it follows, as for a table. Refused for a view whose own `*` lists a table's columns (move the table's column instead), and for a materialized view that keeps windows once (`EMIT FINAL`), sessions or `MATCH_RECOGNIZE` matches |
 | Refresh | `REFRESH MATERIALIZED VIEW [CONCURRENTLY] v`: taken, and nothing to do, since the view is current as rows arrive (dbt sends it) |
 | Detach | `ALTER MATERIALIZED VIEW v DETACH`: its rows stop following and stay, as a table of that name (a `GROUP BY` view's a merge table, its rows combining as they are read). What follows it keeps following its table. A view that keeps windows is refused |
 | Drop | `DROP VIEW [IF EXISTS] v`, `DROP MATERIALIZED VIEW [IF EXISTS] v` |
@@ -902,9 +909,9 @@ SELECT taxed(100) AS t;
 |---|---|
 | Write files | `COPY (SELECT …) TO 'url' (FORMAT parquet \| csv \| json \| delta \| iceberg, PARTITION_BY (col, …), APPEND \| OVERWRITE, HEADER true, DELIMITER ';', COMPRESSION zstd, ROW_GROUP_SIZE n)` |
 | Write a topic | `COPY (SELECT …) TO 'kafka://brokers/topic' (FORMAT json, KEY col)` |
-| Make a secret | `CREATE [OR REPLACE] SECRET [IF NOT EXISTS] name (TYPE s3 \| r2 \| gcs \| azure \| http \| iceberg \| kafka \| pondra \| git \| generic, KEY value, …, SCOPE 'url')`; `TYPE pondra, TOKEN '…', SCOPE 'https://…'` is how a lake attached `READ_ONLY` asks its own server's leader to pin a branch; `TYPE git, TOKEN '…', SCOPE 'https://github.com/acme'` is a person's token for [Git folders](/pondra/guides/git/), sent only to the repositories its `SCOPE` covers and never used to read files |
-| A session's own | `CREATE [OR REPLACE] TEMPORARY SECRET [IF NOT EXISTS] name (…)`: in the node's memory for this session only, used before the lake's |
-| Drop a secret | `DROP [TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
+| Make a secret | `CREATE [OR REPLACE] [PERSISTENT] SECRET [IF NOT EXISTS] name (TYPE s3 \| r2 \| gcs \| azure \| http \| iceberg \| kafka \| pondra \| git \| generic, KEY value, …, SCOPE 'url')`; `TYPE pondra, TOKEN '…', SCOPE 'https://…'` is how a lake attached `READ_ONLY` asks its own server's leader to pin a branch; `TYPE git, TOKEN '…', SCOPE 'https://github.com/acme'` is a person's token for [Git folders](/pondra/guides/git/), sent only to the repositories its `SCOPE` covers and never used to read files |
+| A session's own | `CREATE [OR REPLACE] TEMPORARY SECRET [IF NOT EXISTS] name (…)`, or `CREATE [OR REPLACE] TEMP SECRET`: in the node's memory for this session only, used before the lake's |
+| Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
 | Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v']`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says |
 | List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
 
@@ -934,6 +941,26 @@ at most 100 a call) and the time (`pondra:clock/clock@1.0.0`, which makes every 
 volatile). A file that needs any other, as one built for a later Pondra may, is refused at `INSTALL`
 naming it (`0A000`: `words (words-0.2.wasm) needs pondra:http/http@1.0.0, which this Pondra doesn't
 offer …`); a later 1.x keeps offering these, so a file built for this one keeps loading.
+
+## Connections
+
+A connection is a named place outside the lake: where it is, the secret it signs in with, and how it is
+reached. A statement names it, never its URL: `SELECT * FROM '@drop_zone/incoming/*.csv'` reads its files,
+and `ATTACH shop AS sales` attaches the tables it holds. Only an admin makes, changes or drops one.
+
+| Statement | Syntax |
+|---|---|
+| Make one | `CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE t [WITH (option = value, …)]`. Files: `s3`, `gcs`, `azure` (`url` and an optional `secret`), `folder` (`url`, a folder on the node's machine) and `pondra` (another node's served store). Tables: `delta`, `iceberg`, `kafka` and `share`, which take `ATTACH`'s options for their type |
+| Change one | `ALTER CONNECTION [IF EXISTS] name SET (option = value, …)`, `ALTER CONNECTION [IF EXISTS] name RESET (option, …)`, or `ALTER CONNECTION [IF EXISTS] name RENAME TO new_name` |
+| Drop one | `DROP CONNECTION [IF EXISTS] name`: refused while a database is attached over it (`DETACH` it first) |
+| Describe | `SHOW CREATE CONNECTION name`, `COMMENT ON CONNECTION name IS '…'`, and `SELECT * FROM pondra.objects WHERE kind = 'connection'`, which show its secret by name, never by value |
+| Grant | `GRANT READ ON CONNECTION name TO role`, or `WRITE` |
+
+```sql
+CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming');
+SHOW CREATE CONNECTION drop_zone;
+DROP CONNECTION drop_zone;
+```
 
 ## Users and grants
 
@@ -1047,7 +1074,7 @@ copied, and `information_schema` lists the table as a `VIEW`.
 
 | Statement | Syntax |
 |---|---|
-| Create | `CREATE [OR REPLACE] EXTERNAL TABLE [IF NOT EXISTS] t [(column type, …)] STORED AS PARQUET \| CSV \| JSON LOCATION 'path or URL' [PARTITIONED BY (column, …)] [OPTIONS ('name' 'value', …)]`; `UNBOUNDED` is accepted after `CREATE` |
+| Create | `CREATE [OR REPLACE] [UNBOUNDED] EXTERNAL TABLE [IF NOT EXISTS] t [(column type, …)] STORED AS PARQUET \| CSV \| JSON LOCATION 'path or URL' [PARTITIONED BY (column, …)] [OPTIONS ('name' 'value', …)]`: `UNBOUNDED`, DataFusion's word for files that grow, is taken and changes nothing, since the view reads the files as they are each time |
 | Add a file | `INSERT INTO t [(column, …)] VALUES … \| SELECT …`, when `LOCATION` is a folder |
 | Drop | `DROP TABLE t`, or `DROP VIEW t`: the name goes and the files stay |
 
@@ -1251,7 +1278,9 @@ stands in a script. The node lists them with what it takes in
 | Statement | What it says |
 |---|---|
 | `ALTER DASHBOARD` | `ALTER DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ALTER IDENTITY PROVIDER` | `ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one` (`0A000`) |
 | `ALTER PIPELINE` | `ALTER PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
 | `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `CREATE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
@@ -1259,10 +1288,25 @@ stands in a script. The node lists them with what it takes in
 | `CREATE EXTENSION IF NOT EXISTS pg_trgm` | `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (`0A000`) |
 | `CREATE NONCLUSTERED INDEX ix ON orders (customer_id)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE OR REPLACE DASHBOARD` | `CREATE OR REPLACE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `CREATE OR REPLACE DATABASE` | `CREATE OR REPLACE DATABASE: replacing one would drop everything in it; CREATE DATABASE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE PIPELINE` | `CREATE OR REPLACE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE OR REPLACE RECIPIENT` | `CREATE OR REPLACE RECIPIENT: replacing one would drop its token and the shares granted to it; CREATE RECIPIENT IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE ROLE` | `CREATE OR REPLACE ROLE: replacing one would drop the rights given to it; CREATE ROLE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SCHEMA` | `CREATE OR REPLACE SCHEMA: replacing one would drop everything in it; CREATE SCHEMA IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SHARE` | `CREATE OR REPLACE SHARE: replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE OR REPLACE TEMP EXTERNAL TABLE` | `CREATE OR REPLACE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE OR REPLACE TEMP SEQUENCE` | `CREATE OR REPLACE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE` | `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE OR REPLACE TEMPORARY SEQUENCE` | `CREATE OR REPLACE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE OR REPLACE TYPE` | `CREATE OR REPLACE TYPE: a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)` (`0A000`) |
+| `CREATE OR REPLACE USER` | `CREATE OR REPLACE USER: replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE PIPELINE` | `CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE TEMP EXTERNAL TABLE` | `CREATE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE TEMP SEQUENCE` | `CREATE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE TEMPORARY EXTERNAL TABLE` | `CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE TEMPORARY SEQUENCE` | `CREATE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `DECLARE @n INT = 5` | `DECLARE @n is SQL Server's: write DECLARE $n = value, then $n` (`0A000`) |
@@ -1278,8 +1322,10 @@ stands in a script. The node lists them with what it takes in
 | `EXPLAIN FORMATTED SELECT 1` | `EXPLAIN FORMATTED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
 | `EXPLAIN PIPELINE` | `EXPLAIN PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `EXPLAIN USING TEXT SELECT 1` | `EXPLAIN USING TEXT is Snowflake's: write EXPLAIN query, or EXPLAIN FORMAT pgjson query for JSON` (`0A000`) |
+| `EXPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
 | `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
 | `GRANT SELECT ON PIPELINE nightly TO analyst` | `GRANT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `IMPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
 | `LISTEN` | `LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `NOTIFY` | `NOTIFY: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |

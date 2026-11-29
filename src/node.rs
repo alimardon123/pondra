@@ -403,12 +403,15 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     if leader && lives {
         let (l, c, tokens) = (app.lake.clone(), app.members.clone(), app.auth.on()); // (beside serving, not before it: C5)
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+            // (what failed is said, unless the node's stop closed the catalog under it: a process that opens and closes a
+            // lake at once stops this mid-step, and a library prints nothing while all goes well, `inprocess_check.py quiet`)
+            let say = |what: String| if !l.cat.closed() { eprintln!("{what}") };
             let made = users::kept(&l).await == "none";
             match users::make_keys(&l).await {
-                Err(e) => eprintln!("the lake's keys (sessions', the nodes'): {e:#}"), // (sessions' signing key, and the nodes' own: `users.rs`)
+                Err(e) => say(format!("the lake's keys (sessions', the nodes'): {e:#}")), // (sessions' signing key, and the nodes' own: `users.rs`)
                 // (into every node's view at once: a node restarted before the next checkpoint
                 // couldn't check the nodes' key, and held its new leader's calls 10 s)
-                Ok(()) if made => l.cat.checkpoint().await.unwrap_or_else(|e| eprintln!("checkpoint: {e:#}")),
+                Ok(()) if made => l.cat.checkpoint().await.unwrap_or_else(|e| say(format!("checkpoint: {e:#}"))),
                 Ok(()) => {}
             }
             if backup::frozen(&l) {
@@ -417,22 +420,22 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             if tokens {
                 // (once, and for good: a node started by hand without them is then never open: `users::signed`)
                 if let Err(e) = users::mark_signed(&l).await {
-                    eprintln!("the lake's tokens aren't remembered: {e:#}");
+                    say(format!("the lake's tokens aren't remembered: {e:#}"));
                 }
             }
             match ext::rewrap(&l).await {
                 Ok(0) => {}
                 Ok(n) => eprintln!("rewrapped {n} secret{} with the master key in use now", if n == 1 { "" } else { "s" }),
-                Err(e) => eprintln!("secrets not rewrapped: {e:#}"),
+                Err(e) => say(format!("secrets not rewrapped: {e:#}")),
             }
             // (sealed once every node can read them sealed: tried each minute until then)
             let mut said = false;
             while let Err(e) = async { users::seal_keys(&l).await?; branch::seal_keys(&l).await }.await {
-                if !c.is_leader() {
+                if !c.is_leader() || l.cat.closed() {
                     break;
                 }
                 if !std::mem::replace(&mut said, true) {
-                    eprintln!("the lake's keys stay as they are for now: {e:#}");
+                    say(format!("the lake's keys stay as they are for now: {e:#}"));
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -902,6 +905,40 @@ mod tests {
         (app, marks)
     }
 
+    /// A stream that goes on ends with the commit that takes its caller's sign-in, with no time passing (`rights::follow_until`,
+    /// step 6 piece 4: on paused time, a wait for a poll would pass a second); a commit that moves no rights leaves it be;
+    /// its credential's end ends it then; the nodes' own never end. (Its caller signed in with nothing it can sign in with
+    /// again, at a node that isn't open: asked again, it ends.)
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_ends_with_the_commit_that_takes_its_sign_in() {
+        use crate::auth::{Principal, Role};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let ann = |until: Option<u64>| Principal { name: "ann".into(), epoch: app.lake.cat.rights_version(), until, ..Principal::of(Role::Read) };
+            let follow = |who: Principal| tokio::spawn(crate::rights::follow_until(app.clone(), Some(who), false, None, |_| true));
+            let (stream, token, operator) = (follow(ann(None)), follow(Principal::token(Role::Admin)), tokio::spawn(crate::rights::follow_until(app.clone(), Some(ann(None)), true, None, |_| true)));
+            run("CREATE TABLE x (a BIGINT)").await.unwrap();
+            run("INSERT INTO x VALUES (1)").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            assert!(!stream.is_finished(), "commits that move no rights leave it be");
+            let t = crate::clock::now();
+            run("CREATE USER bob PASSWORD 'bob-password-1'").await.unwrap();
+            stream.await.unwrap();
+            assert!(t.elapsed() < std::time::Duration::from_secs(1), "ended with the commit, not at a poll: {:?}", t.elapsed());
+            assert!(!token.is_finished() && !operator.is_finished(), "the nodes' own never end");
+            let t = crate::clock::now();
+            let until = crate::clock::wall_ms() + 3_000;
+            follow(ann(Some(until))).await.unwrap();
+            assert!(crate::clock::wall_ms() >= until && t.elapsed() < std::time::Duration::from_secs(4), "ended as its credential did: {:?}", t.elapsed());
+            token.abort();
+            operator.abort();
+            marks.abort();
+        })
+        .await;
+    }
+
     /// The write-set rule (designs/redesign/redesign.md §4, step 5 piece 10e): a statement reads and writes the catalog
     /// records of what it names, not of every table. Among 2,000 tables, each reads and writes fewer than 50. (Here, with
     /// the node: a test in `write` may not start one, a floor below.)
@@ -1051,6 +1088,43 @@ mod tests {
             assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 107, "reads see the newest");
             let b = app.query("SELECT count(*) FROM k", Some("0"), &node.scope).await.unwrap();
             assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 2);
+        })
+        .await
+    }
+
+    /// 11-29 audit H1 (#904): AT before a CREATE OR REPLACE reads the table it replaced, another object, as UNDROP takes it
+    /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
+    /// naming the replace; one who may read every table reads it; the new table reads as before.
+    #[tokio::test]
+    async fn a_replaced_tables_past_is_read_only_by_one_who_may_undrop_it() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); }
+            };
+            run("CREATE TABLE pay (id BIGINT, salary BIGINT)").await;
+            run("INSERT INTO pay VALUES (1, 100)").await;
+            let b = app.query("SELECT max(_version) FROM pay", Some("0"), &node.scope).await.unwrap();
+            let v = b[0].column(0).as_primitive::<Int64Type>().value(0);
+            run("CREATE OR REPLACE TABLE pay AS SELECT id FROM pay").await;
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("pay".into()), columns: vec![], rows: None }])));
+            let past = format!("SELECT * FROM pay AT (VERSION => {v})");
+            let read = |scope: &crate::rights::Scope| {
+                let (app, past, scope) = (&app, past.clone(), scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &past, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let e = read(&ann).await.expect_err("the table replaced is another one");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            assert!(format!("{e:#}").contains("CREATE OR REPLACE"), "{e:#}");
+            let b = read(&node.scope).await.unwrap();
+            assert_eq!((b[0].num_columns(), b[0].column(1).as_primitive::<Int64Type>().value(0)), (2, 100), "one who may read every table reads the old one");
+            let b = app.query("SELECT * FROM pay", Some("0"), &ann).await.unwrap();
+            assert_eq!(b[0].num_columns(), 1, "the new table, as granted");
         })
         .await
     }
@@ -1252,7 +1326,6 @@ mod tests {
                 assert_eq!(rows(t).await, ["2:4:b", "3:4:c", "4:40:d", "5:-:none", "6:9:new"], "{t}");
                 for (twice, code, words) in [
                     (format!("MERGE INTO {t} USING (VALUES (2), (2)) AS s(id) ON {t}.id = s.id WHEN MATCHED THEN UPDATE SET v = 0 WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)"), "21000", "MERGE command cannot affect row a second time"),
-                    (format!("MERGE INTO {t} USING (VALUES (3, 1), (3, 2)) AS s(id, x) ON {t}.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'z')"), "21000", "MERGE command cannot affect row a second time"),
                     (format!("UPDATE {t} SET v = 0 FROM (VALUES (4), (4)) AS s(id) WHERE {t}.id = s.id"), "", "matches more than one source row"),
                     // (a NOT MATCHED clause sees the source alone: the target's columns aren't NULL there, they aren't in scope)
                     (format!("MERGE INTO {t} USING (VALUES (8, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, {t}.v, 'z')"), "", "No field named"),
@@ -1270,6 +1343,27 @@ mod tests {
             }
             run("INSERT INTO k VALUES (2, 1, 'u'), (4, 2, 'u'), (7, 7, 'n') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, s = EXCLUDED.s WHERE k.v > 10".into()).await.unwrap();
             assert_eq!(rows("k").await, ["2:4:b", "3:4:c", "4:2:u", "5:-:none", "6:60:new", "7:7:n", "9:90:nine"]);
+            // As lazy as Postgres (11-29 audit M1): a clause's WHEN is worked out only for the rows of its kind no earlier clause
+            // took, so a NOT MATCHED's `10 / s.d` never meets a matched row's 0, nor a second MATCHED's `100 / (v - 4)` a row the
+            // first took. A volatile WHEN goes the per-clause way, drawn once. (L1) A target row two source rows match is
+            // refused only when a WHEN MATCHED takes it twice: one only NOT MATCHED clauses look at, or a second match no clause
+            // takes, changes nothing.
+            for (t, key) in [("mk", " PRIMARY KEY"), ("ma", "")] {
+                run(format!("CREATE TABLE {t} (id BIGINT{key}, v BIGINT, s TEXT DEFAULT 'none')")).await.unwrap();
+                run(format!("INSERT INTO {t} VALUES (1, 4, 'a'), (2, 4, 'b'), (3, 40, 'c')")).await.unwrap();
+                for sql in [
+                    format!("MERGE INTO {t} USING (VALUES (1, 0), (11, 2)) AS s(id, d) ON {t}.id = s.id WHEN MATCHED THEN UPDATE SET s = 'm' WHEN NOT MATCHED AND 10 / s.d > 1 THEN INSERT VALUES (s.id, s.d, 'n')"),
+                    format!("MERGE INTO {t} USING (VALUES (2), (3)) AS s(id) ON {t}.id = s.id WHEN MATCHED AND {t}.v = 4 THEN UPDATE SET s = 'four' WHEN MATCHED AND 100 / ({t}.v - 4) > 0 THEN UPDATE SET v = 41"),
+                    format!("MERGE INTO {t} USING (VALUES (1, 5), (1, 6)) AS s(id, x) ON {t}.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'z')"),
+                    format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 2)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 5"),
+                    format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND random() < 2 THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'r')"),
+                ] {
+                    run(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                }
+                assert_eq!(rows(t).await, ["1:4:m", "2:5:four", "3:41:c", "11:3:n"], "{t}");
+                let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
+                assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
+            }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

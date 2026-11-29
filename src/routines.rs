@@ -22,6 +22,7 @@ use crate::auth::Role;
 use crate::rights::Scope;
 use crate::ddl::Ddl;
 use crate::app::App;
+use crate::answer::Answer;
 use crate::store::{json, Lake};
 use crate::write::Stmt;
 use crate::text::{ident, object};
@@ -622,9 +623,15 @@ fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 ///
 /// The current session's search path is written in first (`path.rs`), so every door, a task's body
 /// and a spread query see full names. Stored SQL is read with `expand_stored` instead.
-pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
+pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { Ok(expand_front(lake, sql, scope).await?.text) }
+
+/// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
+pub(crate) async fn expand_front(lake: &Lake, sql: &str, scope: &Scope) -> Result<crate::front::Expanded> {
     let sql = crate::path::door(lake, sql, &std::collections::HashSet::new()).await?;
-    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?)) // (a macro's `current_*`: its caller's, as `prepare`)
+    let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
+    let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
+    let tree = front.tree.filter(|_| text == front.text);
+    Ok(crate::front::Expanded { text, tree })
 }
 
 /// `expand` for SQL that is already stored (a view's, a file's query): read as it was made, without
@@ -796,10 +803,6 @@ impl Who {
     }
 }
 
-pub enum Outcome {
-    Rows(Vec<RecordBatch>),
-    Done(Value), // a write's or DDL's answer
-}
 
 /// The complete statements of `text` — each ends at a `;` outside strings (`'…'`, `$$…$$`,
 /// `$tag$…$tag$`), quoted names and comments, a block's at its `END`'s (`script::joined`) — and what
@@ -846,17 +849,17 @@ pub fn split(text: &str) -> Vec<String> {
 }
 
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
-pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Outcome> {
+pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
 }
 
-async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Outcome> {
+async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     let by = who.by.clone(); // (its log lines' and history's: `audit::statement`)
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
         let (tag, warning) = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await?; // (on the heap: procedures call procedures deep)
-        warning.iter().for_each(|w| heard(&format!("WARNING: {w}")));
-        return Ok(Outcome::Done(j!({"transaction": tag.to_lowercase()})));
+        warning.iter().for_each(|w| heard(crate::answer::Notice::warning(w.clone())));
+        return Ok(Answer::done(j!({"transaction": tag.to_lowercase()})));
     }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
     // (the gate runs inside the audited statement, so a refusal there is audited and fails the transaction too: a write
@@ -873,19 +876,19 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<O
 }
 
 /// One statement's outcome, a locking read in a transaction (`txn::locked_read`) first: its rows, locked.
-async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Outcome> {
+async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     match crate::txn::locked_read(app, sql, &who.scope).await? {
-        Some(rows) => Ok(Outcome::Rows(rows)),
+        Some(rows) => Ok(Answer::rows(rows)),
         None => one_of(app, sql, who, job).await,
     }
 }
 
-pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Outcome> {
+pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {
-            crate::cursors::Answer::Rows(batches) => Outcome::Rows(batches),
-            crate::cursors::Answer::Done(kind, rows) => Outcome::Done(j!({"command": kind.tag(rows)})),
+            crate::cursors::Answer::Rows(batches) => Answer::rows(batches),
+            crate::cursors::Answer::Done(kind, rows) => Answer::done(j!({"command": kind.tag(rows)})),
         });
     }
     if crate::script::is(sql) {
@@ -896,7 +899,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     }
     if crate::write::checkpoint(sql) {
         crate::rights::may_as(who.role, crate::rights::Action::Write, crate::rights::Object::Lake)?;
-        return Ok(Outcome::Done(app.checkpoint().await?));
+        return Ok(Answer::done(app.checkpoint().await?));
     }
     if let Some((name, args)) = call_of(sql) {
         if crate::workspace::is_run(&name) {
@@ -931,7 +934,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if crate::set::is(sql) {
         // SET, RESET, PREPARE, EXECUTE, DEALLOCATE: the session's (round 31)
         return match Box::pin(crate::set::statement(&app.lake, sql, &who.scope)).await? {
-            crate::set::Done::Said(kind) => Ok(Outcome::Done(j!({"command": kind.words()}))),
+            crate::set::Done::Said(kind) => Ok(Answer::done(j!({"command": kind.words()}))),
             crate::set::Done::Run(sql) => Box::pin(one_of(app, &sql, who, job)).await,
         };
     }
@@ -942,14 +945,14 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
         return Box::pin(crate::with_writes::run(app, &w?, who, job)).await; // (a WITH that writes: its writes in one transaction, then its answer)
     }
     if let Some(r) = crate::returning::of(sql) {
-        return Ok(Outcome::Rows(vec![Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?])); // (INSERT … RETURNING: the rows it wrote)
+        return Ok(Answer::rows(vec![Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?])); // (INSERT … RETURNING: the rows it wrote)
     }
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
-        return Ok(Outcome::Done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?));
+        return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?));
     }
     if let Some((rows, _)) = Box::pin(crate::txn::point_read(&app.lake, sql, &who.scope)).await? {
-        return Ok(Outcome::Rows(rows)); // (a key lookup in a transaction: no planning)
+        return Ok(Answer::rows(rows)); // (a key lookup in a transaction: no planning)
     }
     // (the statement's own answer, as a script, a transaction or a CALL gives it to its door: what `MAX_ROWS` cuts,
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
@@ -959,7 +962,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
             false => app.query(sql, None, &who.scope).await,
         }
     });
-    Ok(Outcome::Rows(answer.await?))
+    Ok(Answer::rows(answer.await?))
 }
 
 /// A statement Postgres does in one go that is taken one part at a time, each part a statement of its
@@ -1067,11 +1070,11 @@ async fn views_reading(lake: &Lake, name: &str, depth: usize, out: &mut Vec<(Str
 }
 
 /// Runs the steps one after another, each with its notice and its own job part (`{job}:{i}`).
-async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Outcome> {
+async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;
     for (i, (step, notice)) in steps.iter().enumerate() {
         if let Some(n) = notice {
-            heard(n);
+            heard(crate::answer::Notice::notice(n.as_str()));
         }
         last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")))).await?);
     }
@@ -1082,7 +1085,7 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
 /// (`{job}:{i}`): the script run again with the same job applies each write once.
 /// `params` are the values it was given (`vars.rs`): `$name` is one until something sets it, and a
 /// `DECLARE` takes one in place of its default.
-pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Outcome> {
+pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
     crate::dialect_stmts::refused(sql)?; // (another database's statement anywhere in it: refused by name before any of it runs, at every door that runs a script, `dialect_stmts.rs`)
     let go = script_of(app, sql, views, who, job);
     match crate::vars::in_run() && params.is_empty() {
@@ -1091,7 +1094,7 @@ pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views
     }
 }
 
-async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Outcome> {
+async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
     crate::script::run(app, sql, views, who, job).await // (each statement prepared and run by `one`, blocks as they say)
 }
 
@@ -1186,7 +1189,7 @@ async fn prepared(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
 }
 
 /// Run a procedure, logged (`pondra.runs`): its statements, or its Python on a worker.
-async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, job: Option<String>, id: Option<String>) -> Result<Outcome> {
+async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, job: Option<String>, id: Option<String>) -> Result<Answer> {
     let log = match name.as_str() {
         // (a DO block's code is what says what it was: Runs shows its first line)
         "do" => crate::runs::Run::begin(app, &name, who.role, job.as_deref(), serde_json::json!({"language": r.language, "code": r.body}).to_string(), id),
@@ -1217,7 +1220,7 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
 
 /// `SELECT pondra.start('p', …)`: the procedure started, not waited for; its run's id, to look
 /// for in `pondra.runs`.
-fn start<'a>(app: &'a App, name: &'a str, args: &'a [FunctionArg], column: &'a str, who: Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Outcome>> {
+fn start<'a>(app: &'a App, name: &'a str, args: &'a [FunctionArg], column: &'a str, who: Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
     Box::pin(async move {
         // (an apply's statement can't start one: it would run after the apply ended, with the apply's
         // admin rights and no record of it; `auth::carried` would keep both. `CALL` waits for it instead)
@@ -1240,7 +1243,7 @@ fn start<'a>(app: &'a App, name: &'a str, args: &'a [FunctionArg], column: &'a s
         }
         let ids = datafusion::arrow::array::StringArray::from(vec![id]);
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new(column, datafusion::arrow::datatypes::DataType::Utf8, false)]));
-        Ok(Outcome::Rows(vec![RecordBatch::try_new(schema, vec![Arc::new(ids)])?]))
+        Ok(Answer::rows(vec![RecordBatch::try_new(schema, vec![Arc::new(ids)])?]))
     })
 }
 
@@ -1278,27 +1281,39 @@ pub fn exact(col: &dyn datafusion::arrow::array::Array, i: usize) -> Result<Stri
 }
 
 tokio::task_local! {
-    /// What the procedures a request calls print, for its caller (`with_notices`).
-    static NOTICES: Arc<Mutex<Vec<String>>>;
+    /// Where the notices a request's statements say are heard, for its caller (`with_notices`).
+    static NOTICES: Ear;
 }
 
-/// A notice for the request being answered (what a procedure or a file run printed).
-pub fn heard(n: &str) { let _ = NOTICES.try_with(|all| all.lock().unwrap().push(n.to_string())); }
+/// What a request's statements have said so far (`answer::Notice`), in order: a door takes them when it writes its answer's
+/// headers (`take`), and those said later go on to the run log of the procedure that said them.
+#[derive(Clone, Default)]
+pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>);
 
-/// Run `f`, and collect the notices its procedures send (what they print): the Postgres port sends
-/// them as NOTICE, HTTP as the `x-pondra-notices` header, MCP with the tool's answer.
-pub async fn with_notices<F: std::future::Future>(f: F) -> (F::Output, Vec<String>) {
-    let heard = Arc::new(Mutex::new(vec![]));
-    let out = NOTICES.scope(heard.clone(), f).await;
-    let heard = std::mem::take(&mut *heard.lock().unwrap());
-    (out, heard)
+impl Ear {
+    /// `f`, its notices heard here.
+    pub fn scope<F: std::future::Future>(&self, f: F) -> impl std::future::Future<Output = F::Output> + use<F> { NOTICES.scope(self.clone(), f) } // (no type named: the page's tokio has none)
+
+    /// What it has heard so far, taken.
+    pub fn take(&self) -> Vec<crate::answer::Notice> { std::mem::take(&mut *self.0.lock().unwrap()) }
+}
+
+/// A notice for the request being answered (what a procedure or a file run printed, a RAISE, a write's note).
+pub fn heard(n: crate::answer::Notice) { let _ = NOTICES.try_with(|ear| ear.0.lock().unwrap().push(n)); }
+
+/// Run `f`, and collect the notices its statements say: the Postgres port sends each with its severity, HTTP and Flight
+/// as the `x-pondra-notices` header, MCP with the tool's answer.
+pub async fn with_notices<F: std::future::Future>(f: F) -> (F::Output, Vec<crate::answer::Notice>) {
+    let ear = Ear::default();
+    let out = ear.scope(f).await;
+    (out, ear.take())
 }
 
 /// A Python procedure, on a worker of this node's (`python.rs`): handed its body, the arguments
 /// (Arrow) and a connection back here with the caller's rights. Its notices come as it prints;
 /// then the answer: rows, a frame's SQL (run here), or nothing. Secrets it read are blanked out of
 /// what it says (notices, errors).
-async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Outcome> {
+async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Answer> {
     crate::python::ready(&match name {
         "do" => "DO LANGUAGE python (a console's Python cell)".to_string(),
         _ => format!("the Python procedure {name}"),
@@ -1311,7 +1326,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
     let kind = crate::python::Use::Procedure { nested: crate::python::holding() }; // (called by a procedure that holds a slot: it takes none)
     let mut notice = |n: String| {
         let n = lease.redact(&n);
-        let _ = NOTICES.try_with(|all| all.lock().unwrap().push(n.clone()));
+        self::heard(crate::answer::Notice::printed(n.clone()));
         heard.push(n);
     };
     let whose = if name == "do" { String::new() } else { format!("{name}: ") }; // (a DO block has no name)
@@ -1336,10 +1351,10 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
         }
     })?;
     match answer["kind"].as_str() {
-        Some("rows") => Ok(Outcome::Rows(crate::query::read_ipc(parts.first().context("no rows")?)?)),
-        Some("images") => Ok(Outcome::Done(j!({"called": name, "images": answer["images"]}))), // (a cell's figures, as PNG: the console shows them)
+        Some("rows") => Ok(Answer::rows(crate::query::read_ipc(parts.first().context("no rows")?)?)),
+        Some("images") => Ok(Answer::done(j!({"called": name, "images": answer["images"]}))), // (a cell's figures, as PNG: the console shows them)
         Some("sql") => Box::pin(one(app, answer["sql"].as_str().unwrap_or_default(), who, None)).await,
-        _ => Ok(Outcome::Done(j!({"called": name}))),
+        _ => Ok(Answer::done(j!({"called": name}))),
     }
 }
 

@@ -37,7 +37,7 @@ pub fn give<K: AsRef<str>, V: Into<String>>(options: impl IntoIterator<Item = (K
             Some(Node) => {}
             Some(Command) => anyhow::bail!("{key} is the command line's, not a node's setting"),
             Some(Starter) => anyhow::bail!("{key} is set by the program that starts a node, not given"),
-            Some(Test) | None => anyhow::bail!("{key} isn't a setting{}", nearest(&key).map(|n| format!(" (did you mean {n}?)")).unwrap_or_default()),
+            Some(Test | Session) | None => anyhow::bail!("{key} isn't a setting{}", nearest(&key).map(|n| format!(" (did you mean {n}?)")).unwrap_or_default()),
         }
         named.insert(name, (key, value.into()));
     }
@@ -219,7 +219,7 @@ pub fn secs_given(name: &str) -> Option<Duration> {
 
 /// A switch: on for `1`, `true`, `on` or `yes`.
 pub fn flag(name: &str) -> bool {
-    get(name).is_some_and(|v| ["1", "true", "on", "yes"].contains(&v.trim().to_ascii_lowercase().as_str()))
+    get(name).is_some_and(|v| crate::settings::on(&v) == Some(true))
 }
 
 /// Is it set at all (any value but empty)? For the debug switches and test hooks, which any value

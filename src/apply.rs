@@ -26,7 +26,8 @@
 //!   In a branch, the tasks an apply makes start suspended, as the branch's own did (ADR-047 §3).
 
 use crate::objects::{ident, materialized_sql, name_sql as quoted, routine_sql, sql_type, table_sql, task_sql}; // (`SHOW CREATE`'s statements: an export reads as it does)
-use crate::routines::{Outcome, Who};
+use crate::answer::Answer;
+use crate::routines::Who;
 use crate::app::App;
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
@@ -1236,9 +1237,10 @@ async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope:
 async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
     let (mut out, none) = (vec![], HashMap::new());
     for (file, sql) in &p.tests {
-        let got = crate::routines::script(app, sql, &p.values, &none, who.clone(), None).await;
-        out.push(match got {
-            Ok(Outcome::Rows(rows)) => {
+        let got = async { crate::routines::script(app, sql, &p.values, &none, who.clone(), None).await?.whole().await };
+        out.push(match got.await {
+            Ok(w) if w.is_rows() => {
+                let rows = w.rows;
                 let n: usize = rows.iter().map(|b| b.num_rows()).sum();
                 let first = rows_json(&rows, 3).unwrap_or_default();
                 match n {
@@ -1246,7 +1248,7 @@ async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
                     n => j!({"test": file, "ok": false, "rows": n, "first": first}),
                 }
             }
-            Ok(Outcome::Done(_)) => j!({"test": file, "ok": false, "error": "a test is a query: its rows are the failures"}),
+            Ok(_) => j!({"test": file, "ok": false, "error": "a test is a query: its rows are the failures"}),
             Err(e) => j!({"test": file, "ok": false, "error": crate::codes::told(&e, who.scope.shows_code())}),
         });
     }
@@ -1354,7 +1356,7 @@ pub fn is_own(name: &str) -> bool { matches!(name.to_ascii_lowercase().as_str(),
 
 /// `CALL plan('files/sales', env => 'prod')`, `CALL apply('files/sales', env => 'prod', test => true,
 /// prune => false)`: the plan's lines, or the apply's steps, as rows.
-pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast::FunctionArg], who: Who) -> Result<Outcome> {
+pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast::FunctionArg], who: Who) -> Result<Answer> {
     let verb = match name.to_ascii_lowercase().rsplit('.').next().unwrap_or_default() {
         "apply" => Verb::Apply,
         "status" => Verb::Status,
@@ -1408,7 +1410,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         _ => &["mark", "change", "kind", "name", "what"],
     };
     let batch = datafusion::arrow::array::RecordBatch::try_from_iter(cols.iter().map(|c| (*c, col(c))))?;
-    Ok(Outcome::Rows(vec![batch]))
+    Ok(Answer::rows(vec![batch]))
 }
 
 #[cfg(test)]

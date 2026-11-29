@@ -4,7 +4,7 @@
 //! run; anything else is a script. The steps every `/sql` takes are here too (`sql`), for every door that reads one.
 
 use crate::audit;
-use crate::routines::{self, Outcome, Request, Who};
+use crate::routines::{self, Request, Who};
 use crate::app::{App, Kept};
 use crate::temp;
 use anyhow::Result;
@@ -54,9 +54,11 @@ pub enum Answer<O> {
 }
 
 /// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as `wire` encodes it. It is read in
-/// a context of its own (`context::scope`), and a script's statements each in theirs (`routines::one`).
+/// a context of its own (`context::scope`), and a script's statements each in theirs (`routines::one`). An error that
+/// stood at a spot in the text as sent says where (`parsed::located`, E1).
 pub async fn run<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
-    crate::context::scope(run_in(app, req, how, who, wire)).await
+    let sent = req.sql.clone();
+    crate::context::scope(run_in(app, req, how, who, wire)).await.map_err(|e| crate::parsed::located(&sent, e))
 }
 
 async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
@@ -87,9 +89,10 @@ async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wi
             at.end(s);
         }
     });
-    Ok(match out? {
-        Outcome::Rows(batches) => Answer::Rows(batches),
-        Outcome::Done(v) => Answer::Done(v),
+    let whole = out?.whole().await?;
+    Ok(match whole.status.said {
+        Some(v) => Answer::Done(v),
+        None => Answer::Rows(whole.rows),
     })
 }
 
@@ -244,12 +247,12 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 /// A plain query's text as sent, and the statement it runs as (its `$name`s and macros expanded, `vars::bound` and
 /// `expand`): the pair when `sql` is one plain statement (`single_statement`, `plain_statement`); None for a script, a
 /// change or a write, which `run` runs whole. Flight plans a query from the second half without running it.
-pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(String, String)>> {
+pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(String, crate::front::Expanded)>> {
     let Some(sent) = single_statement(sql) else { return Ok(None) };
     crate::query::mark("one statement");
-    let one = routines::expand(&app.lake, &crate::vars::bound(&sent)?, scope).await?; // (`$name`: the session's variables)
+    let one = routines::expand_front(&app.lake, &crate::vars::bound(&sent)?, scope).await?; // (`$name`: the session's variables)
     crate::query::mark("front");
-    let plain = plain_statement(&one);
+    let plain = plain_statement(&one.text);
     crate::query::mark("classified");
     Ok(plain.then_some((sent, one)))
 }
@@ -264,8 +267,9 @@ pub(crate) fn is_write(sql: &str) -> bool {
 }
 
 /// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`): the key lookup, the
-/// remembered answer or the run. Postgres's door enters here too, with its own text and its own audit.
-pub(crate) async fn query<W: Wire>(app: &App, one: &str, how: &How<'_>, files: bool, scope: &crate::rights::Scope, wire: &W) -> Result<Answer<W::Own>> {
+/// remembered answer or the run, on the front's `Expanded` (its text is the key and what is audited).
+pub(crate) async fn query<W: Wire>(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, wire: &W) -> Result<Answer<W::Own>> {
+    let one = front.text.as_str();
     if wire.takes_point_json() && !crate::temp::mentioned(one) {
         if let Some(body) = crate::serve::point_sql(&app.lake, one, scope).await? {
             return Ok(Answer::Kept(body.into())); // a key lookup: no planning (of the columns its caller may read: `serve::point`)
@@ -281,12 +285,12 @@ pub(crate) async fn query<W: Wire>(app: &App, one: &str, how: &How<'_>, files: b
     };
     let Some((kept, version)) = remembered else {
         crate::query::mark("answer kept?");
-        return Ok(run_once(app, how, one, files, scope, wire).await?.1);
+        return Ok(run_once(app, how, front, files, scope, wire).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
     let key = format!("{kept}|{}|{}|{}|{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
-    Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, one, files, scope, wire)).await? {
+    Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, files, scope, wire)).await? {
         Kept::Bytes(body) => Answer::Kept(body),
         Kept::Own(answer) => answer,
     })
@@ -295,14 +299,14 @@ pub(crate) async fn query<W: Wire>(app: &App, one: &str, how: &How<'_>, files: b
 /// One run of the query, as `remembered` runs it for everyone asking at the same moment: the answer encoded for the wire
 /// (inside the statement's audit), with the bytes to keep when it has them; `Sent` when the plan already handed the
 /// answer to the door.
-async fn run_once<W: Wire>(app: &App, how: &How<'_>, one: &str, files: bool, scope: &crate::rights::Scope, wire: &W) -> Result<(Option<Bytes>, Answer<W::Own>)> {
+async fn run_once<W: Wire>(app: &App, how: &How<'_>, front: &crate::front::Expanded, files: bool, scope: &crate::rights::Scope, wire: &W) -> Result<(Option<Bytes>, Answer<W::Own>)> {
     let batches = {
         // (an answer in a format that streams may be sent to the door from its plan: `query::collect_or_send`)
-        let _armed = wire.pieces(one).map(crate::query::arm);
+        let _armed = wire.pieces(&front.text).map(crate::query::arm);
         crate::app::answering(async {
             match files {
-                true => app.query_as(&crate::sys::planned(one)?, Some("0"), true, scope).await, // (a file here: this node only)
-                false => app.query(one, how.spread, scope).await,
+                true => app.query_as(&crate::sys::planned(&front.text)?, Some("0"), true, scope).await, // (a file here: this node only)
+                false => app.query_front(front, &[], how.spread, scope).await, // (phase 6, step 8)
             }
         })
         .await?
@@ -350,18 +354,18 @@ pub fn failed_for_memory(who: crate::auth::Principal, headers: &http::HeaderMap,
 
 /// What the statement's procedures printed, for the caller: a JSON list of lines (all of it in ASCII, the first 32 KB of
 /// it; the run log has the rest), as the text of the `x-pondra-notices` header. None when nothing was said.
-pub fn notices(heard: &[String]) -> Option<String> {
+pub fn notices(heard: &[crate::answer::Notice]) -> Option<String> {
     if heard.is_empty() {
         return None;
     }
     let (mut kept, mut size) = (vec![], 0);
-    for n in heard {
+    for n in heard.iter().map(ToString::to_string) {
         size += n.len() + 4;
         if size > 32 << 10 {
             kept.push("…".to_string());
             break;
         }
-        kept.push(n.clone());
+        kept.push(n);
     }
     let text = serde_json::to_string(&kept).ok()?;
     let ascii: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect();
@@ -372,7 +376,7 @@ pub fn notices(heard: &[String]) -> Option<String> {
 /// statements said, and its session, which the door says it holds while it has temporary tables (`temp::Sessions::holds`).
 pub struct Said {
     pub reply: anyhow::Result<Reply>,
-    pub heard: Vec<String>,
+    pub heard: Vec<crate::answer::Notice>,
     pub session: Option<String>,
 }
 
@@ -427,18 +431,21 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     // `auth::caller`)
     let applying = crate::protect::APPLYING.try_with(|_| ()).is_ok();
     let applied = async move { if applying { crate::protect::APPLYING.scope((), go).await } else { go.await } };
-    let mut go = Box::pin(crate::query::traced(crate::routines::with_notices(crate::python::holder(vars.is_some(), applied)))); // (a lent token's code holds a slot: what it calls takes none; boxed: a statement's future is big; traced with PONDRA_TRACE_QUERY)
-    let (out, heard) = tokio::select! {
+    let ear = crate::routines::Ear::default(); // (what its statements say: the answer's header)
+    let mut go = Box::pin(crate::query::traced(ear.scope(crate::python::holder(vars.is_some(), applied)))); // (a lent token's code holds a slot: what it calls takes none; boxed: a statement's future is big; traced with PONDRA_TRACE_QUERY)
+    let out = tokio::select! {
         biased;
         done = &mut go => done,
         Ok(h) = &mut handed => {
             // Its answer goes in pieces as its plan makes them (`query::send_rest`): the rest of the request, the
             // pieces and the statement's end, is polled on the queries' runtime while its client reads; the plan's
             // partition tasks stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
+            // What it said before its first piece is in the header; what it says later, its procedures' run log has.
             node.tasks.aside(crate::auth::caller(), crate::panics::work(&node, true, go));
-            return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard: vec![], session };
+            return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard: ear.take(), session };
         }
     };
+    let heard = ear.take();
     match handed.try_recv() {
         Ok(h) => Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }, // (handed over as the request ended: its rows still come in pieces)
         Err(_) => Said { reply: out, heard, session },

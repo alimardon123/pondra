@@ -19,6 +19,8 @@ pub enum Who {
     Starter,
     /// A test's hook into the node: the environment only, and left out of the docs.
     Test,
+    /// A session's own (`search_path`): `SET`, or what a client sends as its session starts, never the environment.
+    Session,
 }
 
 /// What a value is.
@@ -48,6 +50,22 @@ pub enum Kind {
     Url,
     /// A token, a password or a key: never shown.
     Secret,
+    /// A time as Postgres writes one (`statement_timeout`): a number, fractions too, and its unit (`us`, `ms` when none,
+    /// `s`, `min`, `h`, `d`); 0 is none (`time`).
+    Time,
+}
+
+impl Kind {
+    /// What a value of it is, as a refusal of one that isn't says it.
+    pub fn what(self) -> &'static str {
+        match self {
+            Bool => "on or off (true or false, yes or no, 1 or 0)",
+            Int | Ms | Days | Kb | Mb => "a whole number of 0 or more",
+            Float | Secs | Hours | Gb => "a number of 0 or more",
+            Time => "a number and its unit: us, ms (when none), s, min, h or d",
+            Switch | Text | List | Path | Paths | Url | Secret => "text",
+        }
+    }
 }
 
 /// Where a value holds.
@@ -76,6 +94,15 @@ pub enum Change {
     Own,
 }
 
+/// The values a session may set a setting to where Pondra does what it asks one way (`client_encoding` is UTF-8): any
+/// other, but `DEFAULT`, is refused with `code` and why (`set.rs`).
+#[derive(Clone, Copy, Debug)]
+pub struct Only {
+    pub kept: &'static [&'static str],
+    pub code: &'static str,
+    pub why: &'static str,
+}
+
 /// What a setting is when it isn't set.
 #[derive(Clone, Copy, Debug)]
 pub enum Unset {
@@ -91,7 +118,7 @@ pub enum Unset {
 #[derive(Clone, Copy, Debug)]
 pub struct Setting {
     /// Its name in the environment: `PONDRA_MEMORY_GB`, which is `memory_gb` as an option of `open` and `--memory-gb` as a
-    /// flag.
+    /// flag. A session's own setting has no name there, and this is its name (`search_path`).
     pub var: &'static str,
     pub who: Who,
     pub kind: Kind,
@@ -100,8 +127,17 @@ pub struct Setting {
     pub change: Change,
     /// `pondra serve` takes it as a flag too (`--memory-gb`).
     pub flag: Option<Flag>,
-    /// A session may set it too, by its name (`SET default_table_format = …`), over the node's value (`set.rs`).
+    /// A session may set it too, by its name (`SET default_table_format = …`), over the node's value (`set.rs`); a session's
+    /// own always.
     pub session: bool,
+    /// Its other names. A session's sets it by any (`worker_threads` is `threads`); a node's is another engine's name for it,
+    /// which `SET` refuses saying how a node is given it (`memory_limit`, `how`).
+    pub also: &'static [&'static str],
+    /// The values a session may set it to, where Pondra does it one way.
+    pub only: Option<Only>,
+    /// The DataFusion option a session's is kept as, which DataFusion checks and plans with (`timezone` is
+    /// `datafusion.execution.time_zone`).
+    pub kept_as: Option<&'static str>,
 }
 
 /// A node setting's flag of `pondra serve`, named as the setting is (`--memory-gb` for `memory_gb`). One given on the command line
@@ -118,9 +154,20 @@ pub struct Flag {
 }
 
 impl Setting {
-    /// Its short name: `memory_gb`.
+    /// Its short name: `memory_gb`; a session's own is its name as it is.
     pub fn name(&self) -> String {
-        self.var["PONDRA_".len()..].to_ascii_lowercase()
+        match self.var.strip_prefix("PONDRA_") {
+            Some(n) => n.to_ascii_lowercase(),
+            None => self.var.to_string(),
+        }
+    }
+
+    /// How a node is given it, as a refusal to set it in a session says it: `start the node with --memory-gb (PONDRA_MEMORY_GB)`.
+    pub fn how(&self) -> String {
+        match self.flag {
+            Some(_) => format!("start the node with --{} ({})", self.name().replace('_', "-"), self.var),
+            None => format!("start the node with {}", self.var),
+        }
     }
 
     /// What it is when unset, as text, or None.
@@ -138,6 +185,8 @@ impl Setting {
         match self.kind {
             Kind::Int | Kind::Ms | Kind::Days | Kind::Kb | Kind::Mb => v.trim().parse::<u64>().is_ok(),
             Kind::Float | Kind::Secs | Kind::Hours | Kind::Gb => v.trim().parse::<f64>().is_ok_and(|n| n >= 0.0 && n.is_finite()),
+            Kind::Bool => on(v).is_some(),
+            Kind::Time => time(v).is_some(),
             _ => true,
         }
     }
@@ -154,6 +203,17 @@ impl Setting {
     /// is set from it until one does.
     pub const fn session(self) -> Setting { Setting { session: true, ..self } }
 
+    /// The same setting, known by these other names too (`also`).
+    pub const fn also(self, also: &'static [&'static str]) -> Setting { Setting { also, ..self } }
+
+    /// The same setting, which a session may set to `kept` alone; any other value is refused with `code` and `why`.
+    pub const fn only(self, kept: &'static [&'static str], code: &'static str, why: &'static str) -> Setting {
+        Setting { only: Some(Only { kept, code, why }), ..self }
+    }
+
+    /// The same session setting, kept as DataFusion's option `option`.
+    pub const fn kept_as(self, option: &'static str) -> Setting { Setting { kept_as: Some(option), ..self } }
+
     /// Its flag's help shows this default.
     pub const fn shows(self, default: &'static str) -> Setting {
         match self.flag {
@@ -164,12 +224,49 @@ impl Setting {
 }
 
 pub const fn of(var: &'static str, who: Who, kind: Kind, unset: Unset) -> Setting {
-    Setting { var, who, kind, unset, scope: Scope::Node, change: Change::Start, flag: None, session: false }
+    Setting { var, who, kind, unset, scope: Scope::Node, change: Change::Start, flag: None, session: false, also: &[], only: None, kept_as: None }
 }
 pub const fn node(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Node, kind, unset) }
 pub const fn command(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Command, kind, unset) }
 pub const fn starter(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Starter, kind, unset) }
 pub const fn test(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Test, kind, unset) }
+/// A session's own setting, by its name (`search_path`): `SET` sets it, and nothing reads it from the environment.
+pub const fn session(name: &'static str, kind: Kind, unset: Unset) -> Setting {
+    Setting { scope: Scope::Session, change: Change::Own, session: true, ..of(name, Who::Session, kind, unset) }
+}
+
+/// A switch's word, as `env::flag` and a session's `SET` read one: true for `1`, `true`, `on` or `yes`, false for `0`,
+/// `false`, `off` or `no`, any case; None for any other.
+pub fn on(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// A time as Postgres writes one (`Kind::Time`): `500`, `500ms`, `1.5s`, `'5 s'`, `2min`, `1h`, `1d`, `250us`; zero is
+/// `Duration::ZERO`, which its readers take as none. None: not one.
+pub fn time(v: &str) -> Option<std::time::Duration> {
+    let v = v.trim().trim_matches('\'').trim().to_ascii_lowercase();
+    let at = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
+    let n: f64 = v[..at].parse().ok()?;
+    let micros = n * match v[at..].trim() {
+        "" | "ms" => 1e3,
+        "us" => 1.0,
+        "s" => 1e6,
+        "min" => 6e7,
+        "h" => 3.6e9,
+        "d" => 8.64e10,
+        _ => return None,
+    };
+    (micros.is_finite() && micros < u64::MAX as f64).then(|| std::time::Duration::from_micros(micros as u64))
+}
+
+/// A time as a limit (`statement_timeout`, `lock_timeout`): None for zero, which is none, or for what isn't a time.
+pub fn limit(v: &str) -> Option<std::time::Duration> {
+    time(v).filter(|d| !d.is_zero())
+}
 
 // The defaults worked out when read.
 fn blocking_threads() -> String { // (tokio's own on Windows, where a child's pipes are read on blocking threads: `spawns::runtime`)
@@ -247,7 +344,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_KEYED_PAST", Bool, No),
     node("PONDRA_KMS_COMMAND", Text, No),
     test("PONDRA_LATE_ROWS", Text, No),
-    node("PONDRA_LANGUAGE", Text, No),
+    node("PONDRA_LANGUAGE", Text, No).session(),
     node("PONDRA_LAUNCHER", Path, No),
     node("PONDRA_LEARN", Bool, No),
     node("PONDRA_LEARN_MS", Ms, Is("100")),
@@ -258,7 +355,8 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_MATCH_RUN_ROWS", Int, Is("1000000")),
     node("PONDRA_MEMORY_GB", Gb, No).flag("task-ms", "Memory for queries and every cache together, in GB (also \
         PONDRA_MEMORY_GB; default: 72% of the machine's, the caches giving way to queries), except a cache given its own budget (PONDRA_HOT_GB, \
-        PONDRA_CACHE_MB, PONDRA_PAGES_MB, PONDRA_FILES_CACHE_MB, PONDRA_FUNCTION_CACHE_MB). A query that needs more takes it from the caches, then sorts, joins and aggregations spill."),
+        PONDRA_CACHE_MB, PONDRA_PAGES_MB, PONDRA_FILES_CACHE_MB, PONDRA_FUNCTION_CACHE_MB). A query that needs more takes it from the caches, then sorts, joins and aggregations spill.")
+        .also(&["memory_limit", "max_memory"]), // (DuckDB's, ClickHouse's: a session's SET of one is refused, saying this)
     node("PONDRA_MEMORY_LAKE_GB", Gb, No),
     node("PONDRA_MEMORY_MAX_GB", Gb, No).process(), // (the process's line: its memory root and its watch, `ledger::Root`, `oom`)
     node("PONDRA_PAGES_MB", Mb, Is("256")),
@@ -290,14 +388,14 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_SHARING_URL", Url, No),
     node("PONDRA_SKEW_MB", Mb, Is("64")),
     node("PONDRA_SLOW_MS", Ms, Is("1000")),
-    node("PONDRA_SPILL_DIR", Path, No),
+    node("PONDRA_SPILL_DIR", Path, No).also(&["temp_directory"]), // (DuckDB's)
     node("PONDRA_SPILL_FAN_IN", Int, No),
     node("PONDRA_SPILL_GB", Gb, No),
     node("PONDRA_SPILL_MB", Mb, Is("64")),
     node("PONDRA_SPREAD_MB", Mb, Is("256")),
     node("PONDRA_SQL_OPTIONS", List, No),
     node("PONDRA_STAGED_SECS", Secs, Is("86400")),
-    node("PONDRA_STATEMENT_TIMEOUT", Text, No),
+    node("PONDRA_STATEMENT_TIMEOUT", Time, Is("0")).session(), // (a session's `statement_timeout` comes first: `users::quota`)
     node("PONDRA_STREAM_MB", Mb, Is("8")),
     node("PONDRA_TEMP_MB", Mb, Is("1024")),
     node("PONDRA_TLS", Text, No),
@@ -356,6 +454,11 @@ pub const CORE: &[Setting] = &[
 pub struct Settings {
     all: Vec<Setting>,
     by_var: std::collections::HashMap<&'static str, usize>,
+    /// By short name and each other name (`named`).
+    by_name: std::collections::HashMap<String, usize>,
+    /// What a setting is now in the current session (`set::now`): the engine's, which knows a session. Unset in a build
+    /// with none, where `pondra.settings` shows no value.
+    now: Option<fn(&Setting) -> Option<String>>,
 }
 
 impl crate::registry::Section for Settings {
@@ -367,8 +470,17 @@ impl Settings {
     pub fn add(&mut self, settings: &[Setting]) {
         for s in settings {
             assert!(self.by_var.insert(s.var, self.all.len()).is_none(), "two settings are named {}", s.var);
+            // (a short name a command's or a test's shares is theirs alone: a session sets neither, `named`)
+            for n in std::iter::once(s.name()).chain(s.also.iter().map(|a| a.to_string())).filter(|_| matches!(s.who, Who::Node | Who::Session)) {
+                assert!(self.by_name.insert(n.clone(), self.all.len()).is_none(), "two settings are named {n}");
+            }
             self.all.push(*s);
         }
+    }
+
+    /// Reads what a setting is now in the current session with `now` (`pondra.settings`' `value`).
+    pub fn now_by(&mut self, now: fn(&Setting) -> Option<String>) {
+        self.now = Some(now);
     }
 }
 
@@ -383,20 +495,24 @@ pub static SETTINGS: crate::registry::BuiltIn = crate::registry::BuiltIn {
     },
 };
 
-/// `pondra.settings`' columns: each name in the environment and as an option, what it takes, what it is when unset here
-/// (worked out on this machine, where it is), where it holds, when it may change, who it is for, and whether a session may
-/// set it too.
+/// `pondra.settings`' columns: each name, and its name in the environment (none for a session's own), what it takes, what
+/// it is when unset here (worked out on this machine, where it is), what it is now in the session that reads it (for a
+/// setting a session may set: a node's own shows none), where it holds, when it may change, who it is for, and whether a
+/// session may set it.
 const COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::{Flag, Text};
-    &[("name", Text), ("variable", Text), ("type", Text), ("default_value", Text), ("scope", Text), ("change", Text), ("who", Text), ("session", Flag)]
+    &[("name", Text), ("variable", Text), ("type", Text), ("default_value", Text), ("value", Text), ("scope", Text), ("change", Text), ("who", Text), ("session", Flag)]
 };
 
 /// One row per setting, a test's hooks left out as the docs leave them out. Each word is its variant's name in lower case.
+/// A secret's value is never shown.
 fn rows(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
     let word = |d: &dyn std::fmt::Debug| format!("{d:?}").to_lowercase();
-    r.section::<Settings>().all.iter().filter(|s| s.who != Who::Test).map(|s| serde_json::json!({
-        "name": s.name(), "variable": s.var, "type": word(&s.kind), "default_value": s.default(), "scope": word(&s.scope), "change": word(&s.change), "who": word(&s.who),
-        "session": s.session,
+    let section = r.section::<Settings>();
+    let now = |s: &Setting| section.now.filter(|_| s.session && s.kind != Secret).and_then(|f| f(s));
+    section.all.iter().filter(|s| s.who != Who::Test).map(|s| serde_json::json!({
+        "name": s.name(), "variable": (s.who != Who::Session).then_some(s.var), "type": word(&s.kind), "default_value": s.default(), "value": now(s),
+        "scope": word(&s.scope), "change": word(&s.change), "who": word(&s.who), "session": s.session,
     })).collect()
 }
 
@@ -436,7 +552,7 @@ impl Values {
     }
 
     /// A switch: on for `1`, `true`, `on` or `yes`, as `env::flag` reads one.
-    pub fn flag(&self, var: &str) -> bool { self.get(var).is_some_and(|v| ["1", "true", "on", "yes"].contains(&v.trim().to_ascii_lowercase().as_str())) }
+    pub fn flag(&self, var: &str) -> bool { self.get(var).is_some_and(|v| on(v) == Some(true)) }
 
     /// Is it set at all? For the debug switches and test hooks, which any value turns on (`env::is_set`).
     pub fn is_set(&self, var: &str) -> bool { self.get(var).is_some() }
@@ -486,7 +602,7 @@ impl Line {
 
     /// With a setting of the child's own: the shell's key for its node, the places `pondra lead` reaches.
     pub fn with(mut self, var: &'static str, value: impl Into<String>) -> Line {
-        debug_assert!(find(var).is_some_and(|s| s.who != Who::Command), "{var} isn't a setting a line carries");
+        debug_assert!(find(var).is_some_and(|s| !matches!(s.who, Who::Command | Who::Session)), "{var} isn't a setting a line carries");
         self.0.insert(var, value.into());
         self
     }
@@ -496,7 +612,7 @@ impl Line {
     /// its environment (`env_clear` would take PATH and the rest with them).
     pub fn hand(&self, cmd: &mut std::process::Command) -> String {
         cmd.arg("--settings-stdin").stdin(std::process::Stdio::piped());
-        for s in all().iter().filter(|s| s.who != Who::Command) {
+        for s in all().iter().filter(|s| !matches!(s.who, Who::Command | Who::Session)) {
             cmd.env_remove(s.var);
         }
         serde_json::to_string(&self.0).expect("names and text") + "\n"
@@ -510,6 +626,7 @@ impl Line {
         for name in values.keys() {
             match find(name).map(|s| s.who) {
                 Some(Who::Command) => anyhow::bail!("--settings-stdin: {name} is the command line's, not handed to a node"),
+                Some(Who::Session) => anyhow::bail!("--settings-stdin: {name} is a session's (SET {name}), not handed to a node"),
                 None => anyhow::bail!("--settings-stdin: {name} isn't a setting of this build"),
                 Some(_) => {}
             }
@@ -523,10 +640,18 @@ pub fn all() -> &'static [Setting] {
     &crate::registry::get().section::<Settings>().all
 }
 
-/// The setting of a name in the environment (`PONDRA_MEMORY_GB`), or None for one nothing in this build reads.
+/// The setting of a name in the environment (`PONDRA_MEMORY_GB`), or a session's own by its name (`search_path`), or None
+/// for one nothing in this build reads.
 pub fn find(var: &str) -> Option<&'static Setting> {
     let s = crate::registry::get().section::<Settings>();
     s.by_var.get(var).map(|&i| &s.all[i])
+}
+
+/// The node's or session's setting a session names (`SET memory_gb`, `SET search_path`), by its short name or another
+/// (`memory_limit`, `worker_threads`), any case; None for one no setting has, as the command line's and a test's own.
+pub fn named(n: &str) -> Option<&'static Setting> {
+    let s = crate::registry::get().section::<Settings>();
+    s.by_name.get(&n.to_ascii_lowercase()).map(|&i| &s.all[i])
 }
 
 #[cfg(test)]
@@ -598,10 +723,43 @@ mod tests {
         assert_eq!(Line::read("{}\n").unwrap().len(), 0);
     }
 
+    /// Each name once: a node's `PONDRA_*`, and a session's own by a name of its own, which no environment holds.
     #[test]
     fn each_once() {
         let mut seen = std::collections::HashSet::new();
-        assert!(all().iter().all(|s| s.var.starts_with("PONDRA_") && seen.insert(s.var)), "each name once");
+        assert!(all().iter().all(|s| s.var.starts_with("PONDRA_") != (s.who == Who::Session) && seen.insert(s.var)), "each name once");
+        for s in all().iter().filter(|s| s.who == Who::Session) {
+            assert!((s.scope, s.change, s.session, s.flag.is_none()) == (Scope::Session, Change::Own, true, true), "{} is a session's alone", s.var);
+            assert_eq!(s.var, s.name().as_str());
+        }
+    }
+
+    /// A session names a setting by its short name or another, any case: a node's (`SET memory_limit` is refused saying how
+    /// a node is given it), its own; never a command's or a test's.
+    #[test]
+    fn a_session_names_a_setting_by_any_of_its_names() {
+        assert_eq!(named("MEMORY_GB").map(|s| s.var), Some("PONDRA_MEMORY_GB"));
+        assert_eq!(named("memory_limit").map(|s| s.var), Some("PONDRA_MEMORY_GB"));
+        assert_eq!(named("temp_directory").map(|s| s.var), Some("PONDRA_SPILL_DIR"));
+        assert_eq!(find("PONDRA_MEMORY_GB").map(|s| s.how()).as_deref(), Some("start the node with --memory-gb (PONDRA_MEMORY_GB)"));
+        assert_eq!(find("PONDRA_SPILL_DIR").map(|s| s.how()).as_deref(), Some("start the node with PONDRA_SPILL_DIR"));
+        assert!(named("job").is_none() && named("sim_seed").is_none(), "a command's and a test's are no session's to name");
+        assert!(named("nothing_at_all").is_none());
+    }
+
+    /// A time reads as Postgres writes one; zero is ZERO, which its readers take as none.
+    #[test]
+    fn a_time_reads_as_postgres_writes_one() {
+        use std::time::Duration;
+        for (v, d) in [("1000", 1000), ("500ms", 500), ("'5 s'", 5000), ("1.5s", 1500), ("1min", 60_000), ("2h", 7_200_000), ("1d", 86_400_000)] {
+            assert_eq!(time(v), Some(Duration::from_millis(d)), "{v}");
+        }
+        assert_eq!(time("250us"), Some(Duration::from_micros(250)));
+        assert_eq!(time("0"), Some(Duration::ZERO));
+        for v in ["", "abc", "-1", "5 parsecs", "1e400"] {
+            assert_eq!(time(v), None, "{v}");
+        }
+        assert_eq!([on("ON"), on(" yes "), on("0"), on("Off"), on("maybe")], [Some(true), Some(true), Some(false), Some(false), None]);
     }
 
     /// The section holds the node's own settings first, then each extension's, and finds every one by its name.
@@ -628,6 +786,9 @@ mod tests {
         assert!(path.reads("-1") && path.reads(""));
         let (secs, mb) = (find("PONDRA_TXN_IDLE_SECS").unwrap(), find("PONDRA_CACHE_MB").unwrap());
         assert!(secs.reads("0.5") && mb.reads("512") && !mb.reads("0.5"), "seconds take fractions, MB are whole, as their readers read them");
+        let (time, switch) = (find("PONDRA_STATEMENT_TIMEOUT").unwrap(), find("PONDRA_FSYNC").unwrap());
+        assert!(time.reads("2s") && time.reads("0") && !time.reads("soon"));
+        assert!(switch.reads("off") && switch.reads("TRUE") && !switch.reads("maybe"));
     }
 
     /// A default reads as its kind, as its readers read it (`reads`), so `env::value` and `env::secs` never meet one they
@@ -637,12 +798,16 @@ mod tests {
         for s in all() {
             let Some(v) = s.default() else { continue };
             let ok = match s.kind {
-                Int | Float | Secs | Ms | Hours | Days | Kb | Mb | Gb => s.reads(&v) && v == v.trim(),
-                Switch | Bool | Secret | Path | Paths => false, // (unset is off, or none)
+                Int | Float | Secs | Ms | Hours | Days | Kb | Mb | Gb | Time => s.reads(&v) && v == v.trim(),
+                Bool => s.who == Who::Session && s.reads(&v), // (a node's is off unset; a session's shows its default)
+                Switch | Secret | Path | Paths => false, // (unset is off, or none)
                 Text | List | Url => !v.is_empty(),
             };
             assert!(ok, "{}'s default {v:?} isn't a {:?}", s.var, s.kind);
-            assert!(matches!((s.scope, s.change), (Scope::Node | Scope::Process, Change::Start)), "{}: every node setting is fixed at its start, until step 2", s.var);
+        }
+        for s in all() {
+            let fixed = matches!((s.scope, s.change), (Scope::Node | Scope::Process, Change::Start) | (Scope::Session, Change::Own));
+            assert!(fixed, "{}: every node setting is fixed at its start, until step 2; a session's is its own", s.var);
         }
     }
 }

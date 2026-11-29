@@ -433,7 +433,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             let note = crate::txn::temp_at_once()?;
             let out = create(app, &session.context(NO_SESSION)?, c, files, &by.scope).await?;
             if let (Some(n), false) = (note, out["unchanged"] == true) {
-                crate::routines::heard(&n); // (IF NOT EXISTS left it as it was: nothing ran)
+                crate::routines::heard(crate::answer::Notice::notice(n)); // (IF NOT EXISTS left it as it was: nothing ran)
             }
             return Ok(Some(out));
         }

@@ -17,6 +17,8 @@ pub static SHARING: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::lake_state::Registered>().add::<crate::sharing::Used>();
         let s = r.section_mut::<crate::statements::Statements>();
         crate::shares::ENTRIES.iter().for_each(|e| s.add(e));
+        let refused = r.section_mut::<crate::refusals::Refusals>();
+        crate::shares::REFUSED.iter().for_each(|e| refused.add(e));
     },
 };
 

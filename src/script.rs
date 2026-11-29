@@ -13,7 +13,8 @@
 //!   (`{job}:3.2#5.0`), so a run again with the same job writes once.
 //! - **Splitting** (`depth`, `joined`): a block is one statement to every door's splitter, the
 //!   console's too (`sqlfile.js` `blocks`), by the same words.
-use crate::routines::{Outcome, Who};
+use crate::answer::Answer;
+use crate::routines::Who;
 use crate::app::App;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
@@ -443,7 +444,7 @@ pub struct Runner<'a> {
     caught: Vec<(&'static str, String)>,
     /// Where the step running starts (the line an error names).
     at: usize,
-    last: Outcome,
+    last: crate::answer::Whole, // (whole: a runner is shared across its steps' awaits, and a stream isn't `Sync`)
     /// `ASYNC` statements going on beside the script, and how those ended went (`AWAIT` says): shared
     /// with what waits beside a step (`beside`), so an `AWAIT` in a block sees them too.
     started: Arc<std::sync::Mutex<Started<'a>>>,
@@ -485,11 +486,11 @@ impl Started<'_> {
 
 /// Run `sql`, a script: its statements in turn, blocks, branches and loops as they say. The answer
 /// is its last statement's, or what `RETURN` gives.
-pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Outcome> {
+pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
     let steps = parse(sql)?;
     let one = steps.len() == 1;
     let go = async {
-        let mut r = Runner { app, who, job, views, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, last: Outcome::Done(serde_json::json!({})), started: Default::default() };
+        let mut r = Runner { app, who, job, views, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, last: crate::answer::Whole::done(serde_json::json!({})), started: Default::default() };
         for (i, (at, s)) in steps.iter().enumerate() {
             r.at = *at;
             let path = if one { String::new() } else { i.to_string() };
@@ -507,7 +508,7 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
             }
         }
         r.settle().await.map_err(|e| e.context(format!("line {}", line(sql, r.at))))?; // (what it started with ASYNC ends before it does)
-        Ok(r.last)
+        Ok(r.last.answer())
     };
     match crate::vars::scoped() || one && steps[0].1.plain().is_some() {
         true => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
@@ -632,7 +633,7 @@ impl<'a> Runner<'a> {
     /// A runner for work beside this one (a `PARALLEL` pass, an `ASYNC` statement): the same caller
     /// and job, the loops' rows in force, nothing else.
     fn child(&self) -> Runner<'a> {
-        let (blocks, caught, last) = (vec![], self.caught.clone(), Outcome::Done(serde_json::json!({})));
+        let (blocks, caught, last) = (vec![], self.caught.clone(), crate::answer::Whole::done(serde_json::json!({})));
         Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, last, started: Default::default() }
     }
 
@@ -787,7 +788,7 @@ impl<'a> Runner<'a> {
             Some(_) => s, // (`DECLARE $day …`, `$day = …`: worked out by `one`)
             None => crate::routines::prepare(&self.app.lake, &s, &HashMap::new(), self.views, &self.who.scope).await?,
         };
-        self.last = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await?;
+        self.last = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await?.whole().await?;
         Ok(())
     }
 
@@ -1211,8 +1212,8 @@ impl Step for Jump {
                 Jump::Iterate(l) => Flow::Iterate(l.clone()),
                 Jump::Return(v) => {
                     r.last = match v {
-                        Some(v) => Outcome::Rows(vec![r.row(&format!("({v}) AS result")).await?]),
-                        None => Outcome::Done(serde_json::json!({})),
+                        Some(v) => crate::answer::Whole::rows(vec![r.row(&format!("({v}) AS result")).await?]),
+                        None => crate::answer::Whole::done(serde_json::json!({})),
                     };
                     Flow::Return
                 }
@@ -1298,13 +1299,13 @@ impl Step for Say {
                     let text = format(all.first().cloned().flatten().as_deref().unwrap_or(""), all.get(1..).unwrap_or_default());
                     match level.as_deref() {
                         None => return Err(crate::codes::coded("P0001", text)),
-                        Some("warning") => crate::routines::heard(&format!("WARNING: {text}")),
-                        Some(_) => crate::routines::heard(&text),
+                        Some("warning") => crate::routines::heard(crate::answer::Notice::warning(text)),
+                        Some(_) => crate::routines::heard(crate::answer::Notice::notice(text)),
                     }
                 }
                 Say::Print(e) => {
                     let text = r.texts(std::slice::from_ref(e)).await?.pop().flatten();
-                    crate::routines::heard(text.as_deref().unwrap_or("NULL"));
+                    crate::routines::heard(crate::answer::Notice::notice(text.as_deref().unwrap_or("NULL")));
                 }
                 Say::Assert(cond, text) => {
                     if !r.truth(cond).await? {
@@ -1410,8 +1411,12 @@ impl Step for Execute {
                 }
                 _ => unreachable!("an EXECUTE runs SQL or a CALL"),
             };
+            let out = out.whole().await?;
             if !self.into.is_empty() {
-                let Outcome::Rows(batches) = &out else { bail!("INTO ${}: the statement gave no rows", self.into[0]) };
+                let batches = match out.is_rows() {
+                    true => &out.rows,
+                    false => bail!("INTO ${}: the statement gave no rows", self.into[0]),
+                };
                 let first = batches.iter().find(|b| b.num_rows() > 0);
                 for (i, name) in self.into.iter().enumerate() {
                     match first {

@@ -4,7 +4,8 @@
 //! notebook (its `parameters` cell's values replaced), as its caller, from every door: SQL over HTTP and Postgres, the clients' `run`, MCP, a task's
 //! schedule, `pondra.start('run', …)`. A file may run another. Each run is a row of the run log
 //! (`pondra.runs`), named `files/<path>@<version>`: the file and the version that ran.
-use crate::routines::{Outcome, Who};
+use crate::answer::Answer;
+use crate::routines::Who;
 use crate::app::App;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, RecordBatch, StringArray};
@@ -32,7 +33,7 @@ pub async fn arguments(app: &App, args: &[FunctionArg], scope: &crate::rights::S
 }
 
 /// Run a file of the lake's, logged: its outcome is its last statement's, expression's or cell's.
-pub async fn run(app: &App, args: &[FunctionArg], who: Who, job: Option<String>, id: Option<String>) -> Result<Outcome> {
+pub async fn run(app: &App, args: &[FunctionArg], who: Who, job: Option<String>, id: Option<String>) -> Result<Answer> {
     ensure!(who.depth < 16, "run: files running files 16 deep (a loop?)");
     let (path, row) = arguments(app, args, &who.scope).await?;
     let path = match crate::lake_files::under_files(&path)? {
@@ -157,10 +158,10 @@ fn notebook(text: &str) -> Result<Vec<Cell>> {
 /// namespace of the run's own. The given parameters are set as variables after the cell tagged
 /// `parameters` (its values are the defaults), or before the first cell if none is.
 #[allow(clippy::too_many_arguments)]
-async fn cells(app: &App, path: &str, text: &str, row: &RecordBatch, session: &str, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Outcome> {
+async fn cells(app: &App, path: &str, text: &str, row: &RecordBatch, session: &str, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Answer> {
     let all = notebook(text)?;
     let at = all.iter().position(|c| c.parameters);
-    let (mut last, mut pending) = (Outcome::Done(j!({"ran": path})), row.num_columns() > 0);
+    let (mut last, mut pending) = (Answer::done(j!({"ran": path})), row.num_columns() > 0);
     for (i, c) in all.iter().enumerate() {
         if pending && c.python && at.map_or(true, |a| i > a) {
             python(app, path, "", Some(row), session, who.clone(), None, heard).await?; // (the values given, over the parameters cell's defaults)
@@ -201,7 +202,7 @@ async fn python_tables(lake: &crate::store::Lake, session: &str, sql: &str) -> b
 /// Python code in the run's own namespace (a worker for the run, as a notebook's kernel): `vars`
 /// set as variables first; its last expression is its answer. Named `name` in tracebacks.
 #[allow(clippy::too_many_arguments)]
-async fn python(app: &App, name: &str, code: &str, vars: Option<&RecordBatch>, session: &str, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Outcome> {
+async fn python(app: &App, name: &str, code: &str, vars: Option<&RecordBatch>, session: &str, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Answer> {
     crate::python::ready(&format!("the Python code {name}"))?;
     let lease = crate::auth::lend(&app.lake, who.role, who.files);
     let url = format!("http://{}", app.members.me().replace("0.0.0.0", "127.0.0.1"));
@@ -209,15 +210,15 @@ async fn python(app: &App, name: &str, code: &str, vars: Option<&RecordBatch>, s
     let parts = vec![crate::answer::ipc(&[vars.cloned().unwrap_or_else(|| RecordBatch::new_empty(std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty())))])?];
     let mut notice = |n: String| {
         let n = lease.redact(&n);
-        crate::routines::heard(&n);
+        crate::routines::heard(crate::answer::Notice::printed(n.clone()));
         heard.push(n);
     };
     let (answer, parts) = crate::python::ask_session(&app.lake, session, head, parts, None, &mut notice).await.map_err(|e| anyhow::anyhow!("{}", lease.redact(&format!("{e:#}"))))?;
     match answer["kind"].as_str() {
-        Some("rows") => Ok(Outcome::Rows(crate::query::read_ipc(parts.first().context("no rows")?)?)),
-        Some("images") => Ok(Outcome::Done(j!({"ran": name, "images": answer["images"]}))),
+        Some("rows") => Ok(Answer::rows(crate::query::read_ipc(parts.first().context("no rows")?)?)),
+        Some("images") => Ok(Answer::done(j!({"ran": name, "images": answer["images"]}))),
         Some("sql") => Box::pin(crate::routines::script(app, answer["sql"].as_str().unwrap_or_default(), &HashMap::new(), &HashMap::new(), who, None)).await, // (a frame's SQL, as a SQL cell runs: its `$name`s and the front's expansion, as line 175)
-        _ => Ok(Outcome::Done(j!({"ran": name}))),
+        _ => Ok(Answer::done(j!({"ran": name}))),
     }
 }
 

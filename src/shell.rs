@@ -160,17 +160,23 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
         for statement in statements.iter().filter(|s| !s.trim().is_empty()) {
             let at = Instant::now();
             let answer = match http.post(format!("{base}/sql?format=table")).header("x-pondra-owner", key).header("x-pondra-session", &session).body(statement.trim().to_string()).send().await {
-                Ok(r) => Ok((r.status().is_success(), notices(r.headers()), r.text().await.unwrap_or_default())),
+                Ok(r) => {
+                    let position = r.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+                    Ok((r.status().is_success(), notices(r.headers()), position, r.text().await.unwrap_or_default()))
+                }
                 Err(_) if node.try_wait()?.is_some() => bail!("the node stopped: {}", std::fs::read_to_string(log).unwrap_or_default()),
                 Err(e) => Err(e),
             };
             let took = at.elapsed(); // (the answer's time, not the terminal's: printing is timed apart)
             let mut out = std::io::stdout().lock();
             match answer {
-                Ok((true, heard, body)) => writeln!(out, "{heard}{}", body.trim_end())?, // (one write: consoles are slow per call)
-                Ok((false, heard, body)) => {
+                Ok((true, heard, _, body)) => writeln!(out, "{heard}{}", body.trim_end())?, // (one write: consoles are slow per call)
+                Ok((false, heard, position, body)) => {
                     write!(out, "{heard}")?;
                     eprintln!("Error: {}", body.trim());
+                    if let Some(caret) = position.and_then(|p| crate::codes::caret(statement.trim(), p)) {
+                        eprintln!("{caret}"); // (where it stood in the statement sent, as psql draws it)
+                    }
                     failed = true;
                 }
                 Err(e) => {

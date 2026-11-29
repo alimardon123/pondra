@@ -946,7 +946,7 @@ pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Val
         }
     };
     if let Some(n) = out["notice"].as_str() {
-        crate::routines::heard(n); // (told through the door the statement came in by)
+        crate::routines::heard(crate::answer::Notice::notice(n)); // (told through the door the statement came in by)
     }
     Ok(out)
 }
@@ -1830,7 +1830,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     if let Some(note) = Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
-            crate::routines::heard(&note); // (IF NOT EXISTS left the table as it was: nothing ran)
+            crate::routines::heard(crate::answer::Notice::notice(note)); // (IF NOT EXISTS left the table as it was: nothing ran)
         }
         return Ok(out);
     }
@@ -2481,7 +2481,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         };
         app.settle(&d).await?;
         if let Some(n) = out["notice"].as_str() {
-            crate::routines::heard(n);
+            crate::routines::heard(crate::answer::Notice::notice(n));
         }
     }
     Ok(out)
@@ -2958,9 +2958,69 @@ mod tests {
         let lake = Lake::open(&format!("memory://file-format-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         create_table(&lake, "t", r#"{"columns": [["a", "Int64"]], "file_format": "PARQUET"}"#).await.unwrap();
         assert_eq!(lake.cat.get::<TableMeta>(&table_key("t")).await.unwrap().expect("made").file_format, "", "Parquet goes unsaid");
-        let refused = format!("{:#}", create_table(&lake, "u", r#"{"columns": [["a", "Int64"]], "file_format": "vortex"}"#).await.err().expect("refused"));
-        assert!(refused.contains("this build has no vortex format (it has parquet)"), "{refused}");
+        let refused = format!("{:#}", create_table(&lake, "u", r#"{"columns": [["a", "Int64"]], "file_format": "lance"}"#).await.err().expect("refused"));
+        assert!(refused.contains("this build has no lance format (it has parquet"), "{refused}");
         assert!(lake.cat.get::<TableMeta>(&table_key("u")).await.unwrap().is_none(), "nothing made");
+    }
+
+    /// A table made `WITH (file_format = 'vortex')` writes its new files in Vortex, its entry and theirs saying so, and
+    /// reads them back, some of their rows deleted by place; what Vortex's files can't do is refused naming it: a key
+    /// (its lookups read blocks), publishing (other engines read Parquet), each row's place (a row id).
+    #[cfg(feature = "vortex")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_vortex_tables_files_are_vortex_and_what_they_cant_do_is_refused() -> Result<()> {
+        use crate::file_formats::vortex::VORTEX;
+        use crate::file_formats::TableFileFormat;
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
+        crate::auth::as_node(async {
+            let dir = std::env::temp_dir().join(format!("pondra-vortex-table-{}", uuid::Uuid::new_v4()));
+            let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+            create_table(&lake, "t", r#"{"columns": [["i", "Int64"], ["s", "Utf8"]], "file_format": "VORTEX"}"#).await?;
+            let mut meta = lake.cat.get::<TableMeta>(&table_key("t")).await?.expect("made");
+            assert_eq!(meta.file_format, "vortex");
+            let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
+            let batches = (0..3i64).map(|k| {
+                let i = k * 1000..k * 1000 + 1000;
+                Ok(RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(i.clone())) as ArrayRef, Arc::new(StringArray::from_iter_values(i.map(|i| format!("v{i:05}"))))])?)
+            });
+            let stream = Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter(batches.collect::<Vec<datafusion::error::Result<_>>>())));
+            let files = crate::tier::write_stream(&lake, "t", stream, 1000, &[], None).await?;
+            assert_eq!(files.len(), 3);
+            for (k, f) in files.iter().enumerate() {
+                assert!(f.path.ends_with(".vortex") && f.format == "vortex" && f.rows == 1000, "{}", f.path);
+                let (lo, hi) = (ScalarValue::Int64(Some(k as i64 * 1000)), ScalarValue::Int64(Some(k as i64 * 1000 + 999)));
+                let range = crate::bounds::kept(&[("i".to_string(), (lo, hi))].into(), true).1; // (a lake of format 10: its ranges typed)
+                assert_eq!(f.bounds.get("i"), range.get("i"), "its range, from the rows written");
+                assert!(f.bounds.contains_key("s") && f.sizes.contains_key("s"));
+            }
+            meta.files = files;
+            lake.cat.commit(vec![(table_key("t"), serde_json::to_vec(&meta)?)], &[]).await?;
+            let ctx = lake.session();
+            let scope = crate::auth::Principal::node().scope;
+            let count = |df: datafusion::prelude::DataFrame| async move { anyhow::Ok(df.collect().await?.iter().map(|b| b.num_rows()).sum::<usize>()) };
+            assert_eq!(count(crate::query::raw(&lake, &ctx, "t", &meta, None, &scope).await?).await?, 3000);
+            let some = crate::query::raw(&lake, &ctx, "t", &meta, None, &scope).await?.filter(datafusion::prelude::col("i").gt_eq(datafusion::prelude::lit(2990i64)))?;
+            assert_eq!(count(some).await?, 10, "a filter on Vortex's files");
+            // (a file's rows deleted by place, and a scan of each row's place, refused: through the table's own scan)
+            let f = &meta.files[1];
+            let path = std::path::Path::new(lake.full(&f.path).trim_start_matches("file://")).to_path_buf();
+            let file = |deleted: Option<Vec<u64>>| crate::scan::File { key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: f.bytes, rows: f.rows, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &VORTEX };
+            let files = |row, deleted| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: vec![file(deleted)], adapter: None, row };
+            assert_eq!(count(ctx.read_table(Arc::new(files(None, Some(vec![0, 7, 999]))))?).await?, 997, "its rows but the three deleted");
+            let placed = ctx.read_table(Arc::new(files(Some(crate::file_formats::place("__row")), None)))?.collect().await.err().expect("refused").to_string();
+            assert!(placed.contains("each row's place in its file is read (a row id), which this build's vortex can't give"), "{placed}");
+            // Refused, naming the format: a key, a publish.
+            let keyed = format!("{:#}", create_table(&lake, "k", r#"{"columns": [["i", "Int64"]], "key": ["i"], "file_format": "vortex"}"#).await.err().expect("refused"));
+            assert!(keyed.contains("a keyed table's files are read by key, a block at a time, which the vortex format's can't be"), "{keyed}");
+            let published = format!("{:#}", create_table(&lake, "p", r#"{"columns": [["i", "Int64"]], "publish": ["delta"], "file_format": "vortex"}"#).await.err().expect("refused"));
+            assert!(published.contains("written in vortex (file_format), and other engines read a published table's as Parquet"), "{published}");
+            assert!(!VORTEX.numbers() && VORTEX.blocks().is_none() && VORTEX.columns().is_none() && VORTEX.take().is_none());
+            lake.cat.close().await?;
+            std::fs::remove_dir_all(&dir)?;
+            Ok(())
+        }).await
     }
 
     /// Rows whose columns aren't the table's: 40001 where the table can have moved under them, and XX000, never run again,

@@ -63,10 +63,12 @@ worth retrying is `503`, and only a real fault is `500`.
 
 An error from a statement also carries Postgres's code for it in the header `x-pondra-sqlstate`, so
 a client can tell a syntax error from a missing table or a conflict without reading the words. The
-codes are listed in [error codes](/pondra/reference/postgres/#error-codes).
+codes are listed in [error codes](/pondra/reference/postgres/#error-codes). A syntax error also says
+where it stood in the header `x-pondra-position`: its position in the text you sent, counting
+characters from 1, as Postgres's own position does. In a script, it counts from the script's start.
 
 ```bash
-curl -s -i -X POST http://localhost:8080/sql -d "SELEC 1" | grep -i "^HTTP\|x-pondra-sqlstate"
+curl -s -i -X POST http://localhost:8080/sql -d "SELECT 1 FORM t" | grep -i "^HTTP\|x-pondra-sqlstate\|x-pondra-position"
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/files/no/such.txt
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/sql/pages/none
 ```
@@ -74,6 +76,7 @@ curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/sql/pages/none
 ```text
 HTTP/1.1 400 Bad Request
 x-pondra-sqlstate: 42601
+x-pondra-position: 15
 404
 410
 ```

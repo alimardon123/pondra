@@ -21,7 +21,6 @@ pub fn read(verb: &str, w: &mut Words) -> Result<Change, String> {
     const ENUM: &str = "CREATE TYPE [IF NOT EXISTS] name AS ENUM ('label', …): enums are the types kept (a composite, a range or another type's alias isn't)";
     const ALTER: &str = "ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'label'] | RENAME TO new_name";
     match verb {
-        "create" if w.is("or") => Err("CREATE OR REPLACE TYPE: a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)".into()),
         "create" => created(w).map_err(|_| ENUM.into()),
         // (CASCADE and RESTRICT are the same here: a drop never takes a column with it, so a type a column uses is
         // refused by name whichever is written, and one no column uses is dropped either way)

@@ -251,7 +251,7 @@ pub(crate) fn command() -> clap::Command {
                 settings::Kind::Bool | settings::Kind::Switch => arg.action(clap::ArgAction::SetTrue),
                 _ => arg.action(clap::ArgAction::Set).value_name(&s.var["PONDRA_".len()..]).default_value(f.shows).value_parser(move |v: &str| match s.reads(v) {
                     true => Ok(v.to_string()),
-                    false => Err(if s.kind == settings::Kind::Int { "not a whole number of 0 or more" } else { "not a number of 0 or more" }),
+                    false => Err(format!("not {}", s.kind.what())),
                 }),
             });
         }
@@ -719,15 +719,20 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String]) -> anyhow::Re
     // (the answer is read, and the node finished, on every path: a leader's term is given back whatever the answer)
     let job = url::form_urlencoded::byte_serialize(write::job().as_bytes()).collect::<String>();
     let answer = async {
-        let res = node.ask("POST", &format!("/sql?format=table&job={job}"), query.into_bytes()).await?;
+        let res = node.ask("POST", &format!("/sql?format=table&job={job}"), query.clone().into_bytes()).await?;
         let (ok, heard, sqlstate) = (res.status().is_success(), shell::notices(res.headers()), res.headers().get("x-pondra-sqlstate").cloned());
+        let position = res.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-        anyhow::Ok((ok, heard, sqlstate, String::from_utf8_lossy(&body).into_owned()))
+        anyhow::Ok((ok, heard, sqlstate, position, String::from_utf8_lossy(&body).into_owned()))
     }
     .await;
     let finished = node.finish().await; // (before anything prints: a guest that led waits for what it wrote to be durable)
-    let (ok, heard, sqlstate, body) = answer?;
+    let (ok, heard, sqlstate, position, mut body) = answer?;
     if !ok {
+        // (where it stood in the text sent, as psql draws it: the line, and a `^` under the spot)
+        if let Some(caret) = position.and_then(|p| crate::codes::caret(&query, p)) {
+            body.push_str(&format!("\n{caret}"));
+        }
         let err = write::refusal(sqlstate.as_ref().and_then(|v| v.to_str().ok()), body);
         // (fenced out by a newer writer: run again with this job, so whoever records it records it once, as `write::deliver` does)
         if write::fenced(&err) && write::tries() < 5 {

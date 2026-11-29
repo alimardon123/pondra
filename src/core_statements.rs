@@ -5,6 +5,7 @@
 //! sqlparser's tree instead (PR 8c). What `write::parse` reads outside the section is GRANT and REVOKE (until step 6),
 //! the text rewrites (counted) and sqlparser's tree.
 use crate::ddl::Ddl;
+use crate::refusals::{Refused, Says};
 use crate::statements::{Read, Right, Run, Statement, Statements, CORE};
 use crate::words::{Words, W};
 use crate::write::Stmt;
@@ -17,8 +18,11 @@ pub static CORE_STATEMENTS: crate::registry::BuiltIn = crate::registry::BuiltIn 
     register: |r| {
         let s = r.section_mut::<Statements>();
         ENTRIES.iter().for_each(|e| s.add(e));
+        let refused = r.section_mut::<crate::refusals::Refusals>();
+        REFUSED.iter().for_each(|e| refused.add(e));
         // (pondra.statements: the section's entries and the refused ones, `statements::rows`)
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "statements", columns: crate::statements::COLUMNS, rows: crate::lists::Rows::Built(crate::statements::rows) });
+        crate::set::register(r); // (a session's own settings, and what each a session may set is now: `pondra.settings`)
     },
 };
 
@@ -31,18 +35,45 @@ const fn tree(words: &'static [&'static str], read: fn(&datafusion::sql::sqlpars
     Statement { words, read: Read::Tree(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, extension: CORE }
 }
 
+/// The core's statements refused by their words, with what to write instead: entries of the refusals section, so every
+/// door answers them 0A000 in these words (`statements::matched`) and `pondra.statements` and the docs list them as
+/// refused. `{}` is the entry's words.
+static REFUSED: &[Refused] = &[
+    refused(&["CREATE", "OR", "REPLACE", "SCHEMA"], "{}: replacing one would drop everything in it; CREATE SCHEMA IF NOT EXISTS leaves one that is there as it is"),
+    refused(&["CREATE", "OR", "REPLACE", "DATABASE"], "{}: replacing one would drop everything in it; CREATE DATABASE IF NOT EXISTS leaves one that is there as it is"),
+    refused(&["CREATE", "OR", "REPLACE", "USER"], "{}: replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is"),
+    refused(&["CREATE", "OR", "REPLACE", "ROLE"], "{}: replacing one would drop the rights given to it; CREATE ROLE IF NOT EXISTS leaves one that is there as it is"),
+    refused(&["CREATE", "OR", "REPLACE", "TYPE"], "{}: a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)"),
+    refused(&["ALTER", "TOKEN"], "{} isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old"),
+    refused(&["EXPORT", "DATABASE"], PORTABLE),
+    refused(&["IMPORT", "DATABASE"], PORTABLE),
+    refused(&["CREATE", "TEMP", "SEQUENCE"], TEMP_SEQUENCE),
+    refused(&["CREATE", "TEMPORARY", "SEQUENCE"], TEMP_SEQUENCE),
+    refused(&["CREATE", "OR", "REPLACE", "TEMP", "SEQUENCE"], TEMP_SEQUENCE),
+    refused(&["CREATE", "OR", "REPLACE", "TEMPORARY", "SEQUENCE"], TEMP_SEQUENCE),
+    refused(&["CREATE", "TEMP", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
+    refused(&["CREATE", "TEMPORARY", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
+    refused(&["CREATE", "OR", "REPLACE", "TEMP", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
+    refused(&["CREATE", "OR", "REPLACE", "TEMPORARY", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
+];
+
+const PORTABLE: &str = "EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows";
+const TEMP_SEQUENCE: &str = "{} isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)";
+const TEMP_EXTERNAL: &str = "{}: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))";
+
+/// A refused entry of the core's, saying `says` (0A000).
+pub(crate) const fn refused(words: &'static [&'static str], says: &'static str) -> Refused {
+    Refused { words, says: Says::Fixed(says), code: "0A000", extension: CORE }
+}
+
 /// Each family's words. A form whose telling word comes after a name (`CREATE TABLE c CLONE t`) is an entry with a name
 /// slot beside its family, which sqlparser's tree reads (rows 35-59 of `write::parse`); a family no other reader takes is
 /// one entry (`ALTER DATABASE`).
 static ENTRIES: &[Statement] = &[
-    entry(&["CREATE", "OR", "REPLACE", "SCHEMA"], no_replace, "refused: replacing a schema would drop everything in it"),
-    entry(&["CREATE", "OR", "REPLACE", "DATABASE"], no_replace, "refused: replacing a database would drop everything in it"),
-    entry(&["CREATE", "OR", "REPLACE", "USER"], no_replace, "refused: replacing a user would drop the rights given to it"),
-    entry(&["CREATE", "OR", "REPLACE", "ROLE"], no_replace, "refused: replacing a role would drop the rights given to it"),
     entry(&["ALTER", "VIEW", "*", "RENAME"], rename_view, "renames a view (dbt's ALTER VIEW v RENAME TO w)"),
     entry(&["ALTER", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a view"),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RENAME"], rename_view, "renames a materialized view"),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a materialized view"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RENAME"], rename_view, "a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "a view's new name: a materialized view keeps its own"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "DETACH"], detach, "a materialized view's rows stop following, and stay as a table of its name"),
     entry(&["CREATE", "TABLE", "*", "CLONE"], clone_table, "a table of another's files as they are now, copying none (ADR-043)"),
     entry(&["CREATE", "TABLE", "*", "SHALLOW", "CLONE"], clone_table, "a table of another's files as they are now, copying none"),
@@ -55,8 +86,6 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "DATABASE"], alter_database, "a branch refreshed from its base, a lake in memory moved to a folder, a database's protection"),
     entry(&["BACKUP", "DATABASE"], backup, "a database's backup, a lake of its own (ADR-070)"),
     entry(&["RESTORE", "DATABASE"], restore, "a database brought back from a backup (ADR-070)"),
-    entry(&["EXPORT", "DATABASE"], portable, "refused by name: BACKUP DATABASE and COPY are the ways"),
-    entry(&["IMPORT", "DATABASE"], portable, "refused by name: RESTORE DATABASE and COPY are the ways"),
     entry(&["CREATE", "USER"], crate::users::read, "a user, who signs in (ADR-035)"),
     entry(&["CREATE", "ROLE"], crate::users::read, "a role: a user who can't sign in, whose grants its members have"),
     entry(&["ALTER", "USER"], crate::users::read, "a user's password, superuser, sign-in and limits"),
@@ -64,14 +93,9 @@ static ENTRIES: &[Statement] = &[
     entry(&["DROP", "USER"], crate::users::read, "drops a user"),
     entry(&["DROP", "ROLE"], crate::users::read, "drops a role"),
     entry(&["CREATE", "TOKEN"], crate::users::read, "a token a user signs in with"),
-    entry(&["ALTER", "TOKEN"], crate::users::read, "a token, read as DROP TOKEN is"),
     entry(&["DROP", "TOKEN"], crate::users::read, "drops a token"),
     entry(&["CREATE", "SEQUENCE"], crate::seq::read, "a sequence: numbers in order, nextval('s') (Postgres's)"),
     entry(&["CREATE", "OR", "REPLACE", "SEQUENCE"], crate::seq::read, "a sequence, in place of one of its name"),
-    entry(&["CREATE", "TEMP", "SEQUENCE"], crate::seq::read, "refused: a sequence is the lake's"),
-    entry(&["CREATE", "TEMPORARY", "SEQUENCE"], crate::seq::read, "refused: a sequence is the lake's"),
-    entry(&["CREATE", "OR", "REPLACE", "TEMP", "SEQUENCE"], crate::seq::read, "refused: a sequence is the lake's"),
-    entry(&["CREATE", "OR", "REPLACE", "TEMPORARY", "SEQUENCE"], crate::seq::read, "refused: a sequence is the lake's"),
     entry(&["ALTER", "SEQUENCE"], crate::seq::read, "a sequence's options, its next value (RESTART) or its name"),
     entry(&["DROP", "SEQUENCE"], crate::seq::read, "drops sequences"),
     entry(&["COMMENT", "ON"], comment, "a comment on an object (COMMENT ON TABLE t IS 'text'), or none (IS NULL)"),
@@ -82,7 +106,6 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "INDEX"], crate::index::read, "renames an index"),
     entry(&["DROP", "INDEX"], crate::index::read, "drops indexes"),
     entry(&["CREATE", "TYPE"], crate::types::read, "an enum type (CREATE TYPE mood AS ENUM ('sad', 'ok'))"),
-    entry(&["CREATE", "OR", "REPLACE", "TYPE"], crate::types::read, "refused: a type's columns keep their labels"),
     entry(&["ALTER", "TYPE"], crate::types::read, "an enum's new label (ADD VALUE) or its name"),
     entry(&["DROP", "TYPE"], crate::types::read, "drops types"),
     entry(&["CREATE", "SECRET"], secret, "a secret: what reading a place takes (CREATE SECRET s (TYPE s3, KEY_ID '…', SECRET '…'))"),
@@ -130,10 +153,6 @@ static ENTRIES: &[Statement] = &[
     entry(&["CREATE", "OR", "REPLACE", "EXTERNAL", "TABLE"], external, "a stored view of files, in place of one of its name"),
     entry(&["CREATE", "UNBOUNDED", "EXTERNAL", "TABLE"], external, "a stored view of files that grow"),
     entry(&["CREATE", "OR", "REPLACE", "UNBOUNDED", "EXTERNAL", "TABLE"], external, "a stored view of files that grow, in place of one of its name"),
-    entry(&["CREATE", "TEMP", "EXTERNAL", "TABLE"], temp_external, "refused: a temporary view of the files is the session's"),
-    entry(&["CREATE", "TEMPORARY", "EXTERNAL", "TABLE"], temp_external, "refused: a temporary view of the files is the session's"),
-    entry(&["CREATE", "OR", "REPLACE", "TEMP", "EXTERNAL", "TABLE"], temp_external, "refused: a temporary view of the files is the session's"),
-    entry(&["CREATE", "OR", "REPLACE", "TEMPORARY", "EXTERNAL", "TABLE"], temp_external, "refused: a temporary view of the files is the session's"),
 ];
 
 /// A reader's own words for a form written wrong, after what it found: what a statement of the form is.
@@ -152,20 +171,6 @@ fn if_not_exists(w: &mut Words) -> Result<bool> {
 /// A database's name: one part (`b`, `"B"`), unquoted in lower case, as `text::object_of` reads one, or written with `-`
 /// as a lake's folder names it (`pondra-ab12`: `Words::joined`).
 fn database(w: &mut Words) -> Result<String> { w.joined().map_err(|_| anyhow::anyhow!("expected a database's name {}", w.near())) }
-
-/// `CREATE OR REPLACE SCHEMA | DATABASE | USER | ROLE`, where replacing one would lose what it holds: refused, saying why
-/// (and SHARE and RECIPIENT, the sharing extension's: `shares::ENTRIES`).
-fn no_replace(w: &mut Words) -> Result<Stmt> {
-    w.expect_all(&["create", "or", "replace"])?;
-    let kind = w.next().map(|k| k.word()).unwrap_or_default();
-    Ok(replacing(&kind, if matches!(kind.as_str(), "user" | "role") { "the rights given to it" } else { "everything in it" }))
-}
-
-/// The refusal of a `CREATE OR REPLACE kind`, which would lose what one holds (`lost`).
-pub(crate) fn replacing(kind: &str, lost: &str) -> Stmt {
-    let kind = kind.to_uppercase();
-    Stmt::Invalid(format!("CREATE OR REPLACE {kind}: replacing one would drop {lost}; CREATE {kind} IF NOT EXISTS leaves one that is there as it is"))
-}
 
 /// `ALTER [MATERIALIZED] VIEW [IF EXISTS] v RENAME TO w` (dbt's): the parser takes only ALTER VIEW … AS. (A view that
 /// isn't there is the rename's refusal, IF EXISTS or not.)
@@ -351,9 +356,6 @@ fn restore(w: &mut Words) -> Result<Stmt> {
 
 /// DuckDB's `EXPORT DATABASE 'dir'` and `IMPORT DATABASE 'dir'` (a folder of a database's files): not Pondra's yet, so
 /// refused by name with the ways it has, not with the parser's words.
-fn portable(_: &mut Words) -> Result<Stmt> {
-    Ok(Stmt::Invalid("EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows".into()))
-}
 
 /// `COMMENT [IF EXISTS] ON <kind> name IS 'text' | NULL`: the kind is the longest of the kinds' words that the next
 /// words are, and its name and text are read as SQL (`objects::comment_of`), which the leader carries out (`objects::apply`).
@@ -464,11 +466,6 @@ fn external(w: &mut Words) -> Result<Stmt> {
     })
 }
 
-/// A TEMP EXTERNAL TABLE, refused by name: the session's view of files is a TEMP VIEW.
-fn temp_external(_: &mut Words) -> Result<Stmt> {
-    Ok(Stmt::Invalid("CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))".into()))
-}
-
 /// Why a walk found no statement in a text its entry's words begin: the parser's words, or the form.
 fn unread(sql: &str, form: &str) -> String { crate::parsed::generic(sql).err().map_or_else(|| form.to_string(), |e| e.to_string()) }
 
@@ -481,7 +478,35 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (97, 109), "the core's 97, the sharing extension's 8 and the identity providers' 4");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (81, 90), "the core's 81, the sharing extension's 6 and the identity providers' 3");
+    }
+
+    /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its
+    /// case, whether the core's or an extension's that the section reads; none is a reader that only refuses.
+    #[test]
+    fn a_refused_statement_answers_0a000_in_its_words() {
+        for (sql, says) in [
+            ("CREATE OR REPLACE DATABASE d", "CREATE OR REPLACE DATABASE: replacing one would drop everything in it"),
+            ("create or replace role r", "CREATE OR REPLACE ROLE: replacing one would drop the rights given to it"),
+            ("CREATE OR REPLACE TYPE mood AS ENUM ('x')", "keep their labels"),
+            ("create temp sequence s", "CREATE TEMP SEQUENCE isn't taken yet"),
+            ("CREATE TEMPORARY EXTERNAL TABLE t STORED AS CSV LOCATION 'a.csv'", "CREATE TEMPORARY EXTERNAL TABLE: make a temporary view"),
+            ("EXPORT DATABASE 'out'", "BACKUP DATABASE TO 'place'"),
+            ("ALTER TOKEN t FOR USER u", "ALTER TOKEN isn't supported: a token is never changed"),
+            ("ALTER IDENTITY PROVIDER o SET (LABEL 'x')", "CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one"),
+            ("CREATE OR REPLACE SHARE s", "CREATE OR REPLACE SHARE: replacing one would drop its tables and grants"),
+            ("CREATE OR REPLACE RECIPIENT r", "its token and the shares granted to it"),
+        ] {
+            let got = match crate::write::parse(sql) {
+                Some(Stmt::Refused(code, e)) => format!("{code} {e}"),
+                Some(_) => "taken".into(),
+                None => "none of the section's".into(),
+            };
+            assert!(got.starts_with("0A000 ") && got.contains(says), "{sql}: {got}");
+        }
+        let rows = crate::statements::rows(crate::registry::get());
+        let taken = rows.iter().filter(|r| r["refused"].is_null());
+        assert!(taken.clone().count() > 90 && taken.into_iter().all(|r| !r["about"].as_str().unwrap_or_default().starts_with("refused")), "an entry that only refuses is a refused entry");
     }
 
     /// A column named first or after is a name in ALTER COLUMN's other forms, which are the tree's: no place entry takes

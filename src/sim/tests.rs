@@ -915,3 +915,36 @@ async fn a_killed_member_makes_no_bucket_call_after_its_kill() {
         println!("seed {seed}: up, the members made {calls:?} bucket calls in 20 s; killed, none in 60 s; member 1 started again made {restarted} and read its row");
     }
 }
+
+/// A REVOKE on the leader ends a stream its follower serves, with the commit that revokes (step 6 piece 4): the follower's
+/// rights version moves as it applies the leader's frame, which wakes the stream (`rights::follow_until`). On the sim's
+/// clock no poll's second passes; before, the stream asked once a second.
+#[tokio::test(start_paused = true)]
+async fn a_revoke_on_the_leader_ends_a_followers_stream_with_its_commit() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let signed = |user: &str| vec![("authorization".to_string(), format!("Basic {}", B64.encode(format!("{user}:{user}-password-1"))))];
+    let (boss, ann) = (signed("boss"), signed("ann"));
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER").await.unwrap(); // (the lake signs its users in from now on)
+        let run = |m: usize, sql: &str| c.ask_with(m, "POST", "/sql", &boss, sql.as_bytes().to_vec());
+        for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON t TO ann"] {
+            assert_eq!(run(0, sql).await.unwrap().0, 200, "seed {seed}: {sql}");
+        }
+        c.start(1).await.unwrap();
+        let reads = || async { c.ask_with(1, "POST", "/sql", &ann, b"SELECT count(*) AS n FROM t".to_vec()).await.is_ok_and(|(s, ..)| s == 200) };
+        c.until("the follower signs ann in, with her grant", Duration::from_secs(30), reads).await.unwrap();
+        let watch = c.ask_with(1, "GET", "/watch/t", &ann, vec![]);
+        let revoke = async {
+            tokio::time::sleep(Duration::from_secs(2)).await; // (the stream is open)
+            assert_eq!(run(0, "REVOKE SELECT ON t FROM ann").await.unwrap().0, 200, "seed {seed}");
+            crate::clock::now()
+        };
+        let (watched, revoked) = futures::join!(watch, revoke);
+        let after = crate::clock::now() - revoked;
+        assert_eq!(watched.map(|(s, ..)| s).ok(), Some(200), "seed {seed}: the stream was served, then ended");
+        assert!(after < Duration::from_millis(500), "seed {seed}: the follower's stream ended {after:?} after the REVOKE on the leader");
+    }
+}

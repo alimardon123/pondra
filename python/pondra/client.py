@@ -79,11 +79,25 @@ def _json_rows(out):
 
 class PondraError(RuntimeError):
     """An error from a node: its words, and `sqlstate`, Postgres's code for it (`23514` a CHECK,
-    `42P01` no such table, `40001` a conflict worth trying again…; `XX000` anything else)."""
+    `42P01` no such table, `40001` a conflict worth trying again…; `XX000` anything else).
+    `position` is where in the statement it stood, in characters from 1 as Postgres counts
+    them (`x-pondra-position`), or None where the node doesn't say."""
 
-    def __init__(self, message, sqlstate=None, status=None):
+    def __init__(self, message, sqlstate=None, status=None, position=None):
         super().__init__(message)
-        self.sqlstate, self.status = sqlstate or "XX000", status
+        self.sqlstate, self.status, self.position = sqlstate or "XX000", status, position
+
+
+# A node's SQLSTATE class names the kind of error a client raises: dbapi.py's PEP 249 classes and
+# pondra.spark's exceptions (spark/errors.py) both read this one map. A class not in it stays a PondraError.
+_ERROR_KINDS = {"23": "IntegrityError", "22": "DataError", "42": "ProgrammingError", "3F": "ProgrammingError", "0A": "NotSupportedError",
+               "40": "OperationalError", "53": "OperationalError", "55": "OperationalError", "57": "OperationalError", "08": "OperationalError"}
+
+
+def _error_kind(sqlstate):
+    """The kind of error a SQLSTATE is (`ProgrammingError` for `42P01`), or None for one the map doesn't have."""
+    return _ERROR_KINDS.get((sqlstate or "")[:2])
+
 
 class Result:
     """Rows a statement returned at once (a script's last query, a procedure's answer): Arrow IPC,
@@ -286,7 +300,8 @@ class Pondra:
                 self._heard(e.headers)
                 self._holds(url, path, e.headers)
                 code = e.headers.get("x-pondra-sqlstate") if e.headers else None
-                error = PondraError(f"{e.code}: {e.body.decode(errors='replace')}", code, e.code)
+                at = e.headers.get("x-pondra-position") if e.headers else None
+                error = PondraError(f"{e.code}: {e.body.decode(errors='replace')}", code, e.code, int(at) if at and at.isdigit() else None)
                 unrun = e.code == 503 and e.headers.get("retry-after") or code == "57P03"  # (stopping, or a leader cut off: it ran nothing)
                 if not (unrun or again and (e.code in (502, 504) or code in _TRY_AGAIN)):
                     raise error from None
