@@ -1,5 +1,5 @@
 """PySpark's exception names: `except AnalysisException:` catches what a node says is wrong (a missing table,
-a column, a function). Each is a PondraError, chosen by the SQLSTATE's class (client.ERROR_KINDS), with
+a column, a function). Each is a PondraError, chosen by the SQLSTATE's class (client._ERROR_KINDS), with
 `getSqlState()` (the code) and `getErrorClass()` (Pondra's name for the kind, not Spark's catalogue).
 
     from pondra.spark.errors import AnalysisException
@@ -10,7 +10,7 @@ import functools
 import inspect
 import re
 
-from ..client import PondraError, error_kind
+from ..client import PondraError, _error_kind
 
 
 class _Named(PondraError):
@@ -64,7 +64,7 @@ def for_node_error(e):
     if e.sqlstate == "42601":
         cls = ParseException
     else:
-        cls = _BY_KIND.get(error_kind(e.sqlstate))
+        cls = _BY_KIND.get(_error_kind(e.sqlstate))
     if cls is None or type(e) is not PondraError:
         return e
     return cls(str(e), e.sqlstate, e.status)
