@@ -257,12 +257,12 @@ fn forget(lake: &Lake) {
 
 /// The lake's identity providers as of a catalog version (`users::fresh`): every sign-in by token reads them.
 #[derive(Default)]
-pub struct Providers(Mutex<Option<(Option<u64>, Instant, Arc<Vec<(String, Provider)>>)>>);
+pub struct Providers(Mutex<Option<(crate::users::Stamp, Instant, Arc<Vec<(String, Provider)>>)>>);
 impl crate::lake_state::LakeState for Providers { const NAME: &'static str = "sso"; const ABOUT: &'static str = "its identity providers, as of a catalog version"; fn make() -> Self { Providers::default() } }
 
 /// The lake's providers, by name.
 pub async fn all(lake: &Lake) -> Result<Arc<Vec<(String, Provider)>>> {
-    let version = lake.cat.version();
+    let version = crate::users::stamp(lake);
     let providers = lake.state::<Providers>().ok(); // (none: no cache, the providers are read each time)
     if let Some(c) = providers.as_ref().and_then(|p| p.0.lock().unwrap().clone()).filter(|c| crate::users::fresh(lake, version, c.0, c.1)) {
         return Ok(c.2);
