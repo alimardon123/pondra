@@ -128,6 +128,7 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     meta.files.extend(files);
     (meta.tiered, meta.rows_at) = (upto, upto);
     shadow(lake, table, &mut meta, &new, true).await?;
+    count(lake, table, &mut meta).await?;
     // (Counted off before the commit is awaited: a round that fails on another table drops this
     // future while it waits, the commit lands all the same, and a count taken off after it was
     // never taken off, so the log looked forever undrained. Fewer counted is only a gauge's lag.)
@@ -299,7 +300,6 @@ async fn struct_ids(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: D
     }))
 }
 
-/// A file a tenth or more of whose rows were deleted by position: `maintain` rewrites it.
 /// An upsert table that others read, each round (ADR-029 §4): the rows its new files shadow in
 /// older ones — older versions of their keys — and the new files' delete markers become positions,
 /// so other engines read one row per key between compactions (`delta::publishable`). Pondra's own
@@ -343,8 +343,66 @@ async fn shadow(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[String], 
 }
 
 /// An upsert table (newest wins: no merge functions, no `order_by`) that others read.
-fn shadowing(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.merge.is_empty() && meta.order.is_none() && !meta.publish.is_empty() }
+fn shadowing(meta: &TableMeta) -> bool { upsert(meta) && !meta.publish.is_empty() }
 
+/// I2 (step 5), while `PONDRA_KEYED_POSITIONS` measures it: an upsert table nobody else reads (one that does is
+/// `shadow`'s, each round) keeps its older versions as positions too, counted lazily, so a round pays for them seldom.
+/// An older file's are counted once the rows written after it since they were last counted reach a tenth of its own
+/// (as many as could make it mostly deleted, `mostly_deleted`), against all its newer files at once, and only while
+/// the next size-tiered run wouldn't merge it anyway (`run`: newer rows under half its own). The newer keys are the
+/// side the join holds (they're the few). Delete markers stay rows: one goes only with every older version of its key,
+/// and that is a merge's to know. A position counted late is only later than it could be: reads take the newest
+/// version per key as well (`query::files_once`).
+async fn count(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<()> {
+    use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
+    use datafusion::prelude::ident;
+    if meta.shadows || !upsert(meta) || !meta.publish.is_empty() || !lake.node.settings.flag("PONDRA_KEYED_POSITIONS") {
+        return Ok(());
+    }
+    let newer = |f: &DataFile| meta.files.iter().filter(|g| g.ord > f.ord).map(|g| g.rows).sum::<u64>();
+    let due: Vec<(String, u64)> = meta.files.iter().map(|f| (f, newer(f))).filter(|(f, n)| n.saturating_sub(f.seen) * 10 >= f.rows.max(1) && f.rows > 2 * n).map(|(f, n)| (f.path.clone(), n)).collect();
+    if due.is_empty() {
+        return Ok(());
+    }
+    let ctx = lake.session();
+    let schema = schema(&meta.columns().filter(|(c, _)| meta.key.iter().any(|k| k == c)).map(|(c, t)| (c.to_string(), t.to_string())).collect::<Vec<_>>())?;
+    let renamed: Vec<String> = meta.key.iter().map(|k| format!("__k_{k}")).collect();
+    let (keys, renamed) = (meta.key.iter().map(String::as_str).collect::<Vec<_>>(), renamed.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut hit: Vec<(String, u64, Vec<u64>)> = vec![];
+    for (path, n) in due {
+        let f = meta.files.iter().find(|f| f.path == path).expect("the table's");
+        let mut after: Option<datafusion::prelude::DataFrame> = None;
+        for g in meta.files.iter().filter(|g| g.ord > f.ord) {
+            let k = crate::lake_scan::placed(lake, &ctx, g, &schema).await?.select(meta.key.iter().map(|k| ident(k).alias(format!("__k_{k}"))).collect::<Vec<_>>())?;
+            after = Some(match after {
+                Some(a) => a.union(k)?,
+                None => k,
+            });
+        }
+        let Some(after) = after else { continue };
+        let df = after.join(crate::lake_scan::placed(lake, &ctx, f, &schema).await?, datafusion::common::JoinType::RightSemi, &renamed, &keys, None)?;
+        let b = df.select_columns(&["__row"])?.collect().await?;
+        hit.push((path, n, b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().iter().map(|p| *p as u64).collect::<Vec<_>>()).collect()));
+    }
+    let folder = meta.folder(table).to_string();
+    for (path, n, at) in hit {
+        let f = meta.files.iter_mut().find(|f| f.path == path).expect("the table's");
+        f.seen = n;
+        if at.is_empty() {
+            continue;
+        }
+        let (p, rows, bytes) = write_positions(lake, &folder, at.iter().map(|i| (lake.full(&path), *i)).collect()).await?;
+        let f = meta.files.iter_mut().find(|f| f.path == path).expect("the table's");
+        f.deletes.push(crate::scan::Delete::Positions { path: p, file: lake.full(&path), rows, bytes });
+        f.deleted += at.len() as u64;
+    }
+    Ok(())
+}
+
+/// Newest wins: a keyed table without merge functions or `order_by`.
+fn upsert(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.merge.is_empty() && meta.order.is_none() }
+
+/// A file a tenth or more of whose rows were deleted by position: `maintain` rewrites it.
 fn mostly_deleted(f: &DataFile) -> bool { f.deleted > 0 && f.deleted * 10 >= f.rows }
 
 /// UPDATE, DELETE and MERGE leave an append table's old rows in its files, and reads leave them
@@ -1856,5 +1914,45 @@ mod tests {
             if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
         }
         out
+    }
+
+    /// I2 (step 5), while `PONDRA_KEYED_POSITIONS` measures it: an upsert table nobody else reads has its older versions
+    /// counted as positions lazily, an older file's once a tenth of its rows' worth was written after it, and not a file
+    /// the next run merges anyway; a count with nothing written since writes nothing.
+    #[tokio::test]
+    async fn an_upsert_tables_older_versions_are_counted_as_positions_lazily() -> Result<()> {
+        use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
+        async fn put(lake: &Lake, ids: std::ops::Range<i64>, ord: u64) -> Result<Vec<DataFile>> {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("v", DataType::Int64, true)]));
+            let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids.clone().collect::<Vec<_>>())) as ArrayRef, Arc::new(Int64Array::from(ids.map(|i| i * 10).collect::<Vec<_>>()))])?;
+            let stream = Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(b)])));
+            Ok(write_stream(lake, "k", stream, 1000, &["id".to_string()], None).await?.into_iter().map(|f| DataFile { ord, ..f }).collect())
+        }
+        let dir = std::env::temp_dir().join(format!("pondra-count-{}", uuid::Uuid::new_v4()));
+        let on = crate::node_state::NodeState::starting(crate::lifecycle::unhosted(), crate::settings::Values::now().with("PONDRA_KEYED_POSITIONS", "1"));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, on).await?;
+        crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"]], "key": ["id"]}"#).await?;
+        let mut meta = lake.cat.get::<TableMeta>(&table_key("k")).await?.unwrap();
+        meta.files = put(&lake, 0..100, 1).await?;
+        meta.files.extend(put(&lake, 0..5, 2).await?);
+        count(&lake, "k", &mut meta).await?;
+        assert!(meta.files.iter().all(|f| f.deleted == 0 && f.deletes.is_empty()), "five rows after a hundred: not yet a tenth");
+        meta.files.extend(put(&lake, 50..60, 3).await?);
+        count(&lake, "k", &mut meta).await?;
+        assert_eq!((meta.files[0].deleted, meta.files[0].seen, meta.files[0].deletes.len()), (15, 15, 1), "fifteen after it: counted, against both newer files");
+        assert_eq!(meta.files[1].deleted, 0, "the next run merges it (ten rows after its five): not counted");
+        count(&lake, "k", &mut meta).await?;
+        assert_eq!(meta.files[0].deletes.len(), 1, "nothing written since: nothing counted");
+        let read = crate::lake_scan::placed(&lake, &lake.session(), &meta.files[0], &schema(&[("id".to_string(), "Int64".to_string())])?).await?;
+        let ids: Vec<i64> = read.select_columns(&["id"])?.collect().await?.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+        assert_eq!(ids, (5..50).chain(60..100).collect::<Vec<_>>(), "its newer versions' rows are skipped");
+        let mut published = meta.clone();
+        published.publish = vec!["iceberg".into()];
+        published.files.extend(put(&lake, 0..100, 4).await?);
+        count(&lake, "k", &mut published).await?;
+        assert_eq!(published.files[0].deletes.len(), 1, "a published table's positions are `shadow`'s, each round");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
