@@ -43,12 +43,12 @@ pub struct Term {
 /// lease (invariant 17).
 fn answers_bell(addr: &str, replicas: usize) -> bool { addr.is_empty() || replicas <= 1 }
 
-/// How long ago the newest claimer of a term before `n` marked itself (None: no mark is left, every one let its
-/// term go): what `replica::recover` gives the members it can't reach.
-pub(crate) async fn marked_before(store: &Store, n: u64) -> Option<Duration> {
+/// How long ago the newest claimer of a term before `n` marked itself, on the bucket's time as `node` reckons it (`age`)
+/// (None: no mark is left, every one let its term go): what `replica::recover` gives the members it can't reach.
+pub(crate) async fn marked_before(store: &Store, n: u64, node: &NodeState) -> Option<Duration> {
     let metas: Vec<_> = store.list(Some(&Path::from("cluster/alive"))).try_collect().await.ok()?;
     let newest = metas.iter().filter(|m| m.location.filename().and_then(|f| f.parse::<u64>().ok()).is_some_and(|k| k < n)).map(|m| m.last_modified).max()?;
-    Some(Duration::from_millis((crate::log::now_ms() as i64 - newest.timestamp_millis()).max(0) as u64))
+    Some(Duration::from_millis(age(store, newest, Some(node)).await.max(0) as u64))
 }
 
 /// A claimer that let term `n` go to members that may lead (`replica::Unreached`) waits for one of them to claim a newer
@@ -133,12 +133,11 @@ pub async fn claim(store: &Store, n: u64, addr: &str, node: &NodeState) -> Resul
 /// held, `live` decides: an `Err` refuses (no claim is made), and an `Ok` waits for the holder (`wait_for`) and looks
 /// again. (A backup waits for another one-off writer this way; a page's lake alone refuses one, `members::Alone::lead`.)
 pub async fn claim_one_off(store: &Store, live: impl Fn(&Term) -> Result<()>, node: &NodeState) -> Result<Term> {
-    let claims = &node.claims;
     loop {
-        match holder(store, Some(claims)).await? {
+        match holder(store, Some(node)).await? {
             Holder::Led(t) | Holder::Recording(t) => {
                 live(&t)?;
-                wait_for(store, &t, Some(claims)).await;
+                wait_for(store, &t, Some(node)).await;
             }
             Holder::Free(t) => {
                 if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", node).await? {
@@ -181,14 +180,16 @@ pub(crate) const OFF_MS: i64 = 2_000;
 /// more, since the stamp was made as the record landed, a round trip before, and S3 cuts it to the second. Past `OFF_MS`
 /// the node's catalog ticks on the bucket's time from then on (`NodeState::bucket_us`), a second over the reading so as
 /// not to tick behind it, and the node says so once. SlateDB refuses a tick behind the catalog's last: a leader whose
-/// clock was more than 10 s behind the last leader's failed its first write, and again after every restart.
+/// clock was more than 10 s behind the last leader's failed its first write, and again after every restart. Its leases
+/// are judged on that time too (`age`).
 fn read_clock(node: &NodeState, at: chrono::DateTime<chrono::Utc>, read_us: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    *node.bucket_read.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     let ahead = at.timestamp_millis() - (read_us / 1000) as i64;
     let set = if ahead.abs() > OFF_MS { ahead + 1_000 } else { 0 };
     if node.bucket_ahead_ms.swap(set, Relaxed) != set && set != 0 {
         let (secs, way) = ((ahead.abs() as f64) / 1000.0, if ahead > 0 { "behind" } else { "ahead of" });
-        eprintln!("this machine's clock is {secs:.1} s {way} the bucket's: the catalog ticks on the bucket's time; a lease is judged on this machine's, so keep its clock within a second or two (NTP)");
+        eprintln!("this machine's clock is {secs:.1} s {way} the bucket's: its catalog ticks, and its leases are judged, on the bucket's time; keep its clock within a second or two (NTP)");
     }
 }
 
@@ -204,6 +205,51 @@ pub(crate) async fn reread_clock(store: &Store, n: u64, node: &NodeState) {
         read_clock(node, m.last_modified, read);
     }
 }
+
+/// How often a node reads the bucket's clock again to judge a mark by it (`age`), at most.
+const READ_AGAIN: Duration = Duration::from_secs(60);
+
+/// How old a mark stamped at `at` (by the bucket's clock) is, in ms, on the bucket's time as `node` reckons it
+/// (`NodeState::bucket_us`; this machine's clock with no node). One that looks stale (30 s), or stamped more than `OFF_MS`
+/// ahead, is judged again once the node has read the bucket's clock (`read_bucket`), unless it did in the last
+/// `READ_AGAIN`: a machine whose clock is ahead must not take a live leader for gone and claim its lake (a `pondra sql`
+/// write fenced a live server so, and a member starting deposed it), nor one behind wait out a dead leader's mark.
+async fn age(store: &Store, at: chrono::DateTime<chrono::Utc>, node: Option<&NodeState>) -> i64 {
+    let age = || node.map_or(crate::log::now_ms() as i64, |n| (n.bucket_us() / 1000) as i64) - at.timestamp_millis();
+    let a = age();
+    match node {
+        Some(n) if (a >= 30_000 || a < -OFF_MS) && read_bucket(store, n).await => age(),
+        _ => a,
+    }
+}
+
+/// Reads the bucket's clock (`read_clock`): stamps `cluster/clock` and reads the stamp back, two calls. False, with no
+/// call, when the node read it in the last `READ_AGAIN` (a claim's reading counts), and false when the bucket refused (a
+/// reach with read-only credentials): the reading it had stands.
+async fn read_bucket(store: &Store, node: &NodeState) -> bool {
+    {
+        let mut read = node.bucket_read.lock().unwrap_or_else(PoisonError::into_inner);
+        if read.is_some_and(|at| at.elapsed() < READ_AGAIN) {
+            return false;
+        }
+        *read = Some(Instant::now()); // (a refused one isn't tried again before then either)
+    }
+    let clock = Path::from("cluster/clock");
+    if store.put(&clock, Vec::<u8>::new().into()).await.is_err() {
+        return false;
+    }
+    let read = node.wall_us(); // (a stamp another node made since ours is later, and still the bucket's: no matter)
+    match store.head(&clock).await {
+        Ok(m) => {
+            read_clock(node, m.last_modified, read);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// A node's claims, which tell its own terms' claimers apart from others on this machine (`gone_here`, `Ear`).
+fn claims_of(node: Option<&NodeState>) -> Option<&Claims> { node.map(|n| &*n.claims) }
 
 /// Deletes the leadership records below the newest `KEEP` terms (`n` is the newest). The claim's own listing of
 /// `cluster/term` decides: only a lake holding more than twice `KEEP` terms lists `alive` and `left` (one round trip, both
@@ -341,8 +387,8 @@ impl Ear {
 /// so from then on, here (invariant 17). False at once where its answer can't tell: an older release's claimer
 /// (`Term::bell`), one on this machine (`gone_here` decides), or one that answered in the last `RUNG_AGAIN`: then the bell
 /// isn't rung. False too when the bucket refused the ring.
-pub async fn deaf(store: &Store, t: &Term, claims: Option<&Claims>) -> bool {
-    let Some(ear) = Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), false, claims).await else { return false };
+pub async fn deaf(store: &Store, t: &Term, node: Option<&NodeState>) -> bool {
+    let Some(ear) = Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), false, claims_of(node)).await else { return false };
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if let Some(gone) = ear.gone(store).await {
@@ -355,8 +401,8 @@ pub async fn deaf(store: &Store, t: &Term, claims: Option<&Claims>) -> bool {
 /// looks again. A holder that doesn't answer its bell (`deaf`) is gone, and `alive` says so from then on, so the wait is
 /// over at once and the next look claims the lake. Each writer that waits for a one-off writer waits this way
 /// (`Cluster::join`, `Cluster::guest`, `write::deliver`, `claim_one_off`), so a killed one is passed in about 5 s.
-pub(crate) async fn wait_for(store: &Store, t: &Term, claims: Option<&Claims>) {
-    if !deaf(store, t, claims).await {
+pub(crate) async fn wait_for(store: &Store, t: &Term, node: Option<&NodeState>) {
+    if !deaf(store, t, node).await {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -365,21 +411,21 @@ pub(crate) async fn wait_for(store: &Store, t: &Term, claims: Option<&Claims>) {
 fn deaf_here(store: &Store, t: &Term) -> bool { RUNG.lock().unwrap_or_else(PoisonError::into_inner).get(&rung_key(store, t)).is_some_and(Option::is_none) }
 
 /// Is the holder of term `t` alive? A claim made on this machine is alive while its process holds
-/// its lock file; anywhere else, it is alive if it marked itself alive in the last 30 s, and didn't
-/// leave its bell unanswered when this process rang it (`deaf`).
-pub async fn alive(store: &Store, t: &Term, claims: Option<&Claims>) -> bool {
-    if gone_here(t, claims) || deaf_here(store, t) {
+/// its lock file; anywhere else, it is alive if it marked itself alive in the last 30 s (on the bucket's time as `node`
+/// reckons it: `age`), and didn't leave its bell unanswered when this process rang it (`deaf`).
+pub async fn alive(store: &Store, t: &Term, node: Option<&NodeState>) -> bool {
+    if gone_here(t, claims_of(node)) || deaf_here(store, t) {
         return false; // a claimer on this machine that ended can't be alive, whatever its mark says; nor one elsewhere that didn't answer
     }
-    marked(store, t, store.head(&mark_of(t.n)).await).await
+    marked(store, t, store.head(&mark_of(t.n)).await, node).await
 }
 
 /// What term `t`'s mark, as read, says of its holder (`alive`, past the checks made here).
-async fn marked(store: &Store, t: &Term, mark: object_store::Result<object_store::ObjectMeta>) -> bool {
+async fn marked(store: &Store, t: &Term, mark: object_store::Result<object_store::ObjectMeta>, node: Option<&NodeState>) -> bool {
     match mark {
         // (a leader that stepped down isn't alive, whatever its mark says: its last mark, in flight
         // as it stepped down, can land after `release` took it away)
-        Ok(m) => (crate::log::now_ms() as i64 - m.last_modified.timestamp_millis()) < 30_000 && !stepped_down(store, t.n).await,
+        Ok(m) => age(store, m.last_modified, node).await < 30_000 && !stepped_down(store, t.n).await,
         Err(object_store::Error::NotFound { .. }) => false,
         // (a mark that can't be read just now says nothing of its leader: a failed or lost read must not make a live
         // leader look gone, or a `pondra sql` writing beside it claims the next term and fences it out. The sim found it)
@@ -498,7 +544,7 @@ pub(crate) enum Holder {
 /// The lake's holder now (`Holder`). The newest term's record and its mark are read side by side, one round trip and not
 /// two: the listing names the term by its number, and the mark is named by it too. (A node's start, a guest and a
 /// one-off writer each look here first.)
-pub(crate) async fn holder(store: &Store, claims: Option<&Claims>) -> Result<Holder> {
+pub(crate) async fn holder(store: &Store, node: Option<&NodeState>) -> Result<Holder> {
     let Some(newest) = newest_listed(store).await? else { return Ok(Holder::Free(None)) };
     let n = newest.filename().and_then(|f| f.parse::<u64>().ok());
     let (t, mark) = futures::join!(record(store, &newest), async {
@@ -509,8 +555,8 @@ pub(crate) async fn holder(store: &Store, claims: Option<&Claims>) -> Result<Hol
     });
     let t = t?;
     let alive = match mark {
-        Some(mark) if n == Some(t.n) => !gone_here(&t, claims) && !deaf_here(store, &t) && marked(store, &t, mark).await,
-        _ => alive(store, &t, claims).await, // (a record not named by its number: its mark read after it)
+        Some(mark) if n == Some(t.n) => !gone_here(&t, claims_of(node)) && !deaf_here(store, &t) && marked(store, &t, mark, node).await,
+        _ => alive(store, &t, node).await, // (a record not named by its number: its mark read after it)
     };
     Ok(match alive {
         true if t.addr.is_empty() => Holder::Recording(t),
@@ -543,10 +589,10 @@ mod tests {
         let t = elsewhere(9_001, true);
         mark_alive(&store, 9_001).await.unwrap();
         let marks = mark_every(&node.tasks, store.clone(), 9_001); // (its first look counts as a ring: a mark a second in)
-        assert!(!deaf(&store, &t, Some(&node.claims)).await);
-        assert!(alive(&store, &t, Some(&node.claims)).await);
+        assert!(!deaf(&store, &t, Some(&node)).await);
+        assert!(alive(&store, &t, Some(&node)).await);
         let rang = (tokio::time::Instant::now(), bell(&store).await);
-        assert!(!deaf(&store, &t, Some(&node.claims)).await, "answered a moment ago: not rung again");
+        assert!(!deaf(&store, &t, Some(&node)).await, "answered a moment ago: not rung again");
         assert!(rang.0.elapsed() < Duration::from_millis(100));
         assert_eq!(bell(&store).await, rang.1, "the bell isn't rung");
         marks.abort();
@@ -568,19 +614,19 @@ mod tests {
         let node = crate::node_state::NodeState::unhosted();
         let t = elsewhere(9_002, true);
         mark_alive(&store, 9_002).await.unwrap(); // (fresh: its process was killed a moment after)
-        assert!(alive(&store, &t, Some(&node.claims)).await);
+        assert!(alive(&store, &t, Some(&node)).await);
         let rang = tokio::time::Instant::now();
-        assert!(deaf(&store, &t, Some(&node.claims)).await);
+        assert!(deaf(&store, &t, Some(&node)).await);
         assert!(rang.elapsed() >= HEARD);
-        assert!(!alive(&store, &t, Some(&node.claims)).await, "gone, whatever its mark says");
+        assert!(!alive(&store, &t, Some(&node)).await, "gone, whatever its mark says");
         // (an older release's claimer doesn't answer the bell: its mark alone decides)
         let old = elsewhere(9_003, false);
         mark_alive(&store, 9_003).await.unwrap();
         let rung = bell(&store).await;
-        assert!(!deaf(&store, &old, Some(&node.claims)).await && alive(&store, &old, Some(&node.claims)).await);
+        assert!(!deaf(&store, &old, Some(&node)).await && alive(&store, &old, Some(&node)).await);
         assert_eq!(bell(&store).await, rung, "nothing to watch for: no ring");
-        assert!(marked_before(&store, 9_003).await.is_some_and(|d| d < Duration::from_secs(30)), "9,002's mark, a moment ago");
-        assert!(marked_before(&store, 9_002).await.is_none(), "no term before it was marked");
+        assert!(marked_before(&store, 9_003, &node).await.is_some_and(|d| d < Duration::from_secs(30)), "9,002's mark, a moment ago");
+        assert!(marked_before(&store, 9_002, &node).await.is_none(), "no term before it was marked");
     }
 
     #[tokio::test(start_paused = true)] // (on paused time: its waits pass at once, on the clock `alive` and `deaf` read)
@@ -683,10 +729,10 @@ mod tests {
         }
         let node = crate::node_state::NodeState::unhosted();
         let empty: Store = Arc::new(object_store::memory::InMemory::new());
-        assert!(matches!(holder(&empty, Some(&node.claims)).await.unwrap(), Holder::Free(None)), "no term: free");
-        assert!(matches!(holder(&with_term(4, "10.0.0.1:9000", true).await, Some(&node.claims)).await.unwrap(), Holder::Led(t) if t.n == 4), "alive with an address: led");
-        assert!(matches!(holder(&with_term(5, "", true).await, Some(&node.claims)).await.unwrap(), Holder::Recording(t) if t.n == 5), "alive with none: recording");
-        assert!(matches!(holder(&with_term(6, "10.0.0.1:9000", false).await, Some(&node.claims)).await.unwrap(), Holder::Free(Some(t)) if t.n == 6), "not marked: free, numbered from it");
+        assert!(matches!(holder(&empty, Some(&node)).await.unwrap(), Holder::Free(None)), "no term: free");
+        assert!(matches!(holder(&with_term(4, "10.0.0.1:9000", true).await, Some(&node)).await.unwrap(), Holder::Led(t) if t.n == 4), "alive with an address: led");
+        assert!(matches!(holder(&with_term(5, "", true).await, Some(&node)).await.unwrap(), Holder::Recording(t) if t.n == 5), "alive with none: recording");
+        assert!(matches!(holder(&with_term(6, "10.0.0.1:9000", false).await, Some(&node)).await.unwrap(), Holder::Free(Some(t)) if t.n == 6), "not marked: free, numbered from it");
     }
 
     #[tokio::test(start_paused = true)] // (on paused time: a bucket 50 ms away, whose waits pass at once)
@@ -703,7 +749,7 @@ mod tests {
             }
             let far: Store = Arc::new(object_store::throttle::ThrottledStore::new(store, object_store::throttle::ThrottleConfig { wait_get_per_call: trip, wait_list_per_call: trip, ..Default::default() }));
             let began = tokio::time::Instant::now();
-            let found = holder(&far, Some(&node.claims)).await.unwrap();
+            let found = holder(&far, Some(&node)).await.unwrap();
             assert_eq!(began.elapsed(), trip * trips, "marked {marked}: the holder took {:?}, {trips} round trips of {trip:?} wanted", began.elapsed());
             match marked {
                 true => assert!(matches!(found, Holder::Led(t) if t.n == 7)),

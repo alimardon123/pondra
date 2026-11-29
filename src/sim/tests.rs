@@ -99,6 +99,30 @@ async fn a_new_leader_whose_clock_is_behind_the_last_ones_still_writes() {
     }
 }
 
+/// A `pondra sql` writer and a starting member whose machines' clocks are two minutes ahead never take a live leader's
+/// lake. On their own clocks its alive mark looked two minutes old, past its 30 s lease: the writer claimed the next term
+/// and fenced the leader, and the member deposed it. They judge the mark on the bucket's time once they read it
+/// (`terms::age`).
+#[tokio::test(start_paused = true)]
+async fn writers_whose_clocks_are_ahead_never_take_a_live_leaders_lake() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        let term = c.stats(0).await.map(|s| s["term"].clone());
+        c.guest_faults(0).clock_off(120_000);
+        let wrote = c.guest(0, "INSERT INTO t VALUES (1)", "ahead").await;
+        assert!(wrote.is_ok(), "seed {seed}: the writer ahead: {wrote:?}\n{}", c.met());
+        c.faults(1).clock_off(120_000);
+        c.start(1).await.unwrap();
+        c.until("the member ahead follows", Duration::from_secs(10), || async { c.known(1).await == 2 }).await.unwrap();
+        c.sql(1, "INSERT INTO t VALUES (2)").await.unwrap();
+        assert_eq!(c.role(0).await.as_deref(), Some("leader"), "seed {seed}: the leader still leads\n{}", c.met());
+        assert_eq!(c.stats(0).await.map(|s| s["term"].clone()), term, "seed {seed}: in its term: nobody took it\n{}", c.met());
+        c.until("it reads both rows", Duration::from_secs(30), || async { count(&c, 0, "t").await == Some(2) }).await.unwrap();
+    }
+}
+
 /// A follower that never heard its leader (it may be outside the cluster's network) never deposes a live one: with the
 /// leader frozen before the follower's first beat, it takes over only once the leader's alive mark is stale (30 s).
 #[tokio::test(start_paused = true)]
