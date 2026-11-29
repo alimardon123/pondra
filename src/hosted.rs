@@ -44,6 +44,7 @@ static TURNS: crate::node_metrics::Metric = crate::node_metrics::Metric {
     kind: crate::node_metrics::Kind::Gauge,
     help: "requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter)",
     read: |_| turns(false),
+    process: true, // (the process\'s: every lake it serves)
 };
 
 static TURNS_MOST: crate::node_metrics::Metric = crate::node_metrics::Metric {
@@ -51,6 +52,7 @@ static TURNS_MOST: crate::node_metrics::Metric = crate::node_metrics::Metric {
     kind: crate::node_metrics::Kind::Gauge,
     help: "the most requests it had at once there so far",
     read: |_| turns(true),
+    process: true, // (the process\'s: every lake it serves)
 };
 
 /// A lake's whole bucket: with a secret's settings when its reach names one, else as the environment says (`AWS_*`, with

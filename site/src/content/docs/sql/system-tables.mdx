@@ -514,6 +514,9 @@ Postgres, Flight or MCP client, and a node in a program's process, in memory or 
 only a served node has (its role, the cluster, its leader's commits, jemalloc's count, the tables' totals) is in
 `/metrics` alone.
 
+The whole process's metrics, every database it serves (the queries' turns, `bucket_turns`, `ai_requests_total`), are
+read by a reader whose grants cover everything: a user with narrower grants gets each as a metric with no sample now.
+
 | Column | Meaning |
 |---|---|
 | `name` | the metric's name without `pondra_`: `object_requests_total` |
