@@ -257,6 +257,33 @@ pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope)
     Ok(plain.then_some((sent, one)))
 }
 
+/// What a statement's answer will be, found without running it (`describe`).
+pub enum Described {
+    /// A query: the columns of its rows, planned for the caller.
+    Rows(datafusion::arrow::datatypes::SchemaRef),
+    /// A write sent as a query (DB-API's `execute`): its answer is the count it wrote, once it has run.
+    Count,
+    /// Known only by running it: a CALL or DO, a write with RETURNING, several statements.
+    Runs,
+}
+
+/// What `sql`'s answer will be, without running it, as `scope` would be answered: Flight's GetFlightInfo asks it (and a
+/// prepared statement's Describe may). Phase 1 (the session's language), then for one plain statement the front and its
+/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited.
+pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
+    let read = as_pondra(sql)?;
+    if routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
+        return Ok(Described::Runs);
+    }
+    if crate::write::parse(&read).is_some() {
+        return Ok(Described::Count);
+    }
+    Ok(match plain_of(app, &read, scope).await? {
+        Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
+        None => Described::Runs,
+    })
+}
+
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
 /// statements: anything but a query, or a setting or variable of the session's own, and a query that moves a sequence
 /// (`nextval`, `setval`). A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
