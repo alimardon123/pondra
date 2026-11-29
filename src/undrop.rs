@@ -294,8 +294,9 @@ pub async fn lake_kept(dir: &str, reaches: Option<&crate::reaches::Reaches>) -> 
 
 /// `DROP DATABASE`: the lake at `dir` marked dropped by `by`, kept for the default `ddl::KEEP_MS`. Refused while a
 /// process leads it, as its delete is (`ddl::unled`): its node is stopped first.
-pub async fn keep_lake(dir: &str, by: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<KeptLake> {
-    crate::ddl::unled(dir, reaches).await?;
+pub async fn keep_lake(dir: &str, by: &str, here: Option<&crate::node_state::NodeState>) -> Result<KeptLake> {
+    crate::ddl::unled(dir, here).await?;
+    let reaches = here.map(|n| &n.reaches);
     let kept = KeptLake { at_ms: crate::log::now_ms(), keep_ms: crate::ddl::KEEP_MS, by: by.to_string() };
     crate::store::open_store(dir, reaches)?.1.put(&mark(), serde_json::to_vec(&kept)?.into()).await.with_context(|| format!("marking {dir} dropped"))?;
     Ok(kept)

@@ -621,7 +621,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
             database_name(&name)?;
             let dir = dir.unwrap_or_else(|| beside(&lake.url, &name));
-            let gone = let_go(&full(&dir)?, &name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: a new one takes its place)
+            let gone = let_go(&full(&dir)?, &name, Some(&lake.node)).await?; // (a dropped one there, kept to be undropped: a new one takes its place)
             if has_catalog(&full(&dir)?, Some(&lake.node.reaches)).await? {
                 ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name})");
             }
@@ -665,11 +665,11 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                     databases_call(&lake.node, &server, true, format!("/databases/{name}?{query}")).await?
                 }
                 (None, Some(_), Some(t)) if purge => {
-                    delete_lake(&t.url, Some(&lake.node.reaches)).await?; // (its own objects alone: its bases' files are theirs)
+                    delete_lake(&t.url, Some(&lake.node)).await?; // (its own objects alone: its bases' files are theirs)
                     j!({"database": name, "dropped": true})
                 }
                 (None, Some(_), Some(t)) => {
-                    let kept = crate::undrop::keep_lake(&t.url, &by, Some(&lake.node.reaches)).await?;
+                    let kept = crate::undrop::keep_lake(&t.url, &by, Some(&lake.node)).await?;
                     j!({"database": name, "dropped": true, "kept_until": kept.until()})
                 }
                 _ => bail!("DROP DATABASE drops a branch (CREATE DATABASE … CLONE) or one of the databases `pondra serve <folder>` serves, folder and all; on a node serving one lake, DETACH {name} (its folder stays)"),
@@ -788,11 +788,13 @@ pub fn full(dir: &str) -> Result<String> {
     })
 }
 
-/// Refused while a process leads the lake at `dir` (reached as `reaches` say, the asking node's: `store::open_store`):
-/// what deletes it, or marks it dropped, stops that process first.
-pub async fn unled(dir: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<()> {
-    let store = crate::store::open_store(dir, reaches)?.1;
-    if let crate::terms::Holder::Led(t) | crate::terms::Holder::Recording(t) = crate::terms::holder(&store, None).await? {
+/// Refused while a process leads the lake at `dir` (reached as `here` reaches places, the asking node's: `store::open_store`;
+/// none for a process's own, `pondra serve <folder>`'s): what deletes it, or marks it dropped, stops that process first.
+/// Its leader's mark is judged on the bucket's time, as `here` reckons it or as read for it (`terms::age`): on a machine
+/// whose clock is ahead a live leader looked gone, and its lake was deleted under it (11-29 audit H2).
+pub async fn unled(dir: &str, here: Option<&crate::node_state::NodeState>) -> Result<()> {
+    let store = crate::store::open_store(dir, here.map(|n| &n.reaches))?.1;
+    if let crate::terms::Holder::Led(t) | crate::terms::Holder::Recording(t) = crate::terms::holder(&store, here).await? {
         bail!("another process leads the lake at {dir} ({}): stop it first", if t.addr.is_empty() { "a pondra sql" } else { &t.addr });
     }
     Ok(())
@@ -810,9 +812,9 @@ async fn dropped_here(dir: &str, name: &str, reaches: Option<&crate::reaches::Re
 
 /// A new database made where a dropped one is kept (`undrop::LAKE_MARK`): that one is let go, its folder deleted, and
 /// the words that say so (the CREATE's notice).
-pub async fn let_go(dir: &str, name: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<Option<String>> {
-    let Some(k) = crate::undrop::lake_kept(dir, reaches).await? else { return Ok(None) };
-    delete_lake(dir, reaches).await?;
+pub async fn let_go(dir: &str, name: &str, here: Option<&crate::node_state::NodeState>) -> Result<Option<String>> {
+    let Some(k) = crate::undrop::lake_kept(dir, here.map(|n| &n.reaches)).await? else { return Ok(None) };
+    delete_lake(dir, here).await?;
     Ok(Some(format!("database {name} dropped at {}, kept until {}, is let go: this one takes its name", crate::undrop::when(k.at_ms), crate::undrop::when(k.until()))))
 }
 
@@ -861,10 +863,10 @@ async fn undrop_database(lake: &Lake, name: &str, by: &crate::auth::Principal) -
 }
 
 /// Delete a lake no process leads (a dropped database's time up, or a branch half made): its folder, or every object
-/// under its prefix, reached as `reaches` say (the asking node's: `store::open_store`).
-pub async fn delete_lake(dir: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<()> {
-    unled(dir, reaches).await?;
-    let store = crate::store::open_store(dir, reaches)?.1;
+/// under its prefix, reached as `here` reaches places (the asking node's: `store::open_store`; none for a process's own).
+pub async fn delete_lake(dir: &str, here: Option<&crate::node_state::NodeState>) -> Result<()> {
+    unled(dir, here).await?;
+    let store = crate::store::open_store(dir, here.map(|n| &n.reaches))?.1;
     match dir.contains("://") {
         false => std::fs::remove_dir_all(dir).with_context(|| format!("deleting {dir}"))?,
         true => {

@@ -213,14 +213,34 @@ const READ_AGAIN: Duration = Duration::from_secs(60);
 /// (`NodeState::bucket_us`; this machine's clock with no node). One that looks stale (30 s), or stamped more than `OFF_MS`
 /// ahead, is judged again once the node has read the bucket's clock (`read_bucket`), unless it did in the last
 /// `READ_AGAIN`: a machine whose clock is ahead must not take a live leader for gone and claim its lake (a `pondra sql`
-/// write fenced a live server so, and a member starting deposed it), nor one behind wait out a dead leader's mark.
+/// write fenced a live server so, and a member starting deposed it), nor one behind wait out a dead leader's mark. With
+/// no node, which keeps no reading, the bucket's clock is read for that mark alone: `pondra serve <folder>`'s DROP
+/// DATABASE and its sweep judge so before they delete a lake (`ddl::unled`), and on this machine's clock a minute ahead a
+/// live leader's mark looked a minute old (11-29 audit H2).
 async fn age(store: &Store, at: chrono::DateTime<chrono::Utc>, node: Option<&NodeState>) -> i64 {
     let age = || node.map_or(crate::log::now_ms() as i64, |n| (n.bucket_us() / 1000) as i64) - at.timestamp_millis();
     let a = age();
     match node {
-        Some(n) if (a >= 30_000 || a < -OFF_MS) && read_bucket(store, n).await => age(),
-        _ => a,
+        _ if a < 30_000 && a >= -OFF_MS => a,
+        Some(n) if read_bucket(store, n).await => age(),
+        Some(_) => a,
+        // (the bucket ahead by its stamp less this machine's time as the stamp came back; one that can't be stamped is a
+        // reach that can't write either, so it deletes and marks nothing: its own clock stands)
+        None => match stamp_clock(store, crate::clock::wall_us).await {
+            Some((stamp, read)) => crate::log::now_ms() as i64 + (stamp.timestamp_millis() - (read / 1000) as i64) - at.timestamp_millis(),
+            None => a,
+        },
     }
+}
+
+/// Stamps `cluster/clock` and reads the stamp back, two calls: the bucket's clock, and this machine's as the stamp came
+/// back (`wall_us`, in µs). None when the bucket refused (a reach with read-only credentials). (A stamp another process
+/// made since ours is later, and still the bucket's: no matter.)
+async fn stamp_clock(store: &Store, wall_us: impl Fn() -> u64) -> Option<(chrono::DateTime<chrono::Utc>, u64)> {
+    let clock = Path::from("cluster/clock");
+    store.put(&clock, Vec::<u8>::new().into()).await.ok()?;
+    let read = wall_us();
+    Some((store.head(&clock).await.ok()?.last_modified, read))
 }
 
 /// Reads the bucket's clock (`read_clock`): stamps `cluster/clock` and reads the stamp back, two calls. False, with no
@@ -234,17 +254,12 @@ async fn read_bucket(store: &Store, node: &NodeState) -> bool {
         }
         *read = Some(Instant::now()); // (a refused one isn't tried again before then either)
     }
-    let clock = Path::from("cluster/clock");
-    if store.put(&clock, Vec::<u8>::new().into()).await.is_err() {
-        return false;
-    }
-    let read = node.wall_us(); // (a stamp another node made since ours is later, and still the bucket's: no matter)
-    match store.head(&clock).await {
-        Ok(m) => {
-            read_clock(node, m.last_modified, read);
+    match stamp_clock(store, || node.wall_us()).await {
+        Some((stamp, read)) => {
+            read_clock(node, stamp, read);
             true
         }
-        Err(_) => false,
+        None => false,
     }
 }
 
