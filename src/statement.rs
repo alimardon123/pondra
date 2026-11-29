@@ -4,7 +4,7 @@
 //! run; anything else is a script. The steps every `/sql` takes are here too (`sql`), for every door that reads one.
 
 use crate::audit;
-use crate::routines::{self, Outcome, Request, Who};
+use crate::routines::{self, Request, Who};
 use crate::app::{App, Kept};
 use crate::temp;
 use anyhow::Result;
@@ -87,9 +87,10 @@ async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wi
             at.end(s);
         }
     });
-    Ok(match out? {
-        Outcome::Rows(batches) => Answer::Rows(batches),
-        Outcome::Done(v) => Answer::Done(v),
+    let whole = out?.whole().await?;
+    Ok(match whole.status.said {
+        Some(v) => Answer::Done(v),
+        None => Answer::Rows(whole.rows),
     })
 }
 
