@@ -118,6 +118,7 @@ PROCESS = {
     "python.rs:CHOICE": "how many times this machine's Python was chosen (`choose`), which is the machine's: each lake's workers start again on the new one",
     "python.rs:CHOSEN": "the Python chosen in the console: the machine's, kept in python.txt beside the console's settings",
     "python.rs:EXE": SETTING + " (--python)",
+    "needs.rs:PYTHON": SETTING + " (--python, as python.rs:EXE: what a statement's needs read)",
     "python.rs:LOOKING": LOCK,
     "python.rs:PYTHON": "what the process's Python (EXE's or CHOSEN's) said of itself",
     "engine.rs:JSON_TEXT": "a function's definition (pondra_json_text), the same for every lake",

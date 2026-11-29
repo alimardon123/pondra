@@ -94,6 +94,8 @@ mod expander;
 mod front;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod codes;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page's refusals call it; a node's statements and Python too)
+mod needs;
 mod dialect_fns;
 mod dialect_stmts;
 mod friendly;

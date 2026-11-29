@@ -202,7 +202,7 @@ async fn python_tables(lake: &crate::store::Lake, session: &str, sql: &str) -> b
 /// set as variables first; its last expression is its answer. Named `name` in tracebacks.
 #[allow(clippy::too_many_arguments)]
 async fn python(app: &App, name: &str, code: &str, vars: Option<&RecordBatch>, session: &str, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Outcome> {
-    crate::python::ready(&format!("{name} is Python"))?;
+    crate::python::ready(&format!("the Python code {name}"))?;
     let lease = crate::auth::lend(&app.lake, who.role, who.files);
     let url = format!("http://{}", app.members.me().replace("0.0.0.0", "127.0.0.1"));
     let head = j!({"op": "cell", "session": session, "name": name, "body": code, "url": url, "token": lease.0, "depth": who.depth, "job": job, "vars": vars.is_some()});

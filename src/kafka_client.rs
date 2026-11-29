@@ -108,7 +108,7 @@ impl Conn {
 
     #[cfg(target_arch = "wasm32")]
     async fn stream(_: &str, _: &Settings) -> Result<Box<dyn Stream>> {
-        Err(crate::codes::coded("0A000", "a page reaches no Kafka cluster: a browser opens no sockets"))
+        Err(crate::needs::lacking("reaching a Kafka cluster", crate::needs::Need::Sockets))
     }
 
     /// One request, its answer (after the correlation id).
