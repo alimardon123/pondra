@@ -373,15 +373,6 @@ pub async fn check(lake: &Lake, token: &str) -> Option<Result<Claimed>> {
     found.into_iter().next().map(Ok)
 }
 
-/// Why a provider's token signs no one in, for the door to say (None: it isn't one, or it signs someone in).
-pub async fn why(lake: &Lake, token: &str) -> Option<String> {
-    let e = match check(lake, token).await? {
-        Err(e) => e,
-        Ok(c) => crate::users::claimed(lake, &c).await.err()?,
-    };
-    Some(format!("the identity provider's token: {e:#}"))
-}
-
 /// Whom each provider of the token's issuer whose checks pass says it names, in name order (never none).
 pub(crate) async fn checked(providers: &[(String, Provider)], token: &str, now: f64) -> Result<Vec<Claimed>> {
     let mut parts = token.splitn(3, '.');

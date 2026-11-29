@@ -11877,6 +11877,17 @@ def users():
     checks["a REVOKE in the middle of a Flight DoPut stops it at its next batch (42P01), a DROP USER ends it (28000), and the batches before stay written"] = \
         put_said["revoked"][0] == 1 and "no table flown" in str(put_said["revoked"][1]) and put_said["dropped"][0] == 1 \
         and "signed out" in str(put_said["dropped"][1]) and put_said["rows"] == [{"n": 2}] or put_said
+    # (signed in again as at every door, `signin::again`, step 7 piece 5: once its sign-in is stale, a credential that signed
+    # in once is no guess. Its refusal is audited once, "sign in again", not also as a wrong sign-in counted and paused)
+    flo_log = lambda: as_(A.port, boss, "SELECT statement FROM pondra.audit WHERE \"user\" = 'flo' AND door = 'flight' AND outcome = 'refused' ORDER BY at")
+    for _ in range(40):  # (written a moment later, in batches)
+        if isinstance(flo_said := flo_log(), list) and flo_said:
+            break
+        time.sleep(0.25)
+    time.sleep(0.5)
+    shown_info["flo's refusals at Flight"] = flo_said = flo_log()
+    checks["…the DoPut its user's DROP ended is refused once in the audit log, as 'sign in again', and not as a wrong sign-in too"] = \
+        flo_said == [{"statement": "sign in again"}] or flo_said
     # ALTER USER … NOLOGIN, alone or beside another option, keeps it from signing in; nothing to change is a usage error, 42601 (11-08 audit M12)
     as_(A.port, boss, "CREATE USER nol PASSWORD 'nol-password-1'")
     nol = basic("nol", "nol-password-1")

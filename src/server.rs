@@ -692,15 +692,11 @@ pub(crate) fn until_revoked(app: App, who: Option<crate::auth::Principal>, opera
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let now = who.again(&app, || async {
-                let signed = match &header {
-                    Some(h) => crate::users::who(&app.lake, &app.auth, &crate::auth::Credential::of_header(Some(h))).await,
-                    None => None,
-                };
-                match signed {
-                    Some(p) if still(&p) => Ok(p),
+                match crate::signin::again(&app, &crate::auth::Credential::of_header(header.as_deref())).await {
+                    Ok(p) if still(&p) => Ok(p),
                     _ if app.open().await => Ok(who.clone()), // (an open node's anyone, until it signs its users in)
-                    Some(_) => Err("it may no longer have this answer (a grant taken back, or a superuser no more)".to_string()),
-                    None => Err("it can't sign in any more (dropped, NOLOGIN, its password changed, or its token revoked or ended)".to_string()),
+                    Ok(_) => Err("it may no longer have this answer (a grant taken back, or a superuser no more)".to_string()),
+                    Err(why) => Err(why),
                 }
             });
             who = match now.await {

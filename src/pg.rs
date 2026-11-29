@@ -172,8 +172,9 @@ enum Again {
     /// A user signed in by its password: its role and grants read again; ended once it no longer signs in or its password is
     /// another.
     User { user: String, verifier: Option<crate::users::Verifier> },
-    /// A token as the password (a user's `pt_`, an identity provider's): signed in with again.
-    Token { user: String, token: String },
+    /// A token: as the password (a user's `pt_`, an identity provider's), or OAUTHBEARER's. Signed in with again
+    /// (`signin::again`), as it was the first time.
+    Token(crate::auth::Credential),
 }
 
 
@@ -355,7 +356,7 @@ impl Startup {
             // (one sign-in at every door, `signin::Attempt::bearer`: whom the token signs in, the audit, 400 ms, never counted)
             Some(token) => match crate::signin::Attempt::at(app, "postgres", from).bearer(&user, &token).await {
                 Ok(who) => {
-                    let again = Again::Token { user: user.clone(), token: token.to_string() };
+                    let again = Again::Token(crate::auth::Credential::Token(token.to_string()));
                     self.backend.signed_in(who.at("postgres", from), Some(again));
                     return self.ready(client).await;
                 }
@@ -431,7 +432,7 @@ impl StartupHandler for Startup {
                 // (a token signs in its own principal whatever the name, and is signed in with again: never the name's own
                 // rights, which a passwordless user's empty verifier would match, 11-22 audit H1)
                 let again = match token {
-                    true => Again::Token { user: user.clone(), token: password.clone() },
+                    true => Again::Token(credential),
                     false => Again::User { verifier: crate::users::verifier(&app.lake, &user).await, user: user.clone() },
                 };
                 self.backend.signed_in(who.at("postgres", from), Some(again));
@@ -770,7 +771,7 @@ impl Backend {
 
     /// Signed in as `who`, checked again as `again` says (the nodes' own and an open lake's anyone: never).
     fn signed_in(&self, who: crate::auth::Principal, again: Option<Again>) {
-        let token = matches!(again, Some(Again::Token { .. }));
+        let token = matches!(again, Some(Again::Token(_)));
         *self.named.lock().unwrap() = token.then(|| who.name.clone()).filter(|n| !n.is_empty());
         let again = again.filter(|_| !who.operator);
         *self.who.lock().unwrap() = Some(who);
@@ -801,16 +802,13 @@ impl Backend {
 
     /// `signed`'s sign-in, due: whoever `again` signs in now (an open lake's anyone: as it was), or why it can't.
     async fn sign_in_again(&self, again: Again) -> std::result::Result<crate::auth::Principal, String> {
-        let (lake, auth) = (&self.app.lake, &self.app.auth);
+        let lake = &self.app.lake;
         match &again {
             Again::Open => match self.app.open().await {
                 true => Ok(self.who()),
                 false => Err("the lake now signs its users in (CREATE USER, or a token): connect again and sign in".into()),
             },
-            Again::Token { user, token } => match crate::users::sign_in(lake, auth, user, token).await {
-                Some(p) => Ok(p),
-                None => Err(crate::sso::why(lake, token).await.unwrap_or_else(|| "its token was revoked or has expired".into())),
-            },
+            Again::Token(credential) => crate::signin::again(&self.app, credential).await,
             // (a password signed it in, so it had a verifier: none now, or none then, signs no one in)
             Again::User { user, verifier } => match crate::users::verifier(lake, user).await {
                 Some(v) if Some(&v) == verifier.as_ref() => crate::users::principal(lake, user).await.map_err(|e| format!("{e:#}")),

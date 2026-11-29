@@ -1677,7 +1677,7 @@ async fn of_token(lake: &Lake, auth: &crate::auth::Auth, token: &str, vouched: b
         return Ok(Principal::token(role));
     }
     if let Some(c) = crate::sso::check(lake, token).await {
-        // (an identity provider's: ADR-074. Refused, it says why, as `sso::why` words it)
+        // (an identity provider's: ADR-074. Refused, it says why, which every door tells: `signin`)
         let provider = |e: anyhow::Error| Some(format!("the identity provider's token: {e:#}"));
         return claimed(lake, &c.map_err(provider)?).await.map_err(provider);
     }
