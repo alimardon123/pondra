@@ -1292,7 +1292,7 @@ pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>);
 
 impl Ear {
     /// `f`, its notices heard here.
-    pub fn scope<F: std::future::Future>(&self, f: F) -> tokio::task::futures::TaskLocalFuture<Ear, F> { NOTICES.scope(self.clone(), f) }
+    pub fn scope<F: std::future::Future>(&self, f: F) -> impl std::future::Future<Output = F::Output> + use<F> { NOTICES.scope(self.clone(), f) } // (no type named: the page's tokio has none)
 
     /// What it has heard so far, taken.
     pub fn take(&self) -> Vec<crate::answer::Notice> { std::mem::take(&mut *self.0.lock().unwrap()) }
