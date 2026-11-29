@@ -4,6 +4,8 @@ Each builds a `Column` — its SQL, and the name PySpark would give its column (
 `(a + 1)`) — where PySpark's meaning differs from SQL's, the SQL says PySpark's (a string
 concatenation with a null is null, `dayofweek` counts from Sunday = 1, …).
 """
+import re
+
 from . import Column, UserDefinedFunction, _col, _lit
 from .errors import FALLBACK
 
@@ -23,13 +25,32 @@ def expr(sql):
     """A SQL expression, as it is (PySpark's `expr`): `F.expr("amount * 0.9 AS net")`."""
     from ..frame import sql_expr
     e = sql_expr(sql)
-    return Column(e.sql, e.name or sql.strip())
+    return Column(e.sql, e.name or _spark_text(sql.strip()))
 
 
-def _f(name, *cols, sql=None, label=None):
+def _spark_text(sql):
+    """Spark names a binary operation in parentheses, as it writes the expression: `age * 2` is `(age * 2)`.
+    Only one operation at the top level is wrapped; anything longer keeps its text."""
+    masked, depth = [], 0
+    for ch in re.sub(r"'(?:[^']|'')*'", "''", sql):
+        depth += (ch == "(") - (ch == ")")
+        masked.append(ch if depth == 0 and ch not in "()" else "_")
+    ops = re.findall(r" (?:\+|-|\*|/|%|=|<>|!=|<=|>=|<|>|AND|OR) ", "".join(masked))
+    return f"({sql})" if len(ops) == 1 else sql
+
+
+def _name_of(v):
+    """A function's argument as its name: a column's, or the text of a value (a split's pattern)."""
+    return v._name if isinstance(v, Column) else str(v)
+
+
+def _f(name, *cols, sql=None, label=None, fill=(), shown=None):
+    """A call of `name` on `cols`. `fill` is what PySpark writes for the arguments a call leaves out
+    (`make_interval(…, 0)`), `shown` how many arguments its name has (shuffle's seed is not in it)."""
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
     inner = ", ".join(c.sql for c in cs)
-    return Column(f"{sql or name}({inner})", label or f"{name}({', '.join(c._name for c in cs)})")
+    names = [c._name for c in cs] + [str(v) for v in fill[len(cs):]]
+    return Column(f"{sql or name}({inner})", label or f"{name}({', '.join(names[:shown])})")
 
 
 def array_remove(col, element):
@@ -83,7 +104,7 @@ mean = avg
 
 
 def count(c):
-    if isinstance(c, str) and c == "*":
+    if (isinstance(c, str) and c == "*") or (isinstance(c, Column) and c.sql.strip("()") == "*"):
         return Column("count(*)", "count(1)")
     return _f("count", c)
 
@@ -165,6 +186,38 @@ def log(arg1, arg2=None):
     return Column(f"CASE WHEN {x.sql} > 0 THEN log({_lit(arg1).sql}, {x.sql}) END", f"LOG({arg1}, {x._name})")
 
 
+def ln(c):
+    return log(c)
+
+
+def position(substr, s, pos=1):
+    """PySpark's position: the 1-based place of `substr` in `s`, searched from `pos` on; 0 when it isn't there."""
+    a, b = _col(substr), _col(s)
+    p = pos if isinstance(pos, Column) else _lit(pos)
+    found = f"strpos(substr({b.sql}, {p.sql}), {a.sql})"
+    return Column(f"CASE WHEN {found} > 0 THEN {found} + {p.sql} - 1 ELSE 0 END", f"position({a._name}, {b._name}, {_name_of(pos)})")
+
+
+def log2(c):
+    """Null for a value of 0 or less, as Spark's log2 (not -inf)."""
+    x = _col(c)
+    return Column(f"CASE WHEN {x.sql} > 0 THEN log2({x.sql}) END", f"LOG2({x._name})")
+
+
+def log10(c):
+    """Null for a value of 0 or less, as Spark's log10 (not -inf)."""
+    x = _col(c)
+    return Column(f"CASE WHEN {x.sql} > 0 THEN log10({x.sql}) END", f"LOG10({x._name})")
+
+
+def array_sort(c, comparator=None):
+    """PySpark's array_sort: ascending, the nulls last. A comparator is a function of two elements: SQL's."""
+    if comparator is not None:
+        raise NotImplementedError("array_sort(col, comparator): write the comparator in SQL (F.expr or spark.sql)")
+    x = _col(c)
+    return Column(f"array_sort({x.sql}, 'ASC', 'NULLS LAST')", f"array_sort({x._name})")
+
+
 def pow(c, p):  # noqa: A001
     x, y = (v if isinstance(v, Column) else _lit(v) if not isinstance(v, str) else _col(v) for v in (c, p))
     return Column(f"power({x.sql}, {y.sql})", f"POWER({x._name}, {y._name})")
@@ -228,7 +281,8 @@ def concat_ws(sep, *cols):
 
 def regexp_replace(c, pattern, replacement):
     x = _col(c)
-    return Column(f"regexp_replace({x.sql}, {_lit(pattern).sql}, {_lit(replacement).sql}, 'g')", f"regexp_replace({x._name}, {pattern}, {replacement}, 1)")
+    return Column(f"regexp_replace({x.sql}, {_lit(pattern).sql}, {_lit(replacement).sql}, 'g')",
+                  f"regexp_replace({x._name}, {_name_of(pattern)}, {_name_of(replacement)}, 1)")
 
 
 def regexp_extract(c, pattern, idx):
@@ -263,7 +317,7 @@ def split(c, pattern, limit=-1):
         rest = f"array_to_string(array_slice({marked}, {2 * n - 1}, CAST(array_length({marked}) AS BIGINT)), '')"
         sql = (f"CASE WHEN {x.sql} = '' THEN make_array('') WHEN array_length({cut}) > {n} "
                f"THEN array_append(array_slice({cut}, 1, {n - 1}), {rest}) ELSE {cut} END")
-    return Column(sql, f"split({x._name}, {pattern}, {n})")
+    return Column(sql, f"split({x._name}, {_name_of(pattern)}, {n})")
 
 
 def date_trunc(fmt, c):
@@ -273,12 +327,14 @@ def date_trunc(fmt, c):
 
 def to_date(c, fmt=None):
     x = _col(c)
-    return Column(f"to_date({x.sql})" if fmt is None else f"to_date({x.sql}, {_lit(_chrono(fmt)).sql})", f"to_date({x._name})")
+    return Column(f"to_date({x.sql})" if fmt is None else f"to_date({x.sql}, {_lit(_chrono(fmt)).sql})",
+                  f"to_date({x._name})" if fmt is None else f"to_date({x._name}, {fmt})")
 
 
 def to_timestamp(c, fmt=None):
     x = _col(c)
-    return Column(f"to_timestamp({x.sql})" if fmt is None else f"to_timestamp({x.sql}, {_lit(_chrono(fmt)).sql})", f"to_timestamp({x._name})")
+    return Column(f"to_timestamp({x.sql})" if fmt is None else f"to_timestamp({x.sql}, {_lit(_chrono(fmt)).sql})",
+                  f"to_timestamp({x._name})" if fmt is None else f"to_timestamp({x._name}, {fmt})")
 
 
 def _chrono(fmt):
@@ -350,8 +406,32 @@ def lead(c, offset=1, default=None):
     return Column(f"lead({x.sql}, {int(offset)}{d})", f"lead({x._name}, {offset}, {default})")
 
 
+def array(*cols):
+    """PySpark's array: its columns, or one list of them (`array(["a", "b"])` is `array(a, b)`)."""
+    if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
+        cols = cols[0]
+    return _f("array", *cols)
+
+
+def bitwise_not(c):
+    x = _col(c)
+    return Column(f"bitwise_not({x.sql})", f"~{x._name}")
+
+
 def broadcast(df):
     return df  # (the planner decides)
+
+
+# PySpark's names for functions it names unlike their SQL: the math ones in upper case, the arguments a call
+# leaves out (`make_interval(…, 0)`, `overlay(…, -1)`), the one it hides (shuffle's seed), and an alias.
+_UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "hypot",
+          "pi", "radians", "regexp_like", "sec", "signum", "sin", "sinh", "tan", "tanh"}
+_ALIAS = {"current_database": "current_schema"}
+_FILL = {"make_dt_interval": ("0",) * 4, "make_interval": ("0",) * 7, "overlay": (None, None, None, "-1"),
+         "regexp_instr": (None, None, "0"), "str_to_map": (None, ",", ":"),
+         "substr": (None, None, "2147483647"), "from_unixtime": (None, "yyyy-MM-dd HH:mm:ss"),
+         "unix_timestamp": (None, "yyyy-MM-dd HH:mm:ss")}
+_SHOWN = {"shuffle": 1}
 
 
 def __getattr__(name):
@@ -361,4 +441,5 @@ def __getattr__(name):
     if name.startswith("_"):
         raise AttributeError(name)
     FALLBACK.add(name)  # (a node without it refuses it by name: errors.for_node_error)
-    return lambda *cols: _f(name, *cols)
+    label = name.upper() if name in _UPPER else _ALIAS.get(name, name)
+    return lambda *cols: _f(label, *cols, sql=name, fill=_FILL.get(name, ()), shown=_SHOWN.get(name))
