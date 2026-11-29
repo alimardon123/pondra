@@ -52,6 +52,7 @@ static REQUESTS: crate::node_metrics::Metric = crate::node_metrics::Metric {
     kind: crate::node_metrics::Kind::Counter,
     help: "requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again",
     read: |_| [("answered", &CALLS), ("failed", &FAILED), ("retried", &RETRIED)].into_iter().map(|(r, c)| (vec![("result", r.to_string())], c.load(Relaxed) as f64)).collect(),
+    process: true, // (the process\'s: every lake it serves)
 };
 
 /// The endpoint the AI functions call, and how (the registry's settings section, `settings.rs`).
