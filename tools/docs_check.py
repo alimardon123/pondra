@@ -349,7 +349,11 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         lambda r: (code_span("pondra_" + r["name"]), r["kind"], prose(r["help"])),
     ),
 }
-GENERATED_PAGES = sorted({page for page, *_ in GENERATED.values()})
+# The statements a page must name (`pondra.statements`' taken ones): each in a code span that reads as it, a span's
+# `[…]` being words it may leave out, `|` a choice, and a name standing for each `…` of the entry's words.
+NAMED = {os.path.join(DOCS, "sql", "statements.mdx"): "SELECT statement FROM pondra.statements WHERE refused IS NULL ORDER BY statement"}
+
+GENERATED_PAGES = sorted({page for page, *_ in GENERATED.values()} | set(NAMED))
 
 
 def code_span(text):
@@ -382,7 +386,7 @@ def generated_rows():
     try:
         if not wait_http(f"http://127.0.0.1:{PORTS['http']}/stats"):
             raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
-        return {name: json.loads(sql(q)) for name, (_, q, _, _) in GENERATED.items()}
+        return {name: json.loads(sql(q)) for name, (_, q, _, _) in GENERATED.items()} | {page: json.loads(sql(q)) for page, q in NAMED.items()}
     finally:
         stop_node(node)
         shutil.rmtree(work, ignore_errors=True)
@@ -403,6 +407,51 @@ def generated_page(path, text, rows):
     return text
 
 
+def span_reading(span):
+    """A code span as what it may read as: its alternatives, each a list of ("word", W), ("name", n) and ("optional",
+    alternatives) items, `[…]` being optional and `|` a choice."""
+    tokens = re.findall(r"\[|\]|\||[A-Za-z_][\w.]*|'[^']*'|\"[^\"]*\"|\S", span.replace("\\|", "|"))
+
+    def alternatives(i, stop):
+        alts, items = [], []
+        while i < len(tokens) and tokens[i] != stop:
+            t = tokens[i]
+            if t == "[":
+                inner, i = alternatives(i + 1, "]")
+                items.append(("optional", inner))
+            elif t == "|":
+                alts.append(items)
+                items = []
+            else:
+                items.append(("word" if re.fullmatch(r"[A-Z][A-Z_]*", t) else "name", t))
+            i += 1
+        return alts + [items], i
+
+    return alternatives(0, None)[0]
+
+
+def names_statement(reading, words):
+    """Whether a span (`span_reading`) names an entry's `words` (`…` a name): they are the start of what it may read as,
+    from any of its words on."""
+    def match(items, k, j, then):
+        if j == len(words):
+            return True
+        if k == len(items):
+            return then(j)
+        kind, v = items[k]
+        if kind == "optional":
+            return match(items, k + 1, j, then) or any(match(a, 0, j, lambda j2: match(items, k + 1, j2, then)) for a in v)
+        return words[j] in (v, "…") and match(items, k + 1, j + 1, then)
+
+    return any(match(a, k, 0, lambda j: j == len(words)) for a in reading for k in range(len(a)))
+
+
+def unnamed(text, statements):
+    """The statements a page's code spans don't name."""
+    readings = [span_reading(s) for s in re.findall(r"`([^`\n]+)`", text)]
+    return [s for s in statements if not any(names_statement(r, s.split()) for r in readings)]
+
+
 def generated_checks(paths):
     """Each page's generated tables as its report: out of date when they aren't what the lists say now."""
     try:
@@ -416,6 +465,9 @@ def generated_checks(paths):
             ok, error = generated_page(path, text, rows) == text, "out of date: python3 tools/docs_check.py --write-tables"
         except RuntimeError as e:
             ok, error = False, str(e)
+        missing = unnamed(text, [r["statement"] for r in rows.get(path, [])])
+        if ok and missing:
+            ok, error = False, "doesn't name these statements the registry takes: " + ", ".join(missing)
         reports.append({"page": path, "ran": 0, "ok": ok, **({} if ok else {"error": error})})
     return reports
 
