@@ -808,7 +808,7 @@ impl Json {
 }
 
 /// A table's log as Flight data, from segment `after`: each commit's rows (just `columns`), then
-/// a message with `{"after": N}`. Once `revoked` resolves (`server::until_revoked`), the stream ends with 28000.
+/// a message with `{"after": N}`. Once `revoked` resolves (`rights::follow_until`), the stream ends with 28000.
 async fn log_stream(w: Worded, app: App, table: String, after: Option<u64>, columns: Option<Vec<String>>, follow: bool, revoked: impl std::future::Future<Output = ()> + Send + 'static) -> Result<Out<FlightData>, Status> {
     let meta = app.lake.cat.meta(&table_key(&table)).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
     let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
@@ -1252,9 +1252,9 @@ impl FlightService for Door {
                     let name = crate::auth::catalog_name(&table);
                     crate::rights::may(&signed, crate::rights::Action::SelectAll, crate::rights::Object::Table(&name)).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
                     // (the rows come after this call's scope has ended: its sign-in is checked again, and the table's whole rows
-                    // with it, so a REVOKE, a DROP USER or a session's end stops them within a second, as at `/watch`: 11-03 audit H1)
+                    // with it, so a REVOKE, a DROP USER or a session's end stops them with its commit, as at `/watch`: 11-03 audit H1)
                     let header = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
-                    let revoked = crate::server::until_revoked(app.clone(), Some(signed), crate::auth::operator(), header, move |p| {
+                    let revoked = crate::rights::follow_until(app.clone(), Some(signed), crate::auth::operator(), header, move |p| {
                         crate::rights::may(p, crate::rights::Action::SelectAll, crate::rights::Object::Table(&name)).is_ok()
                     });
                     Ok(Response::new(log_stream(w, app.clone(), table, json.after, json.columns, json.follow, revoked).await?))

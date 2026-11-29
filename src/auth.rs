@@ -74,8 +74,8 @@ impl Principal {
     }
 
     /// Who this is now, for a session or stream that outlives a change of who may do what: every door asks it before its
-    /// next piece of work (Flight's DoPut at each batch, HTTP's streams each second, Postgres at each statement, Kafka at
-    /// each request; 11-09 audit M6). None while it is current (`stale`, a version compare) or never ends (the operator).
+    /// next piece of work (Flight's DoPut at each batch, a stream as the rights move or its credential ends: `rights::follow_until`,
+    /// Postgres at each statement, Kafka at each request; 11-09 audit M6). None while it is current (`stale`, a version compare) or never ends (the operator).
     /// Else whoever `sign_in` signs in now, the door's own way, at this one's door and address, with the rights version
     /// read before it was asked, so a change meanwhile is seen next time; or why it signs in no more, kept in the audit
     /// log (a user's: nothing signed in, nothing kept), and worded to it by `signed_out`.

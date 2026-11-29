@@ -902,6 +902,40 @@ mod tests {
         (app, marks)
     }
 
+    /// A stream that goes on ends with the commit that takes its caller's sign-in, with no time passing (`rights::follow_until`,
+    /// step 6 piece 4: on paused time, a wait for a poll would pass a second); a commit that moves no rights leaves it be;
+    /// its credential's end ends it then; the nodes' own never end. (Its caller signed in with nothing it can sign in with
+    /// again, at a node that isn't open: asked again, it ends.)
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_ends_with_the_commit_that_takes_its_sign_in() {
+        use crate::auth::{Principal, Role};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let ann = |until: Option<u64>| Principal { name: "ann".into(), epoch: app.lake.cat.rights_version(), until, ..Principal::of(Role::Read) };
+            let follow = |who: Principal| tokio::spawn(crate::rights::follow_until(app.clone(), Some(who), false, None, |_| true));
+            let (stream, token, operator) = (follow(ann(None)), follow(Principal::token(Role::Admin)), tokio::spawn(crate::rights::follow_until(app.clone(), Some(ann(None)), true, None, |_| true)));
+            run("CREATE TABLE x (a BIGINT)").await.unwrap();
+            run("INSERT INTO x VALUES (1)").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            assert!(!stream.is_finished(), "commits that move no rights leave it be");
+            let t = crate::clock::now();
+            run("CREATE USER bob PASSWORD 'bob-password-1'").await.unwrap();
+            stream.await.unwrap();
+            assert!(t.elapsed() < std::time::Duration::from_secs(1), "ended with the commit, not at a poll: {:?}", t.elapsed());
+            assert!(!token.is_finished() && !operator.is_finished(), "the nodes' own never end");
+            let t = crate::clock::now();
+            let until = crate::clock::wall_ms() + 3_000;
+            follow(ann(Some(until))).await.unwrap();
+            assert!(crate::clock::wall_ms() >= until && t.elapsed() < std::time::Duration::from_secs(4), "ended as its credential did: {:?}", t.elapsed());
+            token.abort();
+            operator.abort();
+            marks.abort();
+        })
+        .await;
+    }
+
     /// The write-set rule (designs/redesign/redesign.md §4, step 5 piece 10e): a statement reads and writes the catalog
     /// records of what it names, not of every table. Among 2,000 tables, each reads and writes fewer than 50. (Here, with
     /// the node: a test in `write` may not start one, a floor below.)

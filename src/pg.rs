@@ -162,12 +162,12 @@ fn forgets(sql: &str) -> Option<Forget> {
 
 /// How a connection's sign-in is checked again (`Backend::signed`). Postgres checks a role's privileges at every statement, so
 /// a REVOKE, a DROP USER, NOLOGIN, a new password, or a revoked or expired token reaches a connection already open, as it
-/// reaches HTTP's next request and a stream's next check (`server::until_revoked`). None: the nodes' own tokens, which
-/// `until_revoked` never ends either.
+/// reaches HTTP's next request and ends a stream with its commit (`rights::follow_until`). None: the nodes' own tokens,
+/// which `follow_until` never ends either.
 #[derive(Clone)]
 enum Again {
     /// Anyone, at a lake nothing locked (no tokens, no users): ended once the lake is locked (a `CREATE USER`), as
-    /// `until_revoked` ends a stream; before, the connection kept its superuser rights (11-06 audit M2).
+    /// `rights::follow_until` ends a stream; before, the connection kept its superuser rights (11-06 audit M2).
     Open,
     /// A user signed in by its password: its role and grants read again; ended once it no longer signs in or its password is
     /// another.

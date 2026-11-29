@@ -3158,6 +3158,7 @@ pub struct Catalog {
     mirror: AtomicBool,           // the overlay holds the whole catalog (but inline data): read only it
     loud: AtomicU64,              // the last commit a remembered answer may depend on (`quiet`, `version`)
     rights: AtomicU64,            // the last commit that changed who may do what (`moves_rights`, `rights_version`)
+    rights_moved: watch::Sender<u64>, // `rights` as told once its commit is readable (`rights_changed`, `told_rights`)
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
     metas: Arc<Mutex<Parsed<TableMeta>>>, // tables' entries as parsed (`parsed`)
     segs: Arc<Mutex<Parsed<Segment>>>,    // log segments' entries as parsed (`segments`)
@@ -3404,6 +3405,7 @@ impl Catalog {
         cat.streamed.store(c, Relaxed);
         cat.loud.store(c, Relaxed);
         cat.rights.store(c, Relaxed);
+        cat.told_rights();
         cat.mirror.store(true, Relaxed);
         Ok(cat)
     }
@@ -3439,7 +3441,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -3574,7 +3576,21 @@ impl Catalog {
         if moves_rights(self.marks, d) {
             self.rights.fetch_max(d.id, Relaxed);
         }
+        self.told_rights(); // (with the commit's keys in place: a stream woken by it signs in again on what it wrote)
     }
+
+    /// Tells whoever follows the rights (`rights_changed`) that they moved, once the commit that moved them is readable:
+    /// after `apply` and `seed` have put its keys in place, never before (a sign-in made again on the old grants would
+    /// carry the new version: L3's review of step 6 piece 4).
+    fn told_rights(&self) {
+        let now = self.rights.load(Relaxed);
+        self.rights_moved.send_if_modified(|told| std::mem::replace(told, now.max(*told)) < now);
+    }
+
+    /// The rights version, each time it moves (`rights_version`): what a stream that goes on waits on to ask whether its
+    /// caller may still have it (`rights::follow_until`). A revoke is a commit, so the stream sees it as it is applied
+    /// here, on every node.
+    pub fn rights_changed(&self) -> watch::Receiver<u64> { self.rights_moved.subscribe() }
 
     /// Whether a read that saw our own view at commit `c` may lay the streamed changes over it.
     /// (Call it while holding the overlay lock: `apply` changes both under it.)
@@ -3679,6 +3695,7 @@ impl Catalog {
         self.written.lock().unwrap().clear(); // (…nor which tables: each round's next look reads every table)
         self.last_n.fetch_max(n, Relaxed);
         self.mirror.store(true, Relaxed);
+        self.told_rights();
         Ok(())
     }
 
@@ -4564,6 +4581,29 @@ pub(crate) mod tests {
         ] {
             assert_eq!(moves_rights(crate::registry::get().find::<crate::records::Rights>(), &d(puts, deletes)), moves, "{puts:?} {deletes:?}");
         }
+    }
+
+    /// Whoever follows the rights (`rights_changed`) is told of a commit that moves them once it is applied, with the
+    /// version it moved them to; a commit that moves none tells nobody (a stream that goes on wakes for a revoke, not for
+    /// every write: `rights::follow_until`, step 6 piece 4).
+    #[tokio::test]
+    async fn a_commit_that_moves_the_rights_tells_whoever_follows_them() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-rights-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let mut moved = lake.cat.rights_changed();
+        assert_eq!(*moved.borrow(), lake.cat.rights_version(), "the version as it opened");
+        assert!(!moved.has_changed()?, "nothing moved since it asked");
+        lake.cat.commit(vec![("t/x".into(), b"1".to_vec())], &[]).await?;
+        assert!(!moved.has_changed()?, "a table's entry moves no rights");
+        lake.cat.commit(vec![("u/ann".into(), b"{}".to_vec())], &[]).await?;
+        assert!(moved.has_changed()?, "a user's record does");
+        assert_eq!(*moved.borrow_and_update(), lake.cat.rights_version());
+        assert_eq!(lake.cat.rights_version(), lake.cat.committed(), "to the commit that moved them");
+        lake.cat.commit(vec![], &["u/ann".to_string()]).await?;
+        assert!(moved.has_changed()?, "and so does its delete");
+        drop(lake);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]

@@ -1332,7 +1332,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    anything that reads tables for it (`query::guarded`), writes (`auth::allows`), streams rows
    (`auth::check_all`) or uses a secret (`ext::usable`) asks it. Work no door started (tasks, the
    leader's own) runs as the node. A door that can't tell who it is refuses (no principal is never
-   "everything"). `harness.py users`.
+   "everything"). Every stream that goes on (the commit feed, `/watch`, `/live`, Flight's follow) ends
+   through `rights::follow_until`: asked again as each commit that moves the lake's rights is applied,
+   on every node, and at its credential's end; none polls. `harness.py users`.
 177. **A password is kept as SCRAM's verifier, a token as its hash, a secret sealed by a key the master
    key wraps** (`users.rs`, `ext.rs`): the catalog gives none of them away, and nothing is written in
    the clear. `harness.py users`, `harness.py secrets`.
