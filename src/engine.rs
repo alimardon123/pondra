@@ -146,7 +146,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         for p in [crate::diff::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass()] {
             trees.add(p);
         }
-        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: functions });
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
+        crate::node_metrics::register(r); // (the node's metrics, which /metrics and pondra.metrics walk)
         // (other databases' types and functions, refused by name where they are read: `friendly::spell`, `dialect_fns::call`)
         for n in crate::friendly::OTHER_TYPES.iter().chain(crate::dialect_fns::OURS) {
             r.section_mut::<crate::refusals::Refusals>().add_name(n);

@@ -27,7 +27,30 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         b.share = Some(crate::budget::share);
         b.reader = Some(|s| Arc::new(crate::bridge::Bridge(s)) as Arc<dyn object_store_df::ObjectStore>);
         r.section_mut::<crate::calls::Dials>().native = Some(crate::dial::native); // (HTTP between nodes, or a page's)
+        let metrics = r.section_mut::<crate::node_metrics::Entries>();
+        metrics.add(&TURNS);
+        metrics.add(&TURNS_MOST);
     },
+};
+
+/// Each bucket's and branch base's turns (`budget::turns`): the process's, as the budget is.
+fn turns(most: bool) -> Vec<crate::node_metrics::Sample> {
+    let at = |b: &String, l: &String| vec![("bucket", b.clone()), ("lake", l.clone())];
+    crate::budget::turns().iter().map(|(b, l, n, m)| (at(b, l), (if most { *m } else { *n }) as f64)).collect()
+}
+
+static TURNS: crate::node_metrics::Metric = crate::node_metrics::Metric {
+    name: "bucket_turns",
+    kind: crate::node_metrics::Kind::Gauge,
+    help: "requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter)",
+    read: |_| turns(false),
+};
+
+static TURNS_MOST: crate::node_metrics::Metric = crate::node_metrics::Metric {
+    name: "bucket_turns_most",
+    kind: crate::node_metrics::Kind::Gauge,
+    help: "the most requests it had at once there so far",
+    read: |_| turns(true),
 };
 
 /// A lake's whole bucket: with a secret's settings when its reach names one, else as the environment says (`AWS_*`, with

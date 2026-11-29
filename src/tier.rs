@@ -834,7 +834,7 @@ async fn caught_up(lake: &Lake, table: &str, after: u64, upto: u64, rows: u64) -
     Ok(())
 }
 
-/// What a tiering round needs of one table (`App::tier_all`), and its sizes, which `/metrics` adds up (`metrics::render`),
+/// What a tiering round needs of one table (`App::tier_all`), and its sizes, which `/metrics` adds up (`prometheus::render`),
 /// kept from round to round.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Brief {
@@ -887,7 +887,7 @@ impl Brief {
     }
 }
 
-/// The `/metrics` lines of the tables' files (inline, sealed), rows, bytes and entry bytes (`metrics::render`): the lake's
+/// The `/metrics` lines of the tables' files (inline, sealed), rows, bytes and entry bytes (`prometheus::render`): the lake's
 /// totals (`GET /metrics`), or a line for each table (`per_table`: `GET /metrics/tables`).
 pub fn metric_lines(tables: &Tables, per_table: bool) -> [Vec<(String, f64)>; 4] {
     const LINES: [(usize, &str, fn(&Brief) -> u64); 5] =

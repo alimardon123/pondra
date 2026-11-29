@@ -354,7 +354,7 @@ impl App {
         }
     }
 
-    /// The count of the lake's tables and their lines of `/metrics` (`metrics::render`, `tier::metric_lines`), from what
+    /// The count of the lake's tables and their lines of `/metrics` (`prometheus::render`, `tier::metric_lines`), from what
     /// this node knows of each, brought up to date first (`tier::refresh`): a scrape reads what changed since the last.
     pub async fn table_lines(&self, per_table: bool) -> anyhow::Result<(usize, [Vec<(String, f64)>; 4])> {
         crate::tier::refresh(&self.lake, &self.tables).await?;
