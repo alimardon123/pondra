@@ -191,6 +191,50 @@ token is needed to read `/metrics`. [Deploy](/pondra/guides/deploy/) shows a Pro
 The same metrics are rows of [`pondra.metrics`](/pondra/sql/system-tables/#metrics), for a client or a form that
 reads by SQL.
 
+Every metric a node says in every form, as `pondra.metrics` lists them (a served node adds its role, the
+cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
+
+{/* metrics */}
+| Metric | Kind | What it counts |
+|---|---|---|
+| `pondra_ai_requests_total` | counter | requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again |
+| `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints) that failed; a rising count is a stall to look at |
+| `pondra_bucket_turns` | gauge | requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter) |
+| `pondra_bucket_turns_most` | gauge | the most requests it had at once there so far |
+| `pondra_cache_bytes` | gauge | what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index |
+| `pondra_catalog_records_total` | counter | catalog records this node read and wrote |
+| `pondra_files_planned_from_footers_total` | counter | table files a plan read the footer of: ones written before their catalog entries kept their columns' sizes (others are planned from their entries) |
+| `pondra_files_scanned_total` | counter | Parquet files queries read |
+| `pondra_files_skipped_total` | counter | Parquet files queries skipped by min/max, unopened |
+| `pondra_hot_batches_skipped_total` | counter | batches of hot columns scans skipped by their ranges |
+| `pondra_hot_bytes` | gauge | decoded columns kept in memory (hot.rs) |
+| `pondra_hot_limit_bytes` | gauge | the most the hot columns may hold (PONDRA_HOT_GB) |
+| `pondra_hot_loading_files` | gauge | files whose columns are being decoded into memory, or wait to be |
+| `pondra_memory_limit_bytes` | gauge | query memory limit (spills beyond it) |
+| `pondra_memory_reserved_bytes` | gauge | query memory in use |
+| `pondra_object_requests_total` | counter | requests this node made of its bucket, past the SSD tier: writes (a multipart upload's start, parts and end each one), lists, deletes and reads, as a bucket bills and rate-limits them |
+| `pondra_queries_running` | gauge | SQL queries running here now, each on one of PONDRA_QUERIES' turns |
+| `pondra_queries_stopped_for_memory_total` | counter | queries stopped (answered 53200) because the node was nearly out of memory (PONDRA_MEMORY_MAX_GB); a first try stopped and run again frugally is not counted, one that can't be run again is |
+| `pondra_queries_total` | counter | SQL queries run here |
+| `pondra_queries_waiting` | gauge | SQL queries waiting here for a turn |
+| `pondra_query_errors_total` | counter | SQL queries that failed |
+| `pondra_query_seconds_total` | counter | time spent in SQL queries |
+| `pondra_ranged_queries_total` | counter | queries run across the cluster from here with their tables sliced by a key's ranges |
+| `pondra_readings_past_a_day_total` | counter | statements still reading a day after they began, whose files expiry no longer keeps: a session kept by mistake, or a query a day long |
+| `pondra_resident_bytes` | gauge | resident memory of the process |
+| `pondra_rows_in_total` | counter | rows taken into the log here |
+| `pondra_shuffle_disk_bytes` | gauge | shuffle buckets on this node's disk now |
+| `pondra_shuffle_received_bytes_total` | counter | shuffle bytes this node's steps read |
+| `pondra_shuffle_skew` | gauge | worst bucket vs the average one in a shuffle here (1 = even) |
+| `pondra_shuffle_spilled_bytes_total` | counter | shuffle rows written to this node's disk |
+| `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |
+| `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
+| `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
+| `pondra_spread_queries_total` | counter | queries run across the cluster from here |
+| `pondra_visible_segment` | gauge | newest log segment readable here |
+| `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |
+{/* /metrics */}
+
 ## The state of a node: GET /stats
 
 `GET /stats` needs no token, so a load balancer can poll it. It answers as JSON:
