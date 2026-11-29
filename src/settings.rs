@@ -244,6 +244,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_KAFKA_GROUP_DAYS", Days, Is("7")),
     test("PONDRA_KEEP_AT_ONCE", Int, No),
     test("PONDRA_KEEP_PARQUET", Text, No),
+    node("PONDRA_KEYED_PAST", Bool, No),
     node("PONDRA_KMS_COMMAND", Text, No),
     test("PONDRA_LATE_ROWS", Text, No),
     node("PONDRA_LANGUAGE", Text, No),
