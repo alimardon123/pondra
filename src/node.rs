@@ -1010,6 +1010,43 @@ mod tests {
         .await
     }
 
+    /// 11-29 audit H1 (#904): AT before a CREATE OR REPLACE reads the table it replaced, another object, as UNDROP takes it
+    /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
+    /// naming the replace; one who may read every table reads it; the new table reads as before.
+    #[tokio::test]
+    async fn a_replaced_tables_past_is_read_only_by_one_who_may_undrop_it() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); }
+            };
+            run("CREATE TABLE pay (id BIGINT, salary BIGINT)").await;
+            run("INSERT INTO pay VALUES (1, 100)").await;
+            let b = app.query("SELECT max(_version) FROM pay", Some("0"), &node.scope).await.unwrap();
+            let v = b[0].column(0).as_primitive::<Int64Type>().value(0);
+            run("CREATE OR REPLACE TABLE pay AS SELECT id FROM pay").await;
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("pay".into()), columns: vec![], rows: None }])));
+            let past = format!("SELECT * FROM pay AT (VERSION => {v})");
+            let read = |scope: &crate::rights::Scope| {
+                let (app, past, scope) = (&app, past.clone(), scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &past, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let e = read(&ann).await.expect_err("the table replaced is another one");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            assert!(format!("{e:#}").contains("CREATE OR REPLACE"), "{e:#}");
+            let b = read(&node.scope).await.unwrap();
+            assert_eq!((b[0].num_columns(), b[0].column(1).as_primitive::<Int64Type>().value(0)), (2, 100), "one who may read every table reads the old one");
+            let b = app.query("SELECT * FROM pay", Some("0"), &ann).await.unwrap();
+            assert_eq!(b[0].num_columns(), 1, "the new table, as granted");
+        })
+        .await
+    }
+
     /// A table's files are planned from their catalog entries (step 5 piece 14b): no footer is read to plan a query over
     /// them, and an aggregate their exact ranges answer reads no file at all. Here the files are gone from the store
     /// after tiering: a plan of a filter still comes, and `min` and `max` of an integer column still answer. (A file
