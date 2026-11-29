@@ -1121,31 +1121,39 @@ tokio::task_local! {
     pub static PIECES: Arc<Pieces>;
 }
 
-/// A request's way to hand its door an answer in pieces (`statement::sql`).
+/// A request's way to hand its door an answer as its plan makes it (`statement::sql`, Flight's `answered`): the door
+/// gets an `answer::Answer` whose parts the statement's own future fills, as it runs on aside in all its scopes. The
+/// rows come as they are made; the `End` only once the whole statement has ended (`end`): its transaction, its audit
+/// line and its MAX_ROWS note are all done before a client is told its answer is whole.
 pub struct Pieces {
     /// Some(format) while a query may send its answer this way (`arm`).
     armed: std::sync::Mutex<Option<Option<String>>>,
     /// The door's end, taken by the one answer handed over.
-    hand: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Handed>>>,
+    hand: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<crate::answer::Answer>>>,
+    /// The handed answer's parts once its rows are all sent: its `End`, or its error, goes in when the statement ends.
+    feed: std::sync::Mutex<Option<Feed>>,
     /// The rows sent, once an answer was handed over: 0 at once, then the count at its end.
     sent: tokio::sync::watch::Sender<Option<u64>>,
 }
 
-impl Pieces {
-    pub fn new(hand: tokio::sync::oneshot::Sender<Handed>) -> Arc<Pieces> {
-        Arc::new(Pieces { armed: Default::default(), hand: std::sync::Mutex::new(Some(hand)), sent: tokio::sync::watch::channel(None).0 })
-    }
-}
+/// The sending end of a handed answer's parts.
+type Feed = tokio::sync::mpsc::Sender<Result<crate::answer::Part>>;
 
-/// An answer handed to its door: its first piece's bytes, the rest as they are written, and whether its last
-/// was written (a channel that closes before it is an answer cut short: the body must fail then, never end as
-/// if whole). `stop`: the statement's stop flag, for a plan's pieces (`send_rest`), which the body sets when the
-/// client goes before the end (`audit::guarded`); None when the rows were already collected.
-pub struct Handed {
-    pub first: Vec<u8>,
-    pub rest: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>,
-    pub ended: Arc<std::sync::atomic::AtomicBool>,
-    pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+impl Pieces {
+    pub fn new(hand: tokio::sync::oneshot::Sender<crate::answer::Answer>) -> Arc<Pieces> {
+        Arc::new(Pieces { armed: Default::default(), hand: std::sync::Mutex::new(Some(hand)), feed: Default::default(), sent: tokio::sync::watch::channel(None).0 })
+    }
+
+    /// The statement whose answer was handed over has ended, `how` it did: its answer's `End`, or its error, so an answer
+    /// whose statement failed after its rows never looks whole. Nothing when no rows were handed, or they failed already.
+    /// It waits for room in the answer's two parts, so a caller whose door hasn't taken the answer yet gives it aside.
+    pub async fn end(&self, how: Result<(), String>) {
+        let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(feed) = feed {
+            let part = how.map(|()| crate::answer::Part::End(Default::default())).map_err(|e| anyhow::anyhow!(e));
+            let _ = give(&feed, part).await; // (a client gone: nothing to tell)
+        }
+    }
 }
 
 /// Lets the query a request runs send its answer in pieces, until it is dropped (`arm`).
@@ -1271,7 +1279,7 @@ fn gone() -> anyhow::Error { crate::codes::coded("57014", "the client went befor
 /// Whether the request's door can still take an answer in pieces: its one `hand` is not given away yet.
 fn may_hand() -> bool { PIECES.try_with(|p| p.hand.lock().unwrap_or_else(|e| e.into_inner()).is_some()).unwrap_or(false) }
 
-fn take_hand() -> Option<tokio::sync::oneshot::Sender<Handed>> {
+fn take_hand() -> Option<tokio::sync::oneshot::Sender<crate::answer::Answer>> {
     PIECES.try_with(|p| p.hand.lock().unwrap_or_else(|e| e.into_inner()).take()).ok().flatten()
 }
 
@@ -1279,86 +1287,102 @@ fn set_sent(rows: Option<u64>) {
     let _ = PIECES.try_with(|p| p.sent.send_replace(rows));
 }
 
+/// An answer whose parts come from `rx`, two at a time. `stop`: the statement's stop flag, which dropping the answer before
+/// its end sets (`audit::guarded`), so a client that goes stops the plan's search still running.
+fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::Part>>, stop: Option<Arc<std::sync::atomic::AtomicBool>>) -> crate::answer::Answer {
+    let parts = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|part| (part, rx)) });
+    let parts: futures::stream::BoxStream<'static, Result<crate::answer::Part>> = match stop {
+        Some(flag) => Box::pin(crate::audit::guarded(flag, parts)),
+        None => Box::pin(parts),
+    };
+    crate::answer::Answer { schema, parts }
+}
+
 /// Sends an answer in pieces as its plan makes them: the batches so far, then the rest, each written as `format`
-/// writes it (`answer::Encoding`). The first piece is written before the door is handed anything, so a format that
-/// can't write these columns is refused as `render` refuses it. Then the door's body takes each piece as its client
-/// reads it (two at a time), and each batch is counted only while it is written.
+/// writes it (`answer::Encoding`), as `Encoded` parts of the answer the door is handed. The first piece is written before
+/// the door is handed anything, so a format that can't write these columns is refused as `render` refuses it. Then the
+/// door takes each part as its client reads it (two at a time), and each batch is counted only while it is written. The
+/// answer's `End` waits for its statement's end (`Pieces::end`).
 async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, format: Option<&str>) -> Result<Vec<RecordBatch>> {
-    let mut enc = crate::answer::Encoding::new(format);
+    let (mut enc, id) = (crate::answer::Encoding::new(format), crate::answer::format_id(format));
+    let schema = stream.schema();
     let mut prefix: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(out.into_iter().map(|b| enc.lean(b))).into();
-    let (mut rows, mut first) = (0u64, vec![]);
-    if let Some(piece) = prefix.pop_front() {
-        first = enc.step(Some(&piece))?;
-        rows = piece.num_rows() as u64;
-    }
+    let first = match prefix.pop_front() {
+        Some(piece) => Some((enc.step(Some(&piece))?, piece.num_rows() as u64)),
+        None => None,
+    };
     let Some(hand) = take_hand() else { bail!("an answer in pieces has no door") };
     let (tx, rx) = tokio::sync::mpsc::channel(2);
-    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = crate::audit::stop(); // (this runs inside the statement: its flag is here, and the door's body outlives this)
-    if hand.send(Handed { first, rest: rx, ended: ended.clone(), stop }).is_err() {
+    let stop = crate::audit::stop(); // (this runs inside the statement: its flag is here, and the door's answer outlives this)
+    if hand.send(fed(schema, rx, stop)).is_err() {
         return Err(gone());
     }
     set_sent(Some(0));
-    match pour(&mut enc, &tx, prefix, &mut stream, &mut held, pool).await {
+    let mut rows = 0;
+    let poured = async {
+        if let Some((bytes, n)) = first {
+            give(&tx, Ok(crate::answer::Part::Encoded(id, bytes.into()))).await?;
+            rows = n;
+        }
+        pour(&mut enc, id, &tx, prefix, &mut stream, &mut held, pool).await
+    };
+    match poured.await {
         Ok(more) => {
-            ended.store(true, std::sync::atomic::Ordering::Release); // (set before the channel closes: the body ends whole only then)
-            drop(tx);
             set_sent(Some(rows + more));
+            let _ = PIECES.try_with(|p| *p.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx)); // (its End when the statement ends)
             Ok(vec![])
         }
         Err(e) => {
-            let _ = tx.try_send(Err(std::io::Error::other(format!("{e:#}")))); // (if the channel is full, its close says the answer was cut short)
+            let _ = tx.try_send(Err(anyhow::anyhow!("{e:#}"))); // (if the channel is full, its close says the answer was cut short)
             Err(e)
         }
     }
 }
 
 /// An answer already whole, sent in pieces as `send_rest` sends a plan's (`statement::answer`): its first piece is written
-/// now, the rest on the queries' runtime as its client reads them. `held`'s memory goes when the last piece is written,
-/// or when the client goes (the body that holds the pieces counts the request for a node told to stop: `server::pieces`).
-pub fn hand_out(batches: Vec<RecordBatch>, format: Option<&str>, held: Option<MemoryReservation>, node: &crate::node_state::NodeState) -> Result<Handed> {
-    let mut enc = crate::answer::Encoding::new(format);
+/// now, the rest on the queries' runtime as its client reads them, then its `End` (its statement has ended by the time its
+/// door reads it). `held`'s memory goes when the last piece is written, or when the client goes (the door that holds the
+/// answer counts the request for a node told to stop: `server::pieces`).
+pub fn hand_out(batches: Vec<RecordBatch>, format: Option<&str>, held: Option<MemoryReservation>, node: &crate::node_state::NodeState) -> Result<crate::answer::Answer> {
+    let (mut enc, id) = (crate::answer::Encoding::new(format), crate::answer::format_id(format));
+    let schema = batches.first().map_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()), |b| b.schema());
     let mut parts: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(batches.into_iter().map(|b| enc.lean(b))).into();
-    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(2);
-    let Some(piece) = parts.pop_front() else {
-        // (no rows: the answer is its end, and nothing is left to write)
-        let first = enc.step(None)?;
-        ended.store(true, std::sync::atomic::Ordering::Release);
-        return Ok(Handed { first, rest: rx, ended, stop: None });
-    };
-    let first = enc.step(Some(&piece))?;
-    let done = ended.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let piece = parts.pop_front();
+    let first = enc.step(piece.as_ref())?;
+    let _ = tx.try_send(Ok(crate::answer::Part::Encoded(id, first.into()))); // (a channel of two, empty)
+    if piece.is_none() {
+        let _ = tx.try_send(Ok(crate::answer::Part::End(Default::default()))); // (no rows: the first step was the end)
+        return Ok(fed(schema, rx, None));
+    }
     node.tasks.aside(crate::auth::caller(), async move {
         let _held = held;
-        let written = match write_all(&mut enc, &tx, parts).await {
-            Ok(_) => step_to(&mut enc, &tx, None).await,
-            Err(e) => Err(e),
+        let written = async {
+            write_all(&mut enc, id, &tx, parts).await?;
+            step_to(&mut enc, id, &tx, None).await?;
+            give(&tx, Ok(crate::answer::Part::End(Default::default()))).await
         };
-        match written {
-            Ok(()) => done.store(true, std::sync::atomic::Ordering::Release), // (the end is written: the body may end)
-            Err(e) => {
-                let _ = tx.try_send(Err(std::io::Error::other(format!("{e:#}")))); // (if the channel is full, its close says the answer was cut short)
-            }
+        if let Err(e) = written.await {
+            let _ = tx.try_send(Err(e)); // (if the channel is full, its close says the answer was cut short)
         }
     });
-    Ok(Handed { first, rest: rx, ended, stop: None }) // (the rows are collected: no search runs after this)
+    Ok(fed(schema, rx, None)) // (the rows are collected: no search runs after this)
 }
 
-/// Writes each piece to the body (`step_to`), and returns the rows written.
-async fn write_all(enc: &mut crate::answer::Encoding, tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>, pieces: impl IntoIterator<Item = RecordBatch>) -> Result<u64> {
+/// Writes each piece to the door (`step_to`), and returns the rows written.
+async fn write_all(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx: &Feed, pieces: impl IntoIterator<Item = RecordBatch>) -> Result<u64> {
     let mut rows = 0u64;
     for piece in pieces {
         rows += piece.num_rows() as u64;
-        step_to(enc, tx, Some(&piece)).await?;
+        step_to(enc, id, tx, Some(&piece)).await?;
     }
     Ok(rows)
 }
 
 /// The pieces after the first: the prefix's, then each batch of the stream's, counted while it is written; then the
 /// end. Returns the rows written.
-async fn pour(enc: &mut crate::answer::Encoding, tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>, prefix: std::collections::VecDeque<RecordBatch>, stream: &mut datafusion::physical_plan::SendableRecordBatchStream, held: &mut MemoryReservation, pool: &Arc<dyn MemoryPool>) -> Result<u64> {
-    let mut rows = write_all(enc, tx, prefix).await?;
+async fn pour(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx: &Feed, prefix: std::collections::VecDeque<RecordBatch>, stream: &mut datafusion::physical_plan::SendableRecordBatchStream, held: &mut MemoryReservation, pool: &Arc<dyn MemoryPool>) -> Result<u64> {
+    let mut rows = write_all(enc, id, tx, prefix).await?;
     held.free(); // (the prefix's batches are written: their memory goes)
     loop {
         let next = tokio::select! {
@@ -1387,26 +1411,26 @@ async fn pour(enc: &mut crate::answer::Encoding, tx: &tokio::sync::mpsc::Sender<
         held.try_grow(size).map_err(|_| too_big(pool))?;
         for piece in crate::answer::pieces(ready) {
             rows += piece.num_rows() as u64;
-            step_to(enc, tx, Some(&piece)).await?;
+            step_to(enc, id, tx, Some(&piece)).await?;
         }
         held.shrink(size);
         if ended {
             break;
         }
     }
-    step_to(enc, tx, None).await?; // (the end)
+    step_to(enc, id, tx, None).await?; // (the format's end: the answer's `End` waits for its statement's)
     Ok(rows)
 }
 
-/// Writes one step of the answer (a piece, or None: what closes it) to the body.
-async fn step_to(enc: &mut crate::answer::Encoding, tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>, piece: Option<&RecordBatch>) -> Result<()> {
+/// Writes one step of the answer (a piece, or None: what closes its format) to the door, as an `Encoded` part.
+async fn step_to(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx: &Feed, piece: Option<&RecordBatch>) -> Result<()> {
     let bytes = enc.step(piece)?;
-    give(tx, Ok(bytes::Bytes::from(bytes))).await
+    give(tx, Ok(crate::answer::Part::Encoded(id, bytes::Bytes::from(bytes)))).await
 }
 
-/// Gives the body one piece, or says why it can't: its client went, or took no piece for a minute (a client that
+/// Gives the door one part, or says why it can't: its client went, or took no part for a minute (a client that
 /// stops reading would hold the query's turn and its memory for ever).
-async fn give(tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>, piece: std::io::Result<bytes::Bytes>) -> Result<()> {
+async fn give(tx: &Feed, piece: Result<crate::answer::Part>) -> Result<()> {
     match tokio::time::timeout(std::time::Duration::from_secs(60), tx.send(piece)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(gone()),
@@ -2170,6 +2194,50 @@ impl Lake {
 
 #[cfg(test)]
 mod tests {
+
+    /// `sql`'s answer as a door is handed it (`Pieces`, `arm`, `collect_or_send`): its statement, running, and the answer.
+    async fn handed(text: &str) -> anyhow::Result<(std::sync::Arc<super::Pieces>, tokio::task::JoinHandle<anyhow::Result<usize>>, crate::answer::Answer)> {
+        use super::*; // (its `sql` would hide a parameter of that name)
+        let ctx = datafusion::prelude::SessionContext::new();
+        let plan = ctx.sql(text).await?.create_physical_plan().await?;
+        let (task, (hand, answer)) = (ctx.task_ctx(), tokio::sync::oneshot::channel());
+        let pieces = Pieces::new(hand);
+        let statement = PIECES.scope(pieces.clone(), async move {
+            let _armed = arm(Some("ndjson"));
+            collect_or_send(plan, task).await.map(|kept| kept.len())
+        });
+        let running = tokio::spawn(statement);
+        Ok((pieces, running, answer.await?))
+    }
+
+    /// An answer handed to its door in pieces gives its rows as its plan makes them, and its `End` only once its statement
+    /// has ended (`Pieces::end`): one whose statement fails after its rows is an error at its door, never whole, and one its
+    /// door drops stops its plan (57014).
+    #[tokio::test]
+    async fn a_handed_answer_is_whole_only_once_its_statement_ends() -> anyhow::Result<()> {
+        use futures::StreamExt;
+        let sql = "SELECT v FROM generate_series(1, 3000000) AS g(v)"; // (24 MB of Arrow: past `stream_bytes`)
+        let lines = |b: &[u8]| b.iter().filter(|c| **c == b'\n').count();
+        for ends_well in [true, false] {
+            let (pieces, running, answer) = handed(sql).await?;
+            let read = tokio::spawn(futures::TryStreamExt::try_fold(answer.encoded(), 0, move |n, piece| async move { anyhow::Ok(n + lines(&piece)) }));
+            assert_eq!(running.await??, 0, "its rows went to the door, none kept");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(!read.is_finished(), "rows all sent, the statement's end not yet: the door waits for its End");
+            pieces.end(if ends_well { Ok(()) } else { Err("XX000: failed after its rows".into()) }).await;
+            match (ends_well, read.await?) {
+                (true, Ok(n)) => assert_eq!(n, 3_000_000),
+                (false, Err(e)) => assert!(e.to_string().contains("failed after its rows"), "{e:#}"),
+                (_, other) => panic!("ends well {ends_well}: {other:?}"),
+            }
+        }
+        let (_, running, mut answer) = handed(sql).await?;
+        assert!(matches!(answer.parts.next().await, Some(Ok(crate::answer::Part::Encoded(..)))));
+        drop(answer);
+        let stopped = running.await?.expect_err("a dropped answer stops its plan");
+        assert_eq!(crate::codes::of(&stopped), "57014", "{stopped:#}");
+        Ok(())
+    }
 
     /// A capped plan (`MAX_ROWS`) gives one row more than its cap, so its answer is known to be cut; a cap past its rows
     /// gives them all, and a statement's plan takes none.

@@ -477,11 +477,20 @@ async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, ses
     }
 }
 
-/// What a statement's work hands its Flight stream: its whole answer, or the pieces its plan made (`query::Handed`), with the
-/// count its body holds until the last piece is read (`Drain::carried`).
+/// What a statement's work hands its Flight stream: its whole answer, or the answer its plan hands over in pieces
+/// (`query::Pieces`), with the count its body holds until the last piece is read (`Drain::carried`).
 enum Sent {
     Whole(Flown, crate::node_state::Busy),
-    Pieces(crate::query::Handed, crate::node_state::Busy),
+    Pieces(crate::answer::Answer, crate::node_state::Busy),
+}
+
+/// How a statement whose answer was handed over ended, for its answer's `End` (`query::Pieces::end`).
+fn ended<T>(out: Result<Result<T, Status>, String>) -> Result<(), String> {
+    match out {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(status)) => Err(status.message().to_string()),
+        Err(panicked) => Err(panicked),
+    }
 }
 
 /// A statement's answer as Flight data. Its work (`f`, which runs in `query::PIECES`, so a query may hand its answer to the
@@ -500,16 +509,25 @@ where
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
         // over, the rest runs aside: then those two go on it, and only then, as an HTTP request's do)
         let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
-        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(crate::query::Pieces::new(hand), f)));
+        let pieces = crate::query::Pieces::new(hand);
+        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(pieces.clone(), f)));
         tokio::select! {
             biased;
             done = &mut go => match handed.try_recv() {
-                Ok(h) => Ok(Sent::Pieces(h, held.drain.carried())), // (handed as the statement ended: its rows still come in pieces)
+                Ok(h) => {
+                    // (handed as the statement ended: its rows still come in pieces, then its End, which waits aside for room
+                    // in the answer's two parts: the client reads none until this returns)
+                    let how = ended(Ok(done));
+                    held.tasks.aside(crate::auth::caller(), async move { pieces.end(how).await });
+                    Ok(Sent::Pieces(h, held.drain.carried()))
+                }
                 Err(_) => done.map(|flown| Sent::Whole(flown, held.drain.carried())), // (its messages are written as the client reads them, as the pieces' are)
             },
             Ok(h) = &mut handed => {
-                // (the rest of the statement runs on the queries' runtime while the client reads its pieces, as the request that asked)
-                held.tasks.aside(crate::auth::caller(), crate::panics::work(&held, true, in_session(session, go)));
+                // (the rest of the statement runs on the queries' runtime while the client reads its pieces, as the request that
+                // asked; the answer's End goes once it has ended: `Pieces::end`)
+                let rest = crate::panics::work(&held, true, in_session(session, go));
+                held.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await)).await });
                 Ok(Sent::Pieces(h, held.drain.carried()))
             }
         }
@@ -582,30 +600,19 @@ fn sent_as_kept(w: Worded, bytes: Bytes, busy: crate::node_state::Busy) -> Out<F
     held(messages(bytes).map_or_else(|e| vec![Err(w.status(e))], |data| data.into_iter().map(Ok).collect()), busy)
 }
 
-/// A statement's answer in pieces, as its plan made them (`query::Handed`): the first piece's messages, then each piece as the
-/// door's body takes it. `busy` is held until the stream ends. A piece that fails, or a channel that closes before the answer's
-/// end, ends the stream with its status: a cut answer is never taken for a whole one.
-fn piece_stream(w: Worded, h: crate::query::Handed, busy: crate::node_state::Busy) -> Out<FlightData> {
-    let crate::query::Handed { first, rest, ended, stop } = h;
-    let pieces = futures::stream::try_unfold((Some(first), rest, ended, busy), move |(first, mut rest, ended, busy)| async move {
-        let bytes = match first {
-            Some(first) => Bytes::from(first),
-            None => match rest.recv().await {
-                Some(Ok(piece)) => piece,
-                Some(Err(e)) => return Err(w.status(anyhow::anyhow!("{e}"))),
-                None if ended.load(std::sync::atomic::Ordering::Acquire) => return Ok(None),
-                None => return Err(refused("XX000", "the answer stopped before its end")),
-            },
-        };
-        let data = messages(bytes).map_err(w.err())?;
-        Ok(Some((data, (None, rest, ended, busy))))
+/// A statement's answer in pieces, as its plan made them (`query::Pieces`): each piece's messages as the client takes them.
+/// `busy` is held until the stream ends. A piece that fails, or an answer that stops before its `End`, ends the stream with
+/// its status: a cut answer is never taken for a whole one. A client that goes mid-answer drops it, which stops the plan's
+/// search still running.
+fn piece_stream(w: Worded, answer: crate::answer::Answer, busy: crate::node_state::Busy) -> Out<FlightData> {
+    let pieces = futures::stream::try_unfold((answer.encoded(), busy), move |(mut bytes, busy)| async move {
+        match bytes.next().await {
+            Some(Ok(piece)) => Ok(Some((messages(piece).map_err(w.err())?, (bytes, busy)))),
+            Some(Err(e)) => Err(w.status(e)),
+            None => Ok(None),
+        }
     });
-    let pieces = pieces.map_ok(|data| futures::stream::iter(data.into_iter().map(Ok))).try_flatten();
-    // (a client that goes mid-answer stops the plan's search still running: the statement's flag, if it has one)
-    match stop {
-        Some(flag) => Box::pin(crate::audit::guarded(flag, pieces)),
-        None => Box::pin(pieces),
-    }
+    Box::pin(pieces.map_ok(|data| futures::stream::iter(data.into_iter().map(Ok))).try_flatten())
 }
 
 /// A script's or CALL's answer, run when its flight was asked for, until its ticket reads it (`KEPT_FOR`), with the query

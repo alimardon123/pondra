@@ -262,25 +262,17 @@ fn lake_principal() -> crate::auth::Principal {
     crate::auth::Principal::token(crate::auth::Role::Admin).at("page", None)
 }
 
-/// An answer `statement::sql` handed in pieces (`Rendered::Pieces`), as one body: its first piece, then each piece the rest
-/// sends, in order. A piece that fails, or a channel that closes before the answer's end, fails the answer.
-async fn collected(mut h: crate::query::Handed, content: &'static str) -> Answer {
-    let mut body = std::mem::take(&mut h.first);
-    let mut cut = false;
-    loop {
-        match h.rest.recv().await {
-            Some(Ok(piece)) => body.extend_from_slice(&piece),
-            Some(Err(_)) => {
-                cut = true;
-                break;
-            }
-            None => break,
-        }
+/// An answer `statement::sql` handed in pieces (`Rendered::Pieces`), as one body: its bytes in order (`Answer::encoded`).
+/// One that fails, or stops before its `End`, fails the answer.
+async fn collected(answer: crate::answer::Answer, content: &'static str) -> Answer {
+    let body = futures::TryStreamExt::try_fold(answer.encoded(), Vec::new(), |mut body, piece| async move {
+        body.extend_from_slice(&piece);
+        Ok(body)
+    });
+    match body.await {
+        Ok(body) => Answer::ok(content, body),
+        Err(e) => failed(e),
     }
-    if cut || !h.ended.load(std::sync::atomic::Ordering::Acquire) {
-        return failed(anyhow::anyhow!("the answer stopped before its end"));
-    }
-    Answer::ok(content, body)
 }
 
 /// The kinds of kept file `import_kept` imports after the types: a table, or a view.
