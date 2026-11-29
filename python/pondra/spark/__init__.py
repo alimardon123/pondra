@@ -11,6 +11,7 @@ doubles, columns are named as PySpark names them (`sum(amount)`, `count(1)`). Wh
 raises `NotImplementedError` with the way round it (usually `spark.sql`), never a different answer:
 RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
 """
+import inspect
 import itertools
 import math
 import re
@@ -18,7 +19,7 @@ import sys
 
 from .. import client as _client
 from ..frame import Frame, _literal, _quote, _cast_sql, sql_expr, trailing_order
-from . import errors
+from . import errors, types
 
 _ids = itertools.count(1)
 _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
@@ -31,6 +32,20 @@ def _type(t):
     """A PySpark type (`"int"`, `IntegerType()`, `"decimal(10,2)"`) as SQL's."""
     t = t.simpleString() if hasattr(t, "simpleString") else str(t)
     return TYPES.get(t.lower(), t.upper())
+
+
+_LIST_ITEMS = {"int": "Int32", "integer": "Int32", "bigint": "Int64", "long": "Int64", "double": "Float64", "string": "Utf8",
+               "boolean": "Boolean", "bool": "Boolean"}  # (an element type's Arrow name, for a list's cast)
+
+
+def _typed(x, t):
+    """`x` as the schema's type `t`: a list of a simple element type as the node's list (arrow_cast), else a CAST."""
+    s = (t.simpleString() if hasattr(t, "simpleString") else str(t)).lower()
+    if m := re.fullmatch(r"array<(\w+)>", s):
+        if m.group(1) not in _LIST_ITEMS:
+            raise NotImplementedError(f"a list of {m.group(1)} in a schema: pondra.spark types lists of int, bigint, double, string and boolean")
+        return f"arrow_cast({x}, {_literal('List(' + _LIST_ITEMS[m.group(1)] + ')')})"
+    return _cast_sql(x, _type(t))
 
 
 def _ticked(name):
@@ -132,8 +147,15 @@ class Column:
         o = o if isinstance(o, Column) else _lit(o)
         return Column(f"(CAST({o.sql} AS DOUBLE) / {self.sql})", f"({o._name} / {self._name})")
 
-    def alias(self, name):
-        return Column(self.sql, name)
+    def alias(self, *names, **options):
+        if len(names) != 1:  # (several names are a generator's: inline, stack, with a column each)
+            raise NotImplementedError("alias(a, b): several names are for a generator (inline, stack); name one column, or write the SQL (F.expr or spark.sql)")
+        if options:
+            raise NotImplementedError(f"alias({', '.join(options)}=…): pondra keeps no column metadata; an alias keeps only the name")
+        return Column(self.sql, names[0])
+
+    def outer(self):
+        raise NotImplementedError("Column.outer(): a correlated subquery isn't here; write it as a join, or in spark.sql")
 
     def name(self, alias):  # (PySpark: `col.name("x")` is `col.alias("x")`)
         return self.alias(alias)
@@ -427,11 +449,12 @@ class SparkSession:
                     rows, names = [(r,) for r in rows], names or ["value"]
                 cols = names or [f"_{i + 1}" for i in range(len(rows[0]))]
                 rows = [dict(zip(cols, r)) for r in rows]
+            rows = _as_text(rows)
             import pyarrow as pa
             data = pa.Table.from_pylist(rows) if rows else pa.table({n: [] for n in names})
         df = DataFrame(self, self.con.from_arrow(data))
         if types:
-            df = df.select(*[Column(_cast_sql(_quote(n), _type(t)), n) for n, t in zip(names, types)])
+            df = df.select(*[Column(_typed(_quote(n), t), n) for n, t in zip(names, types)])
         elif names and not isinstance(schema, str):
             df = df.toDF(*names)
         return df
@@ -486,7 +509,10 @@ class UserDefinedFunction:
         if self._made is con:
             return
         from ..client import _module_of
-        body = _module_of(self.func, lambda_name=self.__name__)
+        try:
+            body = _module_of(self.func, lambda_name=self.__name__)
+        except OSError as e:  # (a function written in exec, or a shell, has no source to ship)
+            raise NotImplementedError(f"udf {self.__name__}: its source isn't in a file, so the nodes can't run it; define it in a module") from e
         entry = self.func.__name__ if self.func.__name__ != "<lambda>" else self.__name__
         if self.pandas:
             body += f"\n\ndef __pandas_entry(*cols):\n    import pyarrow as pa\n    return pa.Array.from_pandas({entry}(*[c.to_pandas() for c in cols]))\n"
@@ -496,15 +522,42 @@ class UserDefinedFunction:
         con.create_function(self.__name__, body, params=params, returns=_type(self.returnType), entry=entry, vectorized=self.pandas)
         self._made = con
 
-    def __call__(self, *cols):
+    def __call__(self, *cols, **named):
         self._make(SparkSession._active.con if SparkSession._active else _client.current())
         cs = [c if isinstance(c, Column) else _col(c) for c in cols]
-        return Column(f"{self.__name__}({', '.join(c.sql for c in cs)})", f"{self.__name__}({', '.join(c._name for c in cs)})")
+        if not named:
+            return Column(f"{self.__name__}({', '.join(c.sql for c in cs)})", f"{self.__name__}({', '.join(c._name for c in cs)})")
+        # a call with names: each argument goes to its parameter's place, and is shown as PySpark shows it (`b => …`)
+        params = list(inspect.signature(self.func).parameters)
+        slots, shown = dict(zip(params, cs)), [c._name for c in cs]
+        for k, v in named.items():
+            if k not in params:
+                raise TypeError(f"{self.__name__}() got an unexpected keyword argument '{k}'")
+            slots[k] = v if isinstance(v, Column) else _col(v)
+            shown.append(f"{k} => {slots[k]._name}")
+        for p in params:
+            if p not in slots:
+                raise TypeError(f"{self.__name__}() is missing the argument '{p}'")
+        return Column(f"{self.__name__}({', '.join(slots[p].sql for p in params)})", f"{self.__name__}({', '.join(shown)})")
 
 
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
     return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+
+
+def _as_text(rows):
+    """Rows (dicts) whose column holds more than one Python type (1 and "apple") with that column as text:
+    PySpark infers a string for such a column, where Arrow would refuse the mix."""
+    kinds = {}
+    for r in rows:
+        for k, v in r.items():
+            if v is not None:
+                kinds.setdefault(k, set()).add(type(v))
+    mixed = {k for k, t in kinds.items() if len(t) > 1}
+    if not mixed:
+        return rows
+    return [{k: str(v) if k in mixed and v is not None else v for k, v in r.items()} for r in rows]
 
 
 def _schema(schema):
@@ -535,6 +588,9 @@ class _Catalog:
 
     def dropTempView(self, name):
         return self.spark.con._temp.pop(name.lower(), None) is not None
+
+    def dropGlobalTempView(self, name):
+        raise NotImplementedError("dropGlobalTempView: pondra.spark has no global views (global_temp); use dropTempView")
 
 
 class _Reader:
@@ -694,6 +750,14 @@ _METHODS = frozenset(
     withColumn withColumnRenamed withColumns withColumnsRenamed withMetadata withWatermark write writeStream
     writeTo
     """.split())
+
+
+class Observation:
+    """PySpark's Observation: the metrics an action gathers (`df.observe`). Not here: compute the
+    aggregates as a query of their own (`df.agg(…)`)."""
+
+    def __init__(self, name=None):
+        raise NotImplementedError("Observation: metrics gathered during an action; compute them with a separate df.agg(...)")
 
 
 class DataFrame:
@@ -1009,6 +1073,12 @@ class DataFrame:
 
     registerTempTable = createOrReplaceTempView
 
+    def createOrReplaceGlobalTempView(self, name):
+        raise NotImplementedError("createOrReplaceGlobalTempView: pondra.spark has no global views (global_temp); use createOrReplaceTempView, or a table")
+
+    def createGlobalTempView(self, name):
+        raise NotImplementedError("createGlobalTempView: pondra.spark has no global views (global_temp); use createTempView, or a table")
+
     def cache(self):
         return self  # (the lake and its nodes' SSD tier already keep what is read)
 
@@ -1300,34 +1370,6 @@ class _MergeBuilder:
 
 def _when(c):
     return f" AND {_as_sql(c)}" if c is not None else ""
-
-
-class types:
-    """`pyspark.sql.types`, enough for schemas and casts."""
-
-    class _T:
-        def __init__(self, *args):
-            self.args = args
-
-        def simpleString(self):
-            name = type(self).__name__[:-4].lower()
-            return {"integer": "int", "long": "bigint", "short": "smallint"}.get(name, name) + (f"({','.join(map(str, self.args))})" if self.args else "")
-
-    class StructField:
-        def __init__(self, name, dataType, nullable=True):
-            self.name, self.dataType, self.nullable = name, dataType, nullable
-
-    class StructType:
-        def __init__(self, fields=None):
-            self.fields = list(fields or [])
-
-        def add(self, name, dataType, nullable=True):
-            self.fields.append(types.StructField(name, dataType, nullable))
-            return self
-
-
-for _n in ("String", "Integer", "Long", "Short", "Byte", "Double", "Float", "Boolean", "Date", "Timestamp", "Decimal", "Binary"):
-    setattr(types, f"{_n}Type", type(f"{_n}Type", (types._T,), {}))
 
 
 # Every method of these raises a node's errors as pondra.spark.errors names them (AnalysisException, …).
