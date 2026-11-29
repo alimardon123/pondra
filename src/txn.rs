@@ -611,7 +611,7 @@ pub fn reads_only(lake: &Lake) -> bool {
 
 /// The session's default access mode (`default_transaction_read_only`).
 fn default_read_only() -> bool {
-    crate::set::shown("default_transaction_read_only").is_some_and(|v| matches!(v.to_lowercase().as_str(), "on" | "true" | "1"))
+    crate::set::shown("default_transaction_read_only").is_some_and(|v| crate::settings::on(&v) == Some(true)) // (checked as it was set)
 }
 
 // ---------------------------------------------------------------- every statement's gate

@@ -711,24 +711,7 @@ async fn wait_visible(lake: &Lake, upto: u64) -> Result<()> {
 
 /// The session's `lock_timeout` (`SET lock_timeout = '200ms'`): how long a lock may be waited for. None: as long as it takes.
 pub fn lock_wait() -> Option<Duration> {
-    parse_wait(&crate::set::shown("lock_timeout")?)
-}
-
-/// A Postgres time: a number and its unit (`us`, `ms` when none, `s`, `min`, `h`, `d`). Zero is none.
-pub fn parse_wait(v: &str) -> Option<Duration> {
-    let v = v.trim().to_lowercase();
-    let number: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let n: f64 = number.parse().ok()?;
-    let per_ms = match v[number.len()..].trim() {
-        "" | "ms" => 1.0,
-        "us" => 0.001,
-        "s" => 1000.0,
-        "min" => 60_000.0,
-        "h" => 3_600_000.0,
-        "d" => 86_400_000.0,
-        _ => return None,
-    };
-    (n * per_ms > 0.0).then(|| Duration::from_secs_f64(n * per_ms / 1000.0))
+    crate::settings::limit(&crate::set::shown("lock_timeout")?) // (a Postgres time, checked as it was set: `settings::time`)
 }
 
 /// The locks' names for `keys` of `table`: the table and the key's parts, apart by `KEY_SEP`.
@@ -1138,14 +1121,6 @@ mod tests {
         assert!(t.enter("B", "x", now) && t.enter("C", "y", now));
         assert!(t.appending("x", now));
         assert!(!t.appending("x", now + Duration::from_secs(61)), "a lapsed lease (60 s) no longer holds a closer");
-    }
-
-    #[test]
-    fn a_lock_wait_is_a_postgres_time() {
-        assert_eq!(parse_wait("200ms"), Some(Duration::from_millis(200)));
-        assert_eq!(parse_wait("2s"), Some(Duration::from_secs(2)));
-        assert_eq!(parse_wait("750"), Some(Duration::from_millis(750)));
-        assert_eq!(parse_wait("0"), None, "zero is no timeout");
     }
 
     #[test]

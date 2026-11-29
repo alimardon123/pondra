@@ -4119,6 +4119,9 @@ impl Catalog {
         Ok(self.kv.close().await?)
     }
 
+    /// Has its own node's stop closed it (`close`)? Then a read or write that fails was cut by the stop, not gone wrong.
+    pub fn closed(&self) -> bool { self.closing.load(Relaxed) }
+
     /// A new branch's leader (ADR-047): its commits number after its base's, whose rows it holds
     /// with their `_version`s.
     pub async fn start_after(&self, c: u64) {

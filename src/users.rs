@@ -1478,24 +1478,6 @@ pub struct Quota {
     pub by_session: bool,
 }
 
-/// A Postgres duration setting as Postgres reads it: a bare number is milliseconds; else a number
-/// and a unit (us, ms, s, min, h, d), spaces allowed between. 0 (or nothing) is no limit.
-fn pg_duration(v: &str) -> Option<std::time::Duration> {
-    let v = v.trim().trim_matches('\'').trim();
-    let (n, unit) = v.split_at(v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len()));
-    let n: u64 = n.parse().ok()?;
-    let micros = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "ms" => n.checked_mul(1_000)?,
-        "us" => n,
-        "s" => n.checked_mul(1_000_000)?,
-        "min" => n.checked_mul(60_000_000)?,
-        "h" => n.checked_mul(3_600_000_000)?,
-        "d" => n.checked_mul(86_400_000_000)?,
-        _ => return None,
-    };
-    (micros > 0).then(|| std::time::Duration::from_micros(micros))
-}
-
 /// What each user's running statements on this node hold of the lake's query memory together (`MAX_MEMORY`), as the
 /// lake's state: one `Holding` a user, which every statement of theirs grows and shrinks (`ledger::Capped::for_user`).
 #[derive(Default)]
@@ -1533,10 +1515,7 @@ pub fn capped_session(lake: &Lake, scope: &crate::rights::Scope) -> Option<dataf
 /// limits (none for a scope that is whole, or no sign-in), its turns counted by `lake`'s node.
 pub fn quota(lake: &Lake, by: Option<&crate::auth::Principal>) -> Quota {
     // (a session that set `statement_timeout` keeps its own, 0 included; one that set none gets the node's default)
-    let session = match crate::set::shown("statement_timeout") {
-        Some(v) => pg_duration(&v),
-        None => crate::env::get("PONDRA_STATEMENT_TIMEOUT").and_then(|v| pg_duration(&v)),
-    };
+    let session = crate::settings::limit(&crate::set::shown("statement_timeout").unwrap_or_else(|| crate::env::text("PONDRA_STATEMENT_TIMEOUT")));
     let Some((user, limits)) = by.and_then(|p| Some((p.name.clone(), p.scope.limits()?))) else { return Quota { turns: None, timeout: session, user: String::new(), by_session: session.is_some() } };
     let most = limits.max_queries.map(u64::from).or_else(|| crate::env::parse::<u64>("PONDRA_USER_QUERIES")).filter(|n| *n > 0).map(|n| n.min(10_000) as u32);
     let timeout = limits.timeout_secs.map(std::time::Duration::from_secs).or_else(|| crate::env::secs_given("PONDRA_USER_TIMEOUT")).filter(|t| !t.is_zero());
@@ -2141,16 +2120,4 @@ mod tests {
         .await
     }
 
-    #[test]
-    fn pg_durations() {
-        use std::time::Duration;
-        assert_eq!(pg_duration("1000"), Some(Duration::from_secs(1)));
-        assert_eq!(pg_duration("500ms"), Some(Duration::from_millis(500)));
-        assert_eq!(pg_duration("'5 s'"), Some(Duration::from_secs(5)));
-        assert_eq!(pg_duration("1min"), Some(Duration::from_secs(60)));
-        assert_eq!(pg_duration("250us"), Some(Duration::from_micros(250)));
-        assert_eq!(pg_duration("0"), None);
-        assert_eq!(pg_duration(""), None);
-        assert_eq!(pg_duration("abc"), None);
-    }
 }

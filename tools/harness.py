@@ -23953,11 +23953,18 @@ def registry():
     checks["pondra.functions lists each function under the set that gives it"] = \
         q("SELECT source FROM pondra.functions WHERE name = 'quote_ident' AND kind = 'scalar'") == [{"source": "postgres"}] \
         and q("SELECT count(*) AS n FROM pondra.functions WHERE source = 'datafusion'")[0]["n"] > 100
-    settings = {r["variable"]: r for r in q("SELECT * FROM pondra.settings")}
-    info["settings"] = len(settings)
+    listed_settings = q("SELECT * FROM pondra.settings")
+    settings = {r["variable"]: r for r in listed_settings if r.get("variable")}  # (a session's own has none: its null is left out of the row)
+    own = {r["name"]: r for r in listed_settings if r["who"] == "session"}  # (a session's own: no name in the environment)
+    shown_all = {r["name"]: r for r in q("SHOW ALL")}
+    info["settings"] = len(settings), len(own)
     checks["pondra.settings lists the node's settings and an extension's, a test's hooks left out"] = \
         settings.get("PONDRA_MEMORY_GB", {}).get("type") == "gb" and settings.get("PONDRA_AI_MODEL", {}).get("default_value") == "llama3.2" \
         and settings["PONDRA_AI_KEY"]["type"] == "secret" and not any(v.startswith("PONDRA_TEST_") for v in settings)
+    checks["pondra.settings and SHOW ALL list a session's own settings too, with what each is now (a node's own shows none)"] = \
+        own.get("search_path", {}).get("value") == "public" and own.get("lock_timeout", {}).get("type") == "time" \
+        and settings["PONDRA_STATEMENT_TIMEOUT"]["session"] is True and settings["PONDRA_MEMORY_GB"].get("value") is None \
+        and shown_all.get("search_path", {}).get("value") == "public" and "memory_gb" in shown_all
     missing = [http(s)[0] for s in ("SHOW CREATE TABLE nothing_here", "COMMENT ON TABLE nothing_here IS 'x'", "COMMENT ON COLUMN events.nothing IS 'x'", "COMMENT ON COLUMN eu_orders.region IS 'x'")]
     quiet = q("COMMENT IF EXISTS ON TABLE nothing_here IS 'x'")
     checks["what isn't there: refused by name (4xx), or nothing with IF EXISTS"] = all(400 <= s < 500 for s in missing) and quiet.get("exists") is False

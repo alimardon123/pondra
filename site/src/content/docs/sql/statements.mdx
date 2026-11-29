@@ -570,7 +570,7 @@ one script's (statements sent together over HTTP).
 | Statement | Syntax |
 |---|---|
 | Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE '+08:00'` |
-| Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` |
+| Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)) |
 | Set back | `RESET name`, `RESET ALL` |
 | Use a schema or database | `USE s`, `USE db`, `USE db.s`; `USE DATABASE db`, `USE SCHEMA s` when a name is both |
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
@@ -583,6 +583,13 @@ one script's (statements sent together over HTTP).
   (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`,
   `datafusion.sql_parser.dialect`, …), checked as it is set. The session's queries are planned with
   it; they run on its node, and aren't answered from the results other queries left.
+- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout` and `statement_timeout`
+  (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
+  `default_transaction_isolation`, `client_encoding`, `standard_conforming_strings`, `autocommit`, `role`,
+  `timezone`, `threads`, `language`. A value not of its kind is refused (`22023`), naming what it takes, and so is
+  one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as
+  if unset. A node's own setting is refused by its name (`SET memory_gb = 4`) and by another engine's
+  (`memory_limit`, `max_memory`, `temp_directory`), saying how a node is given it (`55P02`).
 - Any other name without a dot is Postgres's (`extra_float_digits`, `application_name`, …): kept,
   and shown by `SHOW`, since clients set many as they connect.
 - `default_table_format` and `default_file_format` are what a new table is made in when its `CREATE TABLE`
