@@ -483,20 +483,23 @@ SELECT statement, refused FROM pondra.statements WHERE refused IS NOT NULL ORDER
 
 ## Settings
 
-`pondra.settings` lists every setting this build reads, one row each: the node's own and each
-extension's (the AI functions' endpoint and models among them). The [environment variables page](/pondra/reference/environment/)
-says what each one does.
+`pondra.settings` lists every setting this build reads, one row each: the node's own, each
+extension's (the AI functions' endpoint and models among them) and a session's own that Pondra reads
+(`search_path`, `lock_timeout`, `default_transaction_read_only`, …). The [environment variables page](/pondra/reference/environment/)
+says what each node setting does, and [settings](/pondra/sql/statements/#settings-and-prepared-statements) what a session's do.
+`SHOW ALL` lists them too, with what each is now.
 
 | Column | Meaning |
 |---|---|
 | `name` | its short name, `memory_gb`, as `open` takes a node's setting |
-| `variable` | its name in the environment: `PONDRA_MEMORY_GB` (and `--memory-gb` where `pondra serve` has the flag) |
-| `type` | what it takes: `bool`, `switch` (on when set to anything), `int`, `float`, a number in its unit (`secs`, `ms`, `hours`, `days`, `kb`, `mb`, `gb`), `text`, `list` (comma-separated), `path`, `paths`, `url` or `secret` (never shown) |
+| `variable` | its name in the environment: `PONDRA_MEMORY_GB` (and `--memory-gb` where `pondra serve` has the flag); null for a session's own, which no environment holds |
+| `type` | what it takes: `bool`, `switch` (on when set to anything), `int`, `float`, a number in its unit (`secs`, `ms`, `hours`, `days`, `kb`, `mb`, `gb`), `time` (as Postgres writes one: `500ms`, `2s`, `1min`; a bare number is milliseconds), `text`, `list` (comma-separated), `path`, `paths`, `url` or `secret` (never shown) |
 | `default_value` | what it is when unset, worked out on this machine where it depends on it (the cores, the memory); null when nothing is |
-| `scope` | where it holds: `node` (each node's own) or `process` (every node in one process takes the same) |
-| `change` | when it may change: `start` (fixed when the node starts) for now |
-| `who` | who sets it: `node` (an option, a flag or the environment), `command` (`pondra sql` and the project commands read it) or `starter` (set by the program that starts a node) |
-| `session` | true where a session may set it too, by its name, over its node's value: `SET default_table_format = 'pondra'` (see [settings](/pondra/sql/statements/#settings-and-prepared-statements)) |
+| `value` | what it is now in the session that reads the table, for a setting a session may set: what it set, else its node's, else the default. Null for a node's own |
+| `scope` | where it holds: `node` (each node's own), `process` (every node in one process takes the same) or `session` |
+| `change` | when it may change: `start` (fixed when the node starts) or `own` (a session's `SET`) |
+| `who` | who sets it: `node` (an option, a flag or the environment), `command` (`pondra sql` and the project commands read it), `starter` (set by the program that starts a node) or `session` (`SET`, or a client's startup options) |
+| `session` | true where a session may set it: a session's own, or a node's it may set by its name over its node's value: `SET default_table_format = 'pondra'` (see [settings](/pondra/sql/statements/#settings-and-prepared-statements)) |
 
 ```sql
 SELECT variable, type, default_value FROM pondra.settings WHERE name LIKE 'memory%';

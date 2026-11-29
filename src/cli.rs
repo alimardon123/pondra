@@ -251,7 +251,7 @@ pub(crate) fn command() -> clap::Command {
                 settings::Kind::Bool | settings::Kind::Switch => arg.action(clap::ArgAction::SetTrue),
                 _ => arg.action(clap::ArgAction::Set).value_name(&s.var["PONDRA_".len()..]).default_value(f.shows).value_parser(move |v: &str| match s.reads(v) {
                     true => Ok(v.to_string()),
-                    false => Err(if s.kind == settings::Kind::Int { "not a whole number of 0 or more" } else { "not a number of 0 or more" }),
+                    false => Err(format!("not {}", s.kind.what())),
                 }),
             });
         }

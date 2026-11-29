@@ -1078,9 +1078,11 @@ fn session_command(sql: &str) -> Option<Response> {
         }
         "SHOW" if show_column(sql).is_some() => {
             let (name, column) = show_column(sql)?;
-            setting(&column, &crate::txn::shown(&name).or_else(|| crate::set::shown(&name)).unwrap_or_else(|| match name.as_str() {
-                "search_path" => "public".into(), // (no session path: this lake's public, as Postgres's `"$user", public` in its usual setup)
-                "language" => "pondra".into(), // (a session here reads Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
+            // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
+            // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
+            let now = if name == "language" { crate::set::shown(&name) } else { crate::set::now(&column) };
+            setting(&column, &now.unwrap_or_else(|| match name.as_str() {
+                "language" => "pondra".into(),
                 s if s.contains("standard_conforming_strings") => "on".into(),
                 s if s.contains("transaction") => "read committed".into(),
                 s if s.contains("server_version") => "16.0".into(),
