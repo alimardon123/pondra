@@ -86,7 +86,7 @@ impl tower::Service<http::Request<tonic::body::Body>> for Gate {
             // (a header that isn't text can't be read, and is refused as HTTP refuses it: not taken for no credential)
             let (credential, sent) = (crate::auth::Credential::of_headers(req.headers()), req.headers().contains_key("authorization"));
             let peer = req.extensions().get::<Peer>().copied();
-            let again = Again { credential: credential.clone(), sent, peer }; // (for a call that outlives a change of who may do what: `Again`)
+            let again = Again { credential: credential.clone() }; // (for a call that outlives a change of who may do what: `Again`)
             let who = match sign_in(&app, credential, sent, peer).await {
                 Ok(who) => who,
                 Err(refused) => return Ok(refused.into_http()),
@@ -113,18 +113,19 @@ const SIGN_IN: &str = "sign in: a token, or a user's name and password (handshak
 #[derive(Clone)]
 struct Again {
     credential: crate::auth::Credential,
-    sent: bool,
-    peer: Option<Peer>,
 }
 
 /// `again`'s caller now, if `who` is stale (`Principal::again`): signed in again as the call first was, or refused, 28000,
 /// once it no longer signs in. None while `who` is current, or a token's.
 async fn signed_again(app: &App, who: &crate::auth::Principal, again: &Again) -> Option<Result<crate::auth::Principal, Status>> {
+    // (signed in again as at every door, `signin::again`: not a guess, so not counted, paused or audited twice; an open
+    // node's anyone, as at its first sign-in. Whatever stops it now ends its session, as Postgres says it: `pg::signed`)
     let now = who.again(app, || async {
-        match sign_in(app, again.credential.clone(), again.sent, again.peer).await {
+        match crate::signin::again(app, &again.credential).await {
             Ok(p) if p.role > Role::None => Ok(p),
-            // (signed in before, so whatever stops it now ends its session, as Postgres says it: `pg::signed`)
-            _ => Err("it can't sign in any more (dropped, NOLOGIN, its password changed, or its token revoked or ended)".to_string()),
+            _ if app.open().await => Ok(crate::auth::Principal::of(Role::Admin)),
+            Ok(_) => Err(crate::signin::SIGNED_OUT.to_string()),
+            Err(why) => Err(why),
         }
     });
     Some(now.await?.map_err(|why| refused("28000", who.signed_out(&why))))
@@ -343,7 +344,7 @@ async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<Flown,
     let schema = match batches.is_empty() {
         false => first_announced(&batches),
         true => match statement::plain_of(app, &statement::as_pondra(sql).map_err(w.err())?, &who.scope).await.map_err(w.err())? {
-            Some((_, one)) => planned(app, &one, &who.scope).await.map_err(w.err())?,
+            Some((_, one)) => planned(app, &one.text, &who.scope).await.map_err(w.err())?,
             None => Schema::empty(),
         },
     };
@@ -949,7 +950,7 @@ impl FlightSqlService for Sql {
         let Some((_, one)) = in_session(crate::temp::named(&self.0.lake, session.clone()), async { statement::plain_of(&self.0, &read, &who.scope).await.map_err(w.err()) }).await? else {
             return kept(&self.0, &q.query, who, session, req.into_inner()).await;
         };
-        let schema = in_session(crate::temp::named(&self.0.lake, session), async { planned(&self.0, &one, &who.scope).await.map_err(w.err()) }).await?;
+        let schema = in_session(crate::temp::named(&self.0.lake, session), async { planned(&self.0, &one.text, &who.scope).await.map_err(w.err()) }).await?;
         let ticket = TicketStatementQuery { statement_handle: handle(&q.query, txn).into() };
         info(w, &schema, ticket.as_any().encode_to_vec(), req.into_inner())
     }

@@ -62,6 +62,7 @@ ext -> wasm32  6
 extension -> crypto  3
 extension -> wasm32  27
 facts -> measures  2
+fetch -> unsafe  5
 fetch -> wasm32  15
 files -> auth  4
 files -> ext  1
@@ -79,10 +80,12 @@ held -> wasm32  1
 host -> git  1
 host -> measures  1
 host -> pg_trace  1
+hot -> unsafe  3
 iceberg -> delta  9
 iceberg -> write_outside  1
 inbox -> backup  1
 inbox -> write  1
+jemalloc -> unsafe  3
 joined -> store  1
 kafka -> dial  5
 kafka -> sso  1
@@ -154,16 +157,19 @@ objects -> write  4
 once -> matches  1
 once -> pattern  1
 oom -> jemalloc  2
+oom -> unsafe  1
 oom -> wasm32  5
 optimize -> wasm32  1
+os -> unsafe  3
 page -> wasm32  3
 page_records -> dial  4
 panics -> wasm32  3
-pg -> sso  5
+pg -> sso  3
 pg -> tls  6
 pg_json_sets -> measures  1
 protect -> apply  4
 python -> node  1
+python -> unsafe  1
 python -> wasm32  14
 query -> extension  1
 query -> matcher  1
@@ -191,6 +197,7 @@ rules -> pg_json_make  4
 runs -> apply  1
 runs -> crypto  2
 scan -> wasm32  2
+scratch -> unsafe  5
 serve -> pg_casts  1
 serve -> pg_types  2
 served -> auth  7
@@ -211,6 +218,7 @@ server -> sso  3
 server -> sso_flow  3
 server -> tls  12
 server -> udf  6
+service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
 shares -> delta  2
@@ -245,6 +253,7 @@ views -> delta  1
 views -> matches  4
 views -> measures  1
 views -> pattern  1
+wasm -> unsafe  1
 with_writes -> pg_types  2
 workspace -> python  4
 write -> crypto  1

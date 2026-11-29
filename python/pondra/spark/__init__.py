@@ -12,11 +12,13 @@ raises `NotImplementedError` with the way round it (usually `spark.sql`), never 
 RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
 """
 import itertools
+import math
 import re
 import sys
 
 from .. import client as _client
 from ..frame import Frame, _literal, _quote, _cast_sql, sql_expr, trailing_order
+from . import errors
 
 _ids = itertools.count(1)
 _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
@@ -36,6 +38,23 @@ def _ticked(name):
     return len(name) > 2 and name[0] == name[-1] == "`"
 
 
+_SPARK_TYPES = {"int64": "bigint", "int32": "int", "int16": "smallint", "int8": "tinyint", "bool": "boolean",
+                "float": "float", "double": "double", "string": "string", "string_view": "string", "large_string": "string",
+                "binary": "binary", "binary_view": "binary", "large_binary": "binary", "date32[day]": "date"}  # (a dtype's name, as PySpark writes it)
+
+
+def _spark_type(t):
+    """An Arrow type's name as PySpark's dtypes writes it (`bigint`, `timestamp`, `decimal(10,2)`), else Arrow's."""
+    name = str(t)
+    if name in _SPARK_TYPES:
+        return _SPARK_TYPES[name]
+    if m := re.fullmatch(r"decimal128\((\d+), (\d+)\)", name):
+        return f"decimal({m.group(1)},{m.group(2)})"
+    if m := re.fullmatch(r"timestamp\[\w+(, tz=.+)?\]", name):
+        return "timestamp" if m.group(1) else "timestamp_ntz"
+    return name
+
+
 def _name_sql(name):
     """A column name as SQL: plain names unquoted (so they match any case, as PySpark does),
     `t.c` qualified, others quoted whole."""
@@ -45,6 +64,11 @@ def _name_sql(name):
     if all(_SIMPLE.match(p) for p in parts):
         return name
     return _quote(name)
+
+
+def _is_copy(name, of):
+    """Is `name` the node's name for a second `of` (`name:1`, which a join's duplicate column gets)?"""
+    return re.fullmatch(re.escape(of) + r":\d+", name) is not None
 
 
 def _is_column(sql, name):
@@ -150,7 +174,7 @@ class Column:
         return Column(f"ends_with({self.sql}, {_literal(s)})", f"endswith({self._name}, {s})")
 
     def substr(self, pos, length):
-        return Column(f"substr({self.sql}, {int(pos)}, {int(length)})", f"substring({self._name}, {pos}, {length})")
+        return Column(f"substr({self.sql}, {int(pos)}, {int(length)})", f"substr({self._name}, {pos}, {length})")
 
     # sorts: PySpark's nulls (first ascending, last descending) unless asked
     def asc(self):
@@ -206,7 +230,22 @@ def _label(name):
 
 
 def _lit(v):
-    return v if isinstance(v, Column) else Column(_literal(v), "NULL" if v is None else str(v).lower() if isinstance(v, bool) else str(v))
+    return v if isinstance(v, Column) else Column(_literal(v), _value_name(v))
+
+
+def _value_name(v):
+    """A literal's name, as PySpark writes it: NULL, true, NaN, X'42' for bytes, array(1, 2) for a list."""
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return str(v).lower()
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        return "NaN" if math.isnan(v) else "Infinity" if v > 0 else "-Infinity"
+    if isinstance(v, bytes):
+        return "X'" + v.hex().upper() + "'"
+    if isinstance(v, (list, tuple)):
+        return "array(" + ", ".join(_value_name(x) for x in v) + ")"
+    return str(v)
 
 
 def _as_col(c):
@@ -360,6 +399,8 @@ class SparkSession:
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
             query = f"SELECT * FROM spark_sql({_literal(query)})"  # (the node runs it as the query itself, its sort included)
         caller = sys._getframe(1)
+        while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
+            caller = caller.f_back
         out = _sql_from(self.con, query, caller, names, params)
         if isinstance(out, Frame) and order:  # (the steps after it sort again, as SQL drops a CTE's sort: by columns it keeps)
             columns = out.columns
@@ -367,7 +408,9 @@ class SparkSession:
         return DataFrame(self, out if isinstance(out, Frame) else self.con.sql("SELECT 1 AS done WHERE FALSE"))  # (DDL and writes: done, as PySpark's)
 
     def table(self, name):
-        return DataFrame(self, self.con.table(name))
+        frame = self.con.table(name)
+        frame.schema  # (planned now: a missing table is an AnalysisException here, as PySpark raises it)
+        return DataFrame(self, frame)
 
     def range(self, start, end=None, step=1, numPartitions=None):
         start, end = (0, start) if end is None else (start, end)
@@ -380,6 +423,8 @@ class SparkSession:
         if isinstance(data, (list, tuple)):
             rows = [r.asDict() if isinstance(r, Row) and r.__fields__ else r for r in data]
             if rows and not isinstance(rows[0], dict):
+                if not isinstance(rows[0], (list, tuple)):  # (a value alone is a row of one column, `value`: "Spark" is not five)
+                    rows, names = [(r,) for r in rows], names or ["value"]
                 cols = names or [f"_{i + 1}" for i in range(len(rows[0]))]
                 rows = [dict(zip(cols, r)) for r in rows]
             import pyarrow as pa
@@ -406,7 +451,8 @@ class SparkSession:
         """A reader of files (each time a new one, as PySpark's: options don't carry over)."""
         return _Reader(self)
 
-    def readStream(self, *_):
+    @property
+    def readStream(self):
         raise NotImplementedError("Structured Streaming: a materialized view keeps a query up to date as rows arrive (df.to_view(…, materialized=True))")
 
 
@@ -466,7 +512,10 @@ def _schema(schema):
     if schema is None:
         return [], []
     if isinstance(schema, str):
-        pairs = [p.strip().split(None, 1) for p in re.split(r",(?![^(]*\))", schema)]
+        text = re.sub(r"(?is)^\s*struct\s*<(.*)>\s*$", r"\1", schema)  # (`struct<a:int,b:string>` as `a int, b string`)
+        if not re.search(r"[\s:,]", text.strip()):  # (one type alone: a column named value, as PySpark names it)
+            return ["value"], [text.strip()]
+        pairs = [re.split(r"\s*:\s*|\s+", p.strip(), maxsplit=1) for p in re.split(r",(?![^(<]*[)>])", text)]
         return [p[0] for p in pairs], [p[1] if len(p) > 1 else "string" for p in pairs]
     if hasattr(schema, "fields"):
         return [f.name for f in schema.fields], [f.dataType for f in schema.fields]
@@ -629,6 +678,24 @@ def _vertical(t, n, truncate):
     return text
 
 
+# The methods of PySpark's DataFrame (pyspark/sql/dataframe.py, 4.0): see DataFrame.__getattr__.
+_METHODS = frozenset(
+    """
+    agg alias approxQuantile asTable cache checkpoint coalesce colRegex collect columns corr count cov
+    createGlobalTempView createOrReplaceGlobalTempView createOrReplaceTempView createTempView crossJoin
+    crosstab cube describe distinct drop dropDuplicates dropDuplicatesWithinWatermark drop_duplicates dropna
+    dtypes exceptAll executionInfo exists explain fillna filter first foreach foreachPartition freqItems
+    groupBy groupby groupingSets head hint inputFiles intersect intersectAll isEmpty isLocal isStreaming
+    join lateralJoin limit localCheckpoint mapInArrow mapInPandas melt mergeInto metadataColumn na observe
+    offset pandas_api persist plot printSchema randomSplit registerTempTable repartition repartitionByRange
+    replace rollup sameSemantics sample sampleBy scalar schema select selectExpr semanticHash show sort
+    sortWithinPartitions sparkSession stat storageLevel subtract summary tail take to toArrow toDF
+    toLocalIterator toPandas transform transpose union unionAll unionByName unpersist unpivot where
+    withColumn withColumnRenamed withColumns withColumnsRenamed withMetadata withWatermark write writeStream
+    writeTo
+    """.split())
+
+
 class DataFrame:
     """A PySpark DataFrame: a `pondra.Frame` underneath (`df._f`), run when asked."""
 
@@ -644,11 +711,17 @@ class DataFrame:
     def __getitem__(self, name):
         if isinstance(name, Column):
             return self.filter(name)
+        if isinstance(name, (list, tuple)):  # (df[["a", "b"]] selects them)
+            return self.select(*name)
+        if isinstance(name, int):  # (df[1] is the column at that position)
+            name = self.columns[name]
         return Column(f"{self._alias}.{_name_sql(name)}", name[1:-1] if _ticked(name) else name)
 
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
+        if name in _METHODS:  # (PySpark's method, which this DataFrame lacks: not a column of that name)
+            raise NotImplementedError(f"DataFrame.{name}(): pondra.spark has no such method; use the frame's other methods, or spark.sql")
         return self[name]
 
     def _new(self, frame):
@@ -702,7 +775,7 @@ class DataFrame:
 
     @property
     def dtypes(self):
-        return [(f.name, str(f.type)) for f in self._f.schema]
+        return [(f.name, _spark_type(f.type)) for f in self._f.schema]
 
     @property
     def schema(self):
@@ -744,6 +817,7 @@ class DataFrame:
     def drop(self, *cols):
         have = {c.lower(): c for c in self.columns}
         gone = [have[c.lower()] for c in (x._name if isinstance(x, Column) else x for x in cols) if c.lower() in have]  # (PySpark: unknown names are no error)
+        gone += [c for c in self.columns if c not in gone and any(_is_copy(c, g) for g in gone)]  # (a join's second `name` is `name:1` here: drop takes both)
         if not gone:
             return self
         if len(set(gone)) == len(self.columns):  # every column: no columns left, and the rows stay (PySpark's count)
@@ -761,8 +835,12 @@ class DataFrame:
 
     where = filter
 
+    def _ordinal(self, n):
+        """A sort by position, as PySpark takes an int: 1 is the first column, -1 the first one descending."""
+        return _col(self.columns[n - 1]) if n > 0 else _col(self.columns[-n - 1]).desc()
+
     def orderBy(self, *cols, ascending=True):
-        cs = _cols(cols)
+        cs = _cols([self._ordinal(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in cols])
         asc = ascending if isinstance(ascending, (list, tuple)) else [ascending] * len(cs)
         order = [(c._sort or (c.asc() if a else c.desc())._sort, c._name) for c, a in zip(cs, asc)]
         have = {c.lower() for c in self.columns}
@@ -924,7 +1002,11 @@ class DataFrame:
     def createOrReplaceTempView(self, name):
         self.spark.con._temp[name.lower()] = self._f
 
-    createTempView = createOrReplaceTempView
+    def createTempView(self, name):
+        if name.lower() in self.spark.con._temp:  # (PySpark refuses a view of that name that exists)
+            raise errors.AnalysisException(f"Temporary view '{name}' already exists", "42P07")
+        self.createOrReplaceTempView(name)
+
     registerTempTable = createOrReplaceTempView
 
     def cache(self):
@@ -977,7 +1059,7 @@ class _Na:
         self.df = df
 
     def fill(self, value, subset=None):
-        cols = [c for c in (subset or self.df.columns)]
+        cols = [subset] if isinstance(subset, str) else [c for c in (subset or self.df.columns)]
         if isinstance(value, dict):
             fills = value
         else:
@@ -990,9 +1072,16 @@ class _Na:
             return self.df
         return self.df.withColumns({c: Column(f"coalesce({_quote(c)}, {_literal(v)})", c) for c, v in fills.items()})
 
+    def replace(self, *_, **__):
+        raise NotImplementedError("na.replace: pondra.spark doesn't have it yet; fillna fills the missing values, or write CASE WHEN (spark.sql)")
+
     def drop(self, how="any", thresh=None, subset=None):
-        cols = subset or self.df.columns
-        nn = [f"{_quote(c)} IS NOT NULL" for c in cols]
+        import pyarrow.types as t
+        cols = [subset] if isinstance(subset, str) else subset or self.df.columns
+        kinds = {f.name: f.type for f in self.df._f.schema}
+        # (a NaN in a float column is a missing value too, as PySpark counts it)
+        nn = [f"{_quote(c)} IS NOT NULL AND NOT isnan({_quote(c)})" if c in kinds and t.is_floating(kinds[c]) else f"{_quote(c)} IS NOT NULL"
+              for c in cols]
         cond = " AND ".join(nn) if how == "any" else " OR ".join(nn)
         if thresh is not None:
             cond = " + ".join(f"CASE WHEN {x} THEN 1 ELSE 0 END" for x in nn) + f" >= {int(thresh)}"
@@ -1239,3 +1328,8 @@ class types:
 
 for _n in ("String", "Integer", "Long", "Short", "Byte", "Double", "Float", "Boolean", "Date", "Timestamp", "Decimal", "Binary"):
     setattr(types, f"{_n}Type", type(f"{_n}Type", (types._T,), {}))
+
+
+# Every method of these raises a node's errors as pondra.spark.errors names them (AnalysisException, …).
+for _cls in (SparkSession, DataFrame, GroupedData, _Writer, _Reader, _Catalog, _Na, DeltaTable, _MergeBuilder, UserDefinedFunction):
+    errors.surfacing_class(_cls)

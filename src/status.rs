@@ -7,7 +7,7 @@
 
 use crate::apply::{self, Current, Declared, Project, Shape};
 use crate::objects::{ident, name_sql as quoted};
-use crate::routines::{Outcome, Who};
+use crate::routines::Who;
 use crate::app::App;
 use crate::store::json;
 use anyhow::{ensure, Context, Result};
@@ -199,7 +199,11 @@ struct Row {
 /// failure is no rows: a status is never refused for its history.
 async fn history(app: &App, since: u64, who: Who) -> Vec<Row> {
     let sql = format!("SELECT CAST(at AS VARCHAR) AS at, \"user\" AS who, statement FROM pondra.history WHERE class = 'ddl' AND outcome = 'ok' AND at >= to_timestamp_millis({since}) ORDER BY at");
-    let Ok(Outcome::Rows(rows)) = crate::routines::script(app, &sql, &HashMap::new(), &HashMap::new(), who, None).await else { return vec![] };
+    let Ok(w) = async { crate::routines::script(app, &sql, &HashMap::new(), &HashMap::new(), who, None).await?.whole().await }.await else { return vec![] };
+    let rows = match w.is_rows() {
+        true => w.rows,
+        false => return vec![],
+    };
     apply::rows_json(&rows, usize::MAX).unwrap_or_default().into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
 }
 

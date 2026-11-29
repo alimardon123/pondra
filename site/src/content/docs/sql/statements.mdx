@@ -1258,7 +1258,9 @@ stands in a script. The node lists them with what it takes in
 | Statement | What it says |
 |---|---|
 | `ALTER DASHBOARD` | `ALTER DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ALTER IDENTITY PROVIDER` | `ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one` (`0A000`) |
 | `ALTER PIPELINE` | `ALTER PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
 | `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `CREATE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
@@ -1266,10 +1268,25 @@ stands in a script. The node lists them with what it takes in
 | `CREATE EXTENSION IF NOT EXISTS pg_trgm` | `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (`0A000`) |
 | `CREATE NONCLUSTERED INDEX ix ON orders (customer_id)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE OR REPLACE DASHBOARD` | `CREATE OR REPLACE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `CREATE OR REPLACE DATABASE` | `CREATE OR REPLACE DATABASE: replacing one would drop everything in it; CREATE DATABASE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE PIPELINE` | `CREATE OR REPLACE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE OR REPLACE RECIPIENT` | `CREATE OR REPLACE RECIPIENT: replacing one would drop its token and the shares granted to it; CREATE RECIPIENT IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE ROLE` | `CREATE OR REPLACE ROLE: replacing one would drop the rights given to it; CREATE ROLE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SCHEMA` | `CREATE OR REPLACE SCHEMA: replacing one would drop everything in it; CREATE SCHEMA IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SHARE` | `CREATE OR REPLACE SHARE: replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE OR REPLACE TEMP EXTERNAL TABLE` | `CREATE OR REPLACE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE OR REPLACE TEMP SEQUENCE` | `CREATE OR REPLACE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE` | `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE OR REPLACE TEMPORARY SEQUENCE` | `CREATE OR REPLACE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE OR REPLACE TYPE` | `CREATE OR REPLACE TYPE: a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)` (`0A000`) |
+| `CREATE OR REPLACE USER` | `CREATE OR REPLACE USER: replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE PIPELINE` | `CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE TEMP EXTERNAL TABLE` | `CREATE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE TEMP SEQUENCE` | `CREATE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE TEMPORARY EXTERNAL TABLE` | `CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE TEMPORARY SEQUENCE` | `CREATE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `DECLARE @n INT = 5` | `DECLARE @n is SQL Server's: write DECLARE $n = value, then $n` (`0A000`) |
@@ -1285,8 +1302,10 @@ stands in a script. The node lists them with what it takes in
 | `EXPLAIN FORMATTED SELECT 1` | `EXPLAIN FORMATTED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
 | `EXPLAIN PIPELINE` | `EXPLAIN PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `EXPLAIN USING TEXT SELECT 1` | `EXPLAIN USING TEXT is Snowflake's: write EXPLAIN query, or EXPLAIN FORMAT pgjson query for JSON` (`0A000`) |
+| `EXPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
 | `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
 | `GRANT SELECT ON PIPELINE nightly TO analyst` | `GRANT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `IMPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
 | `LISTEN` | `LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `NOTIFY` | `NOTIFY: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |

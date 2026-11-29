@@ -73,6 +73,7 @@ pub static SSO: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         let s = r.section_mut::<crate::statements::Statements>();
         ENTRIES.iter().for_each(|e| s.add(e));
+        r.section_mut::<crate::refusals::Refusals>().add(&ALTER);
         r.section_mut::<crate::lake_state::Registered>().add::<Providers>();
     },
 };
@@ -80,9 +81,18 @@ pub static SSO: crate::registry::BuiltIn = crate::registry::BuiltIn {
 static ENTRIES: &[crate::statements::Statement] = &[
     entry(&["CREATE", "IDENTITY", "PROVIDER"], "an identity provider whose tokens sign users in (ADR-062)"),
     entry(&["CREATE", "OR", "REPLACE", "IDENTITY", "PROVIDER"], "an identity provider, in place of one of its name"),
-    entry(&["ALTER", "IDENTITY", "PROVIDER"], "an identity provider's options"),
     entry(&["DROP", "IDENTITY", "PROVIDER"], "drops an identity provider"),
 ];
+
+use crate::refusals::{Refused, Says};
+
+/// A provider is changed by giving every option again: ALTER is refused by its words.
+static ALTER: Refused = Refused {
+    words: &["ALTER", "IDENTITY", "PROVIDER"],
+    says: Says::Fixed("{} isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one"),
+    code: "0A000",
+    extension: "sso",
+};
 
 const fn entry(words: &'static [&'static str], about: &'static str) -> crate::statements::Statement {
     use crate::statements::{Read, Right, Run};
@@ -105,7 +115,6 @@ fn parse(mut w: Words) -> Result<crate::users::Change> {
     w.expect("identity")?;
     w.expect("provider")?;
     match verb.as_str() {
-        "alter" => bail!("ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one"), // (0A000, by its words)
         "drop" => {
             let if_exists = w.is("if") && { w.expect("exists")?; true };
             let name = named(&w.name()?)?;
@@ -371,15 +380,6 @@ pub async fn check(lake: &Lake, token: &str) -> Option<Result<Claimed>> {
         }
     }
     found.into_iter().next().map(Ok)
-}
-
-/// Why a provider's token signs no one in, for the door to say (None: it isn't one, or it signs someone in).
-pub async fn why(lake: &Lake, token: &str) -> Option<String> {
-    let e = match check(lake, token).await? {
-        Err(e) => e,
-        Ok(c) => crate::users::claimed(lake, &c).await.err()?,
-    };
-    Some(format!("the identity provider's token: {e:#}"))
 }
 
 /// Whom each provider of the token's issuer whose checks pass says it names, in name order (never none).

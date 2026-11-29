@@ -172,8 +172,9 @@ enum Again {
     /// A user signed in by its password: its role and grants read again; ended once it no longer signs in or its password is
     /// another.
     User { user: String, verifier: Option<crate::users::Verifier> },
-    /// A token as the password (a user's `pt_`, an identity provider's): signed in with again.
-    Token { user: String, token: String },
+    /// A token: as the password (a user's `pt_`, an identity provider's), or OAUTHBEARER's. Signed in with again
+    /// (`signin::again`), as it was the first time.
+    Token(crate::auth::Credential),
 }
 
 
@@ -352,22 +353,14 @@ impl Startup {
         let discovery = format!("{}/.well-known/openid-configuration", bearer.issuer);
         let why = match crate::sso::bearer(first.data.as_deref().unwrap_or_default()).filter(|t| !t.is_empty()) {
             None => format!("{user} signs in with a token from the identity provider ({discovery})"),
-            Some(token) => match crate::users::sign_in(&app.lake, &app.auth, &user, &token).await {
-                Some(who) => {
-                    // (a token signs in its own principal under any name, as at every door: the audit names both)
-                    crate::audit::signed_as(app, &who.name, &user, "postgres", from, from.map(|a| a.ip()));
-                    let again = Again::Token { user: user.clone(), token: token.to_string() };
+            // (one sign-in at every door, `signin::Attempt::bearer`: whom the token signs in, the audit, 400 ms, never counted)
+            Some(token) => match crate::signin::Attempt::at(app, "postgres", from).bearer(&user, &token).await {
+                Ok(who) => {
+                    let again = Again::Token(crate::auth::Credential::Token(token.to_string()));
                     self.backend.signed_in(who.at("postgres", from), Some(again));
                     return self.ready(client).await;
                 }
-                None => {
-                    let why = crate::sso::why(&app.lake, &token).await.unwrap_or_else(|| format!("the token doesn't sign in {user}"));
-                    crate::audit::refused(app, &user, "postgres", from, "sign in", &why).await;
-                    // (the cost of a wrong guess, but not counted by `auth::Guesses`: a provider's token isn't
-                    // guessed, and counting it would lock the user out of the right one, invariant 381)
-                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                    format!("OAuth bearer authentication failed for user \"{user}\": {why}")
-                }
+                Err(r) => format!("OAuth bearer authentication failed for user \"{user}\": {}", r.words),
             },
         };
         let error = serde_json::json!({"status": "invalid_token", "openid-configuration": discovery, "scope": bearer.scope});
@@ -439,7 +432,7 @@ impl StartupHandler for Startup {
                 // (a token signs in its own principal whatever the name, and is signed in with again: never the name's own
                 // rights, which a passwordless user's empty verifier would match, 11-22 audit H1)
                 let again = match token {
-                    true => Again::Token { user: user.clone(), token: password.clone() },
+                    true => Again::Token(credential),
                     false => Again::User { verifier: crate::users::verifier(&app.lake, &user).await, user: user.clone() },
                 };
                 self.backend.signed_in(who.at("postgres", from), Some(again));
@@ -652,27 +645,25 @@ impl Backend {
         }
         if crate::routines::runs_procedure(&sql) {
             let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            return match crate::routines::one(&self.app, &sql, who, None).await.map_err(self.err())? {
-                crate::routines::Outcome::Rows(batches) => {
-                    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-                    Ok(Response::Query(rows(&schema, batches, format)?))
-                }
-                crate::routines::Outcome::Done(_) => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
+            let whole = async { crate::routines::one(&self.app, &sql, who, None).await?.whole().await };
+            return match whole.await.map_err(self.err())? {
+                w if w.is_rows() => Ok(Response::Query(rows(&w.schema, w.rows, format)?)),
+                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
             };
         }
         if let Some(w) = crate::with_writes::of(&sql) {
             // a WITH that writes (`WITH m AS (DELETE … RETURNING *) INSERT …`): its steps, then its answer, under its command's tag
             let w = w.map_err(self.err())?;
             let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            return Ok(match Box::pin(crate::with_writes::run(&self.app, &w, who, None)).await.map_err(self.err())? {
-                crate::routines::Outcome::Rows(batches) => {
-                    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-                    let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
-                    let mut answer = rows(&schema, batches, format)?;
+            let whole = async { Box::pin(crate::with_writes::run(&self.app, &w, who, None)).await?.whole().await };
+            return Ok(match whole.await.map_err(self.err())? {
+                w2 if w2.is_rows() => {
+                    let schema = crate::pg_types::typed(&w2.schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
+                    let mut answer = rows(&schema, w2.rows, format)?;
                     answer.command_tag = w.kind().prefix();
                     Response::Query(answer)
                 }
-                crate::routines::Outcome::Done(v) => Response::Execution(tag(&w.kind(), Some(v["rows"].as_u64().unwrap_or(0)))),
+                w2 => Response::Execution(tag(&w.kind(), Some(w2.status.said.as_ref().and_then(|v| v["rows"].as_u64()).unwrap_or(0)))),
             });
         }
         if let Some(r) = crate::returning::of(&sql) {
@@ -778,7 +769,7 @@ impl Backend {
 
     /// Signed in as `who`, checked again as `again` says (the nodes' own and an open lake's anyone: never).
     fn signed_in(&self, who: crate::auth::Principal, again: Option<Again>) {
-        let token = matches!(again, Some(Again::Token { .. }));
+        let token = matches!(again, Some(Again::Token(_)));
         *self.named.lock().unwrap() = token.then(|| who.name.clone()).filter(|n| !n.is_empty());
         let again = again.filter(|_| !who.operator);
         *self.who.lock().unwrap() = Some(who);
@@ -809,16 +800,13 @@ impl Backend {
 
     /// `signed`'s sign-in, due: whoever `again` signs in now (an open lake's anyone: as it was), or why it can't.
     async fn sign_in_again(&self, again: Again) -> std::result::Result<crate::auth::Principal, String> {
-        let (lake, auth) = (&self.app.lake, &self.app.auth);
+        let lake = &self.app.lake;
         match &again {
             Again::Open => match self.app.open().await {
                 true => Ok(self.who()),
                 false => Err("the lake now signs its users in (CREATE USER, or a token): connect again and sign in".into()),
             },
-            Again::Token { user, token } => match crate::users::sign_in(lake, auth, user, token).await {
-                Some(p) => Ok(p),
-                None => Err(crate::sso::why(lake, token).await.unwrap_or_else(|| "its token was revoked or has expired".into())),
-            },
+            Again::Token(credential) => crate::signin::again(&self.app, credential).await,
             // (a password signed it in, so it had a verifier: none now, or none then, signs no one in)
             Again::User { user, verifier } => match crate::users::verifier(lake, user).await {
                 Some(v) if Some(&v) == verifier.as_ref() => crate::users::principal(lake, user).await.map_err(|e| format!("{e:#}")),

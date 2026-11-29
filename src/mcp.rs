@@ -357,13 +357,13 @@ impl Rows {
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let (out, heard) = crate::routines::with_notices(run(app, who, sql, job.map(String::from))).await;
-    answer(out, heard)
+    answer(out, heard).await
 }
 
 /// `sql` as POST /sql runs it (`routines::script`), as `role`: each statement audited once, by the
 /// runner. Sent with no session, a script of several statements is one of its own, which ends
 /// with it (a transaction left open too), as POST /sql makes it.
-async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::routines::Outcome> {
+async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Answer> {
     // A transaction word alone, with no session, has nothing to hold it: refused by name. Several statements in one call
     // (BEGIN; …; COMMIT) run as one script, in a session of their own, so they are a transaction.
     let parts = crate::routines::split(sql).len();
@@ -391,14 +391,18 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::routines::with_notices(crate::routines::one(app, sql, who, job.map(String::from))).await;
-    answer(out, heard)
+    answer(out, heard).await
 }
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-fn answer(out: Result<crate::routines::Outcome>, heard: Vec<String>) -> Result<String> {
-    match out {
-        Ok(crate::routines::Outcome::Rows(batches)) => Rows { notices: heard, ..Rows::of(&batches, ROWS)? }.text(),
-        Ok(crate::routines::Outcome::Done(mut v)) => {
+async fn answer(out: Result<crate::answer::Answer>, heard: Vec<String>) -> Result<String> {
+    let whole = match out {
+        Ok(answer) => answer.whole().await,
+        Err(e) => Err(e),
+    };
+    match whole.map(|w| (w.status.said, w.rows)) {
+        Ok((None, batches)) => Rows { notices: heard, ..Rows::of(&batches, ROWS)? }.text(),
+        Ok((Some(mut v), _)) => {
             if !heard.is_empty() {
                 v["notices"] = json!(heard);
             }

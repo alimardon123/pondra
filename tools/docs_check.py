@@ -6,7 +6,7 @@ against a fresh node, so the docs can't fall behind the code.
   python3 tools/docs_check.py site/src/content/docs/guides/views.mdx
   python3 tools/docs_check.py --links              # every link between pages lands on a page and a heading
   python3 tools/docs_check.py --write-glossary     # docs/glossary.md and the site's glossary, written from GET /kinds
-  python3 tools/docs_check.py --write-refused      # statements.mdx's refused tables, written from pondra.statements and pondra.functions
+  python3 tools/docs_check.py --write-tables       # the tables written from the lists: statements.mdx's refusals, observability.mdx's metrics
 
 A page gets its own lake and a node on the ports the docs use: HTTP 8080, Postgres 5432, Kafka
 9092, Flight 8815 (and Python functions on). Its frontmatter's `setup:` SQL runs first, unseen.
@@ -325,14 +325,31 @@ def kinds_rows():
         shutil.rmtree(work, ignore_errors=True)
 
 
-# The tables of what is refused by name (statements.mdx), each between `{/* refused:<name> */}` and
-# `{/* /refused:<name> */}`, written from the lists the registry gives: a refusal added to the code is in
-# them, and one taken out goes (step 12, PR 5).
-REFUSED_PAGE = os.path.join(ROOT, "site", "src", "content", "docs", "sql", "statements.mdx")
-REFUSED_TABLES = {  # name: (the rows' query, the first column's heading)
-    "statements": ("SELECT coalesce(example, statement) AS name, refused, code FROM pondra.statements WHERE refused IS NOT NULL ORDER BY name", "Statement"),
-    "functions": ("SELECT name, refused, code FROM pondra.functions WHERE refused IS NOT NULL ORDER BY name", "Function"),
+# The tables a page has that are written from the lists the registry gives, each between `{/* <name> */}` and
+# `{/* /<name> */}`: what is refused by name (statements.mdx, step 12 PR 5) and every metric (observability.mdx). A
+# refusal or a metric added to the code is in them, and one taken out goes.
+DOCS = os.path.join(ROOT, "site", "src", "content", "docs")
+GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cells)
+    "refused:statements": (
+        os.path.join(DOCS, "sql", "statements.mdx"),
+        "SELECT coalesce(example, statement) AS name, refused, code FROM pondra.statements WHERE refused IS NOT NULL ORDER BY name",
+        ("Statement", "What it says"),
+        lambda r: (code_span(r["name"]), f"{code_span(r['refused'])} (`{r['code']}`)"),
+    ),
+    "refused:functions": (
+        os.path.join(DOCS, "sql", "statements.mdx"),
+        "SELECT name, refused, code FROM pondra.functions WHERE refused IS NOT NULL ORDER BY name",
+        ("Function", "What it says"),
+        lambda r: (code_span(r["name"]), f"{code_span(r['refused'])} (`{r['code']}`)"),
+    ),
+    "metrics": (
+        os.path.join(DOCS, "guides", "observability.mdx"),
+        "SELECT name, kind, help FROM pondra.metrics GROUP BY name, kind, help ORDER BY name",
+        ("Metric", "Kind", "What it counts"),
+        lambda r: (code_span("pondra_" + r["name"]), r["kind"], prose(r["help"])),
+    ),
 }
+GENERATED_PAGES = sorted({page for page, *_ in GENERATED.values()})
 
 
 def code_span(text):
@@ -343,50 +360,64 @@ def code_span(text):
     return f"{ticks}{pad}{text}{pad}{ticks}"
 
 
-def refused_table(rows, heading):
-    """One refused table: each row's name and what it says, with its SQLSTATE."""
-    lines = [f"| {heading} | What it says |", "|---|---|"]
-    lines += [f"| {code_span(r['name'])} | {code_span(r['refused'])} (`{r['code']}`) |" for r in rows]
+def prose(text):
+    """`text` as plain words in a table's cell: what MDX or a table would read as its own (`|`, `{`, `<`) escaped."""
+    return text.replace("|", "\\|").replace("{", "\\{").replace("<", "&lt;")
+
+
+def generated_table(rows, head, cells):
+    """One generated table: its head, then a line a row."""
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    lines += ["| " + " | ".join(cells(r)) + " |" for r in rows]
     return "\n".join(lines)
 
 
-def refused_rows():
-    """Each refused table's rows, from a node of its own on a lake made for the moment."""
+def generated_rows():
+    """Each generated table's rows, from a node of its own on a lake made for the moment."""
     busy = [n for n, p in PORTS.items() if not free(p)]
     if busy:
         raise RuntimeError(f"ports in use: {busy} (stop what holds them)")
-    work = tempfile.mkdtemp(prefix="pondra-refused-")
+    work = tempfile.mkdtemp(prefix="pondra-generated-")
     node, _ = start_node(work)
     try:
         if not wait_http(f"http://127.0.0.1:{PORTS['http']}/stats"):
             raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
-        return {name: json.loads(sql(q)) for name, (q, _) in REFUSED_TABLES.items()}
+        return {name: json.loads(sql(q)) for name, (_, q, _, _) in GENERATED.items()}
     finally:
         stop_node(node)
         shutil.rmtree(work, ignore_errors=True)
 
 
-def refused_page(text, rows):
-    """`text` (statements.mdx) with each refused table written again from `rows`; an error if a table's markers aren't there."""
-    for name, (_, heading) in REFUSED_TABLES.items():
-        start, end = f"{{/* refused:{name} */}}", f"{{/* /refused:{name} */}}"
+def generated_page(path, text, rows):
+    """`text` (the page at `path`) with each of its generated tables written again from `rows`; an error if a table's
+    markers aren't there."""
+    for name, (page, _, head, cells) in GENERATED.items():
+        if page != path:
+            continue
+        start, end = f"{{/* {name} */}}", f"{{/* /{name} */}}"
         if text.count(start) != 1 or text.count(end) != 1:
-            raise RuntimeError(f"{os.path.relpath(REFUSED_PAGE, ROOT)} has no one {start} … {end}")
+            raise RuntimeError(f"{os.path.relpath(path, ROOT)} has no one {start} … {end}")
         before, rest = text.split(start)
         _, after = rest.split(end)
-        text = f"{before}{start}\n{refused_table(rows[name], heading)}\n{end}{after}"
+        text = f"{before}{start}\n{generated_table(rows[name], head, cells)}\n{end}{after}"
     return text
 
 
-def refused_checks():
-    """statements.mdx's refused tables as a page's report: out of date when they aren't what the lists say now."""
-    text = open(REFUSED_PAGE, encoding="utf-8").read()
+def generated_checks(paths):
+    """Each page's generated tables as its report: out of date when they aren't what the lists say now."""
     try:
-        ok = refused_page(text, refused_rows()) == text
-        error = "out of date: python3 tools/docs_check.py --write-refused"
+        rows = generated_rows()
     except RuntimeError as e:
-        ok, error = False, str(e)
-    return [{"page": REFUSED_PAGE, "ran": 0, "ok": ok, **({} if ok else {"error": error})}]
+        return [{"page": path, "ran": 0, "ok": False, "error": str(e)} for path in paths]
+    reports = []
+    for path in paths:
+        text = open(path, encoding="utf-8").read()
+        try:
+            ok, error = generated_page(path, text, rows) == text, "out of date: python3 tools/docs_check.py --write-tables"
+        except RuntimeError as e:
+            ok, error = False, str(e)
+        reports.append({"page": path, "ran": 0, "ok": ok, **({} if ok else {"error": error})})
+    return reports
 
 
 def glossary_checks():
@@ -402,7 +433,6 @@ def glossary_checks():
 # run or set, read from the code and the binary's own --help, so a new route, flag, method or
 # variable fails the check until its reference page names it. A name left out on purpose is in
 # UNLISTED with its reason, one by one, never a pattern.
-DOCS = os.path.join(ROOT, "site", "src", "content", "docs")
 UNLISTED = {
     "load_ipython_extension": "IPython calls it for `%load_ext pondra`, which the Python reference shows",
     "expr": "frame.py's own helper (an Expr from a value or SQL), not one of Polars' names",
@@ -571,7 +601,7 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--offset", type=int, default=0, help="move every port by this much (and the examples' too), to run beside another check")
     ap.add_argument("--write-glossary", action="store_true", help="write docs/glossary.md and the site's glossary from GET /kinds, and stop")
-    ap.add_argument("--write-refused", action="store_true", help="write statements.mdx's refused tables from pondra.statements and pondra.functions, and stop")
+    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (statements.mdx's refusals, observability.mdx's metrics), and stop")
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
     a = ap.parse_args()
@@ -584,10 +614,12 @@ def main():
             open(path, "w", encoding="utf-8").write(text)
             print(f"wrote {os.path.relpath(path, ROOT)}", flush=True)
         sys.exit(0)
-    if a.write_refused:
-        text = open(REFUSED_PAGE, encoding="utf-8").read()
-        open(REFUSED_PAGE, "w", encoding="utf-8").write(refused_page(text, refused_rows()))
-        print(f"wrote {os.path.relpath(REFUSED_PAGE, ROOT)}", flush=True)
+    if a.write_tables:
+        rows = generated_rows()
+        for path in GENERATED_PAGES:
+            text = open(path, encoding="utf-8").read()
+            open(path, "w", encoding="utf-8").write(generated_page(path, text, rows))
+            print(f"wrote {os.path.relpath(path, ROOT)}", flush=True)
         sys.exit(0)
     everything = not a.paths and not a.coverage and not a.links
     if everything:
@@ -618,10 +650,11 @@ def main():
             print(f"{'ok  ' if r['ok'] else 'FAIL'} {os.path.relpath(r['page'], ROOT)} (generated from GET /kinds)", flush=True)
             if not r["ok"]:
                 print(f"     {r['error']}\n", flush=True)
-    if everything or any(os.path.abspath(p) == REFUSED_PAGE for p in a.paths):
-        for r in refused_checks():
+    named = [p for p in GENERATED_PAGES if everything or any(os.path.abspath(q) == p for q in a.paths)]
+    if named:
+        for r in generated_checks(named):
             results.append(r)
-            print(f"{'ok  ' if r['ok'] else 'FAIL'} {os.path.relpath(r['page'], ROOT)} (its refused tables, from pondra.statements and pondra.functions)", flush=True)
+            print(f"{'ok  ' if r['ok'] else 'FAIL'} {os.path.relpath(r['page'], ROOT)} (its tables written from the lists)", flush=True)
             if not r["ok"]:
                 print(f"     {r['error']}\n", flush=True)
     if everything or a.coverage:

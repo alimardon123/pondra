@@ -44,8 +44,8 @@ it, and `gcp.sh … --dry-run` prints every command instead of running it.
   external addresses, and the disks (200 GB a node, 30 GB the client; `--local-ssd` adds 375 GB a
   node). A free-trial project's quota is far below that; ask for more, which may mean upgrading
   the account (the trial's credit still pays).
-- An ssh key, loaded in your agent (`ssh-keygen -t ed25519`, `ssh-add`): the VMs trust its public
-  key, and the client VM uses it, forwarded, to reach the nodes.
+- An ssh key (`ssh-keygen -t ed25519`): the VMs trust its public key. `up` also makes
+  `client_key`, which `sync` gives the client VM for its own ssh to the nodes.
 - A Linux or macOS shell with `gcloud`, `ssh` and this repository: Google Cloud Shell has all
   three (WSL on Windows works too).
 - The Linux binary: a release's (`curl -fsSL https://github.com/alimardon123/pondra/releases/latest/download/pondra-linux-x64.tar.gz | tar xz`,
@@ -58,7 +58,7 @@ it, and `gcp.sh … --dry-run` prints every command instead of running it.
 tools/cloud/gcp.sh up 6 --local-ssd      # 6 nodes + a client, a firewall, gs://<project>-pondra-bench;
                                          # writes hosts.txt, hosts.internal.txt, client.txt, env.sh
 tools/cloud/gcp.sh sync                  # this kit, the queries and the binary, to the client VM
-ssh -A "$(cut -d' ' -f1 client.txt)"     # and, on the client VM (it reaches the nodes' private ports):
+ssh "$(cut -d' ' -f1 client.txt)"        # and, on the client VM (it reaches the nodes' private ports):
 cd pondra
 
 # data: SF100 made in 6 parts, one per node (tpchgen-cli --parts 6 --part i), copied to the
@@ -107,3 +107,35 @@ and `--ssh-from` too (`gcp.sh` has the list). The nodes' serve flags are `--memo
 says otherwise. To check the kit without a cloud, `tools/cloud/scale.py --local --nodes 3` runs
 the same steps on this machine (nodes on 127.0.0.1, a small stand-in for the data; the binary
 at `target/release/pondra`): it checks the plumbing, it is not a benchmark.
+
+## On a Google Cloud free trial, from a Claude session
+
+The trial allows 8 vCPUs running at once and no quota increase, so SF100 on 6 nodes does not fit;
+these do, in us-central1 by the bucket (about $0.40 an hour each, from the $300 credit):
+
+| | `gcp.sh up …` | vCPUs |
+|---|---|---|
+| small cluster (forming, failures, shuffles, soak) | `3 --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 100` | 3 × 2 + 2 |
+| one box for single-node runs (SF10, ClickBench) | `1 --machine n2-highmem-4 --client-machine e2-standard-2 --disk-gb 100` | 4 + 2 |
+
+Once, the owner runs `gcp_setup.sh` in Cloud Shell: a project of its own, a service account
+`pondra-claude` with only the VMs, firewall rules, buckets and IAP ssh of that project, one
+`pondra-vm` the VMs run as (the buckets' objects only), a budget alert with credits not counted,
+and `pondra-claude`'s key, which the owner puts in the cloud environment as `GCP_SA_KEY` (run again,
+it makes a new key and the old one stops working). Then, in a session:
+
+```
+tools/cloud/gcp.sh login                       # gcloud as pondra-claude, its project, ssh and a key
+p=$(gcloud config get-value project)
+tools/cloud/gcp.sh up 3 --iap --vm-account "pondra-vm@$p.iam.gserviceaccount.com" --max-hours 4 \
+  --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 100
+tools/cloud/gcp.sh sync
+ssh -F ssh_config "$(cut -d' ' -f1 client.txt)"   # on the client: PONDRA_SERVE_FLAGS='--memory-gb 12 --cache-dir /mnt/ssd/pondra-cache'
+tools/cloud/gcp.sh down                        # always, when the run is over
+```
+
+`--iap` because a session reaches the internet only over HTTPS: ssh goes through Google's IAP
+tunnel, and nothing but the tunnel may ssh in. The key never leaves the session's home
+(`~/.config/pondra/gcp-key.json`) and the VMs hold none. Known gap: `storage.admin` and
+`compute.instanceAdmin.v1` include setting a bucket's or a disk's IAM, so the key could share the
+test data outside the project; nothing else is in it.

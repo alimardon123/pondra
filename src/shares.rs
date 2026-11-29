@@ -98,8 +98,13 @@ pub(crate) static ENTRIES: &[crate::statements::Statement] = &[
     entry(&["ALTER", "RECIPIENT"], "a recipient's token, rotated"),
     entry(&["DROP", "SHARE"], "drops a share"),
     entry(&["DROP", "RECIPIENT"], "drops a recipient"),
-    entry(&["CREATE", "OR", "REPLACE", "SHARE"], "refused: replacing a share would drop its tables and grants"),
-    entry(&["CREATE", "OR", "REPLACE", "RECIPIENT"], "refused: replacing a recipient would drop its token and shares"),
+];
+
+/// Replacing a share would drop its tables and grants, and replacing a recipient would end its token (invariant 192):
+/// refused by their words, as the core's `CREATE OR REPLACE SCHEMA` is.
+pub(crate) static REFUSED: &[crate::refusals::Refused] = &[
+    crate::core_statements::refused(&["CREATE", "OR", "REPLACE", "SHARE"], "{}: replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is"),
+    crate::core_statements::refused(&["CREATE", "OR", "REPLACE", "RECIPIENT"], "{}: replacing one would drop its token and the shares granted to it; CREATE RECIPIENT IF NOT EXISTS leaves one that is there as it is"),
 ];
 
 const fn entry(words: &'static [&'static str], about: &'static str) -> crate::statements::Statement {
@@ -108,11 +113,6 @@ const fn entry(words: &'static [&'static str], about: &'static str) -> crate::st
 }
 
 fn read(w: &mut Words) -> Result<crate::write::Stmt> {
-    if w.begins(&["CREATE", "OR", "REPLACE"]) {
-        w.expect_all(&["create", "or", "replace"])?;
-        let kind = w.next().map(|k| k.word()).unwrap_or_default();
-        return Ok(crate::core_statements::replacing(&kind, if kind == "share" { "its tables and grants" } else { "its token and the shares granted to it" }));
-    }
     Ok(said(w))
 }
 
@@ -561,7 +561,7 @@ mod tests {
         assert!(matches!(statement("GRANT INSERT ON SHARE acme TO RECIPIENT r"), Some(crate::write::Stmt::Invalid(_))));
         // (OR REPLACE would drop a share's tables and grants, or end a recipient's token: refused, invariant 192)
         for sql in ["CREATE OR REPLACE SHARE acme", "create or replace recipient acme_corp"] {
-            assert!(matches!(crate::write::parse(sql), Some(crate::write::Stmt::Invalid(e)) if e.contains("replacing one would drop")), "{sql}");
+            assert!(matches!(crate::write::parse(sql), Some(crate::write::Stmt::Refused("0A000", e)) if e.contains("replacing one would drop")), "{sql}");
         }
     }
 }

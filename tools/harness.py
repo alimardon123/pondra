@@ -11877,6 +11877,17 @@ def users():
     checks["a REVOKE in the middle of a Flight DoPut stops it at its next batch (42P01), a DROP USER ends it (28000), and the batches before stay written"] = \
         put_said["revoked"][0] == 1 and "no table flown" in str(put_said["revoked"][1]) and put_said["dropped"][0] == 1 \
         and "signed out" in str(put_said["dropped"][1]) and put_said["rows"] == [{"n": 2}] or put_said
+    # (signed in again as at every door, `signin::again`, step 7 piece 5: once its sign-in is stale, a credential that signed
+    # in once is no guess. Its refusal is audited once, "sign in again", not also as a wrong sign-in counted and paused)
+    flo_log = lambda: as_(A.port, boss, "SELECT statement FROM pondra.audit WHERE \"user\" = 'flo' AND door = 'flight' AND outcome = 'refused' AND statement LIKE 'sign in%' ORDER BY at")  # (not the batch it refused)
+    for _ in range(40):  # (written a moment later, in batches)
+        if isinstance(flo_said := flo_log(), list) and flo_said:
+            break
+        time.sleep(0.25)
+    time.sleep(0.5)
+    shown_info["flo's refusals at Flight"] = flo_said = flo_log()
+    checks["…the DoPut its user's DROP ended is refused once in the audit log, as 'sign in again', and not as a wrong sign-in too"] = \
+        flo_said == [{"statement": "sign in again"}] or flo_said
     # ALTER USER … NOLOGIN, alone or beside another option, keeps it from signing in; nothing to change is a usage error, 42601 (11-08 audit M12)
     as_(A.port, boss, "CREATE USER nol PASSWORD 'nol-password-1'")
     nol = basic("nol", "nol-password-1")
@@ -18492,7 +18503,7 @@ def objects():
     checks["macros, secrets, external tables, a session's temporary tables, views and secrets: IF NOT EXISTS, OR REPLACE, both refused"] = \
         macros == [[{"x": 2}], [{"x": 4}], 500] and secrets == [True, 409, [{"scope": "http://127.0.0.1:9/c/"}], 500] \
         and externals == [True, 409, [{"a": 1}], [{"a": "1"}], 400] and temps == [200, 200, {"secret": "ts", "temporary": True, "exists": True}, [{"a": 1}], [{"a": 3}], 500, 500, 500, 500]
-    checks["OR REPLACE of a schema, a database, a user or a role: refused, saying what it would drop"] = all(k[0] == 500 for k in kept) \
+    checks["OR REPLACE of a schema, a database, a user or a role: refused by its words (501, 0A000), saying what it would drop"] = all(k[0] == 501 for k in kept) \
         and all("everything in it" in str(k[2]) for k in kept[:2]) and all("rights given to it" in str(k[2]) for k in kept[2:])
     # DETACH: rows stay, the flow stops, what follows keeps following the table
     q("ALTER MATERIALIZED VIEW eu DETACH")
@@ -19546,8 +19557,8 @@ def enums():
     q("CREATE TABLE people (id INT, name TEXT, feeling mood)")
     q("CREATE TABLE t2 (id INT, size ENUM('s', 'm', 'l'))")
     info["types"] = [same, again, bad_types, temp_enum]
-    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat 409, the rest 500)"] = \
-        same[0] == 200 and again[0] == 409 and all(r[0] == 500 for r in bad_types) and temp_enum[0] == 500
+    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat 409, OR REPLACE by its words 501, the rest 500)"] = \
+        same[0] == 200 and again[0] == 409 and all(r[0] == 500 for r in bad_types[:2]) and bad_types[2][0] == 501 and temp_enum[0] == 500
     # Labels and NULL go in from every door; SELECT reads them back as text
     q("INSERT INTO people VALUES (1, 'Ann', 'happy'), (2, 'Bo', 'sad'), (3, 'Cy', NULL)")
     q("INSERT INTO people SELECT id + 10, name, feeling FROM people WHERE id = 2")
