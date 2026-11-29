@@ -30,16 +30,77 @@ FIXTURE = os.path.join(HERE, "examples.json")
 BASELINE = os.path.join(HERE, "baseline.json")
 WRONG = os.path.join(HERE, "wrong.json")
 TABLE_LINE = re.compile(r"^\+[-+]+\+$")
+# (the names PySpark's functions module imports from typing: its doctests see them, as the module's globals)
+TYPING = {name: getattr(__import__("typing"), name) for name in ("Any", "Callable", "Dict", "List", "Optional", "Tuple", "Union", "cast")}
 
 
 # ---------------------------------------------------------------- rendering: a table's cells and a value's repr
 
+def day_time(td):
+    """A day-time interval as show() writes it: INTERVAL '1 12:30:01.001001' DAY TO SECOND."""
+    h, rem = divmod(td.seconds, 3600)
+    m, s = divmod(rem, 60)
+    frac = f".{td.microseconds:06d}".rstrip("0") if td.microseconds else ""
+    return f"INTERVAL '{td.days} {h:02d}:{m:02d}:{s:02d}{frac}' DAY TO SECOND"
+
+
+def calendar(v):
+    """A calendar interval (months, days, nanoseconds) as show() writes it: `100 years 11 months 1.5 seconds`, `0 seconds`."""
+    years = int(v.months / 12)
+    parts = [f"{years} years"] if years else []
+    if v.months - 12 * years:
+        parts.append(f"{v.months - 12 * years} months")
+    if v.days:
+        parts.append(f"{v.days} days")
+    us = int(v.nanoseconds / 1000)
+    hours = int(us / 3_600_000_000)
+    us -= hours * 3_600_000_000
+    mins = int(us / 60_000_000)
+    us -= mins * 60_000_000
+    secs = int(us / 1_000_000)
+    us -= secs * 1_000_000
+    if hours:
+        parts.append(f"{hours} hours")
+    if mins:
+        parts.append(f"{mins} minutes")
+    if secs or us:
+        parts.append(f"{secs}{'.' + f'{abs(us):06d}'.rstrip('0') if us else ''} seconds")
+    return " ".join(parts) or "0 seconds"
+
+
+def shown(v):
+    """A value as show() writes it: NULL, true or false, a number or a date as its text, a struct as {a, b}, a map as
+    {k -> v}, an array as [a, b], binary as hex bytes [53 70], an interval as INTERVAL … or 1 days 2 hours … seconds."""
+    if v is None:
+        return "NULL"
+    if v is True or v is False:
+        return "true" if v else "false"
+    if isinstance(v, float) and math.isnan(v):
+        return "NaN"
+    if isinstance(v, float) and math.isinf(v):
+        return "Infinity" if v > 0 else "-Infinity"
+    if isinstance(v, datetime.datetime):
+        return v.isoformat(sep=" ")
+    if isinstance(v, datetime.date):
+        return v.isoformat()
+    if isinstance(v, Row):
+        return "{" + ", ".join(shown(x) for x in v) + "}"
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{shown(k)} -> {shown(x)}" for k, x in v.items()) + "}"
+    if isinstance(v, list):
+        return "[" + ", ".join(shown(x) for x in v) + "]"
+    if isinstance(v, (bytes, bytearray)):
+        return "[" + " ".join(f"{b:02X}" for b in v) + "]"
+    if isinstance(v, datetime.timedelta):
+        return day_time(v)
+    if hasattr(v, "months") and hasattr(v, "nanoseconds"):
+        return calendar(v)
+    return str(v)
+
+
 def cell(v, width):
-    """One value as show() writes it: NULL, true or false, its text; cut to `width` (20 for show()'s default)."""
-    s = ("NULL" if v is None else "true" if v is True else "false" if v is False else
-         "NaN" if isinstance(v, float) and math.isnan(v) else "Infinity" if v == math.inf else "-Infinity" if v == -math.inf else
-         v.isoformat(sep=" ") if isinstance(v, datetime.datetime) else v.isoformat() if isinstance(v, datetime.date) else
-         "[" + ", ".join(cell(x, 0) for x in v) + "]" if isinstance(v, list) else str(v))
+    """One value as show() writes it, cut to `width` (20 for show()'s default)."""
+    s = shown(v)
     if width and len(s) > width:
         s = s[:width - 3] + "..." if width >= 4 else s[:width]
     return s
@@ -59,7 +120,8 @@ def pyrepr(v):
 
 
 def parse_table(text):
-    """(names, rows) of a show() grid: the cells of each line between the borders, stripped. A name may hold a
+    """(names, rows) of a show() grid: the cells of each line between the borders, as they are (show() pads a cell
+    to its column: on the left when truncating, on the right when not). A name may hold a
     `|` (`regexp_instr(str, \\d+(a|b|m), 0)`), so the cuts are the border's `+`, at their display column (a
     wide character, as CJK text is, takes two)."""
     lines = [ln for ln in text.splitlines() if ln.startswith(("+", "|"))]
@@ -73,13 +135,29 @@ def parse_table(text):
             at[col] = i
             col += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
         idx = [at[c] for c in cuts if c in at]
-        return [ln[a + 1:b].strip() for a, b in zip(idx, idx[1:])]
+        return [ln[a + 1:b] for a, b in zip(idx, idx[1:])]
     return cells(lines[head]), [cells(ln) for ln in lines[head + 2:last] if ln.startswith("|")]
 
 
+def width(s):
+    """A text's display width (a wide character takes two columns, as show()'s borders count them)."""
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def pad(s, cell_text, left):
+    """`s` padded to the display width of `cell_text` (a show() cell, which is its column's width): on the left when
+    show() truncates, on the right when it doesn't. A cut cell's text is compared without its padding."""
+    gap = width(cell_text) - width(s)
+    return s if gap < 0 else (" " * gap + s if left else s + " " * gap)
+
+
 def same_text(a, b):
-    """Equal texts, or two numbers equal to a relative 1e-9 (show() writes a double as Java does)."""
-    if a == b or (b.endswith("...") and a.startswith(b[:-3])) or (a.endswith("...") and b.startswith(a[:-3])):  # (a cut cell: "...")
+    """Equal texts, or two numbers equal to a relative 1e-9 (show() writes a double as Java does). A cut cell ("...")
+    matches a text that starts as it does, whatever its padding."""
+    if a == b:
+        return True
+    sa, sb = a.strip(), b.strip()
+    if (sb.endswith("...") and sa.startswith(sb[:-3])) or (sa.endswith("...") and sb.startswith(sa[:-3])):
         return True
     try:
         x, y = float(a), float(b)
@@ -132,27 +210,60 @@ class ToPondra(ast.NodeTransformer):
         return node
 
 
-def run(ex, ns):
-    """Run an example's statements in `ns`. Returns ("table", names, rows) for show() or ("value", text) otherwise."""
+def loads(source):
+    """The names an example's source reads."""
+    return {node.id for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+
+
+def bound(source):
+    """The names an example's source binds: assigned, or defined as a function or a class."""
+    out = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            out.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            out.add(node.name)
+    return out
+
+
+def run(ex, ns, assigned=frozenset(), api=""):
+    """Run an example's statements in `ns`. Returns ("table", names, rows, truncate) for show() or ("value", text) otherwise.
+    A called name the namespace lacks is PySpark's function of that name (F's), unless the unit binds it itself (then
+    its failed setup is what the example gets, not a function). PySpark's doctests run in its functions module's
+    globals, where its own functions shadow the builtins (`filter`, `sum`): so does F's explicit definition of a name,
+    for a functions example (`api` functions.…)."""
     tree = ast.fix_missing_locations(ToPondra().visit(ast.parse(ex["source"])))
-    for node in ast.walk(tree):  # (a called name the namespace lacks is PySpark's function of that name, as in its module)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in ns and not hasattr(builtins, node.func.id):
-            ns[node.func.id] = getattr(F, node.func.id)
+    shadows = api.startswith("functions.")  # (DataFrame's doctests run in its own module, where the builtins are themselves)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            name = node.func.id
+            if name in ns or name in assigned or (hasattr(builtins, name) and not (shadows and name in vars(F))):
+                continue
+            ns[name] = getattr(F, name)
     last = tree.body[-1] if tree.body else None
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         if ex["kind"] == "table":
-            call = last.value
-            if not (isinstance(last, ast.Expr) and isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "show"):
+            if isinstance(last, ast.Try):  # (a show() as the last statement of a try, its finally after it)
+                inner = last.body[-1] if last.body else None
+                call = inner.value if isinstance(inner, ast.Expr) else None
+            else:
+                call = last.value if isinstance(last, ast.Expr) else None
+            if not (isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "show"):
                 raise AssertionError("a table example that doesn't end in show()")
-            exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
-            df = eval(compile(ast.Expression(call.func.value), "<example>", "eval"), ns)
+            if isinstance(last, ast.Try):  # (the frame is taken out of the try's body, and the try runs as it is)
+                last.body[-1] = ast.Assign(targets=[ast.Name("__frame__", ast.Store())], value=call.func.value)
+                exec(compile(ast.fix_missing_locations(ast.Module([last], [])), "<example>", "exec"), ns)
+                df = ns.pop("__frame__")
+            else:
+                exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
+                df = eval(compile(ast.Expression(call.func.value), "<example>", "eval"), ns)
             given = dict(zip(("n", "truncate", "vertical"), map(ast.literal_eval, call.args)))
             given.update({k.arg: ast.literal_eval(k.value) for k in call.keywords})
             n, truncate = given.get("n", 20), given.get("truncate", True)
             rows = df.limit(n).collect()
             width = 20 if truncate is True else int(truncate or 0)
-            return ("table", [str(c) for c in df.columns], [[cell(v, width) for v in r] for r in rows])  # (names are never cut)
+            return ("table", [str(c) for c in df.columns], [[cell(v, width) for v in r] for r in rows], truncate)  # (names are never cut)
         value = None
         if isinstance(last, ast.Expr):
             exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
@@ -165,12 +276,16 @@ def run(ex, ns):
 
 
 def judge(ex, got):
-    """'equal', or the reason it differs from PySpark's answer."""
+    """'equal', or the reason it differs from PySpark's answer. A table's cells are padded as show() pads them, to the
+    width of the column in PySpark's table: on the left when it truncates (the default), else on the right."""
     if got[0] == "table":
-        _, names, rows = got
+        _, names, rows, truncate = got
         want_names, want_rows = parse_table(ex["want"])
-        if not same_row(names, want_names):
+        left = truncate is True or (isinstance(truncate, int) and not isinstance(truncate, bool) and truncate > 0)
+        fit = lambda row, want: [pad(s, w, left) for s, w in zip(row, want)]
+        if not same_row(fit(names, want_names), want_names):
             return f"column names {names} against {want_names}"
+        rows = [fit(r, w) for r, w in zip(rows, want_rows)] if len(rows) == len(want_rows) else [fit(r, want_names) for r in rows]
         return None if same_rows(rows, want_rows, ex.get("ordered", False)) else f"rows {rows[:3]} against {want_rows[:3]}"
     return None if same_value(got[1], ex["want"]) else f"value {got[1][:120]!r} against {ex['want'][:120]!r}"
 
@@ -180,19 +295,29 @@ def check_unit(unit, base):
     ns = dict(base)
     setup_problem = None  # (the first setup step that failed: what the examples after it need)
     results = []
+    assigned = set().union(*(bound(ex["source"]) for ex in unit["examples"] if not ex.get("skip")))
+    failed = {}  # (a name a failed setup step was to bind: its problem)
     for ex in unit["examples"]:
         if ex["kind"] == "none":
             if not ex.get("skip"):
                 try:
-                    run(ex, ns)
+                    run(ex, ns, assigned, unit["api"])
+                    for name in bound(ex["source"]):
+                        failed.pop(name, None)
                 except Exception as e:  # noqa: BLE001 (reported with the examples that need it)
                     setup_problem = setup_problem or f"{type(e).__name__}: {e}"[:200]
+                    failed.update({name: setup_problem for name in bound(ex["source"])})  # (the unit's first failure: the root)
             continue
         if ex.get("skip"):
             results.append((ex, "skipped", ex["skip"]))
             continue
+        stale = {problem for name, problem in failed.items() if name in loads(ex["source"])}
+        if stale:  # (the example reads a name its setup failed to make: it runs on nothing else, so it is not run)
+            problem = sorted(stale)[0]
+            results.append((ex, "refused" if problem.startswith("NotImplementedError") else "wrong", f"needs a setup step that failed: {problem}"))
+            continue
         try:
-            got = run(ex, ns)
+            got = run(ex, ns, assigned, unit["api"])
         except NotImplementedError as e:
             results.append((ex, "refused", str(e)[:200]))
             continue
@@ -235,7 +360,7 @@ def main():
         for unit in units:
             if only and unit["api"] not in only:
                 continue
-            base = {"spark": session, "Row": Row}
+            base = {"spark": session, "Row": Row, **TYPING}
             for ex, outcome, detail in check_unit(unit, base):
                 key = f"{unit['api']}:{ex['line']}"
                 if key in known and outcome == "wrong":

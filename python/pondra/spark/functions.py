@@ -6,7 +6,7 @@ concatenation with a null is null, `dayofweek` counts from Sunday = 1, …).
 """
 import re
 
-from . import Column, UserDefinedFunction, _col, _lit
+from . import Column, UserDefinedFunction, _col, _lit, _value_name
 from .errors import FALLBACK
 
 
@@ -40,8 +40,8 @@ def _spark_text(sql):
 
 
 def _name_of(v):
-    """A function's argument as its name: a column's, or the text of a value (a split's pattern)."""
-    return v._name if isinstance(v, Column) else str(v)
+    """A function's argument as its name: a column's, or the text of a value as PySpark writes it (a split's pattern, X'42')."""
+    return v._name if isinstance(v, Column) else _value_name(v)
 
 
 def _arg(v):
@@ -127,6 +127,10 @@ count_distinct = countDistinct
 
 
 def approx_count_distinct(c, rsd=None):
+    """The node's estimate. PySpark aims its estimate at an rsd, which the node's doesn't take: so an rsd is refused."""
+    if rsd is not None:
+        raise NotImplementedError("approx_count_distinct(c, rsd): the node's estimate takes no error to aim at, so an rsd is refused; "
+                                  "approx_count_distinct(c) is the node's estimate, and countDistinct(c) the exact count")
     return _f("approx_count_distinct", c, sql="approx_distinct")
 
 
@@ -155,18 +159,20 @@ def last_value(c, ignorenulls=False):
 
 
 def any_value(c, ignoreNulls=False):
-    """Any value of the group. With `ignoreNulls` the first one that isn't NULL (as SQL's IGNORE NULLS)."""
-    if ignoreNulls:
-        return _first_last("any_value", "first_value", c, True)
-    return _f("any_value", c)
+    """Any value of the group, as PySpark's: the first one, NULL included (the node's any_value skips NULLs, which PySpark's
+    doesn't); with `ignoreNulls` the first one that isn't NULL."""
+    return _first_last("any_value", "first_value", c, ignoreNulls)
 
 
 def _first_last(name, sql, c, ignorenulls):
     """PySpark's first and last: `ignorenulls` skips NULLs (`IGNORE NULLS`). Its name has no flag,
-    as PySpark's has none either."""
+    as PySpark's has none either. After a sort the group's first (last) row is the first (last) in that order:
+    GroupedData.agg puts the frame's sort in `_ordered`'s SQL."""
     x = c if isinstance(c, Column) else _col(c)
     skip = " IGNORE NULLS" if ignorenulls else ""
-    return Column(f"{sql}({x.sql}){skip}", f"{name}({x._name})")
+    out = Column(f"{sql}({x.sql}){skip}", f"{name}({x._name})")
+    out._ordered = lambda order: f"{sql}({x.sql} ORDER BY {order}){skip}"
+    return out
 
 
 def stddev(c):
@@ -353,9 +359,10 @@ def substring(c, pos, length):
 
 
 def concat(*cols):
-    """Null if any part is (PySpark's), unlike SQL's concat()."""
+    """Null if any part is (PySpark's), unlike SQL's concat(): an array too (the node's || skips a NULL array)."""
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
-    return Column("(" + " || ".join(c.sql for c in cs) + ")", f"concat({', '.join(c._name for c in cs)})")
+    nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE ({' || '.join(c.sql for c in cs)}) END)", f"concat({', '.join(c._name for c in cs)})")
 
 
 def concat_ws(sep, *cols):
@@ -371,14 +378,17 @@ def regexp_replace(c, pattern, replacement):
 
 def regexp_extract(c, pattern, idx):
     """PySpark's regexp_extract: group `idx` of the first match, '' when there is no match or the
-    group took no part, and NULL for a NULL. Group 0 is the whole match: the pattern goes in one more
-    group, which regexp_match then gives first."""
+    group took no part, and NULL for a NULL. The match is the whole text with the pattern in its middle,
+    and the group is replaced in: a group that took no part is '' there, where regexp_match drops it and
+    shifts the ones after it. Group 0 is the whole match: the pattern goes in one more group."""
     x = _col(c)
     group, pat = int(idx), pattern
     if group == 0:
         group, pat = 1, f"({pattern})"
-    got = f"coalesce((regexp_match({x.sql}, {_lit(pat).sql}))[{group}], '')"
-    return Column(f"CASE WHEN {x.sql} IS NULL THEN NULL ELSE {got} END", f"regexp_extract({x._name}, {pattern}, {idx})")
+    whole = "^[\\s\\S]*?(?:" + pat + ")[\\s\\S]*$"  # (any text before and after; the flags of the pattern are its own)
+    got = f"regexp_replace({x.sql}, {_lit(whole).sql}, {_lit('${' + str(group) + '}').sql})"
+    return Column(f"CASE WHEN {x.sql} IS NULL THEN NULL WHEN NOT regexp_like({x.sql}, {_lit(pat).sql}) THEN '' ELSE {got} END",
+                  f"regexp_extract({x._name}, {pattern}, {idx})")
 
 
 def split(c, pattern, limit=-1):
@@ -708,6 +718,103 @@ def filter(col, f):  # noqa: A001 (PySpark's name)
     raise NotImplementedError("filter(col, function): the node has no lambda functions; filter the elements in spark.sql, or with explode")
 
 
+def struct(*cols):
+    """PySpark's struct: its fields are named as PySpark names them: a column by its name (`age`), any other value
+    `col1`, `col2`, … by its place."""
+    cs = [c if isinstance(c, Column) else _col(c) for c in cols]
+    names = [c._name if c._named else f"col{i + 1}" for i, c in enumerate(cs)]
+    fields = ", ".join(f"{_lit(n).sql}, {c.sql}" for n, c in zip(names, cs))
+    return Column(f"named_struct({fields})", f"struct({', '.join(c._name for c in cs)})")
+
+
+def arrays_zip(*cols):
+    raise NotImplementedError("arrays_zip: the node names the fields of its structs 1, 2, …, where PySpark names them by their columns; "
+                              "write the zip in spark.sql, or explode the arrays")
+
+
+def shuffle(col, seed=None):
+    """A random order of the elements, as PySpark's; with a seed, PySpark's own order, which the node doesn't have."""
+    if seed is not None:
+        raise NotImplementedError("shuffle(array, seed): PySpark's seeded order isn't the node's; shuffle(array) without a seed is a random order here too")
+    x = _col(col)
+    return Column(f"shuffle({x.sql})", f"shuffle({x._name})")
+
+
+def array_size(col):
+    """The number of elements, NULL for a NULL array (the node's cardinality counts the elements of nested arrays too)."""
+    x = _col(col)
+    return Column(f"CAST(array_length({x.sql}) AS INT)", f"array_size({x._name})")
+
+
+def array_append(col, value):
+    """The array with `value` last; NULL for a NULL array (the node makes [value] of it)."""
+    x = _col(col)
+    v = value if isinstance(value, Column) else _lit(value)
+    return Column(f"(CASE WHEN {x.sql} IS NULL THEN NULL ELSE array_append({x.sql}, {v.sql}) END)", f"array_append({x._name}, {v._name})")
+
+
+def arrays_overlap(a1, a2):
+    """Whether the arrays share an element that isn't NULL. Otherwise NULL when both are non-empty and one holds a NULL,
+    and false. The node counts two NULLs as the same element, so those are told apart here."""
+    x, y = _col(a1), _col(a2)
+    both = f"array_intersect({x.sql}, {y.sql})"  # (distinct, a NULL in it once)
+    shared = (f"(CASE WHEN array_length({both}) = 0 THEN false WHEN array_length({both}) > 1 THEN true "
+              f"ELSE ({both})[1] IS NOT NULL END)")
+
+    def holds_null(s):
+        return f"(array_length(array_intersect({s}, make_array(NULL))) > 0)"
+
+    return Column(f"(CASE WHEN {x.sql} IS NULL OR {y.sql} IS NULL THEN NULL WHEN {shared} THEN true "
+                  f"WHEN ({holds_null(x.sql)} OR {holds_null(y.sql)}) AND array_length({x.sql}) > 0 AND array_length({y.sql}) > 0 "
+                  f"THEN NULL ELSE false END)", f"arrays_overlap({x._name}, {y._name})")
+
+
+def flatten(col):
+    """The elements of the arrays in an array. NULL where the array is NULL or holds a NULL array (the node drops the NULL)."""
+    x = _col(col)
+    return Column(f"(CASE WHEN {x.sql} IS NULL OR array_length(array_intersect({x.sql}, make_array(NULL))) > 0 "
+                  f"THEN NULL ELSE flatten({x.sql}) END)", f"flatten({x._name})")
+
+
+def json_object_keys(json):
+    """The keys of a JSON object, in its order, as an array; NULL where the text isn't an object."""
+    x = _col(json)
+    return Column(f"json_keys({x.sql})", f"json_object_keys({x._name})")
+
+
+def to_json(col, options=None):
+    if options is not None:
+        raise NotImplementedError("to_json(col, options): the options aren't here; write the JSON in spark.sql")
+    x = _col(col)
+    if x._name.startswith("parse_json("):  # (the node keeps the JSON text as written, where PySpark's variant is written compact)
+        raise NotImplementedError("to_json(parse_json(…)): JSON is text here, and is kept as it is written (its spaces too); "
+                                  "write the text itself, or spark.sql")
+    return Column(f"to_json({x.sql})", f"to_json({x._name})")
+
+
+def current_schema():
+    """The current schema's name: the lake's default schema, public, is PySpark's default database, `default`."""
+    return Column("(CASE WHEN current_schema() = 'public' THEN 'default' ELSE current_schema() END)", "current_schema()")
+
+
+# Functions of the node whose answer is the UTC one: refused while the session's time zone is set to another.
+_UTC_ONLY = {"from_unixtime", "unix_timestamp", "unix_seconds", "unix_millis", "unix_micros"}
+
+
+def _utc_session(name):
+    """Refuses a session time zone that isn't UTC: pondra's timestamps are UTC, and PySpark reads a timestamp as
+    local time in the session's zone when it makes epoch seconds of it, or the reverse."""
+    from . import SparkSession
+    session = SparkSession._active
+    zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
+    if zone is not None and zone not in ("UTC", "Etc/UTC"):
+        raise NotImplementedError(f"{name}: the session time zone is {zone}, and pondra's timestamps are UTC; "
+                                  "convert the timestamps in spark.sql with the zone, or unset spark.sql.session.timeZone")
+
+
+FALLBACK.update({"shuffle", "to_json", "flatten", "from_unixtime", "unix_timestamp", "unix_seconds", "unix_millis", "unix_micros"})
+
+
 # PySpark's names for functions it names unlike their SQL: the math ones in upper case, the arguments a call
 # leaves out (`make_interval(…, 0)`, `overlay(…, -1)`), the one it hides (shuffle's seed), and an alias.
 _UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "hypot",
@@ -728,4 +835,7 @@ def __getattr__(name):
         raise AttributeError(name)
     FALLBACK.add(name)  # (a node without it refuses it by name: errors.for_node_error)
     label = name.upper() if name in _UPPER else _ALIAS.get(name, name)
-    return lambda *cols: _f(label, *cols, sql=name, fill=_FILL.get(name, ()), shown=_SHOWN.get(name))
+    call = lambda *cols: _f(label, *cols, sql=name, fill=_FILL.get(name, ()), shown=_SHOWN.get(name))
+    if name in _UTC_ONLY:
+        return lambda *cols: (_utc_session(name), call(*cols))[1]
+    return call
