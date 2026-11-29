@@ -352,22 +352,14 @@ impl Startup {
         let discovery = format!("{}/.well-known/openid-configuration", bearer.issuer);
         let why = match crate::sso::bearer(first.data.as_deref().unwrap_or_default()).filter(|t| !t.is_empty()) {
             None => format!("{user} signs in with a token from the identity provider ({discovery})"),
-            Some(token) => match crate::users::sign_in(&app.lake, &app.auth, &user, &token).await {
-                Some(who) => {
-                    // (a token signs in its own principal under any name, as at every door: the audit names both)
-                    crate::audit::signed_as(app, &who.name, &user, "postgres", from, from.map(|a| a.ip()));
+            // (one sign-in at every door, `signin::Attempt::bearer`: whom the token signs in, the audit, 400 ms, never counted)
+            Some(token) => match crate::signin::Attempt::at(app, "postgres", from).bearer(&user, &token).await {
+                Ok(who) => {
                     let again = Again::Token { user: user.clone(), token: token.to_string() };
                     self.backend.signed_in(who.at("postgres", from), Some(again));
                     return self.ready(client).await;
                 }
-                None => {
-                    let why = crate::sso::why(&app.lake, &token).await.unwrap_or_else(|| format!("the token doesn't sign in {user}"));
-                    crate::audit::refused(app, &user, "postgres", from, "sign in", &why).await;
-                    // (the cost of a wrong guess, but not counted by `auth::Guesses`: a provider's token isn't
-                    // guessed, and counting it would lock the user out of the right one, invariant 381)
-                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                    format!("OAuth bearer authentication failed for user \"{user}\": {why}")
-                }
+                Err(r) => format!("OAuth bearer authentication failed for user \"{user}\": {}", r.words),
             },
         };
         let error = serde_json::json!({"status": "invalid_token", "openid-configuration": discovery, "scope": bearer.scope});

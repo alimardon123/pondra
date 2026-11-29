@@ -108,10 +108,12 @@ fn destination(to: &str) -> Result<String> {
 /// `GET /sso/callback?code=…&state=…`: the provider's answer. The page gets a session in its URL's
 /// fragment (or `pondra_error`); the command line a code to redeem (or `error`).
 pub async fn callback(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    // (a refusal is audited and costs 400 ms, as at every door: `signin::Attempt`)
+    let attempt = crate::signin::Attempt { client: Some(peer.client(&headers)), ..crate::signin::Attempt::at(&app, "http", Some(peer.addr)) };
     let Some(flow) = flow_of(&app, &headers).await else {
         let why = "this browser holds no sign-in of this node's, or it took longer than ten minutes: start it again";
-        crate::audit::refused_by(&app, "", "http", Some(peer.addr), Some(peer.client(&headers)), "sign in", why).await;
-        return (StatusCode::BAD_REQUEST, why).into_response();
+        let r = attempt.provider_refused(why, why.into()).await;
+        return (StatusCode::BAD_REQUEST, r.words).into_response();
     };
     let to = flow["to"].as_str().unwrap_or("/");
     let clear = format!("{COOKIE}=; Path={}; Max-Age=0; HttpOnly; SameSite=Lax", flow["c"].as_str().unwrap_or("/sso/"));
@@ -129,8 +131,8 @@ pub async fn callback(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Pee
     let (place, asks) = match ended {
         Ok(ended) => ended,
         Err(e) => {
-            crate::audit::refused_by(&app, "", "http", Some(peer.addr), Some(peer.client(&headers)), "sign in", &format!("identity provider {name}: {e:#}")).await;
-            let why = format!("not signed in through {name}: {}", crate::ext::said(&e)); // (as the sign-in dialog and the command line say it, a door's words)
+            // (as the sign-in dialog and the command line say it, a door's words; the audit keeps the whole cause)
+            let why = attempt.provider_refused(&format!("identity provider {name}: {e:#}"), format!("not signed in through {name}: {}", crate::ext::said(&e))).await.words;
             match flow["ch"].is_string() {
                 true => (with_query(to, "error", &why), None),
                 false => (format!("{to}#pondra_error={}", encode(&why)), None),

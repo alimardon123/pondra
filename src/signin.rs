@@ -12,7 +12,9 @@
 //!
 //! A door keeps only its own: its wire's codes, whether a password may cross a plain connection (`tls`), and what
 //! a credential that signs nobody in is where one isn't needed (an open node's caller, the shell's own). SCRAM's two
-//! messages are here too (`scram_first`, `scram_last`, piece 3); OAUTHBEARER's error round (piece 4) moves in next.
+//! messages are here too (`scram_first`, `scram_last`, piece 3), and OAUTHBEARER's token under a name (`bearer`, piece 4:
+//! Postgres's; Kafka's comes with no name, a `Credential::Token`), and a sign-in an identity provider's flow refused
+//! (`provider_refused`). A door keeps only its wire: OAUTHBEARER's error round, the browser's redirect.
 use crate::app::App;
 use crate::auth::{Credential, Principal};
 
@@ -163,6 +165,28 @@ impl Attempt<'_> {
             Some(p) => Ok((p, reply)),
             None => Err(self.refused(Kind::Password, user, WRONG_PASSWORD.into()).await),
         }
+    }
+
+    /// OAUTHBEARER's token, sent under `user` (Postgres's, as psql 18 sends an identity provider's): whom it signs in, as any
+    /// token does, its own principal under any name (audited naming both). Refused, it says why (`sso`'s words for a
+    /// provider's token), and it isn't counted: a provider's token isn't guessed, and counting it would lock the user out of
+    /// the right one (invariant 381). It is never a password, though a value in a token's form may be one (`users::signed_in`).
+    pub async fn bearer(&self, user: &str, token: &str) -> Result<Principal, Refusal> {
+        match crate::users::who_or_why(&self.app.lake, &self.app.auth, &Credential::Token(token.into()), self.vouched).await {
+            Ok(p) => {
+                crate::audit::signed_as(self.app, &p.name, user, self.door, self.from, self.client);
+                Ok(p)
+            }
+            Err(why) => Err(self.refused(Kind::Token, user, why.unwrap_or_else(|| format!("the token doesn't sign in {user}"))).await),
+        }
+    }
+
+    /// A sign-in an identity provider's flow refused (the browser's or the command line's last step, `sso_flow`): audited,
+    /// then said after `PAUSE`, as every refusal is. `audited`: the audit's words where they say more than the client is told.
+    pub async fn provider_refused(&self, audited: &str, words: String) -> Refusal {
+        crate::audit::refused_by(self.app, "", self.door, self.from, self.client, &self.what, audited).await;
+        tokio::time::sleep(PAUSE).await;
+        Refusal { kind: Kind::Token, words }
     }
 
     /// A credential that signed nobody in, refused: counted against its name from this address when it was checked as the
