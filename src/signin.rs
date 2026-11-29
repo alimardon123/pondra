@@ -14,7 +14,8 @@
 //! a credential that signs nobody in is where one isn't needed (an open node's caller, the shell's own). SCRAM's two
 //! messages are here too (`scram_first`, `scram_last`, piece 3), and OAUTHBEARER's token under a name (`bearer`, piece 4:
 //! Postgres's; Kafka's comes with no name, a `Credential::Token`), and a sign-in an identity provider's flow refused
-//! (`provider_refused`). A door keeps only its wire: OAUTHBEARER's error round, the browser's redirect.
+//! (`provider_refused`). A door keeps only its wire: OAUTHBEARER's error round, the browser's redirect. A connection or
+//! stream that outlives a change of who may do what signs in again here too (`again`, piece 5), with what it signed in with.
 use crate::app::App;
 use crate::auth::{Credential, Principal};
 
@@ -27,8 +28,18 @@ pub const WRONG_PASSWORD: &str = "wrong user name or password";
 /// What a password refused where one may not cross is (`Attempt::plain`); each door tells it with its way out.
 pub const PLAIN: &str = "a password crosses only TLS from another machine";
 
-/// What a token that signs nobody in is told (an identity provider's says why instead: `sso::why`).
+/// What a token that signs nobody in is told (an identity provider's says why instead: `users::who_or_why`).
 pub const WRONG_TOKEN: &str = "wrong token";
+
+/// What a credential held to sign in again is told once it signs in no more (`again`), at every door.
+pub const SIGNED_OUT: &str = "it can't sign in any more (dropped, NOLOGIN, its password changed, or its token revoked or ended)";
+
+/// Whom the credential a connection or stream signed in with signs in now, once its principal is stale (`Principal::again`,
+/// which audits a refusal as "sign in again"), at every door (piece 5). Not counted, paused or audited here: a credential
+/// that signed in once is no guess. Why not: an identity provider's words, else `SIGNED_OUT`.
+pub async fn again(app: &App, credential: &Credential) -> Result<Principal, String> {
+    crate::users::who_or_why(&app.lake, &app.auth, credential, false).await.map_err(|why| why.unwrap_or_else(|| SIGNED_OUT.into()))
+}
 
 /// One sign-in at a door: from where, and what it is audited as.
 pub struct Attempt<'a> {

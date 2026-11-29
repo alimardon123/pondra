@@ -187,15 +187,11 @@ enum Said {
 /// connection; signed in at an open node, once the node is open no more. (A password is hashed at most once a minute:
 /// `users::password_ok` remembers it.)
 async fn again(app: &App, said: &Said) -> std::result::Result<crate::auth::Principal, String> {
-    let now = match said {
-        Said::Open => app.open().await.then(|| crate::auth::Principal::of(Role::Admin)),
-        Said::Plain(user, password) => crate::users::sign_in(&app.lake, &app.auth, user, password).await,
-        Said::Bearer(token) => crate::users::who(&app.lake, &app.auth, &crate::auth::Credential::Token(token.clone())).await,
-    };
-    now.ok_or_else(|| match said {
-        Said::Open => "the lake now signs its users in (CREATE USER, or a token): connect again and sign in".to_string(),
-        _ => "it can't sign in any more (dropped, NOLOGIN, its password changed, or its token revoked or ended)".to_string(),
-    })
+    match said {
+        Said::Open => app.open().await.then(|| crate::auth::Principal::of(Role::Admin)).ok_or_else(|| "the lake now signs its users in (CREATE USER, or a token): connect again and sign in".to_string()),
+        Said::Plain(user, password) => crate::signin::again(app, &crate::auth::Credential::Password { user: user.clone(), password: password.clone() }).await,
+        Said::Bearer(token) => crate::signin::again(app, &crate::auth::Credential::Token(token.clone())).await,
+    }
 }
 
 async fn request(app: &App, me: &Broker, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &crate::tls::Peer, buf: Bytes) -> Result<Reply> {
