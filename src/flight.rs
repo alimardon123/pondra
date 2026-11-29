@@ -344,7 +344,7 @@ async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<Flown,
     let schema = match batches.is_empty() {
         false => first_announced(&batches),
         true => match statement::plain_of(app, &statement::as_pondra(sql).map_err(w.err())?, &who.scope).await.map_err(w.err())? {
-            Some((_, one)) => planned(app, &one, &who.scope).await.map_err(w.err())?,
+            Some((_, one)) => planned(app, &one.text, &who.scope).await.map_err(w.err())?,
             None => Schema::empty(),
         },
     };
@@ -950,7 +950,7 @@ impl FlightSqlService for Sql {
         let Some((_, one)) = in_session(crate::temp::named(&self.0.lake, session.clone()), async { statement::plain_of(&self.0, &read, &who.scope).await.map_err(w.err()) }).await? else {
             return kept(&self.0, &q.query, who, session, req.into_inner()).await;
         };
-        let schema = in_session(crate::temp::named(&self.0.lake, session), async { planned(&self.0, &one, &who.scope).await.map_err(w.err()) }).await?;
+        let schema = in_session(crate::temp::named(&self.0.lake, session), async { planned(&self.0, &one.text, &who.scope).await.map_err(w.err()) }).await?;
         let ticket = TicketStatementQuery { statement_handle: handle(&q.query, txn).into() };
         info(w, &schema, ticket.as_any().encode_to_vec(), req.into_inner())
     }
