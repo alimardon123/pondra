@@ -344,7 +344,9 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `F.approx_count_distinct(col)` | the distinct values, estimated |
 | `F.first(col)`, `F.last(col)` | the first and last value, in the order of the rows. Nulls count (see the caution) |
 | `F.stddev(col)`, `F.variance(col)` | the sample standard deviation and variance |
-| `F.collect_list(col)` | the values of the group, as a list |
+| `F.collect_list(col)`, `F.array_agg(col)` | the values of the group, as a list, the nulls left out |
+| `F.string_agg(col, sep)` | the values of the group joined by `sep` (by nothing, without one) |
+| `F.first_value(col)`, `F.last_value(col)`, `F.any_value(col)` | the first, last or any value of the group; `True` as the second argument skips the nulls |
 
 ```python
 o = spark.table("orders")
@@ -390,7 +392,11 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.log(col)` | the natural logarithm of one column |
 | `F.greatest(*cols)`, `F.least(*cols)` | the largest and smallest of the columns in each row |
 | `F.upper`, `F.lower`, `F.length` | the text in capitals, in small letters, and its length |
-| `F.trim`, `F.ltrim`, `F.rtrim` | removes spaces from both ends, the start, or the end |
+| `F.trim`, `F.ltrim`, `F.rtrim` | removes spaces from both ends, the start, or the end. A second argument, a column or `F.lit`, names the characters to remove instead |
+| `F.replace(col, search, repl)` | each `search` replaced by `repl`, or taken out when `repl` is left out |
+| `F.levenshtein(a, b)`, `F.levenshtein(a, b, n)` | the edits from one text to the other; with `n`, -1 when they are more than `n` apart |
+| `F.like(col, pattern)`, `F.ilike(col, pattern)` | the `LIKE` test as a column; `ilike` ignores case |
+| `F.parse_json(col)`, `F.get_json_object(col, path)`, `F.variant_get(col, path, type)` | JSON is text here: `parse_json` keeps the text (and doesn't refuse text that isn't JSON), `get_json_object` gives the text at `path` (`$.a.b`), and `variant_get` the value there as an `int`, `string` or so |
 | `F.substring(col, pos, len)` | `len` characters from `pos`, counted from 1 |
 | `F.concat(*cols)`, `F.concat_ws(sep, *cols)` | joins text; the second puts `sep` between the parts |
 | `F.regexp_replace(col, pattern, repl)` | replaces every match of a regular expression |
@@ -443,7 +449,9 @@ print(spark.range(1).select(
 | `F.dayofweek(col)` | the day of the week, Sunday is 1 |
 | `F.date_trunc(unit, col)` | the start of the `unit` (`"month"`, `"day"`, and so on) |
 | `F.datediff(end, start)` | the days from `start` to `end` |
-| `F.date_add(col, days)`, `F.date_sub(col, days)` | a date `days` later, or earlier |
+| `F.date_add(col, days)`, `F.date_sub(col, days)` | a date `days` later, or earlier. `F.dateadd` is `date_add` |
+| `F.add_months(col, n)`, `F.last_day(col)` | the date `n` months later, and the last day of the month |
+| `F.timestamp_add(unit, n, ts)` | `ts` moved by `n` of the `unit`, from `"year"` to `"minute"` (`n` a column or a number) |
 | `F.current_date()`, `F.current_timestamp()` | the date and the time now |
 
 ```python
@@ -470,6 +478,8 @@ print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp
 | `F.row_number()`, `F.rank()`, `F.dense_rank()` | the position in the window; the rank with gaps after ties; the rank without gaps. Each takes `.over(window)` |
 | `F.lag(col, n)`, `F.lead(col, n)` | the value `n` rows before, or after. Each takes `.over(window)` |
 | `F.asc(col)`, `F.desc(col)` | a sort key for `orderBy`: nulls first ascending, last descending |
+| `F.sort_array(col, asc=True)` | the elements of a list in order: ascending with the nulls first, or `asc=False` descending with them last |
+| `F.array_prepend(arr, value)` | the list with `value` first; NULL for a NULL list |
 
 ```python
 o = spark.table("orders")
@@ -640,6 +650,7 @@ True
 | `types.StructField(name, type, nullable)` | one column of a schema |
 | `types.StringType()`, `IntegerType()`, `LongType()`, `ShortType()`, `ByteType()`, `FloatType()`, `DoubleType()`, `BooleanType()`, `DateType()`, `TimestampType()`, `BinaryType()` | the types, for a schema or a cast |
 | `types.DecimalType(precision, scale)` | a decimal number |
+| `types.ArrayType(elementType)` | a list column in a schema, of `IntegerType`, `LongType`, `DoubleType`, `StringType` or `BooleanType` elements |
 | `TYPES` | the SQL type of each PySpark type name, such as `TYPES["bigint"]` |
 
 ```python
@@ -685,7 +696,10 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
 
 - What isn't covered raises `NotImplementedError` naming the way round: RDDs (use DataFrame methods
   or `spark.sql`), `pivot` (write a `CASE WHEN`), `readStream` (a materialized view),
-  `DeltaTable.forPath` (a Pondra table goes by name).
+  `DeltaTable.forPath` (a Pondra table goes by name). So do global temporary views, `Observation`,
+  `Column.outer` (a correlated subquery), `udtf`, the lambda functions (`exists`, `filter`), `rand(seed)`
+  and `randn(seed)` (PySpark's seeded numbers), `months_between` and `percentile_approx` (their answers
+  differ), `map_entries`, `try_to_number` with a format, and the JSON functions that need a VARIANT type.
 - A node's errors carry PySpark's names, from `pondra.spark.errors`: `AnalysisException` (a name
   that doesn't resolve, as `spark.table("missing")`), `ParseException` and `IllegalArgumentException`,
   picked by the SQLSTATE's class. `getSqlState()` gives the code, and `getErrorClass()` gives

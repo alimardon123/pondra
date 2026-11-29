@@ -1946,7 +1946,8 @@
      "source": "left._joinAsOf(\n    right, leftAsOfColumn=\"a\", rightAsOfColumn=\"a\"\n).select(left.a, 'left_val', 'right_val').sort(\"a\").collect()\n",
      "kind": "value",
      "line": 2803,
-     "want": "[Row(a=1, left_val='a', right_val=1),\n Row(a=5, left_val='b', right_val=3),\n Row(a=10, left_val='c', right_val=7)]\n"
+     "want": "[Row(a=1, left_val='a', right_val=1),\n Row(a=5, left_val='b', right_val=3),\n Row(a=10, left_val='c', right_val=7)]\n",
+     "skip": "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"
     },
     {
      "source": "from pyspark.sql import functions as sf\n",
@@ -1957,25 +1958,29 @@
      "source": "left._joinAsOf(\n    right, leftAsOfColumn=\"a\", rightAsOfColumn=\"a\", tolerance=sf.lit(1)\n).select(left.a, 'left_val', 'right_val').sort(\"a\").collect()\n",
      "kind": "value",
      "line": 2811,
-     "want": "[Row(a=1, left_val='a', right_val=1)]\n"
+     "want": "[Row(a=1, left_val='a', right_val=1)]\n",
+     "skip": "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"
     },
     {
      "source": "left._joinAsOf(\n    right, leftAsOfColumn=\"a\", rightAsOfColumn=\"a\", how=\"left\", tolerance=sf.lit(1)\n).select(left.a, 'left_val', 'right_val').sort(\"a\").collect()\n",
      "kind": "value",
      "line": 2816,
-     "want": "[Row(a=1, left_val='a', right_val=1),\n Row(a=5, left_val='b', right_val=None),\n Row(a=10, left_val='c', right_val=None)]\n"
+     "want": "[Row(a=1, left_val='a', right_val=1),\n Row(a=5, left_val='b', right_val=None),\n Row(a=10, left_val='c', right_val=None)]\n",
+     "skip": "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"
     },
     {
      "source": "left._joinAsOf(\n    right, leftAsOfColumn=\"a\", rightAsOfColumn=\"a\", allowExactMatches=False\n).select(left.a, 'left_val', 'right_val').sort(\"a\").collect()\n",
      "kind": "value",
      "line": 2823,
-     "want": "[Row(a=5, left_val='b', right_val=3),\n Row(a=10, left_val='c', right_val=7)]\n"
+     "want": "[Row(a=5, left_val='b', right_val=3),\n Row(a=10, left_val='c', right_val=7)]\n",
+     "skip": "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"
     },
     {
      "source": "left._joinAsOf(\n    right, leftAsOfColumn=\"a\", rightAsOfColumn=\"a\", direction=\"forward\"\n).select(left.a, 'left_val', 'right_val').sort(\"a\").collect()\n",
      "kind": "value",
      "line": 2829,
-     "want": "[Row(a=1, left_val='a', right_val=1),\n Row(a=5, left_val='b', right_val=6)]\n"
+     "want": "[Row(a=1, left_val='a', right_val=1),\n Row(a=5, left_val='b', right_val=6)]\n",
+     "skip": "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"
     }
    ]
   },
@@ -3616,7 +3621,8 @@
      "source": "df._ipython_key_completions_()\n",
      "kind": "value",
      "line": 5538,
-     "want": "['age', 'name']\n"
+     "want": "['age', 'name']\n",
+     "skip": "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"
     },
     {
      "source": "df = spark.createDataFrame([(2, \"Alice\"), (5, \"Bob\")], [\"age 1\", \"name?1\"])\n",
@@ -3627,7 +3633,8 @@
      "source": "df._ipython_key_completions_()\n",
      "kind": "value",
      "line": 5543,
-     "want": "['age 1', 'name?1']\n"
+     "want": "['age 1', 'name?1']\n",
+     "skip": "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"
     }
    ]
   },

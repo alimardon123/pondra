@@ -24,6 +24,8 @@ SKIPS = [
     (lambda e, w: re.search(r"SPARK_HOME|examples/src|os\.path\.join\(os\.environ|__file__", e.source),
      "reads a file of the Spark repository (SPARK_HOME, __file__)"),
     (lambda e, w: re.search(r"urllib|requests\.|urlopen|socket\.", e.source), "needs the network"),
+    (lambda e, w: re.search(r"\._joinAsOf\(|\._ipython_key_completions_\(", e.source),
+     "a private Spark method (_joinAsOf, _ipython_key_completions_), not part of the API"),
     (lambda e, w: re.search(r"== (Parsed |Analyzed |Optimized |Physical |)(Logical )?Plan|Statistics|InMemoryTableScan|Scan ExistingRDD",
                             w), "its output is a query plan, not a value"),
     (lambda e, w: w.lstrip().startswith("root"), "its output is printSchema's tree, not a value"),

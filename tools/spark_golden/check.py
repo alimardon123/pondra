@@ -16,7 +16,7 @@ A wrong one is known when wrong.json lists it (`api:line` -> why): it still runs
 on a wrong one that isn't listed, on equal falling below baseline.json's, and on more listed than baseline.json's
 `known`: the list only shrinks. `--update` raises equal and drops from wrong.json the listed ones no longer wrong.
 """
-import argparse, ast, builtins, contextlib, io, json, math, os, re, shutil, sys, tempfile, unicodedata
+import argparse, ast, builtins, contextlib, datetime, io, json, math, os, re, shutil, sys, tempfile, unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
@@ -38,7 +38,8 @@ def cell(v, width):
     """One value as show() writes it: NULL, true or false, its text; cut to `width` (20 for show()'s default)."""
     s = ("NULL" if v is None else "true" if v is True else "false" if v is False else
          "NaN" if isinstance(v, float) and math.isnan(v) else "Infinity" if v == math.inf else "-Infinity" if v == -math.inf else
-         v.isoformat(sep=" ") if hasattr(v, "isoformat") else "[" + ", ".join(cell(x, 0) for x in v) + "]" if isinstance(v, list) else str(v))
+         v.isoformat(sep=" ") if isinstance(v, datetime.datetime) else v.isoformat() if isinstance(v, datetime.date) else
+         "[" + ", ".join(cell(x, 0) for x in v) + "]" if isinstance(v, list) else str(v))
     if width and len(s) > width:
         s = s[:width - 3] + "..." if width >= 4 else s[:width]
     return s
