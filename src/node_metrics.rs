@@ -94,8 +94,8 @@ static CORE: &[Metric] = &[
     gauge("queries_waiting", "SQL queries waiting here for a turn", |_| one(get(&WAITING))),
     counter("query_seconds_total", "time spent in SQL queries", |l| one(get(&l.node.metrics.query_us) / 1e6)),
     counter("spread_queries_total", "queries run across the cluster from here", |l| one(get(&l.node.metrics.spread))),
-    counter("shuffled_queries_total", "…of them with a shuffle", |l| one(get(&l.node.metrics.shuffled))),
-    counter("ranged_queries_total", "…of them with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
+    counter("shuffled_queries_total", "queries run across the cluster from here with a shuffle", |l| one(get(&l.node.metrics.shuffled))),
+    counter("ranged_queries_total", "queries run across the cluster from here with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
     counter("files_scanned_total", "Parquet files queries read", |l| one(get(&l.node.metrics.files_scanned))),
     counter("catalog_records_total", "catalog records this node read and wrote", |l| {
         let m = &l.node.metrics;
@@ -165,12 +165,18 @@ const COLUMNS: &[(&str, crate::lists::Cell)] = {
     &[("name", Text), ("kind", Text), ("labels", Text), ("value", Number), ("help", Text)]
 };
 
-/// Every metric's samples now on `lake`, one row each.
+/// Every metric's samples now on `lake`, one row each, and one with a null value for a metric with none now: every metric
+/// is listed.
 fn rows(lake: &dyn std::any::Any) -> Vec<Value> {
     let Some(lake) = lake.downcast_ref::<Lake>() else { return vec![] };
     let mut out = vec![];
     for m in crate::registry::get().section::<Entries>().all() {
-        for (labels, value) in (m.read)(lake) {
+        let samples = (m.read)(lake);
+        if samples.is_empty() {
+            // (a metric with no sample now, such as a bucket's turns on a lake in a folder: listed, its value null)
+            out.push(serde_json::json!({"name": m.name, "kind": m.kind.word(), "labels": null, "value": null, "help": m.help}));
+        }
+        for (labels, value) in samples {
             let labels: Value = match labels.is_empty() {
                 true => Value::Null,
                 false => labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ").into(),

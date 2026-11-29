@@ -504,7 +504,8 @@ SELECT variable, type, default_value FROM pondra.settings WHERE name LIKE 'memor
 
 ## Metrics
 
-`pondra.metrics` reads the node's metrics as they are now, one row a sample: the same metrics
+`pondra.metrics` reads the node's metrics as they are now, one row a sample (and one with a null
+`value` for a metric with no sample now, such as a bucket's turns on a lake in a folder): the same metrics
 [`GET /metrics`](/pondra/guides/observability/#counters-for-prometheus-get-metrics) says in Prometheus' text, so a
 Postgres, Flight or MCP client, and a node in a program's process, in memory or in a page, reads them by SQL. What
 only a served node has (its role, the cluster, its leader's commits, jemalloc's count, the tables' totals) is in
@@ -515,7 +516,7 @@ only a served node has (its role, the cluster, its leader's commits, jemalloc's 
 | `name` | the metric's name without `pondra_`: `object_requests_total` |
 | `kind` | `counter` (only grows from the node's start) or `gauge` (a level now) |
 | `labels` | a sample's labels as `name=value`, joined with `, ` (`op=write`; `bucket=…, lake=…`); null for none |
-| `value` | the sample's value, a double |
+| `value` | the sample's value, a double; null for a metric with no sample now |
 | `help` | what it counts |
 
 ```sql
