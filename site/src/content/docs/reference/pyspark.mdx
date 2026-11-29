@@ -691,7 +691,8 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   picked by the SQLSTATE's class. `getSqlState()` gives the code, and `getErrorClass()` gives
   Pondra's name for the kind, not Spark's error class.
 - There is no Scala or Java client, no `SparkContext`, and no Spark Connect server.
-- `printSchema()` and `dtypes` show Arrow's type names (`int64`, `string_view`), not Spark's.
+- `printSchema()` shows Arrow's type names (`int64`, `string_view`), not Spark's. `dtypes` gives Spark's
+  names for the plain types (`bigint`, `string`, `double`, `timestamp`, `decimal(10,2)`) and Arrow's for the rest.
 - A UDF runs in Python on the nodes with the imports, helpers and constants it uses. Anything
   else from your notebook (a DataFrame, a connection) is refused with the fix in the message.
 - Put `orderBy` last. A `select`, `withColumn` or `withColumns` after it drops the sort.

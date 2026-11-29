@@ -16,7 +16,7 @@ A wrong one is known when wrong.json lists it (`api:line` -> why): it still runs
 on a wrong one that isn't listed, on equal falling below baseline.json's, and on more listed than baseline.json's
 `known`: the list only shrinks. `--update` raises equal and drops from wrong.json the listed ones no longer wrong.
 """
-import argparse, ast, builtins, contextlib, io, json, math, os, re, shutil, sys, tempfile
+import argparse, ast, builtins, contextlib, io, json, math, os, re, shutil, sys, tempfile, unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
@@ -58,11 +58,21 @@ def pyrepr(v):
 
 
 def parse_table(text):
-    """(names, rows) of a show() grid: the cells of each line between the borders, stripped."""
+    """(names, rows) of a show() grid: the cells of each line between the borders, stripped. A name may hold a
+    `|` (`regexp_instr(str, \\d+(a|b|m), 0)`), so the cuts are the border's `+`, at their display column (a
+    wide character, as CJK text is, takes two)."""
     lines = [ln for ln in text.splitlines() if ln.startswith(("+", "|"))]
     borders = [i for i, ln in enumerate(lines) if TABLE_LINE.match(ln)]
     head, last = borders[1] - 1, borders[-1]  # (border, header, border, rows, border)
-    cells = lambda ln: [c.strip() for c in ln.strip()[1:-1].split("|")]
+    cuts = [i for i, ch in enumerate(lines[borders[0]]) if ch == "+"]  # (a border is ASCII: its index is its column)
+
+    def cells(ln):
+        at, col = {}, 0
+        for i, ch in enumerate(ln):
+            at[col] = i
+            col += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        idx = [at[c] for c in cuts if c in at]
+        return [ln[a + 1:b].strip() for a, b in zip(idx, idx[1:])]
     return cells(lines[head]), [cells(ln) for ln in lines[head + 2:last] if ln.startswith("|")]
 
 
