@@ -615,6 +615,55 @@ pub fn changing(replaces: bool, deletes: bool) -> impl Iterator<Item = Action> {
     [(replaces, Action::Update), (deletes, Action::Delete)].into_iter().filter_map(|(asked, action)| asked.then_some(action))
 }
 
+/// When a stream that goes on ends (design §5 `follow`, step 6 piece 4: l7-wip/step6-piece4-follow-plan.md): once its
+/// caller may no longer have it. Every long-lived stream ends through it: the commit feed, `/watch`, `/live` and Flight's
+/// follow stream. A REVOKE, a DROP USER, a new password or a token taken back is a commit that moves the rights version
+/// (`Catalog::rights_changed`), so it is asked again as that commit is applied, on every node: one node's revoke ends a
+/// stream on another with the commit, not a second later. Else its credential's end (`Principal::until`): the one timer.
+/// Nothing else wakes it (11-08 audit M7: it woke every second, rights moved or not).
+///
+/// Asked again, its credential signs in the door's way (`signin::again`) and must still be let have the stream (`still`),
+/// else it ends, and is audited as `Principal::again` does. An open node's anyone (`who` None: nothing signed) goes on
+/// until the lake signs its users in, its first CREATE USER. The nodes' own (`operator`, a token's) never end. `who` is
+/// the caller its door signed in, given now: the stream is polled after the request's scope has ended.
+pub fn follow_until(app: crate::app::App, who: Option<Principal>, operator: bool, header: Option<String>, still: impl Fn(&Principal) -> bool + Send + Sync + 'static) -> impl std::future::Future<Output = ()> + Send + 'static {
+    async move {
+        if operator || who.as_ref().is_some_and(|w| w.operator) {
+            return std::future::pending().await;
+        }
+        let mut moved = app.lake.cat.rights_changed();
+        let mut who = who.unwrap_or_else(|| Principal::of(Role::None)); // (nothing signed: asked once the rights move)
+        loop {
+            moved.borrow_and_update(); // (seen before it is asked: a move while it signs in wakes the wait below)
+            let now = who.again(&app, || async {
+                match crate::signin::again(&app, &crate::auth::Credential::of_header(header.as_deref())).await {
+                    Ok(p) if still(&p) => Ok(p),
+                    _ if app.open().await => Ok(who.clone()), // (an open node's anyone, until it signs its users in)
+                    Ok(_) => Err("it may no longer have this answer (a grant taken back, or a superuser no more)".to_string()),
+                    Err(why) => Err(why),
+                }
+            });
+            who = match now.await {
+                None => who,
+                Some(Ok(p)) => p,
+                Some(Err(_)) => return,
+            };
+            // (its end, on the core's clock, as `stale` reads it: a millisecond past, so `stale` sees it ended. An end
+            // already past, as an open node's anyone may keep, waits for the rights alone)
+            let at = crate::clock::wall_ms();
+            let ends = who.until.filter(|u| *u >= at).map(|u| std::time::Duration::from_millis(u - at + 1));
+            tokio::select! {
+                moved = moved.changed() => {
+                    if moved.is_err() {
+                        return; // (the catalog is gone: its node stops)
+                    }
+                }
+                _ = async { match ends { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

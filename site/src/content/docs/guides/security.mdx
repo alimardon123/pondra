@@ -304,9 +304,10 @@ in svc under the name anyone`); Postgres takes one where it asks for the passwor
 user with no password, since SCRAM can't carry a token. A token sent as the password never counts as
 a wrong guess, and a password can't begin `pt_`, `ps_`, `pn_` or `pb_`, the forms of Pondra's tokens.
 A password is kept only as SCRAM's verifier and a token as its hash, so the catalog gives neither away. An answer that goes on
-(`/watch`, a live query, a Kafka connection, the commit stream) checks its sign-in again every 5
-seconds: once the user is dropped, its grant revoked, its superuser taken away or its session expired,
-the answer ends, and a Kafka client's next fetch is refused.
+(`/watch`, a live query, Flight's follow stream, the commit stream) ends as soon as its sign-in may no longer
+have it, on every node: the user dropped, its grant revoked or its superuser taken away end it with that
+statement's commit, and its session or token running out ends it then. A Kafka connection and a Postgres
+connection are asked again at their next fetch or statement, which is refused.
 
 ```python
 token = admin.sql("CREATE TOKEN nightly FOR USER ann EXPIRES IN '30 days'")["token"]

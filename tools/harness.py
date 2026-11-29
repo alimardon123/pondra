@@ -11512,9 +11512,36 @@ def users():
     open_pg = psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=anyone dbname=lake", connect_timeout=10, autocommit=True)  # (made while the lake is open)
     open_said = [open_pg.execute("SELECT 1 AS x").fetchall()]
     for q in ["CREATE SCHEMA sales", "CREATE TABLE sales.orders (id BIGINT, item VARCHAR, amount DOUBLE, card VARCHAR)", "INSERT INTO sales.orders VALUES (1, 'tea', 2.5, '4111'), (2, 'cake', 4.0, '5500')",
-              "CREATE TABLE hr (id BIGINT, salary DOUBLE)", "INSERT INTO hr VALUES (1, 100.0)", "CREATE TABLE notes (id BIGINT, text VARCHAR)", "INSERT INTO notes VALUES (1, 'hello')",
-              "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER"]:
+              "CREATE TABLE hr (id BIGINT, salary DOUBLE)", "INSERT INTO hr VALUES (1, 100.0)", "CREATE TABLE notes (id BIGINT, text VARCHAR)", "INSERT INTO notes VALUES (1, 'hello')"]:
         as_(A.port, None, q)
+    # An unsigned /watch made while the lake is open, on the leader and on the follower, ends with the CREATE USER that locks the
+    # lake: its commit moves the lake's rights, so each is asked again as it is applied, and signs in no more (step 6 piece 4)
+    def watched(port, out):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            c.request("GET", "/watch/sales.orders")
+            r = c.getresponse()
+            out["status"] = r.status
+            while chunk := r.read1(65536):
+                out["bytes"] = out.get("bytes", 0) + len(chunk)
+            out["ended"] = time.monotonic()
+        except Exception as e:
+            out["ended"] = time.monotonic()
+            out["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            c.close()
+    open_streams = {"leader": {}, "follower": {}}
+    until(lambda: as_(A.port + 1, None, "SELECT count(*) AS n FROM sales.orders"), [{"n": 2}], 20)  # (the follower has the table)
+    for name, port in (("leader", A.port), ("follower", A.port + 1)):
+        threading.Thread(target=watched, args=(port, open_streams[name]), daemon=True).start()
+    open_watching = until(lambda: all(s.get("status") == 200 for s in open_streams.values()), True, 10)
+    time.sleep(0.5)  # (each is waiting on the rights now)
+    locked_at = time.monotonic()
+    as_(A.port, None, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")
+    until(lambda: all("ended" in s for s in open_streams.values()), True, 10)
+    open_ended = {k: round(s["ended"] - locked_at, 3) for k, s in open_streams.items() if "ended" in s}
+    checks["an unsigned /watch made while the lake was open ends with the CREATE USER that locks it, on the leader and the follower, within 0.5 s (step 6 piece 4)"] = \
+        open_watching is True and set(open_ended) == {"leader", "follower"} and all(v <= 0.5 for v in open_ended.values())
     closed = until(lambda: as_(A.port, None, "SELECT 1 AS x"), "ERROR 401: b\"sign in: a token, or a user's name and password\"", 10)
     checks["open until a user who signs in exists; then nothing without a sign-in (no token set)"] = opened == [{"x": 1}] and closed.startswith("ERROR 401")
     # …and a Postgres connection made while it was open is ended at its next statement (the CREATE USER moved the lake's rights
@@ -11599,6 +11626,7 @@ def users():
     names = sorted(o["name"] for o in shown["objects"]["objects"]) if isinstance(shown["objects"], dict) else shown["objects"]
     shown_info = {k: v for k, v in shown.items() if k != "objects"} | {"objects": names}
     shown_info["open pg"] = open_said
+    shown_info["open streams, ended after the CREATE USER s"] = open_ended | {k: {x: str(y)[:200] for x, y in v.items()} for k, v in open_streams.items() if k not in open_ended}
     checks["a user is shown only the tables it may read (GET /objects) and no routine's code: /routines, information_schema, pg_proc, pondra.objects, SHOW CREATE (S27); an admin all of it"] = \
         names == ["notes", "orders"] and isinstance(shown["routines"], dict) and shown["routines"].get("leak", {}).get("body") == "" \
         and "INSERT INTO sales.refunds" in json.dumps(shown["boss_routines"]) and shown["defined"] == [(None,)] and shown["prosrc"] == [(None,)] \
@@ -14028,6 +14056,10 @@ def guarded():
     checks["an open GET /cluster/log ends when its sign-in stops being a superuser's: NOSUPERUSER ends the leader's stream and the follower's within 12 s, and a new one is refused (H4)"] = \
         flowing is True and not str(revoked).startswith("ERROR") and set(ended_after) == {"leader", "follower"} \
         and all(v <= 12 for v in ended_after.values()) and again.get("status") in (401, 403)
+    # (asked again as the commit that moves the lake's rights is applied, on each node: the follower's as it applies the leader's
+    # frame. No poll: within the statement's own time, not a second on: step 6 piece 4, `rights::follow_until`)
+    checks["the leader's GET /cluster/log and the follower's relay of it end with the NOSUPERUSER's commit, within 0.5 s of it, not at a poll (step 6 piece 4)"] = \
+        set(ended_after) == {"leader", "follower"} and all(v <= 0.5 for v in ended_after.values())
     # 11-02 H3: the other answers that go on end too when their caller may no longer have them, checked every 5 s (so within
     # 12 s): `/watch` as a user granted SELECT, by REVOKE; a superuser's live query, by DROP USER, and another's, by
     # NOSUPERUSER (its next answer is as its grants are then: none); a Kafka consumer signed in with a password, by the same
@@ -14073,16 +14105,21 @@ def guarded():
     ask(P, "INSERT INTO stock VALUES (11, 1.0)", auth=boss)  # (a new row: /watch sends it, the live queries a new count)
     h3_flowing = until(lambda: all(s.get("status") == 200 and s.get("bytes", 0) > 0 for s in h3.values()), True, 20)
     t0 = time.monotonic()
-    h3_said = [ask(P, q, auth=boss) for q in ("REVOKE SELECT ON stock FROM hana", "DROP USER ivo", "ALTER USER jon NOSUPERUSER")]
+    h3_sent, h3_said = {}, []
+    for q in ("REVOKE SELECT ON stock FROM hana", "DROP USER ivo", "ALTER USER jon NOSUPERUSER"):
+        h3_sent[q.split()[0]] = time.monotonic()
+        h3_said.append(ask(P, q, auth=boss))
     kafka_at_once = fetched()  # (the consumer's very next fetch: its connection's sign-in is read again once the REVOKE moved the lake's rights)
     time.sleep(6)
     ask(P, "INSERT INTO stock VALUES (12, 1.0)", auth=boss)  # (the no-longer-superuser's next answer is refused; the consumer's next fetch)
     until(lambda: all("ended" in s for s in h3.values()), True, 20)
     h3_ended = {k: round(s["ended"] - t0, 1) for k, s in h3.items() if "ended" in s}
+    h3_cause = {"watch": "REVOKE", "flight follow": "REVOKE", "live, dropped": "DROP"}  # (the statement that ends each)
+    h3_after = {k: round(h3[k]["ended"] - h3_sent[q], 3) for k, q in h3_cause.items() if "ended" in h3[k]}
     kafka_after = fetched()
     kc.close()
     info["H3"] = {"streams": {k: {x: str(y)[:200] for x, y in s.items()} for k, s in h3.items()}, "said": [str(x)[:200] for x in h3_said],
-                  "ended after s": h3_ended, "kafka fetched": [kafka_before, kafka_at_once, kafka_after]}
+                  "ended after s": h3_ended, "ended after its statement, s": h3_after, "kafka fetched": [kafka_before, kafka_at_once, kafka_after]}
     checks["/watch, a live query and a Kafka consumer end when their sign-in may no longer have them: REVOKE, DROP USER and NOSUPERUSER end each within 12 s, and the consumer's very next fetch is served nothing more (11-02 H3)"] = \
         h3_flowing is True and not any(str(x).startswith("ERROR") for x in h3_said) and set(h3_ended) == set(h3) \
         and all(v <= 12 for v in h3_ended.values()) and isinstance(kafka_before, int) and kafka_before >= 1 and kafka_at_once == kafka_after == 0  # (hana holds nothing on stock now: a topic that isn't there, served neither new row)
@@ -14092,6 +14129,8 @@ def guarded():
     # The no-longer-superuser's live query ends at its next answer, which the INSERT 6 s on brings)
     checks["/watch, a live query and Flight's follow stream end within 2.5 s of the REVOKE or DROP USER that ends their sign-in (11-08 M7)"] = \
         h3_flowing is True and all(h3_ended.get(k, 99) <= 2.5 for k in ("watch", "live, dropped", "flight follow"))
+    checks["/watch, a live query and Flight's follow stream end with the commit of the REVOKE or DROP USER that ends their sign-in: within 0.5 s of the statement, not at a poll (step 6 piece 4)"] = \
+        h3_flowing is True and set(h3_after) == set(h3_cause) and all(v <= 0.5 for v in h3_after.values())
     # M8: a joined page's own statements are written by its node, as the sign-in's (`POST /cluster/records`, page_records.rs): a
     # superuser's sign-in only (never the nodes' key, nor a user with grants), at most 256 lines, under the node's own class and
     # words, and kept as a history row whatever the audit classes say. Node a's classes here have no read (`role,ddl,function,write`).
