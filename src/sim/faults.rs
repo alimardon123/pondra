@@ -68,6 +68,8 @@ pub struct Faults {
     far: Mutex<Duration>,
     /// Each call to the far bucket, with when it went: what a chain is made of (`trips`).
     trips: Mutex<Vec<(crate::clock::Instant, String)>>,
+    /// How far its machine's clock reads from the sim's, in ms (`clock_off`).
+    clock_off_ms: std::sync::atomic::AtomicI64,
 }
 
 impl std::fmt::Debug for Faults {
@@ -86,6 +88,7 @@ impl Faults {
             met: Default::default(),
             far: Default::default(),
             trips: Default::default(),
+            clock_off_ms: Default::default(),
         })
     }
 
@@ -98,6 +101,13 @@ impl Faults {
     /// Each call to the bucket waits `trip` before it goes, from now on: a bucket one round trip of `trip` away. With
     /// nothing else slow, a wait on the sim's clock divided by `trip` is how many calls it waited on one after another.
     pub fn far(&self, trip: Duration) { *lock(&self.far) = trip; }
+
+    /// Its machine's clock reads `by` ms off the sim's (behind when negative), from its next start on: what it stamps its
+    /// catalog's ticks with, and what it sets the bucket's stamps against (`NodeState::wall_us`).
+    pub fn clock_off(&self, by: i64) { self.clock_off_ms.store(by, SeqCst); }
+
+    /// How far its machine's clock reads off the sim's, in ms (`clock_off`).
+    pub fn clock_off_ms(&self) -> i64 { self.clock_off_ms.load(SeqCst) }
 
     /// No call meets any fault from now on: no odds, nothing frozen or cut, no point to stop at, the bucket near.
     pub fn calm(&self) {

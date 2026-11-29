@@ -24,11 +24,22 @@ pub struct Given {
     /// Does all its work stay on the runtime it runs on, none of it moved to the process's queries' runtime
     /// (`spawns::queries`)? The sim's members: their time is their test's (paused), and a process holds many of them.
     pub one_runtime: bool,
+    /// How far its machine's clock reads from the true time, in ms: 0, but for the sim's member whose clock is set off
+    /// (`sim::Faults::clock_off`).
+    pub clock_off_ms: i64,
 }
 
 impl NodeState {
     /// Does it stop at `point` now, as its host gave (`Given::stops`)?
     pub fn stops_at(&self, point: &str) -> bool { self.stops.as_ref().is_some_and(|s| s(point)) }
+
+    /// Microseconds since the Unix epoch on its machine's clock: the core's (`clock::wall_us`), off as its host gave
+    /// (`Given::clock_off_ms`, the sim's).
+    pub fn wall_us(&self) -> u64 { (crate::clock::wall_us() as i64 + self.clock_off_ms * 1000).max(0) as u64 }
+
+    /// The bucket's time as it reckons it, in microseconds: its machine's, moved by how far its last claim found the
+    /// bucket's clock ahead (`bucket_ahead_ms`). What its catalog ticks on (`kv::slate`).
+    pub fn bucket_us(&self) -> u64 { (self.wall_us() as i64 + self.bucket_ahead_ms.load(std::sync::atomic::Ordering::Relaxed) * 1000).max(0) as u64 }
 }
 
 /// A node's lifecycle and its doors' state, shared by every lake it opens.
@@ -51,6 +62,11 @@ pub struct NodeState {
     pub(crate) stops: Option<Stops>,
     /// Does all its work stay on the runtime it runs on (`Given::one_runtime`: the sim's member)?
     pub(crate) one_runtime: bool,
+    /// How far its machine's clock reads off (`Given::clock_off_ms`), in ms.
+    clock_off_ms: i64,
+    /// How far ahead of its clock the bucket's is, in ms, as its last term claim read it (`terms::claim`), once that is
+    /// more than `terms::OFF_MS`; 0 until then. Its catalog ticks on the bucket's time (`bucket_us`).
+    pub(crate) bucket_ahead_ms: std::sync::atomic::AtomicI64,
     /// The space it spills into past its memory: its process's host's (`scratch::install`), or this machine's folders.
     #[cfg(feature = "lake")]
     pub scratch: std::sync::Arc<dyn crate::scratch::Scratch>,
@@ -109,7 +125,7 @@ impl NodeState {
 
     fn made(life: Life, machine: crate::machine::Mach, settings: crate::settings::Values, claims: Arc<Claims>, given: &Given) -> Arc<NodeState> {
         let reaches = crate::reaches::Reaches::inherited(settings.get(crate::reaches::REACH_VAR));
-        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
+        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, bucket_ahead_ms: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
     }
 
     /// The state of a lake a test opens, with no node around it (`lifecycle::Unhosted`).

@@ -2583,7 +2583,7 @@ async fn deliver(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, 
                 }
             }
             Holder::Free(t) => {
-                let Some(term) = claim(&store, t.map_or(1, |t| t.n + 1), "", &node.claims).await? else { continue };
+                let Some(term) = claim(&store, t.map_or(1, |t| t.n + 1), "", &node).await? else { continue };
                 return match lead(dir, &store, term.n, &mut req, node).await {
                     // Another one-off writer took the catalog while this one was leading (both
                     // found the lake idle). Start over with the same job: whoever wins records it

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use crate::clock::Instant;
-use crate::node_state::Claims;
+use crate::node_state::{Claims, NodeState};
 use std::time::Duration;
 
 pub(crate) const LEASE: Duration = Duration::from_secs(5);
@@ -80,7 +80,8 @@ fn mark_of(n: u64) -> Path { Path::from(format!("cluster/alive/{n:020}")) }
 
 /// Try to become leader of term `n`: put-if-absent, so at most one node succeeds. (`addr` is
 /// empty for a `pondra sql` INSERT recording its files: nothing to follow, just wait for it.)
-pub async fn claim(store: &Store, n: u64, addr: &str, claims: &Claims) -> Result<Option<Term>> {
+pub async fn claim(store: &Store, n: u64, addr: &str, node: &NodeState) -> Result<Option<Term>> {
+    let claims = &node.claims;
     // (its id goes into the record: a process here can tell when we're gone; none reaches a lake in our memory)
     let lock = if crate::memory_lake::held_in_memory(store) { None } else { new_lock() };
     let bell = answers_bell(addr, crate::env::value("PONDRA_REPLICAS"));
@@ -92,7 +93,8 @@ pub async fn claim(store: &Store, n: u64, addr: &str, claims: &Claims) -> Result
             // (the term listing and our alive mark go at once, together: one round trip, not two. A newer term in the
             // listing means this claim was made from an older view, or it raced the next number and lost: a newer leader
             // holds the lake, so our mark goes, the lock with it, and we step aside. Our record stays: a later prune removes it.)
-            let (listed, marked) = futures::join!(numbered(store, "cluster/term"), mark_alive(store, n));
+            let (listed, marked) = futures::join!(stamped(store, "cluster/term"), mark_alive(store, n));
+            let read = node.wall_us(); // (as the listing came back: what our record's stamp in it is set against, `read_clock`)
             let listed = match (listed, marked) {
                 (Ok(listed), Ok(())) => listed,
                 (Err(e), _) | (_, Err(e)) => {
@@ -100,6 +102,10 @@ pub async fn claim(store: &Store, n: u64, addr: &str, claims: &Claims) -> Result
                     return Err(e);
                 }
             };
+            if let Some((_, _, at)) = listed.iter().find(|(k, ..)| *k == n) {
+                read_clock(node, *at, read);
+            }
+            let listed: Vec<(u64, Path)> = listed.into_iter().map(|(k, at, _)| (k, at)).collect();
             if listed.iter().any(|(k, _)| *k > n) {
                 let _ = store.delete(&mark_of(n)).await;
                 discard(lock);
@@ -126,7 +132,8 @@ pub async fn claim(store: &Store, n: u64, addr: &str, claims: &Claims) -> Result
 /// The term a one-off writer claims: the next term with no address, once the lake has no holder (`holder`). While it is
 /// held, `live` decides: an `Err` refuses (no claim is made), and an `Ok` waits for the holder (`wait_for`) and looks
 /// again. (A backup waits for another one-off writer this way; a page's lake alone refuses one, `members::Alone::lead`.)
-pub async fn claim_one_off(store: &Store, live: impl Fn(&Term) -> Result<()>, claims: &Claims) -> Result<Term> {
+pub async fn claim_one_off(store: &Store, live: impl Fn(&Term) -> Result<()>, node: &NodeState) -> Result<Term> {
+    let claims = &node.claims;
     loop {
         match holder(store, Some(claims)).await? {
             Holder::Led(t) | Holder::Recording(t) => {
@@ -134,7 +141,7 @@ pub async fn claim_one_off(store: &Store, live: impl Fn(&Term) -> Result<()>, cl
                 wait_for(store, &t, Some(claims)).await;
             }
             Holder::Free(t) => {
-                if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", claims).await? {
+                if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", node).await? {
                     return Ok(term);
                 }
             }
@@ -145,9 +152,9 @@ pub async fn claim_one_off(store: &Store, live: impl Fn(&Term) -> Result<()>, cl
 /// The term a page takes at once on a store its caller holds alone: the next term over the newest, alive or not (`claim_one_off`
 /// waits for a live one). Only a store no other process writes may take one, a kept page's folder under its Web Lock, where the
 /// newest term's holder is gone. The old term's records stay until the next `claim` trims them.
-pub async fn claim_owned(store: &Store, claims: &Claims) -> Result<Term> {
+pub async fn claim_owned(store: &Store, node: &NodeState) -> Result<Term> {
     loop {
-        if let Some(term) = claim(store, latest(store).await?.map_or(1, |t| t.n + 1), "", claims).await? {
+        if let Some(term) = claim(store, latest(store).await?.map_or(1, |t| t.n + 1), "", node).await? {
             return Ok(term);
         }
     }
@@ -156,8 +163,46 @@ pub async fn claim_owned(store: &Store, claims: &Claims) -> Result<Term> {
 /// The numbered records under one leadership prefix (`cluster/term`, `cluster/alive` or `cluster/left`), each as its
 /// number and location. A name that isn't a number is left out.
 async fn numbered(store: &Store, prefix: &str) -> Result<Vec<(u64, Path)>> {
+    Ok(stamped(store, prefix).await?.into_iter().map(|(k, at, _)| (k, at)).collect())
+}
+
+/// The same, each with when the bucket stamped it (its clock's).
+async fn stamped(store: &Store, prefix: &str) -> Result<Vec<(u64, Path, chrono::DateTime<chrono::Utc>)>> {
     let metas: Vec<_> = store.list(Some(&Path::from(prefix))).try_collect().await?;
-    Ok(metas.into_iter().filter_map(|m| Some((m.location.filename()?.parse::<u64>().ok()?, m.location))).collect())
+    Ok(metas.into_iter().filter_map(|m| Some((m.location.filename()?.parse::<u64>().ok()?, m.location, m.last_modified))).collect())
+}
+
+/// How far off the bucket's clock may be from a claimer's before its catalog ticks on the bucket's instead, in ms: past
+/// what a stamp cut to the second (S3's) and the round trips of a reading hide.
+pub(crate) const OFF_MS: i64 = 2_000;
+
+/// What a claim reads of the bucket's clock: its new term record's stamp (`at`), from the listing it makes anyway, against
+/// its machine's clock as that listing came back (`read_us`). The bucket is ahead by about the difference: a little
+/// more, since the stamp was made as the record landed, a round trip before, and S3 cuts it to the second. Past `OFF_MS`
+/// the node's catalog ticks on the bucket's time from then on (`NodeState::bucket_us`), a second over the reading so as
+/// not to tick behind it, and the node says so once. SlateDB refuses a tick behind the catalog's last: a leader whose
+/// clock was more than 10 s behind the last leader's failed its first write, and again after every restart.
+fn read_clock(node: &NodeState, at: chrono::DateTime<chrono::Utc>, read_us: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ahead = at.timestamp_millis() - (read_us / 1000) as i64;
+    let set = if ahead.abs() > OFF_MS { ahead + 1_000 } else { 0 };
+    if node.bucket_ahead_ms.swap(set, Relaxed) != set && set != 0 {
+        let (secs, way) = ((ahead.abs() as f64) / 1000.0, if ahead > 0 { "behind" } else { "ahead of" });
+        eprintln!("this machine's clock is {secs:.1} s {way} the bucket's: the catalog ticks on the bucket's time; a lease is judged on this machine's, so keep its clock within a second or two (NTP)");
+    }
+}
+
+/// What a node taking its own term back after a restart reads of the bucket's clock (`read_clock`): the reading its claim
+/// made went with the process it restarted (a follower that claims the next term restarts to lead it). Its alive mark is
+/// stamped again and read back: two calls, on a restart only.
+pub(crate) async fn reread_clock(store: &Store, n: u64, node: &NodeState) {
+    if mark_alive(store, n).await.is_err() {
+        return; // (no reading: its catalog ticks on its own clock, as before)
+    }
+    let read = node.wall_us();
+    if let Ok(m) = store.head(&mark_of(n)).await {
+        read_clock(node, m.last_modified, read);
+    }
 }
 
 /// Deletes the leadership records below the newest `KEEP` terms (`n` is the newest). The claim's own listing of
@@ -546,7 +591,7 @@ mod tests {
         store.put(&Path::from(format!("cluster/term/{:020}", 9_004)), serde_json::to_vec(&killed).unwrap().into()).await.unwrap();
         mark_alive(&store, 9_004).await.unwrap(); // (fresh: its process was killed a moment after, and nothing marks it again)
         let waited = tokio::time::Instant::now();
-        let won = claim_one_off(&store, |_| Ok(()), &node.claims).await.unwrap();
+        let won = claim_one_off(&store, |_| Ok(()), &node).await.unwrap();
         assert_eq!(won.n, 9_005, "the killed recorder's term is passed");
         assert!(waited.elapsed() < Duration::from_secs(10), "passed within 10 s");
         release(&store, 9_005, &node.claims).await;
@@ -560,7 +605,7 @@ mod tests {
         store.put(&Path::from(format!("cluster/term/{:020}", 9_006)), serde_json::to_vec(&recording).unwrap().into()).await.unwrap();
         mark_alive(&store, 9_006).await.unwrap();
         let asked = tokio::time::Instant::now();
-        let refused = claim_one_off(&store, |_| Err(anyhow::anyhow!("a live recorder")), &node.claims).await;
+        let refused = claim_one_off(&store, |_| Err(anyhow::anyhow!("a live recorder")), &node).await;
         assert!(refused.is_err(), "live says no: refused");
         assert!(asked.elapsed() < Duration::from_millis(500), "refused at once, not after a wait");
         assert_eq!(latest(&store).await.unwrap().map(|t| t.n), Some(9_006), "no term was claimed");
@@ -584,8 +629,8 @@ mod tests {
         let (a, b) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
         let folder = || crate::store::open_store(&std::env::temp_dir().join(format!("pondra-claims-{}", uuid::Uuid::new_v4().simple())).to_string_lossy(), None).unwrap().1;
         let (lake_a, lake_b) = (folder(), folder());
-        let ta = claim(&lake_a, 1, "", &a.claims).await.unwrap().expect("lake a's first term");
-        claim(&lake_b, 1, "", &b.claims).await.unwrap().expect("lake b's first term");
+        let ta = claim(&lake_a, 1, "", &a).await.unwrap().expect("lake a's first term");
+        claim(&lake_b, 1, "", &b).await.unwrap().expect("lake b's first term");
         release(&lake_b, 1, &b.claims).await;
         assert!(a.claims.0.lock().unwrap().contains_key(&1), "a's claim is a's still");
         assert!(!b.claims.0.lock().unwrap().contains_key(&1), "b's is gone");
@@ -611,7 +656,7 @@ mod tests {
                 store.put(&Path::from(format!("cluster/left/{n:020}")), Vec::<u8>::new().into()).await.unwrap();
             }
             assert_eq!(numbers(&store, "cluster/term").await.len(), 40);
-            let won = claim(&store, 41, "", &node.claims).await.unwrap().expect("term 41 is none's");
+            let won = claim(&store, 41, "", &node).await.unwrap().expect("term 41 is none's");
             assert_eq!(won.n, 41);
             // (41 is more than 32: the claim's own listing deletes what is below the newest 16, before it returns)
             let (want, kept_left) = ((26..=41).collect::<Vec<u64>>(), vec![30u64]);
@@ -675,7 +720,7 @@ mod tests {
             let term = Term { n, addr: String::new(), lock: String::new(), bell: false };
             store.put(&Path::from(format!("cluster/term/{n:020}")), serde_json::to_vec(&term).unwrap().into()).await.unwrap();
         }
-        assert!(claim(&store, 20, "", &node.claims).await.unwrap().is_none(), "term 50 is newer: a claim of 20 steps aside");
+        assert!(claim(&store, 20, "", &node).await.unwrap().is_none(), "term 50 is newer: a claim of 20 steps aside");
         assert_eq!(latest(&store).await.unwrap().map(|t| t.n), Some(50), "latest stays the newest");
         assert!(numbers(&store, "cluster/alive").await.is_empty(), "a claim that steps aside marks nothing alive");
     }
