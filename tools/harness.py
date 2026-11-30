@@ -5311,7 +5311,17 @@ def flight():
     put_as_reader = lambda: rpc.stream_stream(svc + "DoPut", request_serializer=ident, response_deserializer=ident)(iter([ld(1, path_desc)]), metadata=auth)
     get_missing = lambda: rpc.unary_stream(svc + "DoGet", request_serializer=ident, response_deserializer=ident)(ld(1, json.dumps({"table": "no_such_table"}).encode()), metadata=auth)
     put_refusal, get_refusal = refusal(put_as_reader), refusal(get_missing)
+    # A JSON command's info is its ticket's answer (11-30 audit M5): a write is refused as the ticket refuses it (25006), and
+    # not written, even for a token that may write; a script is answered once, its info announcing what its ticket reads back.
+    rows_before_info = count()["n"]
+    info_of = lambda sql, token: lambda: [rpc.unary_unary(svc + "GetFlightInfo", request_serializer=ident, response_deserializer=ident)(bytes([8, 2]) + ld(2, json.dumps({"sql": sql}).encode()), metadata=(("authorization", f"Bearer {token}"),))]
+    insert_info = refusal(info_of("INSERT INTO ev VALUES ('info', 1, TIMESTAMP '2026-09-22 10:00:00')", "a"))
     rpc.close()
+    script_info = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT 1 AS a; SELECT 'x' AS b"})), opts("r"))
+    script_rows = client.do_get(script_info.endpoints[0].ticket, options=opts("r")).read_all()
+    checks["a JSON command's GetFlightInfo: an INSERT is refused 25006, as its ticket is, and not written; a script's info announces the columns its ticket reads back"] = \
+        insert_info is not None and insert_info[1] == "25006" and count()["n"] == rows_before_info \
+        and script_info.schema.equals(script_rows.schema) and script_rows.num_rows == 1 and not script_info.endpoints[0].ticket.ticket.startswith(b"{")
     checks["a refusal carries its SQLSTATE in x-pondra-sqlstate: a read token's DoPut is PermissionDenied (42501), a DoGet of no table NotFound (42P01)"] = \
         put_refusal == (grpc.StatusCode.PERMISSION_DENIED, "42501") and get_refusal == (grpc.StatusCode.NOT_FOUND, "42P01")
     node.kill(); follower.kill()

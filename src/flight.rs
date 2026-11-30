@@ -333,12 +333,7 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 /// schema. Rows are announced with the first batch's schema: a query's answer always has one, typed by its plan, even
 /// with no rows (`engine::kept`, and a spread one's `spmd::finish`); a script with no rows answers no columns.
 async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<crate::answer::Answer, Status> {
-    if statement::is_write(sql) {
-        return Err(match statement::refused(sql) {
-            Some(refusal) => Worded::of(&who.scope).status(refusal), // (one the door refuses by name: its own refusal, not 25006)
-            None => refused("25006", "this changes data or a transaction: a query's ticket reads only (CommandStatementUpdate writes)"),
-        });
-    }
+    reads_only(sql, &who.scope)?;
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None };
     let w = Worded::of(&who.scope);
@@ -351,6 +346,18 @@ async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<crate:
     }
     let batches = rows_of(w, got)?;
     Ok(rows_answer(Arc::new(first_announced(&batches)), batches))
+}
+
+/// A ticket's statement, and a JSON ticket's info: it reads only. One that changes data, the lake or a transaction is
+/// refused, by name where its words are (its own refusal, not 25006).
+fn reads_only(sql: &str, scope: &crate::rights::Scope) -> Result<(), Status> {
+    if !statement::is_write(sql) {
+        return Ok(());
+    }
+    Err(match statement::refused(sql) {
+        Some(refusal) => Worded::of(scope).status(refusal),
+        None => refused("25006", "this changes data or a transaction: a query's ticket reads only (CommandStatementUpdate writes)"),
+    })
 }
 
 /// Rows as Flight sends them (`flown`): announced with `schema` (and the cut mark their batches carry: `MAX_ROWS`), in
@@ -430,13 +437,14 @@ async fn kept(app: &App, sql: &str, who: crate::routines::Who, txn: Option<Strin
     info(w, &schema, ticket.as_any().encode_to_vec(), descriptor)
 }
 
-/// The columns a query will answer with, for its flight's info: bound and expanded as every door does (`$name`s from
-/// the session, macros, `FROM t`, `pondra.git_status`), then planned, not run.
+/// The columns a table's `SELECT *` will answer with, for its flight's info: as `statement::describe` finds a query's,
+/// planned, not run.
 async fn plan_schema(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<Schema> {
-    crate::context::scope(async { planned(app, &crate::routines::expand(&app.lake, &crate::vars::bound(sql)?, scope).await?, scope).await }).await // (a statement of its own)
+    match statement::describe(app, sql, scope).await? {
+        statement::Described::Rows(schema) => Ok(schema.as_ref().clone()),
+        _ => Err(crate::codes::coded("42809", "not a query")), // (a table's or view's `SELECT *` always is)
+    }
 }
-
-async fn planned(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<Schema> { Ok(crate::with_writes::planned(app, sql, scope).await?.as_ref().clone()) }
 
 /// A write's answer, as its ticket and its flight's info give it: one row, `rows`, the count written.
 fn rows_schema() -> Schema { Schema::new(vec![Field::new("rows", DataType::Int64, false)]) }
@@ -1188,10 +1196,20 @@ impl FlightService for Door {
         crate::auth::WHO.scope(who, async move {
             let Some(json) = Json::parse(&req.get_ref().cmd) else { return self.0.get_flight_info(req).await.map_err(coded) };
             let (app, who) = (&self.0 .0, caller(&req));
-            allowed(app, &req, Role::Read)?;
+            let role = allowed(app, &req, Role::Read)?;
             let w = Worded::of(&who.scope);
             let schema = match (&json.sql, &json.table) {
-                (Some(sql), _) => plan_schema(app, sql, &who.scope).await.map_err(w.err())?,
+                // What its ticket answers (`do_get`, `query`): it reads only, and is described as Flight SQL's statement is,
+                // in the session's language (`statement::describe`: 11-30 audit M5)
+                (Some(sql), _) => {
+                    reads_only(sql, &who.scope)?;
+                    match statement::describe(app, sql, &who.scope).await.map_err(w.err())? {
+                        statement::Described::Rows(schema) => schema.as_ref().clone(),
+                        // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
+                        // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
+                        _ => return crate::auth::reading(kept(app, sql, crate::routines::Who::signed(who, role, false), None, req.into_inner())).await,
+                    }
+                }
                 (None, Some(table)) => {
                     // Its schema names every column: a user needs SELECT on all of them, as its log stream does (checked before the table is looked up, so an unreadable one isn't told apart).
                     crate::rights::may(&who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table)).map_err(|e| w.denied(e))?;
