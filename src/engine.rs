@@ -140,6 +140,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "vortex")]
         r.section_mut::<crate::file_formats::FileFormats>().add(&crate::file_formats::vortex::VORTEX); // (and Vortex's, in a build with its feature)
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
+        r.section_mut::<crate::answer::Agent>().set(crate::objects::sql_type, crate::set::agent_budget); // (`?format=agent`: a column's SQL type, the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
         for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::text::types_pass(), crate::grouping::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
@@ -525,6 +526,16 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
         None => state.create_logical_plan(sql).await,
     }
     .map_err(|e| crate::pattern::reworded(crate::rights::said(e), sql))
+}
+
+/// Where DataFusion's planner says `e` stood in the text it planned: the line and column (both from 1, the column in
+/// characters) where its `Diagnostic`'s span starts, as `codes::position` takes them. The planner says it for an unknown
+/// table, an unknown column (`collect_spans`, `optimize::config`), an ambiguous one and an unknown function. None where it
+/// says nowhere. The text is the one the planner was handed, the front's after its text passes: a door maps the spot to
+/// its user's text only where the two are the same (E1, l6/e1-plan.md).
+pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
+    let said = e.chain().find_map(|c| c.downcast_ref::<datafusion::error::DataFusionError>())?.diagnostic()?;
+    said.span.map(|s| (s.start.line, s.start.column)).filter(|&(line, column)| line > 0 && column > 0)
 }
 
 /// `kept`, the front's parse of `sql`, is the statement DataFusion parses `sql` to with the session's settings: an error
@@ -966,6 +977,27 @@ mod tests {
             assert!(crate::parsed::already(&text).is_none(), "not kept: {text}");
             assert_eq!(planned(&ctx, &text).await.unwrap(), state.create_logical_plan(&text).await.unwrap());
         }).await // (one statement: the front's parse is kept in its context)
+    }
+
+    /// A planning error for a name the planner can't place says where the name stood in the text (`spot`), and so a
+    /// door's position (`codes::position`): an unknown column, table or function, an ambiguous column, on any line.
+    #[tokio::test]
+    async fn a_planning_error_says_where_its_name_stood() {
+        let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batch = RecordBatch::try_from_iter(vec![("x", Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
+        ctx.register_batch("t", batch).unwrap();
+        for (sql, name) in [
+            ("SELECT nope FROM t", "nope"),
+            ("SELECT x FROM t WHERE x > 1 AND\n  t.nope = 2", "t.nope"),
+            ("SELECT * FROM nowhere", "nowhere"),
+            ("SELECT x FROM t a, t b", "x"),
+            ("SELECT x, no_such_function(x) FROM t", "no_such_function"),
+        ] {
+            let e = planned(&ctx, sql).await.expect_err(sql);
+            let at = crate::codes::position(sql, spot(&e)).unwrap_or_else(|| panic!("{sql}: no spot in {e:#}"));
+            assert_eq!(at, sql.find(name).unwrap() + 1, "{sql}: {e:#}");
+        }
+        assert_eq!(spot(&anyhow::anyhow!("no table t")), None, "not the planner's");
     }
 
     /// `EXPLAIN ANALYZE` is answered by `collect` (`analyzed`, this file's copy of DataFusion's `create_output_batch`) and

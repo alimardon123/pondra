@@ -1043,6 +1043,54 @@ mod tests {
         .await
     }
 
+    /// I2's keyed past (step 5), with `PONDRA_KEYED_PAST`: an upsert table nobody else reads keeps one row per key in its
+    /// files and every version its folds and merges let go in its history, which
+    /// only `AT` reads. Two versions of a key in its first round and in its second, then eight rounds of one more each (a
+    /// merge among them): each version is in a file or in the history, once, and reads see the newest as before.
+    #[tokio::test]
+    async fn a_keyed_tables_versions_let_go_are_kept_in_its_history() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-past-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"]], "key": ["id"]}"#).await.unwrap();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); }
+            };
+            run("INSERT INTO k VALUES (1, 10), (2, 20)".into()).await;
+            run("UPDATE k SET v = 11 WHERE id = 1".into()).await;
+            app.tier_all(0).await.unwrap();
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            assert!(meta.past_from.is_some() && meta.files.iter().all(|f| f.until == 0), "its past is kept from its first round");
+            assert_eq!((meta.files.iter().map(|f| f.rows).sum::<u64>(), meta.versions.iter().map(|f| f.rows).sum::<u64>()), (2, 1), "(1, 10) let go in the round");
+            run("UPDATE k SET v = 12 WHERE id = 1".into()).await;
+            run("UPDATE k SET v = 13 WHERE id = 1".into()).await;
+            app.tier_all(0).await.unwrap();
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            assert_eq!((meta.files.iter().map(|f| f.rows).sum::<u64>(), meta.versions.iter().map(|f| f.rows).sum::<u64>()), (3, 2), "a fold whose key came twice lets (1, 12) go; (1, 11) waits in the older file");
+            for i in 0..8 {
+                run(format!("UPDATE k SET v = {} WHERE id = 1", 100 + i)).await;
+                app.tier_all(0).await.unwrap();
+            }
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            let (live, kept) = (meta.files.iter().map(|f| f.rows).sum::<u64>(), meta.versions.iter().map(|f| f.rows).sum::<u64>());
+            assert!(meta.files.len() < 9, "a merge ran: {} files", meta.files.len());
+            assert_eq!(live + kept, 13, "each of the thirteen versions once, in a file or the history ({live} + {kept})");
+            assert!(meta.versions.iter().all(|f| f.until > 0), "each history file knows when its last version leaves the past");
+            let b = app.query("SELECT v FROM k WHERE id = 1", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 107, "reads see the newest");
+            let b = app.query("SELECT count(*) FROM k", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 2);
+        })
+        .await
+    }
+
     /// 11-29 audit H1 (#904): AT before a CREATE OR REPLACE reads the table it replaced, another object, as UNDROP takes it
     /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
     /// naming the replace; one who may read every table reads it; the new table reads as before.
