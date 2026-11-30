@@ -108,6 +108,30 @@ says otherwise. To check the kit without a cloud, `tools/cloud/scale.py --local 
 the same steps on this machine (nodes on 127.0.0.1, a small stand-in for the data; the binary
 at `target/release/pondra`): it checks the plumbing, it is not a benchmark.
 
+## Failures on real machines (chaos.py)
+
+`chaos.py` runs TPC-H queries on three nodes and, partway through each one, kills a member,
+freezes one for `--stop-secs`, kills the leader, or kills the coordinator. Each answer must still
+equal the one-node answer. A killed member is started again, and the cluster must form before the
+next case. Each case is printed on one line as it finishes, and everything goes to `chaos.json`:
+the baseline, then per case whether the fault landed while the query ran, whether the answer was
+the same, the time, and how the nodes' counters moved (reruns, spread, shuffles).
+
+On the client VM, with the data loaded as in Round 34 (`--sf` is the scale that `tpch_parts.sh`
+made):
+
+```
+tools/cloud/chaos.py --hosts hosts.internal.txt --env env.sh --sf 10 --nodes 3
+```
+
+On this machine, with the stand-in data and the binary at `target/release/pondra`:
+`tools/cloud/chaos.py --local --nodes 3 --rows 2000000 --only 3`. `--dry-run` prints the plan.
+
+To move clocks, `cluster.sh` does it over ssh: `tools/cloud/cluster.sh clock hosts.txt +120` sets
+every listed host's clock 120 s ahead (`-120` behind), with time sync stopped, and
+`tools/cloud/cluster.sh clock hosts.txt sync` starts time sync again and steps the clock right. A
+one-line hosts file shifts one host. `chaos.py` does not move clocks; run the shift between runs.
+
 ## On a Google Cloud free trial, from a Claude session
 
 The trial allows 8 vCPUs running at once and no quota increase, so SF100 on 6 nodes does not fit;
@@ -115,8 +139,12 @@ these do, in us-central1 by the bucket (about $0.40 an hour each, from the $300 
 
 | | `gcp.sh up …` | vCPUs |
 |---|---|---|
-| small cluster (forming, failures, shuffles, soak) | `3 --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 100` | 3 × 2 + 2 |
-| one box for single-node runs (SF10, ClickBench) | `1 --machine n2-highmem-4 --client-machine e2-standard-2 --disk-gb 100` | 4 + 2 |
+| small cluster (forming, failures, shuffles, soak) | `3 --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 60` | 3 × 2 + 2 |
+| one box for single-node runs (SF10, ClickBench) | `1 --machine n2-highmem-4 --client-machine e2-standard-2 --disk-gb 200` | 4 + 2 |
+
+The trial project's quotas in us-central1 (read 2026-11-30): E2 8 vCPUs, 4 external addresses (a
+cluster of 3 and its client), 250 GB of SSD, which `pd-balanced` disks count against (the client
+takes 30).
 
 Once, the owner runs `gcp_setup.sh` in Cloud Shell: a project of its own, a service account
 `pondra-claude` with only the VMs, firewall rules, buckets and IAP ssh of that project, one
@@ -126,9 +154,10 @@ it makes a new key and the old one stops working). Then, in a session:
 
 ```
 tools/cloud/gcp.sh login                       # gcloud as pondra-claude, its project, ssh and a key
+unset CLOUDSDK_AUTH_ACCESS_TOKEN               # (a placeholder the session's proxy never fills; gcp.sh unsets it itself)
 p=$(gcloud config get-value project)
 tools/cloud/gcp.sh up 3 --iap --vm-account "pondra-vm@$p.iam.gserviceaccount.com" --max-hours 4 \
-  --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 100
+  --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 60
 tools/cloud/gcp.sh sync
 ssh -F ssh_config "$(cut -d' ' -f1 client.txt)"   # on the client: PONDRA_SERVE_FLAGS='--memory-gb 12 --cache-dir /mnt/ssd/pondra-cache'
 tools/cloud/gcp.sh down                        # always, when the run is over

@@ -56,7 +56,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
         })
     },
     prime: Some(|lake, spec, meta, scope| Box::pin(async move { if spec.options.contains_key("namespace") { crate::catalogs::prime(lake, spec, meta, scope).await } else { Ok(()) } })),
-    splits: None,
+    splits: Some(crate::table_formats::by_offsets),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {
@@ -195,6 +195,9 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         let written = f["file_path"].as_str().context("a data file without its path")?; // (as its deletes name it)
         let path = place(written);
         let mut d = DataFile { path: path.clone(), bytes: f["file_size_in_bytes"].as_u64().unwrap_or(0), rows: f["record_count"].as_u64().unwrap_or(0), ..Default::default() };
+        // (a list of longs decodes as its array, or null when unset: kept only where it is strictly increasing and inside the file)
+        let offsets: Vec<u64> = f["split_offsets"].as_array().and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()).unwrap_or_default();
+        d.split_offsets = if offsets.windows(2).all(|w| w[0] < w[1]) && offsets.iter().all(|&o| o < d.bytes) { offsets } else { vec![] };
         let (lower, upper) = (by_id(&f["lower_bounds"]), by_id(&f["upper_bounds"]));
         for (id, (name, t)) in &ids {
             if let (Some(lo), Some(hi)) = (lower.get(id).and_then(|b| bound(b, t)), upper.get(id).and_then(|b| bound(b, t))) {

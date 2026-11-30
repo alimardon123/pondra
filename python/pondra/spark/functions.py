@@ -21,11 +21,23 @@ def lit(value):
     return _lit(value)
 
 
+_ALIAS = re.compile(r"(?is)\s*(.+?)\s+AS\s+(`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_]*)\s*")
+
+
 def expr(sql):
-    """A SQL expression, as it is (PySpark's `expr`): `F.expr("amount * 0.9 AS net")`."""
-    from ..frame import sql_expr
-    e = sql_expr(sql)
-    return Column(e.sql, e.name or _spark_text(sql.strip()))
+    """An expression in Spark SQL (PySpark's `expr`): `F.expr("amount * 0.9 AS net")`. The node reads it with Spark's own
+    front (`spark_expr`), as it reads `spark.sql`'s queries: Spark's `/`, its strings in double quotes, its functions."""
+    from ..frame import _balanced, _literal, sql_expr
+    text, name = sql.strip(), None
+    if text == "*":  # (every column, no expression: `count(expr("*"))`)
+        e = sql_expr(text)
+        return Column(e.sql, e.name or text)
+    m = _ALIAS.fullmatch(sql)
+    if m and _balanced(m.group(1)):
+        text, name = m.group(1).strip(), m.group(2)
+        if name[0] in "`\"":  # (a quoted name, as written: Spark's backticks, or double quotes)
+            name = name[1:-1].replace(name[0] * 2, name[0])
+    return Column(f"spark_expr({_literal(text)})", name or _spark_text(text))
 
 
 def _spark_text(sql):
@@ -318,14 +330,14 @@ def pow(c, p):  # noqa: A001
 def floor(c, scale=None):
     """floor(c), or with `scale` the floor at that many decimal places (floor(2.1267, 2) is 2.12)."""
     if scale is None:
-        return _f("FLOOR", c, sql="floor")
+        return _f("FLOOR", c, sql="spark_floor")  # (Spark's: a BIGINT)
     return _at_scale("floor", c, scale)
 
 
 def ceil(c, scale=None):
     """ceil(c), or with `scale` the ceiling at that many decimal places."""
     if scale is None:
-        return _f("CEIL", c, sql="ceil")
+        return _f("CEIL", c, sql="spark_ceil")
     return _at_scale("ceil", c, scale)
 
 
@@ -391,7 +403,7 @@ def _trim(where, c, chars):
 
 def substring(c, pos, length):
     x, p, n = _col(c), _arg(pos), _arg(length)
-    return Column(f"substr({x.sql}, {p.sql}, {n.sql})", f"substring({x._name}, {_name_of(pos)}, {_name_of(length)})")
+    return Column(f"spark_substring({x.sql}, {p.sql}, {n.sql})", f"substring({x._name}, {_name_of(pos)}, {_name_of(length)})")  # (Spark's: a start below 0 counts from the end)
 
 
 def concat(*cols):
@@ -565,8 +577,17 @@ def _part(name, part, plus=""):
     return lambda c: Column(f"CAST(date_part('{part}', {(_col(c)).sql}){plus} AS INT)", f"{name}({(_col(c))._name})")
 
 
-year, month, dayofmonth, hour, minute, second = (_part(n, p) for n, p in (("year", "year"), ("month", "month"), ("dayofmonth", "day"), ("hour", "hour"), ("minute", "minute"), ("second", "second")))
-dayofweek = _part("dayofweek", "dow", " + 1")  # (Sunday = 1)
+hour, minute, second = (_part(n, p) for n, p in (("hour", "hour"), ("minute", "minute"), ("second", "second")))
+
+
+def _field(name):
+    """Spark's `name` of a date, a timestamp or text of one (`year`, `quarter`, `dayofweek`, `dayname`…): the node's
+    `spark_<name>`, which Spark SQL's `name` is too."""
+    return lambda c: Column(f"spark_{name}({_col(c).sql})", f"{name}({_col(c)._name})")
+
+
+year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname = (
+    _field(n) for n in ("year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"))
 
 
 def _on_date(name):
@@ -788,6 +809,45 @@ def try_to_number(c, fmt):
                               "write TRY_CAST(s AS DECIMAL(38, 0)) for plain digits")
 
 
+def mask(col, upperChar=None, lowerChar=None, digitChar=None, otherChar=None):
+    """The string with each upper-case letter replaced by `upperChar` ('X'), each lower-case one by `lowerChar` ('x'), each
+    digit by `digitChar` ('n'), and each other character by `otherChar` (NULL, which keeps it), as the node's `spark_mask`.
+    PySpark passes all five (`mask(data, X, x, n, NULL)`); a string there is a column's name, as PySpark reads it."""
+    cs = [_col(col)] + [_lit(d) if v is None else _arg(v) for v, d in zip((upperChar, lowerChar, digitChar, otherChar), ("X", "x", "n", None))]
+    return Column(f"spark_mask({', '.join(c.sql for c in cs)})", f"mask({', '.join(c._name for c in cs)})")
+
+
+def _binary(name, col, fmt):
+    """`to_binary` and `try_to_binary`: the bytes of text read as `fmt` (hex where there is none), as the node's
+    `spark_<name>`. A string there is a column's name, as PySpark reads it."""
+    cs = [_col(col)] + ([] if fmt is None else [_arg(fmt)])
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
+def to_binary(col, format=None):  # noqa: A002 (PySpark's name)
+    """The bytes of text read as `format` ('hex' by default, 'utf-8' or 'base64'); an error where the text isn't that format."""
+    return _binary("to_binary", col, format)
+
+
+def try_to_binary(col, format=None):  # noqa: A002 (PySpark's name)
+    """As to_binary, but NULL where the text isn't that format."""
+    return _binary("try_to_binary", col, format)
+
+
+def try_element_at(col, extraction):
+    """The element of an array at a 1-based index (a negative one counts from the end), or the value of a map at a key; NULL
+    where there is none. A string there is a column's name, as PySpark reads it (`try_element_at(data, 'b')`)."""
+    x, e = _col(col), _arg(extraction)
+    return Column(f"spark_try_element_at({x.sql}, {e.sql})", f"try_element_at({x._name}, {e._name})")
+
+
+def element_at(col, extraction):
+    """As try_element_at, but a string is a value (a map's key), not a column's name, as PySpark takes it. Index 0 is NULL,
+    where PySpark raises."""
+    x, e = _col(col), (extraction if isinstance(extraction, Column) else _lit(extraction))
+    return Column(f"spark_element_at({x.sql}, {e.sql})", f"element_at({x._name}, {e._name})")
+
+
 def current_catalog():
     raise NotImplementedError("current_catalog(): the lake has no catalog named as Spark's spark_catalog; current_database() is the lake's schema")
 
@@ -797,6 +857,22 @@ def string_agg(col, delimiter=None):
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"string_agg({x.sql}, {d.sql})", f"string_agg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
+
+
+def string_agg_distinct(col, delimiter=None):
+    """As string_agg, of the distinct values, in their order (PySpark's examples give `abc`)."""
+    return _distinct_agg("string_agg", col, delimiter)
+
+
+def _distinct_agg(label, col, delimiter):
+    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order. Bytes are
+    refused, as listagg refuses them: the node joins text."""
+    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
+        raise NotImplementedError(f"{label}_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    x = _col(col)
+    d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
+    return Column(f"string_agg(DISTINCT {x.sql}, {d.sql} ORDER BY {x.sql})",
+                  f"{label}(DISTINCT {x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 def levenshtein(left, right, threshold=None):
@@ -1032,14 +1108,22 @@ def ceiling(c, scale=None):
     return out
 
 
-def startswith(str, prefix):  # (PySpark's names for the arguments; text, as the node's starts_with takes it)
+def startswith(str, prefix):  # (PySpark's names for the arguments)
+    """Whether the text starts with `prefix`, or the bytes with its bytes (the node's `spark_startswith`)."""
     s, p = _col(str), _col(prefix)
-    return Column(f"starts_with({s.sql}, {p.sql})", f"startswith({s._name}, {p._name})")
+    return Column(f"spark_startswith({s.sql}, {p.sql})", f"startswith({s._name}, {p._name})")
 
 
 def endswith(str, suffix):
+    """Whether the text ends with `suffix`, or the bytes with its bytes (the node's `spark_endswith`)."""
     s, p = _col(str), _col(suffix)
-    return Column(f"ends_with({s.sql}, {p.sql})", f"endswith({s._name}, {p._name})")
+    return Column(f"spark_endswith({s.sql}, {p.sql})", f"endswith({s._name}, {p._name})")
+
+
+def contains(left, right):
+    """Whether the text holds `right`, or the bytes its bytes (the node's `spark_contains`)."""
+    a, b = _col(left), _col(right)
+    return Column(f"spark_contains({a.sql}, {b.sql})", f"contains({a._name}, {b._name})")
 
 
 def rlike(str, regexp):  # (PySpark's names for the arguments)
@@ -1173,6 +1257,11 @@ def listagg(col, delimiter=None):
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"string_agg({x.sql}, {d.sql})", f"listagg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
+
+
+def listagg_distinct(col, delimiter=None):
+    """As listagg, of the distinct values, in their order. Bytes are refused, as listagg refuses them."""
+    return _distinct_agg("listagg", col, delimiter)
 
 
 # Functions of the node whose answer is the UTC one: refused while the session's time zone is set to another.

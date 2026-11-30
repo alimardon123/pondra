@@ -485,33 +485,34 @@ pub fn named(ctx: &SessionContext, provider: Arc<dyn TableProvider>, meta: &Tabl
 }
 
 /// `name` as `scope` may read it (the session's: `session_for`): as it is for a token or a superuser; for a user
-/// granted some tables, `Guarded`. None, as if it weren't there, when it may read none of it and is listing, or doesn't
-/// know it is there (`Scope::knows`): a statement naming it is told no such table (42P01), not refused, nor told its
-/// columns. The views over it are still planned against it (`unlisted`, `register_views`). `asked`: the statement.
+/// granted some tables, `Guarded`. None, as if it weren't there, when it may read none of it and is listing (SHOW TABLES,
+/// information_schema: `Scope::sees`, the rule of every listing, `ddl::listed_for`), or doesn't know it is there
+/// (`Scope::knows`): a statement naming it is told no such table (42P01), not refused, nor told its columns. The views
+/// over it are still planned against it (`unlisted`, `register_views`). `asked`: the statement.
 fn guarded(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, listing: bool, asked: &Arc<str>) -> Option<Arc<dyn TableProvider>> {
     if scope.whole() {
         return Some(t);
     }
-    let columns = scope.columns(name);
-    if columns.is_none() && (listing || !scope.knows(name)) {
+    if !scope.sees(crate::rights::Object::Table(name)) && (listing || !scope.knows(name)) {
         if !listing {
             crate::rights::told_unseen(); // (for the audit log: a refusal, `rights::noting`)
         }
         return None;
     }
     let rows = scope.rows(&crate::rights::Privilege::Select, name).map(|sql| crate::row_scan::Rows { sql, told: scope.shows_code() });
-    Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns, why: None, shown: false, asked: asked.clone(), rows }))
+    Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns: scope.columns(name), why: None, shown: false, asked: asked.clone(), rows }))
 }
 
 /// An attached lake's table `name` as `scope` may read it: not at all when that
-/// lake signs in on its own (`locked`, why); for a user granted some tables, by grants naming it.
+/// lake signs in on its own (`locked`, why); for a user granted some tables, by grants naming it (`Scope::sees_named`,
+/// as every listing: `ddl::listed_for`).
 fn across(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, listing: bool, locked: &Option<String>, asked: &Arc<str>) -> Option<Arc<dyn TableProvider>> {
     let columns = match locked {
         Some(_) => None,
         None if scope.whole() => return Some(t),
         None => scope.columns_named(name),
     };
-    if columns.is_none() && (listing || locked.is_none() && !scope.knows_named(name)) {
+    if (locked.is_some() || !scope.sees_named(name)) && (listing || locked.is_none() && !scope.knows_named(name)) {
         if !listing {
             crate::rights::told_unseen();
         }
@@ -1700,8 +1701,9 @@ pub fn read_ipc(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
 /// The schema a plan's rows have as they run: the analyzer's types, not the SQL planner's. The planner
 /// types a literal such as `1e15` as a decimal with a negative scale, which no table can hold; the
 /// analyzer's rules (`optimize::WholeLiterals`, type coercion) type it as the query runs. Only the
-/// analyzer runs here: the optimizer keeps a plan's schema (DataFusion checks it), so a query that is
-/// only described (a table's columns, a Flight or Postgres description) needn't be optimized to be.
+/// analyzer runs here: the optimizer keeps a plan's types (`optimize::KeepTypes` where a rule of DataFusion's doesn't, and
+/// `optimize::FoldedCasts` folds what its simplifier would type otherwise), so a query that is only described (a table's
+/// columns, a Flight or Postgres description) needn't be optimized to be.
 pub fn run_schema(ctx: &SessionContext, plan: &datafusion::logical_expr::LogicalPlan) -> Result<datafusion::common::DFSchemaRef> {
     let state = ctx.state();
     Ok(state.analyzer().execute_and_check(plan.clone(), state.config_options(), |_, _| {})?.schema().clone())
@@ -2039,7 +2041,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
-        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, scope.whole())?) {
+        let process = crate::node_metrics::sees_process(lake, scope).await; // (the process's samples in `pondra.metrics`: whoever runs the nodes')
+        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, process)?) {
             system.register_table(name.into(), table)?;
         }
         let runs = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
@@ -3218,5 +3221,23 @@ mod tests {
         assert_eq!(t.rows.len(), 2);
         assert!(t.rows.iter().all(|b| Arc::ptr_eq(b.schema_ref(), &kept)), "every kept batch has the first kept batch's schema");
         assert_eq!(t.rows.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    }
+
+    /// A query described and not run (Flight's GetFlightInfo, Postgres's Describe, a table made of it) has the types its rows
+    /// have: a `round` whose places type coercion cast (TPC-DS q02, q78: decimal(34,16) described, decimal(33,2) run, before
+    /// `FoldedCasts`), and a `sum` beside a `count(DISTINCT …)`, which DataFusion's rewrite sums twice (q16, q94, q95:
+    /// decimal(17,2) and decimal(27,2), before `KeepTypes`). ADBC refuses a stream whose types differ from its announcement.
+    #[tokio::test]
+    async fn a_query_is_described_with_the_types_its_rows_have() {
+        use datafusion::{execution::runtime_env::RuntimeEnv, prelude::SessionConfig};
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1, CAST(1.50 AS DECIMAL(7,2))), (2, CAST(2.25 AS DECIMAL(7,2))), (2, CAST(3.00 AS DECIMAL(7,2)))) AS v(a, d)").await.unwrap().collect().await.unwrap();
+        for sql in ["SELECT round(sum(d) / sum(d), 2) AS r FROM t", "SELECT count(DISTINCT a) AS n, sum(d) AS s FROM t", "SELECT a, count(DISTINCT d) AS n, sum(d) AS s, round(avg(d), 1) AS m FROM t GROUP BY a",
+                    "SELECT round(sum(d) / sum(d), 2) AS r FROM t WHERE a > 9"] {
+            let df = ctx.sql(sql).await.unwrap();
+            let described: Vec<_> = super::described(&ctx, df.logical_plan()).unwrap().fields().iter().map(|f| f.data_type().clone()).collect();
+            let rows = crate::engine::collect(df).await.unwrap();
+            assert_eq!(described, rows[0].schema().fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>(), "{sql}");
+        }
     }
 }

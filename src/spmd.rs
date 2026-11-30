@@ -91,6 +91,10 @@ pub struct Part {
     /// coordinator saw them: a node whose own entry is newer would skip old rows they still hold.
     #[serde(default)]
     pub purged: u64,
+    /// Its share of an outside table's big files by byte ranges (step 11.9: `table_formats::Split`), each a range of one
+    /// of `files`, which it reads by these ranges only. Empty: `files` whole.
+    #[serde(default)]
+    pub splits: Vec<crate::table_formats::Split>,
 }
 
 /// One node's share of a query: gathering, the main table's part; shuffling, every table's.
@@ -467,10 +471,9 @@ fn with_shown(reply: String, analyze: bool, plan: &Arc<dyn ExecutionPlan>) -> Re
 /// What a reply's part ran (its fourth line: `with_shown`), if it says.
 fn ran(reply: &str) -> Option<String> { serde_json::from_str(reply.splitn(4, '\n').nth(3)?).ok() }
 
-/// What each member's part of a spread EXPLAIN ANALYZE ran (`once`): (step, member, its `plan_type`, its plan), by its
-/// shuffle's id, until its run takes them (`run`).
+/// What a member's part of a spread EXPLAIN ANALYZE ran (`once`): (step, member, its `plan_type`, its plan), kept in the
+/// lake's shuffles (`Held::ran`) by its shuffle's id until its run takes them (`run`).
 type Ran = (usize, usize, String, String);
-static RAN: std::sync::LazyLock<Mutex<HashMap<String, Vec<Ran>>>> = std::sync::LazyLock::new(Default::default);
 
 /// EXPLAIN ANALYZE's answer for a query spread over the members (step 11.2), in the shape of DataFusion's: the
 /// coordinator's finish as "Plan with Metrics", then what each member's part ran (`ran_by`: its `plan_type`, its plan).
@@ -524,8 +527,15 @@ fn totals(meta: &TableMeta) -> (u64, u64) {
 /// all of them) and by size: each goes to whichever node has the fewest bytes so far. Files are
 /// rarely the same size — a merged one against the last hour's — and round-robin would leave one
 /// node reading twice what another does. Too few manifests to go round: their files are dealt
-/// instead.
+/// instead. A table of files outside the lake whose reader takes byte ranges is dealt as its format splits it
+/// (`splits`, step 11.9): a big file goes by ranges to several members, not whole to one.
 async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Vec<Part>> {
+    if let Some(spec) = meta.ext.as_ref().filter(|s| crate::ext::ranged(s)) {
+        let mut parts = vec![Part { table: table.into(), purged: meta.purged(), ..Default::default() }; n];
+        let least = crate::optimize::config(Default::default()).options().optimizer.repartition_file_min_size as u64;
+        share(&mut parts, splits(&spec.format, meta, n, least));
+        return Ok(parts);
+    }
     let mut manifests = crate::manifest::list(lake, meta).await?;
     let mut files = vec![];
     if manifests.len() < 4 * n {
@@ -545,6 +555,31 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
         (load[i], _) = (load[i] + f.bytes.max(1), parts[i].files.push(f));
     }
     Ok(parts)
+}
+
+/// An outside table's files as its format cuts them (`table_formats::splits`) for `n` members: about four splits a
+/// member, so that dealing them by size evens the members out, but none under `least` bytes (`deal`: the size DataFusion
+/// cuts a file at on one node, `repartition_file_min_size`), so a file smaller than that is read whole.
+fn splits(format: &str, meta: &TableMeta, n: usize, least: u64) -> Vec<crate::table_formats::Split> {
+    let total: u64 = meta.files.iter().map(|f| f.bytes).sum();
+    crate::table_formats::splits(crate::table_formats::named(format), meta, total.div_ceil(4 * n.max(1) as u64).max(least))
+}
+
+/// `splits` dealt over `parts`, each to whichever part has the fewest bytes so far: a part lists each of its files once,
+/// and the ranges it reads of those cut.
+fn share(parts: &mut [Part], splits: Vec<crate::table_formats::Split>) {
+    let mut load = vec![0u64; parts.len()];
+    for s in splits {
+        let i = load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
+        load[i] += s.bytes().max(1);
+        let p = &mut parts[i];
+        if !p.files.iter().any(|f| f.path == s.file.path) {
+            p.files.push(s.file.clone());
+        }
+        if s.range.is_some() {
+            p.splits.push(s);
+        }
+    }
 }
 
 /// This node's part of a query: a gather's partial result, or a shuffle step (with the plan's
@@ -726,7 +761,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
         let purges = if p.purged > 0 { vec![(p.purged, 0)] } else { vec![] };
         // (a range's column is a stored name, as the files and the slice's scan know it: `ranges::named`)
         let meta = Arc::new({ let mut entry = (*base).clone(); entry.files = p.files.clone(); entry.tiered = after; entry.purges = purges; entry });
-        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None, splits: None };
+        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None, splits: (!p.splits.is_empty()).then(|| p.splits.clone()) };
         let table = crate::query::named(&ctx, Arc::new(pruned), &meta, deleted)?;
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
@@ -946,7 +981,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     };
     let out = run.await;
     // (EXPLAIN ANALYZE: the finish, then what every part ran, steps in order, members in order, as each came)
-    let mut ran_by = RAN.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).unwrap_or_default();
+    let mut ran_by = held(lake, |h| h.ran.remove(&id)).ok().flatten().unwrap_or_default();
     ran_by.sort_by_key(|(step, member, ..)| (*step, *member));
     let out = out.and_then(|(rows, finish)| match slices[mine].analyze {
         true => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()),
@@ -1030,7 +1065,7 @@ async fn once(lake: &Lake, nodes: &[String], mine: usize, i: usize, hosts: &[Str
         let by = role.and_then(|_| nodes.iter().position(|n| n == host)).map(|j| format!(" (stood in by member {j})")).unwrap_or_default();
         let again = if s.shuffle.as_ref().is_some_and(|sh| sh.again) { ", again" } else { "" };
         let shown = (step, i, format!("step {step}, member {i}{again}{by}"), plan);
-        RAN.lock().unwrap_or_else(|e| e.into_inner()).entry(s.id.clone()).or_default().push(shown);
+        let _ = held(lake, |h| h.ran.entry(s.id.clone()).or_default().push(shown));
     }
     out
 }
@@ -1362,11 +1397,12 @@ struct Held {
     jobs: HashMap<String, Arc<Job>>,
     dropped: HashMap<String, crate::clock::Instant>,
     opening: HashMap<String, Arc<tokio::sync::Mutex<()>>>, // a streamed job's, held while one of its steps opens it, so its others find it open (`step`)
+    ran: HashMap<String, Vec<Ran>>, // a spread EXPLAIN ANALYZE's: what each part ran, until its run takes them (`explained`)
 }
 
 impl crate::lake_state::LakeState for Shuffles {
     const NAME: &'static str = "spmd";
-    const ABOUT: &'static str = "the shuffles its node takes part in, and those given up on in the last ten minutes";
+    const ABOUT: &'static str = "the shuffles its node takes part in, those given up on in the last ten minutes, and what a spread EXPLAIN ANALYZE's parts ran until it answers";
     fn make() -> Self {
         Shuffles { held: Default::default(), changed: tokio::sync::watch::Sender::new(0) }
     }
@@ -1429,6 +1465,7 @@ pub fn forget(lake: &Lake, id: &str) {
         held.dropped.retain(|_, at| at.elapsed().as_secs() < 600);
         held.dropped.insert(id.to_string(), crate::clock::Instant::now());
         held.opening.retain(|key, _| shuffle_of(key) != id);
+        held.ran.remove(id); // (a part that answered after its run gave up)
         // (its own job here, and any a stand-in for a member gone opened: `Shuffle::key`)
         let keys: Vec<String> = held.jobs.keys().filter(|key| shuffle_of(key) == id).cloned().collect();
         for key in &keys {
@@ -2561,6 +2598,54 @@ mod tests {
         assert!(n("wait_from_2") >= 40_000_000, "the late bucket's wait: {}ns", n("wait_from_2"));
         assert!(n("wait_from_1") < n("wait_from_2"));
         crate::spill::clear(&job, &node);
+    }
+
+    /// An outside Parquet file bigger than a split is dealt by byte ranges (step 11.9): three members' parts, each sent as
+    /// the wire sends it and planned as a member plans its slice (`plan`), read each of its rows once between them, every
+    /// part some; a file under the least split goes whole to one part.
+    #[tokio::test]
+    async fn an_outside_file_is_dealt_by_ranges_and_each_row_read_once() -> Result<()> {
+        crate::ext::scope(true, dealt_by_ranges()).await // (a file of this machine: read as the program that started the node)
+    }
+
+    async fn dealt_by_ranges() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-dealt-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("t.parquet");
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new("id", datafusion::arrow::datatypes::DataType::Int64, true)]));
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(datafusion::arrow::array::Int64Array::from_iter_values(0..10_000))])?)?;
+        w.close()?;
+        let lake = Lake::open(&format!("memory://test-dealt-{}", uuid::Uuid::new_v4()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let scope = crate::rights::Scope::everything();
+        let name = crate::ext_names::name(&crate::table_record::Spec { urls: vec![path.display().to_string()], format: "parquet".into(), options: Default::default() });
+        let (sql, tables) = (format!("SELECT id FROM \"{name}\""), vec![name]); // (as the coordinator names a table of files)
+        let ext = crate::ext::of(&lake, &tables, &scope).await?;
+        let [(table, meta)] = &ext[..] else { bail!("one table of files: {tables:?}") };
+        let bytes = meta.files[0].bytes;
+        let dealt = |least| {
+            let mut parts = vec![Part { table: table.clone(), ..Default::default() }; 3];
+            share(&mut parts, splits("parquet", meta, 3, least));
+            parts
+        };
+        let whole = dealt(bytes + 1);
+        assert_eq!(whole.iter().map(|p| (p.files.len(), p.splits.len())).collect::<Vec<_>>(), [(1, 0), (0, 0), (0, 0)], "under the least split: whole, to one part");
+        let parts = dealt(1);
+        assert!(parts.iter().all(|p| p.files.len() == 1 && p.splits.len() == 4), "twelve ranges, four a part, the file listed once in each");
+        let mut all = vec![];
+        for p in parts {
+            let p: Part = serde_json::from_str(&serde_json::to_string(&p)?)?; // (as a member gets it)
+            let s = Slice { sql: sql.clone(), parts: vec![p], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: 0, partitions: 2, ext: ext.clone(), learned: crate::learned::of(&tables), analyze: false };
+            let (ctx, plan) = plan(&lake, &s, &scope).await?;
+            let ids: Vec<i64> = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().expect("ids").values().to_vec()).collect();
+            assert!(!ids.is_empty() && ids.len() < 10_000, "a part reads some of the file, not all: {}", ids.len());
+            all.extend(ids);
+        }
+        all.sort_unstable();
+        assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "every row once over the three parts");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
