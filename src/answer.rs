@@ -47,7 +47,7 @@ const FORMATS: &[Format] = &[
     Format { name: "ndjson", content_type: "application/x-ndjson", shape: Some(Shape::Lines), whole: |_, b, _, _| json_lines(b) },
     Format { name: "parquet", content_type: "application/vnd.apache.parquet", shape: None, whole: |_, b, _, _| parquet(b) },
     Format { name: "xlsx", content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", shape: None, whole: |_, b, _, _| crate::xlsx::workbook(b) },
-    Format { name: "agent", content_type: "application/json", shape: None, whole: |s, b, _, _| agent(s, b, agent_budget()) },
+    Format { name: "agent", content_type: "application/json", shape: None, whole: |s, b, _, keep| agent_kept(s, b, agent_budget(), keep, &[]) },
 ];
 
 /// The format `name`s (`?format=`): its entry, JSON's when none is named or this build has none of that name.
@@ -762,25 +762,50 @@ pub fn agent_budget() -> usize {
 }
 
 /// Rows as an agent reads them (`agent`), cut to the session's budget, and `with`'s fields after them: what a statement
-/// printed (`notices`), a follow's `position`. MCP's tools answer so (`mcp.rs`).
-pub fn agent_answer(batches: &[RecordBatch], with: &[(&str, Value)]) -> Result<String> {
-    agent_cut(batches, agent_budget(), with)
+/// printed (`notices`), a follow's `position`. A cut answer is kept for its other pages (`keep`), and says the id it is
+/// kept under, `pages`. MCP's tools answer so (`mcp.rs`).
+pub fn agent_answer(batches: &[RecordBatch], keep: Keep<'_>, with: &[(&str, Value)]) -> Result<String> {
+    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+    Ok(String::from_utf8(agent_kept(&schema, batches, agent_budget(), keep, with)?)?)
 }
 
-/// `agent_answer` within `budget` bytes, the fields of `with` reserved for in full.
+/// `agent_answer` within `budget` bytes, the fields of `with` reserved for in full, kept for no pages.
 pub fn agent_cut(batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<String> {
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
-    Ok(String::from_utf8(agent_with(&schema, batches, budget, with)?)?)
+    Ok(String::from_utf8(agent_with(&schema, batches, 0, budget, with)?.0)?)
+}
+
+/// An `agent` answer that, cut to the budget, is kept (`keep`, `pages::keep` on a node) and says under which id, `pages`:
+/// its other pages come from what was kept (`agent_page`), the same rows in the same order, not the query run again with
+/// an OFFSET, which could skip a row or send one twice as the table changes. One too big to keep says no `pages`.
+fn agent_kept(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, keep: Keep<'_>, with: &[(&str, Value)]) -> Result<Vec<u8>> {
+    let (out, sent) = agent_with(schema, batches, 0, budget, with)?;
+    if sent == batches.iter().map(|b| b.num_rows()).sum::<usize>() {
+        return Ok(out);
+    }
+    match keep(batches) {
+        Some(id) => Ok(agent_with(schema, batches, 0, budget, &[with, &[("pages", j!(id))]].concat())?.0),
+        None => Ok(out),
+    }
+}
+
+/// The rows of a kept answer (`pages::page`, all of them) from row `from` on, as `agent` writes them within `budget`
+/// bytes: its `total` the whole answer's, `next` where these stop, and `pages`, its id, again.
+pub fn agent_page(batches: &[RecordBatch], from: usize, id: &str, budget: usize) -> Result<Vec<u8>> {
+    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+    Ok(agent_with(&schema, batches, from, budget, &[("pages", j!(id))])?.0)
 }
 
 /// An answer as `agent` writes it: its columns, its rows as arrays while the whole answer stays within `budget` bytes (the
 /// first row is always sent, even alone over it), its total, `next` when rows were left out, and `cut` when `MAX_ROWS` cut
 /// the answer (`CUT`): then the total is the rows sent the user, of more.
 fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<Vec<u8>> {
-    agent_with(schema, batches, budget, &[])
+    Ok(agent_with(schema, batches, 0, budget, &[])?.0)
 }
 
-fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<Vec<u8>> {
+/// `agent`'s answer of `batches` from row `from` on (a page of a kept answer: positions count from its first row), with
+/// `with`'s fields, and how many rows it sent.
+fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], from: usize, budget: usize, with: &[(&str, Value)]) -> Result<(Vec<u8>, usize)> {
     let sql_type = crate::registry::get().find::<Agent>().and_then(|a| a.sql_type);
     let columns: Vec<Value> = schema
         .fields()
@@ -805,9 +830,13 @@ fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, with: 
     // (what is written after the rows is reserved for in full, `next` included: a cut answer is never over the budget)
     let after = format!("],\"total\":{total},\"next\":{total}{tail}}}").len();
     let mut used = out.len() + after;
-    let mut sent = 0;
+    let (mut sent, mut skip) = (0, from);
     'cut: for b in batches {
-        let (mut at, mut step) = (0, 1);
+        if skip >= b.num_rows() {
+            skip -= b.num_rows(); // (a page's: the rows before it)
+            continue;
+        }
+        let (mut at, mut step) = (std::mem::take(&mut skip), 1);
         while at < b.num_rows() {
             let n = step.min(b.num_rows() - at);
             for row in agent_rows(&b.slice(at, n))? {
@@ -827,12 +856,12 @@ fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, with: 
         }
     }
     out.extend_from_slice(format!("],\"total\":{total}").as_bytes());
-    if sent < total {
-        out.extend_from_slice(format!(",\"next\":{sent}").as_bytes());
+    if from + sent < total {
+        out.extend_from_slice(format!(",\"next\":{}", from + sent).as_bytes());
     }
     out.extend_from_slice(tail.as_bytes());
     out.push(b'}');
-    Ok(out)
+    Ok((out, sent))
 }
 
 /// `b`'s rows as JSON arrays of their values in the columns' order, each value as `json_array` writes it (a NULL as `null`).
@@ -1447,6 +1476,39 @@ mod tests {
         let all = agent_of(&[b.clone()], 1 << 20);
         assert!(all.get("next").is_none(), "every row fits: no next");
         assert_eq!((all["rows"].as_array().map(Vec::len), all["total"].as_u64()), (Some(100), Some(100)));
+        Ok(())
+    }
+
+    /// A cut answer is kept and says under which id (`pages`); its pages from each `next` on are its rows in order, once
+    /// each, every page within the budget and the last with no `next`; across two batches and past the end too. A whole
+    /// answer is kept for none.
+    #[test]
+    fn a_cut_agent_answer_is_kept_and_paged_from_its_next() -> Result<()> {
+        let (b, budget) = (id_item(100, |_| Some("xxxxxxxxxx".to_string())), 400);
+        let batches = [b.slice(0, 37), b.slice(37, 63)];
+        let kept = std::sync::Mutex::new(0);
+        let keep = |_: &[RecordBatch]| {
+            *kept.lock().unwrap() += 1;
+            Some("k1".to_string())
+        };
+        let first = agent_kept(&b.schema(), &batches, budget, &keep, &[])?;
+        let v: Value = serde_json::from_slice(&first)?;
+        assert!(first.len() <= budget && v["pages"] == "k1" && *kept.lock().unwrap() == 1, "{v}");
+        let ids = |v: &Value| v["rows"].as_array().unwrap().iter().map(|r| r[0].as_i64().unwrap()).collect::<Vec<_>>();
+        let (mut all, mut next, mut pages) = (ids(&v), v["next"].as_u64(), 0);
+        while let Some(n) = next {
+            let out = agent_page(&batches, n as usize, "k1", budget)?;
+            let page: Value = serde_json::from_slice(&out)?;
+            assert!(out.len() <= budget && page["total"] == 100 && page["pages"] == "k1", "{page}");
+            all.extend(ids(&page));
+            (next, pages) = (page["next"].as_u64(), pages + 1);
+        }
+        assert!(pages > 1, "{pages} pages");
+        assert_eq!(all, (1..=100).collect::<Vec<_>>(), "every row once, in order");
+        let past: Value = serde_json::from_slice(&agent_page(&batches, 500, "k1", budget)?)?;
+        assert_eq!((past["rows"].as_array().map(Vec::len), past["total"].as_u64(), past.get("next")), (Some(0), Some(100), None));
+        let whole: Value = serde_json::from_slice(&agent_kept(&b.schema(), &batches, 1 << 20, &keep, &[])?)?;
+        assert!(whole.get("pages").is_none() && *kept.lock().unwrap() == 1, "a whole answer is kept for none");
         Ok(())
     }
 

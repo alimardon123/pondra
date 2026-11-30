@@ -2681,7 +2681,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "write", "changes", "find"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -2752,6 +2752,16 @@ def clients():
     printed = mcp_dicts(json.loads(in_budget("PRINT 'hello'; SELECT 1 AS one", "write")["content"][0]["text"]))
     checks["MCP's answer is cut at the session's agent_answer_bytes: fewer rows than its total, with next; what a statement prints is a notices list"] = \
         0 < len(cut["rows"]) < cut["total"] == 100 and cut["next"] == len(cut["rows"]) and printed["notices"] == ["hello"] and printed["rows"] == [{"one": 1}]
+    # (the cut answer is kept, under its `pages`: the page tool gives its rows from each `next` on, in the session's budget)
+    paged, nxt, sizes = [r["n"] for r in cut["rows"]], cut.get("next"), []
+    while nxt is not None and cut.get("pages") and len(sizes) < 100:
+        text = mcp_raw("w-tok", "tools/call", {"name": "page", "arguments": {"pages": cut["pages"], "from": nxt}}, sid=budget_sid)[2]["result"]["content"][0]["text"]
+        page = mcp_dicts(json.loads(text))
+        paged, nxt = paged + [r["n"] for r in page["rows"]], page.get("next")
+        sizes.append(len(text.encode()))
+    gone = mcp_raw("w-tok", "tools/call", {"name": "page", "arguments": {"pages": "0" * 32, "from": 0}}, sid=budget_sid)[2]["result"]
+    checks["...kept under its pages: the page tool gives its rows from each next on, all 100 once and in order, each page in the session's 600 bytes; an answer not kept is 55000"] = \
+        paged == list(range(1, 101)) and len(sizes) > 1 and max(sizes) <= 600 and gone["isError"] and "SQLSTATE 55000" in gone["content"][0]["text"]
     mcp_raw("w-tok", "tools/list", sid=budget_sid, verb="DELETE")
     # An MCP session nobody ends goes idle (PONDRA_SESSION_IDLE_SECS, 2 here): its transaction is rolled back, and its next call is 404
     idle_node = Node(new_lake(), A.port + 6, env={"PONDRA_SESSION_IDLE_SECS": "2"}, **tokens).start()
@@ -20653,6 +20663,15 @@ def remembered():
     info["agent answers: rows, next"] = [(len(x["rows"]), x.get("next")) for x in (whole, small)]
     checks["an agent answer remembered under the default budget isn't one a session cut to 600 bytes is sent"] = \
         whole["total"] == small["total"] == len(whole["rows"]) > len(small["rows"]) == small["next"] > 0
+    # (and its next page comes from it as it was kept, GET /sql/pages/{pages}?format=agent&from={next}, in the session's budget)
+    try:
+        more = call(A.port, "GET", f"/sql/pages/{small.get('pages')}?format=agent&from={small.get('next')}", headers={**boss_h, "x-pondra-session": "agent-small"})
+        following, more = more, json.dumps(more, separators=(",", ":")).encode()
+    except Exception as e:
+        following, more = f"{e}"[:300], b""
+    info["agent answers: the next page"] = following
+    checks["...its next page comes from the answer as it was kept (GET /sql/pages/…?format=agent&from=next): the rows after next, in the session's 600 bytes"] = \
+        isinstance(following, dict) and len(more) <= 600 and following["total"] == small["total"] and following["rows"][0][0] == small["rows"][-1][0] + 1
 
     node.kill()
     ok = all(checks.values())
