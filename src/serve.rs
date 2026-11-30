@@ -15,17 +15,23 @@ use datafusion::scalar::ScalarValue;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Decoded blocks (least recently used out past `new`'s bytes) and files' indexes, per node.
+/// Decoded blocks (least recently used out past `new`'s bytes), the rows lookups found in blocks too big to keep whole,
+/// and files' indexes, per node.
 pub struct Groups {
-    rows: Mutex<ByteLru<(String, usize), (RecordBatch, bool)>>, // (rows, sorted by key), each charged its rows' memory
+    rows: Mutex<ByteLru<(String, usize), (RecordBatch, bool, bool)>>, // (rows, sorted by key, whole: else its key alone), each charged its rows' memory
+    found: Mutex<ByteLru<(String, usize, usize), RecordBatch>>,      // (by file, block and place: a key looked up again is one probe)
     indexes: Mutex<HashMap<String, Arc<dyn BlockIndex>>>,
 }
 
-/// The row groups held for lookups (at most `max` bytes), the least recently used given back first.
+/// The row groups and rows held for lookups (at most `max` bytes, and a quarter of it in rows), the least recently used
+/// given back first, rows before blocks.
 impl Charged for Groups {
-    fn held(&self) -> usize { self.rows.held() }
+    fn held(&self) -> usize { self.rows.held() + self.found.held() }
 
-    fn give_back(&self, bytes: usize) -> usize { self.rows.give_back(bytes) }
+    fn give_back(&self, bytes: usize) -> usize {
+        let rows = self.found.give_back(bytes);
+        rows + self.rows.give_back(bytes.saturating_sub(rows))
+    }
 
     fn gives_back(&self) -> bool { true }
 
@@ -33,7 +39,7 @@ impl Charged for Groups {
 }
 
 impl Groups {
-    pub fn new(max: usize) -> Self { Groups { rows: Mutex::new(ByteLru::new(max)), indexes: Default::default() } }
+    pub fn new(max: usize) -> Self { Groups { rows: Mutex::new(ByteLru::new(max)), found: Mutex::new(ByteLru::new(max / 4)), indexes: Default::default() } }
 }
 
 /// A lake's row groups for lookups, made as it opens (`lake_state::Registered::add_at_open`): its caches give memory back
@@ -477,17 +483,27 @@ pub async fn lookup_versioned(lake: &Lake, table: &str, meta: &TableMeta, key: &
 async fn newest_in_files(lake: &Lake, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<RecordBatch>> {
     let mut files: Vec<&DataFile> = meta.files.iter().collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.ord));
+    let names: Vec<&str> = keys.iter().map(|(c, _)| *c).collect();
     for f in files {
         let index = index(lake, f).await?;
         for g in index.holding(keys[0].0, &keys[0].1)? {
-            let (batch, sorted) = block(lake, f, index.as_ref(), g, keys[0].0).await?;
+            let (batch, sorted, whole) = block(lake, f, index.as_ref(), g, &names).await?;
             if let Some(i) = last_match(&batch, keys, sorted)? {
-                return Ok(Some(batch.slice(i, 1)));
+                return Ok(Some(match whole {
+                    true => batch.slice(i, 1),
+                    false => row_at(lake, f, index.as_ref(), g, i).await?, // (a big block's key alone is kept: its row is read by its place)
+                }));
             }
         }
     }
     Ok(None)
 }
+
+/// A block a lookup keeps whole, decoded, at most (about): one bigger is kept as its key alone, and the row a lookup finds
+/// in it is read by its place (`BlockIndex::read_row`: Parquet reads the pages that hold it), so a lookup of a wide table
+/// doesn't decode a row group's every column (P1's spans: 135 MB row groups, 170 ms a lookup that missed) nor fill the
+/// cache with them.
+const WHOLE: u64 = 8 << 20;
 
 /// Index of the last row whose key columns equal `keys`. In a batch `sorted` by key, a binary
 /// search on the first key column narrows it to the matching rows first.
@@ -538,21 +554,41 @@ async fn index(lake: &Lake, f: &DataFile) -> Result<Arc<dyn BlockIndex>> {
     Ok(m)
 }
 
-/// Block `g` of a file, decoded (through the SSD tier and read cache, like any query's reads),
-/// and whether it is sorted by column `key` (files are written sorted by key; older ones may not be).
-async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &str) -> Result<(RecordBatch, bool)> {
+/// Block `g` of a file, decoded (through the SSD tier and read cache, like any query's reads): whole when it is small
+/// (`WHOLE`), else its key columns `key` alone; whether it is sorted by the first (files are written sorted by key; older
+/// ones may not be); and whether it is whole.
+async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &[&str]) -> Result<(RecordBatch, bool, bool)> {
     let id = (f.path.clone(), g);
     if let Some(b) = lake.groups().rows.lock().unwrap().get(&id) {
         return Ok(b.clone());
     }
-    let batch = index.read(&stored(lake, f)?, g).await?;
-    let col = batch.column_by_name(key).context("key column missing")?;
+    let whole = index.decoded(g).is_none_or(|b| b <= WHOLE);
+    let batch = match whole {
+        true => index.read(&stored(lake, f)?, g).await?,
+        false => index.read_columns(&stored(lake, f)?, g, key).await?,
+    };
+    let col = batch.column_by_name(key[0]).context("key column missing")?;
     let n = col.len();
     let sorted = n < 2 || lt_eq(&col.slice(0, n - 1), &col.slice(1, n - 1))?.true_count() == n - 1;
     let bytes = batch.get_array_memory_size();
-    let left = lake.groups().rows.lock().unwrap().put(id, (batch.clone(), sorted), bytes);
+    let left = lake.groups().rows.lock().unwrap().put(id, (batch.clone(), sorted, whole), bytes);
     drop(left); // (let go of outside the lock)
-    Ok((batch, sorted))
+    Ok((batch, sorted, whole))
+}
+
+/// Block `g`'s row at place `i` of a file whose block is too big to keep whole (`block`): read by its place, and kept.
+async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: usize) -> Result<RecordBatch> {
+    let id = (f.path.clone(), g, i);
+    if let Some(r) = lake.groups().found.lock().unwrap().get(&id) {
+        return Ok(r.clone());
+    }
+    let row = index.read_row(&stored(lake, f)?, g, i).await?;
+    // (in buffers of its own: a row decoded from its pages holds theirs, a MB a column of P1's spans)
+    let row = datafusion::arrow::compute::take_record_batch(&row, &datafusion::arrow::array::UInt32Array::from_iter_values(0..row.num_rows().min(1) as u32))?;
+    let bytes = row.get_array_memory_size();
+    let left = lake.groups().found.lock().unwrap().put(id, row.clone(), bytes);
+    drop(left); // (let go of outside the lock)
+    Ok(row)
 }
 
 /// A file where it is, read through the store DataFusion uses for it.
@@ -604,6 +640,53 @@ mod tests {
                       "SELECT \"Name\" FROM kv WHERE id = 1", "SELECT _deleted FROM kv WHERE id = 1", "SELECT name || 'x' AS n FROM kv WHERE id = 1", "SELECT kv.* FROM kv WHERE id = 1"] {
             assert_eq!(read(other), None, "{other}");
         }
+    }
+
+    /// A lookup keeps a small block whole, and of a big one (past `WHOLE`) only its key, reading the row it finds by its
+    /// place (P1's wide spans: a miss decoded a 135 MB row group). The same rows either way.
+    #[tokio::test]
+    async fn a_big_blocks_key_is_kept_and_its_row_read_by_its_place() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{AsArray, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+        let dir = std::env::temp_dir().join(format!("pondra-lookup-rows-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("body", DataType::Utf8, true)]));
+        let body = |i: i64, width: usize| format!("{i:0width$}");
+        let write = |name: &str, n: i64, width: usize| -> anyhow::Result<DataFile> {
+            let path = format!("data/t/{name}.parquet");
+            let full = dir.join(&path);
+            std::fs::create_dir_all(full.parent().unwrap())?;
+            let props = WriterProperties::builder().set_max_row_group_row_count(Some(n as usize)).set_data_page_row_count_limit(64).set_write_batch_size(64).build();
+            let mut w = ArrowWriter::try_new(std::fs::File::create(&full)?, schema.clone(), Some(props))?;
+            let bodies = StringArray::from_iter_values((0..n).map(|i| body(i, width)));
+            w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..n)), Arc::new(bodies)])?)?;
+            w.close()?;
+            Ok(DataFile { path, bytes: std::fs::metadata(&full)?.len(), rows: n as u64, ..Default::default() })
+        };
+        // (one row group each: 2,000 bodies of 5,000 characters, 10 MB, past WHOLE; and 100 of 10)
+        for (f, width, whole) in [(write("big", 2_000, 5_000)?, 5_000, false), (write("small", 100, 10)?, 10, true)] {
+            let meta = { let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("body".into(), "Utf8".into())]); m.key = vec!["id".into()]; m.files = vec![f.clone()]; m };
+            let last = f.rows as i64 - 1;
+            for k in [0, 37, last / 2 + 1, last] {
+                let row = newest_in_files(&lake, &meta, &[("id", ScalarValue::Int64(Some(k)))]).await?.unwrap_or_else(|| panic!("{}: {k} not found", f.path));
+                assert_eq!(row.num_rows(), 1);
+                assert_eq!(row.column_by_name("id").unwrap().as_primitive::<Int64Type>().value(0), k, "{}", f.path);
+                assert_eq!(row.column_by_name("body").unwrap().as_string::<i32>().value(0), body(k, width), "{}: {k}'s body", f.path);
+            }
+            assert!(newest_in_files(&lake, &meta, &[("id", ScalarValue::Int64(Some(last + 1)))]).await?.is_none(), "a key not there");
+            let (kept, sorted, kept_whole) = lake.groups().rows.lock().unwrap().get(&(f.path.clone(), 0)).cloned().expect("its block kept");
+            assert!(sorted && kept_whole == whole, "{}: whole {kept_whole}", f.path);
+            assert_eq!(kept.num_columns(), if whole { 2 } else { 1 }, "{}: a big block's key alone is kept", f.path);
+            let found = lake.groups().found.lock().unwrap().get(&(f.path.clone(), 0, 37)).cloned();
+            assert_eq!(found.is_some(), !whole, "{}: a row read by its place is kept, a whole block's isn't", f.path);
+            if let Some(row) = found {
+                assert!(row.get_array_memory_size() < 64 << 10, "a kept row holds its own values, not its pages': {}", row.get_array_memory_size());
+            }
+        }
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// Each lake keeps its own point plans (step 2): a statement worked out on one lake of a process is not another's,
