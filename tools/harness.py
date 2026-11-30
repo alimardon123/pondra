@@ -4978,7 +4978,11 @@ def flight_schemas(fport):
     queries = ["SELECT upper('x')", "SELECT 1 + 1", "SELECT 'a' || 'b' AS ab", "SELECT now()", "SELECT CASE WHEN 1 = 1 THEN 'y' END",
                "SELECT user, amount FROM ev", "SELECT count(*) AS n FROM ev", "SELECT user FROM ev WHERE amount < 0",
                "SELECT coalesce(user, 'z') AS u FROM ev", "SELECT 'a' AS x UNION ALL SELECT NULL", """SELECT json_get_str('{"a": "x"}', 'a')""",
-               "SELECT arrow_cast('a', 'Dictionary(Int32, Utf8)') AS d"]
+               "SELECT arrow_cast('a', 'Dictionary(Int32, Utf8)') AS d",
+               # (types DataFusion's planner gave otherwise than its run: a round's scale, which a cast of its 2 hid, TPC-DS q02's and
+               # q78's; a sum beside a count(DISTINCT …), q16's, q94's and q95's. `described` has more, Postgres's too)
+               "SELECT k, round(sum(a) / sum(b), 2) AS r FROM (VALUES (1, CAST(10.5 AS DECIMAL(7, 2)), CAST(3.25 AS DECIMAL(7, 2)))) AS t(k, a, b) GROUP BY k",
+               "SELECT count(DISTINCT k) AS n, sum(a) AS total FROM (VALUES (1, CAST(2.5 AS DECIMAL(7, 2))), (2, CAST(1.25 AS DECIMAL(7, 2)))) AS t(k, a)"]
     opts = fl.FlightCallOptions(headers=[(b"authorization", b"Bearer r")])
     client = fl.FlightClient(f"grpc://127.0.0.1:{fport}")
     conn = adbc.connect(f"grpc://127.0.0.1:{fport}", db_kwargs={"adbc.flight.sql.authorization_header": "Bearer r"}, autocommit=True)
@@ -5002,7 +5006,7 @@ def flight_schemas(fport):
     conn.close()
     if bad:
         print("schemas that disagree, or queries ADBC fails:", bad, file=sys.stderr)
-    return {"every query's announced schema is its stream's (folded constants too), over Flight and ADBC": not bad}
+    return {"every query's announced schema is its stream's (folded constants, a decimal's round and a DISTINCT's sum too), over Flight and ADBC": not bad}
 
 
 def _flight_announced(client, opts):
@@ -5038,6 +5042,104 @@ def _flight_memory_stop(fport, aggregate, stopped, settle):
     except Exception:
         after = None
     return {"…and over Flight: stopped for memory (resource exhausted, out of memory), counted, the node answering after": stopped_here and counted and after == [{"one": 1}]}
+
+
+def described():
+    """What a query is described as is what it sends (invariant 88), so a gap between the planner's types and the
+    run's fails a PR here. TPC-H's queries (q15 is a script, so its view's query stands in) over the eight tables at
+    TPC-H's types, with a few rows each (a type doesn't depend on the scale), and the shapes DataFusion's planner typed
+    otherwise than its run (a round's scale, which the analyzer loses to a cast `optimize::FoldedCasts` folds; a sum
+    beside a count(DISTINCT …), which the rule `optimize::KeepTypes` wraps widened it): over Flight, GetFlightInfo's
+    schema is DoGet's (metadata too) and ADBC, which compares the two, answers each; over Postgres, a prepared
+    statement's Describe names the types the same query's rows come with when it's sent whole. Returns the check."""
+    import pyarrow.flight as fl
+    import adbc_driver_flightsql.dbapi as adbc
+    import psycopg
+    lake = new_lake()
+    pgp, fport = A.port + 10, A.port + 30
+    node = Node(lake, A.port, pg=f"127.0.0.1:{pgp}", flight=f"127.0.0.1:{fport}").start()
+    money = "DECIMAL(15, 2)"
+    tables = {
+        "region": ("r_regionkey INT, r_name TEXT, r_comment TEXT", "(0, 'AFRICA', 'x'), (1, 'AMERICA', 'y'), (2, 'ASIA', 'z'), (3, 'EUROPE', 'w'), (4, 'MIDDLE EAST', 'v')"),
+        "nation": ("n_nationkey INT, n_name TEXT, n_regionkey INT, n_comment TEXT", "(0, 'ALGERIA', 0, 'a'), (3, 'CANADA', 1, 'b'), (6, 'FRANCE', 3, 'c'), (7, 'GERMANY', 3, 'd'), (20, 'SAUDI ARABIA', 4, 'e'), (8, 'INDIA', 2, 'f')"),
+        "supplier": (f"s_suppkey BIGINT, s_name TEXT, s_address TEXT, s_nationkey INT, s_phone TEXT, s_acctbal {money}, s_comment TEXT",
+                     "(1, 'Supplier#1', 'a', 3, '13-111', 5755.94, 'Customer Complaints'), (2, 'Supplier#2', 'b', 20, '30-222', 4032.68, 'fine'), (3, 'Supplier#3', 'c', 6, '16-333', -283.84, 'ok')"),
+        "customer": (f"c_custkey BIGINT, c_name TEXT, c_address TEXT, c_nationkey INT, c_phone TEXT, c_acctbal {money}, c_mktsegment TEXT, c_comment TEXT",
+                     "(1, 'Customer#1', 'a', 3, '13-25-1', 711.56, 'BUILDING', 'x'), (2, 'Customer#2', 'b', 20, '30-11-2', 121.65, 'AUTOMOBILE', 'y'), (3, 'Customer#3', 'c', 7, '17-79-3', 7498.12, 'BUILDING', 'z')"),
+        "part": (f"p_partkey BIGINT, p_name TEXT, p_mfgr TEXT, p_brand TEXT, p_type TEXT, p_size INT, p_container TEXT, p_retailprice {money}, p_comment TEXT",
+                 "(1, 'forest green lace', 'Manufacturer#1', 'Brand#12', 'ECONOMY ANODIZED BRASS', 15, 'SM CASE', 901.00, 'a'), (2, 'blush thistle', 'Manufacturer#2', 'Brand#23', 'PROMO BRUSHED COPPER', 1, 'MED BAG', 902.00, 'b'), (3, 'spring green', 'Manufacturer#4', 'Brand#34', 'STANDARD POLISHED TIN', 49, 'LG BOX', 903.00, 'c')"),
+        "partsupp": (f"ps_partkey BIGINT, ps_suppkey BIGINT, ps_availqty INT, ps_supplycost {money}, ps_comment TEXT",
+                     "(1, 1, 3325, 771.64, 'a'), (1, 2, 8076, 993.49, 'b'), (2, 3, 3956, 337.09, 'c'), (3, 1, 4069, 357.84, 'd')"),
+        "orders": (f"o_orderkey BIGINT, o_custkey BIGINT, o_orderstatus TEXT, o_totalprice {money}, o_orderdate DATE, o_orderpriority TEXT, o_clerk TEXT, o_shippriority INT, o_comment TEXT",
+                   "(1, 1, 'F', 173665.47, DATE '1994-01-02', '1-URGENT', 'Clerk#1', 0, 'a'), (2, 2, 'O', 46929.18, DATE '1995-03-01', '5-LOW', 'Clerk#2', 0, 'special requests'), (3, 3, 'F', 193846.25, DATE '1996-07-15', '2-HIGH', 'Clerk#3', 0, 'c')"),
+        "lineitem": (f"l_orderkey BIGINT, l_partkey BIGINT, l_suppkey BIGINT, l_linenumber INT, l_quantity {money}, l_extendedprice {money}, l_discount {money}, l_tax {money}, l_returnflag TEXT, l_linestatus TEXT, l_shipdate DATE, l_commitdate DATE, l_receiptdate DATE, l_shipinstruct TEXT, l_shipmode TEXT, l_comment TEXT",
+                     "(1, 1, 1, 1, 17, 21168.23, 0.04, 0.02, 'R', 'F', DATE '1994-01-10', DATE '1994-01-08', DATE '1994-01-20', 'DELIVER IN PERSON', 'MAIL', 'a'), "
+                     "(1, 2, 3, 2, 36, 45983.16, 0.09, 0.06, 'A', 'F', DATE '1994-02-11', DATE '1994-02-14', DATE '1994-02-20', 'TAKE BACK RETURN', 'SHIP', 'b'), "
+                     "(2, 3, 1, 1, 8, 13309.60, 0.06, 0.00, 'N', 'O', DATE '1995-04-01', DATE '1995-03-20', DATE '1995-04-05', 'NONE', 'AIR', 'c'), "
+                     "(3, 1, 2, 1, 28, 28955.64, 0.05, 0.08, 'N', 'O', DATE '1996-08-01', DATE '1996-08-03', DATE '1996-08-10', 'COLLECT COD', 'TRUCK', 'd')"),
+    }
+    here = os.path.dirname(os.path.abspath(__file__))
+    folder = os.path.join(here, "bench", "tpch-queries")
+    def text(n):
+        with open(os.path.join(folder, f"q{n}.sql")) as f:
+            return f.read().strip().rstrip(";")
+    queries = {f"q{n}": text(n) for n in range(1, 23) if n != 15}
+    # (q15's view, as its script makes it: the query the rest of the script reads)
+    queries["q15 view"] = ("SELECT l_suppkey AS supplier_no, sum(l_extendedprice * (1 - l_discount)) AS total_revenue FROM lineitem "
+                           "WHERE l_shipdate >= DATE '1996-01-01' AND l_shipdate < DATE '1996-04-01' GROUP BY l_suppkey")
+    queries.update({
+        "round": "SELECT round(sum(l_extendedprice) / sum(l_quantity), 2) AS r, round(avg(l_discount), 1) AS d FROM lineitem",
+        "sum beside distinct": "SELECT count(DISTINCT l_orderkey) AS n, sum(l_extendedprice) AS s, sum(l_quantity) AS qty FROM lineitem",
+        "grouped": "SELECT l_returnflag, count(DISTINCT l_suppkey) AS n, sum(l_tax) AS t, round(avg(l_quantity), 1) AS q FROM lineitem GROUP BY l_returnflag",
+        "no rows": "SELECT round(sum(l_extendedprice) / sum(l_quantity), 2) AS r FROM lineitem WHERE l_orderkey < 0 GROUP BY l_suppkey",
+    })
+    bad = {}
+    try:
+        for name, (columns, rows) in tables.items():
+            sql(A.port, f"CREATE TABLE {name} ({columns})")
+            sql(A.port, f"INSERT INTO {name} VALUES {rows}")
+        client = fl.FlightClient(f"grpc://127.0.0.1:{fport}")
+        conn = adbc.connect(f"grpc://127.0.0.1:{fport}", autocommit=True)
+        pg = psycopg.connect(f"host=127.0.0.1 port={pgp} user=pondra dbname=lake", autocommit=True)
+        def flight_same(q):
+            info = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": q})))
+            sent = client.do_get(info.endpoints[0].ticket).read_all().schema
+            return info.schema.equals(sent, check_metadata=True) or f"announced {info.schema} sent {sent}"
+        def adbc_answers(q):
+            cur = conn.cursor()
+            try:
+                cur.execute(q)
+                cur.fetch_arrow_table()
+                return True
+            finally:
+                cur.close()
+        def pg_same(q):
+            whole = psycopg.ClientCursor(pg)
+            whole.execute(q)
+            sent = [(d.name, d.type_code) for d in whole.description]
+            whole.fetchall()
+            cur = pg.cursor(binary=True)
+            cur.execute(q, prepare=True)
+            told = [(d.name, d.type_code) for d in cur.description]
+            cur.fetchall()
+            return told == sent or f"described {told} sent {sent}"
+        for name, q in queries.items():
+            for door, check in (("flight", flight_same), ("adbc", adbc_answers), ("postgres", pg_same)):
+                try:
+                    said = check(q)
+                except Exception as e:
+                    said = f"{type(e).__name__}: {e}"[:300]
+                if said is not True:
+                    bad[f"{name} ({door})"] = said
+        conn.close()
+        pg.close()
+    finally:
+        node.kill()
+    if bad:
+        print("described otherwise than sent:", json.dumps(bad, indent=1, default=str), file=sys.stderr)
+    checks = {f"a query is described as it's sent: TPC-H's {len(queries) - 4} and four decimal shapes, over Flight, ADBC and Postgres": not bad}
+    print(json.dumps({"described": checks}))
+    return all(checks.values())
 
 
 def flight():
@@ -32903,7 +33005,7 @@ SECS = {"memory": 240, "patterns": 170, "matches": 120, "serverless": 175, "scal
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -33104,7 +33206,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -33117,7 +33219,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

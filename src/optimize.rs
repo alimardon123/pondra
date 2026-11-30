@@ -92,6 +92,10 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| r.name() == "eliminate_outer_join") {
         *r = Arc::new(crate::asof::KeepOuter(r.clone()));
     }
+    // (a `sum` beside a `count(DISTINCT …)`: the GROUP BY it becomes sums the sums, which DataFusion types wider)
+    for r in rules.iter_mut().filter(|r| r.name() == "single_distinct_aggregation_to_group_by") {
+        *r = Arc::new(KeepTypes(r.clone()));
+    }
     // (the rules that answer a part with no scan: never one that reads a table its reader reads in part, `KeepGuarded`)
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "eliminate_filter" | "eliminate_limit" | "propagate_empty_relation" | "eliminate_join")) {
         *r = Arc::new(crate::query::KeepGuarded(r.clone()));
@@ -143,7 +147,121 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     rules.insert(at, Arc::new(crate::column_types::sql::Casts)); // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
     rules.push(Arc::new(crate::casts::Rounds)); // (after type coercion: the casts it adds round too)
     rules.push(Arc::new(Runnable)); // (after type coercion: a function's simplifier reads its arguments' types)
+    rules.push(Arc::new(FoldedCasts)); // (after type coercion, whose casts it folds)
     rules
+}
+
+/// A rule of DataFusion's whose plan answers its columns in other types than the plan it was given, its columns cast back
+/// to those: the plan's types are its rows' everywhere (`query::run_schema`: a Flight or Postgres description, a table made
+/// of a query), and a door that announces them before the rows come says what they are (invariant 88). DataFusion's
+/// COUNT(DISTINCT …) rewrite sums a `sum`'s sums: `sum(DECIMAL(7,2))` is DECIMAL(17,2), and its sum of those DECIMAL(27,2)
+/// (TPC-DS q16 over ADBC: "inconsistent schema"). The sum is the same number, so it fits the type it had.
+#[derive(Debug)]
+pub struct KeepTypes(pub Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for KeepTypes {
+    fn name(&self) -> &str { self.0.name() }
+    fn apply_order(&self) -> Option<ApplyOrder> { self.0.apply_order() }
+    fn supports_rewrite(&self) -> bool { true }
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let was = plan.schema().clone();
+        let t = self.0.rewrite(plan, config)?;
+        let now = t.data.schema().clone();
+        if !t.transformed || now.fields().len() != was.fields().len() || now.fields().iter().zip(was.fields().iter()).all(|(n, w)| n.data_type() == w.data_type()) {
+            return Ok(t);
+        }
+        let columns = now.iter().zip(was.iter()).map(|((q, n), (wq, w))| {
+            let column = Expr::Column(Column::from((q, n)));
+            match n.data_type() == w.data_type() {
+                true => column,
+                false => Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(column), w.data_type().clone())).alias_qualified(wq.cloned(), w.name()),
+            }
+        });
+        Ok(Transformed::yes(LogicalPlan::Projection(Projection::try_new(columns.collect(), Arc::new(t.data))?)))
+    }
+}
+
+/// A function's argument that type coercion cast from a whole-number literal to another whole-number type, the literal
+/// in that type, as the optimizer's simplifier folds it. A function that types its answer from a literal argument types
+/// it then as it runs: `round(x, 2)`'s places are a DECIMAL's scale, which a cast of them hides (TPC-DS q02: DECIMAL(34,16)
+/// planned, DECIMAL(33,2) run; invariant 88).
+#[derive(Debug)]
+struct FoldedCasts;
+
+/// `e`'s value, if it is a whole number cast to another whole-number type it fits.
+fn folded(e: &Expr) -> Option<ScalarValue> {
+    match e {
+        Expr::Cast(c) if c.field.data_type().is_integer() => match &*c.expr {
+            Expr::Literal(v, None) if v.data_type().is_integer() => v.cast_to(c.field.data_type()).ok().filter(|f| !f.is_null() || v.is_null()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl AnalyzerRule for FoldedCasts {
+    fn name(&self) -> &str {
+        "pondra_folded_casts"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.rewrite_with_subqueries(&mut Folding(vec![])).data()
+    }
+}
+
+/// `FoldedCasts`' walk: a node whose functions' arguments it folds, and every node above one, reads its columns' types
+/// again (a node keeps the schema it was made with); the rest are left as they are. One flag a node being walked: whether
+/// something under it changed.
+struct Folding(Vec<bool>);
+
+impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        self.0.push(false);
+        Ok(Transformed::no(plan))
+    }
+
+    fn f_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let below = self.0.pop().unwrap_or(false);
+        let folds = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.args.iter().any(|a| folded(a).is_some()));
+        let mut has = false;
+        plan.apply_expressions(|e| {
+            has = e.exists(|e| Ok(folds(e)))?;
+            Ok(if has { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })?;
+        let t = match has {
+            false => Transformed::no(plan), // (nearly every step: no function of a literal's cast)
+            true => {
+                let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
+                plan.map_expressions(|e| {
+                    let name = names.save(&e);
+                    let e = e.transform_up(|e| match e {
+                        Expr::ScalarFunction(mut f) if f.args.iter().any(|a| folded(a).is_some()) => {
+                            for a in f.args.iter_mut() {
+                                if let Some(v) = folded(a) {
+                                    *a = Expr::Literal(v, None);
+                                }
+                            }
+                            Ok(Transformed::yes(Expr::ScalarFunction(f)))
+                        }
+                        e => Ok(Transformed::no(e)),
+                    })?;
+                    Ok(e.update_data(|e| name.restore(e)))
+                })?
+            }
+        };
+        let t = match t.transformed || below {
+            true => Transformed::yes(settled(t.data)?),
+            false => t,
+        };
+        if t.transformed {
+            if let Some(up) = self.0.last_mut() {
+                *up = true;
+            }
+        }
+        Ok(t)
+    }
 }
 
 /// Whether the analyzer's rules may answer `e`, an expression over `schema`, otherwise than planning it alone does
@@ -3446,5 +3564,52 @@ mod tests {
         ] {
             assert_eq!(plan_text(&ctx, sql).await, plan_text(&plain, sql).await, "{sql}");
         }
+    }
+
+    /// `FoldedCasts` folds a whole number's cast only where it fits the type exactly: one that doesn't stays a cast, which
+    /// fails as the query runs, as it did.
+    #[test]
+    fn a_literal_cast_is_folded_only_where_it_fits() {
+        use datafusion::logical_expr::Cast;
+        let cast = |v: ScalarValue, t: DataType| Expr::Cast(Cast::new(Box::new(Expr::Literal(v, None)), t));
+        assert_eq!(folded(&cast(ScalarValue::Int64(Some(2)), DataType::Int32)), Some(ScalarValue::Int32(Some(2))));
+        assert_eq!(folded(&cast(ScalarValue::Int64(Some(-7)), DataType::Int16)), Some(ScalarValue::Int16(Some(-7))));
+        assert_eq!(folded(&cast(ScalarValue::Int64(Some(3_000_000_000)), DataType::Int32)), None, "doesn't fit");
+        assert_eq!(folded(&cast(ScalarValue::Int64(Some(-1)), DataType::UInt32)), None, "no negative unsigned");
+        assert_eq!(folded(&cast(ScalarValue::Float64(Some(2.0)), DataType::Int32)), None, "a float rounds as it runs (`casts::Rounds`)");
+        assert_eq!(folded(&cast(ScalarValue::Int64(Some(2)), DataType::Float64)), None, "only to a whole-number type");
+    }
+
+    /// `KeepTypes`: a `sum` beside a `count(DISTINCT …)` is the plain `sum`'s number in the plain `sum`'s type, and one too big
+    /// for that type is refused, never wrapped. (The values here are bigger than their column's DECIMAL(7,2) says, as an Arrow
+    /// array may hold: no number of real rows reaches DECIMAL(17,2)'s limit in a test.)
+    #[tokio::test]
+    async fn a_sum_beside_a_distinct_count_keeps_its_type_and_its_number() -> Result<()> {
+        use datafusion::arrow::array::{Array, Decimal128Array, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::runtime_env::RuntimeEnv;
+        use datafusion::prelude::SessionConfig;
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let table = |name: &str, values: Vec<i128>| -> Result<()> {
+            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true), Field::new("d", DataType::Decimal128(7, 2), true)]));
+            let a = Int64Array::from((0..values.len() as i64).map(|i| i % 3).collect::<Vec<_>>());
+            let d = Decimal128Array::from(values).with_precision_and_scale(7, 2)?;
+            let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(a), Arc::new(d)])?;
+            ctx.register_table(name, Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![rows]])?))?;
+            Ok(())
+        };
+        table("small", vec![150, 225, 300, 999_999, -4])?;
+        table("big", vec![60_000_000_000_000_000; 4])?; // (each 6e14 at scale 2: four of them 2.4e15, past DECIMAL(17,2)'s 1e15)
+        for t in ["small", "big"] {
+            let plain = ctx.sql(&format!("SELECT sum(d) AS s FROM {t}")).await?.collect().await;
+            let beside = ctx.sql(&format!("SELECT count(DISTINCT a) AS n, sum(d) AS s FROM {t}")).await?.collect().await;
+            let sum = |b: &[RecordBatch], i: usize| (b[0].schema().field(i).data_type().clone(), b[0].column(i).as_any().downcast_ref::<Decimal128Array>().map(|c| c.value(0)));
+            match (plain, beside) {
+                (Ok(p), Ok(b)) => assert_eq!(sum(&b, 1), sum(&p, 0), "{t}: the same type and number"),
+                (_, Err(e)) => assert!(t == "big" && e.to_string().contains("too large"), "{t}: refused, as too large for its type: {e}"),
+                (Err(e), Ok(b)) => panic!("{t}: the plain sum failed ({e}) where the one beside a DISTINCT count gave {:?}", sum(&b, 1)),
+            }
+        }
+        Ok(())
     }
 }
