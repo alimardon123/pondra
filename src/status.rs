@@ -199,7 +199,7 @@ struct Row {
 /// failure is no rows: a status is never refused for its history.
 async fn history(app: &App, since: u64, who: Who) -> Vec<Row> {
     let sql = format!("SELECT CAST(at AS VARCHAR) AS at, \"user\" AS who, statement FROM pondra.history WHERE class = 'ddl' AND outcome = 'ok' AND at >= to_timestamp_millis({since}) ORDER BY at");
-    let Ok(w) = async { crate::routines::script(app, &sql, &HashMap::new(), &HashMap::new(), who, None).await?.whole().await }.await else { return vec![] };
+    let Ok(w) = crate::statement::run_rows(app, crate::routines::Request { sql, ..Default::default() }, crate::statement::How::NONE, who).await else { return vec![] };
     let rows = match w.is_rows() {
         true => w.rows,
         false => return vec![],

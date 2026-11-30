@@ -863,12 +863,12 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
     let none = RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::empty()));
     let id = format!("task-{name}-{}", tick.at); // (a tick run again after a failover is the same run: its row, ended)
     let run = CALLER.sync_scope("schedule".into(), || Run::start(app, name, Role::Admin, Some(&job), &none, Some(id)));
-    let (views, caller, mut heard) = (HashMap::new(), format!("task:{name}"), vec![]);
+    let (caller, mut heard) = (format!("task:{name}"), vec![]);
     let skip = match &task.when {
         None => Ok(false),
         Some(cond) => {
             let check = format!("SELECT 1 AS t WHERE ({})", results(&app.lake, cond, tick.at).await);
-            let check = async { crate::routines::script(app, &check, &tick.params, &views, who.clone(), None).await?.whole().await };
+            let check = crate::statement::run_rows(app, crate::routines::Request { sql: check, params: tick.params.clone(), ..Default::default() }, crate::statement::How::NONE, who.clone());
             let (out, said) = crate::routines::with_notices(CALLER.scope(caller.clone(), check)).await;
             heard.extend(said.iter().map(ToString::to_string));
             out.map(|w| !(w.is_rows() && w.rows.iter().any(|b| b.num_rows() > 0))).map_err(|e| e.context("WHEN"))
@@ -881,7 +881,8 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
             let sql = results(&app.lake, &task.sql, tick.at).await;
             let mut tries = 0;
             loop {
-                let go = CALLER.scope(caller.clone(), async { crate::routines::script(app, &sql, &tick.params, &views, who.clone(), Some(job.clone())).await?.whole().await });
+                let req = crate::routines::Request { sql: sql.clone(), params: tick.params.clone(), ..Default::default() };
+                let go = CALLER.scope(caller.clone(), crate::statement::run_rows(app, req, crate::statement::How { job: Some(&job), ..crate::statement::How::NONE }, who.clone()));
                 let (out, said) = crate::routines::with_notices(async {
                     match task.with.timeout {
                         Some(s) => tokio::time::timeout(Duration::from_secs(s), go).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {s} s"))),
@@ -912,7 +913,8 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
         eprintln!("task {name}, tick {}: {e:#}", tick.at);
         if let Some(p) = &task.with.on_failure {
             let call = format!("CALL {p}('{}', '{}')", name.replace('\'', "''"), format!("{e:#}").replace('\'', "''"));
-            let (said, more) = crate::routines::with_notices(CALLER.scope(caller.clone(), crate::routines::script(app, &call, &HashMap::new(), &views, who.clone(), None))).await;
+            let req = crate::routines::Request { sql: call, ..Default::default() };
+            let (said, more) = crate::routines::with_notices(CALLER.scope(caller.clone(), crate::statement::run_rows(app, req, crate::statement::How::NONE, who.clone()))).await;
             heard.extend(more.iter().map(ToString::to_string));
             if let Err(f) = said {
                 heard.push(format!("on_failure {p}: {f:#}"));
