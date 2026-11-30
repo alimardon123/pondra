@@ -24,6 +24,7 @@ from . import errors, types
 
 _ids = itertools.count(1)
 _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+_NOVALUE = object()  # (na.replace's value, when it isn't given: None is a value)
 TYPES = {"int": "INT", "integer": "INT", "bigint": "BIGINT", "long": "BIGINT", "short": "SMALLINT", "smallint": "SMALLINT", "byte": "TINYINT",
          "tinyint": "TINYINT", "double": "DOUBLE", "float": "REAL", "string": "VARCHAR", "boolean": "BOOLEAN", "bool": "BOOLEAN",
          "date": "DATE", "timestamp": "TIMESTAMP", "binary": "BYTEA"}
@@ -523,6 +524,7 @@ class SparkSession:
         names, types = _schema(schema)
         if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
             data = list(data)
+        empty = False
         if isinstance(data, (list, tuple)):
             rows = [r.asDict() if isinstance(r, Row) and r.__fields__ else r for r in data]
             if rows and not isinstance(rows[0], dict):
@@ -532,9 +534,14 @@ class SparkSession:
                 rows = [dict(zip(cols, r)) for r in rows]
             rows = [{k: _plain(v) for k, v in r.items()} for r in rows]
             rows = _as_text(rows)
+            empty = not rows
             import pyarrow as pa
             data = pa.Table.from_pylist(rows) if rows else pa.table({n: [] for n in names})
-        df = DataFrame(self, self.con.from_arrow(data))
+        if empty and names:  # (a zero-row Arrow table loses its columns on the node: the named columns are made in SQL)
+            frame = self.con.sql(f"SELECT {', '.join(f'NULL AS {_quote(n)}' for n in names)} WHERE FALSE")
+        else:
+            frame = self.con.from_arrow(data)
+        df = DataFrame(self, frame)
         if types:
             df = df.select(*[Column(_typed(_quote(n), t), n) for n, t in zip(names, types)])
         elif names and not isinstance(schema, str):
@@ -1017,6 +1024,10 @@ class DataFrame:
         names = self._names() if names is None else names
         return [_bind_col(c, names) for c in cs]
 
+    def _group_sql(self, c):
+        """A grouping column as GROUP BY names it (a join keeps its alias)."""
+        return c.sql if self._join else _strip(c.sql, self._alias)
+
     def _sort_after(self, outs):
         """The sort a step keeps. `outs` are the step's columns (`*`: every column as it is). A sorted
         column the step keeps, or renames, keeps the sort (under its new name). One it drops ends the
@@ -1153,6 +1164,34 @@ class DataFrame:
     def limit(self, n):
         return self._step("*", tail=f" LIMIT {int(n)}", order=self._f._kept())
 
+    def offset(self, n):
+        return self._step("*", tail=f" OFFSET {int(n)}", order=self._f._kept())
+
+    def isEmpty(self):
+        return self.limit(1).count() == 0
+
+    def tail(self, num):  # (the last rows, in order: the rows past the count less num)
+        if num <= 0:
+            return []
+        return self.offset(max(self.count() - num, 0)).collect()
+
+    def isLocal(self):  # (PySpark's answer for the frames it collects locally, as these all are here)
+        return True
+
+    def transform(self, func, *args, **kwargs):
+        return func(self, *args, **kwargs)
+
+    def sortWithinPartitions(self, *cols, ascending=True):  # (one partition here: the sort of the whole frame)
+        return self.orderBy(*cols, ascending=ascending)
+
+    def colRegex(self, colName):
+        """The columns whose names match the regex (PySpark's, in backticks). A list of columns, which select takes."""
+        pattern = colName[1:-1] if len(colName) > 1 and colName[0] == colName[-1] == "`" else colName
+        return [_col(c) for c in self.columns if re.fullmatch(pattern, c)]
+
+    def scalar(self):  # (this frame as a value: a subquery)
+        return Column(f"({self._f.sql})", "scalarsubquery()")
+
     def distinct(self):
         return self._step("DISTINCT *")
 
@@ -1178,6 +1217,23 @@ class DataFrame:
                 raise ValueError(f"unionByName: {', '.join(one_side)} on one side only; "
                                  "allowMissingColumns=True fills the missing ones with NULLs")
         return self._new(concat([self._f, other._f], how="diagonal"))
+
+    def _setop(self, other, op):
+        ctes, kw = self._f._joined(other._f)
+        left, right = self._f._as_rel(ctes), other._f._as_rel(ctes)
+        return self._new(self._f._with(f"SELECT * FROM {left} {op} SELECT * FROM {right}", ctes, **kw))
+
+    def intersect(self, other):  # (the distinct rows both have)
+        return self._setop(other, "INTERSECT")
+
+    def intersectAll(self, other):  # (each row as many times as both have it)
+        return self._setop(other, "INTERSECT ALL")
+
+    def subtract(self, other):  # (PySpark's EXCEPT: the distinct rows of this one that other lacks)
+        return self._setop(other, "EXCEPT")
+
+    def exceptAll(self, other):
+        return self._setop(other, "EXCEPT ALL")
 
     def sample(self, withReplacement=None, fraction=None, seed=None):
         """PySpark's forms: `sample(fraction, seed)`, `sample(withReplacement, fraction, seed)` and the
@@ -1205,6 +1261,96 @@ class DataFrame:
 
     def dropna(self, how="any", thresh=None, subset=None):
         return _Na(self).drop(how, thresh, subset)
+
+    # statistics
+    def _one(self, sql):  # (the one value of an aggregate over the frame)
+        return self.agg(Column(sql, "value")).collect()[0][0]
+
+    def corr(self, col1, col2, method=None):
+        if method not in (None, "pearson"):
+            raise ValueError("corr: method is 'pearson'")
+        return self._one(f"corr({_col(col1).sql}, {_col(col2).sql})")
+
+    def cov(self, col1, col2):
+        return self._one(f"covar_samp({_col(col1).sql}, {_col(col2).sql})")
+
+    def approxQuantile(self, col, probabilities, relativeError):
+        """The quantiles PySpark gives for a relative error of 0 (exact, the element at each rank): a list for a column, a
+        list of lists for several. The error is not used: the answer is always the exact one."""
+        one = isinstance(col, str)
+        cols = [col] if one else list(col)
+        probs = [probabilities] if isinstance(probabilities, (int, float)) else list(probabilities)
+        pairs = [(_quote(_match(c, self._names()) or c), p) for c in cols for p in probs]
+        if not pairs:
+            return []
+        frame = self._f._step(lambda r: "SELECT " + ", ".join(f"CAST({_disc(q, p, r)} AS DOUBLE) AS {_quote(f'q{i}')}"
+                                                             for i, (q, p) in enumerate(pairs)) + " FROM (SELECT 1) AS one")
+        row = self._new(frame).collect()[0]
+        out = [[row[i * len(probs) + j] for j in range(len(probs))] for i in range(len(cols))]
+        return out[0] if one else out
+
+    def crosstab(self, col1, col2):
+        """Counts of col1's values (rows, named `col1_col2`) by col2's (columns, named by value, `null` for NULL), sorted as PySpark's."""
+        c1, c2 = _match(col1, self._names()) or col1, _match(col2, self._names()) or col2
+        vals = [r[0] for r in self.select(c2).distinct().collect()]
+        vals.sort(key=lambda v: "null" if v is None else str(v))  # (PySpark's order: the names as text)
+        counts = []
+        for v in vals:
+            test = f"{_col(c2).sql} IS NULL" if v is None else f"{_col(c2).sql} = {_literal(v)}"
+            counts.append(Column(f"count(CASE WHEN {test} THEN 1 END)", "null" if v is None else str(v)))
+        key = Column(f"CAST({_col(c1).sql} AS VARCHAR)", f"{c1}_{c2}")
+        return GroupedData(self, self._bound([key])).agg(*counts)
+
+    def _stats(self, cols, stats):
+        """describe and summary: one row per statistic (`summary` names it), one string column per column. A statistic a
+        column can't have (a mean or percentile of text) is NULL."""
+        kinds = {f.name: f.type for f in self._f.schema}
+        if cols:
+            names = [_match(c, self._names()) or c for c in _flat(cols)]
+        else:
+            names = [n for n, ty in kinds.items() if _numeric(ty) or _text(ty)]
+
+        def cell(stat, c, r):
+            q, num = _quote(c), _numeric(kinds[c])
+            e = {"count": f"count({q})", "min": f"min({q})", "max": f"max({q})"}.get(stat)
+            if e is None and num:
+                e = (f"avg({q})" if stat == "mean" else f"stddev_samp({q})" if stat == "stddev"
+                     else _disc(q, float(stat[:-1]) / 100, r))
+            return f"CAST({e} AS VARCHAR)" if e else "CAST(NULL AS VARCHAR)"
+
+        def row(stat, r):  # (an aggregate is one row over the frame; a percentile's subqueries are one row over a single row)
+            src = "(SELECT 1) AS one" if stat.endswith("%") else r
+            return f"SELECT {_literal(stat)} AS {_quote('summary')}, " + ", ".join(f"{cell(stat, c, r)} AS {_quote(c)}" for c in names) + f" FROM {src}"
+        return self._new(self._f._step(lambda r: " UNION ALL ".join(row(s, r) for s in stats)))
+
+    def describe(self, *cols):
+        return self._stats(cols, ["count", "mean", "stddev", "min", "max"])
+
+    def summary(self, *statistics):
+        stats = _flat(statistics) or ["count", "mean", "stddev", "min", "25%", "50%", "75%", "max"]
+        for s in stats:
+            if s not in ("count", "mean", "stddev", "min", "max") and not (s.endswith("%") and s[:-1].replace(".", "", 1).isdigit()):
+                raise ValueError(f"summary: {s} isn't a statistic: count, mean, stddev, min, max or a percentage such as 75%")
+        return self._stats((), stats)
+
+    # reshaping
+    def unpivot(self, ids, values, variableColumnName, valueColumnName):
+        """Each value column as rows: the ids, then the column's name and its value (PySpark's `unpivot`, as UNION ALL)."""
+        names = self._names()
+        ids = [_match(c, names) or c for c in _flat([ids])]
+        values = [c for c in names if c not in ids] if values is None else [_match(c, names) or c for c in _flat([values])]
+        keep = [_quote(c) for c in ids]
+
+        def row(v, r):
+            return (f"SELECT {', '.join([*keep, f'{_literal(v)} AS {_quote(variableColumnName)}', f'{_quote(v)} AS {_quote(valueColumnName)}'])} "
+                    f"FROM {r}")
+        return self._new(self._f._step(lambda r: " UNION ALL ".join(row(v, r) for v in values)))
+
+    def melt(self, ids, values, variableColumnName="variable", valueColumnName="value"):
+        return self.unpivot(ids, values, variableColumnName, valueColumnName)
+
+    def replace(self, to_replace, value=_NOVALUE, subset=None):
+        return _Na(self).replace(to_replace, value, subset)
 
     # joins
     def alias(self, name):
@@ -1253,6 +1399,20 @@ class DataFrame:
         return GroupedData(self, self._bound(_cols(cols)))
 
     groupby = groupBy
+
+    def rollup(self, *cols):
+        keys = self._bound(_cols([self._ordinal(c) if isinstance(c, int) else c for c in cols]))  # (an int is a column's position)
+        return GroupedData(self, keys, f"ROLLUP ({', '.join(self._group_sql(k) for k in keys)})")
+
+    def cube(self, *cols):
+        keys = self._bound(_cols([self._ordinal(c) if isinstance(c, int) else c for c in cols]))
+        return GroupedData(self, keys, f"CUBE ({', '.join(self._group_sql(k) for k in keys)})")
+
+    def groupingSets(self, sets, *cols):
+        """PySpark's grouping sets: each a tuple of the columns grouped by (`()` the grand total); `cols` are the columns."""
+        keys = self._bound(_cols(cols))
+        listed = [f"({', '.join(self._group_sql(k) for k in self._bound(_cols(s)))})" for s in sets]
+        return GroupedData(self, keys, f"GROUPING SETS ({', '.join(listed)})")
 
     def agg(self, *exprs):
         return GroupedData(self, []).agg(*exprs)
@@ -1390,6 +1550,27 @@ def _key_sql(name, names):
     return _ident(found) if found is not None else _name_sql(name)
 
 
+def _flat(xs):
+    return [y for x in xs for y in (x if isinstance(x, (list, tuple)) else [x])]
+
+
+def _numeric(ty):
+    import pyarrow.types as t
+    return t.is_integer(ty) or t.is_floating(ty) or t.is_decimal(ty)
+
+
+def _disc(sql, p, rel):
+    """The value at rank max(1, ceil(p * n)) of a column's n non-NULL values, as PySpark's approximate quantile gives it at
+    error 0 (the engine has no discrete percentile). Keeps the column's type."""
+    return (f"(SELECT x FROM (SELECT {sql} AS x, row_number() OVER (ORDER BY {sql}) AS rn, count(*) OVER () AS n FROM {rel} "
+            f"WHERE {sql} IS NOT NULL) ranked WHERE rn = GREATEST(CEIL({_literal(float(p))} * n), 1))")
+
+
+def _text(ty):
+    import pyarrow.types as t
+    return t.is_string(ty) or t.is_large_string(ty) or t.is_string_view(ty)
+
+
 class _Na:
     def __init__(self, df):
         self.df = df
@@ -1409,8 +1590,42 @@ class _Na:
             return self.df
         return self.df.withColumns({c: Column(f"coalesce({_quote(c)}, {_literal(v)})", c) for c, v in fills.items()})
 
-    def replace(self, *_, **__):
-        raise NotImplementedError("na.replace: pondra.spark doesn't have it yet; fillna fills the missing values, or write CASE WHEN (spark.sql)")
+    def replace(self, to_replace, value=_NOVALUE, subset=None):
+        """PySpark's replace: each value becomes its replacement, in the columns of its type (a number's in the numeric
+        ones, a string's in the string ones). A dict maps values to replacements; lists pair up, or one value serves all."""
+        df = self.df
+        if isinstance(to_replace, dict):
+            pairs = list(to_replace.items())
+        elif isinstance(to_replace, (list, tuple)):
+            if isinstance(value, (list, tuple)):
+                if len(value) != len(to_replace):
+                    raise ValueError("replace: to_replace and value lists should be of the same length")
+                pairs = list(zip(to_replace, value))
+            else:
+                pairs = [(old, value) for old in to_replace]
+        else:
+            pairs = [(to_replace, value)]
+        if any(new is _NOVALUE for _, new in pairs):
+            raise TypeError("replace: value is needed, unless to_replace is a dict")
+        cols = [subset] if isinstance(subset, str) else list(subset) if subset else df.columns
+        names = [_match(c, df._names()) or c for c in cols]
+        kinds = {f.name: f.type for f in df._f.schema}
+
+        def fits(old, ty):
+            if isinstance(old, bool):
+                import pyarrow.types as t
+                return t.is_boolean(ty)
+            if isinstance(old, str):
+                return _text(ty)
+            return _numeric(ty) if old is not None else True
+
+        updates = {}
+        for c in names:
+            ps = [(old, new) for old, new in pairs if fits(old, kinds[c])]
+            if ps:
+                whens = " ".join(f"WHEN {_quote(c)} = {_literal(old)} THEN {_literal(new)}" for old, new in ps)
+                updates[c] = Column(f"CASE {whens} ELSE {_quote(c)} END", c)
+        return df.withColumns(updates) if updates else df
 
     def drop(self, how="any", thresh=None, subset=None):
         import pyarrow.types as t
@@ -1427,8 +1642,8 @@ class _Na:
 
 
 class GroupedData:
-    def __init__(self, df, keys):
-        self.df, self.keys = df, keys
+    def __init__(self, df, keys, by=None):
+        self.df, self.keys, self.by = df, keys, by  # (by: the GROUP BY's text, for rollup, cube and grouping sets)
 
     def agg(self, *exprs):
         if len(exprs) == 1 and isinstance(exprs[0], dict):  # ({"amount": "sum"})
@@ -1440,7 +1655,7 @@ class GroupedData:
         if order:
             by = ", ".join(sql for sql, _ in order)
             cols = [Column(c._ordered(by), c._name) if getattr(c, "_ordered", None) else c for c in cols]
-        group = f" GROUP BY {', '.join(_strip(k.sql, self.df._alias) if not self.df._join else k.sql for k in self.keys)}" if self.keys else ""
+        group = f" GROUP BY {self.by}" if self.by else f" GROUP BY {', '.join(self.df._group_sql(k) for k in self.keys)}" if self.keys else ""
         sel = ", ".join((_named(c) if self.df._join else _strip(_named(c), self.df._alias)) for c in cols)
         return self.df._step(sel, tail=group)
 

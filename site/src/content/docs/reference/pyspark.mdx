@@ -159,6 +159,8 @@ ann
 | `drop(*cols)` | removes columns |
 | `columns`, `dtypes`, `schema` | the names; (name, type) pairs; the Arrow schema, whose `names` are the names |
 | `printSchema()` | the schema as a tree |
+| `colRegex(pattern)` | the columns whose names match the regex (backticks around it are taken off): a list, for `select` |
+| `scalar()` | this one-column DataFrame as a value, for a `where` or a `select`: an uncorrelated subquery |
 
 ```python
 o = spark.table("orders")
@@ -194,6 +196,12 @@ root
 | `filter(cond)`, `where(cond)` | keeps the rows where the condition holds. A condition is a column, or SQL text such as `"qty > 1"` |
 | `orderBy(*cols, ascending=True)`, `sort(...)` | sorts. `ascending=False` reverses it. Columns or sort keys |
 | `limit(n)` | the first `n` rows, in the order they have |
+| `offset(n)` | the rows after the first `n` |
+| `tail(n)` | the last `n` rows, as a list, in their order |
+| `isEmpty()` | true when there are no rows |
+| `isLocal()` | always true: the node answers every DataFrame |
+| `transform(func, *args, **kwargs)` | `func(df, *args, **kwargs)`, so a chain of functions reads in order |
+| `sortWithinPartitions(*cols, ascending=True)` | the same as `orderBy`: there is one partition here |
 | `distinct()`, `dropDuplicates(subset)`, `drop_duplicates(subset)` | one row of each: of all the columns, or of the `subset` columns |
 | `sample(fraction)` | about `fraction` of the rows |
 
@@ -225,6 +233,10 @@ print(o.sample(fraction=1.0).count())
 | `crossJoin(other)` | every row with every row |
 | `union(other)`, `unionAll(other)` | the rows of both, repeats kept, as PySpark does |
 | `unionByName(other)` | the rows of both, matched by column name instead of position |
+| `intersect(other)` | the distinct rows both have |
+| `intersectAll(other)` | the rows both have, repeats kept as many times as both have them |
+| `subtract(other)` | the distinct rows of this one that the other lacks (`EXCEPT`) |
+| `exceptAll(other)` | the rows of this one that the other lacks, repeats kept |
 | `F.broadcast(df)` | returns the DataFrame as it is: the node plans the join |
 
 ```python
@@ -299,7 +311,20 @@ SortExec: expr=[id@0 ASC], preserve_partitioning=[false], expected_rows=4
 RDDs: use DataFrame methods, or spark.sql
 ```
 
+## Statistics and reshaping
+
+| Name | Does |
+|---|---|
+| `describe(*cols)` | count, mean, stddev, min and max of each column, as text, in rows named by `summary` |
+| `summary(*stats)` | the same, with 25%, 50% and 75% added. `stats` picks the rows: `count`, `mean`, `stddev`, `min`, `max` or a percentage |
+| `corr(col1, col2)` | the Pearson correlation of two columns |
+| `cov(col1, col2)` | the sample covariance of two columns |
+| `crosstab(col1, col2)` | the count of each pair: a row per value of `col1`, a column per value of `col2`, named by value (`null` for NULL), and `col1_col2` first |
+| `approxQuantile(col, probabilities, relativeError)` | the values at those probabilities, a list (of lists for several columns). It always answers exactly, the element at each rank: `relativeError` is not used |
+| `unpivot(ids, values, variableColumnName, valueColumnName)`, `melt(...)` | one row per value column: the ids, the column's name, and its value |
+
 ## Nulls and conditionals
+
 
 | Name | Does |
 |---|---|
@@ -307,6 +332,7 @@ RDDs: use DataFrame methods, or spark.sql
 | `F.coalesce(*cols)` | the first column that isn't null |
 | `F.isnull(col)`, `F.isnan(col)` | a test for null, and for NaN |
 | `na.fill(value, subset)`, `fillna(value, subset)` | fills nulls: of the kind of `value` (text, a number, or true or false), in `subset` or every column |
+| `na.replace(to_replace, value, subset)`, `replace(...)` | each value replaced by its replacement, in the columns of its type (a number's in the numeric ones, text in the text ones). A dict maps values to replacements; lists pair up. A `None` replacement makes nulls |
 | `na.drop(how, subset)`, `dropna(how, subset)` | drops the rows with a null (`how="any"`, the default), or only where `subset` has one |
 
 ```python
@@ -338,6 +364,8 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `agg(*exprs)` on a DataFrame | the aggregates of the whole DataFrame, in one row |
 | `GroupedData.agg(*exprs)` | one row per group, with the aggregates |
 | `GroupedData.count()` | the rows in each group, in a column `count` |
+| `rollup(*cols)`, `cube(*cols)` | the groups for each prefix of the columns (`rollup`) or each combination of them (`cube`), for `agg` and `count()`. The columns not in a group are null |
+| `groupingSets(sets, *cols)` | the groups for each listed set of columns, such as `[("city", "item"), ("city",), ()]`. `()` is the grand total |
 | `GroupedData.sum(col)`, `avg(col)`, `mean(col)`, `min(col)`, `max(col)` | the aggregate of a column, named `sum(qty)` and so on |
 | `GroupedData.pivot(col)` | raises `NotImplementedError`: write a `CASE WHEN` |
 | `F.sum`, `F.avg`, `F.mean`, `F.min`, `F.max` | the aggregate of a column |
@@ -737,7 +765,8 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   else from your notebook (a DataFrame, a connection) is refused with the fix in the message.
 - Put `orderBy` last. A `select`, `withColumn` or `withColumns` after it drops the sort.
 - Some names don't do all that PySpark's do yet. `sample` ignores its `seed`, so each run picks
-  other rows. `unionByName` takes `allowMissingColumns` but doesn't check it. `first` and `last` without a sort
+  other rows. `unionByName` takes `allowMissingColumns` but doesn't check it. `approxQuantile` answers exactly, so
+  its `relativeError` isn't used. `first` and `last` without a sort
   take the rows in the order the node reads them, which PySpark doesn't promise either.
   `split` cuts at a plain text separator, not a regular expression. `F.log` takes one column (the
   natural log), not a base. `show(vertical=True)` prints the usual table.
