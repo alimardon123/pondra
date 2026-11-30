@@ -220,7 +220,16 @@ pub fn said(e: datafusion::error::DataFusionError) -> datafusion::error::DataFus
         _ => None,
     };
     match missing {
-        Some(field) => DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field, valid_fields: vec![] }), Box::new(None)),
+        Some(field) => {
+            // (where the column stood stays, `engine::spot`; the planner's words beside it, which may name the columns
+            // that are like it, go with the list)
+            let at = e.diagnostic().and_then(|d| d.span);
+            let said = DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field, valid_fields: vec![] }), Box::new(None));
+            match at {
+                Some(span) => said.with_diagnostic(datafusion::common::Diagnostic::new_error("", Some(span))),
+                None => said,
+            }
+        }
         None => e,
     }
 }
@@ -763,6 +772,15 @@ mod tests {
         let admin = told(Principal::token(Role::Admin)).await;
         assert!(admin.contains("Did you mean 't.card'?") && admin.contains("Valid fields are t.id, t.card."), "{admin}");
         assert_eq!(crate::codes::of(&anyhow::Error::new(super::said(field_not_found(Some("t"), "car", schema)))), "42703"); // (no caller: whole)
+        // (where the column stood stays, without the planner's words beside it, which may name another)
+        use datafusion::common::{Diagnostic, Location, Span};
+        let span = Span::new(Location { line: 1, column: 8 }, Location { line: 1, column: 12 });
+        let placed = move || field_not_found(Some("t"), "car", schema).with_diagnostic(Diagnostic::new_error("column 't.car' not found", Some(span)).with_help("did you mean 't.card'?", None));
+        let ann = user(&[("select", On::Table("t".into()), &["id"])]);
+        let e = crate::auth::WHO.scope(ann, async move { anyhow::Error::new(super::said(placed())) }).await;
+        assert_eq!((crate::engine::spot(&e), e.to_string()), (Some((1, 8)), "Schema error: No field named t.car.".to_string()));
+        let words = format!("{:?}", e.chain().find_map(|c| c.downcast_ref::<datafusion::error::DataFusionError>()).and_then(|d| d.diagnostic()));
+        assert!(!words.contains("card"), "{words}");
     }
 
     /// Work with no caller is refused, not given an admin's rights: work a request spawns without `auth::carried` loses
