@@ -1659,8 +1659,9 @@ pub fn read_ipc(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
 /// The schema a plan's rows have as they run: the analyzer's types, not the SQL planner's. The planner
 /// types a literal such as `1e15` as a decimal with a negative scale, which no table can hold; the
 /// analyzer's rules (`optimize::WholeLiterals`, type coercion) type it as the query runs. Only the
-/// analyzer runs here: the optimizer keeps a plan's schema (DataFusion checks it), so a query that is
-/// only described (a table's columns, a Flight or Postgres description) needn't be optimized to be.
+/// analyzer runs here: the optimizer keeps a plan's types (`optimize::KeepTypes` where a rule of DataFusion's doesn't, and
+/// `optimize::FoldedCasts` folds what its simplifier would type otherwise), so a query that is only described (a table's
+/// columns, a Flight or Postgres description) needn't be optimized to be.
 pub fn run_schema(ctx: &SessionContext, plan: &datafusion::logical_expr::LogicalPlan) -> Result<datafusion::common::DFSchemaRef> {
     let state = ctx.state();
     Ok(state.analyzer().execute_and_check(plan.clone(), state.config_options(), |_, _| {})?.schema().clone())
@@ -3058,5 +3059,23 @@ mod tests {
         assert_eq!(t.rows.len(), 2);
         assert!(t.rows.iter().all(|b| Arc::ptr_eq(b.schema_ref(), &kept)), "every kept batch has the first kept batch's schema");
         assert_eq!(t.rows.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    }
+
+    /// A query described and not run (Flight's GetFlightInfo, Postgres's Describe, a table made of it) has the types its rows
+    /// have: a `round` whose places type coercion cast (TPC-DS q02, q78: decimal(34,16) described, decimal(33,2) run, before
+    /// `FoldedCasts`), and a `sum` beside a `count(DISTINCT …)`, which DataFusion's rewrite sums twice (q16, q94, q95:
+    /// decimal(17,2) and decimal(27,2), before `KeepTypes`). ADBC refuses a stream whose types differ from its announcement.
+    #[tokio::test]
+    async fn a_query_is_described_with_the_types_its_rows_have() {
+        use datafusion::{execution::runtime_env::RuntimeEnv, prelude::SessionConfig};
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1, CAST(1.50 AS DECIMAL(7,2))), (2, CAST(2.25 AS DECIMAL(7,2))), (2, CAST(3.00 AS DECIMAL(7,2)))) AS v(a, d)").await.unwrap().collect().await.unwrap();
+        for sql in ["SELECT round(sum(d) / sum(d), 2) AS r FROM t", "SELECT count(DISTINCT a) AS n, sum(d) AS s FROM t", "SELECT a, count(DISTINCT d) AS n, sum(d) AS s, round(avg(d), 1) AS m FROM t GROUP BY a",
+                    "SELECT round(sum(d) / sum(d), 2) AS r FROM t WHERE a > 9"] {
+            let df = ctx.sql(sql).await.unwrap();
+            let described: Vec<_> = super::described(&ctx, df.logical_plan()).unwrap().fields().iter().map(|f| f.data_type().clone()).collect();
+            let rows = crate::engine::collect(df).await.unwrap();
+            assert_eq!(described, rows[0].schema().fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>(), "{sql}");
+        }
     }
 }

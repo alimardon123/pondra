@@ -85,6 +85,11 @@ time while it takes writes. What follows is what you may have to change.
   row holding `{"a": 2, "b": 1}`.
 - **A `DOUBLE` that meets a `DECIMAL` is a `DOUBLE`**, and `avg` over a `DECIMAL` rounds its last place
   where 0.33 cut it off.
+- **A decimal's `round(x, 2)` has the scale it rounds to** wherever its type is told before its rows:
+  a table made by `CREATE TABLE … AS SELECT round(sum(a) / sum(b), 2) …` takes `DECIMAL(33, 2)`, not
+  `DECIMAL(34, 16)`, and Flight, ADBC and Postgres describe it so. A table made before keeps its types.
+- **A `sum` beside a `count(DISTINCT …)` is in the sum's own type**, as the sum alone is: `DECIMAL(17, 2)`
+  for a `DECIMAL(7, 2)` column, where its rows came ten digits wider than it was described.
 - **Over the Postgres port, an answer's columns have Postgres's names:** `count(*)` is `count`, `1` is
   `?column?`, and a cast takes its type's name. HTTP, Flight and MCP keep the names they had. A string
   column is `text` in the Postgres catalog.
