@@ -63,6 +63,8 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
 /// view held every segment up to it (commits number them in order).
 async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
+    let meta = lake.cat.meta(&table_key(table)).await?;
+    let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
     let (mut segs, mut seen) = (vec![], after);
     for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
         let n = key[2..].parse::<u64>()?;
@@ -81,7 +83,7 @@ async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, 
         anyhow::Ok(rows)
     }).collect();
     let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
-    let target = match lake.cat.meta(&table_key(table)).await? {
+    let target = match meta {
         Some(m) if sys => Some(crate::sys::with_sys(&m).schema()?),
         Some(m) => Some(m.schema()?),
         None => None,
