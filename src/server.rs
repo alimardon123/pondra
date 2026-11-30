@@ -1205,27 +1205,22 @@ fn respond(r: Rendered, format: Option<&str>, node: &crate::node_state::NodeStat
     ([("content-type", crate::answer::content_type(format))], body).into_response()
 }
 
-/// The body of an answer in pieces (`query::Handed`): its first piece, then the rest as they are written. A channel
-/// that closes before the last piece was written fails the body, so a client never takes a cut answer for a whole one.
-fn pieces(h: crate::query::Handed, node: &crate::node_state::NodeState) -> Body {
-    let crate::query::Handed { first, rest, ended, stop } = h;
+/// The body of an answer in pieces (`query::Pieces`): its bytes as they are written (`Answer::encoded`). One that stops
+/// before its `End`, or with an error, fails the body, so a client never takes a cut answer for a whole one; a client
+/// that goes mid-answer drops it, which stops the plan's search still running.
+fn pieces(answer: crate::answer::Answer, node: &crate::node_state::NodeState) -> Body {
     // (counted until the body's last piece is read, not until its writer ends: the pieces still in the channel are what
     // a node stopping after the writer would cut short, so a node told to stop waits for them: `Drain::carried`)
     let busy = node.drain.carried();
-    let head = futures::stream::once(async move { Ok::<Bytes, std::io::Error>(Bytes::from(first)) });
-    let rest = futures::stream::unfold(Some((rest, ended, busy)), |state| async move {
-        let (mut rest, ended, busy) = state?;
-        match rest.recv().await {
-            Some(piece) => Some((piece, Some((rest, ended, busy)))),
-            None if ended.load(std::sync::atomic::Ordering::Acquire) => None, // (the count goes with the state here)
-            None => Some((Err(std::io::Error::other("the answer stopped before its end")), None)),
+    let bytes = futures::stream::unfold(Some((answer.encoded(), busy)), |state| async move {
+        let (mut bytes, busy) = state?;
+        match bytes.next().await {
+            Some(Ok(piece)) => Some((Ok(piece), Some((bytes, busy)))),
+            Some(Err(e)) => Some((Err(std::io::Error::other(format!("{e:#}"))), None)),
+            None => None, // (its End: the count goes with the state here)
         }
     });
-    // (a client that goes mid-answer stops the plan's search still running: the statement's flag, if it has one)
-    match stop {
-        Some(flag) => Body::from_stream(crate::audit::guarded(flag, head.chain(rest))),
-        None => Body::from_stream(head.chain(rest)),
-    }
+    Body::from_stream(bytes)
 }
 
 /// `GET /sql/pages/{id}?from=10000&rows=10000`: more rows of an answer the console was sent
