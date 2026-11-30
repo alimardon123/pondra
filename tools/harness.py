@@ -19684,6 +19684,17 @@ def ddlgaps():
     info["alias"] = [upd, da_left, dk_left, sa_left, sk_left]
     checks["DELETE / UPDATE with an alias and a correlated EXISTS (append and keyed), and a self-reference"] = \
         upd == [[1, 0, 0], [1, 0, 0]] and da_left == [1] and dk_left == [1] and sa_left == [[1, 7], [2, 3]] and sk_left == [2]
+    # Postgres's storage parameters (pgbench's tables, pg_dump's autovacuum settings): taken over Postgres and HTTP, kept
+    # nowhere; a value Postgres refuses refused as it words it (22023), and so is an option neither has
+    store = [pg_state("CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int, tbalance int, filler char(84)) WITH (fillfactor=100)"),
+             pg_state("ALTER TABLE pgbench_tellers SET (fillfactor = 90, autovacuum_enabled = false)"),
+             pg_state("INSERT INTO pgbench_tellers (tid, bid, tbalance) VALUES (1, 1, 0)"),
+             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)")]
+    low = err("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)")
+    info["storage"] = [store, low, count("pgbench_tellers")]
+    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
+        store[:4] == [None, None, None, "22023"] and store[4] is not None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
+        and count("pgbench_tellers") == 1
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"ddlgaps": checks, "ok": ok, "info": info}, indent=1, default=str))
