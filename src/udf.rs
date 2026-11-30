@@ -38,17 +38,18 @@ pub static UDF: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         r.section_mut::<crate::records::Prefixes>().add(PREFIXES);
         r.section_mut::<crate::lake_state::Registered>().add::<Kept>(); // (its functions' list and their servers' connections)
+        r.section_mut::<crate::engine::Functions>().mentioned("flight", |lake, ctx, calls| Box::pin(register(lake, ctx, calls))); // (those a statement names)
     },
 };
 
 /// The functions' records in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "f/", owner: "udf", holds: "a Flight function's address, by its name (key)" }];
 
-/// Register the lake's functions in a session (they are in the catalog, so on every node).
-/// The list is re-read at most once a second: a query must not pay a catalog scan for it.
-pub async fn register(lake: &Lake, ctx: &SessionContext) -> Result<()> {
+/// Register the lake's functions that a statement names (`engine::Calls`) in its session (they are in the catalog, so on
+/// every node). The list is re-read at most once a second: a query must not pay a catalog scan for it.
+pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::Calls<'_>) -> Result<()> {
     let kept = lake.state::<Kept>()?;
-    for (k, udf) in listed(lake, &kept).await?.iter().cloned() {
+    for (k, udf) in listed(lake, &kept).await?.iter().filter(|(k, _)| calls.wants(ctx, &k[2..])).cloned() {
         let args = udf.args.iter().map(|t| crate::answer::dtype(t)).collect::<Result<Vec<_>>>()?;
         let f = Flighted { name: k[2..].to_string(), returns: crate::answer::dtype(&udf.returns)?, udf, signature: Signature::exact(args, Volatility::Volatile), open: Open(kept.clone()) };
         ctx.register_udf(AsyncScalarUDF::new(Arc::new(f)).into_scalar_udf());

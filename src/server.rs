@@ -551,7 +551,7 @@ struct BeatParams {
     from: String,
 }
 
-async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum::http::HeaderMap) -> Result<Json<(u64, Vec<String>)>, Response> {
+async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum::http::HeaderMap) -> Result<([(&'static str, String); 1], Json<(u64, Vec<String>)>), Response> {
     // Test hook: followers listed in the file $PONDRA_DROP_BEATS get no answer (a broken link to the leader).
     let dropped = crate::env::get("PONDRA_DROP_BEATS").map(|f| std::fs::read_to_string(f).unwrap_or_default()).unwrap_or_default();
     if dropped.lines().any(|a| a == p.from) {
@@ -560,7 +560,9 @@ async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum
     let cut_off = || (StatusCode::SERVICE_UNAVAILABLE, [(crate::cluster::CUT_OFF_HEADER, "1")]).into_response(); // (its followers take over at once)
     let Some(node) = crate::cluster::of(&app) else { return Err(StatusCode::NOT_FOUND.into_response()) };
     let _ = crate::readings::heard(&app.lake, &p.from, &headers); // (the oldest of its running statements: their files stay)
-    node.beat(p.from, crate::format::said(&headers)).map(Json).ok_or_else(cut_off)
+    let answer = node.beat(p.from, crate::format::said(&headers)).ok_or_else(cut_off)?;
+    // (each live member's release beside them, in a header: a follower spreads its queries over the ones that say its own)
+    Ok(([(crate::format::RELEASES_HEADER, serde_json::to_string(&node.releases()).unwrap_or_default())], Json(answer)))
 }
 
 /// What a read-only node, which doesn't beat, says of its running statements (`readings::heard`).
@@ -614,6 +616,8 @@ struct BucketParams {
     #[serde(default)]
     drop: bool, // the coordinator gave up on this shuffle: forget it and delete what it spilled
     part: Option<usize>, // just this partition of it (a hot one shared out: `skew.rs`)
+    #[serde(default)]
+    wait: bool, // a streamed job's take: wait for the step that makes them to put them here (`spmd::bucket`)
 }
 
 /// A shuffle bucket this node keeps for another node (see `spmd.rs`).
@@ -622,7 +626,7 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
         crate::spmd::forget(&app.lake, &p.id);
         return Ok(Body::empty().into_response());
     }
-    let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part)?;
+    let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
     Ok(Body::from_stream(crate::spmd::reply("", buckets, None)).into_response()) // (a piece at a time: a big bucket is on disk)
 }
 

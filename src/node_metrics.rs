@@ -102,6 +102,10 @@ static CORE: &[Metric] = &[
     counter("spread_queries_total", "queries run across the cluster from here", |l| one(get(&l.node.metrics.spread))),
     counter("shuffled_queries_total", "queries run across the cluster from here with a shuffle", |l| one(get(&l.node.metrics.shuffled))),
     counter("ranged_queries_total", "queries run across the cluster from here with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
+    counter("spread_fewer_total", "statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead", |l| {
+        let m = &l.node.metrics;
+        by("reason", [("release", get(&m.fewer_release)), ("planned", get(&m.fewer_planned))])
+    }),
     counter("files_scanned_total", "Parquet files queries read", |l| one(get(&l.node.metrics.files_scanned))),
     counter("catalog_records_total", "catalog records this node read and wrote", |l| {
         let m = &l.node.metrics;
@@ -123,6 +127,10 @@ static CORE: &[Metric] = &[
     gauge("shuffle_disk_bytes", "shuffle buckets on this node's disk now", |l| one(crate::spill::held_by(&l.node) as f64)),
     gauge("shuffle_skew", "worst bucket vs the average one in a shuffle here (1 = even)", |l| one(get(&l.node.metrics.skew) / 100.0)),
     counter("skew_splits_total", "hot partitions of shuffled joins shared out over the nodes", |l| one(get(&l.node.metrics.skew_splits))),
+    counter("shuffle_reruns_total", "shuffles whose steps ran at once on every member, given up whole and run again one step after another: `out_of_room`, a step ran out of disk or memory (53xxx); `failed`, any other failure", |l| {
+        let m = &l.node.metrics;
+        by("reason", [("failed", get(&m.streamed_failed)), ("out_of_room", get(&m.streamed_out_of_room))])
+    }),
     counter("shuffle_received_bytes_total", "shuffle bytes this node's steps read", |l| one(get(&l.node.metrics.received))),
     counter("wire_bytes_total", "bytes other nodes sent this node, compressed as sent", |l| one(get(&l.node.metrics.wire))),
     counter("shuffle_wait_seconds_total", "time this node's steps waited for other nodes' buckets", |l| one(get(&l.node.metrics.wait_us) / 1e6)),

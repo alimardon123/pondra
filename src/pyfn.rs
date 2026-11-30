@@ -57,14 +57,24 @@ fn plain(t: &DataType) -> DataType {
 }
 
 /// Python functions, as an extension: what a lake keeps for them (`Answered`, the lake's state for them: `lake_state.rs`).
-pub static PYTHON: crate::registry::BuiltIn = crate::registry::BuiltIn { name: "python", requires: &[], register: |r| { let states = r.section_mut::<crate::lake_state::Registered>(); states.add::<Answered>(); states.add::<crate::python::Workers>(); } };
+/// A statement's session gets the Python functions it names (`engine::Tier::Mentioned`).
+pub static PYTHON: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "python",
+    requires: &[],
+    register: |r| {
+        let states = r.section_mut::<crate::lake_state::Registered>();
+        states.add::<Answered>();
+        states.add::<crate::python::Workers>();
+        r.section_mut::<crate::engine::Functions>().mentioned("python", |lake, ctx, calls| Box::pin(register(lake, ctx, calls)));
+    },
+};
 
-/// Register the lake's Python functions in a session (on every node: they are in the catalog).
-pub async fn register(lake: &Lake, ctx: &SessionContext) -> Result<()> {
+/// Register the lake's Python functions that a statement names in its session (on every node: they are in the catalog).
+pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::Calls<'_>) -> Result<()> {
     let all = crate::routines::listed(lake).await?;
     let answers = lake.state::<Answered>()?; // (made at the lake's first session, so its line shows it from then on)
     let workers = crate::python::at(lake)?; // (its lake's Python workers)
-    for (name, r) in all.iter().filter(|(_, r)| r.python() && r.kind != Kind::Procedure) {
+    for (name, r) in all.iter().filter(|(name, r)| r.python() && r.kind != Kind::Procedure && calls.wants(ctx, name)) {
         let mut args = vec![];
         for p in &r.params {
             args.push(match &p.ty {

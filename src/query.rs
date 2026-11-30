@@ -750,7 +750,7 @@ pub async fn aside_view(lake: &Lake, name: &str, meta: &Arc<TableMeta>, deleted:
         false => Arc::new({ let mut entry = (*meta).clone(); entry.changed = changed; entry }), // (set aside before any change made its `$deleted`)
     };
     let deleted = Some(deleted.unwrap_or_default()); // (none: no row of it is an old one)
-    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted }))
+    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted, splits: None }))
 }
 
 pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
@@ -771,7 +771,7 @@ async fn view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMet
         return upsert_view(lake, ctx, name, &meta, upto, scope).await; // (by event time: every source's rows grouped by key, below)
     }
     if let Some(facts) = facts {
-        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None }));
+        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None, splits: None }));
     }
     let (tail, files) = sources(lake, ctx, name, &meta, upto, scope).await?;
     let logged = tail.is_some(); // (rows in the log after its files: the mark of a table with none stays where it was, `tier::expire`)
@@ -936,6 +936,7 @@ pub struct Pruned {
     pub own: std::sync::OnceLock<(datafusion::common::Statistics, Arc<std::collections::HashMap<String, crate::hot::Known>>)>, // a slice's own, worked out once (`sized`)
     pub scope: crate::rights::Scope, // whom it is planned for: the external files a scan reads are theirs to read (`ext`)
     pub deleted: Option<Arc<TableMeta>>, // its `{t}$deleted`, when it isn't the catalog's under its name: a table set aside, kept with it (`past::was`)
+    pub splits: Option<Vec<crate::table_formats::Split>>, // a spread query's share of its files, by split (11.9); None: its files whole
 }
 
 impl std::fmt::Debug for Pruned {
@@ -960,6 +961,15 @@ impl Pruned {
     async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
+        // (a share of its files by range: given to the reader of another engine's files, `scan::Ranges`)
+        let ranges = self.splits.iter().flatten().filter_map(|s| s.range.map(|r| (s.file.path.clone(), r))).fold(std::collections::HashMap::<String, Vec<(u64, u64)>>::new(), |mut by, (path, r)| {
+            by.entry(path).or_default().push(r);
+            by
+        });
+        let ranges = (!ranges.is_empty()).then(|| Arc::new(crate::scan::Ranges { by: ranges, read: Default::default() }));
+        if let Some(r) = &ranges {
+            ctx.state_ref().write().config_mut().set_extension(r.clone());
+        }
         if meta.changed {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
             // refuses once a join has built its dynamic filter)
@@ -974,7 +984,12 @@ impl Pruned {
             None => df,
         };
         let df = df.select_columns(&projection.iter().map(|&i| self.facts.schema.field(i).name().as_str()).collect::<Vec<_>>())?;
-        df.create_physical_plan().await
+        let plan = df.create_physical_plan().await?;
+        if ranges.is_some_and(|r| !r.read.load(std::sync::atomic::Ordering::Relaxed)) {
+            // (its files were read by a reader that reads them whole: every member would read all of each)
+            return Err(datafusion::error::DataFusionError::Internal(format!("{}: a share of its files by range reached a scan that reads them whole", self.name)));
+        }
+        Ok(plan)
     }
 }
 
@@ -1037,8 +1052,9 @@ impl TableProvider for Pruned {
 
 /// A keyed table's versions while its past is kept (`tier::keeps_past`), over `raw_table` (with `_ord`: a file's rows
 /// its own, the log's each its own), sorted by key and `_ord`: every row, with `__next` (when its key's next version
-/// came, none for the newest), `_dead_at` (that, or its own time when it is the newest), and `__stays` (the `stays`
-/// condition: live). `collapse`: rows from the log, so a commit may hold a key twice: its last row stands for it. (A
+/// came, none for the newest), `_dead_at` (that, or its own time when it is the newest), `_dead_in` (the version its
+/// key's next came in, or its own), and `__stays` (the `stays` condition: live). A version is the table's at commit `n`
+/// when `_version <= n < _dead_in`: a marker, or a newest row let go, never is. `collapse`: rows from the log, so a commit may hold a key twice: its last row stands for it. (A
 /// file holds one row per key.) Delete markers and rows past their TTL are versions too.
 pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &str) -> String {
     let q = |c: &str| format!("\"{c}\"");
@@ -1053,8 +1069,9 @@ pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &s
             format!("(SELECT {}, max(\"_ord\") AS \"_ord\" FROM \"{raw_table}\" GROUP BY {key}, \"_ord\" / {}) AS v", cols.collect::<Vec<_>>().join(", "), 1u64 << crate::log::ORD_BITS)
         }
     };
-    let u = q(crate::text::UPDATED);
-    format!("SELECT *, coalesce(__next, {u}) AS \"_dead_at\" FROM (SELECT *, lead({u}) OVER (PARTITION BY {key} ORDER BY \"_ord\") AS __next, {stays} AS __stays FROM {source}) AS w ORDER BY {key}, \"_ord\"")
+    let (u, v) = (q(crate::text::UPDATED), q(crate::text::VERSION));
+    let w = format!("OVER (PARTITION BY {key} ORDER BY \"_ord\")");
+    format!("SELECT *, coalesce(__next, {u}) AS \"_dead_at\", coalesce(__next_in, {v}) AS \"_dead_in\" FROM (SELECT *, lead({u}) {w} AS __next, lead({v}) {w} AS __next_in, {stays} AS __stays FROM {source}) AS w ORDER BY {key}, \"_ord\"")
 }
 
 /// Keyed tables as their users see them. Upsert tables: the latest row per key, without deleted
@@ -1148,12 +1165,12 @@ tokio::task_local! {
 /// rows come as they are made; the `End` only once the whole statement has ended (`end`): its transaction, its audit
 /// line and its MAX_ROWS note are all done before a client is told its answer is whole.
 pub struct Pieces {
-    /// Some(format) while a query may send its answer this way (`arm`).
-    armed: std::sync::Mutex<Option<Option<String>>>,
+    /// What the door takes while a query may send its answer this way (`arm`, `arm_rows`).
+    armed: std::sync::Mutex<Option<Takes>>,
     /// The door's end, taken by the one answer handed over.
     hand: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<crate::answer::Answer>>>,
     /// The handed answer's parts once its rows are all sent: its `End`, or its error, goes in when the statement ends.
-    feed: std::sync::Mutex<Option<Feed>>,
+    feed: std::sync::Mutex<Option<(Feed, Why, std::time::Duration)>>,
     /// The rows sent, once an answer was handed over: 0 at once, then the count at its end.
     sent: tokio::sync::watch::Sender<Option<u64>>,
 }
@@ -1169,14 +1186,29 @@ impl Pieces {
     /// The statement whose answer was handed over has ended, `how` it did: its answer's `End`, or its error, so an answer
     /// whose statement failed after its rows never looks whole. Nothing when no rows were handed, or they failed already.
     /// It waits for room in the answer's two parts, so a caller whose door hasn't taken the answer yet gives it aside.
-    pub async fn end(&self, how: Result<(), String>) {
+    pub async fn end(&self, how: Result<(), anyhow::Error>, notices: Vec<crate::answer::Notice>) {
         let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(feed) = feed {
-            let part = how.map(|()| crate::answer::Part::End(Default::default())).map_err(|e| anyhow::anyhow!(e));
-            let _ = give(&feed, part).await; // (a client gone: nothing to tell)
+        if let Some((feed, why, patience)) = feed {
+            let part = how.map(|()| crate::answer::Part::End(crate::answer::Status { notices, ..Default::default() }));
+            if let Err(e) = give(&feed, part, patience).await {
+                tell(&feed, &why, e); // (a client gone: nothing hears it; one that took nothing for `patience` hears why)
+            }
         }
     }
 }
+
+/// What a door that arms the hand takes: a format's pieces, written on the plan's side (HTTP, the page, Flight), or the
+/// rows as the plan makes them, which the door writes itself (Postgres's DataRows). `patience`: how long a part waits for
+/// its door to take it before the plan stops (57014), read only when the answer goes in pieces (a setting's read costs
+/// microseconds, on every query).
+#[derive(Clone)]
+enum Takes {
+    Format(Option<String>),
+    Rows { patience: fn() -> std::time::Duration },
+}
+
+/// How long a format's part waits for its door: a client that stops reading would hold the query's turn and its memory.
+const FORMAT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Lets the query a request runs send its answer in pieces, until it is dropped (`arm`).
 pub struct Armed;
@@ -1188,8 +1220,14 @@ impl Drop for Armed {
 }
 
 /// Lets the query a door runs send its answer in `format`'s pieces (`collect_or_send`); nothing outside `PIECES`.
-pub fn arm(format: Option<&str>) -> Armed {
-    let _ = PIECES.try_with(|p| *p.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(format.map(str::to_string)));
+pub fn arm(format: Option<&str>) -> Armed { armed(Takes::Format(format.map(str::to_string))) }
+
+/// Lets the query a door runs send its answer as its rows (`Part::Rows`), each part waiting up to `patience` for the door
+/// to take it: a Postgres portal suspended between Executes holds its answer until its session's idle timeout.
+pub fn arm_rows(patience: fn() -> std::time::Duration) -> Armed { armed(Takes::Rows { patience }) }
+
+fn armed(takes: Takes) -> Armed {
+    let _ = PIECES.try_with(|p| *p.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(takes));
     Armed
 }
 
@@ -1235,12 +1273,12 @@ pub async fn collect(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Re
 /// `collect`, for the query a door sends (`App::run_query`): once `arm`ed, its answer goes to the door in pieces
 /// past `stream_bytes()` (`send_rest`), and no batches come back here (`handed` says how many rows went).
 pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
-    let format = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten();
-    gather(plan, task, format).await
+    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten();
+    gather(plan, task, takes).await
 }
 
-/// `collect`'s loop. `send`: the answer may go to its door in pieces of this format (`collect_or_send`).
-async fn gather(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, send: Option<Option<String>>) -> Result<Vec<RecordBatch>> {
+/// `collect`'s loop. `send`: the answer may go to its door in pieces, as its door takes them (`collect_or_send`).
+async fn gather(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, send: Option<Takes>) -> Result<Vec<RecordBatch>> {
     let pool = task.memory_pool().clone();
     let held = MemoryConsumer::new("an answer").register(&pool);
     let mut counted = RecordBatchMemoryCounter::new(); // (each buffer once: batches cut from one batch or page share theirs)
@@ -1249,14 +1287,14 @@ async fn gather(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, send: Opti
     while let Some(batch) = stream.try_next().await? {
         // (made what its door sends (`answer::as_sent`) before it is counted when it may be handed over: the hand-off measures
         // what `big` measures, so a small answer whose strings were other rows' is not sent in pieces, nor left out of `Results`)
-        let batch = match &send { Some(format) => crate::answer::as_sent(batch, format.as_deref()), None => batch };
+        let batch = match &send { Some(Takes::Format(format)) => crate::answer::as_sent(batch, format.as_deref()), _ => batch };
         if held.try_grow(counted.count_batch(&batch)).is_err() {
             return Err(too_big(&pool));
         }
         out.push(batch);
-        if let Some(format) = &send {
+        if let Some(takes) = &send {
             if held.size() >= stream_bytes() && may_hand() {
-                return send_rest(out, stream, held, &pool, format.as_deref()).await;
+                return send_rest(out, stream, held, &pool, Maker::of(takes)).await;
             }
         }
     }
@@ -1309,10 +1347,28 @@ fn set_sent(rows: Option<u64>) {
     let _ = PIECES.try_with(|p| p.sent.send_replace(rows));
 }
 
-/// An answer whose parts come from `rx`, two at a time. `stop`: the statement's stop flag, which dropping the answer before
-/// its end sets (`audit::guarded`), so a client that goes stops the plan's search still running.
-fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::Part>>, stop: Option<Arc<std::sync::atomic::AtomicBool>>) -> crate::answer::Answer {
-    let parts = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|part| (part, rx)) });
+/// Why an answer's feed closed with no `End`, when its error found the channel full: the answer gives it after the parts
+/// already sent (`fed`), so a client that reads to the end learns the plan's own error, not only that it was cut short.
+type Why = Arc<std::sync::Mutex<Option<anyhow::Error>>>;
+
+/// Tells the door the answer failed: as its next part, or, with the channel full, as its last (`Why`).
+fn tell(tx: &Feed, why: &Why, e: anyhow::Error) {
+    if let Err(tokio::sync::mpsc::error::TrySendError::Full(Err(e))) = tx.try_send(Err(e)) {
+        *why.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+    }
+}
+
+/// An answer whose parts come from `rx`, two at a time, then `why` if the feed closed with no `End`. `stop`: the
+/// statement's stop flag, which dropping the answer before its end sets (`audit::guarded`), so a client that goes stops
+/// the plan's search still running.
+fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::Part>>, why: Why, stop: Option<Arc<std::sync::atomic::AtomicBool>>) -> crate::answer::Answer {
+    let parts = futures::stream::unfold(Some((rx, why)), |state| async move {
+        let (mut rx, why) = state?;
+        match rx.recv().await {
+            Some(part) => Some((part, Some((rx, why)))),
+            None => why.lock().unwrap_or_else(|e| e.into_inner()).take().map(|e| (Err(e), None)), // (a close with no End)
+        }
+    });
     let parts: futures::stream::BoxStream<'static, Result<crate::answer::Part>> = match stop {
         Some(flag) => Box::pin(crate::audit::guarded(flag, parts)),
         None => Box::pin(parts),
@@ -1324,38 +1380,42 @@ fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::
 /// writes it (`answer::Encoding`), as `Encoded` parts of the answer the door is handed. The first piece is written before
 /// the door is handed anything, so a format that can't write these columns is refused as `render` refuses it. Then the
 /// door takes each part as its client reads it (two at a time), and each batch is counted only while it is written. The
-/// answer's `End` waits for its statement's end (`Pieces::end`).
-async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, format: Option<&str>) -> Result<Vec<RecordBatch>> {
-    let (mut enc, id) = (crate::answer::Encoding::new(format), crate::answer::format_id(format));
+/// answer's `End` waits for its statement's end (`Pieces::end`). A door that takes rows (`Maker::Rows`) gets each piece
+/// as it is, and writes it itself.
+async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, mut maker: Maker) -> Result<Vec<RecordBatch>> {
     let schema = stream.schema();
-    let mut prefix: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(out.into_iter().map(|b| enc.lean(b))).into();
+    let mut prefix: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(out.into_iter().map(|b| maker.lean(b))).into();
     let first = match prefix.pop_front() {
-        Some(piece) => Some((enc.step(Some(&piece))?, piece.num_rows() as u64)),
+        Some(piece) => Some((maker.part(Some(&piece))?, piece.num_rows() as u64)),
         None => None,
     };
     let Some(hand) = take_hand() else { bail!("an answer in pieces has no door") };
     let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let why = Why::default();
     let stop = crate::audit::stop(); // (this runs inside the statement: its flag is here, and the door's answer outlives this)
-    if hand.send(fed(schema, rx, stop)).is_err() {
+    if hand.send(fed(schema, rx, why.clone(), stop)).is_err() {
         return Err(gone());
     }
     set_sent(Some(0));
     let mut rows = 0;
+    let patience = maker.patience();
     let poured = async {
-        if let Some((bytes, n)) = first {
-            give(&tx, Ok(crate::answer::Part::Encoded(id, bytes.into()))).await?;
+        if let Some((part, n)) = first {
+            if let Some(part) = part {
+                give(&tx, Ok(part), patience).await?;
+            }
             rows = n;
         }
-        pour(&mut enc, id, &tx, prefix, &mut stream, &mut held, pool).await
+        pour(&mut maker, &tx, prefix, &mut stream, &mut held, pool).await
     };
     match poured.await {
         Ok(more) => {
             set_sent(Some(rows + more));
-            let _ = PIECES.try_with(|p| *p.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx)); // (its End when the statement ends)
+            let _ = PIECES.try_with(|p| *p.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, why, patience))); // (its End when the statement ends)
             Ok(vec![])
         }
         Err(e) => {
-            let _ = tx.try_send(Err(anyhow::anyhow!("{e:#}"))); // (if the channel is full, its close says the answer was cut short)
+            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), format!("{e:#}")));
             Err(e)
         }
     }
@@ -1366,45 +1426,48 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
 /// door reads it). `held`'s memory goes when the last piece is written, or when the client goes (the door that holds the
 /// answer counts the request for a node told to stop: `server::pieces`).
 pub fn hand_out(batches: Vec<RecordBatch>, format: Option<&str>, held: Option<MemoryReservation>, node: &crate::node_state::NodeState) -> Result<crate::answer::Answer> {
-    let (mut enc, id) = (crate::answer::Encoding::new(format), crate::answer::format_id(format));
+    let mut maker = Maker::encoded(format);
     let schema = batches.first().map_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()), |b| b.schema());
-    let mut parts: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(batches.into_iter().map(|b| enc.lean(b))).into();
+    let mut parts: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(batches.into_iter().map(|b| maker.lean(b))).into();
     let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let why = Why::default();
     let piece = parts.pop_front();
-    let first = enc.step(piece.as_ref())?;
-    let _ = tx.try_send(Ok(crate::answer::Part::Encoded(id, first.into()))); // (a channel of two, empty)
+    if let Some(first) = maker.part(piece.as_ref())? {
+        let _ = tx.try_send(Ok(first)); // (a channel of two, empty)
+    }
     if piece.is_none() {
         let _ = tx.try_send(Ok(crate::answer::Part::End(Default::default()))); // (no rows: the first step was the end)
-        return Ok(fed(schema, rx, None));
+        return Ok(fed(schema, rx, why, None));
     }
+    let told = why.clone();
     node.tasks.aside(crate::auth::caller(), async move {
         let _held = held;
         let written = async {
-            write_all(&mut enc, id, &tx, parts).await?;
-            step_to(&mut enc, id, &tx, None).await?;
-            give(&tx, Ok(crate::answer::Part::End(Default::default()))).await
+            write_all(&mut maker, &tx, parts).await?;
+            step_to(&mut maker, &tx, None).await?;
+            give(&tx, Ok(crate::answer::Part::End(Default::default())), FORMAT_PATIENCE).await
         };
         if let Err(e) = written.await {
-            let _ = tx.try_send(Err(e)); // (if the channel is full, its close says the answer was cut short)
+            tell(&tx, &told, e);
         }
     });
-    Ok(fed(schema, rx, None)) // (the rows are collected: no search runs after this)
+    Ok(fed(schema, rx, why, None)) // (the rows are collected: no search runs after this)
 }
 
 /// Writes each piece to the door (`step_to`), and returns the rows written.
-async fn write_all(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx: &Feed, pieces: impl IntoIterator<Item = RecordBatch>) -> Result<u64> {
+async fn write_all(maker: &mut Maker, tx: &Feed, pieces: impl IntoIterator<Item = RecordBatch>) -> Result<u64> {
     let mut rows = 0u64;
     for piece in pieces {
         rows += piece.num_rows() as u64;
-        step_to(enc, id, tx, Some(&piece)).await?;
+        step_to(maker, tx, Some(&piece)).await?;
     }
     Ok(rows)
 }
 
 /// The pieces after the first: the prefix's, then each batch of the stream's, counted while it is written; then the
 /// end. Returns the rows written.
-async fn pour(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx: &Feed, prefix: std::collections::VecDeque<RecordBatch>, stream: &mut datafusion::physical_plan::SendableRecordBatchStream, held: &mut MemoryReservation, pool: &Arc<dyn MemoryPool>) -> Result<u64> {
-    let mut rows = write_all(enc, id, tx, prefix).await?;
+async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<RecordBatch>, stream: &mut datafusion::physical_plan::SendableRecordBatchStream, held: &mut MemoryReservation, pool: &Arc<dyn MemoryPool>) -> Result<u64> {
+    let mut rows = write_all(maker, tx, prefix).await?;
     held.free(); // (the prefix's batches are written: their memory goes)
     loop {
         let next = tokio::select! {
@@ -1413,12 +1476,12 @@ async fn pour(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx
         };
         let Some(batch) = next else { break };
         // (with the batches the plan already has ready, up to a piece: a message for each of them would be one per 8,192 rows)
-        let (mut ready, mut ended) = (vec![enc.lean(batch)], false);
+        let (mut ready, mut ended) = (vec![maker.lean(batch)], false);
         let mut size = ready[0].get_array_memory_size();
         while size < crate::answer::PIECE {
             match futures::FutureExt::now_or_never(stream.try_next()) {
                 Some(Ok(Some(more))) => {
-                    let more = enc.lean(more);
+                    let more = maker.lean(more);
                     size += more.get_array_memory_size();
                     ready.push(more);
                 }
@@ -1433,30 +1496,74 @@ async fn pour(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx
         held.try_grow(size).map_err(|_| too_big(pool))?;
         for piece in crate::answer::pieces(ready) {
             rows += piece.num_rows() as u64;
-            step_to(enc, id, tx, Some(&piece)).await?;
+            step_to(maker, tx, Some(&piece)).await?;
         }
         held.shrink(size);
         if ended {
             break;
         }
     }
-    step_to(enc, id, tx, None).await?; // (the format's end: the answer's `End` waits for its statement's)
+    step_to(maker, tx, None).await?; // (the format's end: the answer's `End` waits for its statement's)
     Ok(rows)
 }
 
-/// Writes one step of the answer (a piece, or None: what closes its format) to the door, as an `Encoded` part.
-async fn step_to(enc: &mut crate::answer::Encoding, id: crate::answer::FormatId, tx: &Feed, piece: Option<&RecordBatch>) -> Result<()> {
-    let bytes = enc.step(piece)?;
-    give(tx, Ok(crate::answer::Part::Encoded(id, bytes::Bytes::from(bytes)))).await
+/// Writes one step of the answer (a piece, or None: what closes its format) to the door, as its part (`Maker::part`).
+async fn step_to(maker: &mut Maker, tx: &Feed, piece: Option<&RecordBatch>) -> Result<()> {
+    match maker.part(piece)? {
+        Some(part) => give(tx, Ok(part), maker.patience()).await,
+        None => Ok(()),
+    }
 }
 
-/// Gives the door one part, or says why it can't: its client went, or took no part for a minute (a client that
-/// stops reading would hold the query's turn and its memory for ever).
-async fn give(tx: &Feed, piece: Result<crate::answer::Part>) -> Result<()> {
-    match tokio::time::timeout(std::time::Duration::from_secs(60), tx.send(piece)).await {
+/// How a handed answer's parts are made from its pieces: written in a format (`Part::Encoded`), or the rows as they are
+/// (`Part::Rows`, Postgres's), and how long each waits for its door to take it (`give`).
+enum Maker {
+    Encoded(crate::answer::Encoding, crate::answer::FormatId),
+    Rows(std::time::Duration),
+}
+
+impl Maker {
+    fn of(takes: &Takes) -> Maker {
+        match takes {
+            Takes::Format(format) => Maker::encoded(format.as_deref()),
+            Takes::Rows { patience } => Maker::Rows(patience()),
+        }
+    }
+
+    fn encoded(format: Option<&str>) -> Maker { Maker::Encoded(crate::answer::Encoding::new(format), crate::answer::format_id(format)) }
+
+    /// A batch as its parts carry it (`Encoding::lean`, for a format).
+    fn lean(&mut self, b: RecordBatch) -> RecordBatch {
+        match self {
+            Maker::Encoded(enc, _) => enc.lean(b),
+            Maker::Rows(_) => b,
+        }
+    }
+
+    /// One step's part: a piece's, or (None) what ends a format's bytes; rows have no end of their own but the `End`.
+    fn part(&mut self, piece: Option<&RecordBatch>) -> Result<Option<crate::answer::Part>> {
+        Ok(match self {
+            Maker::Encoded(enc, id) => Some(crate::answer::Part::Encoded(*id, bytes::Bytes::from(enc.step(piece)?))),
+            Maker::Rows(_) => piece.map(|b| crate::answer::Part::Rows(b.clone())),
+        })
+    }
+
+    fn patience(&self) -> std::time::Duration {
+        match self {
+            Maker::Encoded(..) => FORMAT_PATIENCE,
+            Maker::Rows(patience) => *patience,
+        }
+    }
+}
+
+/// Gives the door one part, or says why it can't: its client went, or took no part for `patience` (a client that stops
+/// reading would hold the query's turn and its memory for ever).
+async fn give(tx: &Feed, piece: Result<crate::answer::Part>, patience: std::time::Duration) -> Result<()> {
+    match tokio::time::timeout(patience, tx.send(piece)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(gone()),
-        Err(_) => Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
+        Err(_) if patience == FORMAT_PATIENCE => Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
+        Err(_) => Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
     }
 }
 
@@ -1700,8 +1807,6 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let ctx = crate::set::apply(session).await?; // (the session's `SET datafusion.…`)
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
-    crate::udf::register(lake, &ctx).await?; // the lake's own functions (`POST /functions/…`)
-    crate::pyfn::register(lake, &ctx).await?; // …and its Python functions (`CREATE FUNCTION … LANGUAGE python`)
     let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
     for (_, v) in temps.iter_mut() {
@@ -1734,8 +1839,21 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(m) => m.functions.contains(&f.to_lowercase()),
         None => mentions(&text, f),
     };
-    crate::extension::functions(lake, &ctx, &calls).await?; // the installed extensions' functions it names (`INSTALL … FROM`, ADR-075; a page refuses them)
-    if crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open") {
+    // (the functions the lake's users made that it names, `engine::Tier::Mentioned`: Flight's (`POST /functions/…`), Python's
+    // (`CREATE FUNCTION … LANGUAGE python`), the installed extensions' (`INSTALL … FROM`, ADR-075; a page refuses them). Every
+    // one but the extensions' where it may list the session's functions or call one its text and its views' don't show: a
+    // listing, SHOW FUNCTIONS, a text the parser doesn't take, anything but a query (a write's rows, a procedure, EXECUTE),
+    // and a lake with others attached (their views are planned here, below))
+    // (a match's spec carries its DEFINEs as text (`pondra_match`, `pondra_open`): a function only a DEFINE calls is in no parse,
+    // and the matcher plans the DEFINE that reads the match with the session's functions, so it needs every one: a Python
+    // one there is refused by name, 0A000, not as unknown)
+    let matched = crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open");
+    let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(|t| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema"))));
+    let wanted = crate::engine::Calls { named: &calls, every };
+    for add in crate::registry::get().section::<crate::engine::Functions>().of_mentioned() {
+        add(lake, &ctx, &wanted).await?;
+    }
+    if matched {
         crate::matcher::register(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
     }
     // (a system column named: the tables get theirs; `_deleted` named: a keyed table's deleted rows are read too. What the
@@ -2246,7 +2364,7 @@ mod tests {
             assert_eq!(running.await??, 0, "its rows went to the door, none kept");
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             assert!(!read.is_finished(), "rows all sent, the statement's end not yet: the door waits for its End");
-            pieces.end(if ends_well { Ok(()) } else { Err("XX000: failed after its rows".into()) }).await;
+            pieces.end(if ends_well { Ok(()) } else { Err(anyhow::anyhow!("failed after its rows")) }, vec![]).await;
             match (ends_well, read.await?) {
                 (true, Ok(n)) => assert_eq!(n, 3_000_000),
                 (false, Err(e)) => assert!(e.to_string().contains("failed after its rows"), "{e:#}"),
@@ -2259,6 +2377,51 @@ mod tests {
         let stopped = running.await?.expect_err("a dropped answer stops its plan");
         assert_eq!(crate::codes::of(&stopped), "57014", "{stopped:#}");
         Ok(())
+    }
+
+    /// A door that takes rows (`arm_rows`, Postgres's) gets each batch as the plan makes it, then, once the statement ends,
+    /// what it said after its rows in its End's status (`Answer::batches_then`).
+    #[tokio::test]
+    async fn a_door_that_takes_rows_hears_what_its_statement_said_after_them() -> anyhow::Result<()> {
+        use super::*;
+        let ctx = datafusion::prelude::SessionContext::new();
+        let plan = ctx.sql("SELECT v FROM generate_series(1, 3000000) AS g(v)").await?.create_physical_plan().await?;
+        let (task, (hand, answer)) = (ctx.task_ctx(), tokio::sync::oneshot::channel());
+        let pieces = Pieces::new(hand);
+        let running = tokio::spawn(PIECES.scope(pieces.clone(), async move {
+            let _armed = arm_rows(|| std::time::Duration::from_secs(60));
+            collect_or_send(plan, task).await.map(|kept| kept.len())
+        }));
+        let ended = crate::answer::Ended::default();
+        let rows = futures::TryStreamExt::try_fold(answer.await?.batches_then(ended.clone()), 0, |n, b| async move { anyhow::Ok(n + b.num_rows()) });
+        let read = tokio::spawn(rows);
+        assert_eq!(running.await??, 0, "its rows went to the door, none kept");
+        let late = crate::answer::Notice::notice("said after its rows");
+        pieces.end(Ok(()), vec![late.clone()]).await;
+        assert_eq!(read.await??, 3_000_000);
+        assert_eq!(ended.lock().unwrap().take().map(|s| s.notices), Some(vec![late]));
+        Ok(())
+    }
+
+    /// An answer's error that finds its two parts taken (the door slow) comes after them, with its code (`Why`), never as
+    /// only "stopped before its end".
+    #[tokio::test]
+    async fn an_error_that_finds_the_parts_full_comes_after_them_with_its_code() {
+        use super::*;
+        use futures::StreamExt;
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(datafusion::arrow::array::Int64Array::from(vec![1, 2])) as _)]).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let why = Why::default();
+        for _ in 0..2 {
+            tx.try_send(Ok(crate::answer::Part::Rows(batch.clone()))).unwrap();
+        }
+        tell(&tx, &why, crate::codes::coded("22P02", "invalid input syntax for type bigint: \"x\""));
+        drop(tx);
+        let got: Vec<Result<RecordBatch>> = fed(batch.schema(), rx, why, None).batches().collect().await;
+        assert_eq!(got.len(), 3);
+        assert!(got[..2].iter().all(|b| b.as_ref().is_ok_and(|b| b.num_rows() == 2)));
+        let e = got[2].as_ref().expect_err("the plan's error, last");
+        assert_eq!(crate::codes::of(e), "22P02", "{e:#}");
     }
 
     /// A capped plan (`MAX_ROWS`) gives one row more than its cap, so its answer is known to be cut; a cap past its rows
@@ -2417,6 +2580,114 @@ mod tests {
         })
         .await
     }
+    /// What a statement pays for its session, part by part (step 8's session tiers): a measure run by hand, never a check.
+    /// `cargo test --release --lib what_a_session_costs -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn what_a_session_costs() -> anyhow::Result<()> {
+        crate::auth::as_node(async move {
+            use super::*;
+            let dir = std::env::temp_dir().join(format!("pondra-costs-{}", uuid::Uuid::new_v4()));
+            let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+            crate::write::create_table(&lake, "kv", r#"{"columns": [["k", "Int64"], ["v", "Utf8"]]}"#).await?;
+            let scope = crate::auth::Principal::node().scope;
+            const N: u32 = 4000;
+            macro_rules! took {
+                ($body:expr) => {{
+                    for _ in 0..N / 4 {
+                        $body;
+                    }
+                    let t = std::time::Instant::now();
+                    for _ in 0..N {
+                        $body;
+                    }
+                    t.elapsed().as_secs_f64() * 1e6 / N as f64
+                }};
+            }
+            for round in ["a lake with no functions of its own", "a lake with 20 Python and 5 Flight functions"] {
+                if round.contains("Python") {
+                    let mut puts = vec![];
+                    for i in 0..20 {
+                        let r = serde_json::json!({"kind": "macro", "params": [{"name": "x", "type": "BIGINT"}], "language": "python", "body": "return x", "returns": "BIGINT"});
+                        puts.push((crate::routines::key(&format!("py{i}")), serde_json::to_vec(&r)?));
+                    }
+                    for i in 0..5 {
+                        let f = serde_json::json!({"flight": "http://127.0.0.1:1", "args": ["Int64"], "returns": "Int64"});
+                        puts.push((format!("f/fl{i}"), serde_json::to_vec(&f)?)); // (a Flight function's record, `udf.rs`)
+                    }
+                    lake.cat.commit(puts, &[]).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(1100)).await; // (the Flight functions' list is kept a second)
+                }
+                let ctx = lake.session();
+                let session = took!({ let _ = lake.session(); });
+                let state = took!({ let _ = lake.sessions.lock().unwrap().get(&lake.partitions()).cloned(); });
+                // (the mentioned tier: Flight's, Python's and the installed extensions' functions, every one and none of them)
+                let (none, every) = (crate::engine::Calls { named: &|_| false, every: false }, crate::engine::Calls { named: &|_| false, every: true });
+                let sets: Vec<_> = crate::registry::get().section::<crate::engine::Functions>().of_mentioned().collect();
+                let all = took!({ for add in &sets { add(&lake, &ctx, &every).await? } });
+                let bare = lake.session(); // (one that has none of them: a function it has already would stand in for a built-in, `Calls::names`)
+                let unnamed = took!({ for add in &sets { add(&lake, &bare, &none).await? } });
+                let one = took!({ let _ = session_for(&lake, "SELECT 1", "", None, &scope).await?; });
+                // (the rest of `session_reading`'s own work for SELECT 1, part by part)
+                let caught = took!({ let _r = lake.state::<crate::readings::Readings>()?.begin(); lake.caught_up().await? });
+                let set = took!({ let _ = crate::set::apply(ctx.clone()).await?; });
+                let records = took!({ let _ = named_records(&lake, &ctx, &["SELECT 1"], &scope).await?; });
+                let schemas = took!({ let _ = crate::ddl::schemas(&lake).await?; lake.cat.settle().await? });
+                let point = "SELECT v FROM kv WHERE k = 1";
+                let read = took!({ let _ = session_for(&lake, point, "", None, &scope).await?; });
+                let planned = took!({ let ctx = session_for(&lake, point, "", None, &scope).await?; crate::engine::sql(&ctx, point).await?.create_physical_plan().await?; });
+                println!("{round}, µs per statement:\n  lake.session() {session:.1} (its state's copy {state:.1}; its catalog and the lake's functions {:.1})\n  the lake's users' functions: every one {all:.1}, none of them named {unnamed:.1}\n  session_for: SELECT 1 {one:.1}, a point read {read:.1}; planned {planned:.1}\n  in SELECT 1's: readings and caught up {caught:.1}, SET {set:.1}, its names' records {records:.1}, schemas and settle {schemas:.1}", session - state);
+            }
+            lake.cat.close().await?;
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        })
+        .await
+    }
+
+    /// A statement's session has the functions the lake's users made only where it may call them (`engine::Tier::Mentioned`):
+    /// a Python function and a Flight one are in the session of a query that calls them, or reads a view that does, of one
+    /// that lists the session's functions, and of anything but a query; and in no other, nor in the session the lake keeps.
+    /// One with a built-in's name is in every statement's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_has_the_lakes_own_functions_it_names() -> anyhow::Result<()> {
+        crate::auth::as_node(async move {
+            use super::*;
+            use datafusion::execution::FunctionRegistry;
+            let url = format!("memory://named-functions-{}", uuid::Uuid::new_v4().simple());
+            let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+            crate::write::create_table(&lake, "kv", r#"{"columns": [["k", "Int64"], ["v", "Utf8"]]}"#).await?;
+            let python = serde_json::json!({"kind": "macro", "params": [{"name": "x", "type": "BIGINT"}], "language": "python", "body": "return x", "returns": "BIGINT"});
+            let flight = serde_json::json!({"flight": "http://127.0.0.1:1", "args": ["Int64"], "returns": "Int64"}); // (a Flight function's record, `udf.rs`)
+            let view = serde_json::json!({"sql": "SELECT fl(k) AS f FROM kv"});
+            let made = [(crate::routines::key("py"), python), ("f/fl".into(), flight.clone()), ("f/abs".into(), flight), ("q/v".into(), view)];
+            lake.cat.commit(made.iter().map(|(k, v)| serde_json::to_vec(v).map(|v| (k.clone(), v))).collect::<Result<_, _>>()?, &[]).await?;
+            let scope = crate::auth::Principal::node().scope;
+            let has = |sql: &'static str| {
+                let (lake, scope) = (lake.clone(), scope.clone());
+                async move {
+                    let ctx = session_for(&lake, sql, "", None, &scope).await?;
+                    anyhow::Ok((ctx.udf("py").is_ok(), ctx.udf("fl").is_ok()))
+                }
+            };
+            assert_eq!(has("SELECT v FROM kv WHERE k = 1").await?, (false, false), "a query that names neither");
+            assert_eq!(has("SELECT py(k), FL(k) FROM kv").await?, (true, true), "one that calls both, whatever their case");
+            assert_eq!(has("SELECT 'py(1)' AS s").await?, (false, false), "a name in a string calls nothing");
+            assert_eq!(has("SELECT f FROM v").await?, (false, true), "a view that calls one");
+            assert_eq!(has("SHOW FUNCTIONS").await?, (true, true), "a listing of the session's functions");
+            assert_eq!(has("SELECT routine_name FROM information_schema.routines").await?, (true, true));
+            assert_eq!(has("INSERT INTO kv SELECT 1, 'a'").await?, (true, true), "a write, which may plan what its text doesn't show");
+            // (a statement's are its own: the session the lake keeps has none of them)
+            assert!(lake.session().udf("py").is_err() && lake.session().udf("fl").is_err(), "nothing of a statement's is kept");
+            // (a Flight function with a built-in's name stands in for it, named or not: no reading of a text rules a call out)
+            let ctx = session_for(&lake, "SELECT 1", "", None, &scope).await?;
+            assert_eq!(ctx.udf("abs")?.signature().volatility, datafusion::logical_expr::Volatility::Volatile, "the Flight function, in a statement that names no abs");
+            lake.cat.close().await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// A session is planned for the scope it is given, whoever the task is (`session_for`): one for nobody reads no table
     /// and lists none, even in the node's own work. And a session made without a scope sees nothing: a provider never falls
     /// back to whole (M8 piece 3; `pg_catalog`'s test: its catalog in such a session).

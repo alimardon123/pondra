@@ -70,6 +70,12 @@ pub struct Faults {
     trips: Mutex<Vec<(crate::clock::Instant, String)>>,
     /// How far its machine's clock reads from the sim's, in ms (`clock_off`).
     clock_off_ms: std::sync::atomic::AtomicI64,
+    /// The release it says it runs, when not the build's (`say_release`).
+    release: Mutex<Option<String>>,
+    /// A shuffle it coordinates keeps its pieces in the store (`keep_pieces_in_store`).
+    pieces_in_store: std::sync::atomic::AtomicBool,
+    /// A shuffle it coordinates runs its steps one after another (`step_shuffles`).
+    shuffles_stepped: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Faults {
@@ -89,6 +95,9 @@ impl Faults {
             far: Default::default(),
             trips: Default::default(),
             clock_off_ms: Default::default(),
+            release: Default::default(),
+            pieces_in_store: Default::default(),
+            shuffles_stepped: Default::default(),
         })
     }
 
@@ -108,6 +117,27 @@ impl Faults {
 
     /// How far its machine's clock reads off the sim's, in ms (`clock_off`).
     pub fn clock_off_ms(&self) -> i64 { self.clock_off_ms.load(SeqCst) }
+
+    /// It says it runs release `r`, from its next start on: a member of a rolling upgrade, which makes another release's
+    /// plans (`NodeState::release`).
+    pub fn say_release(&self, r: &str) { *lock(&self.release) = Some(r.into()); }
+
+    /// From its next start, a shuffle this member coordinates keeps its pieces in the lake's store, not with the members
+    /// that made them (`spmd::pieces::InStore`), so a test runs its shuffles both ways.
+    pub fn keep_pieces_in_store(&self) { self.pieces_in_store.store(true, std::sync::atomic::Ordering::Relaxed); }
+
+    /// Does a shuffle it coordinates keep its pieces in the store (`keep_pieces_in_store`)?
+    pub fn pieces_in_store(&self) -> bool { self.pieces_in_store.load(std::sync::atomic::Ordering::Relaxed) }
+
+    /// From its next start, a shuffle this member coordinates runs its steps one after another, each once every member
+    /// answered the one before, never all at once (`spmd::Shuffle::streamed`), so a test runs its shuffles both ways.
+    pub fn step_shuffles(&self) { self.shuffles_stepped.store(true, std::sync::atomic::Ordering::Relaxed); }
+
+    /// Does a shuffle it coordinates run its steps one after another (`step_shuffles`)?
+    pub fn shuffles_stepped(&self) -> bool { self.shuffles_stepped.load(std::sync::atomic::Ordering::Relaxed) }
+
+    /// The release it says it runs, when set (`say_release`).
+    pub fn release(&self) -> Option<String> { lock(&self.release).clone() }
 
     /// No call meets any fault from now on: no odds, nothing frozen or cut, no point to stop at, the bucket near.
     pub fn calm(&self) {

@@ -74,6 +74,54 @@ pub struct TableFormat {
     /// Before a node reads its share of a spread query: what it needs that the coordinator's list doesn't carry (an
     /// attached catalog's delegated store). None: nothing.
     pub prime: Option<for<'a> fn(&'a Lake, &'a Spec, &'a TableMeta, &'a crate::rights::Scope) -> BoxFuture<'a, Result<()>>>,
+    /// Its tables' files cut into splits of about the bytes given, where the format knows better than its files' own
+    /// format does (`splits`). None: by its files' format (every format's today).
+    pub splits: Option<fn(&TableMeta, u64) -> Vec<Split>>,
+}
+
+/// One piece of a table that a member of a spread query reads (step 11.9 deals them): a file, or a range of its bytes,
+/// read as `PartitionedFile::range` reads one (Parquet's reader takes the row groups whose middle falls in it), so the
+/// ranges of a file, end to end, read each of its row groups once wherever they are cut.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Split {
+    pub file: crate::data_file::DataFile,
+    pub range: Option<(u64, u64)>,
+}
+
+impl Split {
+    /// What it reads of its file: its range's length, or the file's bytes.
+    pub fn bytes(&self) -> u64 { self.range.map_or(self.file.bytes, |(from, to)| to - from) }
+}
+
+impl std::fmt::Debug for Split {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.range {
+            Some((from, to)) => write!(f, "{} [{from}, {to})", self.file.path),
+            None => write!(f, "{}", self.file.path),
+        }
+    }
+}
+
+/// The lake's own table's files as splits, each whole: its scan reads its files whole (`scan::own`).
+pub fn whole(meta: &TableMeta) -> Vec<Split> { meta.files.iter().map(|f| Split { file: f.clone(), range: None }).collect() }
+
+/// The files of a table read through `scan::read` (another engine's, of table format `format`, or a file table's, of
+/// none) as splits of about `target` bytes: as its format cuts them (`TableFormat::splits`), or each file whole but one
+/// bigger than `target` whose file format reads by range (`TableFileFormat::ranges`), cut into equal ranges. A range that
+/// reaches another reader is refused, never read whole twice (`scan::Ranges`).
+pub fn splits(format: Option<&TableFormat>, meta: &TableMeta, target: u64) -> Vec<Split> {
+    if let Some(own) = format.and_then(|f| f.splits) {
+        return own(meta, target);
+    }
+    let mut out = vec![];
+    for f in &meta.files {
+        let ranges = crate::file_formats::of(f).is_ok_and(|ff| ff.ranges());
+        match if ranges && target > 0 { f.bytes.div_ceil(target) } else { 1 } {
+            0 | 1 => out.push(Split { file: f.clone(), range: None }),
+            n => out.extend((0..n).map(|i| Split { file: f.clone(), range: Some((i * f.bytes / n, (i + 1) * f.bytes / n)) })),
+        }
+    }
+    out
 }
 
 impl TableFormat {
@@ -148,9 +196,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);
@@ -169,5 +217,29 @@ mod tests {
         let e = may("t", "iceberg", Ability::Update).err().map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(e.contains("t: another engine's table (iceberg), of which Pondra takes reads, AT, INSERT, COPY … TO; UPDATE: not yet"), "{e}");
         assert!(may("t", "iceberg", Ability::Insert).is_ok());
+    }
+
+    /// A table read through `scan::read` is cut into splits of about the bytes asked (step 11.9): a Parquet file bigger
+    /// than them into equal ranges end to end, a smaller one whole, and the lake's own files whole whatever their size.
+    #[test]
+    fn a_big_file_is_cut_into_ranges_end_to_end() {
+        let file = |path: &str, bytes: u64| crate::data_file::DataFile { path: path.into(), bytes, rows: bytes / 10, ..Default::default() };
+        let of = |files| {
+            let mut m = TableMeta::default();
+            m.files = files;
+            m
+        };
+        let meta = of(vec![file("s3://b/big.parquet", 300 << 20), file("s3://b/small.parquet", 50 << 20)]);
+        let got = splits(None, &meta, 100 << 20);
+        let ranges: Vec<_> = got.iter().map(|s| (s.file.path.as_str(), s.range)).collect();
+        let mb = |n: u64| n << 20;
+        assert_eq!(ranges, [("s3://b/big.parquet", Some((0, mb(100)))), ("s3://b/big.parquet", Some((mb(100), mb(200)))), ("s3://b/big.parquet", Some((mb(200), mb(300)))), ("s3://b/small.parquet", None)]);
+        assert_eq!(got.iter().map(Split::bytes).sum::<u64>(), mb(350), "every byte once");
+        assert_eq!(splits(None, &meta, mb(1000)).iter().filter(|s| s.range.is_none()).count(), 2, "a target past the files: each whole");
+        let odd = of(vec![file("s3://b/odd.parquet", 1001)]);
+        let cut = splits(None, &odd, 333);
+        assert_eq!((cut.len(), cut[0].range.map(|r| r.0), cut.last().and_then(|s| s.range).map(|r| r.1)), (4, Some(0), Some(1001)), "{cut:?}");
+        assert!(cut.windows(2).all(|w| w[0].range.unwrap().1 == w[1].range.unwrap().0), "no gap, no overlap: {cut:?}");
+        assert!(whole(&meta).iter().all(|s| s.range.is_none()) && whole(&meta).len() == 2, "the lake's own: whole");
     }
 }

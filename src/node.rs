@@ -565,12 +565,11 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         // …and any table as soon as a million rows wait in the log (bounds memory and read cost).
         let a = app.clone();
         every(&app.lake.node, if s.tier_secs == 0.0 { Duration::ZERO } else { Duration::from_secs(1) }, move || { let a = a.clone(); async move { a.tier_all(1_000_000).await.map(|_| ()) } });
-        // Persist the catalog's memtable every few seconds when something changed, so a
-        // restart (or a new leader, reader or `pondra sql`) replays only a few seconds of
-        // catalog WAL. Not more often: each is a level-0 file that SlateDB's compactor
-        // has to keep up with, and writes stall when too many pile up.
+        // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
+        // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
+        // of the catalog's WAL files. Looked at each second.
         let l = lake.clone();
-        every(&app.lake.node, Duration::from_secs(5), move || { let l = l.clone(); async move { l.cat.checkpoint().await } });
+        every(&app.lake.node, Duration::from_secs(1), move || { let l = l.clone(); async move { l.cat.checkpoint_due().await } });
         if lake.cat.replicas > 1 {
             replica::members(lake.clone(), app.members.clone());
         }
@@ -1092,6 +1091,104 @@ mod tests {
         .await
     }
 
+    /// 11-30 audit H1 and M8: a keyed table keeps its past only in a lake at `format::HISTORY`, which a tier round moves it
+    /// to once every node knows it. While a node of a release before runs (whose leader would take the history files for
+    /// the table's own), it keeps none and says so; once that node has gone, its next round moves the lake on and its past
+    /// starts there. A clone's or a replaced one's past begins at its own first round, never with the setting off.
+    #[tokio::test]
+    async fn a_keyed_tables_past_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-format-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"]], "key": ["id"]}"#).await.unwrap();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); }
+            };
+            let meta = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap() }
+            };
+            crate::format::as_if_a_node_knew(&lake, crate::format::HISTORY - 1);
+            run("INSERT INTO k VALUES (1, 10), (2, 20)".into()).await;
+            for v in 11..14 {
+                run(format!("UPDATE k SET v = {v} WHERE id = 1")).await;
+                app.tier_all(0).await.unwrap();
+            }
+            let m = meta("k").await;
+            assert!(m.past_from.is_none() && m.versions.is_empty(), "no past kept while a node of a release before runs");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::HISTORY, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::HISTORY);
+            run("UPDATE k SET v = 14 WHERE id = 1".into()).await;
+            app.tier_all(0).await.unwrap();
+            assert!(meta("k").await.past_from.is_some(), "every node knows the format: the past is kept from this round");
+            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::HISTORY);
+            run("CREATE TABLE c CLONE k".into()).await;
+            assert!(meta("c").await.past_from.is_none(), "a clone's past begins at its own first round");
+        })
+        .await
+    }
+
+    /// I2's keyed past, PR B: a keyed table's history files merge among themselves, 8 of about one size at a time, every
+    /// version kept; and once its retention has passed they go, the table written to or not.
+    #[tokio::test]
+    async fn a_keyed_tables_history_merges_and_goes_after_its_retention() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-history-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"]], "key": ["id"]}"#).await.unwrap();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); }
+            };
+            let meta = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap() };
+            run("INSERT INTO k VALUES (1, 10), (2, 20)".into()).await;
+            app.tier_all(0).await.unwrap();
+            // (each round two versions of key 1: its fold lets the first go, one history file a round)
+            for i in 0..12 {
+                run(format!("UPDATE k SET v = {} WHERE id = 1", 100 + 2 * i)).await;
+                run(format!("UPDATE k SET v = {} WHERE id = 1", 101 + 2 * i)).await;
+                app.tier_all(0).await.unwrap();
+            }
+            let m = meta().await;
+            let (live, kept) = (m.files.iter().map(|f| f.rows).sum::<u64>(), m.versions.iter().map(|f| f.rows).sum::<u64>());
+            assert_eq!(live + kept, 26, "each of the 26 versions once, in a file or the history ({live} + {kept})");
+            assert!(m.versions.len() < 8 && m.versions.iter().any(|f| f.rows >= 8), "history files merged: {:?}", m.versions.iter().map(|f| f.rows).collect::<Vec<_>>());
+            assert!(m.versions.iter().all(|f| f.until > 0));
+            // (each version knows the version its next came in, after its own: as of n, `_version <= n < _dead_in`)
+            let sys = crate::sys::with_sys(&m);
+            let read = crate::query::files_once(&lake, &lake.session(), &m.versions.iter().collect::<Vec<_>>(), &sys, &crate::tier::history_schema(&sys).unwrap()).await.unwrap();
+            for b in read.select_columns(&["_version", "_dead_in"]).unwrap().collect().await.unwrap() {
+                let (v, dead) = (b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>(), b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>());
+                assert!((0..b.num_rows()).all(|i| dead.is_valid(i) && dead.value(i) > v.value(i)), "{v:?} {dead:?}");
+            }
+            let b = app.query("SELECT v FROM k WHERE id = 1", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(b[0].column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 123, "reads see the newest");
+            // (its retention down to nothing: the next maintain lets every history file go, with nothing new to tier)
+            let mut m = meta().await;
+            m.retention_secs = Some(0);
+            lake.cat.commit(vec![(crate::store::table_key("k"), crate::store::json(&m))], &[]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let me = app.members.me().to_string();
+            assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, false).await.unwrap(), "maintain changed it");
+            let after = meta().await;
+            assert!(after.versions.is_empty(), "its history went");
+            assert!(m.versions.iter().all(|f| after.garbage.iter().any(|(p, _)| *p == f.path)), "to garbage, deleted after the grace");
+            let (v, ms) = after.past_from.unwrap();
+            assert!(m.versions.iter().all(|f| v >= f.ord && ms >= f.until), "its past is whole only from after the versions that went: ({v}, {ms})");
+        })
+        .await
+    }
+
     /// 11-29 audit H1 (#904): AT before a CREATE OR REPLACE reads the table it replaced, another object, as UNDROP takes it
     /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
     /// naming the replace; one who may read every table reads it; the new table reads as before.
@@ -1143,7 +1240,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let tree = |sql: &str| Some(std::sync::Arc::new(crate::parsed::generic(sql)));
             let one = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b[0].column(0).as_primitive::<Int64Type>().value(0);
-            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a") };
+            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: false };
             match (app.query_front(&front, &[], Some("0"), &node.scope).await, crate::parsed::checked()) {
                 (Err(e), true) => assert!(format!("{e:#}").contains("one parse"), "{e:#}"),
                 (r, checked) => assert_eq!((one(r.unwrap()), checked), (2, false), "planned from the tree"),
@@ -1152,7 +1249,7 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
             crate::write::on_node(&app, crate::write::parse("INSERT INTO t VALUES (7)").unwrap(), None, &node).await.unwrap();
             let sql = "SELECT *, _row_id FROM t";
-            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql) }, &[], Some("0"), &node.scope).await.unwrap();
+            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: false }, &[], Some("0"), &node.scope).await.unwrap();
             let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
         })

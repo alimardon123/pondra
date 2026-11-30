@@ -57,6 +57,9 @@ pub fn format(name: Option<&str>) -> &'static Format {
 
 pub fn content_type(format: Option<&str>) -> &'static str { self::format(format).content_type }
 
+/// Every format's name, as `?format=` and `pondra sql --format` take them.
+pub fn format_names() -> impl Iterator<Item = &'static str> { FORMATS.iter().map(|f| f.name) }
+
 /// The formats an answer can be sent in pieces of (the others are rendered whole).
 pub fn streams(format: Option<&str>) -> bool { self::format(format).shape.is_some() }
 
@@ -287,6 +290,10 @@ pub fn format_of(id: FormatId) -> &'static Format { FORMATS.get(usize::from(id.0
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub said: Option<Value>,
+    /// What its statement said after its first row was handed to the door (`routines::heard`), in order. Those said
+    /// before go with the answer's start (Postgres's notices before its rows, HTTP's and Flight's headers); a door writes
+    /// these after the rows where it can (Postgres's door, as NoticeResponses before its tag).
+    pub notices: Vec<Notice>,
 }
 
 /// An answer taken whole.
@@ -336,7 +343,33 @@ impl Answer {
             }
         }))
     }
+
+    /// Its rows, as a door that writes rows itself takes them (Postgres): each `Rows` part's batch as it comes, until its
+    /// `End`. An error, or a stream that stops before its `End`, ends them with an error, as `encoded` does.
+    pub fn batches(self) -> futures::stream::BoxStream<'static, Result<RecordBatch>> { self.batches_then(Ended::default()) }
+
+    /// `batches`, and its `End`'s status put in `ended` once the rows are done: what its statement said after them, which
+    /// the door writes then (`Status::notices`).
+    pub fn batches_then(self, ended: Ended) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
+        use futures::StreamExt;
+        Box::pin(futures::stream::unfold(Some((self.parts, ended)), |state| async move {
+            let (mut parts, ended) = state?;
+            match parts.next().await {
+                Some(Ok(Part::Rows(b))) => Some((Ok(b), Some((parts, ended)))),
+                Some(Ok(Part::End(status))) => {
+                    *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+                    None
+                }
+                Some(Ok(Part::Encoded(..))) => Some((Err(anyhow::anyhow!("bytes in an answer asked for as rows")), None)),
+                Some(Err(e)) => Some((Err(e), None)),
+                None => Some((Err(stopped()), None)),
+            }
+        }))
+    }
 }
+
+/// Where `Answer::batches_then` puts its answer's `End` status.
+pub type Ended = Arc<std::sync::Mutex<Option<Status>>>;
 
 /// An answer that stopped before its end.
 fn stopped() -> anyhow::Error { anyhow::anyhow!("the answer stopped before its end") }
@@ -349,7 +382,7 @@ impl Whole {
     }
 
     /// `Answer::done`, whole.
-    pub fn done(said: Value) -> Whole { Whole { schema: Arc::new(Schema::empty()), rows: vec![], status: Status { said: Some(said) } } }
+    pub fn done(said: Value) -> Whole { Whole { schema: Arc::new(Schema::empty()), rows: vec![], status: Status { said: Some(said), ..Default::default() } } }
 
     /// Does it answer with rows, as a query does? Not when it says what a statement did (`Status::said`).
     pub fn is_rows(&self) -> bool { self.status.said.is_none() }
@@ -731,9 +764,26 @@ pub fn agent_budget() -> usize {
     budget.and_then(|budget| budget()).unwrap_or(AGENT_BYTES)
 }
 
+/// Rows as an agent reads them (`agent`), cut to the session's budget, and `with`'s fields after them: what a statement
+/// printed (`notices`), a follow's `position`. MCP's tools answer so (`mcp.rs`).
+pub fn agent_answer(batches: &[RecordBatch], with: &[(&str, Value)]) -> Result<String> {
+    agent_cut(batches, agent_budget(), with)
+}
+
+/// `agent_answer` within `budget` bytes, the fields of `with` reserved for in full.
+pub fn agent_cut(batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<String> {
+    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+    Ok(String::from_utf8(agent_with(&schema, batches, budget, with)?)?)
+}
+
 /// An answer as `agent` writes it: its columns, its rows as arrays while the whole answer stays within `budget` bytes (the
-/// first row is always sent, even alone over it), its total, and `next` when rows were left out.
+/// first row is always sent, even alone over it), its total, `next` when rows were left out, and `cut` when `MAX_ROWS` cut
+/// the answer (`CUT`): then the total is the rows sent the user, of more.
 fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<Vec<u8>> {
+    agent_with(schema, batches, budget, &[])
+}
+
+fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<Vec<u8>> {
     let sql_type = crate::registry::get().find::<Agent>().and_then(|a| a.sql_type);
     let columns: Vec<Value> = schema
         .fields()
@@ -746,8 +796,17 @@ fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<V
         .collect();
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
     let mut out = format!("{{\"columns\":{},\"rows\":[", serde_json::to_string(&columns)?).into_bytes();
+    let mut tail = String::new(); // (`with`'s fields, after `total` and `next`)
+    // (an answer `MAX_ROWS` cut says so: its `total` is the rows its user may be sent, not every row there is, and no `next`
+    // reaches past them; 11-30 audit M9)
+    if let Some(n) = cut_at(schema).or_else(|| batches.first().and_then(|b| cut_at(b.schema_ref()))) {
+        tail.push_str(&format!(",\"cut\":{n}"));
+    }
+    for (k, v) in with {
+        tail.push_str(&format!(",{}:{}", serde_json::to_string(k)?, serde_json::to_string(v)?));
+    }
     // (what is written after the rows is reserved for in full, `next` included: a cut answer is never over the budget)
-    let after = format!("],\"total\":{total},\"next\":{total}}}").len();
+    let after = format!("],\"total\":{total},\"next\":{total}{tail}}}").len();
     let mut used = out.len() + after;
     let mut sent = 0;
     'cut: for b in batches {
@@ -774,6 +833,7 @@ fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<V
     if sent < total {
         out.extend_from_slice(format!(",\"next\":{sent}").as_bytes());
     }
+    out.extend_from_slice(tail.as_bytes());
     out.push(b'}');
     Ok(out)
 }
@@ -1157,7 +1217,7 @@ mod tests {
     }
 
     /// An answer cut at n rows (`MAX_ROWS`) keeps its first n, across batches, and its schema says where it was cut, as its
-    /// Arrow stream and its typed form do; one of n rows or fewer is as it was.
+    /// Arrow stream, its typed form and the agent's do; one of n rows or fewer is as it was.
     #[test]
     fn a_cut_answer_keeps_its_first_rows_and_says_where() -> Result<()> {
         let (whole, cut_off) = cut(vec![sample(2), sample(3)], 5)?;
@@ -1170,6 +1230,10 @@ mod tests {
         assert_eq!(read.schema().metadata().get(CUT).map(String::as_str), Some("4"), "an Arrow stream says it");
         let typed: Value = serde_json::from_slice(&typed(&some, SHOWN, &|_| None)?)?;
         assert_eq!((typed["cut"].as_u64(), typed["total"].as_u64()), (Some(4), Some(4)));
+        let told: Value = serde_json::from_slice(&agent(&some[0].schema(), &some, AGENT_BYTES)?)?;
+        assert_eq!((told["cut"].as_u64(), told["total"].as_u64(), told.get("next")), (Some(4), Some(4), None), "an agent is told too (11-30 audit M9)");
+        let told: Value = serde_json::from_slice(&agent(&whole[0].schema(), &whole, AGENT_BYTES)?)?;
+        assert!(told.get("cut").is_none(), "a whole answer says nothing of a cut");
         assert_eq!(cut_heard(&[Notice::notice("a procedure's line"), cut_said(4)]), Some(4));
         assert_eq!(cut_heard(&[Notice::notice(cut_said(4).text)]), None, "a procedure that prints the words cuts nothing");
         assert_eq!(cut_said(4).severity, Severity::Warning, "Postgres's door sends it as a WARNING");

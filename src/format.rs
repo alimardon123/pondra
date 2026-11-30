@@ -39,7 +39,9 @@ use std::time::Duration;
 /// again (`SPECS`).
 /// 10: a file in another format than Parquet (`DataFile::format`, step 5 piece 15c), which a node from before reads as
 /// Parquet (`FORMATS`).
-pub const FORMAT: u32 = 10;
+/// 11: a keyed table's history files (`DataFile::until`, `TableMeta::versions`, step 5 I2), which a node from before takes
+/// for the table's own files, its old versions and deletes back in its rows (`HISTORY`, 11-30 audit H1).
+pub const FORMAT: u32 = 11;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -65,6 +67,10 @@ pub const SPECS: u32 = 9;
 /// The format whose files may be in another format than Parquet (`DataFile::format`), which a node from before reads as
 /// Parquet. A lake moves to it only by `require`, when a table's `file_format` first names another.
 pub const FORMATS: u32 = 10;
+/// The format whose keyed tables may keep the versions their folds and merges let go, in history files of their own
+/// (`tier::keeps_past`), which a node from before takes for the table's files. A lake moves to it only by `require`, at the
+/// round a keyed table first keeps its past.
+pub const HISTORY: u32 = 11;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -194,6 +200,10 @@ pub async fn require(lake: &Lake, n: u32, what: &str) -> Result<()> {
     set(lake, n).await
 }
 
+/// A heartbeat's answer: each live member's release, as JSON (`Cluster::releases`), which a follower spreads its queries by
+/// (`Members::alike`). A header, so a follower of an older release reads the answer's body as it always did.
+pub const RELEASES_HEADER: &str = "x-pondra-releases";
+
 /// The newest format a node knows, from what it said (`headers`; a node that says nothing is from
 /// before formats: 0).
 pub fn said(headers: &http::HeaderMap) -> (String, u32) {
@@ -313,6 +323,10 @@ pub fn watch(lake: Arc<Lake>) {
         }
     });
 }
+
+/// As if a node of this lake's cluster knew only format `n` (a test's node of a release before: `require` refuses past it).
+#[cfg(test)]
+pub(crate) fn as_if_a_node_knew(lake: &Lake, n: u32) { lake.format.ready.store(n + 2, std::sync::atomic::Ordering::Relaxed) }
 
 #[cfg(test)]
 mod tests {

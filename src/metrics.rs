@@ -14,6 +14,10 @@ pub struct Metrics {
     pub shuffled: AtomicU64,      // …of them with a shuffle
     pub ranged: AtomicU64,        // …of them with their tables sliced by a key's ranges
     pub skew_splits: AtomicU64,   // hot partitions of shuffled joins shared out
+    pub fewer_release: AtomicU64, // statements worth spreading that left out live members running another release…
+    pub fewer_planned: AtomicU64, // …and shuffles given up on because members of its release planned it apart
+    pub streamed_failed: AtomicU64, // streamed shuffles that failed and ran again one step after another…
+    pub streamed_out_of_room: AtomicU64, // …and of them those out of disk or memory (53xxx): what the SF10 gate counts
     pub files_scanned: AtomicU64, // append-table files queries opened…
     pub files_skipped: AtomicU64, // …and skipped by their min/max
     pub hot_skipped: AtomicU64,   // batches of hot columns scans skipped by their ranges (`hot::Skip`)
