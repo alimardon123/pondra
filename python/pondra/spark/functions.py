@@ -1162,7 +1162,8 @@ def _json_value(kind, parent, key):
     raw = f"json_get_json({parent}, {key})"
     if kind == "string":  # (a string is its text unquoted; a number, true or false is its raw text, an object or an array its
         # text without the spaces outside its strings, as Spark's reader writes it back)
-        return (f"(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = {_lit('\"').sql} "
+        quote = _lit('"').sql  # (Python before 3.12 takes no backslash in an f-string's braces)
+        return (f"(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = {quote} "
                 f"THEN json_get_str({parent}, {key}) WHEN left({raw}, 1) IN ('{{', '[') "
                 f"THEN regexp_replace({raw}, {_lit(_JSON_SPACES).sql}, '${{1}}', 'g') ELSE {raw} END)")
     if isinstance(kind, tuple) and kind[0] == "struct":
