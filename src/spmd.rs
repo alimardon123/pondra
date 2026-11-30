@@ -471,10 +471,9 @@ fn with_shown(reply: String, analyze: bool, plan: &Arc<dyn ExecutionPlan>) -> Re
 /// What a reply's part ran (its fourth line: `with_shown`), if it says.
 fn ran(reply: &str) -> Option<String> { serde_json::from_str(reply.splitn(4, '\n').nth(3)?).ok() }
 
-/// What each member's part of a spread EXPLAIN ANALYZE ran (`once`): (step, member, its `plan_type`, its plan), by its
-/// shuffle's id, until its run takes them (`run`).
+/// What a member's part of a spread EXPLAIN ANALYZE ran (`once`): (step, member, its `plan_type`, its plan), kept in the
+/// lake's shuffles (`Held::ran`) by its shuffle's id until its run takes them (`run`).
 type Ran = (usize, usize, String, String);
-static RAN: std::sync::LazyLock<Mutex<HashMap<String, Vec<Ran>>>> = std::sync::LazyLock::new(Default::default);
 
 /// EXPLAIN ANALYZE's answer for a query spread over the members (step 11.2), in the shape of DataFusion's: the
 /// coordinator's finish as "Plan with Metrics", then what each member's part ran (`ran_by`: its `plan_type`, its plan).
@@ -982,7 +981,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     };
     let out = run.await;
     // (EXPLAIN ANALYZE: the finish, then what every part ran, steps in order, members in order, as each came)
-    let mut ran_by = RAN.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).unwrap_or_default();
+    let mut ran_by = held(lake, |h| h.ran.remove(&id)).ok().flatten().unwrap_or_default();
     ran_by.sort_by_key(|(step, member, ..)| (*step, *member));
     let out = out.and_then(|(rows, finish)| match slices[mine].analyze {
         true => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()),
@@ -1066,7 +1065,7 @@ async fn once(lake: &Lake, nodes: &[String], mine: usize, i: usize, hosts: &[Str
         let by = role.and_then(|_| nodes.iter().position(|n| n == host)).map(|j| format!(" (stood in by member {j})")).unwrap_or_default();
         let again = if s.shuffle.as_ref().is_some_and(|sh| sh.again) { ", again" } else { "" };
         let shown = (step, i, format!("step {step}, member {i}{again}{by}"), plan);
-        RAN.lock().unwrap_or_else(|e| e.into_inner()).entry(s.id.clone()).or_default().push(shown);
+        let _ = held(lake, |h| h.ran.entry(s.id.clone()).or_default().push(shown));
     }
     out
 }
@@ -1342,11 +1341,12 @@ struct Held {
     jobs: HashMap<String, Arc<Job>>,
     dropped: HashMap<String, crate::clock::Instant>,
     opening: HashMap<String, Arc<tokio::sync::Mutex<()>>>, // a streamed job's, held while one of its steps opens it, so its others find it open (`step`)
+    ran: HashMap<String, Vec<Ran>>, // a spread EXPLAIN ANALYZE's: what each part ran, until its run takes them (`explained`)
 }
 
 impl crate::lake_state::LakeState for Shuffles {
     const NAME: &'static str = "spmd";
-    const ABOUT: &'static str = "the shuffles its node takes part in, and those given up on in the last ten minutes";
+    const ABOUT: &'static str = "the shuffles its node takes part in, those given up on in the last ten minutes, and what a spread EXPLAIN ANALYZE's parts ran until it answers";
     fn make() -> Self {
         Shuffles { held: Default::default(), changed: tokio::sync::watch::Sender::new(0) }
     }
@@ -1409,6 +1409,7 @@ pub fn forget(lake: &Lake, id: &str) {
         held.dropped.retain(|_, at| at.elapsed().as_secs() < 600);
         held.dropped.insert(id.to_string(), crate::clock::Instant::now());
         held.opening.retain(|key, _| shuffle_of(key) != id);
+        held.ran.remove(id); // (a part that answered after its run gave up)
         // (its own job here, and any a stand-in for a member gone opened: `Shuffle::key`)
         let keys: Vec<String> = held.jobs.keys().filter(|key| shuffle_of(key) == id).cloned().collect();
         for key in &keys {
