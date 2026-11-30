@@ -1140,6 +1140,92 @@ async fn explain_analyze_of_a_spread_join_shows_what_each_members_steps_ran() {
     }
 }
 
+/// A shuffle's kept buckets are a cache on each member's memory line (step 11.6), the first to give back: asked for memory
+/// while a spread join runs one step after another, a member writes kept buckets to its disk before any other cache gives
+/// a byte, and the join answers as it does on one node, its steps reading what was written from that disk. Whether a look
+/// lands between a step and its readers depends on how the members' tasks interleave, so the test asks again once the
+/// join has answered: the members that took part keep their buckets until their sweep, unread, and those give back first
+/// every time.
+#[tokio::test(start_paused = true)]
+async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
+    use crate::ledger::{ByteLru, Charged};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.faults(m).step_shuffles(); // (one step after another: a step's buckets wait, kept, for the next)
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT a.v, count(*) AS n, sum(b.k) AS s FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v";
+        let here = c.sql(0, q).await.unwrap();
+        // (on each member's line, a cache charged before any shuffle's, standing for its hot columns)
+        let (lines, hot): (Vec<_>, Vec<_>) = (0..3).map(|m| {
+            let line = c.node(m).and_then(|n| n.line.get().cloned()).expect("a member's line");
+            let hot = Arc::new(Mutex::new(ByteLru::new(1 << 20)));
+            let _ = hot.lock().unwrap().put(0usize, (), 1000);
+            line.charge("hot", Arc::downgrade(&(hot.clone() as Arc<dyn Charged>)));
+            (line, hot)
+        }).unzip();
+        (0..3).for_each(|m| c.faults(m).far(Duration::from_millis(5))); // (each bucket's trip takes a while: the steps wait for them)
+        let (done, covered) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let ask = async {
+            let out = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await;
+            done.store(true, Relaxed);
+            out
+        };
+        let shuffle = |m: usize| lines[m].held_by_name().into_iter().find(|(kind, _)| *kind == "shuffle").map_or(0, |(_, b)| b);
+        let squeeze = async {
+            while !done.load(Relaxed) {
+                for m in 0..3 {
+                    let (before, hot_before) = (shuffle(m), hot[m].held());
+                    if before == 0 {
+                        continue;
+                    }
+                    lines[m].give_back(1);
+                    if shuffle(m) < before {
+                        assert_eq!(hot[m].held(), hot_before, "seed {seed}: member {m}'s kept buckets covered the ask: its other caches are untouched");
+                        covered.fetch_add(1, Relaxed);
+                    }
+                }
+                tokio::task::yield_now().await; // (a member's steps and its takes run between two looks: the sim's net waits on no clock)
+            }
+        };
+        let ((status, spread), ()) = futures::join!(async { ask.await.unwrap() }, squeeze);
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer, its kept buckets written to disk meanwhile");
+        let while_it_ran = covered.load(Relaxed);
+        // (the coordinator let its job go with the answer; the others keep theirs for a step run again until their sweep,
+        // nothing reading them now: what they still hold in memory is written whole, before a byte of anything else)
+        for m in 1..3 {
+            let (kept, hot_before) = (shuffle(m), hot[m].held());
+            if kept == 0 {
+                continue; // (all of it written while the join ran)
+            }
+            let freed = lines[m].give_back(kept);
+            assert_eq!((freed, shuffle(m), hot[m].held()), (kept, 0, hot_before), "seed {seed}: member {m}'s kept buckets, unread, gave back all they held and its other caches nothing");
+            covered.fetch_add(1, Relaxed);
+        }
+        let mut written = 0.0;
+        for m in 0..3 {
+            let (_, metrics) = c.ask(m, "GET", "/metrics", vec![]).await.unwrap();
+            written += String::from_utf8_lossy(&metrics).lines().find(|l| l.starts_with("pondra_shuffle_kept_written_bytes_total")).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0);
+        }
+        let covered = covered.load(Relaxed);
+        assert!(covered > 0 && written > 0.0, "seed {seed}: kept buckets were asked back ({covered} times) and written ({written} bytes)");
+        println!("seed {seed}: a spread join's kept buckets gave memory back {covered} times ({while_it_ran} while it ran), {written} bytes written, the other caches untouched; answers alike");
+    }
+}
+
 /// A shuffle's pieces wait between its steps with the members that made them, which the others call for them, or in the
 /// lake's store, where each member reads its own (step 11, piece 11.3: `spmd::pieces`). A spread join over three
 /// members answers as it does on one either way; in the store every member wrote its pieces there, and each one is gone
@@ -1275,6 +1361,53 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
             assert_eq!(steps_rerun().await.0, Some(if stepped { 1.0 } else { 3.0 }), "seed {seed}, {way}: the gone member's steps that ran again on the member standing in for it: one after another, the step it died in; at once, all three, as they all ran when it died");
             println!("seed {seed}, {way}: a member killed mid-query, the query answered as on one node over the two left");
         }
+    }
+}
+
+/// A member frozen mid-shuffle (SIGSTOP, a long pause, a network that drops without a reset) fails no call: a shuffle
+/// over it waited as long as it was frozen (Google Cloud, 11-30). Now a member that answers no `/healthz` twice in a row
+/// is given up for its steps and its pieces (`spmd::while_answers`, step 11.5d) and stood in for (11.5a/b): frozen as its
+/// first step has put its pieces, the query answers as on one node long before it thaws, its part run again by a live one.
+#[tokio::test(start_paused = true)]
+async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
+    const FROZEN: Duration = Duration::from_secs(120);
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+        let here = c.sql(0, q).await.unwrap();
+        c.faults(2).freeze_at("after_shuffle_put");
+        let thaw = async {
+            let _ = c.until("member 2 freezes", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+            tokio::time::sleep(FROZEN).await;
+            c.faults(2).thaw();
+        };
+        let ask = async {
+            let began = crate::clock::Instant::now();
+            let asked = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- through a freeze").into_bytes()).await;
+            (asked, began.elapsed(), c.faults(2).is_frozen())
+        };
+        let ((), (asked, took, still)) = tokio::join!(thaw, ask);
+        let (status, spread) = asked.unwrap_or_else(|e| panic!("seed {seed}: no answer after {took:?}: {e}"));
+        assert_eq!(status, 200, "seed {seed}: after {took:?}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the freeze");
+        assert!(still, "seed {seed}: answered while member 2 was still frozen ({took:?} in)");
+        let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+        let metrics = String::from_utf8_lossy(&metrics).to_string();
+        let rerun: f64 = metrics.lines().filter(|l| l.starts_with("pondra_shuffle_steps_rerun_total")).filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).sum();
+        assert!(rerun > 0.0, "seed {seed}: the frozen member's part ran again on a live one: {}", metrics.lines().filter(|l| l.contains("shuffle")).collect::<Vec<_>>().join("\n"));
+        println!("seed {seed}: member 2 frozen mid-shuffle, the query answered as on one node after {took:?} ({rerun} steps run again)");
     }
 }
 
