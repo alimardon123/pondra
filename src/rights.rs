@@ -686,8 +686,11 @@ pub fn followed(app: crate::app::App, who: Option<Principal>, operator: bool, he
 /// Until `who` may have to sign in again: a commit moves the lake's rights (`moved`, from `Catalog::rights_changed`, past
 /// what it last saw) or its credential ends (`Principal::until`). False once the catalog is gone (its node stops). What
 /// `follow_until` waits on between sign-ins, and Kafka's long-poll fetch, which answers then with what it has so its next
-/// request signs in again (`kafka::fetch`).
+/// request signs in again (`kafka::fetch`). Never, for an operator (`Principal::stale`).
 pub async fn moved_or_ended(moved: &mut tokio::sync::watch::Receiver<u64>, who: &Principal) -> bool {
+    if who.operator {
+        return std::future::pending().await;
+    }
     // (its end, on the core's clock, as `stale` reads it: a millisecond past, so `stale` sees it ended. An end already
     // past, as an open node's anyone may keep, waits for the rights alone)
     let at = crate::clock::wall_ms();

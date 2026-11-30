@@ -976,6 +976,9 @@ mod tests {
             let late = fetch(end());
             run("INSERT INTO t VALUES (2)").await.unwrap();
             assert!(none(&tokio::time::timeout(soon, late).await.expect("answered at once").unwrap()), "no row written after the revoke");
+            // (a token of the node's own, whose rights the catalog's don't move: its rows, though they moved since it was made)
+            let token = crate::auth::Principal::token(crate::auth::Role::Read);
+            assert!(!none(&crate::kafka::fetch_one(&app, &token, "t", 0, wait).await.unwrap()), "an operator's fetch reads its rows");
             marks.abort();
         })
         .await;
