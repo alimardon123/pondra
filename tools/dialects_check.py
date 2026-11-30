@@ -293,7 +293,7 @@ CASES = [
     ("bigquery", "CREATE OR REPLACE PROCEDURE sales.mark_paid(IN oid INT64) BEGIN UPDATE orders SET status = 'paid' WHERE id = oid; END", ("42601", "CREATE PROCEDURE: unexpected BEGIN")),
     ("bigquery", "CALL sales.mark_paid(2)", ("42883", "procedure sales.mark_paid does not exist")),
     ("bigquery", "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM orders'"),
-    ("bigquery", "SELECT COUNT(*) FROM orders FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR)", ("22023", "it has no past before that")),  # (FOR SYSTEM_TIME AS OF is Pondra's own; orders was made a moment ago)
+    ("bigquery", "SELECT COUNT(*) FROM orders FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR)", ("42883", "TIMESTAMP_SUB is BigQuery's")),  # (FOR SYSTEM_TIME AS OF is Pondra's own; orders, keyed, keeps its past, so the time is read: BigQuery's function is refused with Pondra's way to write it)
     # sqlserver: queries
     ("sqlserver", "SELECT TOP 3 id, amount FROM orders ORDER BY amount DESC"),
     ("sqlserver", "SELECT id, amount FROM orders ORDER BY id OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY"),
