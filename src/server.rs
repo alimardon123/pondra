@@ -616,6 +616,8 @@ struct BucketParams {
     #[serde(default)]
     drop: bool, // the coordinator gave up on this shuffle: forget it and delete what it spilled
     part: Option<usize>, // just this partition of it (a hot one shared out: `skew.rs`)
+    #[serde(default)]
+    wait: bool, // a streamed job's take: wait for the step that makes them to put them here (`spmd::bucket`)
 }
 
 /// A shuffle bucket this node keeps for another node (see `spmd.rs`).
@@ -624,7 +626,7 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
         crate::spmd::forget(&app.lake, &p.id);
         return Ok(Body::empty().into_response());
     }
-    let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part)?;
+    let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
     Ok(Body::from_stream(crate::spmd::reply("", buckets, None)).into_response()) // (a piece at a time: a big bucket is on disk)
 }
 
