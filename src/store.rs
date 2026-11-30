@@ -1952,12 +1952,15 @@ impl Ids {
     pub fn refill(&self, block: u64) { *self.0.lock().unwrap() = Some((block, 0)); }
 }
 
+/// How long a statement on a node that just started waits for it to hold what its leader had committed (`Lake::caught_up`).
+const CAUGHT_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A node's leader refusing its calls (401 or 403) while it catches up (`cluster::catch_up`): since its first refusal in a
 /// row, why, and whether its stderr was told.
-pub struct Refused {
-    pub since: crate::clock::Instant,
-    pub why: String,
-    pub said: bool,
+struct Refused {
+    since: crate::clock::Instant,
+    why: String,
+    said: bool,
 }
 
 pub struct Lake {
@@ -1978,7 +1981,7 @@ pub struct Lake {
     cached: Option<Arc<crate::cache::CachedStore>>, // what DataFusion reads the bucket through
     pub ids: Ids, // the row ids this process stamps rows with (a block reserved from the leader)
     pub caught: watch::Sender<bool>, // false while a node that just started catches up with its leader (`caught_up`)
-    pub refused: std::sync::Mutex<Option<Refused>>, // its leader refusing it while it catches up (`cluster::catch_up`)
+    refused: std::sync::Mutex<Option<Refused>>, // its leader refusing it while it catches up (`refused_by_leader`)
     pub to: std::sync::OnceLock<crate::log::To>, // where this process's flushes and sequences' values go: its sequencer, or the leader's
     pub owner_key: std::sync::OnceLock<String>, // the key of the program that started this process's node on the lake (`Auth::owner_key`): what its owner's tasks are signed with (`runs::signed`)
     bases: std::sync::RwLock<BTreeMap<String, (String, Option<Store>)>>, // a branch's bases (ADR-047): id -> place, and its store once read
@@ -2656,6 +2659,26 @@ impl Lake {
         Ok(())
     }
 
+    /// Its leader refused its call while it catches up (`cluster::catch_up`), saying `why`: kept since its first refusal in
+    /// a row, which ends a statement's wait once it has stood that long (`caught_up`), and said on this node's stderr then,
+    /// once. Not at once: a follower that just started is refused a moment, until it reads the nodes' key.
+    pub fn refused_by_leader(&self, why: String) {
+        let mut held = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let r = held.get_or_insert_with(|| Refused { since: crate::clock::now(), why: String::new(), said: false });
+        r.why = why;
+        if !r.said && r.since.elapsed() >= CAUGHT_UP_WAIT {
+            r.said = true;
+            eprintln!("{}", r.why);
+        }
+        drop(held);
+        self.caught.send_modify(|_| {}); // (its statements waiting to catch up hear it now)
+    }
+
+    /// Its leader answered it: no refusal stands (`refused_by_leader`).
+    pub fn heard_from_leader(&self) {
+        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
     /// Wait, 10 s at most, until this node holds what its leader had committed when it started
     /// (`cluster::catch_up`), and refuse (57P03) if it doesn't yet. A node restarted after a
     /// failover would otherwise answer from an older catalog than it did before: its view reads no
@@ -2665,13 +2688,12 @@ impl Lake {
     /// at its first refusal: a follower that just started is refused until the loop that reads the nodes' key has it
     /// (`dial::signed`), and its statements wait for that as before (`cluster::catch_up`).
     pub async fn caught_up(&self) -> Result<()> {
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
         let refused = |stood: std::time::Duration| {
             let held = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             held.as_ref().filter(|r| r.since.elapsed() >= stood).map(|r| r.why.clone())
         };
         if !*self.caught.borrow() {
-            let _ = tokio::time::timeout(WAIT, self.caught.subscribe().wait_for(|c| *c || refused(WAIT).is_some())).await;
+            let _ = tokio::time::timeout(CAUGHT_UP_WAIT, self.caught.subscribe().wait_for(|c| *c || refused(CAUGHT_UP_WAIT).is_some())).await;
         }
         if let Some(why) = refused(std::time::Duration::ZERO).filter(|_| !*self.caught.borrow()) {
             anyhow::bail!("{why}");

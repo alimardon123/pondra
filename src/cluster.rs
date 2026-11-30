@@ -500,7 +500,7 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
                     refused(&lake, &leader, status, r.text().await.unwrap_or_default());
                     return Err(Some(status));
                 }
-                lake.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(); // (it answers us now)
+                lake.heard_from_leader(); // (it answers us now)
                 match r.ok() {
                     true => r.json::<u64>().await.map_err(|_| None),
                     false => Err(Some(r.status)),
@@ -568,15 +568,7 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
 /// run without it, waited, and every statement failed 57P03 (11-30, Google Cloud).
 fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
     let why = format!("the leader at {leader} refused this node ({status}: {}): a node calls its leader with the token its cluster's nodes were started with (PONDRA_ADMIN_TOKEN or --admin-token), or with the nodes' key, which it reads with the lake's master key (PONDRA_SECRET_KEY, the one its nodes have); without the token, or with a wrong token or master key, it can't catch up", words.trim());
-    let mut held = lake.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let r = held.get_or_insert_with(|| crate::store::Refused { since: crate::clock::now(), why: String::new(), said: false });
-    r.why = why;
-    if !r.said && r.since.elapsed() >= Duration::from_secs(10) {
-        r.said = true;
-        eprintln!("{}", r.why); // (not at once: a follower that just started is refused a moment, until it reads the nodes' key)
-    }
-    drop(held);
-    lake.caught.send_modify(|_| {}); // (its statements waiting to catch up hear it now)
+    lake.refused_by_leader(why);
 }
 
 /// Follower or read-only node: follow the leader's commit stream (see `store.rs`). If it breaks,
