@@ -335,9 +335,10 @@ async fn finish(ctx: &SessionContext, plan: &Arc<dyn ExecutionPlan>, cut: Option
         false => vec![crate::spill::chain(parts, schema.clone())],
     };
     let input = Arc::new(StreamingTableExec::try_new(schema, parts, None, [], false, None)?) as Arc<dyn ExecutionPlan>;
-    let Some(cut) = cut else { return Ok(crate::query::collect(input, ctx.task_ctx()).await?) };
+    // (an answer with no rows still has its columns, typed as its plan runs them, as one run here has: `engine::kept`)
+    let Some(cut) = cut else { return Ok(crate::engine::kept(crate::query::collect(input.clone(), ctx.task_ctx()).await?, &input)) };
     let plan = plan.clone().transform_down(|p| Ok(if Arc::ptr_eq(&p, cut) { Transformed::yes(replace_children_if_necessary(p, vec![input.clone()])?) } else { Transformed::no(p) }))?.data;
-    Ok(crate::query::collect(plan, ctx.task_ctx()).await?)
+    Ok(crate::engine::kept(crate::query::collect(plan.clone(), ctx.task_ctx()).await?, &plan))
 }
 
 /// The tables of this lake a query reads that aren't sliced, as this node sees them now.

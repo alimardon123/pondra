@@ -329,6 +329,9 @@ impl App {
                 add(&m.spread, spread as u64);
                 crate::history::rows(handed.unwrap_or_else(|| batches.iter().map(|b| b.num_rows() as u64).sum()));
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
+                // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
+                // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
+                debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
                 let batches = match cap {
                     Some(n) => match crate::answer::cut(batches, n)? {
                         (batches, true) => {
