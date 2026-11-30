@@ -25761,6 +25761,46 @@ def sparksql():
     checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has none of the names"] = \
         isinstance(got["date fields"], dict) and got["date fields"]["F"] == [each + each] and got["date fields"]["spark.sql"] == [each] \
         and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and "quarter" in got["date fields"]["Pondra's SQL"]
+    # (Spark's mask, to_binary, try_to_binary, try_element_at and string_agg_distinct: F's and spark.sql's are the node's
+    # spark_<name>, Spark's answers (PySpark's docstring examples); Pondra's own SQL has no plain mask)
+    def hexes(row):
+        return [None if v is None else bytes(v).hex() for v in row]
+    masks = spark.createDataFrame([("AbCD123-@$#",), ("abcd-EFGH-8765-4321",)], "data string")
+    bins = spark.createDataFrame([("414243", "abc", "malformed", "YWJj")], "hx string, u string, bad string, b64 string")
+    strs = spark.createDataFrame([("b",), ("a",), (None,), ("c",), ("b",)], "strings string")
+    y, yy, d, star = F.lit("Y"), F.lit("y"), F.lit("d"), F.lit("*")
+    got["mask, binary, element"] = tried(lambda: {
+        "mask F": [list(r) for r in masks.select(F.mask("data"), F.mask("data", y), F.mask("data", y, yy), F.mask("data", y, yy, d),
+                                                 F.mask("data", y, yy, d, star)).collect()],
+        "mask sql": [list(r) for r in spark.sql("SELECT mask('AbCD123-@$#') AS a, mask('AbCD123-@$#', 'Y') AS b, "
+                                                "mask('AbCD123-@$#', 'Y', 'y') AS c, mask('AbCD123-@$#', 'Y', 'y', 'd') AS d, "
+                                                "mask('AbCD123-@$#', 'Y', 'y', 'd', '*') AS e").collect()],
+        "to_binary F": [hexes(r) for r in bins.select(F.to_binary("hx"), F.to_binary("u", F.lit("utf-8")), F.try_to_binary("bad"),
+                                                       F.try_to_binary("bad", F.lit("hex")), F.to_binary("b64", F.lit("base64"))).collect()],
+        "to_binary sql": [hexes(r) for r in spark.sql("SELECT to_binary('414243') AS a, to_binary('abc', 'utf-8') AS b, "
+                                                      "try_to_binary('malformed', 'hex') AS c").collect()],
+        "to_binary error": _raises_text(lambda: bins.select(F.to_binary("bad")).collect()),
+        "try_element_at sql": [list(r) for r in spark.sql("SELECT try_element_at(array('a', 'b', 'c'), 1) AS a, try_element_at(array('a', 'b', 'c'), -1) AS b, "
+                                                          "try_element_at(array('a', 'b', 'c'), 4) AS c, try_element_at(map('a', CAST(1.0 AS DOUBLE), 'b', CAST(2.0 AS DOUBLE)), 'a') AS d, "
+                                                          "try_element_at(map('a', CAST(1.0 AS DOUBLE)), 'c') AS e").collect()],
+        "affixes": [list(r) for r in bins.select(F.to_binary("hx").alias("e"), F.to_binary(F.lit("4243")).alias("f"))
+                    .select(F.startswith("e", "f"), F.endswith("e", "f"), F.endswith("f", "e"), F.contains("e", "f"), F.startswith(F.lit("Spark SQL"), F.lit("Spark"))).collect()],
+        "names": masks.select(F.mask("data"), F.mask("data", y)).columns + bins.select(F.to_binary("hx"), F.try_to_binary("u", F.lit("utf-8"))).columns,
+        "distinct": [list(r) for r in strs.agg(F.string_agg_distinct("strings", ", "), F.listagg_distinct("strings")).collect()],
+        "distinct names": strs.agg(F.string_agg_distinct("strings", ", "), F.listagg_distinct("strings")).columns,
+        "Pondra's SQL": _raises_text(lambda: q("SELECT mask('a') AS m")),
+    })
+    mk = got["mask, binary, element"]
+    checks["Spark's mask, to_binary, try_to_binary, string_agg_distinct and listagg_distinct (F and spark.sql), try_element_at (spark.sql), and startswith, endswith and contains of bytes are Spark's (the docstring examples, NULLs and malformed input too); Pondra's SQL has no plain mask"] = \
+        isinstance(mk, dict) and mk["mask F"] == [["XxXXnnn-@$#", "YxYYnnn-@$#", "YyYYnnn-@$#", "YyYYddd-@$#", "YyYYddd****"],
+                                                  ["xxxx-XXXX-nnnn-nnnn", "xxxx-YYYY-nnnn-nnnn", "yyyy-YYYY-nnnn-nnnn", "yyyy-YYYY-dddd-dddd", "yyyy*YYYY*dddd*dddd"]] \
+        and mk["mask sql"] == [["XxXXnnn-@$#", "YxYYnnn-@$#", "YyYYnnn-@$#", "YyYYddd-@$#", "YyYYddd****"]] \
+        and mk["to_binary F"] == [["414243", "616263", None, None, "616263"]] and mk["to_binary sql"] == [["414243", "616263", None]] \
+        and "malformed" in mk["to_binary error"] and "hex" in mk["to_binary error"] \
+        and mk["try_element_at sql"] == [["a", "c", None, 1.0, None]] and mk["affixes"] == [[False, True, False, True, True]] \
+        and mk["names"] == ["mask(data, X, x, n, NULL)", "mask(data, Y, x, n, NULL)", "to_binary(hx)", "try_to_binary(u, utf-8)"] \
+        and mk["distinct"] == [["a, b, c", "abc"]] and mk["distinct names"] == ["string_agg(DISTINCT strings, , )", "listagg(DISTINCT strings, NULL)"] \
+        and "mask" in mk["Pondra's SQL"]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
