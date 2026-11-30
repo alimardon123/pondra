@@ -782,19 +782,22 @@ impl<'a> Runner<'a> {
     async fn plain_as_sent(&mut self, written: &str, at: usize, path: &str) -> Result<()> {
         let s = self.ready(written).await?;
         let job = self.job.as_ref().map(|j| if path.is_empty() { j.clone() } else { format!("{j}:{path}") });
+        let ready = crate::codes::Places::of(&s, written);
         let (s, sent) = match crate::vars::change(&s) {
             Some(crate::vars::Change::Declare { name, parameter, .. }) if self.nested > 0 => {
                 ensure!(!parameter || (self.whole && self.nested == 1), "DECLARE PARAMETER ${name}: a script's parameters are declared at its top, not in a block or a loop");
                 self.keep(&name);
-                (s, false)
+                (s, crate::codes::Places::Lost)
             }
-            Some(_) => (s, false), // (`DECLARE $day …`, `$day = …`: worked out by `one`)
+            Some(_) => (s, crate::codes::Places::Lost), // (`DECLARE $day …`, `$day = …`: worked out by `one`)
             None => crate::routines::prepare_sent(&self.app.lake, &s, &HashMap::new(), self.views, &self.who.scope).await?,
         };
-        // (a place in its plan is one in the script's text where nothing changed it from the text as written there: E1)
-        let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await.map_err(|e| match sent && s == written {
-            true => crate::codes::lifted(e, written, self.text, at),
-            false => e,
+        // (a place in its plan is one in the script's text where nothing changed it from the text as written there, or
+        // only its tree did and the text there names what the error does: E1)
+        let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await.map_err(|e| match ready.and(sent) {
+            crate::codes::Places::Sent => crate::codes::lifted(e, written, self.text, at),
+            crate::codes::Places::Tree => crate::codes::lifted_checked(e, written, self.text, at),
+            crate::codes::Places::Lost => e,
         });
         self.last = ran?.whole().await?;
         Ok(())
