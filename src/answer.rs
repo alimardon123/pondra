@@ -287,6 +287,10 @@ pub fn format_of(id: FormatId) -> &'static Format { FORMATS.get(usize::from(id.0
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub said: Option<Value>,
+    /// What its statement said after its first row was handed to the door (`routines::heard`), in order. Those said
+    /// before go with the answer's start (Postgres's notices before its rows, HTTP's and Flight's headers); a door writes
+    /// these after the rows where it can (Postgres's door, as NoticeResponses before its tag).
+    pub notices: Vec<Notice>,
 }
 
 /// An answer taken whole.
@@ -336,7 +340,33 @@ impl Answer {
             }
         }))
     }
+
+    /// Its rows, as a door that writes rows itself takes them (Postgres): each `Rows` part's batch as it comes, until its
+    /// `End`. An error, or a stream that stops before its `End`, ends them with an error, as `encoded` does.
+    pub fn batches(self) -> futures::stream::BoxStream<'static, Result<RecordBatch>> { self.batches_then(Ended::default()) }
+
+    /// `batches`, and its `End`'s status put in `ended` once the rows are done: what its statement said after them, which
+    /// the door writes then (`Status::notices`).
+    pub fn batches_then(self, ended: Ended) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
+        use futures::StreamExt;
+        Box::pin(futures::stream::unfold(Some((self.parts, ended)), |state| async move {
+            let (mut parts, ended) = state?;
+            match parts.next().await {
+                Some(Ok(Part::Rows(b))) => Some((Ok(b), Some((parts, ended)))),
+                Some(Ok(Part::End(status))) => {
+                    *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+                    None
+                }
+                Some(Ok(Part::Encoded(..))) => Some((Err(anyhow::anyhow!("bytes in an answer asked for as rows")), None)),
+                Some(Err(e)) => Some((Err(e), None)),
+                None => Some((Err(stopped()), None)),
+            }
+        }))
+    }
 }
+
+/// Where `Answer::batches_then` puts its answer's `End` status.
+pub type Ended = Arc<std::sync::Mutex<Option<Status>>>;
 
 /// An answer that stopped before its end.
 fn stopped() -> anyhow::Error { anyhow::anyhow!("the answer stopped before its end") }
@@ -349,7 +379,7 @@ impl Whole {
     }
 
     /// `Answer::done`, whole.
-    pub fn done(said: Value) -> Whole { Whole { schema: Arc::new(Schema::empty()), rows: vec![], status: Status { said: Some(said) } } }
+    pub fn done(said: Value) -> Whole { Whole { schema: Arc::new(Schema::empty()), rows: vec![], status: Status { said: Some(said), ..Default::default() } } }
 
     /// Does it answer with rows, as a query does? Not when it says what a statement did (`Status::said`).
     pub fn is_rows(&self) -> bool { self.status.said.is_none() }
