@@ -58,7 +58,7 @@ impl TableFunctionImpl for Listing {
             [Expr::Literal(ScalarValue::Utf8(Some(p)) | ScalarValue::Utf8View(Some(p)), _)] => under_files(p).map_err(refusal)?,
             _ => return plan_err!("files('<prefix>')"),
         };
-        Ok(Arc::new(Files { lake: crate::engine::lake_of(&self.0)?, prefix, schema: files_schema() }))
+        Ok(Arc::new(Files { lake: crate::store::Lake::of(&self.0)?, prefix, schema: files_schema() }))
     }
 }
 
@@ -138,7 +138,7 @@ impl AsyncScalarUDFImpl for FileRead {
             None => return exec_err!("file_read(path)"),
         };
         let paths = paths.as_string::<i32>();
-        let lake = &crate::engine::lake_of(&self.lake)?;
+        let lake = &crate::store::Lake::of(&self.lake)?;
         let read = |i: usize| async move {
             if !paths.is_valid(i) {
                 return anyhow::Ok(None);

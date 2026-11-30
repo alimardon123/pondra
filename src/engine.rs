@@ -190,13 +190,6 @@ impl Functions {
     }
 }
 
-/// The lake a lake tier's function holds (`Tier::Lake`), while it is open: the session it keeps is gone with it, so only a
-/// statement's copy that outlived its lake is refused.
-#[cfg(feature = "lake")]
-pub fn lake_of(lake: &std::sync::Weak<crate::store::Lake>) -> Result<Arc<crate::store::Lake>> {
-    lake.upgrade().ok_or_else(|| datafusion::error::DataFusionError::Execution("the lake this session queried is closed".into()))
-}
-
 impl Tier {
     /// As the docs and `pondra.functions` name it.
     pub fn name(&self) -> &'static str {

@@ -1899,7 +1899,7 @@ struct Listing(std::sync::Weak<Lake>); // (in the session the lake keeps: `engin
 
 impl datafusion::catalog::TableFunctionImpl for Listing {
     fn call(&self, _: &[datafusion::prelude::Expr]) -> datafusion::error::Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        Ok(Arc::new(Secrets(crate::engine::lake_of(&self.0)?)))
+        Ok(Arc::new(Secrets(crate::store::Lake::of(&self.0)?)))
     }
 }
 

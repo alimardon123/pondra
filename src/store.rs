@@ -2784,6 +2784,12 @@ impl Lake {
     /// This lake as an `Arc` (for query plans that outlive the call that made them).
     pub fn arc(&self) -> Arc<Lake> { self.me.upgrade().expect("a lake outlives its queries") }
 
+    /// The lake a function of the session it keeps holds (`engine::Tier::Lake`), while it is open: that session is gone with
+    /// the lake, so only a statement's copy that outlived its lake is refused.
+    pub fn of(lake: &std::sync::Weak<Lake>) -> datafusion::error::Result<Arc<Lake>> {
+        lake.upgrade().ok_or_else(|| datafusion::error::DataFusionError::Execution("the lake this session queried is closed".into()))
+    }
+
     /// Full URL of an object, for DataFusion.
     pub fn full(&self, path: &str) -> String {
         if path.contains("://") {
