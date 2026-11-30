@@ -19,7 +19,6 @@ use serde::Deserialize;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use crate::statement::Rendered;
 
 pub fn router(app: App) -> Router {
     let leader_only = Router::new()
@@ -1160,8 +1159,8 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     let sessions = crate::temp::sessions(&app.lake); // (the node's: whether the session holds anything here, `held_session`)
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let mut r = match said.reply {
-        Ok(crate::statement::Reply::Rendered(r)) => respond(r, format.as_deref(), &node),
-        Ok(crate::statement::Reply::Done(v)) => Json(v).into_response(),
+        Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
+        Ok(r) => respond(r, format.as_deref(), &node),
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, said.session.as_deref(), sessions.as_deref());
@@ -1216,11 +1215,13 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
 
 /// An answer as the HTTP door sends it, in `format`'s content type: its bytes, or its pieces (`pieces`), or no body for
 /// `Sent` (its answer went to the door in pieces as its plan made them, `query::collect_or_send`, and the door has it).
-fn respond(r: Rendered, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+    use crate::answer::Settled;
     let body = match r {
-        Rendered::Whole(bytes) => Body::from(bytes),
-        Rendered::Pieces(h) => pieces(h, node),
-        Rendered::Sent => return StatusCode::NO_CONTENT.into_response(),
+        Settled::Whole(bytes) => Body::from(bytes),
+        Settled::Pieces(h) => pieces(h, node),
+        Settled::Said(v) => return Json(v).into_response(),
+        Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
     };
     ([("content-type", crate::answer::content_type(format))], body).into_response()
 }

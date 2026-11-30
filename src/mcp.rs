@@ -49,13 +49,16 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
                 let _ = at.with(&crate::temp::id(&who.name, &raw), false, |_| Ok(())); // (held from now: idle ends it, `reap`)
             }
             minted = Some(raw);
+            // (then what the lake's owners wrote of it, `COMMENT ON DATABASE`: the domain an agent is about to read, A2)
+            let mut instructions = INSTRUCTIONS.to_string();
+            if let Some(about) = crate::objects::own_comment(&app.lake).await.ok().flatten() {
+                instructions.push_str(&format!("\n\nAbout this database, from its owners: {about}"));
+            }
             json!({
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "pondra", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Pondra is a streaming lakehouse: tables that take appends, upserts and deletes and \
-                    are queryable within milliseconds, in SQL: PostgreSQL's, with DuckDB's forms and Pondra's own. \
-                    Start with list_tables."})
+                "instructions": instructions})
         }
         "ping" => json!({}),
         "tools/list" => {
@@ -119,6 +122,10 @@ fn gone(id: &Value) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001,
         "message": "Mcp-Session-Id: no such session (it ended, went idle, or was never made here): send initialize again"}}))).into_response()
 }
+
+/// What `initialize` tells every agent first (`instructions`), before the database's own comment.
+const INSTRUCTIONS: &str = "Pondra is a streaming lakehouse: tables that take appends, upserts and deletes and \
+    are queryable within milliseconds, in SQL: PostgreSQL's, with DuckDB's forms and Pondra's own. Start with list_tables.";
 
 fn tools() -> Value {
     let args = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
@@ -279,12 +286,15 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    let (out, heard) = crate::routines::with_notices(crate::auth::reading(crate::statement::run(app, req, how, who, &McpWire))).await; // (nothing it runs moves a sequence: a view's nextval neither)
+    // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
+    // what it printed is known)
+    let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
+    let (out, heard) = crate::routines::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
     let with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
-    match out? {
-        crate::statement::Answer::Own(batches) | crate::statement::Answer::Rows(batches) => crate::answer::agent_answer(&batches, &|b| crate::pages::keep(&app.lake, b), &with),
-        crate::statement::Answer::Done(v) => Ok(done(v, with).to_string()),
-        _ => anyhow::bail!("an answer no tool asks for"), // (MCP keeps no answer and streams none)
+    let whole = out?;
+    match whole.status.said {
+        Some(v) => Ok(done(v, with).to_string()),
+        None => crate::answer::agent_answer(&whole.rows, &|b| crate::pages::keep(&app.lake, b), &with),
     }
 }
 
@@ -313,16 +323,6 @@ fn done(mut v: Value, with: Vec<(&str, Value)>) -> Value {
     v
 }
 
-/// MCP's wire: a query's rows, written as an agent reads them once what it printed is known (`query`), and kept nowhere
-/// (`kept_as` None: no results cache for a tool's answer).
-struct McpWire;
-
-impl crate::statement::Wire for McpWire {
-    type Own = Vec<RecordBatch>;
-    fn kept_as(&self) -> Option<std::borrow::Cow<'_, str>> { None }
-    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, Vec<RecordBatch>)> { Ok((None, rows)) }
-}
-
 /// The write tool's SQL, run as POST /sql runs it (`run`): one statement or several, a
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
@@ -342,7 +342,7 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    crate::statement::run(app, req, how, who, &crate::statement::Rows).await?.whole()
+    crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await
 }
 
 /// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`). Its `CALL` is the tool's own

@@ -443,6 +443,20 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.mask(col, upper, lower, digit, other)` | each capital letter as `upper` (`X` without one), each small one as `lower` (`x`), each digit as `digit` (`n`) and each other character as `other` (kept without one, or where it is NULL) |
 | `F.to_binary(col, fmt)`, `F.try_to_binary(col, fmt)` | the bytes of the text read as `fmt`: `hex` (without one), `utf-8` or `base64`; text that isn't that raises, or is NULL from `try_to_binary` |
 | `F.element_at(col, at)`, `F.try_element_at(col, at)` | an array's element at a place counted from 1 (from the end below 0), or a map's value at a key; NULL where there is none. `element_at` takes a string as the key, `try_element_at` as a column's name, as PySpark does |
+| `F.explode(col)`, `F.explode_outer(col)` | one row per element, the element as `col`; a NULL or empty array drops its row (`explode_outer` keeps it, with NULL). A map is refused: write `map_keys` and `map_values` in `spark.sql` |
+| `F.posexplode(col)`, `F.posexplode_outer(col)` | as explode, with the 0-based position as `pos`. It is two columns, so it goes in a `select` as one of its arguments (`select("*", F.posexplode("a"))`), and `.alias("p", "v")` names both |
+| `F.sequence(start, stop, step)` | the integers from `start` to `stop`, both included, by `step`; without one, by 1, or by -1 when `start` is above `stop` |
+| `F.array_insert(arr, pos, value)` | the value inserted at a 1-based `pos`; a negative `pos` counts from the end (-1 is after the last element); past the end it pads with NULLs |
+| `F.transform(col, f)`, `F.filter(col, f)` | each element through `f`, or the elements `f` is true for (a NULL answer drops one); `f` takes the element, or the element and its 0-based index. NULL for a NULL array |
+| `F.exists(col, f)`, `F.forall(col, f)` | whether `f` is true for an element, or for every one; three-valued as PySpark's, so NULL where a NULL element leaves the answer open |
+| `F.zip_with(a, b, f)` | `f` of the elements at each position, the shorter array's missing ones NULL; NULL where either array is |
+| `F.arrays_zip(*cols)` | the elements at each position as structs named by their columns (a column's name, else its place); the shorter array is padded with NULLs; NULL where any is |
+| `F.map_entries(map)` | the map as an array of `{key, value}` structs. It, `F.map_keys` and `F.map_concat` are refused while a `spark.conf.set` of `spark.sql.mapKeyDedupPolicy` to `LAST_WIN` stands refused (until it is set back), since the node raises on a duplicate key |
+| `F.transform_keys(map, f)`, `F.transform_values(map, f)`, `F.map_filter(map, f)` | `f(key, value)` gives each new key, or each new value, or whether an entry stays; the others are kept |
+| `F.map_zip_with(m1, m2, f)` | `f(key, v1, v2)` for each key of either map: the first map's keys in order, then the second's new ones; a value a map lacks is NULL |
+| `F.map_concat(m1, m2, …)` | the entries of the maps in one map. A key in two of them is an error, as Spark's default is; the `LAST_WIN` policy isn't here |
+| `F.aggregate`, `F.reduce` | refused by name: the node has no fold, so an accumulator can't run over the elements. Write the fold in `spark.sql` |
+| `F.to_unix_timestamp(col)` | the epoch seconds of a timestamp, or of text in `yyyy-MM-dd HH:mm:ss` (other text raises, as in Spark's ANSI mode), read in UTC (raises for a session zone other than UTC); a `format` is refused |
 
 ```python
 o = spark.table("orders")
@@ -753,12 +767,12 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
 - What isn't covered raises `NotImplementedError` naming the way round: RDDs (use DataFrame methods
   or `spark.sql`), `pivot` (write a `CASE WHEN`), `readStream` (a materialized view),
   `DeltaTable.forPath` (a Pondra table goes by name). So do global temporary views, `Observation`,
-  `Column.outer` (a correlated subquery), `udtf` and `spark.udtf`, the lambda functions (`exists`, `filter`), `rand(seed)`
+  `Column.outer` (a correlated subquery), `udtf` and `spark.udtf`, `aggregate` and `reduce` (the node has no fold), `rand(seed)`
   and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `months_between` and
-  `percentile_approx` (their answers differ), `map_entries`, `try_to_number` with a format, `arrays_zip` (the node
-  names its struct fields 1, 2, …, not by their columns), `to_json` of a `parse_json` (the text is kept as written),
+  `percentile_approx` (their answers differ), `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
-  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), `json_tuple` (one column for each field),
+  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), `json_tuple` and `inline`/`inline_outer` (one column for each field), `regexp_extract_all` (the node has no all-matches regex),
+  `select` of `struct.*` (a struct's fields as columns), `explode` of a map (two columns),
   `decode` (the node's cast of bytes to text stops at a byte that isn't UTF-8), and a `select` of two columns of one name.
 - The epoch functions (`from_unixtime`, `unix_timestamp`, `unix_seconds`, `unix_millis`, `unix_micros`) raise while the
   session time zone (`spark.conf.set("spark.sql.session.timeZone", …)`) is another zone than UTC: a timestamp here is UTC.

@@ -153,6 +153,10 @@ class Column:
         o = o if isinstance(o, Column) else _lit(o)
         return Column(f"spark_divide({self.sql}, {o.sql})", f"({self._name} / {o._name})")
 
+    def __pow__(self, o):  # (PySpark's `**`: the node's power, as F.pow)
+        o = o if isinstance(o, Column) else _lit(o)
+        return Column(f"power({self.sql}, {o.sql})", f"POWER({self._name}, {o._name})")
+
     def __rtruediv__(self, o):
         o = o if isinstance(o, Column) else _lit(o)
         return Column(f"spark_divide({o.sql}, {self.sql})", f"({o._name} / {self._name})")
@@ -303,6 +307,8 @@ def _bind_col(c, names):
     ordered = getattr(c, "_ordered", None)
     if ordered is not None:
         out._ordered = lambda order: _bind_text(ordered(order), names)
+    if getattr(c, "_explode_of", None) is not None:  # (a generator's source, which select checks for a map)
+        out._explode_of = _bind_text(c._explode_of, names, label=True)
     return out
 
 
@@ -479,6 +485,7 @@ class SparkSession:
         self.catalog = _Catalog(self)
         self.version = "4.0.0 (pondra)"
         self._conf = {}
+        self._refused_conf = set()  # (the keys whose settings were asked for and refused: see functions._dedup_asked)
 
     @property
     def conf(self):
@@ -495,6 +502,9 @@ class SparkSession:
         `substring`…), through the node's `spark_sql('…')`; DataFrames by keyword as `{name}`,
         `args` as `:name` or `$name` parameters. Other statements run now, as PySpark's do, in
         Pondra's SQL."""
+        if re.search(r"(?i)\bmap\s*\(\s*\)", query):  # (the node's map takes at least one key and value)
+            raise NotImplementedError("map(): a map with no entries isn't on the node, which takes at least one key and value; "
+                                      "leave the empty map out, or make it from a column that has none")
         names = {k: (v._f if isinstance(v, DataFrame) else v) for k, v in kwargs.items()}
         params = dict(args or {})
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
@@ -746,8 +756,10 @@ class _Conf:
     def set(self, key, value):
         value = ("true" if value else "false") if isinstance(value, bool) else str(value)
         if key in _CONF_ANSWERS and value.lower() not in _CONF_ANSWERS[key]:
+            self._spark._refused_conf.add(key)
             raise NotImplementedError(f"spark.conf.set({key}, {value}): the node's answers don't follow this setting, so it is refused; "
                                       "write the answer in spark.sql, or leave the setting as it is")
+        self._spark._refused_conf.discard(key)  # (set back to a value the node follows)
         self._spark._conf[key] = value
 
     def get(self, key, default=None):
@@ -760,6 +772,7 @@ class _Conf:
         raise KeyError(f"spark.conf: {key} is not set")
 
     def unset(self, key):
+        self._spark._refused_conf.discard(key)
         self._spark._conf.pop(key, None)
 
 
@@ -1135,9 +1148,31 @@ class DataFrame:
     def printSchema(self):
         print("root\n" + "\n".join(f" |-- {f.name}: {f.type} (nullable = {str(f.nullable).lower()})" for f in self._f.schema))
 
+    def _refuse_maps(self, cs):
+        """Refused by the frame's type of the source column (a name the schema doesn't have is left to the node): explode /
+        posexplode of a map is two columns (key, value) that one column of a select can't be, and `struct.*` (the
+        struct's fields as columns) isn't expanded here."""
+        srcs = [c._explode_of.lower() for c in cs if getattr(c, "_explode_of", None)]
+        stars = [c.sql[1:-3].lower() for c in cs if c.sql.startswith('"') and c.sql.endswith('.*"')]
+        if not srcs and not stars:
+            return
+        try:
+            types = {f.name.lower(): str(f.type).lower() for f in self.schema}
+        except Exception:
+            return
+        for s in srcs:
+            if "map" in types.get(s, ""):
+                raise NotImplementedError(f"explode of a map ({s}): a map is two columns, key and value, and a select's column is one; "
+                                          "write map_keys and map_values in spark.sql, or LATERAL VIEW explode")
+        for s in stars:
+            if types.get(s, "").startswith("struct"):
+                raise NotImplementedError(f"select({s}.*): the struct's fields as columns aren't expanded here; select each field "
+                                          f"({s}.field), or write the select in spark.sql")
+
     # columns
     def select(self, *cols):
         cs = self._bound(_cols(cols))
+        self._refuse_maps(cs)
         _distinct(cs, self._names())
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
