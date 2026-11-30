@@ -1952,6 +1952,14 @@ impl Ids {
     pub fn refill(&self, block: u64) { *self.0.lock().unwrap() = Some((block, 0)); }
 }
 
+/// A node's leader refusing its calls (401 or 403) while it catches up (`cluster::catch_up`): since its first refusal in a
+/// row, why, and whether its stderr was told.
+pub struct Refused {
+    pub since: crate::clock::Instant,
+    pub why: String,
+    pub said: bool,
+}
+
 pub struct Lake {
     pub url: String, // absolute local dir or "s3://bucket/prefix" (gs://, az://, abfss:// too; memory://id in this process)
     pub store: Store,
@@ -1970,7 +1978,7 @@ pub struct Lake {
     cached: Option<Arc<crate::cache::CachedStore>>, // what DataFusion reads the bucket through
     pub ids: Ids, // the row ids this process stamps rows with (a block reserved from the leader)
     pub caught: watch::Sender<bool>, // false while a node that just started catches up with its leader (`caught_up`)
-    pub refused: std::sync::Mutex<Option<String>>, // why its leader refuses it while it catches up (`cluster::catch_up`): waiting won't help
+    pub refused: std::sync::Mutex<Option<Refused>>, // its leader refusing it while it catches up (`cluster::catch_up`)
     pub to: std::sync::OnceLock<crate::log::To>, // where this process's flushes and sequences' values go: its sequencer, or the leader's
     pub owner_key: std::sync::OnceLock<String>, // the key of the program that started this process's node on the lake (`Auth::owner_key`): what its owner's tasks are signed with (`runs::signed`)
     bases: std::sync::RwLock<BTreeMap<String, (String, Option<Store>)>>, // a branch's bases (ADR-047): id -> place, and its store once read
@@ -2652,14 +2660,20 @@ impl Lake {
     /// (`cluster::catch_up`), and refuse (57P03) if it doesn't yet. A node restarted after a
     /// failover would otherwise answer from an older catalog than it did before: its view reads no
     /// WAL, and the new leader flushes what it took over a moment after it leads (a table just
-    /// made was "not found"). A node its leader refuses (a `pondra sql` without the cluster's token) is told why at once:
-    /// waiting wouldn't help (`cluster::catch_up`).
+    /// made was "not found"). A node its leader refuses (a `pondra sql` without the cluster's token) is told why, not that
+    /// it is still catching up: after the same wait, or at once when the leader has refused it for that long already. Not
+    /// at its first refusal: a follower that just started is refused until the loop that reads the nodes' key has it
+    /// (`dial::signed`), and its statements wait for that as before (`cluster::catch_up`).
     pub async fn caught_up(&self) -> Result<()> {
-        let refused = || self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        let refused = |stood: std::time::Duration| {
+            let held = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.as_ref().filter(|r| r.since.elapsed() >= stood).map(|r| r.why.clone())
+        };
         if !*self.caught.borrow() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), self.caught.subscribe().wait_for(|c| *c || refused().is_some())).await;
+            let _ = tokio::time::timeout(WAIT, self.caught.subscribe().wait_for(|c| *c || refused(WAIT).is_some())).await;
         }
-        if let Some(why) = refused().filter(|_| !*self.caught.borrow()) {
+        if let Some(why) = refused(std::time::Duration::ZERO).filter(|_| !*self.caught.borrow()) {
             anyhow::bail!("{why}");
         }
         anyhow::ensure!(*self.caught.borrow(), "{CATCHING_UP}");

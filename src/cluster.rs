@@ -562,16 +562,19 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
     });
 }
 
-/// The leader refuses this node's calls (`catch_up`): its statements are told why at once, not "still catching up" after
-/// a wait (`Lake::caught_up`), which no wait would cure. Said once on this node's stderr too. A `pondra sql` on a cluster
-/// whose nodes were started with a token, run without it, waited, and every statement failed 57P03 (11-30, Google Cloud).
+/// The leader refuses this node's calls (`catch_up`): its statements are told why, not "still catching up"
+/// (`Lake::caught_up`), and once it has refused for a statement's wait, at once. Kept from its first refusal on, and said
+/// on this node's stderr once it has stood that long. A `pondra sql` on a cluster whose nodes were started with a token,
+/// run without it, waited, and every statement failed 57P03 (11-30, Google Cloud).
 fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
-    let why = format!("the leader at {leader} refused this node ({status}: {}): a node of a cluster started with a token needs that token too (PONDRA_ADMIN_TOKEN or --admin-token, the one its nodes have); without it, or with a wrong token, it can't catch up", words.trim());
+    let why = format!("the leader at {leader} refused this node ({status}: {}): a node calls its leader with the token its cluster's nodes were started with (PONDRA_ADMIN_TOKEN or --admin-token), or with the nodes' key, which it reads with the lake's master key (PONDRA_SECRET_KEY, the one its nodes have); without the token, or with a wrong token or master key, it can't catch up", words.trim());
     let mut held = lake.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.is_none() {
-        eprintln!("{why}");
+    let r = held.get_or_insert_with(|| crate::store::Refused { since: crate::clock::now(), why: String::new(), said: false });
+    r.why = why;
+    if !r.said && r.since.elapsed() >= Duration::from_secs(10) {
+        r.said = true;
+        eprintln!("{}", r.why); // (not at once: a follower that just started is refused a moment, until it reads the nodes' key)
     }
-    *held = Some(why);
     drop(held);
     lake.caught.send_modify(|_| {}); // (its statements waiting to catch up hear it now)
 }
