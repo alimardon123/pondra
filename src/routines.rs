@@ -468,12 +468,12 @@ pub async fn listed(lake: &Lake) -> Result<Arc<HashMap<String, Routine>>> {
 /// request's own `views` (a client's frames, by name) by theirs. Text that needs none of it is
 /// left as it is (and so is text sqlparser can't read).
 pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<String> {
-    Ok(prepared(lake, sql, params, views, scope).await?.0)
+    Ok(prepare_sent(lake, sql, params, views, scope).await?.0)
 }
 
 /// `prepare`'s text, and whether it is `sql` as it came: nothing was bound, no path or `current_*` changed it, and the
 /// front left it as written (`front::Expanded::sent`), so a place in its plan is a place in `sql` (E1).
-pub(crate) async fn prepared(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, bool)> {
+pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, bool)> {
     let sql = input;
     let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
     let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)

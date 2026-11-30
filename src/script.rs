@@ -789,7 +789,7 @@ impl<'a> Runner<'a> {
                 (s, false)
             }
             Some(_) => (s, false), // (`DECLARE $day …`, `$day = …`: worked out by `one`)
-            None => crate::routines::prepared(&self.app.lake, &s, &HashMap::new(), self.views, &self.who.scope).await?,
+            None => crate::routines::prepare_sent(&self.app.lake, &s, &HashMap::new(), self.views, &self.who.scope).await?,
         };
         // (a place in its plan is one in the script's text where nothing changed it from the text as written there: E1)
         let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await.map_err(|e| match sent && s == written {
