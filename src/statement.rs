@@ -406,8 +406,9 @@ fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arr
 /// answer to the door.
 async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
     let batches = {
-        // (an answer in a format that streams may be sent to the door from its plan: `query::collect_or_send`)
-        let _armed = takes.pieces(&front.text).map(crate::query::arm);
+        // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
+        // EXPLAIN's is collected)
+        let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);
         crate::app::answering(async {
             match files {
                 true => app.query_as(&crate::sys::planned(&front.text)?, Some("0"), true, scope).await, // (a file here: this node only)
@@ -626,7 +627,7 @@ mod tests {
     #[tokio::test]
     async fn a_caller_inside_the_node_keeps_no_answer() {
         let rows = crate::answer::Takes::Rows;
-        assert!(rows.kept_as().is_none() && rows.pieces("SELECT 1").is_none() && !rows.takes_point_json());
+        assert!(rows.kept_as().is_none() && rows.pieces().is_none() && !rows.takes_point_json());
         let said = serde_json::json!({"command": "INSERT 0 1"});
         let done = super::whole(Some(crate::answer::Answer::done(said.clone()))).await.unwrap();
         assert_eq!(done.status.said, Some(said));

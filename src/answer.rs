@@ -438,10 +438,10 @@ impl Takes<'_> {
     pub fn takes_point_json(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. }) }
 
     /// The format a query's answer may go to its door in, in pieces as its plan makes them (`query::arm`): one that
-    /// streams, for a query that isn't an EXPLAIN. None: collected.
-    pub fn pieces(&self, query: &str) -> Option<Option<&str>> {
+    /// streams. None: collected. (An EXPLAIN is collected whatever its door takes: `statement::run_once` asks.)
+    pub fn pieces(&self) -> Option<Option<&str>> {
         match self {
-            Takes::Format { format, .. } if streams(*format) && !crate::explain::asked(query) => Some(*format),
+            Takes::Format { format, .. } if streams(*format) => Some(*format),
             _ => None,
         }
     }
