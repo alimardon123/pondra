@@ -73,6 +73,29 @@ ORDER BY n.item;`} />
 +------+------+--------------+
 ```
 
+A keyed table is read as it was too. Its merges keep each key's newest row in its files, and put the
+versions they replace in history files of its own, which `AT` and `RESTORE` read:
+
+```python
+db.sql("CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR)")
+db.sql("INSERT INTO users VALUES (1, 'Ann')")
+v = db.sql("SELECT max(_version) AS v FROM users").rows()[0]["v"]
+db.sql("UPDATE users SET name = 'Annie' WHERE id = 1")
+print(db.sql(f"SELECT id, name FROM users AT (VERSION => {v})").rows())
+```
+
+```text
+[{'id': 1, 'name': 'Ann'}]
+```
+
+<Aside type="caution">
+A keyed table that another engine reads (published as Delta or Iceberg, or in a share) keeps only each
+key's newest row, so `AT` refuses it. It also refuses a keyed table with a `ttl`, for now, and a history
+view, which keeps every version already. `AT` reads only this lake's own tables: another lake's are read by a
+node of that lake. With [`PONDRA_KEYED_PAST`](/pondra/reference/environment/) set to `0`, no keyed table
+keeps its past.
+</Aside>
+
 ## Put back what a change did
 
 `RESTORE TABLE t TO VERSION AS OF n` (or `TO TIMESTAMP AS OF '…'`) makes a table's rows what they were
@@ -173,26 +196,10 @@ or change it later. The units are `seconds`, `minutes`, `hours` or `days`, as in
 - A changed row's old version stays in a file until a purge rewrites it, which happens once a hundred
   thousand changed rows wait, or a tenth of the table (see [`PONDRA_PURGE_ROWS`](/pondra/reference/environment/)).
   Its old versions stay for the retention, so `AT` can still read them.
+- A keyed table's replaced versions go to its history files when its rows are merged, and stay there
+  for the retention too.
 - A read that asks for a moment before the kept past is refused, and the error says from which version
   the past is whole.
-
-<Aside type="caution">
-`AT` reads append tables only. A keyed table keeps only each key's newest row, so there is no earlier
-version to read: `AT` refuses it, and so does a history view, which keeps every version already. `AT`
-reads only this lake's own tables. Another lake's are read by a node of that lake.
-</Aside>
-
-```python
-db.sql("CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR)")
-try:
-    db.sql("SELECT * FROM users AT (VERSION => 1)").rows()  # (a SELECT runs when its rows are asked for)
-except RuntimeError as e:
-    print(e)
-```
-
-```text
-500: users AT (…): a keyed table keeps only each key's newest version, so only append tables are read as they were
-```
 
 ## See also
 
