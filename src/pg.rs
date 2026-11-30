@@ -717,44 +717,15 @@ impl Backend {
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
         let who = self.signed().await?;
-        let (hand, handed) = tokio::sync::oneshot::channel();
-        let pieces = crate::query::Pieces::new(hand);
-        let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
-        let (ear, its) = (crate::routines::Ear::default(), pieces.clone());
-        let run = ear.scope(async move {
-            let session = me.named();
-            // (boxed where it is made: a statement's future is big, and the scopes around it would each move it)
-            let caught = Box::pin(crate::temp::SESSION.scope(session, crate::auth::WHO.scope(who, me.caught(&u, &q, &f))));
-            match streams {
-                true => crate::query::PIECES.scope(its, caught).await,
-                false => caught.await, // (no hand: its answer is collected)
-            }
-        });
-        let node = &self.app.lake.node;
-        let mut go = Box::pin(crate::panics::work(node, true, run)); // (stoppable for memory: `oom.rs`)
-        let (ended, said) = tokio::select! {
-            biased;
-            done = &mut go => match handed.try_recv() {
-                Ok(answer) => {
-                    // (handed as the statement ended: its End waits aside for room in the answer's two parts, which the
-                    // client reads only once this returns; all it said comes before its rows)
-                    let how = statement_end(done);
-                    node.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await });
-                    (Err(answer), ear.take())
-                }
-                Err(_) => (Ok(done), ear.take()),
-            },
-            Ok(answer) = &mut handed => {
-                // Its rows go to the client as its plan makes them; the rest of the statement (its transaction's state, its
-                // audit line) runs aside, in its scopes, and the answer's End waits for it (`query::Pieces::end`). What it
-                // says from now on goes with that End, which the door writes after the rows (`rows_out`).
-                let (said, late) = (ear.take(), ear.clone());
-                node.tasks.aside(crate::auth::caller(), async move {
-                    let how = statement_end(go.await);
-                    pieces.end(how, late.take()).await
-                });
-                (Err(answer), said)
-            }
+        // (boxed where it is made: a statement's future is big, and the scopes around it would each move it)
+        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), crate::auth::WHO.scope(who, async move { me.caught(&u, &q, &f).await })));
+        let node = self.app.lake.node.clone();
+        // (stoppable for memory, `oom.rs`, until its answer is handed over; then its rest is, aside: `query::told`)
+        let told = crate::panics::work(&self.app.lake.node, true, async move { crate::query::told(&node, statement, streams, statement_end).await });
+        let (ended, said) = match told.await {
+            Ok((crate::query::Told::Done(done), said)) => (Ok(Ok(done)), said),
+            Ok((crate::query::Told::Handed(answer), said)) => (Err(answer), said),
+            Err(panicked) => (Ok(Err(panicked)), vec![]),
         };
         for n in said {
             // (each with its own severity and code: a WARNING is a WARNING, a cut answer's among them, `answer::cut_said`)

@@ -528,47 +528,20 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
         Some(other) => return Said { reply: Err(crate::codes::coded("22023", format!("catalog={other}: the catalog a request may ask for is postgres (Postgres's, as the Postgres port answers it)"))), heard: vec![], session: None },
     };
     let vars = crate::auth::lent_vars(&app.lake, crate::auth::Credential::of_headers(&headers).token()); // (Python code a run lent a connection to: the run's variables)
-    let (hand, handed) = tokio::sync::oneshot::channel(); // (the door's end of an answer in pieces: `query::Pieces`)
-    let pieces = crate::query::Pieces::new(hand);
-    let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
-    let statement = crate::query::PIECES.scope(pieces.clone(), sql_as(app, p, role, by, headers, body));
-    // (the answer's memory is counted here until its body is sent: `query::collect`, `answer`)
-    let go = crate::query::HELD.scope(Default::default(), scoped(named, vars.clone(), crate::ext::scope(files, crate::pg_catalog::speaking(postgres, Box::pin(statement)))));
+    // (the answer's memory is counted here until its body is sent: `query::collect`, `answer`; the statement boxed where
+    // it is made: its future is big, and each scope it went into would move it, on the stack: CALL 16 deep overflowed it)
+    let go = crate::query::HELD.scope(Default::default(), scoped(named, vars.clone(), crate::ext::scope(files, crate::pg_catalog::speaking(postgres, Box::pin(sql_as(app, p, role, by, headers, body))))));
     // (`guard` gave this request its principal and its apply flag, outside this handler: a request whose answer is
     // handed over runs on after it, and its history and audit still need who asked: the rest runs aside as its caller,
     // `auth::caller`)
     let applying = crate::protect::APPLYING.try_with(|_| ()).is_ok();
     let applied = async move { if applying { crate::protect::APPLYING.scope((), go).await } else { go.await } };
-    let ear = crate::routines::Ear::default(); // (what its statements say: the answer's header)
-    let mut go = Box::pin(crate::query::traced(ear.scope(crate::python::holder(vars.is_some(), applied)))); // (a lent token's code holds a slot: what it calls takes none; boxed: a statement's future is big; traced with PONDRA_TRACE_QUERY)
-    let out = tokio::select! {
-        biased;
-        done = &mut go => done,
-        Ok(h) = &mut handed => {
-            // Its answer goes in pieces as its plan makes them (`query::send_rest`): the rest of the request, the
-            // pieces and the statement's end, is polled on the queries' runtime while its client reads; the plan's
-            // partition tasks stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
-            // What it said before its first piece is in the header; what it says later goes with its answer's End
-            // (`answer::Status::notices`), which goes once the whole statement has ended (`Pieces::end`).
-            let (heard, late) = (ear.take(), ear.clone());
-            let rest = crate::panics::work(&node, true, go);
-            node.tasks.aside(crate::auth::caller(), async move {
-                let how = ended(rest.await);
-                pieces.end(how, late.take()).await
-            });
-            return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session };
-        }
-    };
-    let heard = ear.take();
-    match handed.try_recv() {
-        Ok(h) => {
-            // (handed over as the request ended: its rows still come in pieces, then its End, which waits aside for room in
-            // the answer's two parts: its door reads none until this returns)
-            let how = ended(Ok(out));
-            node.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await }); // (all it said is in `heard`)
-            Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }
-        }
-        Err(_) => Said { reply: out, heard, session },
+    // (a lent token's code holds a slot: what it calls takes none; traced with PONDRA_TRACE_QUERY; boxed where it is made: `query::told`)
+    let statement = Box::pin(crate::query::traced(crate::python::holder(vars.is_some(), applied)));
+    // (what it said before its first piece is in the header; what it says later goes with its answer's End)
+    match crate::query::told(&node, statement, true, ended).await {
+        (crate::query::Told::Done(out), heard) => Said { reply: out, heard, session },
+        (crate::query::Told::Handed(h), heard) => Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session },
     }
 }
 
