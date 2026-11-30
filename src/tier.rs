@@ -96,8 +96,9 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     if hwm <= meta.tiered {
         return Ok((0, true));
     }
-    let (mut segs, mut n) = (vec![], 0); // (segment, this table's rows in it), up to MAX_ROWS
+    let (mut segs, mut n, mut first_ms) = (vec![], 0, None); // (segment, this table's rows in it), up to MAX_ROWS
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
+        first_ms.get_or_insert(seg.ts_ms);
         let rows = seg.parts.get(table).map_or(0, |p| p.iter().map(|p| p.2).sum());
         segs.push((key[2..].parse::<u64>()?, rows));
         n += rows;
@@ -116,13 +117,17 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     // would take the history files for the table's own: 11-30 audit H1). Otherwise it keeps none, and says so.
     if upsert(&meta) {
         let was_at = crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
-        let keep = meta.publish.is_empty() && lake.node.settings.flag("PONDRA_KEYED_PAST") && crate::format::require(lake, crate::format::HISTORY, "a keyed table's past").await.is_ok();
+        let keep = meta.publish.is_empty() && keyed_past_on(lake) && crate::format::require(lake, crate::format::HISTORY, "a keyed table's past").await.is_ok();
         meta.past_from = match keep {
             false => None,
             true if was_at && meta.past_from.is_some() => meta.past_from,
-            // (from here on, this round's folds keeping it; one set before the lake was at the format starts again here:
-            // its merges then may have let versions go unkept)
-            true => Some((meta.tiered, crate::log::now_ms())),
+            // (from here on, this round's folds keeping it: whole when none of it was folded yet; else from its last fold,
+            // whose state its files are, and in time from the commit after it. One set before the lake was at the format
+            // starts again here: its merges then may have let versions go unkept)
+            true => Some(match meta.tiered {
+                0 => (0, 0),
+                v => (v, first_ms.unwrap_or_else(crate::log::now_ms)),
+            }),
         };
     }
     let (mut jobs, mut from, mut acc, mut done) = (vec![], meta.tiered, 0, 0);
@@ -371,11 +376,26 @@ fn shadowing(meta: &TableMeta) -> bool { upsert(meta) && !meta.publish.is_empty(
 /// Newest wins: a keyed table without merge functions or `order_by`.
 pub(crate) fn upsert(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.merge.is_empty() && meta.order.is_none() }
 
-/// I2 (step 5), while `PONDRA_KEYED_PAST` measures it: an upsert table nobody else reads keeps its past from `past_from`
-/// on, which only a tier round sets (it checks the setting and the lake's format: `tier_table`). Its folds and merges keep
+/// I2 (step 5), with `PONDRA_KEYED_PAST` (on unless set off): an upsert table nobody else reads keeps its past from
+/// `past_from` on, which its making sets (`past_from_making`) or else a tier round (both check the setting and the lake's
+/// format: `tier_table`). Its folds and merges keep
 /// one row per key in its files, as always, and the versions they let go in its history (`TableMeta::versions`), each
-/// with its `_ord`, until their next version is older than its retention.
+/// with its `_ord`, until their next version is older than its retention. Published (a share publishes it), it keeps none
+/// and is read only as it is: a table's publish only grows, and the two that take it away say where their past is whole
+/// again (a clone's from its own first round, `ddl::clone`; a replaced one's, set aside, from nowhere, `replace.rs`).
 pub(crate) fn keeps_past(meta: &TableMeta) -> bool { upsert(meta) && meta.publish.is_empty() && meta.past_from.is_some() }
+
+/// A keyed table made now keeps its past whole from its making, when it will keep one (`keeps_past`): `PONDRA_KEYED_PAST`
+/// on, nobody else reading it, and every node of the lake reading history files (asked without waiting: a leader that only
+/// just took over hasn't looked yet). Else none until a tier round may.
+pub(crate) async fn past_from_making(lake: &Lake, meta: &TableMeta) -> Option<(u64, u64)> {
+    let keeps = upsert(meta) && meta.publish.is_empty() && keyed_past_on(lake);
+    (keeps && crate::format::require_now(lake, crate::format::HISTORY, "a keyed table's past").await.is_ok()).then_some((0, 0))
+}
+
+/// `PONDRA_KEYED_PAST`: on unless set off (`off`, `0`, `false` or `no`), as `PONDRA_HISTORY` is. (A node's `Bool` is off
+/// unset: `settings::tests::defaults_read`.)
+fn keyed_past_on(lake: &Lake) -> bool { lake.node.settings.get("PONDRA_KEYED_PAST").is_none_or(|v| crate::settings::on(v) != Some(false)) }
 
 /// How long a table keeps its past (ms): its retention, or the lake's.
 fn keep_ms(meta: &TableMeta) -> u64 { meta.retention_secs.map_or(crate::ddl::KEEP_MS, |s| s * 1000) }

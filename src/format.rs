@@ -180,13 +180,19 @@ async fn set(lake: &Lake, to: u32) -> Result<()> {
 /// format `n`, or refuse by name while a node that doesn't know `n` runs. A leader that only just
 /// took over looks first (`raise`, 10 s at most); a process that leads without `raise` (a `pondra
 /// sql` leading for a moment: nobody else is there) moves it as far as this build knows.
-pub async fn require(lake: &Lake, n: u32, what: &str) -> Result<()> {
+pub async fn require(lake: &Lake, n: u32, what: &str) -> Result<()> { ask(lake, n, what, Duration::from_secs(15)).await }
+
+/// `require`, without waiting for a leader that only just took over to look: refused then, for a caller that asks again
+/// later (a keyed table's making, which a statement waits for: its tier rounds ask again, `tier::past_from_making`).
+pub async fn require_now(lake: &Lake, n: u32, what: &str) -> Result<()> { ask(lake, n, what, Duration::ZERO).await }
+
+async fn ask(lake: &Lake, n: u32, what: &str, wait: Duration) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     if of(&lake.cat).await?.format >= n {
         return Ok(());
     }
     let started = crate::clock::Instant::now();
-    while lake.format.ready.load(Relaxed) == 1 && started.elapsed() < Duration::from_secs(15) {
+    while lake.format.ready.load(Relaxed) == 1 && started.elapsed() < wait {
         tokio::time::sleep(Duration::from_millis(100)).await; // (the first look: `raise`)
     }
     let ready = match lake.format.ready.load(Relaxed) {

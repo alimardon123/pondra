@@ -2699,7 +2699,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "write", "changes", "find"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -2778,6 +2778,16 @@ def clients():
     printed = mcp_dicts(json.loads(in_budget("PRINT 'hello'; SELECT 1 AS one", "write")["content"][0]["text"]))
     checks["MCP's answer is cut at the session's agent_answer_bytes: fewer rows than its total, with next; what a statement prints is a notices list"] = \
         0 < len(cut["rows"]) < cut["total"] == 100 and cut["next"] == len(cut["rows"]) and printed["notices"] == ["hello"] and printed["rows"] == [{"one": 1}]
+    # (the cut answer is kept, under its `pages`: the page tool gives its rows from each `next` on, in the session's budget)
+    paged, nxt, sizes = [r["n"] for r in cut["rows"]], cut.get("next"), []
+    while nxt is not None and cut.get("pages") and len(sizes) < 100:
+        text = mcp_raw("w-tok", "tools/call", {"name": "page", "arguments": {"pages": cut["pages"], "from": nxt}}, sid=budget_sid)[2]["result"]["content"][0]["text"]
+        page = mcp_dicts(json.loads(text))
+        paged, nxt = paged + [r["n"] for r in page["rows"]], page.get("next")
+        sizes.append(len(text.encode()))
+    gone = mcp_raw("w-tok", "tools/call", {"name": "page", "arguments": {"pages": "0" * 32, "from": 0}}, sid=budget_sid)[2]["result"]
+    checks["...kept under its pages: the page tool gives its rows from each next on, all 100 once and in order, each page in the session's 600 bytes; an answer not kept is 55000"] = \
+        paged == list(range(1, 101)) and len(sizes) > 1 and max(sizes) <= 600 and gone["isError"] and "SQLSTATE 55000" in gone["content"][0]["text"]
     mcp_raw("w-tok", "tools/list", sid=budget_sid, verb="DELETE")
     # An MCP session nobody ends goes idle (PONDRA_SESSION_IDLE_SECS, 2 here): its transaction is rolled back, and its next call is 404
     idle_node = Node(new_lake(), A.port + 6, env={"PONDRA_SESSION_IDLE_SECS": "2"}, **tokens).start()
@@ -17107,14 +17117,17 @@ def begin():
     want = {"no table": "42P01", "no column": "42703", "syntax": "42601", "check": "23514", "divide": "22012"}
     checks["SQLSTATE over HTTP (x-pondra-sqlstate) and the Postgres port, as Postgres's"] = all(codes[k] == (v, v) for k, v in want.items())
     # Where a syntax error stood (E1): its position in the text as sent, from 1, as Postgres's P counts; a script's from
-    # its own start. A planning error's too, where the front left the text as sent (an unknown column); none where the
-    # front rewrote it (FROM first) or the error is at no spot of the text.
+    # its own start. A planning error's too, where the front left the text as sent (an unknown column) or changed only
+    # its tree (FROM first with its SELECT), a script's statement's (one in a transaction too) counted from the script's
+    # start; none where the error is at no spot of the text, or it stood in another text (a DO block's body).
     def stood(stmt):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode())
         r = c.getresponse(); r.read()
         return r.getheader("x-pondra-position")
-    places = {s: stood(s) for s in ("SELEC 1", "SELECT 1 FORM accounts", "SELECT 1;\nSELECT 2 3", "SELECT (1", "SELECT nope FROM accounts", "FROM accounts SELECT nope", "SELECT 1/0")}
+    scripts = ("SELECT 1;\nSELECT nope FROM accounts", "-- é\nSELECT 1; SELECT nope FROM accounts", "BEGIN; SELECT nope FROM accounts; COMMIT", "SELECT 1; FROM accounts SELECT nope",
+               "DO LANGUAGE sql $$ SELECT nope FROM accounts $$")
+    places = {s: stood(s) for s in ("SELEC 1", "SELECT 1 FORM accounts", "SELECT 1;\nSELECT 2 3", "SELECT (1", "SELECT nope FROM accounts", "FROM accounts SELECT nope", "SELECT 1/0") + scripts}
     try:
         con.sql("SELECT 1 FORM accounts").collect()  # (a query runs when asked)
         py_at = None
@@ -17123,7 +17136,25 @@ def begin():
     stood_info = [places, py_at]
     checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
         "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": "8",
-        "FROM accounts SELECT nope": None, "SELECT 1/0": None} and py_at == 15
+        "FROM accounts SELECT nope": "22", "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
+        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": "32", "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
+    # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
+    # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
+    # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
+    def stood_in(stmt, session=None):
+        c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
+        c.request("POST", "/sql", stmt.encode(), {"x-pondra-session": session} if session else {})
+        r = c.getresponse(); r.read()
+        return r.getheader("x-pondra-position")
+    http(A.port, "CREATE OR REPLACE VIEW e1_accounts AS SELECT * FROM accounts")
+    pathed = f"harness-e1-{uuid.uuid4().hex[:8]}"
+    stood_in("SET search_path = public", pathed)
+    trees = {"view": stood_in("SELECT nope FROM e1_accounts"), "path": stood_in("SELECT nope FROM accounts", pathed),
+             "path script": stood_in("SELECT 1; SELECT nope FROM accounts", pathed), "path table": stood_in("SELECT 1 FROM nope_t", pathed),
+             "text pass": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
+    stood_info.append(trees)
+    checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
+        "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
@@ -20868,6 +20899,15 @@ def remembered():
     info["agent answers: rows, next"] = [(len(x["rows"]), x.get("next")) for x in (whole, small)]
     checks["an agent answer remembered under the default budget isn't one a session cut to 600 bytes is sent"] = \
         whole["total"] == small["total"] == len(whole["rows"]) > len(small["rows"]) == small["next"] > 0
+    # (and its next page comes from it as it was kept, GET /sql/pages/{pages}?format=agent&from={next}, in the session's budget)
+    try:
+        more = call(A.port, "GET", f"/sql/pages/{small.get('pages')}?format=agent&from={small.get('next')}", headers={**boss_h, "x-pondra-session": "agent-small"})
+        following, more = more, json.dumps(more, separators=(",", ":")).encode()
+    except Exception as e:
+        following, more = f"{e}"[:300], b""
+    info["agent answers: the next page"] = following
+    checks["...its next page comes from the answer as it was kept (GET /sql/pages/…?format=agent&from=next): the rows after next, in the session's 600 bytes"] = \
+        isinstance(following, dict) and len(more) <= 600 and following["total"] == small["total"] and following["rows"][0][0] == small["rows"][-1][0] + 1
 
     node.kill()
     ok = all(checks.values())
@@ -25058,6 +25098,22 @@ def listings():
     keys = {who: ledger_key(who) for who in ("ann", "boss")}
     unseen["/objects"] = keys
     checks["GET /objects names no column of a table ann reads in part that ann may not read (ledger's key k); the superuser's names it"] = keys == {"ann": [], "boss": ["k"]}
+    # (11-30 audit L13: a table's kind and merge rules, from one `Listed::keyed` at both doors: of tally, whose key and n ann
+    # reads, kind merge and n's rule, not s's; of tally_part, whose key ann may not read, no kind and no rule)
+    for q in ["CREATE TABLE tally (k BIGINT PRIMARY KEY, n BIGINT, s BIGINT) WITH (merge = 'n:sum,s:max')", "GRANT SELECT (k, n) ON tally TO ann",
+              "CREATE TABLE tally_part (k BIGINT PRIMARY KEY, n BIGINT) WITH (merge = 'n:sum')", "GRANT SELECT (n) ON tally_part TO ann"]:
+        ask(boss, q)
+    def merged(auth):
+        got = ask(auth, b"", method="GET", path="/objects")
+        objects = {o["name"]: o for o in got["objects"]} if isinstance(got, dict) else {}
+        mcp = tables_of(auth)
+        return {t: {"MCP": (mcp[t]["kind"], mcp[t]["merge"]) if isinstance(mcp, dict) and t in mcp else str(mcp)[:200],
+                    "/objects": objects[t].get("merge") if t in objects else str(got)[:200]} for t in ("tally", "tally_part")}
+    rules = {who: merged(auth) for who, auth in (("ann", ann), ("boss", boss))}
+    unseen["L13"] = rules
+    checks["a table's kind and merge rules, at MCP's list_tables and GET /objects: of a key ann reads whole, the rules of the columns ann reads; of one read in part, none; the superuser's all (11-30 audit L13)"] = rules == {
+        "ann": {"tally": {"MCP": ("merge", {"n": "sum"}), "/objects": {"n": "sum"}}, "tally_part": {"MCP": (None, {}), "/objects": {}}},
+        "boss": {"tally": {"MCP": ("merge", {"n": "sum", "s": "max"}), "/objects": {"n": "sum", "s": "max"}}, "tally_part": {"MCP": ("merge", {"n": "sum"}), "/objects": {"n": "sum"}}}}
     # (a probe that reads no rows, `LIMIT 0` or `WHERE 1=0` as JDBC and Spark send, was planned with no scan, where the
     # columns are checked: it named every column of ledger and its type, k too, at every door, 11-09 audit M1)
     probes = {"LIMIT 0": "SELECT * FROM ledger LIMIT 0", "WHERE 1=0": "SELECT * FROM ledger WHERE 1=0", "a join on FALSE": "SELECT * FROM ledger a JOIN ledger b ON FALSE"}
@@ -25676,6 +25732,54 @@ def sparksql():
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
         [(str(r["c"]), r["d"]) for r in got["spark cast"]] == [("9007199254740993", 3)] and [(r["a"], r["b"]) for r in got["spark cast"]] == [(2, -2)] \
         and got["plain cast"] == [{"a": 3, "b": -3}] and got["dialect cast"] == [{"a": 2, "b": -2}] and got["frame cast"] == [(-2, -2), (2, 2)]
+    # (11-30 audit H2: an expression's text is Spark SQL wherever PySpark takes one, selectExpr, expr and filter, so its `/`
+    # is Spark's and "ann" a string; a column's `/` is Spark's too)
+    people = spark.table("people")
+    got["selectExpr"] = tried(lambda: rows(people.where('name = "ann" OR id = 2').selectExpr("id", "id / 2 AS h", 'name = "ann" AS is_ann').orderBy("id")))
+    got["expr"] = tried(lambda: rows(people.select("id", F.expr("id / 2").alias("h"), F.expr("substring(name, -2, 2) AS tail")).orderBy("id").limit(2)))
+    got["column /"] = tried(lambda: rows(people.select((F.col("id") / 2).alias("h")).orderBy("h").limit(1)))
+    # (11-30 audit M10: a column named by a keyword is quoted; a name only case tells apart is ambiguous, as PySpark says)
+    kw = spark.createDataFrame([(1, "a", 2)], "order bigint, group string, desc bigint")
+    got["keywords"] = tried(lambda: rows(kw.select("order", F.col("group"), kw["desc"])))
+    got["case only"] = tried(lambda: spark.createDataFrame([(1, 2)], "id bigint, Id bigint").select("ID").collect())
+    # (a sort holds through a select or drop that leaves out its column, as PySpark keeps it: to collect, and to a limit and
+    # offset after it, so show, first, take and tail have the rows in order; an aggregate after it is one row, as before)
+    got["order kept"] = tried(lambda: {
+        "select": [r["name"] for r in people.orderBy("d").select("name").collect()],
+        "renamed": [r["n"] for r in people.orderBy("d").select(F.col("name").alias("n")).collect()],
+        "drop": [r["name"] for r in people.orderBy(F.desc("d")).drop("d").collect()],
+        "limit": [r["name"] for r in people.orderBy("d").select("name").limit(2).collect()],
+        "offset, limit": [r["name"] for r in people.orderBy("d").select("name").offset(1).limit(2).collect()],
+        "limit, offset": [r["name"] for r in people.orderBy("d").select("name").limit(3).offset(1).collect()],
+        "first": people.orderBy(F.desc("d")).select("id").first()["id"],
+        "take": [r["id"] for r in people.orderBy("d").select("id", "name").take(3)],
+        "tail": [r["name"] for r in people.orderBy("d").select("name").tail(2)],
+        "aggregate": people.orderBy("d").select(F.max("id").alias("m")).collect()[0]["m"],
+    })
+    # (Spark's date fields: F's and spark.sql's are the node's spark_<name>, one definition, of a date's text or a timestamp's;
+    # Pondra's own SQL keeps the names free)
+    fields = ["year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"]
+    dated = spark.createDataFrame([("2015-04-08", "2015-04-08 13:08:15")], ["dt", "ts"])
+    got["date fields"] = tried(lambda: {
+        "F": [list(r) for r in dated.select(*[getattr(F, f)(c) for c in ("dt", "ts") for f in fields]).collect()],
+        "names": dated.select(F.quarter("dt"), F.dayname("ts")).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT " + ", ".join(f"{f}('2015-04-08') AS a{i}" for i, f in enumerate(fields))).collect()],
+        "Pondra's SQL": _raises_text(lambda: q("SELECT quarter(DATE '2015-04-08') AS q")),
+    })
+    info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only", "order kept", "date fields")}
+    each = [2015, 2, 4, 8, 8, 98, 15, 4, "Wed"]
+    checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has none of the names"] = \
+        isinstance(got["date fields"], dict) and got["date fields"]["F"] == [each + each] and got["date fields"]["spark.sql"] == [each] \
+        and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and "quarter" in got["date fields"]["Pondra's SQL"]
+    checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
+        got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
+                              "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
+                              "tail": ["ann", "dee"], "aggregate": 4}
+    checks["columns named order, group and desc are selected as PySpark selects them; ID, of id and Id, is ambiguous (42702), as PySpark says (11-30 audit M10)"] = \
+        got["keywords"] == [{"order": 1, "group": "a", "desc": 2}] and "AMBIGUOUS_REFERENCE" in str(got["case only"])
+    checks["selectExpr, expr and filter read Spark SQL (id / 2 is 0.5, \"ann\" a string, substring from the end), and a column's / is Spark's (11-30 audit H2)"] = \
+        got["selectExpr"] == [{"id": 1, "h": 0.5, "is_ann": True}, {"id": 2, "h": 1.0, "is_ann": False}] \
+        and got["expr"] == [{"id": 1, "h": 0.5, "tail": "nn"}, {"id": 2, "h": 1.0, "tail": "ob"}] and got["column /"] == [{"h": 0.5}]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))

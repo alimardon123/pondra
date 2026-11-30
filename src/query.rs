@@ -485,33 +485,34 @@ pub fn named(ctx: &SessionContext, provider: Arc<dyn TableProvider>, meta: &Tabl
 }
 
 /// `name` as `scope` may read it (the session's: `session_for`): as it is for a token or a superuser; for a user
-/// granted some tables, `Guarded`. None, as if it weren't there, when it may read none of it and is listing, or doesn't
-/// know it is there (`Scope::knows`): a statement naming it is told no such table (42P01), not refused, nor told its
-/// columns. The views over it are still planned against it (`unlisted`, `register_views`). `asked`: the statement.
+/// granted some tables, `Guarded`. None, as if it weren't there, when it may read none of it and is listing (SHOW TABLES,
+/// information_schema: `Scope::sees`, the rule of every listing, `ddl::listed_for`), or doesn't know it is there
+/// (`Scope::knows`): a statement naming it is told no such table (42P01), not refused, nor told its columns. The views
+/// over it are still planned against it (`unlisted`, `register_views`). `asked`: the statement.
 fn guarded(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, listing: bool, asked: &Arc<str>) -> Option<Arc<dyn TableProvider>> {
     if scope.whole() {
         return Some(t);
     }
-    let columns = scope.columns(name);
-    if columns.is_none() && (listing || !scope.knows(name)) {
+    if !scope.sees(crate::rights::Object::Table(name)) && (listing || !scope.knows(name)) {
         if !listing {
             crate::rights::told_unseen(); // (for the audit log: a refusal, `rights::noting`)
         }
         return None;
     }
     let rows = scope.rows(&crate::rights::Privilege::Select, name).map(|sql| crate::row_scan::Rows { sql, told: scope.shows_code() });
-    Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns, why: None, shown: false, asked: asked.clone(), rows }))
+    Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns: scope.columns(name), why: None, shown: false, asked: asked.clone(), rows }))
 }
 
 /// An attached lake's table `name` as `scope` may read it: not at all when that
-/// lake signs in on its own (`locked`, why); for a user granted some tables, by grants naming it.
+/// lake signs in on its own (`locked`, why); for a user granted some tables, by grants naming it (`Scope::sees_named`,
+/// as every listing: `ddl::listed_for`).
 fn across(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, listing: bool, locked: &Option<String>, asked: &Arc<str>) -> Option<Arc<dyn TableProvider>> {
     let columns = match locked {
         Some(_) => None,
         None if scope.whole() => return Some(t),
         None => scope.columns_named(name),
     };
-    if columns.is_none() && (listing || locked.is_none() && !scope.knows_named(name)) {
+    if (locked.is_some() || !scope.sees_named(name)) && (listing || locked.is_none() && !scope.knows_named(name)) {
         if !listing {
             crate::rights::told_unseen();
         }
