@@ -834,6 +834,20 @@ def try_to_binary(col, format=None):  # noqa: A002 (PySpark's name)
     return _binary("try_to_binary", col, format)
 
 
+def try_element_at(col, extraction):
+    """The element of an array at a 1-based index (a negative one counts from the end), or the value of a map at a key; NULL
+    where there is none. A string there is a column's name, as PySpark reads it (`try_element_at(data, 'b')`)."""
+    x, e = _col(col), _arg(extraction)
+    return Column(f"spark_try_element_at({x.sql}, {e.sql})", f"try_element_at({x._name}, {e._name})")
+
+
+def element_at(col, extraction):
+    """As try_element_at, but a string is a value (a map's key), not a column's name, as PySpark takes it. Index 0 is NULL,
+    where PySpark raises."""
+    x, e = _col(col), (extraction if isinstance(extraction, Column) else _lit(extraction))
+    return Column(f"spark_element_at({x.sql}, {e.sql})", f"element_at({x._name}, {e._name})")
+
+
 def current_catalog():
     raise NotImplementedError("current_catalog(): the lake has no catalog named as Spark's spark_catalog; current_database() is the lake's schema")
 

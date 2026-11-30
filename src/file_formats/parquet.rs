@@ -63,12 +63,13 @@ impl TableFileFormat for Parquet {
 /// A file's blocks are its row groups, its index its footer: a row group's min and max say whether it may hold a key.
 impl Blocks for Parquet {
     fn index<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<Arc<dyn BlockIndex>>> {
-        async move { Ok(Arc::new(Footer(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?)) as Arc<dyn BlockIndex>) }.boxed()
+        async move { Ok(Arc::new(Footer(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?, Default::default())) as Arc<dyn BlockIndex>) }.boxed()
     }
 }
 
-/// A file's footer, as a lookup keeps it.
-struct Footer(ArrowReaderMetadata);
+/// A file's footer, as a lookup keeps it; and with its page index, read the first time a row is read by its place
+/// (`read_row`), so a lookup that keeps its blocks whole never holds one.
+struct Footer(ArrowReaderMetadata, tokio::sync::OnceCell<ArrowReaderMetadata>);
 
 impl BlockIndex for Footer {
     fn holding(&self, column: &str, key: &ScalarValue) -> Result<Vec<usize>> {
@@ -77,15 +78,44 @@ impl BlockIndex for Footer {
         Ok((0..meta.num_row_groups()).filter(|g| may_hold(meta.row_group(*g).column(col).statistics(), key)).collect())
     }
 
-    fn read<'a>(&'a self, file: &'a Stored, b: usize) -> BoxFuture<'a, Result<RecordBatch>> {
+    fn read<'a>(&'a self, file: &'a Stored, b: usize) -> BoxFuture<'a, Result<RecordBatch>> { rows_of(&self.0, file, b, ProjectionMask::all(), None).boxed() }
+
+    fn decoded(&self, b: usize) -> Option<u64> { u64::try_from(self.0.metadata().row_group(b).total_byte_size()).ok() }
+
+    fn read_columns<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str]) -> BoxFuture<'a, Result<RecordBatch>> {
         async move {
-            let rows = self.0.metadata().row_group(b).num_rows() as usize;
-            let stream = ParquetRecordBatchStreamBuilder::new_with_metadata(Reader::of(file), self.0.clone()).with_row_groups(vec![b]).with_batch_size(rows.max(1)).build()?;
-            let batches: Vec<RecordBatch> = stream.try_collect().await?;
-            Ok(datafusion::arrow::compute::concat_batches(self.0.schema(), &batches)?)
+            let fields = self.0.schema().fields();
+            let at = columns.iter().map(|c| fields.iter().position(|f| f.name() == c).with_context(|| format!("{}: no column {c}", file.path))).collect::<Result<Vec<_>>>()?;
+            rows_of(&self.0, file, b, ProjectionMask::roots(self.0.metadata().file_metadata().schema_descr(), at), None).await
         }
         .boxed()
     }
+
+    fn read_row<'a>(&'a self, file: &'a Stored, b: usize, row: usize) -> BoxFuture<'a, Result<RecordBatch>> {
+        async move {
+            let paged = self.1.get_or_try_init(|| async {
+                let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+                ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await
+            });
+            let only = RowSelection::from(vec![RowSelector::skip(row), RowSelector::select(1)]);
+            rows_of(paged.await?, file, b, ProjectionMask::all(), Some(only)).await
+        }
+        .boxed()
+    }
+}
+
+/// Row group `b`'s columns `mask` of a file whose footer is `meta`, its rows `only` (all: None), in one batch. With the
+/// file's page index in `meta`, a row selection reads only the pages that hold its rows.
+async fn rows_of(meta: &ArrowReaderMetadata, file: &Stored, b: usize, mask: ProjectionMask, only: Option<RowSelection>) -> Result<RecordBatch> {
+    let rows = meta.metadata().row_group(b).num_rows() as usize;
+    let mut read = ParquetRecordBatchStreamBuilder::new_with_metadata(Reader::of(file), meta.clone()).with_row_groups(vec![b]).with_projection(mask).with_batch_size(rows.max(1));
+    if let Some(only) = only {
+        read = read.with_row_selection(only);
+    }
+    let read = read.build()?;
+    let schema = read.schema().clone();
+    let batches: Vec<RecordBatch> = read.try_collect().await?;
+    Ok(datafusion::arrow::compute::concat_batches(&schema, &batches)?)
 }
 
 /// Whether a row group's min/max can contain `key` (unknown types and missing statistics: yes).
