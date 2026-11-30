@@ -1091,6 +1091,48 @@ mod tests {
         .await
     }
 
+    /// 11-30 audit H1 and M8: a keyed table keeps its past only in a lake at `format::HISTORY`, which a tier round moves it
+    /// to once every node knows it. While a node of a release before runs (whose leader would take the history files for
+    /// the table's own), it keeps none and says so; once that node has gone, its next round moves the lake on and its past
+    /// starts there. A clone's or a replaced one's past begins at its own first round, never with the setting off.
+    #[tokio::test]
+    async fn a_keyed_tables_past_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-format-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"]], "key": ["id"]}"#).await.unwrap();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); }
+            };
+            let meta = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap() }
+            };
+            crate::format::as_if_a_node_knew(&lake, crate::format::HISTORY - 1);
+            run("INSERT INTO k VALUES (1, 10), (2, 20)".into()).await;
+            for v in 11..14 {
+                run(format!("UPDATE k SET v = {v} WHERE id = 1")).await;
+                app.tier_all(0).await.unwrap();
+            }
+            let m = meta("k").await;
+            assert!(m.past_from.is_none() && m.versions.is_empty(), "no past kept while a node of a release before runs");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::HISTORY, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::HISTORY);
+            run("UPDATE k SET v = 14 WHERE id = 1".into()).await;
+            app.tier_all(0).await.unwrap();
+            assert!(meta("k").await.past_from.is_some(), "every node knows the format: the past is kept from this round");
+            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::HISTORY);
+            run("CREATE TABLE c CLONE k".into()).await;
+            assert!(meta("c").await.past_from.is_none(), "a clone's past begins at its own first round");
+        })
+        .await
+    }
+
     /// I2's keyed past, PR B: a keyed table's history files merge among themselves, 8 of about one size at a time, every
     /// version kept; and once its retention has passed they go, the table written to or not.
     #[tokio::test]

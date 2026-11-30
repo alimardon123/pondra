@@ -1575,7 +1575,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
         if source == from {
-            m.past_from = Some((at, now));
+            m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
         }
         puts.push((table_key(&target), json(&m)));
     }

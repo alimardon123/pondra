@@ -150,7 +150,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str) -> Result<Val
     let stamp = |m: &mut TableMeta| {
         m.tiered = mark;
         m.made = Some((at, now));
-        m.past_from = Some((at, now));
+        m.past_from = (!crate::tier::upsert(m)).then_some((at, now)); // (a keyed one's begins at its first round: `tier::keeps_past`)
         m.in_place_of = aside.clone(); // (its past before `made` is the old one's, while that is kept: `past::table`)
     };
     let (moved, mut gone) = move_entry(lake, staged, name, stamp).await?;
