@@ -66,6 +66,8 @@ a client can tell a syntax error from a missing table or a conflict without read
 codes are listed in [error codes](/pondra/reference/postgres/#error-codes). A syntax error also says
 where it stood in the header `x-pondra-position`: its position in the text you sent, counting
 characters from 1, as Postgres's own position does. In a script, it counts from the script's start.
+A query that names a column, table or function that isn't there says where the name stood too, when
+it runs as you sent it (it names no view or macro to expand, and binds no `$name`).
 
 ```bash
 curl -s -i -X POST http://localhost:8080/sql -d "SELECT 1 FORM t" | grep -i "^HTTP\|x-pondra-sqlstate\|x-pondra-position"

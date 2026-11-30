@@ -160,6 +160,20 @@ pub(crate) fn located(sql: &str, e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// `e` with the spot it stood at in `sql`, the text its caller sent, when its plan says one (DataFusion's span,
+/// `engine::spot`): `text`, the statement planned, starts at byte `start` of `sql` and is the caller's own
+/// (`Expanded::sent`), so a place in it is a place in `sql`. Else `e` as it is, and one placed already stays as it is.
+pub(crate) fn spanned(sql: &str, start: usize, text: &str, e: anyhow::Error) -> anyhow::Error {
+    if crate::codes::at(&e).is_some() {
+        return e;
+    }
+    let before = sql.get(..start).map(|s| s.chars().count());
+    match (before, crate::engine::spot(&e).and_then(|place| crate::codes::position(text, Some(place)))) {
+        (Some(before), Some(position)) => crate::codes::At::on(e, before + position),
+        _ => e,
+    }
+}
+
 /// `sql`'s parse when one of the statement's looks made it (`generic`), and None when none did: nothing is parsed here.
 /// The engine plans a query from it rather than parse the text again (`engine::planned`).
 pub(crate) fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
@@ -204,6 +218,24 @@ mod tests {
         let twice = located("SELECT 1 FORM t", crate::codes::At::on(failed("SELEC 1"), 3));
         assert_eq!(crate::codes::at(&twice), Some(3), "a spot said already stays");
         assert_eq!(crate::codes::words(&located("SELEC 1", failed("SELEC 1"))), crate::codes::words(&failed("SELEC 1")), "in the same words");
+    }
+
+    /// A plan's error says where it stood in the text as sent when the plan has a span (DataFusion collects them with
+    /// `sql_parser.collect_spans`): the statement's start in the request added, in characters; nowhere without a span.
+    #[tokio::test]
+    async fn a_plan_error_says_where_it_stood_in_the_text_as_sent() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        let text = "SELECT nope FROM (VALUES (1)) AS t(a)";
+        let planned = |spans: bool| async move {
+            let ctx = SessionContext::new_with_config(SessionConfig::new().set_bool("datafusion.sql_parser.collect_spans", spans));
+            anyhow::Error::from(ctx.sql(text).await.expect_err("no column nope"))
+        };
+        let sent = format!("-- é\n{text}");
+        let start = sent.find(text).unwrap();
+        assert_eq!(crate::codes::at(&spanned(&sent, start, text, planned(true).await)), Some(5 + 8), "nope, after the comment's 5 characters");
+        assert_eq!(crate::codes::at(&spanned(&sent, start, text, planned(false).await)), None, "no span: nowhere");
+        let placed = spanned(&sent, start, text, crate::codes::At::on(planned(true).await, 2));
+        assert_eq!(crate::codes::at(&placed), Some(2), "a spot said already stays");
     }
 
     #[test]

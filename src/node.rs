@@ -1143,7 +1143,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let tree = |sql: &str| Some(std::sync::Arc::new(crate::parsed::generic(sql)));
             let one = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b[0].column(0).as_primitive::<Int64Type>().value(0);
-            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a") };
+            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: false };
             match (app.query_front(&front, &[], Some("0"), &node.scope).await, crate::parsed::checked()) {
                 (Err(e), true) => assert!(format!("{e:#}").contains("one parse"), "{e:#}"),
                 (r, checked) => assert_eq!((one(r.unwrap()), checked), (2, false), "planned from the tree"),
@@ -1152,7 +1152,7 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
             crate::write::on_node(&app, crate::write::parse("INSERT INTO t VALUES (7)").unwrap(), None, &node).await.unwrap();
             let sql = "SELECT *, _row_id FROM t";
-            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql) }, &[], Some("0"), &node.scope).await.unwrap();
+            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: false }, &[], Some("0"), &node.scope).await.unwrap();
             let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
         })

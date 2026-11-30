@@ -68,8 +68,8 @@ pub async fn run<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire:
 }
 
 async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
-    in_its_language(crate::set::language(), &mut req)?; // (phase 1: the session's language read once, as the request arrives; what follows reads Pondra's SQL)
-    Ok(match ran(app, req, how, who, wire).await? {
+    let read = in_its_language(crate::set::language(), &mut req)?; // (phase 1: the session's language read once, as the request arrives; what follows reads Pondra's SQL)
+    Ok(match ran(app, req, how, who, wire, !read).await? {
         Ran::Plain(answer) => answer,
         Ran::Script(whole) => match whole.status.said {
             Some(v) => Answer::Done(v),
@@ -83,7 +83,7 @@ async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wi
 /// session's language reads it (phase 1 is a door's: a procedure a Spark session calls runs as written). Nothing it
 /// asks is answered from a door's results cache or kept in one (`Rows`).
 pub async fn run_rows(app: &App, req: Request, how: How<'_>, who: Who) -> Result<crate::answer::Whole> {
-    match crate::context::scope(ran(app, req, how, who, &Rows)).await? {
+    match crate::context::scope(ran(app, req, how, who, &Rows, true)).await? {
         Ran::Plain(answer) => answer.whole(),
         Ran::Script(whole) => Ok(whole),
     }
@@ -118,8 +118,9 @@ enum Ran<O> {
 
 /// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
 /// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
-/// a script whose statements each take theirs (`routines::script`).
-async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Ran<W::Own>> {
+/// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
+/// read changed it), so a plain statement's plan error may say where it stood (`parsed::spanned`, E1).
+async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W, as_sent: bool) -> Result<Ran<W::Own>> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
@@ -128,7 +129,13 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W)
         if let Some((sent, one)) = plain_of(app, &req.sql, &who.scope).await? {
             if !crate::txn::open() {
                 crate::query::mark("request read and checked");
-                return audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, wire)).await.map(Ran::Plain); // (the audit log and history keep it as it was sent)
+                // (a place in its plan is one in the caller's text when no language read and no front changed it: E1)
+                let start = (as_sent && one.sent).then(|| req.sql.find(one.text.as_str())).flatten();
+                let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, wire)).await; // (the audit log and history keep it as it was sent)
+                return answer.map(Ran::Plain).map_err(|e| match start {
+                    Some(at) => crate::parsed::spanned(&req.sql, at, &one.text, e),
+                    None => e,
+                });
             }
         }
     }
@@ -151,8 +158,11 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W)
 
 /// A request as Pondra's SQL: its text and each of its frames read in `language` (the session's as it arrives:
 /// `set::language`), so a frame answers as the same query sent alone does. Each door that runs a request reads it here.
-pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request) -> Result<()> {
-    if let Some(sql) = in_language(language, &req.sql)? {
+/// Whether its text changed: a place in the text read is then no place in the caller's (E1).
+pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request) -> Result<bool> {
+    let read = in_language(language, &req.sql)?;
+    let changed = read.as_ref().is_some_and(|sql| *sql != req.sql);
+    if let Some(sql) = read {
         req.sql = sql;
     }
     for frame in req.views.values_mut() {
@@ -160,7 +170,7 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
             *frame = sql;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// A request's text in a language (`languages.rs`, the session's as it arrives: `set::language`) as Pondra's SQL: each
@@ -303,7 +313,9 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(String, crate::front::Expanded)>> {
     let Some(sent) = single_statement(sql) else { return Ok(None) };
     crate::query::mark("one statement");
-    let one = routines::expand_front(&app.lake, &crate::vars::bound(&sent)?, scope).await?; // (`$name`: the session's variables)
+    let bound = crate::vars::bound(&sent)?;
+    let mut one = routines::expand_front(&app.lake, &bound, scope).await?; // (`$name`: the session's variables)
+    one.sent &= *bound == *sent; // (a variable's value in its place: a place in the text is no longer the caller's)
     crate::query::mark("front");
     let plain = plain_statement(&one.text);
     crate::query::mark("classified");
