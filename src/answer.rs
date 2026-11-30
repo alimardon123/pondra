@@ -368,6 +368,94 @@ impl Answer {
     }
 }
 
+impl Answer {
+    /// One body written whole in `format` (`render`'s, or the bytes the results cache kept): one `Encoded` part, then its end.
+    pub fn written(format: Option<&str>, schema: SchemaRef, body: bytes::Bytes) -> Answer {
+        let parts = [Ok(Part::Encoded(format_id(format), body)), Ok(Part::End(Status::default()))];
+        Answer { schema, parts: Box::pin(futures::stream::iter(parts)) }
+    }
+
+    /// What it settled as, for a door that sends a format's body (HTTP, a page, Flight): one `Encoded` part and its end
+    /// is a body whole, with its length; an end that says what a statement did is that (JSON); anything else goes in
+    /// pieces as it comes, the parts read here put back in front. An answer made whole is read at once; a handed one is
+    /// sent in pieces by its door without asking.
+    pub async fn settled(self) -> Result<Settled> {
+        use futures::StreamExt;
+        let (schema, mut parts) = (self.schema, self.parts);
+        let first = match parts.next().await {
+            Some(Ok(Part::End(Status { said: Some(said), .. }))) => return Ok(Settled::Said(said)),
+            Some(Ok(Part::Encoded(id, body))) => match parts.next().await {
+                Some(Ok(Part::End(_))) => return Ok(Settled::Whole(body)),
+                second => vec![Some(Ok(Part::Encoded(id, body))), second],
+            },
+            first => vec![first],
+        };
+        let again = futures::stream::iter(first.into_iter().flatten()).chain(parts);
+        Ok(Settled::Pieces(Answer { schema, parts: Box::pin(again) }))
+    }
+}
+
+/// What a door takes of a statement's answer (`statement::run`): written in a format, by one rule for every door that
+/// asks for one (HTTP's `?format=`, the console's typed first page of `rows` rows, Flight's Arrow); or the rows, which
+/// its caller takes whole or writes itself (a runner inside the node, MCP's tools, Flight's writes and kept answers).
+/// Only an answer in a format is remembered by the results cache, and only one may go to its door in pieces.
+#[derive(Clone, Copy, Debug)]
+pub enum Takes<'a> {
+    Format { format: Option<&'a str>, rows: Option<usize> },
+    Rows,
+}
+
+impl Takes<'_> {
+    /// The format it asks for (None: JSON, or rows).
+    pub fn format(&self) -> Option<&str> {
+        match self {
+            Takes::Format { format, .. } => *format,
+            Takes::Rows => None,
+        }
+    }
+
+    /// The results cache's name for this encoding (a key's start): the format, JSON when none is given, then a typed
+    /// first page's rows; an agent answer's budget is its session's, so one cut to another budget is never this one.
+    /// None for rows, which nothing keeps.
+    pub fn kept_as(&self) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        let Takes::Format { format, rows } = self else { return None };
+        let format = match format.unwrap_or("json") {
+            "agent" => Cow::Owned(format!("agent:{}", agent_budget())),
+            format => Cow::Borrowed(format),
+        };
+        Some(match rows {
+            None => format,
+            Some(n) => Cow::Owned(format!("{format}:{n}")),
+        })
+    }
+
+    /// Does a key lookup's JSON answer it as it is (`serve::point_sql`)? JSON's.
+    pub fn takes_point_json(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. }) }
+
+    /// The format a query's answer may go to its door in, in pieces as its plan makes them (`query::arm`): one that
+    /// streams, for a query that isn't an EXPLAIN. None: collected.
+    pub fn pieces(&self, query: &str) -> Option<Option<&str>> {
+        match self {
+            Takes::Format { format, .. } if streams(*format) && !crate::explain::asked(query) => Some(*format),
+            _ => None,
+        }
+    }
+}
+
+/// What an answer settled as (`Answer::settled`), as a door that sends a body sends it.
+pub enum Settled {
+    /// One body, whole: what `Results` keeps and the others asking at the same moment share.
+    Whole(bytes::Bytes),
+    /// What a statement that isn't a query said (`Status::said`).
+    Said(Value),
+    /// Its bytes in pieces, each written as `render` writes its rows (`query::hand_out`, or a plan's own as it made them),
+    /// so the pieces together are the answer's bytes. A failure later cuts the body short. (HTTP sends it: `server::pieces`.)
+    Pieces(Answer),
+    /// Nothing: its answer went to the door in pieces as its plan made them, and the door has it already.
+    Sent,
+}
+
 /// Where `Answer::batches_then` puts its answer's `End` status.
 pub type Ended = Arc<std::sync::Mutex<Option<Status>>>;
 
