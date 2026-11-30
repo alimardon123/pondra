@@ -10816,6 +10816,12 @@ def diffs():
         and [r[3] for r in stepped("'sv'", "'sv'")] == ["same"] * 4
     checks["diff_steps: a query side, a WITH's steps against none"] = [(r[0], r[3]) for r in stepped("'sv'", "(SELECT 1 AS one)")] == \
         [("big", "removed"), ("named", "removed"), ("extra", "removed"), ("(final)", "changed")]
+    # (11-29 audit M3: a call's steps run when its plan runs, not while it is planned: EXPLAIN shows StepsExec and runs
+    # none, so a side whose step fails as it runs explains, and fails only when it is run)
+    failing = "SELECT * FROM pondra.diff_steps('sv', (WITH bad AS (SELECT CAST(CAST(n AS VARCHAR) || 'x' AS INT) AS x FROM t) SELECT * FROM bad))"
+    explained, run = _sqlstate_of(A.port, f"EXPLAIN {failing}"), _sqlstate_of(A.port, failing)
+    info["a failing step, explained and run"] = [explained[0], explained[2][-300:], run[0], run[2][:300]]
+    checks["diff_steps: EXPLAIN shows StepsExec and runs no step; run, the failing step fails"] = explained[0] == 200 and "StepsExec" in explained[2] and run[0] >= 400
     for name, text, code, said in [
         ("a table, which has no steps", "SELECT * FROM pondra.diff_steps('t', 'sv')", "0A000", "t is a table, which has none"),
         ("a name that is nothing", "SELECT * FROM pondra.diff_steps('nope', 'sv')", "42P01", 'relation "nope" does not exist'),
