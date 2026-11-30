@@ -3163,6 +3163,7 @@ pub struct Catalog {
     mirror: AtomicBool,           // the overlay holds the whole catalog (but inline data): read only it
     loud: AtomicU64,              // the last commit a remembered answer may depend on (`quiet`, `version`)
     rights: AtomicU64,            // the last commit that changed who may do what (`moves_rights`, `rights_version`)
+    rights_held: AtomicU64,       // follower: one that did, not readable here yet (after a gap, until our view passes `hold`: `release_rights`)
     rights_moved: watch::Sender<u64>, // `rights` as told once its commit is readable (`rights_changed`, `told_rights`)
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
     metas: Arc<Mutex<Parsed<TableMeta>>>, // tables' entries as parsed (`parsed`)
@@ -3444,9 +3445,9 @@ impl Catalog {
     fn new(kv: Arc<dyn Kv>, node: &NodeState) -> Self {
         let life = node.life.clone();
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
-        let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights) = Default::default();
+        let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -3552,7 +3553,7 @@ impl Catalog {
             o.clear();
             self.mirror.store(false, Relaxed);
             self.hold.fetch_max(d.id - 1, Relaxed);
-            self.rights.fetch_max(d.id, Relaxed); // (any of them may have changed who may do what)
+            self.rights_held.fetch_max(d.id, Relaxed); // (any of them may have changed who may do what: told once they are readable here)
             self.written.lock().unwrap().clear(); // (the tables those wrote are unknown: each round's next look reads every table)
         }
         {
@@ -3579,9 +3580,20 @@ impl Catalog {
             self.loud.fetch_max(d.id, Relaxed);
         }
         if moves_rights(self.marks, d) {
-            self.rights.fetch_max(d.id, Relaxed);
+            self.rights_held.fetch_max(d.id, Relaxed);
         }
-        self.told_rights(); // (with the commit's keys in place: a stream woken by it signs in again on what it wrote)
+        self.release_rights(); // (with the commit's keys in place: a stream woken by it signs in again on what it wrote)
+    }
+
+    /// Moves the rights to the last commit that moved them once that commit is readable here: at once, but after a gap
+    /// in the stream only when our view has passed it (`hold`), so a REVOKE among the commits that never arrived is in
+    /// place before a stream signs in again (11-30 audit M3). Then tells whoever follows them (`told_rights`). `apply`
+    /// calls it, and `mark` as our view moves.
+    fn release_rights(&self) {
+        if self.hold.load(Relaxed) <= self.view.0.load(Relaxed) {
+            self.rights.fetch_max(self.rights_held.swap(0, Relaxed), Relaxed);
+        }
+        self.told_rights();
     }
 
     /// Tells whoever follows the rights (`rights_changed`) that they moved, once the commit that moved them is readable:
@@ -3623,6 +3635,7 @@ impl Catalog {
         let pins = self.pins.lock().unwrap();
         self.view.0.fetch_max(c, Relaxed); // (queries move them too, `settle`: an older read never wins)
         self.view.1.fetch_max(n, Relaxed);
+        self.release_rights(); // (rights a gap held back are readable once the view has passed it)
         Ok((c, pins.keys().next().map_or(c, |&p| p.min(c))))
     }
 
@@ -3696,7 +3709,7 @@ impl Catalog {
         self.pruned.fetch_max(c, Relaxed); // older streamed commits are in the snapshot
         self.streamed.fetch_max(c, Relaxed);
         self.loud.fetch_max(c, Relaxed);
-        self.rights.fetch_max(c, Relaxed); // (a whole snapshot: what changed in it isn't told apart)
+        self.rights.fetch_max(c.max(self.rights_held.swap(0, Relaxed)), Relaxed); // (a whole snapshot: what changed in it isn't told apart)
         self.written.lock().unwrap().clear(); // (…nor which tables: each round's next look reads every table)
         self.last_n.fetch_max(n, Relaxed);
         self.mirror.store(true, Relaxed);
@@ -4611,6 +4624,40 @@ pub(crate) mod tests {
         assert!(moved.has_changed()?, "and so does its delete");
         drop(lake);
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A follower that missed commits in its stream moves its rights, and wakes whoever follows them, only once its view
+    /// has passed the gap: a REVOKE among the missed commits is in place before a stream signs in again (11-30 audit M3:
+    /// it was woken at once, signed in again on the old grants, and stamped with the new version).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gap_in_the_stream_tells_the_rights_once_the_view_has_passed_it() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-gap-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(vec![("t/x".into(), b"1".to_vec())], &[]).await?;
+        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        let moved = reader.cat.rights_changed();
+        let before = reader.cat.rights_version();
+        // Two commits that move rights; the reader's stream brings only the second.
+        writer.cat.commit(vec![("u/ann".into(), b"{}".to_vec())], &[]).await?;
+        writer.cat.commit(vec![("u/bob".into(), b"{}".to_vec())], &[]).await?;
+        let n = writer.cat.committed();
+        reader.cat.apply(&Delta { id: n, puts: vec![("u/bob".into(), Bytes::from_static(b"{}")), ("c".into(), Bytes::from(json(&n)))], deletes: vec![] });
+        assert!(!moved.has_changed()?, "nobody is told while the commit before {n} is not readable here");
+        assert_eq!(reader.cat.rights_version(), before, "the rights stay where they were");
+        writer.cat.checkpoint().await?;
+        let since = Instant::now();
+        while reader.cat.view_now().await? < n - 1 {
+            anyhow::ensure!(since.elapsed() < Duration::from_secs(10), "the reader's view never passed the gap");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        reader.cat.refresh().await?;
+        assert!(moved.has_changed()?, "told once the view has passed the gap");
+        assert_eq!(reader.cat.rights_version(), n, "to the last commit that moved them");
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

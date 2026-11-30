@@ -46,10 +46,26 @@ impl NodeState {
 
     /// What it last read of the clock of the bucket `lake` is in (`clocks`): none read yet, the bucket's time is its
     /// machine's.
-    pub(crate) fn reading(&self, lake: &str) -> Reading { self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&bucket_of(lake)).copied().unwrap_or_default() }
+    pub(crate) fn reading(&self, lake: &str) -> Reading { let key = self.clock_key(lake); self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied().unwrap_or_default() }
 
     /// Changes what it read of the clock of the bucket `lake` is in (`terms::read_clock`), under the lock.
-    pub(crate) fn read_clock<R>(&self, lake: &str, change: impl FnOnce(&mut Reading) -> R) -> R { change(self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(bucket_of(lake)).or_default()) }
+    pub(crate) fn read_clock<R>(&self, lake: &str, change: impl FnOnce(&mut Reading) -> R) -> R { let key = self.clock_key(lake); change(self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_default()) }
+
+    /// The key what it reads of a lake's bucket's clock is kept under (`clocks`): the bucket (`bucket_of`) and the endpoint the
+    /// lake is reached with (`reaches`), as two servers can each hold a bucket of one name.
+    fn clock_key(&self, lake: &str) -> String {
+        let params = self.reaches.of(lake).and_then(|r| r.params);
+        clock_key_of(lake, params.as_ref())
+    }
+}
+
+/// The pure part of `NodeState::clock_key`: `bucket_of(lake)` and `@`, then the endpoint the bucket secret's settings name, as
+/// `ext::build` reads it (`endpoint`; an R2 account's `account_id`; an Azure connection string's `BlobEndpoint`). Empty when
+/// none is named, which is the environment's, as every such lake shares it.
+fn clock_key_of(lake: &str, params: Option<&std::collections::BTreeMap<String, String>>) -> String {
+    let get = |k: &str| params.and_then(|p| p.get(k)).map(String::as_str);
+    let blob = get("connection_string").and_then(|c| c.split(';').filter_map(|kv| kv.split_once('=')).find(|(k, _)| k.eq_ignore_ascii_case("blobendpoint")).map(|(_, v)| v));
+    format!("{}@{}", bucket_of(lake), get("endpoint").or(get("account_id")).or(blob).unwrap_or_default())
 }
 
 /// A node as it reaches one lake (`NodeState::at`). That lake's catalog ticks on its bucket's time, and its leases are
@@ -90,6 +106,10 @@ fn bucket_of(lake: &str) -> String {
     }
 }
 
+/// This build's release: what a node says it runs unless told another (`NodeState::release`), and what a client no node
+/// makes says (`cluster::process_http`).
+pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+
 /// A node's lifecycle and its doors' state, shared by every lake it opens.
 pub struct NodeState {
     /// What its host does when it must stop or start again.
@@ -106,7 +126,7 @@ pub struct NodeState {
     /// sim's, which reaches the members in its process.
     #[cfg(feature = "lake")]
     pub dial: std::sync::Arc<dyn crate::calls::Dial>,
-    /// The release it says it runs (`Given::release`; its build's, `format::VERSION`, the package's version): what its calls
+    /// The release it says it runs (`Given::release`; its build's, `BUILD`, the package's version): what its calls
     /// say (`x-pondra-version`), and which plans it makes.
     pub release: String,
     /// Where it stops on purpose, as its host gave (`Given::stops`: the sim's member), beside `PONDRA_CRASH`'s points.
@@ -115,7 +135,7 @@ pub struct NodeState {
     pub(crate) one_runtime: bool,
     /// How far its machine's clock reads off (`Given::clock_off_ms`), in ms.
     clock_off_ms: i64,
-    /// What it read of each bucket's clock (`Reading`), by the bucket (`bucket_of`): a lake's catalog ticks, and its leases
+    /// What it read of each bucket's clock (`Reading`), by the bucket and its endpoint (`clock_key`): a lake's catalog ticks, and its leases
     /// are judged, on its own bucket's time (`At::bucket_us`). One reading for the node, which each lake's claim
     /// overwrote, set a lake in a bucket on a folder's time once the node claimed one there (11-29 audit M2).
     clocks: std::sync::Mutex<std::collections::HashMap<String, Reading>>,
@@ -177,7 +197,7 @@ impl NodeState {
 
     fn made(life: Life, machine: crate::machine::Mach, settings: crate::settings::Values, claims: Arc<Claims>, given: &Given) -> Arc<NodeState> {
         let reaches = crate::reaches::Reaches::inherited(settings.get(crate::reaches::REACH_VAR));
-        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()), clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
+        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| BUILD.into()), clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
     }
 
     /// The state of a lake a test opens, with no node around it (`lifecycle::Unhosted`).
@@ -427,6 +447,19 @@ pub fn background(path: &str) -> bool { matches!(path, "/cluster/beat" | "/clust
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One bucket name on two endpoints (a MinIO server and AWS) keeps two readings, and a folder or `file://` lake keys to the
+    /// environment's endpoint, with no endpoint named.
+    #[test]
+    fn clock_keys_by_endpoint() {
+        let at = |e: &str| std::collections::BTreeMap::from([("endpoint".to_string(), e.to_string())]);
+        let (minio, aws) = (at("http://minio.internal:9000"), at("https://s3.amazonaws.com"));
+        assert_ne!(clock_key_of("s3://lake", Some(&minio)), clock_key_of("s3://lake", Some(&aws)), "two endpoints, two readings");
+        assert_eq!(clock_key_of("s3://lake/prefix", Some(&minio)), "s3://lake@http://minio.internal:9000");
+        assert_eq!(clock_key_of("s3://lake", None), "s3://lake@", "no reach: the environment's endpoint");
+        assert_eq!(clock_key_of("file:///srv/lake", None), "@");
+        assert_eq!(clock_key_of("/srv/lake", None), "@");
+    }
 
     /// Two nodes in one process drain apart (step 2's gate): one's drain refuses its own new requests and waits for its
     /// own in flight, and the other's go on as before.

@@ -1238,6 +1238,7 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     const DAY: u64 = 24 * HOUR;
     let rounds = lake.state::<Rounds>()?;
     let now = crate::log::now_ms();
+    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64; // (objects' times are the bucket's: a machine whose clock is ahead must not judge them old)
     if now - rounds.swept.lock().unwrap().0 < HOUR {
         return Ok(());
     }
@@ -1257,7 +1258,7 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
         *newest = (*newest).max(o.last_modified.timestamp_millis());
         files.push(o.location);
     }
-    for f in jobs.into_values().filter(|(newest, _)| now as i64 - newest > HOUR as i64).flat_map(|(_, files)| files) {
+    for f in jobs.into_values().filter(|(newest, _)| bucket_now - newest > HOUR as i64).flat_map(|(_, files)| files) {
         let _ = object_store::ObjectStoreExt::delete(&lake.store, &f).await;
     }
     let key = |raw: &str| Path::from(raw).to_string(); // (a path as the store lists it: a few characters escaped)
@@ -1310,7 +1311,7 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
         let at = Path::parse(&part)?; // (as listed: already escaped)
         let objects: Vec<object_store::ObjectMeta> = lake.store.list(Some(&at)).try_collect().await?;
         for o in objects {
-            let old = now as i64 - o.last_modified.timestamp_millis() > DAY as i64;
+            let old = bucket_now - o.last_modified.timestamp_millis() > DAY as i64;
             if old && o.last_modified.timestamp_millis() > pinned && !used.has(o.location.as_ref()) && !crate::store::published(o.location.as_ref()) {
                 let _ = object_store::ObjectStoreExt::delete(&lake.store, &o.location).await; // (by the listed path itself)
             }
