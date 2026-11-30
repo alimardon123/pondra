@@ -569,6 +569,15 @@ year, month, dayofmonth, hour, minute, second = (_part(n, p) for n, p in (("year
 dayofweek = _part("dayofweek", "dow", " + 1")  # (Sunday = 1)
 
 
+def _on_date(name):
+    """The node's `name` of a date, of a date, a timestamp or text of one (Spark reads the text as a date; the node's
+    function takes a DATE alone)."""
+    return lambda c: Column(f"{name}(CAST(CAST({_col(c).sql} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
+
+
+weekday, monthname = _on_date("weekday"), _on_date("monthname")
+
+
 def datediff(end, start):
     e, s = (_col(x) for x in (end, start))
     return Column(f"CAST(CAST({e.sql} AS DATE) - CAST({s.sql} AS DATE) AS INT)", f"datediff({e._name}, {s._name})")
@@ -912,6 +921,12 @@ def to_json(col, options=None):
 def current_schema():
     """The current schema's name: the lake's default schema, public, is PySpark's default database, `default`."""
     return Column("(CASE WHEN current_schema() = 'public' THEN 'default' ELSE current_schema() END)", "current_schema()")
+
+
+def typeof(col):
+    """The name Spark gives the column's type (`int`, `string`, `array<bigint>`): the node's `spark_typeof`, Spark's own."""
+    x = _col(col)
+    return Column(f"spark_typeof({x.sql})", f"typeof({x._name})")
 
 
 def current_database():

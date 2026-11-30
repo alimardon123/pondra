@@ -854,9 +854,9 @@ pub struct TableMeta {
     /// replaced names them, and its change is carried over by their rows' ids (`adopt::carry`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced: Vec<DataFile>,
-    /// A keyed table's past (`tier::keeps_past`): the versions its folds and merges let go, each with the time its next
-    /// one came (`_dead_at`), kept until that is older than the table's retention. Only `AT` reads them; its own files
-    /// keep one row per key.
+    /// A keyed table's past (`tier::keeps_past`): the versions its folds and merges let go, each with the time and the
+    /// version its next one came (`_dead_at`, `_dead_in`), kept until that is older than the table's retention. Only `AT`
+    /// reads them; its own files keep one row per key. Once some have gone, `past_from` says from where it is whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<DataFile>,
     #[serde(default)]
@@ -1585,6 +1585,7 @@ pub fn default_publish() -> Vec<String> {
 const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
+const MANY_UNFLUSHED: u64 = 32; // commits waiting that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
 
 const RECENT: Duration = Duration::from_secs(30); // replayed to (re)connecting followers…
 const RECENT_BYTES: usize = 64 << 20; // …within this much memory (past it, a reconnecting
@@ -4081,7 +4082,7 @@ impl Catalog {
         })
     }
 
-    /// Leader: persist the catalog memtable if anything was committed since the last time. A
+    /// Leader: persist the catalog memtable if anything was committed since the last time (`checkpoint_due` says when). A
     /// restart then replays only the WAL written since, and the other nodes' views — which read
     /// no WAL — catch up (a follower whose commit stream broke reads from its view until then).
     pub async fn checkpoint(&self) -> Result<()> {
@@ -4103,6 +4104,28 @@ impl Catalog {
         // (a catalog with nothing unflushed counts from here, so a commit after a quiet spell isn't seen as one that waited all of it)
         *self.flushed_at.lock().unwrap() = Instant::now();
         Ok(())
+    }
+
+    /// Leader: persist the memtable when it is due: five seconds after the last time when anything was committed since, or
+    /// one second after it once `MANY_UNFLUSHED` commits wait. A restart, a new leader, a reader or `pondra sql` replays the
+    /// catalog WAL written since, a file per commit, so under a steady load a takeover waited on up to five seconds of
+    /// commits' files (11-30, the sim with the bucket 50 ms away: 7.7 to 9.8 s at 20 commits a second, by where in the five
+    /// seconds the kill fell; `sim::tests::a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log`). Never more than once a second: each is a level-0 file that SlateDB's
+    /// compactor has to keep up with, and writes stall when too many pile up.
+    pub async fn checkpoint_due(&self) -> Result<()> {
+        let since = self.flushed_at.lock().unwrap().elapsed();
+        match since >= Duration::from_secs(5) || (since >= Duration::from_secs(1) && self.unflushed() >= MANY_UNFLUSHED) {
+            true => self.checkpoint().await,
+            false => Ok(()),
+        }
+    }
+
+    /// Leader: the commits the catalog holds that no flush has persisted (0 for a reader).
+    fn unflushed(&self) -> u64 {
+        match self.is_writer() {
+            true => (self.committed.load(Relaxed) + 1).saturating_sub(self.flushed.load(Relaxed)),
+            false => 0,
+        }
     }
 
     /// Leader: the catalog's level-0 files waiting for compaction.
