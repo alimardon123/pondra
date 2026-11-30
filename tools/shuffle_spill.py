@@ -5,7 +5,7 @@
   shuffle_spill.py --cap-gb 0.02 [...]   (the same shuffle with PONDRA_SPILL_GB too small for it: see `capped`)
 
 Three nodes, a table of `--rows` rows with as many distinct keys, and a GROUP BY that has to
-shuffle all of them. With `PONDRA_SPILL_MB` small, every bucket passes the threshold, so the rows
+shuffle all of them. With `PONDRA_SHUFFLE_MEMORY_MB` small, every bucket passes the threshold, so the rows
 between the steps are written to each node's scratch disk and read back a piece at a time. What
 this proves:
 
@@ -81,7 +81,7 @@ def fails_once(port, rows):
     for r, (sql, extra, key, says, says_not) in enumerate(runs):
         base = port + 4 * r
         lake = harness.new_lake()
-        envs = [{"PONDRA_SPILL_MB": "1", "PONDRA_DEBUG_SPREAD": "1", "PONDRA_CACHE_DIR": f"{scratch}/{r}-{i}", **extra.get(i, {})} for i in range(3)]
+        envs = [{"PONDRA_SHUFFLE_MEMORY_MB": "1", "PONDRA_DEBUG_SPREAD": "1", "PONDRA_CACHE_DIR": f"{scratch}/{r}-{i}", **extra.get(i, {})} for i in range(3)]
         nodes = [Node(lake, base + i, env=envs[i], memory_gb=A.memory_gb, tier_secs=0).start() for i in range(3)]
         deadline = time.time() + 120  # (the nodes listed before the first statement, as spread_tpch.py waits for them)
         while len(call(base, "GET", "/stats").get("nodes", [])) < 3 and time.time() < deadline:
@@ -138,7 +138,7 @@ def capped(lake, scratch):
     (53100, naming the setting), and the query says so; or the shuffle finds the room and answers with the same
     rows as an uncapped run (`expected`, from the data). Either way nothing is left in the scratch folders once the
     query has answered. What the nodes counted (shuffles, bytes written to disk) is reported beside it."""
-    env = lambda i: {"PONDRA_SPILL_MB": str(A.spill_mb), "PONDRA_CACHE_DIR": f"{scratch}/{i}", "PONDRA_SPILL_GB": str(A.cap_gb), "PONDRA_DEBUG_SPREAD": "1"}
+    env = lambda i: {"PONDRA_SHUFFLE_MEMORY_MB": str(A.spill_mb), "PONDRA_CACHE_DIR": f"{scratch}/{i}", "PONDRA_SPILL_GB": str(A.cap_gb), "PONDRA_DEBUG_SPREAD": "1"}
     nodes = [Node(lake, A.port + i, env=env(i), memory_gb=A.memory_gb, tier_secs=0).start() for i in range(A.nodes)]
     port = A.port
     load(port, A.rows)
@@ -203,7 +203,7 @@ def main():
     scratch = os.path.join(harness.tempfile.gettempdir(), f"pondra-spill-{os.getpid()}")
     if A.cap_gb is not None:
         return capped(lake, scratch)
-    env = lambda i: {"PONDRA_SPILL_MB": str(A.spill_mb), "PONDRA_CACHE_DIR": f"{scratch}/{i}"}
+    env = lambda i: {"PONDRA_SHUFFLE_MEMORY_MB": str(A.spill_mb), "PONDRA_CACHE_DIR": f"{scratch}/{i}"}
     nodes = [Node(lake, A.port + i, env=env(i), memory_gb=A.memory_gb, tier_secs=0).start() for i in range(A.nodes)]
     port = A.port
     t0 = time.time()
@@ -281,7 +281,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=4_000_000)
     ap.add_argument("--nodes", type=int, default=3)
-    ap.add_argument("--spill-mb", type=int, default=1, help="PONDRA_SPILL_MB: the piece size (small, so it spills here)")
+    ap.add_argument("--spill-mb", type=int, default=1, help="PONDRA_SHUFFLE_MEMORY_MB: the piece size (small, so it spills here)")
     ap.add_argument("--memory-gb", type=float, default=1)
     ap.add_argument("--port", type=int, default=8120)
     ap.add_argument("--s3", action="store_true")

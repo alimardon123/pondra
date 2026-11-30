@@ -162,7 +162,8 @@ async fn as_caller(app: &crate::app::App, who: &crate::auth::Principal, sql: &st
 /// …as a job: a table it makes is the job's (`made_by`).
 async fn as_job(app: &crate::app::App, who: &crate::auth::Principal, sql: &str, doing: Doing, job: Option<String>) -> Result<(), Refusal> {
     let (shows, who) = (who.scope.shows_code(), crate::routines::Who::signed(who.clone(), who.role, false));
-    Box::pin(crate::routines::one(app, sql, who, job)).await.map(|_| ()).map_err(|e| exception(crate::codes::of(&e), crate::codes::told(&e, shows), doing))
+    let (req, how) = (crate::routines::Request { sql: sql.to_string(), ..Default::default() }, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE });
+    Box::pin(crate::statement::run_rows(app, req, how, who)).await.map(|_| ()).map_err(|e| exception(crate::codes::of(&e), crate::codes::told(&e, shows), doing))
 }
 
 /// What a door's statement is to the engine that asked: a table's commit (an `updateTable`, a transaction's), a

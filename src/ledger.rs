@@ -188,7 +188,7 @@ pub trait Charged: Send + Sync {
     fn gives_back(&self) -> bool { false }
 
     /// Does it hold its bytes inside the whole line, with the queries (`Ledger`)? Yes, unless the user gave it a budget of
-    /// its own (`PONDRA_HOT_GB`, `PONDRA_CACHE_MB`): then it keeps that budget beside the line, and only the node's memory
+    /// its own (`PONDRA_HOT_GB`, `PONDRA_MEMORY_CACHE_MB`): then it keeps that budget beside the line, and only the node's memory
     /// watch takes memory back from it.
     fn inside(&self) -> bool { true }
 }

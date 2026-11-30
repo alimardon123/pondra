@@ -184,7 +184,7 @@ impl Tasks {
     /// `stop`) when `vital` is [`Vital::Stop`], and ends only the task otherwise.
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, life) = (as_node(f), self.life.clone());
-        self.track(tokio::spawn(async move {
+        self.track(|| tokio::spawn(async move {
             match AssertUnwindSafe(f).catch_unwind().await {
                 Ok(v) => v,
                 Err(p) => {
@@ -203,26 +203,38 @@ impl Tasks {
     /// Start work a request asked for, as `who` (its caller, or a door's connection): its panic is its own, never the
     /// node's.
     pub fn spawn_as<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
-        self.track(tokio::spawn(who.carry(f)))
+        self.track(|| tokio::spawn(who.carry(f)))
     }
 
     /// Start work that reads and writes as queries do (a view running its query again) on the queries' runtime, as `who`
     /// ([`Node`], or a request's caller): appends and commits never wait behind it (invariant 231). Its panic is its own,
     /// as a request's is.
     pub fn aside<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
-        let f = who.carry(f);
-        #[cfg(not(target_arch = "wasm32"))]
-        let task = if self.one_runtime { tokio::task::spawn(f) } else { queries().spawn(f) }; // (the sim's member: on its test's runtime)
-        #[cfg(target_arch = "wasm32")]
-        let task = {
-            let _ = self.one_runtime; // (all its work is on its one loop anyway)
-            tokio::task::spawn(f) // (a page has one loop, and no queries' runtime: the work runs on it)
-        };
-        self.track(task)
+        let (f, one_runtime) = (who.carry(f), self.one_runtime);
+        self.track(move || {
+            #[cfg(not(target_arch = "wasm32"))]
+            let task = if one_runtime { tokio::task::spawn(f) } else { queries().spawn(f) }; // (the sim's member: on its test's runtime)
+            #[cfg(target_arch = "wasm32")]
+            let task = {
+                let _ = one_runtime; // (all its work is on its one loop anyway)
+                tokio::task::spawn(f) // (a page has one loop, and no queries' runtime: the work runs on it)
+            };
+            task
+        })
     }
 
-    fn track<T>(&self, t: tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
-        self.started.lock().unwrap_or_else(|e| e.into_inner()).track(t.abort_handle());
+    /// Starts what `start` spawns, kept to end with the node, unless the list has ended (`abort_all`): then nothing is spawned,
+    /// so none of it runs, not a first poll on another worker before its abort (a keep-alive would send one mark after its
+    /// node gave its term back: 11-29 audit L3). Its handle then says it was cancelled, as an aborted task's does.
+    fn track<T: Send + 'static>(&self, start: impl FnOnce() -> tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
+        let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
+        if started.ended {
+            let none = tokio::task::spawn(std::future::pending::<T>()); // (a handle, of a task that does nothing: aborted)
+            none.abort();
+            return none;
+        }
+        let t = start();
+        started.track(t.abort_handle());
         t
     }
 
@@ -252,10 +264,12 @@ mod tests {
     use std::sync::Arc;
 
     /// A node's list, once ended, starts nothing more: whichever way a task is started after `abort_all`, it never runs,
-    /// and its handle says it was cancelled. (A log writer started then held its lake for the rest of the process.)
-    #[tokio::test]
+    /// and its handle says it was cancelled. (A log writer started then held its lake for the rest of the process.) On
+    /// several workers, and the queries' runtime, where a task spawned and only then aborted could run its first poll on
+    /// another worker first (11-29 audit L3): asked 200 times each way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_task_started_after_its_node_ended_its_tasks_never_runs() {
-        let tasks = Tasks::new(crate::lifecycle::unhosted()).kept_on_one_runtime(true);
+        let tasks = Tasks::new(crate::lifecycle::unhosted());
         let ran = Arc::new(AtomicUsize::new(0));
         let counted = |ran: &Arc<AtomicUsize>| {
             let ran = ran.clone();
@@ -267,10 +281,12 @@ mod tests {
         let before = tasks.spawn_node(Vital::Own, std::future::pending::<()>());
         tasks.abort_all();
         assert!(before.await.unwrap_err().is_cancelled(), "a task started before the end ends with it");
-        let after = [tasks.spawn_node(Vital::Stop, counted(&ran)), tasks.spawn_as(Node, counted(&ran)), tasks.aside(Node, counted(&ran))];
-        for (way, task) in ["spawn_node", "spawn_as", "aside"].into_iter().zip(after) {
-            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task).await.unwrap_or_else(|_| panic!("{way}: a task started after the end ran on"));
-            assert!(ended.unwrap_err().is_cancelled(), "{way}: a task started after the end ends at once");
+        for _ in 0..200 {
+            let after = [tasks.spawn_node(Vital::Stop, counted(&ran)), tasks.spawn_as(Node, counted(&ran)), tasks.aside(Node, counted(&ran))];
+            for (way, task) in ["spawn_node", "spawn_as", "aside"].into_iter().zip(after) {
+                let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task).await.unwrap_or_else(|_| panic!("{way}: a task started after the end ran on"));
+                assert!(ended.unwrap_err().is_cancelled(), "{way}: a task started after the end ends at once");
+            }
         }
         assert_eq!(ran.load(SeqCst), 0, "none of them ran");
         assert!(tasks.started.lock().unwrap().tasks.is_empty(), "an ended list keeps none");

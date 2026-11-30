@@ -22,7 +22,7 @@
 use crate::auth::Role;
 use crate::app::App;
 use crate::statement::{self, Answer, How, Wire};
-use crate::store::{table_key, TableMeta};
+use crate::store::table_key;
 use crate::tls::Peer;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -477,11 +477,20 @@ async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, ses
     }
 }
 
-/// What a statement's work hands its Flight stream: its whole answer, or the pieces its plan made (`query::Handed`), with the
-/// count its body holds until the last piece is read (`Drain::carried`).
+/// What a statement's work hands its Flight stream: its whole answer, or the answer its plan hands over in pieces
+/// (`query::Pieces`), with the count its body holds until the last piece is read (`Drain::carried`).
 enum Sent {
     Whole(Flown, crate::node_state::Busy),
-    Pieces(crate::query::Handed, crate::node_state::Busy),
+    Pieces(crate::answer::Answer, crate::node_state::Busy),
+}
+
+/// How a statement whose answer was handed over ended, for its answer's `End` (`query::Pieces::end`).
+fn ended<T>(out: Result<Result<T, Status>, String>) -> Result<(), String> {
+    match out {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(status)) => Err(status.message().to_string()),
+        Err(panicked) => Err(panicked),
+    }
 }
 
 /// A statement's answer as Flight data. Its work (`f`, which runs in `query::PIECES`, so a query may hand its answer to the
@@ -500,16 +509,25 @@ where
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
         // over, the rest runs aside: then those two go on it, and only then, as an HTTP request's do)
         let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
-        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(crate::query::Pieces::new(hand), f)));
+        let pieces = crate::query::Pieces::new(hand);
+        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(pieces.clone(), f)));
         tokio::select! {
             biased;
             done = &mut go => match handed.try_recv() {
-                Ok(h) => Ok(Sent::Pieces(h, held.drain.carried())), // (handed as the statement ended: its rows still come in pieces)
+                Ok(h) => {
+                    // (handed as the statement ended: its rows still come in pieces, then its End, which waits aside for room
+                    // in the answer's two parts: the client reads none until this returns)
+                    let how = ended(Ok(done));
+                    held.tasks.aside(crate::auth::caller(), async move { pieces.end(how).await });
+                    Ok(Sent::Pieces(h, held.drain.carried()))
+                }
                 Err(_) => done.map(|flown| Sent::Whole(flown, held.drain.carried())), // (its messages are written as the client reads them, as the pieces' are)
             },
             Ok(h) = &mut handed => {
-                // (the rest of the statement runs on the queries' runtime while the client reads its pieces, as the request that asked)
-                held.tasks.aside(crate::auth::caller(), crate::panics::work(&held, true, in_session(session, go)));
+                // (the rest of the statement runs on the queries' runtime while the client reads its pieces, as the request that
+                // asked; the answer's End goes once it has ended: `Pieces::end`)
+                let rest = crate::panics::work(&held, true, in_session(session, go));
+                held.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await)).await });
                 Ok(Sent::Pieces(h, held.drain.carried()))
             }
         }
@@ -582,30 +600,19 @@ fn sent_as_kept(w: Worded, bytes: Bytes, busy: crate::node_state::Busy) -> Out<F
     held(messages(bytes).map_or_else(|e| vec![Err(w.status(e))], |data| data.into_iter().map(Ok).collect()), busy)
 }
 
-/// A statement's answer in pieces, as its plan made them (`query::Handed`): the first piece's messages, then each piece as the
-/// door's body takes it. `busy` is held until the stream ends. A piece that fails, or a channel that closes before the answer's
-/// end, ends the stream with its status: a cut answer is never taken for a whole one.
-fn piece_stream(w: Worded, h: crate::query::Handed, busy: crate::node_state::Busy) -> Out<FlightData> {
-    let crate::query::Handed { first, rest, ended, stop } = h;
-    let pieces = futures::stream::try_unfold((Some(first), rest, ended, busy), move |(first, mut rest, ended, busy)| async move {
-        let bytes = match first {
-            Some(first) => Bytes::from(first),
-            None => match rest.recv().await {
-                Some(Ok(piece)) => piece,
-                Some(Err(e)) => return Err(w.status(anyhow::anyhow!("{e}"))),
-                None if ended.load(std::sync::atomic::Ordering::Acquire) => return Ok(None),
-                None => return Err(refused("XX000", "the answer stopped before its end")),
-            },
-        };
-        let data = messages(bytes).map_err(w.err())?;
-        Ok(Some((data, (None, rest, ended, busy))))
+/// A statement's answer in pieces, as its plan made them (`query::Pieces`): each piece's messages as the client takes them.
+/// `busy` is held until the stream ends. A piece that fails, or an answer that stops before its `End`, ends the stream with
+/// its status: a cut answer is never taken for a whole one. A client that goes mid-answer drops it, which stops the plan's
+/// search still running.
+fn piece_stream(w: Worded, answer: crate::answer::Answer, busy: crate::node_state::Busy) -> Out<FlightData> {
+    let pieces = futures::stream::try_unfold((answer.encoded(), busy), move |(mut bytes, busy)| async move {
+        match bytes.next().await {
+            Some(Ok(piece)) => Ok(Some((messages(piece).map_err(w.err())?, (bytes, busy)))),
+            Some(Err(e)) => Err(w.status(e)),
+            None => Ok(None),
+        }
     });
-    let pieces = pieces.map_ok(|data| futures::stream::iter(data.into_iter().map(Ok))).try_flatten();
-    // (a client that goes mid-answer stops the plan's search still running: the statement's flag, if it has one)
-    match stop {
-        Some(flag) => Box::pin(crate::audit::guarded(flag, pieces)),
-        None => Box::pin(pieces),
-    }
+    Box::pin(pieces.map_ok(|data| futures::stream::iter(data.into_iter().map(Ok))).try_flatten())
 }
 
 /// A script's or CALL's answer, run when its flight was asked for, until its ticket reads it (`KEPT_FOR`), with the query
@@ -944,27 +951,26 @@ impl FlightSqlService for Sql {
         let who = crate::routines::Who::signed(caller(&req), role, false); // (planned for its sign-in)
         let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), who.name(), txn)?;
         let w = Worded::of(&who.scope);
-        // (the looks read Pondra's SQL, in the language of the session it runs in, as its stream is: 11-13 audit L3; the
+        // (what its answer will be, read in the language of the session it runs in, as its stream is: 11-13 audit L3; the
         // ticket keeps the text as sent, which `statement::run` reads)
-        let read = in_session(crate::temp::named(&self.0.lake, session.clone()), async { statement::as_pondra(&q.query).map(|r| r.into_owned()).map_err(w.err()) }).await?;
-        if crate::routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
-            // A CALL (or DO), or a write with RETURNING: run now, as every door runs one; the ticket reads back what it answered.
-            return kept(&self.0, &q.query, who, session, req.into_inner()).await;
+        let described = in_session(crate::temp::named(&self.0.lake, session.clone()), async { statement::describe(&self.0, &q.query, &who.scope).await.map_err(w.err()) }).await?;
+        match described {
+            // A CALL (or DO), a write with RETURNING, or a script (several statements can't be planned): run now, as every
+            // door runs one; the ticket reads back what it answered.
+            statement::Described::Runs => kept(&self.0, &q.query, who, session, req.into_inner()).await,
+            statement::Described::Count => {
+                // A write sent as a query (DB-API's `execute`): done now; the ticket reads back the count.
+                let (app, sql) = (self.0.clone(), q.query.clone());
+                let rows = worked(w, app.lake.clone(), crate::temp::named(&app.lake, session), async move { write(&app, who, &sql).await }).await?;
+                let ticket = TicketStatementQuery { statement_handle: format!("rows:{rows}").into_bytes().into() };
+                info(w, &crate::answer::arrow_schema(&rows_schema()), ticket.as_any().encode_to_vec(), req.into_inner())
+            }
+            // A query: planned here, and run by its ticket.
+            statement::Described::Rows(schema) => {
+                let ticket = TicketStatementQuery { statement_handle: handle(&q.query, txn).into() };
+                info(w, &schema, ticket.as_any().encode_to_vec(), req.into_inner())
+            }
         }
-        if crate::write::parse(&read).is_some() {
-            // A write sent as a query (DB-API's `execute`): done now; the ticket reads back the count.
-            let (app, sql) = (self.0.clone(), q.query.clone());
-            let rows = worked(w, app.lake.clone(), crate::temp::named(&app.lake, session), async move { write(&app, who, &sql).await }).await?;
-            let ticket = TicketStatementQuery { statement_handle: format!("rows:{rows}").into_bytes().into() };
-            return info(w, &crate::answer::arrow_schema(&rows_schema()), ticket.as_any().encode_to_vec(), req.into_inner());
-        }
-        // A query is planned here and run by its ticket; a script (several statements) can't be planned, so it runs now, as a CALL does.
-        let Some((_, one)) = in_session(crate::temp::named(&self.0.lake, session.clone()), async { statement::plain_of(&self.0, &read, &who.scope).await.map_err(w.err()) }).await? else {
-            return kept(&self.0, &q.query, who, session, req.into_inner()).await;
-        };
-        let schema = in_session(crate::temp::named(&self.0.lake, session), async { planned(&self.0, &one.text, &who.scope).await.map_err(w.err()) }).await?;
-        let ticket = TicketStatementQuery { statement_handle: handle(&q.query, txn).into() };
-        info(w, &schema, ticket.as_any().encode_to_vec(), req.into_inner())
     }
 
     async fn do_get_statement(&self, t: TicketStatementQuery, req: Request<Ticket>) -> Result<Response<Out<FlightData>>, Status> {
@@ -1148,21 +1154,21 @@ impl FlightSqlService for Sql {
         allowed(&self.0, &req, Role::Read)?;
         let (mut b, lake, scope) = (q.into_builder(), &self.0.lake, caller(&req).scope);
         let w = Worded::of(&scope);
-        // (a user's: the tables and views it may read, and of one granted in part those columns, as every listing: S27)
-        let reads = |shown: &Option<std::collections::HashSet<String>>, c: &str| shown.as_ref().is_none_or(|s| s.contains(c));
-        for (key, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await.map_err(w.err())?.into_iter().filter(|(k, _)| !crate::sys::hidden(k)) {
-            let Some(shown) = scope.columns(&key[2..]) else { continue };
-            let (schema, table) = crate::text::split(&key[2..]);
-            let columns: Vec<_> = meta.sql_columns().into_iter().filter(|(c, _)| reads(&shown, c)).collect();
-            let columns = crate::answer::schema(&columns).map_err(w.err())?; // (SQL's order)
-            b.append(crate::ddl::lake_name(lake), schema, table, "TABLE", &columns).map_err(w.err())?;
-        }
-        for (key, _) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await.map_err(w.err())? {
-            let Some(shown) = scope.columns(&key[2..]) else { continue };
-            let (schema, view) = crate::text::split(&key[2..]);
-            if let Ok(columns) = plan_schema(&self.0, &format!("SELECT * FROM {}", crate::write::sql_name(&key[2..])), &scope).await {
-                let columns = Schema::new(columns.fields().iter().filter(|f| reads(&shown, f.name())).cloned().collect::<Vec<_>>());
-                b.append(crate::ddl::lake_name(lake), schema, view, "VIEW", &columns).map_err(w.err())?;
+        // (the catalog's one listing: the tables and views it may read, and of one granted in part those columns, S27)
+        let here = crate::ddl::lake_name(lake);
+        for o in crate::ddl::listed_for(lake, &scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here) {
+            match o.meta.is_some() {
+                true => {
+                    let columns = crate::answer::schema(&o.columns()).map_err(w.err())?; // (SQL's order)
+                    b.append(&here, &o.schema, &o.name, "TABLE", &columns).map_err(w.err())?;
+                }
+                false => {
+                    let named = o.named(&here);
+                    if let Ok(columns) = plan_schema(&self.0, &format!("SELECT * FROM {}", crate::write::sql_name(&named)), &scope).await {
+                        let columns = Schema::new(columns.fields().iter().filter(|f| o.reads(f.name())).cloned().collect::<Vec<_>>());
+                        b.append(&here, &o.schema, &o.name, "VIEW", &columns).map_err(w.err())?;
+                    }
+                }
             }
         }
         Ok(Response::new(send(w, b.schema(), vec![b.build().map_err(w.err())?])))
@@ -1199,15 +1205,16 @@ impl FlightService for Door {
             let (app, who) = (&self.0 .0, caller(&req));
             allowed(app, &req, Role::Read)?;
             let (w, mut infos) = (Worded::of(&who.scope), vec![]);
-            // (each a flight of `SELECT *`: listed for a table it may read every column of, as its ticket would be refused
-            // naming none for one granted in part, and its info would be: 11-08 audit M6)
-            for (key, _) in app.lake.cat.scan::<TableMeta>("t/", "t0").await.map_err(w.err())?.into_iter().filter(|(k, _)| !crate::sys::hidden(k) && crate::rights::may(&who, crate::rights::Action::SelectAll, crate::rights::Object::Table(&k[2..])).is_ok()) {
-                let table = &key[2..];
+            // (each a flight of `SELECT *`: listed for a table it may read every column and row of (`Listed::whole`), as its
+            // ticket would be refused naming none for one granted in part, and its info would be: 11-08 audit M6)
+            let here = crate::ddl::lake_name(&app.lake);
+            for o in crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here && o.meta.is_some() && o.whole) {
+                let table = o.named(&here);
                 // (the schema its ticket streams, planned as DoGet runs it: a table's strings are Utf8View, not the table's Utf8)
-                let sql = format!("SELECT * FROM {}", crate::write::sql_name(table));
+                let sql = format!("SELECT * FROM {}", crate::write::sql_name(&table));
                 let ticket = serde_json::json!({"sql": sql}).to_string();
                 let schema = plan_schema(app, &sql, &who.scope).await.map_err(w.err())?;
-                infos.push(Ok(FlightInfo::new().try_with_schema(&schema).map_err(w.err())?.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket))).with_descriptor(FlightDescriptor::new_path(vec![table.to_string()]))));
+                infos.push(Ok(FlightInfo::new().try_with_schema(&schema).map_err(w.err())?.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket))).with_descriptor(FlightDescriptor::new_path(vec![table]))));
             }
             Ok(Response::new(Box::pin(futures::stream::iter(infos)) as Self::ListFlightsStream))
         }).await

@@ -220,6 +220,8 @@ impl CountsExec {
 impl CountsExec {
     /// The keys a row is counted by: the left's and the right's, pair by pair.
     pub(crate) fn keys(&self) -> (&[Arc<dyn PhysicalExpr>], &[Arc<dyn PhysicalExpr>]) { (&self.keys.0, &self.keys.1) }
+    /// Whether each partition is counted alone, its inputs hashed by the keys (else all of each input is counted at once).
+    pub(crate) fn partitioned(&self) -> bool { self.partitioned }
 }
 
 impl DisplayAs for CountsExec {

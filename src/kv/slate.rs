@@ -36,9 +36,9 @@ pub(crate) struct Reader {
 
 impl Writer {
     /// The catalog as its leader opens it: the bucket's `catalog` database for writing, with its block caches and its
-    /// compactor and garbage collector, started once the node serves. `local`: a folder, where each write's WAL is
-    /// flushed at once.
-    pub(crate) async fn open(store: Store, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Writer, Error> {
+    /// compactor and garbage collector, started once the node serves, each ticking on the bucket's time of the lake at
+    /// `lake` (`At::bucket_us`). `local`: a folder, where each write's WAL is flushed at once.
+    pub(crate) async fn open(store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Writer, Error> {
         let life = node.life.clone();
         // Poll object storage rarely when idle (that's an idle writer's request bill), but often
         // enough that compaction keeps up with the checkpoints. A one-off writer (a guest that leads) lives for
@@ -73,8 +73,8 @@ impl Writer {
         // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
-        let db = Db::builder("catalog", store.clone()).with_system_clock(Clock::started(node.bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
-        let upkeep = upkeep(store, compactor_options.unwrap_or_default(), garbage_collector_options.unwrap_or_default(), local, &node);
+        let db = Db::builder("catalog", store.clone()).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
+        let upkeep = upkeep(store, lake, compactor_options.unwrap_or_default(), garbage_collector_options.unwrap_or_default(), local, &node);
         Ok(Writer { db, upkeep, blocks, flush_now: local, node })
     }
 }
@@ -290,7 +290,7 @@ impl slatedb::db_cache::DbCache for Blocks {
 /// from the core's (`clock::wall_us`). On a node that is the machine's, as SlateDB's own; in the sim, whose members share
 /// one paused clock, a catalog opened later doesn't tick behind the ticks one opened earlier left in the bucket (SlateDB
 /// refuses a tick behind its last: a new leader's sequencer failed so, again and again). A leader's catalog, its compactor
-/// and its collector start from the bucket's time as the node reckons it (`NodeState::bucket_us`): its machine's, unless
+/// and its collector start from the lake's bucket's time as the node reckons it (`At::bucket_us`): its machine's, unless
 /// its term claim found that more than `terms::OFF_MS` off the bucket's, where a new leader's catalog ticked behind the
 /// last leader's (the same refusal, on clocks set apart).
 #[derive(Debug)]
@@ -317,9 +317,9 @@ impl SystemClock for Clock {
 /// The catalog's compactor and garbage collector, as SlateDB runs them beside a writer, started
 /// once the node serves (or after 10 s: a `pondra sql` writer never does), so a cold start waits
 /// for neither (C5). A failure in either stops the node, as one in the writer would.
-fn upkeep(store: Store, compactor: CompactorOptions, gc: GarbageCollectorOptions, local: bool, node: &Arc<crate::node_state::NodeState>) -> Upkeep {
-    let compactor = slatedb::CompactorBuilder::new("catalog", store.clone()).with_system_clock(Clock::started(node.bucket_us())).with_options(compactor).build();
-    let gc = slatedb::GarbageCollectorBuilder::new("catalog", store.clone()).with_system_clock(Clock::started(node.bucket_us())).with_options(gc).build();
+fn upkeep(store: Store, lake: &str, compactor: CompactorOptions, gc: GarbageCollectorOptions, local: bool, node: &Arc<crate::node_state::NodeState>) -> Upkeep {
+    let compactor = slatedb::CompactorBuilder::new("catalog", store.clone()).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_options(compactor).build();
+    let gc = slatedb::GarbageCollectorBuilder::new("catalog", store.clone()).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_options(gc).build();
     let (c, g, once) = (compactor.clone(), gc.clone(), gc.clone());
     let once: Once = Arc::new(move || {
         let gc = once.clone();
@@ -408,7 +408,7 @@ mod tests {
         let store: Store = Arc::new(crate::store::Local(object_store::local::LocalFileSystem::new_with_prefix(&bucket)?));
         let mut held = vec![];
         for round in 0..3 {
-            let w = Writer::open(store.clone(), Some(cache.clone()), false, crate::node_state::NodeState::unhosted()).await?;
+            let w = Writer::open(store.clone(), "memory://t", Some(cache.clone()), false, crate::node_state::NodeState::unhosted()).await?;
             w.write(&[(format!("k/{round}"), Bytes::from_static(b"v"))], &[]).await?.durable().await?;
             w.checkpoint().await?; // (into a file of the catalog's, which the cache keeps)
             w.close().await?;

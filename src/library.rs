@@ -185,6 +185,7 @@ impl Opened {
         };
         // (one at a time, said before any setting is given: a refused open changes nothing)
         anyhow::ensure!(!OPEN.load(SeqCst), "{ONE_AT_A_TIME}");
+        crate::env::refuse_renamed()?;
         crate::env::give(o.into_iter().map(|(k, v)| (if k == "launcher" { "PONDRA_LAUNCHER".into() } else { k }, text(v))))?;
         crate::tls::init()?; // (a certificate that can't be read: said now)
         let mut options = Options::local(&lake, &addr);

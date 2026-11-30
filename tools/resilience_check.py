@@ -641,7 +641,7 @@ def cache(a):
         return
     c = None
     try:
-        c = Bucketed(a, port=a.port + 60, env={"PONDRA_SPILL_MB": "1"}, cache_dir=os.path.join(mnt, "n{i}"), ack="replicated", replicas=2)
+        c = Bucketed(a, port=a.port + 60, env={"PONDRA_SHUFFLE_MEMORY_MB": "1"}, cache_dir=os.path.join(mnt, "n{i}"), ack="replicated", replicas=2)
         nodes, load = c.nodes, c.load
         lead = one_leader(nodes)
         call(lead.port, "POST", "/sql", b"CREATE TABLE fixed AS SELECT value AS k, value * 2 AS v FROM generate_series(1, 3000000)", timeout=120)

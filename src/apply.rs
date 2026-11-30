@@ -1172,14 +1172,13 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     values.extend(secrets.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))));
     // (the job id keeps the old word: a retried apply's marks are stored under it, so it writes once)
     let job = format!("deploy:{}:{}", p.name, record.n);
-    let none = HashMap::new();
     // What is added, then the migrations (and a new database's seeds), then the rest: planned again
     // against what they left.
     let ran = plan.steps.iter().position(|s| s.mark == "▶");
     let added: Vec<&Step> = plan.steps.iter().take(ran.unwrap_or(0)).collect();
     for (i, s) in added.iter().enumerate() {
         for (j, sql) in s.sql.iter().enumerate() {
-            crate::routines::script(app, sql, &values, &none, who.clone(), Some(format!("{job}:a{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
+            script(app, sql, &values, who.clone(), Some(format!("{job}:a{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
         }
         record.steps.push(j!({"mark": s.mark, "kind": s.kind, "name": s.name, "what": s.what}));
     }
@@ -1188,7 +1187,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     for m in &once {
         // (each under a job of its own, so one run again writes once)
         if let Some(sql) = m.sql.first() {
-            crate::routines::script(app, sql, &values, &none, who.clone(), Some(format!("{}:{}:{}", m.kind, p.name, m.name))).await.with_context(|| format!("{} {}", m.kind, m.name))?;
+            script(app, sql, &values, who.clone(), Some(format!("{}:{}:{}", m.kind, p.name, m.name))).await.with_context(|| format!("{} {}", m.kind, m.name))?;
         }
         let what = match (m.kind.as_str(), m.sql.is_empty()) {
             ("seed", _) => "loaded",
@@ -1208,7 +1207,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     }
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
         for (j, sql) in s.sql.iter().enumerate() {
-            crate::routines::script(app, sql, &values, &none, who.clone(), Some(format!("{job}:b{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
+            script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
         }
         record.steps.push(j!({"mark": s.mark, "kind": s.kind, "name": s.name, "what": s.what}));
     }
@@ -1226,6 +1225,12 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     Ok(())
 }
 
+/// A project's SQL with its values, as every caller inside the node runs SQL (`statement::run_rows`): its answer whole.
+async fn script(app: &App, sql: &str, values: &HashMap<String, Value>, who: Who, job: Option<String>) -> Result<crate::answer::Whole> {
+    let req = crate::routines::Request { sql: sql.to_string(), params: values.clone(), ..Default::default() };
+    Box::pin(crate::statement::run_rows(app, req, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE }, who)).await
+}
+
 /// The plan after the migrations ran: what remains of the one shown.
 async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope: &crate::rights::Scope) -> Result<Plan> {
     let mut again = plan(lake, p, shown.steps.iter().any(|s| s.mark == "-"), branch, scope).await?;
@@ -1235,9 +1240,9 @@ async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope:
 
 /// Every test: its query's rows (none is a pass), as the caller.
 async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
-    let (mut out, none) = (vec![], HashMap::new());
+    let mut out = vec![];
     for (file, sql) in &p.tests {
-        let got = async { crate::routines::script(app, sql, &p.values, &none, who.clone(), None).await?.whole().await };
+        let got = script(app, sql, &p.values, who.clone(), None);
         out.push(match got.await {
             Ok(w) if w.is_rows() => {
                 let rows = w.rows;

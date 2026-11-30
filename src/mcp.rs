@@ -8,7 +8,6 @@
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
 use crate::app::App;
 use crate::store::{Lake, TableMeta};
-use crate::views::View;
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -17,7 +16,6 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use datafusion::arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const ROWS: usize = 1000; // at most this many rows per answer: an agent reads them all
@@ -238,59 +236,28 @@ fn lakes(app: &App) -> Vec<(String, Arc<Lake>)> {
     [(String::new(), app.lake.clone())].into_iter().chain(attached).collect()
 }
 
-/// May `scope` read `name`, a table or view of the lake `prefix` names? A user with grants sees only what it may
-/// SELECT, as `pondra.tables` lists it.
-fn may_see(scope: &crate::rights::Scope, prefix: &str, name: &str) -> bool {
-    match prefix.is_empty() {
-        true => scope.sees(crate::rights::Object::Table(name)),
-        false => scope.sees_named(&format!("{prefix}{name}")), // (another lake's: the grants naming it)
-    }
-}
-
 /// A column's type as SQL names it, for an agent that writes SQL: as `SHOW CREATE` writes it (`types::shown`), so it
 /// reads back in a `CREATE TABLE` or a `CAST`: `BIGINT`, `VARCHAR(3)`, `DECIMAL(10, 2)`, `UUID`, an enum's type.
 fn sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_or_else(|| crate::objects::sql_type(t), crate::types::shown) }
 
-/// The tables and views `scope` may read, here and in the attached lakes (`list_tables`).
+/// The tables and views `scope` may read, here and in the attached lakes (`list_tables`): the catalog's one listing
+/// (`ddl::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
 async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
+    let here = crate::ddl::lake_name(&app.lake);
     let mut tables = vec![];
-    for (prefix, lake) in lakes(app) {
-        if !prefix.is_empty() && crate::users::across(&lake, prefix.trim_end_matches('.'), scope).await.is_err() {
-            continue; // (another database that signs in on its own: not even its names, as `pondra.tables`)
-        }
-        let views = lake.cat.scan::<View>("v/", "v0").await?;
-        // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there, a change log's for one)
-        let about: std::collections::BTreeMap<String, String> =
-            lake.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
-        for (key, m) in lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(k, _)| !crate::sys::hidden(k)) {
-            let name = &key[2..];
-            if !may_see(scope, &prefix, name) {
-                continue;
-            }
-            let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
-            let m = m.described(); // (SQL's names: ADR-022; a finished view's answers)
-            // (a table granted in part: the columns granted, as every listing shows them: `rights::Scope::columns`)
-            let shown = match prefix.is_empty() {
-                true => scope.columns(name),
-                false => scope.columns_named(&format!("{prefix}{name}")),
-            }
-            .flatten();
-            let reads = |c: &str| shown.as_ref().is_none_or(|s| s.contains(c));
-            let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && reads(c)).map(|(c, t)| json!({"name": c, "type": sql_type(&m, c, t)})).collect();
-            // (a key it may not read all of: no kind, key or merge either, which would say there is one)
-            let keyed = m.key.iter().all(|c| reads(c));
-            let kind = keyed.then_some(kind);
-            let key: Vec<&String> = m.key.iter().filter(|_| keyed).collect();
-            let merge: std::collections::BTreeMap<&String, &String> = m.merge.iter().filter(|(c, _)| keyed && reads(c)).collect();
-            let view = scope.shows_code().then(|| views.iter().find(|(k, _)| &k[2..] == name).map(|(_, v)| v.sql.clone())).flatten(); // (a view's code: `views::code_for_caller`)
-            tables.push(json!({"table": format!("{prefix}{name}"), "kind": kind, "key": key, "merge": merge, "columns": columns, "view": view, "about": about.get(name)}));
-        }
-        for (key, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
-            if !may_see(scope, &prefix, &key[2..]) {
-                continue;
-            }
-            tables.push(json!({"table": format!("{prefix}{}", &key[2..]), "kind": "view", "view": scope.shows_code().then(|| crate::views::shown(&v.sql)), "about": about.get(&key[2..])})); // (CREATE VIEW: run when read)
-        }
+    for o in crate::ddl::listed_for(&app.lake, scope).await? {
+        let table = o.named(&here);
+        let Some(m) = &o.meta else {
+            tables.push(json!({"table": table, "kind": "view", "view": o.sql, "about": o.about})); // (CREATE VIEW: run when read)
+            continue;
+        };
+        let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
+        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| json!({"name": c, "type": sql_type(m, c, t)})).collect();
+        // (a key it may not read all of: no kind, key or merge either, which would say there is one)
+        let key = o.key();
+        let keyed = key.len() == m.key.len();
+        let merge: std::collections::BTreeMap<&String, &String> = m.merge.iter().filter(|(c, _)| keyed && o.reads(c)).collect();
+        tables.push(json!({"table": table, "kind": keyed.then_some(kind), "key": key, "merge": merge, "columns": columns, "view": o.sql, "about": o.about}));
     }
     Ok(json!({"tables": tables}))
 }
@@ -362,50 +329,37 @@ impl Rows {
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let (out, heard) = crate::routines::with_notices(run(app, who, sql, job.map(String::from))).await;
-    answer(out, heard).await
+    answer(out, heard)
 }
 
-/// `sql` as POST /sql runs it (`routines::script`), as `role`: each statement audited once, by the
+/// `sql` as POST /sql runs it (`statement::run`), as `role`: each statement audited once, by the
 /// runner. Sent with no session, a script of several statements is one of its own, which ends
 /// with it (a transaction left open too), as POST /sql makes it.
-async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Answer> {
+async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Whole> {
     // A transaction word alone, with no session, has nothing to hold it: refused by name. Several statements in one call
-    // (BEGIN; …; COMMIT) run as one script, in a session of their own, so they are a transaction.
-    let parts = crate::routines::split(sql).len();
-    if crate::temp::current().is_none() && parts == 1 && crate::text::control(sql).is_some() {
+    // (BEGIN; …; COMMIT) run as one script, in a session of their own (`statement::run`), so they are a transaction.
+    if crate::temp::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
         return Err(crate::codes::coded("0A000", "a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives"));
     }
+    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    let own = (crate::temp::current().is_none() && parts > 1).then(|| crate::temp::of_script(who.name()));
-    // (named, so the future borrows values that live as long as it does)
-    let (params, views) = (HashMap::new(), HashMap::new());
-    let go = crate::routines::script(app, sql, &params, &views, who, job);
-    let out = match &own {
-        Some(s) => crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(s.clone())), go).await,
-        None => go.await,
-    };
-    own.inspect(|s| {
-        if let Some(at) = crate::temp::sessions(&app.lake) {
-            at.end(s);
-        }
-    });
-    out
+    crate::statement::run(app, req, how, who, &crate::statement::Rows).await?.whole()
 }
 
-/// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`).
+/// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`). Its `CALL` is the tool's own
+/// Pondra SQL, so no session's language reads it (`statement::run_rows`).
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
+    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let how = crate::statement::How { job, spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    let (out, heard) = crate::routines::with_notices(crate::routines::one(app, sql, who, job.map(String::from))).await;
-    answer(out, heard).await
+    let (out, heard) = crate::routines::with_notices(crate::statement::run_rows(app, req, how, who)).await;
+    answer(out, heard)
 }
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-async fn answer(out: Result<crate::answer::Answer>, heard: Vec<crate::answer::Notice>) -> Result<String> {
+fn answer(whole: Result<crate::answer::Whole>, heard: Vec<crate::answer::Notice>) -> Result<String> {
     let heard: Vec<String> = heard.iter().map(ToString::to_string).collect();
-    let whole = match out {
-        Ok(answer) => answer.whole().await,
-        Err(e) => Err(e),
-    };
     match whole.map(|w| (w.status.said, w.rows)) {
         Ok((None, batches)) => Rows { notices: heard, ..Rows::of(&batches, ROWS)? }.text(),
         Ok((Some(mut v), _)) => {

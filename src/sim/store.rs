@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 static BUCKETS: Mutex<Option<HashMap<String, Store>>> = Mutex::new(None);
 
 /// A sim cluster's one bucket: objects in memory, each stamped by the sim's clock.
-pub fn bucket() -> Arc<Bucket> { Arc::new(Bucket { objects: object_store::memory::InMemory::new(), stamps: Default::default() }) }
+pub fn bucket() -> Arc<Bucket> { Arc::new(Bucket { objects: object_store::memory::InMemory::new(), stamps: Default::default(), behind_ms: Default::default() }) }
 
 /// `sim://name` opens `bucket` as `faults` meet its calls, from now on, for the process that opens it next: its `Life`.
 pub fn give(name: &str, bucket: Arc<Bucket>, faults: Arc<Faults>) -> Arc<Life> {
@@ -57,9 +57,15 @@ pub(crate) fn open(at: &At) -> anyhow::Result<Store> {
 pub struct Bucket {
     objects: object_store::memory::InMemory,
     stamps: Mutex<HashMap<Path, chrono::DateTime<chrono::Utc>>>,
+    /// How far its clock reads behind the sim's, in ms (`behind`).
+    behind_ms: std::sync::atomic::AtomicI64,
 }
 
 impl Bucket {
+    /// Its clock reads `by` ms behind the sim's from now on: what it stamps an object with. So every machine whose clock
+    /// is the sim's (a process's own, with no node to set off: `sim::Faults::clock_off`) is that far ahead of it.
+    pub fn behind(&self, by: i64) { self.behind_ms.store(by, SeqCst); }
+
     /// `meta` as the sim's clock stamped it.
     fn stamped(&self, mut meta: ObjectMeta) -> ObjectMeta {
         if let Some(at) = lock(&self.stamps).get(&meta.location) {
@@ -70,7 +76,7 @@ impl Bucket {
 
     /// `at` was written now.
     fn stamp(&self, at: &Path) {
-        let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64).unwrap_or_default();
+        let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64 - self.behind_ms.load(SeqCst) * 1000).unwrap_or_default();
         lock(&self.stamps).insert(at.clone(), now);
     }
 }

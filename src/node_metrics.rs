@@ -35,6 +35,9 @@ pub struct Metric {
     pub help: &'static str,
     /// Its samples now, from the lake's node.
     pub read: fn(&Lake) -> Vec<Sample>,
+    /// Whether its samples are the whole process's, every lake it serves (a bucket's turns, the AI endpoint's requests,
+    /// the queries' turns), not the lake's: `pondra.metrics` gives them to a whole scope only (11-29 audit L4).
+    pub process: bool,
 }
 
 /// The registry's metrics section: every metric a node says, each name once, in the order the extensions added them.
@@ -77,12 +80,15 @@ fn by<K: Into<String>>(label: &'static str, them: impl IntoIterator<Item = (K, f
 }
 
 const fn counter(name: &'static str, help: &'static str, read: fn(&Lake) -> Vec<Sample>) -> Metric {
-    Metric { name, kind: Kind::Counter, help, read }
+    Metric { name, kind: Kind::Counter, help, read, process: false }
 }
 
 const fn gauge(name: &'static str, help: &'static str, read: fn(&Lake) -> Vec<Sample>) -> Metric {
-    Metric { name, kind: Kind::Gauge, help, read }
+    Metric { name, kind: Kind::Gauge, help, read, process: false }
 }
+
+/// The same metric, its samples the whole process's (`Metric::process`).
+const fn of_process(m: Metric) -> Metric { Metric { process: true, ..m } }
 
 /// The core's metrics: the node's counters (`metrics::Metrics`), its queries' turns, its memory, hot columns and caches.
 static CORE: &[Metric] = &[
@@ -90,8 +96,8 @@ static CORE: &[Metric] = &[
     counter("rows_in_total", "rows taken into the log here", |l| one(get(&l.node.metrics.rows_in))),
     counter("queries_total", "SQL queries run here", |l| one(get(&l.node.metrics.queries))),
     counter("query_errors_total", "SQL queries that failed", |l| one(get(&l.node.metrics.query_errors))),
-    gauge("queries_running", "SQL queries running here now, each on one of PONDRA_QUERIES' turns", |_| one(get(&RUNNING))),
-    gauge("queries_waiting", "SQL queries waiting here for a turn", |_| one(get(&WAITING))),
+    of_process(gauge("queries_running", "SQL queries running here now, each on one of PONDRA_QUERIES' turns", |_| one(get(&RUNNING)))),
+    of_process(gauge("queries_waiting", "SQL queries waiting here for a turn", |_| one(get(&WAITING)))),
     counter("query_seconds_total", "time spent in SQL queries", |l| one(get(&l.node.metrics.query_us) / 1e6)),
     counter("spread_queries_total", "queries run across the cluster from here", |l| one(get(&l.node.metrics.spread))),
     counter("shuffled_queries_total", "queries run across the cluster from here with a shuffle", |l| one(get(&l.node.metrics.shuffled))),
@@ -166,12 +172,13 @@ const COLUMNS: &[(&str, crate::lists::Cell)] = {
 };
 
 /// Every metric's samples now on `lake`, one row each, and one with a null value for a metric with none now: every metric
-/// is listed.
-fn rows(lake: &dyn std::any::Any) -> Vec<Value> {
+/// is listed. A reader whose scope isn't whole gets a process's metric (`Metric::process`) as one with none: another
+/// database's bucket or work is not its to see (11-29 audit L4).
+fn rows(lake: &dyn std::any::Any, whole: bool) -> Vec<Value> {
     let Some(lake) = lake.downcast_ref::<Lake>() else { return vec![] };
     let mut out = vec![];
     for m in crate::registry::get().section::<Entries>().all() {
-        let samples = (m.read)(lake);
+        let samples = if m.process && !whole { vec![] } else { (m.read)(lake) };
         if samples.is_empty() {
             // (a metric with no sample now, such as a bucket's turns on a lake in a folder: listed, its value null)
             out.push(serde_json::json!({"name": m.name, "kind": m.kind.word(), "labels": null, "value": null, "help": m.help}));
@@ -201,7 +208,7 @@ mod tests {
         let lake = lake().await;
         crate::metrics::add(&lake.node.metrics.object_writes, 7);
         let list = crate::lists::all().iter().find(|l| l.name == "metrics").expect("pondra.metrics");
-        let rows = crate::lists::rows_on(list, lake.as_ref());
+        let rows = crate::lists::rows_on(list, lake.as_ref(), true);
         let row = |name: &str, labels: Value| rows.iter().find(|r| r["name"] == name && r["labels"] == labels).unwrap_or_else(|| panic!("{name} {labels}")).clone();
         let writes = row("object_requests_total", "op=write".into());
         assert!(writes["value"].as_f64().is_some_and(|v| v >= 7.0) && writes["kind"] == "counter", "{writes}");
@@ -210,6 +217,25 @@ mod tests {
         let b = crate::lists::batch(list, &rows).expect("its columns");
         assert_eq!(b.schema().field(3).data_type(), &datafusion::arrow::datatypes::DataType::Float64);
         assert!(crate::lists::rows(list).is_empty(), "a docs page has no node's lake to read");
+    }
+
+    /// A reader whose scope isn't whole reads the lake's own counters, and each of the process's metrics (the queries'
+    /// turns, the AI endpoint's requests, every bucket's turns) as one with no sample now: listed, its value null (11-29
+    /// audit L4).
+    #[tokio::test]
+    async fn a_narrower_scope_reads_none_of_the_whole_process() {
+        let lake = lake().await;
+        crate::metrics::add(&lake.node.metrics.object_writes, 7);
+        let list = crate::lists::all().iter().find(|l| l.name == "metrics").expect("pondra.metrics");
+        let rows = crate::lists::rows_on(list, lake.as_ref(), false);
+        let of = |name: &str| rows.iter().filter(|r| r["name"] == name).collect::<Vec<_>>();
+        assert!(of("object_requests_total").iter().any(|r| r["labels"] == "op=write" && r["value"].as_f64().is_some_and(|v| v >= 7.0)), "the lake's own");
+        for name in ["queries_running", "queries_waiting", "ai_requests_total", "bucket_turns", "bucket_turns_most"] {
+            let them = of(name);
+            assert!(them.len() == 1 && them[0]["value"].is_null() && them[0]["labels"].is_null(), "{name}: {them:?}");
+        }
+        let whole = crate::lists::rows_on(list, lake.as_ref(), true);
+        assert!(whole.iter().any(|r| r["name"] == "queries_running" && r["value"].as_f64().is_some()), "a whole scope reads them");
     }
 
     /// A metric's name is one metric's.

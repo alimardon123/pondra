@@ -97,17 +97,36 @@ fn read(sql: &str) -> Option<String> {
     tokens.split(|t| *t == Token::SemiColon).next().and_then(headed)
 }
 
+/// The first words of `REFUSED`'s entries, lower-cased, sorted and built once: the front's pass triggers on them (`pass`),
+/// and `refusal` finds a script's statements that may be refused by them.
+static HEADS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut heads: Vec<&'static str> = REFUSED.iter().map(|e| e.words[0]).collect();
+    (heads.sort_unstable(), heads.dedup());
+    heads.into_iter().map(|h| -> &'static str { Box::leak(h.to_lowercase().into_boxed_str()) }).collect()
+});
+
+/// Whether a statement that begins `piece` may be one of `REFUSED`'s, by its first words: each entry's words against
+/// them, `*` any one, and from a word that is no plain word on (a string, a quoted name, `FORMAT=JSON`) any word, so a
+/// statement an entry refuses is never taken for one it doesn't. False: no entry's words begin it.
+fn may_be_refused(piece: &str) -> bool {
+    let words: Vec<&str> = crate::text::first_word(piece).split_whitespace().take(8).collect();
+    let plain = |w: &&str| w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    REFUSED.iter().any(|e| {
+        e.words.iter().enumerate().all(|(i, want)| match words.iter().take(i + 1).all(plain) {
+            true => words.get(i).is_some_and(|w| *want == "*" || w.eq_ignore_ascii_case(want)),
+            false => true, // (a word up to this one isn't plain: anything from there)
+        })
+    })
+}
+
 /// The front's pass of this module (`passes.rs`): `refused`, triggered by MySQL's `/*!`, by a refused entry's first word,
 /// and by a word or a bracket of a clause's look (`refusal`).
 pub(crate) fn pass() -> crate::passes::Pass {
-    let mut heads: Vec<&'static str> = REFUSED.iter().map(|e| e.words[0]).collect();
-    (heads.sort_unstable(), heads.dedup());
-    let heads = heads.into_iter().map(|h| -> &'static str { Box::leak(h.to_lowercase().into_boxed_str()) });
     let clauses = ["delete", "update", "alter", "apply", "output", "flatten", "database", "schema", "user", "current_user", "session_user", "system_user", "option", "pivot", "unpivot"];
     crate::passes::Pass {
         name: "dialect_stmts.refused",
         order: 20,
-        words: heads.chain(clauses).collect(),
+        words: HEADS.iter().copied().chain(clauses).collect(),
         marks: vec![&["/*!"], &["]", "."], &[".", "["], &["[dbo]"], &["from", "["], &["join", "["], &["into", "["], &["update", "["], &["table", "["]],
         run: crate::passes::Run::Refuse(refused),
     }
@@ -137,7 +156,8 @@ pub fn hint_refused(sql: &str) -> anyhow::Result<()> {
 
 /// The words of the refusal, or None: of each statement of `sql`, a clause of another database's (`clauses`), or the
 /// refusals section's entry its words begin, where it is this module's (`refusals::refusal`). A statement with none
-/// of a clause's words is tokenized here not at all, and the section tokenizes only one that spells an entry's words.
+/// of a clause's words is tokenized here not at all, and the section tokenizes only one that spells an entry's words;
+/// a script none of whose statements an entry's words may begin (`may_be_refused`) isn't tokenized either (11-29 audit L7).
 fn refusal(sql: &str) -> Option<String> {
     if crate::text::hint(sql).is_some() {
         return Some(HINT.to_string());
@@ -153,6 +173,12 @@ fn refusal(sql: &str) -> Option<String> {
     let clause = LOOK.is_match(sql);
     if !clause && !sql.contains(';') {
         return crate::refusals::refusal(sql, EXTENSION).map(|(_, why)| why); // (one statement, the front's: by its words)
+    }
+    // (with no comment in the text, each statement starts right after a `;` this split cuts at too, so its first words
+    // lead a piece; a `;` in a string only adds pieces, and a string is no plain word, so it never differs from an entry's.
+    // A `;` in a comment would cut a piece inside it: with one, the text is tokenized)
+    if !clause && !sql.contains("--") && !sql.contains("/*") && !sql.split(';').any(may_be_refused) {
+        return None;
     }
     let tokens = crate::text::tokens(sql)?;
     let solid = tokens.solid();
@@ -523,6 +549,25 @@ mod tests {
             "SELECT * FROM s PIVOT (sum(n) FOR k IN (m[k])) p", "SELECT [x] IN ([x]) FROM t",
         ] {
             assert_eq!(refusal(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_refused_statement_after_a_semicolon_is_refused_with_or_without_a_comment() {
+        let said = |sql: &str| refusal(sql).unwrap_or_else(|| panic!("{sql} not refused"));
+        assert!(said("SELECT 1; DESCRIBE TABLE customers").contains("write DESCRIBE customers"));
+        assert!(said("SELECT 1; /* a; b */ DESCRIBE TABLE customers").contains("write DESCRIBE customers"));
+        assert!(said("SELECT 1; -- a; b\nDESCRIBE TABLE customers").contains("write DESCRIBE customers"));
+        // (plain statements, whose first words are heads of refused entries: CREATE, SET and SHOW, but none of them refused)
+        assert_eq!(refusal("CREATE TABLE t (a INT); SET x = 1; SHOW TABLES; SELECT 'a;b'"), None);
+        // (none an entry's words may begin: the text is not tokenized)
+        assert_eq!(refusal("CREATE TABLE t (a INT); INSERT INTO t VALUES (1); SHOW TABLES; SELECT 'a;b'"), None);
+        for (piece, may) in [
+            ("CREATE TABLE t (a INT)", false), ("INSERT INTO t VALUES (1)", false), (" SHOW TABLES", false), ("SELECT 'a", false),
+            ("SHOW TABLES LIKE 'x'", true), ("\n describe table c", true), ("SET x = 1", true), ("SHOW 'a", true), ("EXPLAIN FORMAT=JSON SELECT 1", true),
+            ("SHOW TABLES HISTORY", true), ("CREATE OR REPLACE STREAM s", true), ("CREATE OR REPLACE VIEW v", false),
+        ] {
+            assert_eq!(may_be_refused(piece), may, "{piece}");
         }
     }
 }

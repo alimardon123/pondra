@@ -1256,16 +1256,25 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
     let mut all = vec![];
     for o in crate::ddl::listed_for(lake, scope).await? {
         let (catalog, schema, name) = (&o.lake, &o.schema, &o.name);
-        let Some(m) = o.meta else {
+        let Some(m) = o.meta.as_ref() else {
             all.push(serde_json::json!({"catalog": catalog, "schema": schema, "name": name, "kind": if o.kind == "external table" { "files" } else { o.kind }, "sql": o.sql}));
             continue;
         };
         let sealed = m.sealed.clone().unwrap_or_default();
         let (rows, bytes) = m.files.iter().fold((sealed.rows, sealed.bytes), |(r, b), f| (r + f.rows, b + f.bytes));
+        // (of a table granted in part, only the facts of the columns granted, as MCP and Flight list it: no fact names a
+        // column it may not read; a partition's expression is shown only to one that reads every column)
+        let (key, reads) = (o.key(), |c: &str| o.reads(c));
+        let keyed = key.len() == m.key.len();
+        let ttl = m.ttl.as_ref().filter(|(c, _)| reads(c));
+        let merge: BTreeMap<&String, &String> = m.merge.iter().filter(|(c, _)| keyed && reads(c)).collect();
         all.push(serde_json::json!({"catalog": catalog, "schema": schema, "name": name, "kind": o.kind, "rows": rows, "bytes": bytes,
-            "files": m.files.len() as u64 + sealed.files, "key": m.key, "partition": m.partition, "cluster": m.cluster, "publish": m.publish,
-            "not_null": not_null_columns(&m), "defaults": column_defaults(&m), "ttl": m.ttl.as_ref().map(|(c, s)| format!("{c}: {s} s")), "ttl_secs": m.ttl,
-            "merge": m.merge, "order_by": m.order, "sql": o.sql})); // (a materialized view's SQL: what the console scripts it as)
+            "files": m.files.len() as u64 + sealed.files, "key": key, "partition": m.partition.as_ref().filter(|_| o.shown.is_none()),
+            "cluster": m.cluster.iter().filter(|c| reads(c)).collect::<Vec<_>>(), "publish": m.publish,
+            "not_null": not_null_columns(m).into_iter().filter(|c| reads(c)).collect::<Vec<_>>(),
+            "defaults": column_defaults(m).into_iter().filter(|(c, _)| reads(c)).collect::<BTreeMap<_, _>>(),
+            "ttl": ttl.map(|(c, s)| format!("{c}: {s} s")), "ttl_secs": ttl,
+            "merge": merge, "order_by": m.order.as_ref().filter(|c| reads(c)), "sql": &o.sql})); // (a materialized view's SQL: what the console scripts it as)
     }
     Ok(serde_json::json!({"objects": all, "files": format!("{}/files/", lake.url.trim_end_matches('/'))}))
 }
