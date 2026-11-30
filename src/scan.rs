@@ -191,6 +191,11 @@ pub(crate) fn statistics(f: &crate::data_file::DataFile, rows: u64, counted: boo
     for (field, c) in schema.fields().iter().zip(s.column_statistics.iter_mut()).filter(|_| plain) {
         if let Some((lo, hi)) = crate::bounds::Ranged::range(f, field.name(), field.data_type()) {
             (c.min_value, c.max_value) = (Inexact(lo), Inexact(hi));
+            // (no NULL in it, when its entry knows: a top-N's bound `x IS NULL OR x > b`, as `DESC` puts NULLs first,
+            // then prunes the file by its range alone)
+            if f.nulls.as_ref().is_some_and(|n| !n.iter().any(|c| c == field.name())) {
+                c.null_count = Exact(0);
+            }
         }
     }
     s
