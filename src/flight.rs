@@ -502,37 +502,17 @@ where
     F: std::future::Future<Output = Result<Flown, Status>> + Send + 'static,
 {
     let held = lake.node.clone(); // (the body's count, and the rest of the statement's, are this node's)
-    let ear = crate::routines::Ear::default(); // (what the statement says before its first row: the response's headers, as HTTP's)
-    let heard = ear.clone();
-    let sent = worked(w, lake, session, async move {
-        let (hand, handed) = tokio::sync::oneshot::channel();
+    let (sent, said) = worked(w, lake, session, async move {
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
-        // over, the rest runs aside: then those two go on it, and only then, as an HTTP request's do)
+        // over, the rest runs aside: then those two go on it, as an HTTP request's do: its session here, who asked by `told`)
         let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
-        let pieces = crate::query::Pieces::new(hand);
-        let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
-        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(pieces.clone(), f)));
-        tokio::select! {
-            biased;
-            done = &mut go => match handed.try_recv() {
-                Ok(h) => {
-                    // (handed as the statement ended: its rows still come in pieces, then its End, which waits aside for room
-                    // in the answer's two parts: the client reads none until this returns)
-                    let how = ended(Ok(done));
-                    held.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await }); // (all it said: the headers)
-                    Ok(Sent::Pieces(h, held.drain.carried()))
-                }
-                Err(_) => done.map(|flown| Sent::Whole(flown, held.drain.carried())), // (its messages are written as the client reads them, as the pieces' are)
-            },
-            Ok(h) = &mut handed => {
-                // (the rest of the statement runs on the queries' runtime while the client reads its pieces, as the request that
-                // asked; the answer's End goes once it has ended: `Pieces::end`)
-                let rest = crate::panics::work(&held, true, in_session(session, go));
-                // (what it says after its first row is the run log's until Flight's final metadata carries it)
-                held.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await), vec![]).await });
-                Ok(Sent::Pieces(h, held.drain.carried()))
-            }
-        }
+        let statement = Box::pin(in_session(session, f));
+        Ok(match crate::query::told(&held, statement, true, ended).await {
+            // (its messages are written as the client reads them, as the pieces' are)
+            (crate::query::Told::Done(done), said) => (Sent::Whole(done?, held.drain.carried()), said),
+            // (what it says after its first row goes with its End, which Flight's stream doesn't read until its final metadata carries it)
+            (crate::query::Told::Handed(h), said) => (Sent::Pieces(h, held.drain.carried()), said),
+        })
     })
     .await?;
     let mut out = Response::new(match sent {
@@ -540,7 +520,7 @@ where
         Sent::Whole(Flown::Ipc(bytes), busy) => sent_as_kept(w, bytes, busy),
         Sent::Pieces(h, busy) => piece_stream(w, h, busy),
     });
-    if let Some(n) = crate::statement::notices(&ear.take()).and_then(|t| t.parse().ok()) {
+    if let Some(n) = crate::statement::notices(&said).and_then(|t| t.parse().ok()) {
         out.metadata_mut().insert("x-pondra-notices", n); // (later ones go to the run log of the procedure that said them)
     }
     Ok(out)
