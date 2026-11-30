@@ -91,6 +91,119 @@ def array_position(col, value):
                   f"array_position({x._name}, {v._name})")
 
 
+def _generated(sql, name, of):
+    """A generator's column (explode and its kin): `of` is the source column's name, which select looks up in the frame's
+    schema to refuse a map (a map is two columns, key and value, which one column can't be)."""
+    c = Column(sql, name)
+    c._explode_of = of
+    return c
+
+
+def explode(col):
+    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's)."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name)
+
+
+def explode_outer(col):
+    """As explode, but a NULL or empty array keeps its row, with a NULL element."""
+    x = _col(col)
+    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
+    return _generated(f"unnest({kept})", "col", x._name)
+
+
+class _Columns(list):
+    """A generator's columns (posexplode's `pos` and `col`), as select takes them: `df.select("*", F.posexplode("a"))`, and
+    `.alias("p", "v")` names them, as PySpark's does. Anything else a Column does is refused: they are two columns."""
+
+    def alias(self, *names):
+        if len(names) != len(self):
+            raise ValueError(f"alias: {len(self)} names for {len(self)} columns, not {len(names)}")
+        out = _Columns(c.alias(n) for c, n in zip(self, names))
+        for o, c in zip(out, self):
+            o._explode_of = getattr(c, "_explode_of", None)
+        return out
+
+    def __getattr__(self, name):
+        raise NotImplementedError(f"{name}: a generator's columns ({', '.join(c._name for c in self)}) are for select, and alias")
+
+
+def posexplode(col):
+    """The position and element of each element of the array, as two columns (`pos`, `col`), which select takes as its
+    columns (`df.select("*", F.posexplode("a"))`). A NULL or empty array drops its row."""
+    x = _col(col)
+    return _Columns([_generated(f"unnest(range(0, cardinality({x.sql})))", "pos", x._name),
+                     _generated(f"unnest({x.sql})", "col", x._name)])
+
+
+def posexplode_outer(col):
+    """As posexplode, but a NULL or empty array keeps its row, with NULL position and element."""
+    x = _col(col)
+    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
+    pos = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE range(0, cardinality({x.sql})) END)"
+    return _Columns([_generated(f"unnest({pos})", "pos", x._name), _generated(f"unnest({kept})", "col", x._name)])
+
+
+def inline(col):
+    """Refused: an array of structs becomes a column per field, named as the struct's fields, which a call doesn't know;
+    explode the array and select the fields (col.field) in spark.sql or with F.expr."""
+    raise NotImplementedError("inline(col): one column per struct field, named as the struct's fields, and a call doesn't know "
+                              "those names; explode the array, then select the fields in spark.sql or F.expr")
+
+
+def inline_outer(col):
+    """Refused, as inline."""
+    raise NotImplementedError("inline_outer(col): one column per struct field, named as the struct's fields, and a call doesn't "
+                              "know those names; explode_outer the array, then select the fields in spark.sql or F.expr")
+
+
+def sequence(start, stop, step=None):
+    """The integers from `start` to `stop` (both included) by `step`; by 1 when start is at most stop, else by -1. NULL where
+    an argument is. (The node's generate_series, which includes its stop; a date sequence isn't matched here.)"""
+    s, e = _col(start), _col(stop)
+    if step is None:
+        by, label = f"(CASE WHEN {s.sql} <= {e.sql} THEN 1 ELSE -1 END)", f"sequence({s._name}, {e._name})"
+    else:
+        t = _col(step)
+        by, label = t.sql, f"sequence({s._name}, {e._name}, {t._name})"
+    return Column(f"(CASE WHEN {s.sql} IS NULL OR {e.sql} IS NULL THEN NULL ELSE generate_series({s.sql}, {e.sql}, {by}) END)", label)
+
+
+def array_insert(arr, pos, value):
+    """The array with `value` inserted at the 1-based `pos`; a negative pos counts from the end (-1 is after the last element),
+    and a pos past the end pads with NULLs. NULL where the array or the pos is NULL. (Not matched: a negative pos that
+    reaches past the front of the array.)"""
+    if isinstance(pos, int) and not isinstance(pos, bool) and pos == 0:  # (Spark's INVALID_INDEX_OF_ZERO)
+        raise ValueError("array_insert: the position counts from 1 (or from -1 at the end); 0 isn't one")
+    x, p = _col(arr), _arg(pos)
+    v = value if isinstance(value, Column) else _lit(value)
+    n = f"CAST(cardinality({x.sql}) AS BIGINT)"
+    q = f"(CASE WHEN {p.sql} > 0 THEN CAST({p.sql} AS BIGINT) ELSE {n} + CAST({p.sql} AS BIGINT) + 2 END)"
+    base = f"(CASE WHEN {q} - 1 > {n} THEN array_resize({x.sql}, {q} - 1, NULL) ELSE {x.sql} END)"
+    inserted = (f"array_concat(array_slice({base}, 1, {q} - 1), make_array({v.sql}), "
+                f"array_slice({base}, {q}, CAST(cardinality({base}) AS BIGINT)))")
+    return Column(f"(CASE WHEN {x.sql} IS NULL OR {p.sql} IS NULL THEN NULL ELSE {inserted} END)",
+                  f"array_insert({x._name}, {p._name}, {v._name})")
+
+
+def regexp_extract_all(str, regexp, idx=1):  # noqa: A002 (PySpark's names)
+    """Refused: the node's regexp_match gives the first match's groups only, and it has no all-matches function."""
+    raise NotImplementedError("regexp_extract_all(str, regexp, idx): the node has no all-matches regex function (regexp_match "
+                              "gives the first match only); write the matches in spark.sql or with a UDF")
+
+
+def to_unix_timestamp(timestamp, format=None):  # noqa: A002 (PySpark's names)
+    """Seconds since the epoch of a timestamp, or of text in Spark's default `yyyy-MM-dd HH:mm:ss` (other text raises, as
+    Spark's ANSI mode does), read in UTC (the session's zone must be UTC: `_utc_session`). A format is refused: the node
+    parses no Java patterns (`yyyy-MM-dd`)."""
+    if format is not None:
+        raise NotImplementedError("to_unix_timestamp(timestamp, format): the node parses no Java patterns; "
+                                  "write it in spark.sql, or without a format")
+    _utc_session("to_unix_timestamp")
+    x = _col(timestamp)
+    return Column(f"to_unixtime({x.sql}, '%Y-%m-%d %H:%M:%S')", f"to_unix_timestamp({x._name}, yyyy-MM-dd HH:mm:ss)")
+
+
 def json_tuple(json, *fields):
     """Refused: one call makes a column for each field (c0, c1…), and a column is one value here."""
     raise NotImplementedError("json_tuple: one call makes a column per field, and a column is one value here; "

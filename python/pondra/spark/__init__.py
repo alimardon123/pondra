@@ -303,6 +303,8 @@ def _bind_col(c, names):
     ordered = getattr(c, "_ordered", None)
     if ordered is not None:
         out._ordered = lambda order: _bind_text(ordered(order), names)
+    if getattr(c, "_explode_of", None) is not None:  # (a generator's source, which select checks for a map)
+        out._explode_of = _bind_text(c._explode_of, names, label=True)
     return out
 
 
@@ -1135,9 +1137,31 @@ class DataFrame:
     def printSchema(self):
         print("root\n" + "\n".join(f" |-- {f.name}: {f.type} (nullable = {str(f.nullable).lower()})" for f in self._f.schema))
 
+    def _refuse_maps(self, cs):
+        """Refused by the frame's type of the source column (a name the schema doesn't have is left to the node): explode /
+        posexplode of a map is two columns (key, value) that one column of a select can't be, and `struct.*` (the
+        struct's fields as columns) isn't expanded here."""
+        srcs = [c._explode_of.lower() for c in cs if getattr(c, "_explode_of", None)]
+        stars = [c.sql[1:-3].lower() for c in cs if c.sql.startswith('"') and c.sql.endswith('.*"')]
+        if not srcs and not stars:
+            return
+        try:
+            types = {f.name.lower(): str(f.type).lower() for f in self.schema}
+        except Exception:
+            return
+        for s in srcs:
+            if "map" in types.get(s, ""):
+                raise NotImplementedError(f"explode of a map ({s}): a map is two columns, key and value, and a select's column is one; "
+                                          "write map_keys and map_values in spark.sql, or LATERAL VIEW explode")
+        for s in stars:
+            if types.get(s, "").startswith("struct"):
+                raise NotImplementedError(f"select({s}.*): the struct's fields as columns aren't expanded here; select each field "
+                                          f"({s}.field), or write the select in spark.sql")
+
     # columns
     def select(self, *cols):
         cs = self._bound(_cols(cols))
+        self._refuse_maps(cs)
         _distinct(cs, self._names())
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
