@@ -1096,7 +1096,7 @@ mod tests {
     /// version kept; and once its retention has passed they go, the table written to or not.
     #[tokio::test]
     async fn a_keyed_tables_history_merges_and_goes_after_its_retention() {
-        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::array::{Array, AsArray};
         crate::auth::as_node(async {
             let url = format!("memory://keyed-history-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
@@ -1123,6 +1123,13 @@ mod tests {
             assert_eq!(live + kept, 26, "each of the 26 versions once, in a file or the history ({live} + {kept})");
             assert!(m.versions.len() < 8 && m.versions.iter().any(|f| f.rows >= 8), "history files merged: {:?}", m.versions.iter().map(|f| f.rows).collect::<Vec<_>>());
             assert!(m.versions.iter().all(|f| f.until > 0));
+            // (each version knows the version its next came in, after its own: as of n, `_version <= n < _dead_in`)
+            let sys = crate::sys::with_sys(&m);
+            let read = crate::query::files_once(&lake, &lake.session(), &m.versions.iter().collect::<Vec<_>>(), &sys, &crate::tier::history_schema(&sys).unwrap()).await.unwrap();
+            for b in read.select_columns(&["_version", "_dead_in"]).unwrap().collect().await.unwrap() {
+                let (v, dead) = (b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>(), b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>());
+                assert!((0..b.num_rows()).all(|i| dead.is_valid(i) && dead.value(i) > v.value(i)), "{v:?} {dead:?}");
+            }
             let b = app.query("SELECT v FROM k WHERE id = 1", Some("0"), &node.scope).await.unwrap();
             assert_eq!(b[0].column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 123, "reads see the newest");
             // (its retention down to nothing: the next maintain lets every history file go, with nothing new to tier)
@@ -1135,6 +1142,8 @@ mod tests {
             let after = meta().await;
             assert!(after.versions.is_empty(), "its history went");
             assert!(m.versions.iter().all(|f| after.garbage.iter().any(|(p, _)| *p == f.path)), "to garbage, deleted after the grace");
+            let (v, ms) = after.past_from.unwrap();
+            assert!(m.versions.iter().all(|f| v >= f.ord && ms >= f.until), "its past is whole only from after the versions that went: ({v}, {ms})");
         })
         .await
     }

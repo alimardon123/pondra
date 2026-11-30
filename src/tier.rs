@@ -369,12 +369,31 @@ pub(crate) fn keeps_past(meta: &TableMeta) -> bool { upsert(meta) && meta.publis
 fn keep_ms(meta: &TableMeta) -> u64 { meta.retention_secs.map_or(crate::ddl::KEEP_MS, |s| s * 1000) }
 
 /// A keyed table's history files whose last version left its retention go, after the grace as replaced files do. (Not
-/// `TableMeta::discard`: a history file is no file of the table's, which its past would read.)
-fn let_go_history(meta: &mut TableMeta, now: u64) {
+/// `TableMeta::discard`: a history file is no file of the table's, which its past would read.) The newest version and
+/// time (ms) their versions left the past by: a file's `ord`, its job's last segment, which every version it let go was
+/// replaced by then, and its `until`.
+fn let_go_history(meta: &mut TableMeta, now: u64) -> (u64, u64) {
     let keep = keep_ms(meta);
     let (gone, kept): (Vec<DataFile>, Vec<DataFile>) = std::mem::take(&mut meta.versions).into_iter().partition(|f| f.until + keep < now);
     meta.versions = kept;
+    let left = gone.iter().fold((0, 0), |(v, ms), f| (v.max(f.ord), ms.max(f.until)));
     meta.garbage.extend(gone.into_iter().map(|f| (f.path, now)));
+    left
+}
+
+/// The newest version and time (ms) that the versions in `files` that left the past before `from` (ms) left it by: the
+/// ones a history merge leaves out (`Kind::History`). A row written without its `_dead_in` counts as its file's `ord`.
+async fn left_before(lake: &Lake, meta: &TableMeta, files: &[DataFile], from: u64) -> Result<(u64, u64)> {
+    use datafusion::arrow::{array::AsArray, datatypes::{DataType, Int64Type}};
+    use datafusion::functions_aggregate::expr_fn::max;
+    use datafusion::prelude::{cast, ident, lit};
+    let ctx = lake.session();
+    let df = crate::query::files_once(lake, &ctx, &files.iter().collect::<Vec<_>>(), meta, &history_schema(meta)?).await?;
+    let (at, ord) = (cast(ident("_dead_at"), DataType::Int64), files.iter().map(|f| f.ord).max().unwrap_or(0) as i64);
+    let dead_in = datafusion::functions::expr_fn::coalesce(vec![ident("_dead_in"), lit(ord)]);
+    let b = df.filter(at.clone().lt(lit(from as i64 * 1000)))?.aggregate(vec![], vec![max(dead_in).alias("v"), max(at).alias("t")])?.collect().await?;
+    let value = |i: usize| b.iter().find(|b| b.num_rows() > 0).map(|b| b.column(i).as_primitive::<Int64Type>()).filter(|c| c.is_valid(0)).map_or(0, |c| c.value(0).max(0) as u64);
+    Ok((value(0), value(1) / 1000))
 }
 
 /// A keyed table's history files to merge (I2): 8 or more of about one size (`class`), 8 at a time and at most
@@ -408,16 +427,26 @@ fn history_untidy(meta: &TableMeta) -> bool {
 async fn tidy_history(lake: &Lake, table: &str, meta: &mut TableMeta, nodes: &[String], me: &str) -> Result<bool> {
     let now = crate::log::now_ms();
     let before = meta.versions.len();
-    let_go_history(meta, now);
+    let mut left = let_go_history(meta, now);
     let runs = history_runs(meta);
     if !runs.is_empty() {
         let from = now.saturating_sub(keep_ms(meta));
+        for run in &runs {
+            let (v, ms) = left_before(lake, meta, run, from).await?;
+            left = (left.0.max(v), left.1.max(ms));
+        }
         let jobs = runs.iter().map(|r| Job::new(table, meta, Kind::History { files: r.clone(), from })).collect();
         let merged = deal(lake, jobs, nodes, me).await?;
         let old: std::collections::HashSet<String> = runs.concat().into_iter().map(|f| f.path).collect();
         meta.versions.retain(|f| !old.contains(&f.path));
         meta.garbage.extend(old.into_iter().map(|p| (p, now)));
         meta.versions.extend(merged);
+    }
+    // (versions that left the past are no longer read as of a commit before they left it: `AT` before that is refused, as
+    // an append table's past is past a purge, `past::kept_since`)
+    if left != (0, 0) {
+        let (v, ms) = meta.past_from.unwrap_or_default();
+        meta.past_from = Some((v.max(left.0), ms.max(left.1)));
     }
     Ok(!runs.is_empty() || meta.versions.len() != before)
 }
@@ -897,7 +926,7 @@ async fn kept(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_delete
             let column = |name: &str| b.column_by_name(name).with_context(|| format!("{table}'s versions: no {name}"));
             let stay = and(&is_null(column("__next")?)?, column("__stays")?.as_any().downcast_ref().context("__stays is a boolean")?)?;
             rows.push(pick(&filter_record_batch(b, &stay)?, &cols)?);
-            later.push(pick(&filter_record_batch(b, &not(&stay)?)?, &cols.iter().copied().chain(["_ord", "_dead_at"]).collect::<Vec<_>>())?);
+            later.push(pick(&filter_record_batch(b, &not(&stay)?)?, &cols.iter().copied().chain(["_ord", "_dead_at", "_dead_in"]).collect::<Vec<_>>())?);
         }
         Ok((rows, later))
     };
@@ -941,12 +970,13 @@ async fn kept(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_delete
     }
 }
 
-/// A keyed table's history files as they are written (`kept`): its columns, each row's `_ord` and `_dead_at`.
-fn history_schema(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> {
+/// A keyed table's history files as they are written (`kept`): its columns, each row's `_ord`, `_dead_at` and `_dead_in`.
+pub(crate) fn history_schema(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     let mut fields: Vec<FieldRef> = meta.schema()?.fields().iter().cloned().collect();
     fields.push(std::sync::Arc::new(Field::new("_ord", DataType::UInt64, true)));
     fields.push(std::sync::Arc::new(Field::new("_dead_at", crate::sys::time(), true)));
+    fields.push(std::sync::Arc::new(Field::new("_dead_in", DataType::Int64, true)));
     Ok(std::sync::Arc::new(Schema::new(fields)))
 }
 
@@ -1708,6 +1738,32 @@ mod tests {
         let ids: Vec<i64> = kept.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
         assert_eq!(ids, [2, 3], "gone at 1 s, before the past from 2 s on");
         assert!(super::kept_since(&[], 2_000).unwrap().is_empty());
+    }
+
+    /// What a history merge leaves out moves where the past is whole from (`left_before`): the newest `_dead_in` and
+    /// `_dead_at` of the versions that left before the cut. A row written with no `_dead_in` counts as its file's `ord`.
+    #[tokio::test]
+    async fn a_history_merge_says_how_far_the_versions_it_leaves_out_reach() -> Result<()> {
+        use datafusion::arrow::array::{new_null_array, ArrayRef, Int64Array, TimestampMicrosecondArray};
+        let dir = std::env::temp_dir().join(format!("pondra-left-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"]], "key": ["id"]}"#).await?;
+        let meta = lake.cat.get::<TableMeta>(&table_key("k")).await?.unwrap();
+        let schema = history_schema(&meta)?;
+        let columns = schema.fields().iter().map(|f| match f.name().as_str() {
+            "id" => std::sync::Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            "_dead_at" => std::sync::Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000, 3_000_000]).with_timezone("UTC")),
+            "_dead_in" => std::sync::Arc::new(Int64Array::from(vec![Some(5), None, Some(9)])),
+            _ => new_null_array(f.data_type(), 3),
+        }).collect();
+        let file = write_file(&lake, "k", &[RecordBatch::try_new(schema, columns)?], &[]).await?.unwrap();
+        let file = [DataFile { ord: 7, until: 3_000, ..file }];
+        assert_eq!(left_before(&lake, &meta, &file, 2_500).await?, (7, 2_000), "1 and 2 left before 2.5 s: in 5, and 2 in its file's 7");
+        assert_eq!(left_before(&lake, &meta, &file, 1_500).await?, (5, 1_000));
+        assert_eq!(left_before(&lake, &meta, &file, 500).await?, (0, 0), "none left before 0.5 s");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     use super::*;
