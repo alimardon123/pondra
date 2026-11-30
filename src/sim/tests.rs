@@ -72,6 +72,58 @@ async fn a_frozen_leader_is_fenced_and_rejoins_as_a_follower() {
     }
 }
 
+/// A leader's death drops no query a member is running (step 11, piece 11.11). Member 1 coordinates a query spread over
+/// the three; member 2 is frozen for 12 s as its first step has put its pieces, which holds the query past the takeover (a
+/// lease, 5 s), and the leader, member 0, is killed then. A live member stands in for member 0's part
+/// (`spmd::stand_in`), member 1 claims the next term (member 2 can't), and restarts to lead it: before it does, its
+/// requests answer (`drain::rejoin`). The query answers as on one node while member 1 waits to restart, which it does
+/// once it has. (Before, member 1 restarted under the query. In the program a restart runs the binary again, which
+/// dropped the query: it answered an error on Google Cloud, 11-30. In the sim a halted node's request runs on, so what
+/// this checks is that the restart waited for it: with `PONDRA_REJOIN_DRAIN_SECS=0` member 1 isn't waiting.)
+#[tokio::test(start_paused = true)]
+async fn a_leaders_death_drops_no_query_a_member_is_running() {
+    const FROZEN: Duration = Duration::from_secs(12);
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+        // (member 1 coordinates: it spreads over the members it knows of, which its leader's answers tell it)
+        c.until("member 1 knows all three", Duration::from_secs(30), || async { c.known(1).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let here = c.sql(1, q).await.unwrap();
+        let before = c.node(1).expect("member 1 runs");
+        c.faults(2).freeze_at("after_shuffle_put");
+        let thaw = async {
+            let _ = c.until("member 2 freezes", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+            c.kill(0); // (the query waits on member 2 meanwhile: member 0 dies mid-query)
+            tokio::time::sleep(FROZEN).await;
+            c.faults(2).thaw();
+        };
+        let ask = async {
+            let began = crate::clock::Instant::now();
+            let asked = c.ask(1, "POST", "/sql?spread=1", format!("{q} -- through a leader's death").into_bytes()).await;
+            (asked, began.elapsed(), before.drain.draining())
+        };
+        let ((), (asked, took, waiting)) = tokio::join!(thaw, ask);
+        let (status, spread) = asked.unwrap_or_else(|e| panic!("seed {seed}: no answer after {took:?}: {e}"));
+        assert_eq!(status, 200, "seed {seed}: after {took:?}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the leader's death");
+        assert!(waiting, "seed {seed}: member 1 was waiting to restart when its query answered (after {took:?})");
+        c.until("member 1 restarted to rejoin", Duration::from_secs(60), || async { c.node(1).is_some_and(|n| n.id != before.id) && c.role(1).await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        println!("seed {seed}: the leader killed mid-query, which answered as on one node after {took:?}; member 1 restarted after it");
+    }
+}
+
 /// A new leader whose machine's clock is two minutes behind the last leader's (past SlateDB's 10 s of grace) still writes,
 /// and keeps leading: its term claim read the bucket's clock in its own record's stamp, and its catalog ticks on that
 /// (`terms::read_clock`). On its own clock, its catalog's first write was refused (a tick behind the catalog's last), and

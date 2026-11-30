@@ -16,13 +16,31 @@ use crate::clock::Instant;
 /// Run a request of `node`'s: `Err` (the panic's message) if it panicked. It is counted in flight as it comes (its node
 /// stopping waits for it: `drain.rs`), and the future holds no borrow of the node.
 pub fn door<T>(node: &crate::node_state::NodeState, f: impl Future<Output = T>) -> impl Future<Output = Result<T, String>> {
-    caught(node.drain.busy(), f)
+    let (busy, depth) = counted(node); // (taken where the request came in: in its task, inside the door around it)
+    caught(busy, depth, f)
 }
 
-/// `door`, with its place in its node's count of requests in flight already taken.
-async fn caught<T>(busy: crate::node_state::Busy, f: impl Future<Output = T>) -> Result<T, String> {
+tokio::task_local! {
+    /// How many places in its node's count of requests in flight the work of this task holds: one for each counted
+    /// [`door`] or [`work`] it runs inside (a query's request comes through both). A restart asked from inside a request
+    /// doesn't wait for those (`drain::rejoin`).
+    static HELD: usize;
+}
+
+/// The places in its node's count of requests in flight that the running task's request holds (`HELD`): 0 outside one.
+pub(crate) fn own() -> usize { HELD.try_with(|n| *n).unwrap_or(0) }
+
+/// A request's place in `node`'s count (`Drain::busy`), and the places held with it, the ones around it too.
+fn counted(node: &crate::node_state::NodeState) -> (crate::node_state::Busy, usize) {
+    let busy = node.drain.busy();
+    let depth = own() + usize::from(busy.counted());
+    (busy, depth)
+}
+
+/// `door`, with its place in its node's count of requests in flight already taken, and the places it holds (`HELD`).
+async fn caught<T>(busy: crate::node_state::Busy, depth: usize, f: impl Future<Output = T>) -> Result<T, String> {
     let _busy = busy;
-    AssertUnwindSafe(f).catch_unwind().await.map_err(|p| crate::spawns::said(&*p))
+    HELD.scope(depth, AssertUnwindSafe(f).catch_unwind()).await.map_err(|p| crate::spawns::said(&*p))
 }
 
 /// Run a request on the runtime queries run on, as [`door`] does. Queries and the node's own work
@@ -39,18 +57,19 @@ async fn caught<T>(busy: crate::node_state::Busy, f: impl Future<Output = T>) ->
 /// watch loop, so it watches each poll of one instead (`oom::polled`), and answers its own [`crate::oom::PAGE_OOM`].
 /// Any other request is not wrapped, and runs where it came in or on the queries' runtime, as the others do.
 pub fn work<T: Send + 'static>(node: &crate::node_state::NodeState, stoppable: bool, f: impl Future<Output = T> + Send + 'static) -> impl Future<Output = Result<T, String>> + Send + 'static {
-    worked(node.drain.busy(), node.metrics.clone(), stoppable, node.one_runtime, f) // (counted as it comes, as `door` counts it)
+    let (busy, depth) = counted(node); // (counted as it comes, as `door` counts it)
+    worked(busy, depth, node.metrics.clone(), stoppable, node.one_runtime, f)
 }
 
-/// `work`, with its place in its node's count of requests in flight already taken.
-async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, metrics: std::sync::Arc<crate::metrics::Metrics>, stoppable: bool, one_runtime: bool, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
+/// `work`, with its place in its node's count of requests in flight already taken, and the places it holds (`HELD`).
+async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, metrics: std::sync::Arc<crate::metrics::Metrics>, stoppable: bool, one_runtime: bool, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
     use futures::future::{Aborted, Either};
     use std::sync::atomic::Ordering::Relaxed;
     // (a page's one thread runs no watch loop beside a request, so each poll of a stoppable one is watched: `oom::polled`)
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(line) = stoppable.then(crate::oom::line).flatten() {
-            return caught(busy, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, f)).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
+            return caught(busy, depth, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, f)).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
         }
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -94,9 +113,9 @@ async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, metrics: std::
     crate::oom::wake(); // (the watch looks now, once this request is in RUNNING: it may be one to stop)
     let mut stop = Stop(id, None);
     let out = if !long {
-        caught(busy, f).await
+        caught(busy, depth, f).await
     } else {
-        apart(caught(busy, f), &mut stop.1).await
+        apart(caught(busy, depth, f), &mut stop.1).await
     };
     match out? {
         Ok(v) => Ok(v),
@@ -277,6 +296,18 @@ mod tests {
             assert_eq!(running.get(&u64::MAX).expect("the read one").noted, 5, "a read one keeps its own");
         }
         RUNNING.lock().unwrap().retain(|id, _| *id < u64::MAX - 1);
+    }
+
+    // (a restart asked from inside a request waits for the others in flight, never for the places its own holds: a query's
+    // request holds two, its door's and its work's; `door` alone here, as `work` is seen by the memory watch's tests)
+    #[tokio::test]
+    async fn a_request_knows_the_places_it_holds_in_its_nodes_count() {
+        let node = crate::node_state::NodeState::unhosted();
+        assert_eq!(own(), 0, "outside a request");
+        let held = door(&node, async { (own(), door(&node, async { (own(), node.drain.in_flight()) }).await) }).await;
+        assert_eq!(held, Ok((1, Ok((2, 2)))), "a request inside another holds both places");
+        node.drain.begin();
+        assert_eq!(door(&node, async { own() }).await, Ok(0), "one that came once the drain began holds none");
     }
 
     // (one test, not two: the running requests are the process's, and a parallel test's stop would be
