@@ -57,6 +57,9 @@ pub fn format(name: Option<&str>) -> &'static Format {
 
 pub fn content_type(format: Option<&str>) -> &'static str { self::format(format).content_type }
 
+/// Every format's name, as `?format=` and `pondra sql --format` take them.
+pub fn format_names() -> impl Iterator<Item = &'static str> { FORMATS.iter().map(|f| f.name) }
+
 /// The formats an answer can be sent in pieces of (the others are rendered whole).
 pub fn streams(format: Option<&str>) -> bool { self::format(format).shape.is_some() }
 
