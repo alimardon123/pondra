@@ -34,6 +34,7 @@ use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+use pgwire::messages::data::RowDescription;
 use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -72,7 +73,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), shape: Default::default(), ended: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -132,6 +133,8 @@ struct Backend {
     me: std::sync::Weak<Backend>,                          // (a statement runs on the queries' runtime: `told`)
     parsed: std::sync::Mutex<std::collections::HashSet<String>>, // (the names its Parses gave, which pgwire's store can't list: `forgotten`)
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
+    shape: std::sync::Mutex<Option<crate::pg_types::Shape>>, // (the columns of the query whose rows may go to `told` as its plan makes them: `streamed`)
+    ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
 }
 
 /// What a statement drops of the statements the protocol prepared (a Parse's), as Postgres's does.
@@ -682,41 +685,120 @@ impl Backend {
             return Ok(Response::Execution(tag(&kind, Some(v["rows"].as_u64().unwrap_or(0)))));
         }
         let catalog = crate::pg_catalog::wanted(&sql);
+        // (its uuids and Postgres names, from the statement as written; a catalog query has names only. Read before its rows:
+        // an answer that goes to `told` as its plan makes it is typed by them there, `streamed`)
+        let shape = crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await;
         let batches = match catalog {
             true => crate::pg_catalog::answer(&self.app.lake, &sql, if user.is_empty() { "pondra" } else { user }, &self.who().scope).await.map_err(self.err())?,
-            false => self.answer(&sql).await.map_err(self.err())?,
+            false => {
+                *self.shape.lock().unwrap() = Some(shape.clone());
+                self.answer(&sql).await.map_err(self.err())?
+            }
         };
+        if crate::query::handed().is_some() {
+            return Ok(Response::EmptyQuery); // (its rows went to `told` as its plan made them: only the statement's end is left)
+        }
         let schema = match batches.first() {
             Some(b) => b.schema(),
             None => self.schema(&sql, user).await?,
         };
-        // (its uuids and Postgres names, from the statement as written; a catalog query has names only)
-        let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
+        let schema = crate::pg_types::typed(&schema, &shape);
         Ok(Response::Query(rows(&schema, batches, format)?))
     }
 
     /// `run`, the notices its procedures send (what they print) sent first: psql shows NOTICE. They wait in the client's
     /// buffer (`feed`) and leave with the answer, in its one write (pgwire feeds an answer and writes it at ReadyForQuery):
     /// a write each, a DO that printed 8 lines took 9 writes, and a connection idle a while sends its first ones slowly
-    /// (TCP's slow start after idle).
-    async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+    /// (TCP's slow start after idle). `streams`: a query's answer past `query::stream_bytes` comes here as its plan makes
+    /// it (`answer` arms the hand for rows), for a door that writes it before the next statement runs; what the statement
+    /// says after its first row goes with its End (`rows_out`).
+    async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, format: &Format, streams: bool) -> PgWireResult<Response> {
         let t0 = crate::clock::Instant::now();
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
         let who = self.signed().await?;
-        let run = async move {
+        let (hand, handed) = tokio::sync::oneshot::channel();
+        let pieces = crate::query::Pieces::new(hand);
+        let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
+        let (ear, its) = (crate::routines::Ear::default(), pieces.clone());
+        let run = ear.scope(async move {
             let session = me.named();
-            crate::routines::with_notices(crate::temp::SESSION.scope(session, crate::auth::WHO.scope(who, me.caught(&u, &q, &f)))).await
+            // (boxed where it is made: a statement's future is big, and the scopes around it would each move it)
+            let caught = Box::pin(crate::temp::SESSION.scope(session, crate::auth::WHO.scope(who, me.caught(&u, &q, &f))));
+            match streams {
+                true => crate::query::PIECES.scope(its, caught).await,
+                false => caught.await, // (no hand: its answer is collected)
+            }
+        });
+        let node = &self.app.lake.node;
+        let mut go = Box::pin(crate::panics::work(node, true, run)); // (stoppable for memory: `oom.rs`)
+        let (ended, said) = tokio::select! {
+            biased;
+            done = &mut go => match handed.try_recv() {
+                Ok(answer) => {
+                    // (handed as the statement ended: its End waits aside for room in the answer's two parts, which the
+                    // client reads only once this returns; all it said comes before its rows)
+                    let how = statement_end(done);
+                    node.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await });
+                    (Err(answer), ear.take())
+                }
+                Err(_) => (Ok(done), ear.take()),
+            },
+            Ok(answer) = &mut handed => {
+                // Its rows go to the client as its plan makes them; the rest of the statement (its transaction's state, its
+                // audit line) runs aside, in its scopes, and the answer's End waits for it (`query::Pieces::end`). What it
+                // says from now on goes with that End, which the door writes after the rows (`rows_out`).
+                let (said, late) = (ear.take(), ear.clone());
+                node.tasks.aside(crate::auth::caller(), async move {
+                    let how = statement_end(go.await);
+                    pieces.end(how, late.take()).await
+                });
+                (Err(answer), said)
+            }
         };
-        let (out, heard) = crate::panics::work(&self.app.lake.node, true, Box::pin(run)).await.unwrap_or_else(|m| (Err(self.err()(anyhow::anyhow!(m))), vec![])); // (stoppable for memory: `oom.rs`)
-        for n in heard {
+        for n in said {
             // (each with its own severity and code: a WARNING is a WARNING, a cut answer's among them, `answer::cut_said`)
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text).into())).await; // (a client gone: the answer fails too)
+            let _ = client.feed(notice(n)).await; // (a client gone: the answer fails too)
         }
+        let shape = self.shape.lock().unwrap().take();
+        let out = match ended {
+            Ok(done) => {
+                *self.ended.lock().unwrap() = None;
+                done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m))))
+            }
+            Err(answer) => {
+                let (rows, ended) = self.streamed(answer, shape.unwrap_or_default(), format);
+                *self.ended.lock().unwrap() = Some(ended);
+                Ok(Response::Query(rows))
+            }
+        };
         if trace() {
             eprintln!("pg told: {} µs: {}", t0.elapsed().as_micros(), sql.chars().take(60).collect::<String>());
         }
         out
+    }
+
+    /// An answer handed to `told` as its plan makes it: its rows as DataRows, encoded a batch at a time as the client takes
+    /// them, typed as `run` read the statement's columns (`shape`). One whose statement fails after its rows ends with that
+    /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
+    fn streamed(&self, answer: crate::answer::Answer, shape: crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
+        let schema = crate::pg_types::typed(&answer.schema, &shape);
+        let (info, types) = fields(&schema, &|i| format.format_for(i));
+        let (each, marked, failed) = (info.clone(), schema.fields().clone(), self.err());
+        let ended = crate::answer::Ended::default();
+        let rows = futures::StreamExt::flat_map(answer.batches_then(ended.clone()), move |b| {
+            stream::iter(match b {
+                Ok(b) => each_row(&b, &marked, &types, |cols, i| {
+                    let mut row = DataRowEncoder::new(each.clone());
+                    for (c, f) in cols.iter().zip(each.iter()) {
+                        field!(&mut row, c, i, f.datatype())?;
+                    }
+                    Ok(row.take_row())
+                }),
+                Err(e) => vec![Err(failed(e))],
+            })
+        });
+        (QueryResponse::new(info, rows), ended)
     }
 
     /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
@@ -978,9 +1060,19 @@ impl Backend {
             true => None, // (a cut answer says so each time it is asked: `answer::cut`)
             false => self.app.remembers(sql, &scope).await,
         };
-        let Some(version) = version else { return crate::app::answering(self.app.query(sql, None, &scope)).await };
+        // (past `query::stream_bytes`, its rows go to `told` as its plan makes them: each waits for the client as long as an
+        // idle session lives, so a portal suspended between Executes holds its answer until then)
+        let patience = || crate::env::secs("PONDRA_SESSION_IDLE_SECS");
+        let Some(version) = version else {
+            let _armed = crate::query::arm_rows(patience);
+            return crate::app::answering(self.app.query(sql, None, &scope)).await;
+        };
         let run = || async {
+            let _armed = crate::query::arm_rows(patience);
             let batches = crate::app::answering(self.app.query(sql, None, &scope)).await?;
+            if crate::query::handed().is_some() {
+                return Ok((None, batches)); // (its rows went to `told` as its plan made them: nothing to keep, `remembered`)
+            }
             let keep = match batches.iter().map(|b| b.get_array_memory_size()).sum::<usize>() <= crate::app::Results::BIGGEST {
                 true => Some(crate::answer::ipc(&batches)?.into()),
                 false => None, // (a big answer: `Results` keeps none past `Results::BIGGEST`, nor encodes it to find out)
@@ -1112,6 +1204,20 @@ fn rows(schema: &Schema, batches: Vec<RecordBatch>, format: &Format) -> PgWireRe
         Ok(row.take_row())
     }));
     Ok(QueryResponse::new(info, stream::iter(rows)))
+}
+
+/// How a statement whose rows went to `told` as its plan made them ended, for its answer's `End` (`query::Pieces::end`): its
+/// error with its code, or a panic's words.
+fn statement_end(out: Result<PgWireResult<Response>, String>) -> anyhow::Result<()> {
+    match out {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(PgWireError::UserError(info))) => Err(match crate::codes::received(&info.code) {
+            Some(code) => crate::codes::coded(code, info.message.clone()),
+            None => anyhow::anyhow!(info.message.clone()),
+        }),
+        Ok(Err(e)) => Err(anyhow::anyhow!(e.to_string())),
+        Err(panicked) => Err(anyhow::anyhow!(panicked)),
+    }
 }
 
 /// Columns as Postgres sees them, and the Arrow types their values are sent as.
@@ -1800,22 +1906,61 @@ impl SimpleQueryHandler for Backend {
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let user = self.user_of(client);
         let mut out = vec![];
-        for q in crate::routines::split(query).iter().map(|q| q.trim()) {
+        let statements = crate::routines::split(query);
+        // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
+        // makes it, written here; each of several is collected, as before answers streamed)
+        let streams = statements.len() == 1;
+        for q in statements.iter().map(|q| q.trim()) {
             let one = async {
                 let q = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 PgWireResult::Ok(match Copy::of(q) {
                     Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await?,
-                    _ => self.told(client, &user, q, &Format::UnifiedText).await?,
+                    _ => self.told(client, &user, q, &Format::UnifiedText, streams).await?,
                 })
             };
-            out.push(crate::context::scope(one).await?); // (each statement in a context of its own)
+            match crate::context::scope(one).await? {
+                // (each statement in a context of its own)
+                Response::Query(mut rows) if streams && self.ended.lock().unwrap().is_some() => {
+                    let ended = self.ended.lock().unwrap().take();
+                    let fields = rows.row_schema();
+                    client.feed(PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect()))).await?;
+                    let n = rows_out(client, &mut rows, ended).await?;
+                    client.feed(PgWireBackendMessage::CommandComplete(Tag::new(rows.command_tag()).with_rows(n).into())).await?;
+                }
+                r => out.push(r),
+            }
         }
         Ok(out)
     }
 }
+
+/// Writes an answer's rows as its plan makes them, then what its statement said after them (`ended`: its End's
+/// `answer::Status::notices`, in order), and returns how many rows. For a lone simple query and an Execute with no row
+/// limit; pgwire's portal would first collect every row (`Portal::fetch`, outside the query's memory) and, on an error
+/// after some, drop them all. Here the rows before an error reach the client, then the error, as in Postgres.
+async fn rows_out<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>) -> PgWireResult<usize>
+where
+    C: Sink<PgWireBackendMessage> + Unpin + Send,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let mut n = 0;
+    while let Some(row) = futures::StreamExt::next(rows.data_rows()).await {
+        client.feed(PgWireBackendMessage::DataRow(row?)).await?;
+        n += 1;
+    }
+    let said = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).map(|s| s.notices).unwrap_or_default();
+    for n in said {
+        client.feed(notice(n)).await?;
+    }
+    Ok(n)
+}
+
+/// A notice as Postgres sends it, with its own severity and code.
+fn notice(n: crate::answer::Notice) -> PgWireBackendMessage { PgWireBackendMessage::NoticeResponse(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text).into()) }
 
 #[async_trait]
 impl ExtendedQueryHandler for Backend {
@@ -1906,9 +2051,10 @@ impl ExtendedQueryHandler for Backend {
         Ok(())
     }
 
-    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, _max_rows: usize) -> PgWireResult<Response>
+    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, max_rows: usize) -> PgWireResult<Response>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let user = self.user_of(client);
         let statement = &portal.statement.statement;
@@ -1918,11 +2064,18 @@ impl ExtendedQueryHandler for Backend {
         let who = self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in)
         let run = async {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
-            self.told(client, &user, &bind(portal, inferred)?, &portal.result_column_format).await
+            self.told(client, &user, &bind(portal, inferred)?, &portal.result_column_format, true).await
         };
         let out = crate::context::carried(statement.found.context.clone(), run).await?;
+        let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
         match statement.answered(&out, &portal.result_column_format) {
-            Ok(()) => Ok(out),
+            Ok(()) => match out {
+                Response::Query(mut rows) if max_rows == 0 => {
+                    let n = rows_out(client, &mut rows, ended).await?;
+                    Ok(Response::Execution(Tag::new(rows.command_tag()).with_rows(n)))
+                }
+                out => Ok(out),
+            },
             Err(e) => {
                 crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&e.to_string())); // (as any error fails a transaction: `caught`)
                 Err(e)

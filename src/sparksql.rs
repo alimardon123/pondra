@@ -6,7 +6,8 @@
 //! `explode` itself, and the functions both have with Spark's answers (`floor` a BIGINT, `substring`, `round`, …): Spark's
 //! own, registered in every session as `spark_floor`, … (`SPARK`), so DataFusion's answers never change outside it
 //! (invariant 190). A cast to an integer cuts its fraction toward zero, as Spark does (`pondra_truncate`: Pondra's own
-//! casts round it). Backticks are names in Pondra's SQL too.
+//! casts round it), and so does a cast written as its type's name (`int(x)`, `float(x)`: `CASTS`). Backticks are names in
+//! Pondra's SQL too.
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, DataType, Expr, FunctionArguments, SelectItem, SetExpr, TableFactor, UnaryOperator, VisitorMut};
 use datafusion::sql::sqlparser::dialect::{GenericDialect, SparkSqlDialect};
@@ -161,6 +162,13 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 FunctionArguments::List(l) => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
                 _ => vec![],
             };
+            // (a plain call of a type's name, one argument: a user's own function or `x.int(…)` is left as it is)
+            let plain = f.over.is_none() && f.filter.is_none() && matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none() && l.clauses.is_empty());
+            if let (true, [a]) = (plain, &args[..]) {
+                if let Some(cast) = cast_as(&name, a) {
+                    return Ok(Some(expr(&cast)?));
+                }
+            }
             match (name.as_str(), &args[..]) {
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
                 ("explode_outer", [a]) => Some(expr(&format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"))?), // (…and a NULL for those)
@@ -174,6 +182,21 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             }
         }
         _ => None,
+    })
+}
+
+/// Spark's casts named by their type (`int(x)`, `float(x)`: its `castAlias` functions), each type as Pondra names it.
+const CASTS: &[(&str, &str)] = &[
+    ("boolean", "BOOLEAN"), ("tinyint", "TINYINT"), ("smallint", "SMALLINT"), ("int", "INT"), ("bigint", "BIGINT"), ("float", "FLOAT"), ("double", "DOUBLE"),
+    ("decimal", "DECIMAL(10, 0)"), ("date", "DATE"), ("timestamp", "TIMESTAMP"), ("binary", "BYTEA"), ("string", "VARCHAR"),
+];
+
+/// `int(x)` as Spark reads it: a cast, to a whole number with the fraction cut toward zero first, as Spark's cast does.
+fn cast_as(name: &str, x: &str) -> Option<String> {
+    let (_, to) = CASTS.iter().find(|(n, _)| *n == name)?;
+    Some(match name {
+        "tinyint" | "smallint" | "int" | "bigint" => format!("CAST(pondra_truncate({x}) AS {to})"),
+        _ => format!("CAST({x} AS {to})"),
     })
 }
 
@@ -256,6 +279,8 @@ mod tests {
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
+        assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
+            "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_divide(a, 2) AS VARCHAR) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
         assert_eq!(q("SELECT a / 2, CAST(a / b AS INT) AS i FROM t"), r#"SELECT spark_divide(a, 2) AS "a / 2", CAST(pondra_truncate(spark_divide(a, b)) AS INT) AS i FROM t"#); // (its column keeps the name Pondra's gave it)
         assert_eq!(q("SELECT CAST(a AS INT) AS i, a::BIGINT AS j, TRY_CAST(a AS SMALLINT) AS k, CAST(a AS DOUBLE) AS d, CAST(a AS STRING) AS s FROM t"),
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST(pondra_truncate(a) AS BIGINT) AS j, TRY_CAST(pondra_truncate(a) AS SMALLINT) AS k, CAST(a AS DOUBLE) AS d, CAST(a AS STRING) AS s FROM t");
