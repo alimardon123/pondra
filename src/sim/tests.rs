@@ -1101,7 +1101,7 @@ async fn a_spread_join_answers_alike_with_its_pieces_on_the_members_or_in_the_st
 /// steps says they overlapped only when they ran at once (member 2's calls are slow, so its step 0 ends late). Then a
 /// member killed as its first step has kept its pieces: the query still answers as on one, over the two left; run at
 /// once, it was given up whole and run again one step after another first (`pondra_shuffle_reruns_total`), which then
-/// left the dead member out (`spmd::Dead`).
+/// where a live member stood in for it (`spmd::stand_in`, step 11.5).
 #[tokio::test(start_paused = true)]
 async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_another_and_through_a_kill() {
     use super::faults::Op;
@@ -1129,6 +1129,12 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
                 let metrics = String::from_utf8_lossy(&metrics).to_string();
                 let of = |r: &str| metrics.lines().find(|l| l.starts_with("pondra_shuffle_reruns_total") && l.contains(&format!("reason=\"{r}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
                 (of("failed"), of("out_of_room"))
+            };
+            let steps_rerun = || async {
+                let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+                let metrics = String::from_utf8_lossy(&metrics).to_string();
+                let of = |r: &str| metrics.lines().find(|l| l.starts_with("pondra_shuffle_steps_rerun_total") && l.contains(&format!("reason=\"{r}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
+                (of("lost"), of("failed"))
             };
             let history = |mark: String, column: &'static str| {
                 let c = &c;
@@ -1170,7 +1176,89 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
             assert!(!c.up(2), "seed {seed}, {way}: member 2 was killed at its point, and the query answered over the two left");
             let (failed, room) = reruns().await;
             assert_eq!((failed, room), (Some(if stepped { 0.0 } else { 1.0 }), Some(0.0)), "seed {seed}, {way}: run at once, it was given up whole once and run again one step after another");
+            assert_eq!(steps_rerun().await.0, Some(1.0), "seed {seed}, {way}: the gone member's step 0 ran again, once, on the member standing in for it");
             println!("seed {seed}, {way}: a member killed mid-query, the query answered as on one node over the two left");
+        }
+    }
+}
+
+/// A member gone mid-shuffle is stood in for by a live member, which plays its part from its slice of the tables and the
+/// live members' kept pieces (`spmd::stand_in`, step 11.5). Only that part's steps run again, counted in
+/// `pondra_shuffle_steps_rerun_total` and in the query's trace. With pieces in the store, the pieces of its earlier steps
+/// are still there, so only the step it died in runs again.
+#[tokio::test(start_paused = true)]
+async fn a_member_gone_mid_shuffle_is_stood_in_for_and_only_its_part_runs_again() {
+    for seed in seeds() {
+        for (stepped, in_store) in [(true, false), (true, true), (false, false)] {
+            let way = format!(
+                "{}, pieces {}",
+                if stepped { "one step after another" } else { "all steps at once" },
+                if in_store { "in the store" } else { "on the members" }
+            );
+            let c = Cluster::new(seed, 3);
+            for m in 0..3 {
+                if stepped {
+                    c.faults(m).step_shuffles();
+                }
+                if in_store {
+                    c.faults(m).keep_pieces_in_store();
+                }
+                c.start(m).await.unwrap();
+            }
+            c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+            for i in 0..4 {
+                c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+            }
+            for m in 1..3 {
+                c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            }
+            let steps_rerun = || async {
+                let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+                let metrics = String::from_utf8_lossy(&metrics).to_string();
+                let of = |r: &str| metrics.lines().find(|l| l.starts_with("pondra_shuffle_steps_rerun_total") && l.contains(&format!("reason=\"{r}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
+                (of("lost"), of("failed"))
+            };
+            let reruns = || async {
+                let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+                let metrics = String::from_utf8_lossy(&metrics).to_string();
+                let of = |r: &str| metrics.lines().find(|l| l.starts_with("pondra_shuffle_reruns_total") && l.contains(&format!("reason=\"{r}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
+                (of("failed"), of("out_of_room"))
+            };
+            let history = |mark: String, column: &'static str| {
+                let c = &c;
+                async move {
+                    let sql = format!("SELECT {column} FROM pondra.history WHERE statement LIKE '%-- {mark}' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL");
+                    let a = c.sql(0, &sql).await.ok()?;
+                    rows(&a).first().map(|r| r[column].clone())
+                }
+            };
+            let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+            let here = c.sql(0, q).await.unwrap();
+            // Member 2 stops as it puts the pieces of its step 1 (its second step), so its step 0's pieces went with it unless they are in the store.
+            c.faults(2).stop_at("after_shuffle_step_1_put", 1.0);
+            let (status, spread) = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- gone").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}, {way}: {}", String::from_utf8_lossy(&spread));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}, {way}: the answer through the gone member");
+            assert!(!c.up(2), "seed {seed}, {way}: member 2 was stopped at its point, and the query answered over the two left");
+            // Stepped with pieces on the members, member 2's steps 0 and 1 run again; stepped with pieces in the store, only step 1;
+            // all steps at once, the run is given up whole and rerun stepped, where member 2 is gone from step 0, so only step 0.
+            let expected = match (stepped, in_store) {
+                (true, false) => 2.0,
+                (true, true) => 1.0,
+                (false, _) => 1.0,
+            };
+            assert_eq!(steps_rerun().await.0, Some(expected), "seed {seed}, {way}: the steps of the gone member that ran again on its stand-in");
+            assert_eq!(reruns().await.0, Some(if stepped { 0.0 } else { 1.0 }), "seed {seed}, {way}: the query was run again whole only when its steps ran at once");
+            c.until("the spread query's history", Duration::from_secs(30), || async { history("gone".to_string(), "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            let trace = history("gone".to_string(), "trace").await.unwrap();
+            let spans: Vec<serde_json::Value> = serde_json::from_str(trace.as_str().unwrap()).unwrap();
+            let mut reran: Vec<u64> = spans.iter().filter(|s| s["what"] == "rerun" && s["role"] == 2).filter_map(|s| s["rerun"]["step"].as_u64()).collect();
+            reran.sort();
+            reran.dedup();
+            assert_eq!(reran, match (stepped, in_store) { (true, false) => vec![0, 1], (true, true) => vec![1], (false, _) => vec![0] }, "seed {seed}, {way}: the steps of member 2's part that ran again: {trace}");
+            println!("seed {seed}, {way}: member 2 gone mid-shuffle and stood in for by a live member; steps {reran:?} of its part ran again");
         }
     }
 }

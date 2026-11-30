@@ -49,7 +49,7 @@ pub(super) fn of(lake: &Lake, in_store: bool) -> Arc<dyn Pieces> {
 /// The name a received bucket's pieces take on this node's disk: by exchange, receiver, sender and partition, with a
 /// second try's mark (`r`), so a first try still finishing here never writes over them.
 fn named(sh: &Shuffle, k: usize, to: usize, from: &str, part: Option<usize>) -> String {
-    let r = if sh.again { "r" } else { "" };
+    let r = sh.tried();
     format!("in-{k}{r}-{to}-{}{}", from.replace(':', "_"), part.map(|q| format!("-p{q}")).unwrap_or_default())
 }
 
@@ -79,7 +79,7 @@ fn whole(job: &Job, bucket: Vec<Spill>, part: Option<usize>, parts: usize) -> Re
 /// up on) stops at its next piece. The pieces take names of their own on this node's disk (`named`).
 #[allow(clippy::too_many_arguments)]
 fn filled(job: &Job, sh: &Shuffle, k: usize, to: usize, from: &str, part: Option<usize>, parts: usize, pick: Option<usize>, body: impl std::future::Future<Output = Result<futures::stream::BoxStream<'static, Result<bytes::Bytes>>>> + Send + 'static) -> Result<Vec<Fill>> {
-    let (dir, name) = (crate::spill::dir(&sh.id, &job.node)?, named(sh, k, to, from, part));
+    let (dir, name) = (crate::spill::dir(&job.id, &job.node)?, named(sh, k, to, from, part)); // (the job's key: a stand-in's apart)
     std::fs::create_dir_all(&dir)?; // (once, here: a piece written after the job's folder was cleared fails, and never brings it back)
     let n = if part.is_some() { 1 } else { parts };
     let (fillers, fills): (std::collections::VecDeque<Filler>, Vec<Fill>) = (0..n).map(|p| Filler::new(dir.clone(), format!("{name}-{p}"), &job.node.metrics)).unzip();
@@ -202,12 +202,13 @@ impl Pieces for Members {
                 false => whole(job, one(kept(job, k, to)?, part), part, parts),
             };
         }
-        let (here, node) = (job.node.clone(), sh.nodes[from].clone());
+        let (here, (node, key)) = (job.node.clone(), sh.host(from)); // (member `from`'s part, or its stand-in's: `Shuffle::host`)
         let only = part.map(|q| format!("&part={q}")).unwrap_or_default();
         let wait = if sh.streamed { "&wait=true" } else { "" }; // (its step may not have put them yet: `spmd::bucket`)
-        let path = format!("/cluster/shuffle?id={}&exchange={k}&to={to}{only}{wait}", sh.id);
-        filled(job, sh, k, to, &node.clone(), part, parts, None, async move {
-            let res = crate::dial::call(&here, &node, crate::dial::Call::get(path)).await?;
+        let path = format!("/cluster/shuffle?id={key}&exchange={k}&to={to}{only}{wait}");
+        let label = if key == sh.id { node.clone() } else { format!("{node}~{from}") }; // (a stand-in's part, apart from its host's own)
+        filled(job, sh, k, to, &label, part, parts, None, async move {
+            let res = super::get(&here, &node, path).await?;
             ensure!(res.ok(), "{node}: {}", res.text().await?);
             Ok(res.stream())
         })

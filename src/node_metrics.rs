@@ -131,6 +131,10 @@ static CORE: &[Metric] = &[
         let m = &l.node.metrics;
         by("reason", [("failed", get(&m.streamed_failed)), ("out_of_room", get(&m.streamed_out_of_room))])
     }),
+    counter("shuffle_steps_rerun_total", "shuffle steps run again: `lost`, a member gone's part, on the member that stands in for it; `failed`, a live member's, after it failed (a second try, or it read from one gone)", |l| {
+        let m = &l.node.metrics;
+        by("reason", [("lost", get(&m.steps_rerun_lost)), ("failed", get(&m.steps_rerun_failed))])
+    }),
     counter("shuffle_received_bytes_total", "shuffle bytes this node's steps read", |l| one(get(&l.node.metrics.received))),
     counter("wire_bytes_total", "bytes other nodes sent this node, compressed as sent", |l| one(get(&l.node.metrics.wire))),
     counter("shuffle_wait_seconds_total", "time this node's steps waited for other nodes' buckets", |l| one(get(&l.node.metrics.wait_us) / 1e6)),
