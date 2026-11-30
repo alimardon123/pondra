@@ -626,12 +626,13 @@ fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { Ok(expand_front(lake, sql, scope).await?.text) }
 
 /// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
-pub(crate) async fn expand_front(lake: &Lake, sql: &str, scope: &Scope) -> Result<crate::front::Expanded> {
-    let sql = crate::path::door(lake, sql, &std::collections::HashSet::new()).await?;
+pub(crate) async fn expand_front(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
+    let sql = crate::path::door(lake, input, &std::collections::HashSet::new()).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
     let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
     let tree = front.tree.filter(|_| text == front.text);
-    Ok(crate::front::Expanded { text, tree })
+    let sent = front.sent && sql == input && text == front.text; // (and neither the path nor a `current_*` changed it)
+    Ok(crate::front::Expanded { text, tree, sent })
 }
 
 /// `expand` for SQL that is already stored (a view's, a file's query): read as it was made, without

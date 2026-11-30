@@ -33,6 +33,9 @@ pub struct Given {
     /// Does a shuffle it coordinates keep its pieces in the lake's store (`spmd::pieces`), not with the members that made
     /// them? No, but for the sim's member set to (`sim::Faults::keep_pieces_in_store`).
     pub pieces_in_store: bool,
+    /// Does a shuffle it coordinates run its steps one after another, never all at once (`spmd::Shuffle::streamed`)? No,
+    /// but for the sim's member set to (`sim::Faults::step_shuffles`), or a node run with `PONDRA_DEBUG_STEPPED`.
+    pub shuffles_stepped: bool,
 }
 
 impl NodeState {
@@ -114,6 +117,8 @@ pub struct NodeState {
     pub release: String,
     /// A shuffle it coordinates keeps its pieces in the lake's store (`Given::pieces_in_store`).
     pub pieces_in_store: bool,
+    /// A shuffle it coordinates runs its steps one after another (`Given::shuffles_stepped`).
+    pub shuffles_stepped: bool,
     /// Where it stops on purpose, as its host gave (`Given::stops`: the sim's member), beside `PONDRA_CRASH`'s points.
     pub(crate) stops: Option<Stops>,
     /// Does all its work stay on the runtime it runs on (`Given::one_runtime`: the sim's member)?
@@ -182,7 +187,7 @@ impl NodeState {
 
     fn made(life: Life, machine: crate::machine::Mach, settings: crate::settings::Values, claims: Arc<Claims>, given: &Given) -> Arc<NodeState> {
         let reaches = crate::reaches::Reaches::inherited(settings.get(crate::reaches::REACH_VAR));
-        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()), pieces_in_store: given.pieces_in_store, clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
+        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()), pieces_in_store: given.pieces_in_store, shuffles_stepped: given.shuffles_stepped || crate::env::is_set("PONDRA_DEBUG_STEPPED"), clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
     }
 
     /// The state of a lake a test opens, with no node around it (`lifecycle::Unhosted`).

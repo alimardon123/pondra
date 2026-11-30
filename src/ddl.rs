@@ -102,6 +102,9 @@ pub struct Listed {
     pub shown: Option<std::collections::HashSet<String>>,
     /// May the asker read every column and every row of it (what streaming a whole table asks: `Action::SelectAll`)?
     pub whole: bool,
+    /// Does a grant's filter on its rows let the asker read only some of them? Then its count, size and files are its
+    /// hidden rows' too, so no listing tells them (`pg_class` neither).
+    pub filtered: bool,
     /// What `COMMENT ON TABLE` or `VIEW` says of it.
     pub about: Option<String>,
 }
@@ -156,12 +159,12 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             let found = materialized.get(name).or_else(|| materialized.get(name.trim_end_matches("_final"))).or_else(|| materialized.get(&crate::once::open(name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, about: about.get(name).cloned() });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned() });
         }
         for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
             let (schema, view) = split(&k[2..]);
             let about = about.get(&k[2..]).cloned();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, about });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about });
         }
     }
     if !scope.whole() {
@@ -179,7 +182,7 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
                 true => (scope.columns(&named), scope.rows(&select, &named)),
                 false => (scope.columns_named(&named), scope.rows_named(&select, &named)),
             };
-            o.whole = columns == Some(None) && rows.is_none();
+            (o.whole, o.filtered) = (columns == Some(None) && rows.is_none(), rows.is_some());
             o.shown = columns.flatten();
         }
     }
@@ -1575,7 +1578,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
         if source == from {
-            m.past_from = Some((at, now));
+            m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
         }
         puts.push((table_key(&target), json(&m)));
     }

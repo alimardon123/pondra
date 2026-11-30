@@ -970,6 +970,9 @@ pub struct TableMeta {
 impl TableMeta {
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }
+    /// The log's last commit before the table was made: a segment at or below it that holds rows under this name holds
+    /// another table's (one this replaced, or a dropped one of the same name), so the log's readers start after it.
+    pub fn begins(&self) -> u64 { self.made.map_or(0, |(n, _)| n) }
 
     /// Is this column an upsert table's delete markers (`_deleted`)? Others never see it: published,
     /// its rows are positions (`tier::shadow`), and Iceberg keeps the name for its own.
@@ -2784,6 +2787,12 @@ impl Lake {
 
     /// This lake as an `Arc` (for query plans that outlive the call that made them).
     pub fn arc(&self) -> Arc<Lake> { self.me.upgrade().expect("a lake outlives its queries") }
+
+    /// The lake a function of the session it keeps holds (`engine::Tier::Lake`), while it is open: that session is gone with
+    /// the lake, so only a statement's copy that outlived its lake is refused.
+    pub fn of(lake: &std::sync::Weak<Lake>) -> datafusion::error::Result<Arc<Lake>> {
+        lake.upgrade().ok_or_else(|| datafusion::error::DataFusionError::Execution("the lake this session queried is closed".into()))
+    }
 
     /// Full URL of an object, for DataFusion.
     pub fn full(&self, path: &str) -> String {
