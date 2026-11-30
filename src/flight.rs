@@ -1190,15 +1190,20 @@ impl FlightService for Door {
             let schema = match (&json.sql, &json.table) {
                 // What its ticket answers (`do_get`, `query`): it reads only, and is described as Flight SQL's statement is,
                 // in the session's language (`statement::describe`: 11-30 audit M5)
-                (Some(sql), _) => {
-                    reads_only(sql).map_err(w.err())?;
-                    match statement::describe(app, sql, &who.scope).await.map_err(w.err())? {
-                        statement::Described::Rows(schema) => schema.as_ref().clone(),
-                        // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
-                        // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
-                        _ => return crate::auth::reading(kept(app, sql, crate::routines::Who::signed(who, role, false), None, req.into_inner())).await,
+                // (boxed, as each future below: one held inline would grow this call's, which is moved whole as it goes)
+                (Some(sql), _) => match Box::pin(statement::describe(app, sql, &who.scope)).await.map_err(w.err())? {
+                    // (a query reads only unless it moves a sequence; the rest is checked as its ticket is, before it runs)
+                    statement::Described::Rows(schema) if !crate::seq::calls(sql) => schema.as_ref().clone(),
+                    described => {
+                        reads_only(sql).map_err(w.err())?;
+                        match described {
+                            statement::Described::Rows(schema) => schema.as_ref().clone(),
+                            // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
+                            // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
+                            _ => return Box::pin(crate::auth::reading(kept(app, sql, crate::routines::Who::signed(who, role, false), None, req.into_inner()))).await,
+                        }
                     }
-                }
+                },
                 (None, Some(table)) => {
                     // Its schema names every column: a user needs SELECT on all of them, as its log stream does (checked before the table is looked up, so an unreadable one isn't told apart).
                     crate::rights::may(&who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table)).map_err(|e| w.denied(e))?;
