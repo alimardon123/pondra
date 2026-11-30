@@ -329,9 +329,10 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 /// Run a query as every door runs a statement (`statement::run`, with `FlightWire`): its `$name`s, its macros, a script,
 /// and its answer kept for the next asker of the same query. It is armed as HTTP arms one (`FlightWire::pieces`), so an
 /// answer big enough goes to the stream in pieces as its plan makes them: then no rows come back here, and `answered`
-/// takes the pieces. The schema is the planned one when it has no rows, else the first batch's. A kept answer is not decoded:
-/// it comes back as its bytes (`Flown::Ipc`), which carry their own schema.
-async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<Flown, Status> {
+/// takes the pieces. A kept answer is not decoded: it comes back as its bytes (`kept_bytes`), which carry their own
+/// schema. Rows are announced with the first batch's schema: a query's answer always has one, typed by its plan, even
+/// with no rows (`engine::kept`, and a spread one's `spmd::finish`); a script with no rows answers no columns.
+async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<crate::answer::Answer, Status> {
     if statement::is_write(sql) {
         return Err(refused("25006", "this changes data or a transaction: a query's ticket reads only (CommandStatementUpdate writes)"));
     }
@@ -340,29 +341,30 @@ async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<Flown,
     let w = Worded::of(&who.scope);
     let got = crate::auth::reading(statement::run(app, req, how, who.clone(), &FlightWire)).await.map_err(w.err())?; // (nothing it runs moves a sequence: a view's nextval neither)
     if matches!(got, Answer::Sent) {
-        return Ok(Flown::Batches(Arc::new(Schema::empty()), vec![]));
+        return Ok(crate::answer::Answer::rows(vec![])); // (its answer went to the stream in pieces: `answered` takes those)
     }
     if let Answer::Kept(bytes) | Answer::Own(Encoded::Kept(bytes)) = got {
-        return Ok(Flown::Ipc(bytes));
+        return Ok(kept_bytes(bytes));
     }
     let batches = rows_of(w, got)?;
-    let schema = match batches.is_empty() {
-        false => first_announced(&batches),
-        true => match statement::plain_of(app, &statement::as_pondra(sql).map_err(w.err())?, &who.scope).await.map_err(w.err())? {
-            Some((_, one)) => planned(app, &one.text, &who.scope).await.map_err(w.err())?,
-            None => Schema::empty(),
-        },
-    };
-    let schema = Arc::new(schema);
-    Ok(Flown::Batches(schema, batches))
+    Ok(rows_answer(Arc::new(first_announced(&batches)), batches))
 }
 
-/// A query's answer as Flight sends it: its batches and the schema they are announced with, or the Arrow stream the
-/// results cache keeps for it (this run's `FlightWire::encode`, or another run's), sent as its messages are (`messages`),
-/// never decoded and encoded again.
-enum Flown {
-    Batches(SchemaRef, Vec<RecordBatch>),
-    Ipc(Bytes),
+/// Rows as Flight sends them (`flown`): announced with `schema` (and the cut mark their batches carry: `MAX_ROWS`), in
+/// pieces of about 1 MB (`answer::pieces`) each written as its client reads it, then the end. With no batches, the schema
+/// and the end. Each piece is checked against the announced columns as it is sent (`flown`).
+fn rows_answer(schema: SchemaRef, batches: Vec<RecordBatch>) -> crate::answer::Answer {
+    let schema = crate::answer::with_cut(schema, &batches); // (a cut answer's stream says so: a cut answer is always collected, so its first batch carries the mark)
+    let sent = batches.into_iter().map(|b| crate::answer::as_sent(b, Some("arrow")));
+    let parts = crate::answer::pieces(sent).into_iter().map(|p| Ok(crate::answer::Part::Rows(p))).chain([Ok(crate::answer::Part::End(Default::default()))]);
+    crate::answer::Answer { schema, parts: Box::pin(futures::stream::iter(parts)) }
+}
+
+/// A kept answer's Arrow stream, as an answer of one part: its bytes, sent as their messages are (`messages`), never
+/// decoded and encoded again.
+fn kept_bytes(bytes: Bytes) -> crate::answer::Answer {
+    let parts = [Ok(crate::answer::Part::Encoded(crate::answer::format_id(Some("arrow")), bytes)), Ok(crate::answer::Part::End(Default::default()))];
+    crate::answer::Answer { schema: Arc::new(Schema::empty()), parts: Box::pin(futures::stream::iter(parts)) }
 }
 
 /// What `FlightWire::encode` gives its door: the bytes it kept (an answer up to `Results::BIGGEST`), or the rows.
@@ -373,7 +375,7 @@ enum Encoded {
 
 /// Flight's wire. A query's answer is kept under `arrow`, HTTP's `?format=arrow` key, as the bytes HTTP's render makes for
 /// it (`answer::render`), so either door reads back what its own render writes. Kept only when it has rows and is up to
-/// `Results::BIGGEST`, and the kept bytes are also what Flight streams for it, as they are (`sent_as_kept`). It is armed as
+/// `Results::BIGGEST`, and the kept bytes are also what Flight streams for it, as they are (`kept_bytes`). It is armed as
 /// HTTP's arrow is: an answer big enough goes in pieces, except an EXPLAIN's.
 struct FlightWire;
 
@@ -438,18 +440,18 @@ fn rows_schema() -> Schema { Schema::new(vec![Field::new("rows", DataType::Int64
 
 /// A statement's answer, as its ticket names it: a script's or CALL's kept answer, a write's row count, or a
 /// query run now, as `who`.
-async fn answer(app: &App, sql: &str, who: crate::routines::Who) -> Result<Flown, Status> {
+async fn answer(app: &App, sql: &str, who: crate::routines::Who) -> Result<crate::answer::Answer, Status> {
     if let Some(id) = sql.strip_prefix("kept:") {
         // (the entry's memory goes with it: the batches stream out from here, as a query's answer does once it is returned)
         // (another lake's answers are not this lake's: a ticket read at its door finds none)
         let taken = app.lake.state::<Kept>().ok().and_then(|answers| answers.0.lock().unwrap().remove(id));
         let Some((batches, _, _)) = taken else { return Err(refused("34000", "that answer was read already, or is gone")) };
-        return Ok(Flown::Batches(Arc::new(first_announced(&batches)), batches));
+        return Ok(rows_answer(Arc::new(first_announced(&batches)), batches));
     }
     if let Some(n) = sql.strip_prefix("rows:").and_then(|n| n.parse::<i64>().ok()) {
         let schema = Arc::new(crate::answer::arrow_schema(&rows_schema()));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![n]))]).map_err(Worded::of(&who.scope).err())?;
-        return Ok(Flown::Batches(schema, vec![batch]));
+        return Ok(rows_answer(schema, vec![batch]));
     }
     query(app, sql, who).await
 }
@@ -477,142 +479,100 @@ async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, ses
     }
 }
 
-/// What a statement's work hands its Flight stream: its whole answer, or the answer its plan hands over in pieces
-/// (`query::Pieces`), with the count its body holds until the last piece is read (`Drain::carried`).
-enum Sent {
-    Whole(Flown, crate::node_state::Busy),
-    Pieces(crate::answer::Answer, crate::node_state::Busy),
-}
-
 /// How a statement whose answer was handed over ended, for its answer's `End` (`query::Pieces::end`).
-fn ended<T>(out: Result<Result<T, Status>, String>) -> Result<(), String> {
+fn ended<T>(out: Result<Result<T, Status>, String>) -> anyhow::Result<()> {
     match out {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(status)) => Err(status.message().to_string()),
-        Err(panicked) => Err(panicked),
+        Ok(Err(status)) => Err(anyhow::anyhow!(status.message().to_string())),
+        Err(panicked) => Err(anyhow::anyhow!(panicked)),
     }
 }
 
 /// A statement's answer as Flight data. Its work (`f`, which runs in `query::PIECES`, so a query may hand its answer to the
 /// stream in pieces as its plan makes them) is `worked` as every statement is, and the answer is then its whole form
-/// (`whole`, or `sent_as_kept` for the bytes the results cache keeps) or its pieces (`piece_stream`). What it said before
+/// (`rows_answer`, or `kept_bytes` for the bytes the results cache keeps) or its pieces, each sent the one way (`flown`). What it said before
 /// its first row is in the response's `x-pondra-notices` header, as HTTP's (`statement::notices`).
 async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: F) -> Result<Response<Out<FlightData>>, Status>
 where
-    F: std::future::Future<Output = Result<Flown, Status>> + Send + 'static,
+    F: std::future::Future<Output = Result<crate::answer::Answer, Status>> + Send + 'static,
 {
     let held = lake.node.clone(); // (the body's count, and the rest of the statement's, are this node's)
-    let ear = crate::routines::Ear::default(); // (what the statement says before its first row: the response's headers, as HTTP's)
-    let heard = ear.clone();
-    let sent = worked(w, lake, session, async move {
-        let (hand, mut handed) = tokio::sync::oneshot::channel();
+    let (sent, said) = worked(w, lake, session, async move {
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
-        // over, the rest runs aside: then those two go on it, and only then, as an HTTP request's do)
+        // over, the rest runs aside: then those two go on it, as an HTTP request's do: its session here, who asked by `told`)
         let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
-        let pieces = crate::query::Pieces::new(hand);
-        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(pieces.clone(), f)));
-        tokio::select! {
-            biased;
-            done = &mut go => match handed.try_recv() {
-                Ok(h) => {
-                    // (handed as the statement ended: its rows still come in pieces, then its End, which waits aside for room
-                    // in the answer's two parts: the client reads none until this returns)
-                    let how = ended(Ok(done));
-                    held.tasks.aside(crate::auth::caller(), async move { pieces.end(how).await });
-                    Ok(Sent::Pieces(h, held.drain.carried()))
-                }
-                Err(_) => done.map(|flown| Sent::Whole(flown, held.drain.carried())), // (its messages are written as the client reads them, as the pieces' are)
-            },
-            Ok(h) = &mut handed => {
-                // (the rest of the statement runs on the queries' runtime while the client reads its pieces, as the request that
-                // asked; the answer's End goes once it has ended: `Pieces::end`)
-                let rest = crate::panics::work(&held, true, in_session(session, go));
-                held.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await)).await });
-                Ok(Sent::Pieces(h, held.drain.carried()))
-            }
-        }
+        let statement = Box::pin(in_session(session, f));
+        Ok(match crate::query::told(&held, statement, true, ended).await {
+            // (its messages are written as the client reads them, as the pieces' are)
+            (crate::query::Told::Done(done), said) => ((done?, held.drain.carried()), said),
+            // (what it says after its first row goes with its End, which Flight's stream doesn't read until its final metadata carries it)
+            (crate::query::Told::Handed(h), said) => ((h, held.drain.carried()), said),
+        })
     })
     .await?;
-    let mut out = Response::new(match sent {
-        Sent::Whole(Flown::Batches(schema, batches), busy) => whole(w, schema, batches, busy),
-        Sent::Whole(Flown::Ipc(bytes), busy) => sent_as_kept(w, bytes, busy),
-        Sent::Pieces(h, busy) => piece_stream(w, h, busy),
-    });
-    if let Some(n) = crate::statement::notices(&ear.take()).and_then(|t| t.parse().ok()) {
+    let (answer, busy) = sent;
+    let mut out = Response::new(flown(w, answer, busy));
+    if let Some(n) = crate::statement::notices(&said).and_then(|t| t.parse().ok()) {
         out.metadata_mut().insert("x-pondra-notices", n); // (later ones go to the run log of the procedure that said them)
     }
     Ok(out)
 }
 
-/// A statement's whole answer as Flight data, encoded as the client reads it: its pieces (`answer::pieces`) through one
-/// Arrow encoder on `schema` (`answer::Encoding::with_schema`), each step's messages as the step is written. With no batches,
-/// the schema and the end. An encoding error ends the stream with its status. `busy` is held until the stream ends or is
-/// dropped, as `piece_stream`'s is.
-fn whole(w: Worded, schema: SchemaRef, batches: Vec<RecordBatch>, busy: crate::node_state::Busy) -> Out<FlightData> {
-    let schema = crate::answer::with_cut(schema, &batches); // (a cut answer's stream says so: `MAX_ROWS`)
-    // (at most one piece: the answer is encoded at once, its piece then its end, as the stream below writes them, and is
-    // sent as those messages; an encoding error ends it after the messages before it, as the stream does)
-    let mut pieces = crate::answer::pieces(batches.into_iter().map(|b| crate::answer::as_sent(b, Some("arrow"))));
-    if pieces.len() <= 1 {
-        let mut enc = crate::answer::Encoding::with_schema(schema);
-        let mut steps = vec![];
-        if let Some(piece) = pieces.pop() {
-            steps.push(enc.step(Some(&piece)));
-        }
-        steps.push(enc.step(None));
-        let mut out: Vec<Result<FlightData, Status>> = vec![];
-        for step in steps {
-            match step.and_then(|bytes| messages(Bytes::from(bytes))).map_err(w.err()) {
-                Ok(data) => out.extend(data.into_iter().map(Ok)),
-                Err(e) => {
-                    out.push(Err(e));
-                    break;
+/// A statement's answer as Flight data, the one way Flight sends every answer: each part's messages as the client takes
+/// them. A part already written in Arrow (a piece its plan made, a kept answer's bytes) is sent as its messages are
+/// (`messages`); rows go through one Arrow encoder on the answer's schema (`answer::Encoding::with_schema`), and its end
+/// (the schema too, when there were no rows) once the `End` comes. `busy` is held until the stream ends or is dropped. A
+/// part that fails, or an answer that stops before its `End`, ends the stream with its status: a cut answer is never taken
+/// for a whole one. A client that goes mid-answer drops it, which stops the plan's search still running.
+fn flown(w: Worded, answer: crate::answer::Answer, busy: crate::node_state::Busy) -> Out<FlightData> {
+    use crate::answer::Part;
+    let schema = answer.schema;
+    // (`sent`: some part was sent already, so the end of the stream is its writer's, or in the bytes it sent)
+    let steps = futures::stream::try_unfold((Some((answer.parts, None::<crate::answer::Encoding>, false)), busy), move |(state, busy)| {
+        let schema = schema.clone();
+        async move {
+            let Some((mut parts, mut enc, sent)) = state else { return Ok::<_, Status>(None) };
+            let (bytes, next) = match parts.next().await {
+                Some(Ok(Part::Encoded(_, bytes))) => (bytes, Some((parts, enc, true))),
+                Some(Ok(Part::Rows(piece))) => {
+                    if let Some(why) = unlike(&piece, &schema) {
+                        return Err(w.status(crate::codes::coded("XX000", format!("an answer's rows differ from the columns it announced: {why}"))));
+                    }
+                    let step = enc.get_or_insert_with(|| crate::answer::Encoding::with_schema(schema)).step(Some(&piece));
+                    (Bytes::from(step.map_err(w.err())?), Some((parts, enc, true)))
                 }
-            }
+                // (the end of rows is their encoder's to write; an answer with no parts at all, its schema and the end)
+                Some(Ok(Part::End(_))) => match (enc, sent) {
+                    (Some(mut e), _) => (Bytes::from(e.step(None).map_err(w.err())?), None),
+                    (None, false) => (Bytes::from(crate::answer::Encoding::with_schema(schema).step(None).map_err(w.err())?), None),
+                    (None, true) => (Bytes::new(), None), // (bytes already written in Arrow end their own stream)
+                },
+                Some(Err(e)) => return Err(w.status(e)),
+                None => return Err(w.status(anyhow::anyhow!("the answer stopped before its end"))),
+            };
+            Ok(Some((messages(bytes).map_err(w.err())?, (next, busy))))
         }
-        return held(out, busy);
-    }
-    let pieces = pieces.into_iter();
-    let steps = futures::stream::try_unfold((Some((crate::answer::Encoding::with_schema(schema), pieces)), busy), move |(state, busy)| async move {
-        let Some((mut enc, mut pieces)) = state else { return Ok::<_, Status>(None) };
-        let (step, next) = match pieces.next() {
-            Some(piece) => (enc.step(Some(&piece)), Some((enc, pieces))),
-            None => (enc.step(None), None),
-        };
-        let data = step.and_then(|bytes| messages(Bytes::from(bytes))).map_err(w.err())?;
-        Ok(Some((data, (next, busy))))
     });
     Box::pin(steps.map_ok(|data| futures::stream::iter(data.into_iter().map(Ok))).try_flatten())
 }
 
-/// Messages already made, as a Flight stream that holds `busy` until it ends or is dropped.
-fn held(out: Vec<Result<FlightData, Status>>, busy: crate::node_state::Busy) -> Out<FlightData> {
-    Box::pin(futures::stream::unfold((futures::stream::iter(out), busy), |(mut out, busy)| async move {
-        match out.next().await {
-            Some(item) => Some((item, (out, busy))),
-            None => None,
+/// How a piece of rows differs from the columns its answer announced, where it would be written wrong under them: another
+/// count of columns, another name or type, or nulls in a column announced as having none. A column stricter than announced
+/// (no nulls where they may be), and the schema's metadata (the cut mark is the announced schema's), are not differences.
+fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
+    let fields = piece.schema_ref().fields();
+    if fields.len() != schema.fields().len() {
+        return Some(format!("{} columns where {} were announced", fields.len(), schema.fields().len()));
+    }
+    for ((got, said), column) in fields.iter().zip(schema.fields()).zip(piece.columns()) {
+        if got.name() != said.name() || got.data_type() != said.data_type() {
+            return Some(format!("{} {} where {} {} was announced", got.name(), got.data_type(), said.name(), said.data_type()));
         }
-    }))
-}
-
-/// A kept answer's Arrow stream as Flight data: its messages as they are (`messages`), holding `busy` as `whole` does.
-fn sent_as_kept(w: Worded, bytes: Bytes, busy: crate::node_state::Busy) -> Out<FlightData> {
-    held(messages(bytes).map_or_else(|e| vec![Err(w.status(e))], |data| data.into_iter().map(Ok).collect()), busy)
-}
-
-/// A statement's answer in pieces, as its plan made them (`query::Pieces`): each piece's messages as the client takes them.
-/// `busy` is held until the stream ends. A piece that fails, or an answer that stops before its `End`, ends the stream with
-/// its status: a cut answer is never taken for a whole one. A client that goes mid-answer drops it, which stops the plan's
-/// search still running.
-fn piece_stream(w: Worded, answer: crate::answer::Answer, busy: crate::node_state::Busy) -> Out<FlightData> {
-    let pieces = futures::stream::try_unfold((answer.encoded(), busy), move |(mut bytes, busy)| async move {
-        match bytes.next().await {
-            Some(Ok(piece)) => Ok(Some((messages(piece).map_err(w.err())?, (bytes, busy)))),
-            Some(Err(e)) => Err(w.status(e)),
-            None => Ok(None),
+        if !said.is_nullable() && column.null_count() > 0 {
+            return Some(format!("{} has nulls where it was announced as having none", said.name()));
         }
-    });
-    Box::pin(pieces.map_ok(|data| futures::stream::iter(data.into_iter().map(Ok))).try_flatten())
+    }
+    None
 }
 
 /// A script's or CALL's answer, run when its flight was asked for, until its ticket reads it (`KEPT_FOR`), with the query
@@ -1357,7 +1317,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whole_sends_the_announced_types_and_an_empty_answer_its_columns() -> anyhow::Result<()> {
+    async fn rows_go_with_the_announced_types_and_an_empty_answer_with_its_columns() -> anyhow::Result<()> {
         let dict = dictionary();
         let plan = Schema::new(vec![Field::new("d", dict.clone(), false), Field::new("s", DataType::Utf8View, false)]);
         let schema = Arc::new(crate::answer::arrow_schema(&plan));
@@ -1366,27 +1326,43 @@ mod tests {
         let batch = RecordBatch::try_new(Arc::new(plan), vec![cast(&strings, &dict)?, view])?;
         let names_and_types = |s: &Schema| s.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect::<Vec<_>>();
 
-        let sent: Vec<FlightData> = whole(PLAIN, schema.clone(), vec![batch], crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
+        let sent: Vec<FlightData> = flown(PLAIN, rows_answer(schema.clone(), vec![batch]), crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
         let streamed = arrow_flight::utils::flight_data_to_batches(&sent)?;
         assert_eq!(names_and_types(streamed[0].schema().as_ref()), names_and_types(&schema));
         assert_eq!(streamed[0].column(0).data_type(), &DataType::Utf8, "a dictionary arrives as its values");
 
-        let empty: Vec<FlightData> = whole(PLAIN, schema.clone(), vec![], crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
+        let empty: Vec<FlightData> = flown(PLAIN, rows_answer(schema.clone(), vec![]), crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
         assert_eq!(empty.len(), 1, "the schema alone");
         assert_eq!(names_and_types(&Schema::try_from(&empty[0])?), names_and_types(&schema));
         Ok(())
     }
 
+    #[test]
+    fn rows_are_refused_only_where_their_announced_columns_would_write_them_wrong() -> anyhow::Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        let field = |name: &str, nullable| Field::new(name, DataType::Int64, nullable);
+        let batch = |f: Field, v: Vec<Option<i64>>| RecordBatch::try_new(Arc::new(Schema::new(vec![f])), vec![Arc::new(Int64Array::from(v)) as ArrayRef]);
+        let announced = |f: Field| Schema::new_with_metadata(vec![f], [("pondra.cut".to_string(), "10".to_string())].into());
+        assert!(unlike(&batch(field("a", false), vec![Some(1)])?, &announced(field("a", true))).is_none(), "stricter than announced, and the cut mark only on the announced schema");
+        assert!(unlike(&batch(field("a", true), vec![Some(1)])?, &announced(field("a", false))).is_none(), "may have nulls, has none");
+        assert!(unlike(&batch(field("a", true), vec![None])?, &announced(field("a", false))).is_some(), "nulls where none were announced");
+        assert!(unlike(&batch(field("b", true), vec![Some(1)])?, &announced(field("a", true))).is_some(), "another name");
+        let int32 = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)])), vec![Arc::new(datafusion::arrow::array::Int32Array::from(vec![1])) as ArrayRef])?;
+        assert!(unlike(&int32, &announced(field("a", true))).is_some(), "another type");
+        assert!(unlike(&batch(field("a", true), vec![Some(1)])?, &Schema::new(vec![field("a", true), field("b", true)])).is_some(), "another count");
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn a_kept_answer_streams_the_messages_whole_would_make() -> anyhow::Result<()> {
+    async fn a_kept_answer_streams_the_messages_its_rows_would_make() -> anyhow::Result<()> {
         let dict = dictionary();
         let plan = Schema::new(vec![Field::new("d", dict.clone(), false), Field::new("s", DataType::Utf8View, false)]);
         let strings: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
         let view: ArrayRef = Arc::new(StringViewArray::from(vec!["x", "y"]));
         let batch = RecordBatch::try_new(Arc::new(plan), vec![cast(&strings, &dict)?, view])?;
         let kept = crate::answer::render(&[batch.clone()], Some("arrow"), &|_| None)?;
-        let a: Vec<FlightData> = sent_as_kept(PLAIN, kept, crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
-        let b: Vec<FlightData> = whole(PLAIN, Arc::new(first_announced(&[batch.clone()])), vec![batch], crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
+        let a: Vec<FlightData> = flown(PLAIN, kept_bytes(kept), crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
+        let b: Vec<FlightData> = flown(PLAIN, rows_answer(Arc::new(first_announced(&[batch.clone()])), vec![batch]), crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(&b) {
             assert_eq!(x.data_header, y.data_header);

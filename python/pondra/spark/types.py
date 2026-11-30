@@ -21,6 +21,16 @@ class ArrayType(_T):
         return f"array<{self.elementType.simpleString()}>"
 
 
+class MapType(_T):
+    """A map of `keyType` to `valueType`: its text is `map<…,…>`. A schema takes no map yet (createDataFrame refuses one by name)."""
+
+    def __init__(self, keyType=None, valueType=None, valueContainsNull=True):
+        self.keyType, self.valueType = keyType, valueType
+
+    def simpleString(self):
+        return f"map<{self.keyType.simpleString()},{self.valueType.simpleString()}>"
+
+
 class StructField:
     def __init__(self, name, dataType, nullable=True):
         self.name, self.dataType, self.nullable = name, dataType, nullable

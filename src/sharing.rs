@@ -180,10 +180,23 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
     let meta = lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
     let folder = format!("data/{}", meta.folder(&t.table));
     let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
-    let log = crate::read_delta::replay(&reach, &root, version).await.map_err(|e| match version {
-        Some(v) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::ext::said(&e))),
-        None => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::ext::said(&e))),
-    })?;
+    let at = |version: Option<i64>| {
+        let (reach, root) = (&reach, &root);
+        async move {
+            crate::read_delta::replay(reach, root, version).await.map_err(|e| match version {
+                Some(v) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::ext::said(&e))),
+                None => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::ext::said(&e))),
+            })
+        }
+    };
+    let log = at(version).await?;
+    // A version of another Delta table id than the newest's is of the table this one was made in place of (CREATE OR
+    // REPLACE: `delta::Published::made`), another table, which the share, granted on the one there now, doesn't serve.
+    if let Some(v) = version {
+        if log.metadata["id"] != at(None).await?.metadata["id"] {
+            return Err(invalid(format!("{}.{} has no version {v} to share: the table there now was made in place of another (CREATE OR REPLACE) since, and the versions before are that table's", t.schema, t.name)));
+        }
+    }
     Ok((folder, log))
 }
 

@@ -251,6 +251,7 @@ leads. A write prints its outcome as JSON.
 |---|---|---|
 | `--dir DIR` (or `--lake`) | required | the lake |
 | `--attach NAME=DIR` | none | another lake to read as `name.table`. Repeat it for more |
+| `--format FORMAT` | `table` | how the answer is printed. `table` is for people; for a program, `agent` (the columns once, then each row as an array, within 32 KB, with `total`, and `next` when cut: as [HTTP's](/pondra/reference/http/#run-sql) `?format=agent`), `json`, `ndjson`, `csv`, `tsv`, `typed`, `arrow`, `parquet` or `xlsx`, alone on stdout, and what the statement printed on stderr |
 
 ```bash
 pondra sql --dir shell-lake "SELECT id, amount * 2 AS double_amount FROM orders ORDER BY id"

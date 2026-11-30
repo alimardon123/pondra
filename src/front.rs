@@ -235,11 +235,14 @@ pub fn trees() -> &'static Trees {
 pub struct Expanded {
     pub text: String,
     pub tree: Option<crate::context::Parsed>,
+    /// Whether `text` is the front's input as it came: no text pass, host statement or tree pass changed it, so a place
+    /// in its plan (a DataFusion span, E1) is a place in the caller's text (`statement::ran`, `statement::spanned`).
+    pub sent: bool,
 }
 
 impl Expanded {
     /// A statement's text as it is, with no tree of the front's.
-    pub fn of_text(text: String) -> Expanded { Expanded { text, tree: None } }
+    pub fn of_text(text: String) -> Expanded { Expanded { text, tree: None, sent: false } }
 }
 
 /// The front, as text: `expand_front`'s.
@@ -251,7 +254,7 @@ pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<Stri
 pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<String, String>) -> Result<Expanded> {
     // (the registry's passes, each where its trigger is in the text, `passes.rs`: first the refusals, by name and with what
     // to write (1.1's statements, `kept.rs`; another database's, `dialect_stmts.rs`; MATCH_RECOGNIZE's SUBSET, `pattern.rs`))
-    let passes = crate::passes::get();
+    let (passes, input) = (crate::passes::get(), sql);
     passes.refuse(sql)?;
     let sql = &match Host::own(host, sql).await? {
         Own::Answer(q) => return Ok(Expanded::of_text(q)),
@@ -261,7 +264,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     if let Some(q) = crate::friendly::summarize(host, sql).await? {
         return Ok(Expanded::of_text(q));
     }
-    // (then the text's passes, in order: `spark_sql('…')` as Pondra's SQL; `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
+    // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
     // measure, a subquery before MATCH_RECOGNIZE: each as SQL that parses)
     let sql: &str = &passes.text(sql)?.into_owned();
     let routines = Host::routines(host).await?;
@@ -269,7 +272,12 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let named = |n: &String| crate::text::mentions(sql, n);
     let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::expander::FROM_FIRST.is_match(sql) || crate::ext_names::mentions(sql)
         || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(");
-    let as_written = || Ok(Expanded::of_text(crate::expander::named_apart(sql).unwrap_or_else(|| sql.to_string())));
+    let as_written = || {
+        Ok(match crate::expander::named_apart(sql) {
+            Some(apart) => Expanded::of_text(apart),
+            None => Expanded { text: sql.to_string(), tree: None, sent: sql == input }, // (the caller's own, unless a text pass or the host's statements changed it)
+        })
+    };
     let measure_views = Host::measure_views(host, sql).await?;
     let measured = crate::measures::wanted(sql, &measure_views); // (a view with measures read, or a measure named)
     let mut wants = passes.wants(sql);
@@ -292,7 +300,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     // page, FROM first and every door group alike, 11-10 audit H3; a node's door grouped text generic reads already)
     let grouped = crate::grouping::wanted(sql) && crate::grouping::regroup(&mut stmts);
     let facts = Facts { name: Host::name(host), sql, views, routines, outside, measure_views, measured, read_apart, expands: AtomicBool::new(expands) };
-    // (the registry's tree passes, in order (`Trees`): `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
+    // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)
     let mut changed = facts.read_apart || grouped; // (a tree the fallback read, or one regrouped, is printed whatever the passes do)
@@ -315,7 +323,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     }
     let text = crate::text::text_kept(stmts); // (kept as the printed text's parse: the engine plans from the tree, `parsed::keep`)
     let tree = crate::context::already(&text);
-    Ok(Expanded { text, tree })
+    Ok(Expanded { text, tree, sent: false }) // (a tree pass may have put in another text's nodes: a view's, a macro's)
 }
 
 #[cfg(test)]
@@ -324,12 +332,25 @@ mod tests {
 
     fn none<'a>(_: &'a (dyn Front + 'static), _: &'a mut [Statement], _: &'a Facts<'_>) -> BoxFuture<'a, Result<bool>> { Box::pin(async { Ok(false) }) }
 
+    /// The front says when its text is its input as it came (`Expanded::sent`, E1): a plain query's is; one a pass
+    /// rewrote (a FROM first, `spark_sql('…')` inlined) is not, as a place in its plan is then no place in the caller's.
+    #[tokio::test]
+    async fn the_front_says_when_its_text_is_the_callers() -> Result<()> {
+        let lake = crate::store::Lake::open(&format!("memory://sent-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let scope = crate::auth::Principal::node().scope;
+        let (host, views) = (crate::host::Asking::of(&lake, &scope), HashMap::new());
+        for (sql, sent) in [("SELECT 1 AS a", true), ("FROM (VALUES (1)) AS v(a) SELECT a", false), ("SELECT * FROM spark_sql('SELECT 1 AS a') AS s", false)] {
+            assert_eq!(crate::context::scope(expand_front(&host, sql, &views)).await?.sent, sent, "{sql}");
+        }
+        Ok(())
+    }
+
     /// The build's tree passes, in the order the front runs them: each extension's own, added by it. Two passes of one
     /// order, or of one name, are refused as the registry is built.
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["diff.calls", "measures.rewrite", "expander.expand", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite"]);
+        assert_eq!(names, ["sparksql.inline", "diff.calls", "measures.rewrite", "expander.expand", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

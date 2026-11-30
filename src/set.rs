@@ -272,6 +272,7 @@ const SESSION: &[Setting] = &[
     own("timezone", Text, Is("UTC")).kept_as("datafusion.execution.time_zone").also(&["time zone", "time.zone"]),
     // (DuckDB's: how many parts a query runs in at once; the node's, by its cores and memory, until set)
     own("threads", Int, No).kept_as("datafusion.execution.target_partitions").also(&["worker_threads"]),
+    own("agent_answer_bytes", Int, Is("32768")), // (`answer.rs`'s `agent` format: the bytes an answer may take, the first row always sent)
     own("application_name", Text, No), // (`pg_catalog.rs`, the sessions' list)
     own("client_encoding", Text, Is("UTF8")).only(&["utf8", "utf-8", "unicode", "utf8mb4", "utf8mb3"], "22023", "text is UTF-8 here: SET client_encoding = 'UTF8'"),
     own("standard_conforming_strings", Bool, Is("on")).only(ON, "22023", "a backslash in '…' is itself here, as Postgres has it by default; E'a\\nb' writes an escape"),
@@ -586,6 +587,9 @@ pub fn show(sql: &str) -> Option<String> {
     let v = now(&n)?;
     Some(format!("SELECT '{}' AS {n}", v.replace('\'', "''")))
 }
+
+/// The byte budget an `agent` answer is cut to in the current session (`agent_answer_bytes`), if the session sets one.
+pub fn agent_budget() -> Option<usize> { shown("agent_answer_bytes")?.trim().parse().ok() }
 
 /// A setting the current session set (`SHOW name`): one set `TO DEFAULT` is unset, as Postgres's is.
 pub fn shown(n: &str) -> Option<String> {

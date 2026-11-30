@@ -790,14 +790,17 @@ fn file_of(from: &str) -> String {
     from.split(['?', '#']).next().unwrap_or(from).rsplit('/').next().unwrap_or(from).to_string()
 }
 
-/// The host of installed extensions (`ext_host`), as an extension: it gives each lake's sessions `extensions()`, and the
-/// lake keeps what `listed` read (`Listed`).
+/// The host of installed extensions (`ext_host`), as an extension: it gives the session each lake keeps `extensions()`, and
+/// each statement's the functions of the installed extensions it names; the lake keeps what `listed` read (`Listed`).
 #[cfg(feature = "lake")]
 pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "ext_host",
     requires: &["engine"],
     register: |r| {
-        r.section_mut::<crate::engine::LakeFunctions>().add("extensions", register);
+        let sets = r.section_mut::<crate::engine::Functions>();
+        sets.lake("extensions", register);
+        // (only those it calls, even where it asks for every function: loading a part is not free, `functions`)
+        sets.mentioned("installed", |lake, ctx, calls| Box::pin(async move { functions(lake, ctx, &|n| calls.names(ctx, n)).await }));
         r.section_mut::<crate::lake_state::Registered>().add::<Listed>();
     },
 };
@@ -805,18 +808,18 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
 /// `extensions()`: each extension's name, version, file's hash and size, where it came from, who installed it and when, and
 /// whether it is built in (the DuckDB names, with the version `built in`). `SHOW EXTENSIONS` reads it.
 #[cfg(feature = "lake")]
-pub fn register(ctx: &datafusion::prelude::SessionContext, lake: Arc<Lake>) {
+pub fn register(ctx: &datafusion::prelude::SessionContext, lake: std::sync::Weak<Lake>) {
     ctx.register_udtf("extensions", Arc::new(Listing(lake)));
 }
 
 #[cfg(feature = "lake")]
 #[derive(Debug)]
-struct Listing(Arc<Lake>);
+struct Listing(std::sync::Weak<Lake>);
 
 #[cfg(feature = "lake")]
 impl datafusion::catalog::TableFunctionImpl for Listing {
     fn call(&self, _: &[datafusion::prelude::Expr]) -> datafusion::error::Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        Ok(Arc::new(Extensions(self.0.clone())))
+        Ok(Arc::new(Extensions(crate::store::Lake::of(&self.0)?)))
     }
 }
 
