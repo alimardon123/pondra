@@ -2119,9 +2119,9 @@ pub async fn bucket(lake: &Lake, id: &str, exchange: usize, to: usize, part: Opt
 /// What an exchange brought this node, standing where the exchange was (step 11.2): one partition for each of the
 /// exchange's own, each the senders' buckets for it in member order. It reports the exchange's partitioning, so what is
 /// above it runs as planned, names its exchange and how its rows came (`kind`), and counts each sender's rows, bytes
-/// (another member's as `pondra_shuffle_received_bytes_total` counted them in, this node's own as it holds them) and the
-/// time it waited for them, which EXPLAIN ANALYZE shows as `rows_from_1`, `bytes_from_1` and `wait_from_1` (one name
-/// each: EXPLAIN ANALYZE sums a metric's labels away).
+/// (its own too, as `pondra_shuffle_received_bytes_total` counted them in when they were taken) and the time it waited
+/// for them, which EXPLAIN ANALYZE shows as `rows_from_1`, `bytes_from_1` and `wait_from_1` (one name each: EXPLAIN
+/// ANALYZE sums a metric's labels away).
 struct ExchangeExec {
     props: Arc<datafusion::physical_plan::PlanProperties>,
     exchange: usize,
@@ -2380,7 +2380,7 @@ mod tests {
         let n = |name: &str| m.sum_by_name(name).map(|v| v.as_usize()).unwrap_or(0);
         assert_eq!([n("rows_from_0"), n("rows_from_1"), n("rows_from_2"), m.output_rows().unwrap_or(0)], [1, 2, 12, 15]);
         assert_eq!(n("bytes_from_1") + n("bytes_from_2"), node.metrics.received.load(Relaxed) as usize, "the others' bytes, as the node counted them in");
-        assert!(n("bytes_from_0") > 0, "its own bucket's, as it holds them");
+        assert!(n("bytes_from_0") > 0, "its own bucket's, as it holds them (a take counts those in too: `pieces::whole`)");
         assert!(n("wait_from_2") >= 40_000_000, "the late bucket's wait: {}ns", n("wait_from_2"));
         assert!(n("wait_from_1") < n("wait_from_2"));
         crate::spill::clear(&job, &node);
