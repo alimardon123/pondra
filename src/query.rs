@@ -2468,7 +2468,8 @@ mod tests {
                 let (none, every) = (crate::engine::Calls { named: &|_| false, every: false }, crate::engine::Calls { named: &|_| false, every: true });
                 let flight = took!({ crate::udf::register(&lake, &ctx, &every).await? });
                 let python = took!({ crate::pyfn::register(&lake, &ctx, &every).await? });
-                let unnamed = took!({ crate::udf::register(&lake, &ctx, &none).await?; crate::pyfn::register(&lake, &ctx, &none).await? });
+                let bare = lake.session(); // (one that has none of them: a function it has already would stand in for a built-in, `Calls::names`)
+                let unnamed = took!({ crate::udf::register(&lake, &bare, &none).await?; crate::pyfn::register(&lake, &bare, &none).await? });
                 let one = took!({ let _ = session_for(&lake, "SELECT 1", "", None, &scope).await?; });
                 // (the rest of `session_reading`'s own work for SELECT 1, part by part)
                 let caught = took!({ let _r = lake.state::<crate::readings::Readings>()?.begin(); lake.caught_up().await? });
