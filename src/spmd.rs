@@ -638,6 +638,11 @@ async fn timed<T>(what: impl Into<String>, node: &str, f: impl std::future::Futu
 /// Another node's share, streamed onto this node's disk piece by piece: the plan's shape first,
 /// then how many buckets follow, then each bucket's piece count and its pieces, node `here`'s (this one's).
 async fn remote(node: &str, s: &Slice, here: &NodeState) -> Result<(String, Vec<Spill>)> {
+    while_answers(here, node, ran_by(node, s, here)).await // (a member frozen mid-step fails it: 11.5d)
+}
+
+/// `remote`'s step, asked of `node` and its reply read back.
+async fn ran_by(node: &str, s: &Slice, here: &NodeState) -> Result<(String, Vec<Spill>)> {
     let res = crate::dial::call(here, node, crate::dial::Call::json("/cluster/stage", s)?).await?;
     if !res.ok() {
         // (the node's SQLSTATE is kept, as the leader's is for a follower's write: a step out of disk (53100) is told
@@ -1126,9 +1131,46 @@ async fn lost(lake: &Lake, nodes: &[String], mine: usize, hosts: &[String], fail
 }
 
 /// Whether node `host` answers at all (`/healthz`) within a few seconds: a member gone doesn't. This node (`me`) does.
-async fn answers(lake: &Lake, host: &str, me: &str) -> bool {
-    let ask = get(&lake.node, host, "/healthz".to_string());
-    host == me || tokio::time::timeout(Duration::from_secs(5), ask).await.is_ok_and(|r| r.is_ok_and(|r| r.ok()))
+async fn answers(lake: &Lake, host: &str, me: &str) -> bool { host == me || healthy(&lake.node, host).await }
+
+/// Whether `host` answers `/healthz` within 5 s, asked by node `here`.
+async fn healthy(here: &NodeState, host: &str) -> bool { healthy_within(here, host, Duration::from_secs(5)).await }
+
+/// Whether `host` answers `/healthz` within `within`, asked by node `here`.
+async fn healthy_within(here: &NodeState, host: &str, within: Duration) -> bool {
+    let ask = get(here, host, "/healthz".to_string());
+    tokio::time::timeout(within, ask).await.is_ok_and(|r| r.is_ok_and(|r| r.ok()))
+}
+
+/// How often `while_answers` asks a member's `/healthz`, each ask given as long.
+const ASK_EVERY: Duration = Duration::from_millis(2500);
+
+/// How long a member may answer no `/healthz` before its shuffle work is given up (`while_answers`): two leases (5 s), the
+/// while its leader drops it from the cluster in.
+const GONE_AFTER: Duration = Duration::from_secs(10);
+
+/// `work` with member `host` (a step it runs, the pieces taken from it), given up once `host` stops answering at all: no
+/// `/healthz` answer for `GONE_AFTER`, asked every `ASK_EVERY` while the work lasts. A member frozen (SIGSTOP, a long
+/// pause, a network that drops without a reset) fails no call, so its shuffle waited as long as it was frozen (step 11.5d:
+/// R2 on Google Cloud, 11-30, 20 s frozen, 20 s more for q9 and q18). Given up, the step fails, and its member is found
+/// gone (`answers`) and stood in for (11.5a/b).
+pub(crate) async fn while_answers<T>(here: &NodeState, host: &str, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let stopped = async {
+        let mut heard = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(ASK_EVERY).await;
+            if healthy_within(here, host, ASK_EVERY).await {
+                heard = tokio::time::Instant::now();
+            } else if heard.elapsed() >= GONE_AFTER {
+                return heard.elapsed();
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        out = work => out,
+        quiet = stopped => bail!("{host} stopped answering: no /healthz answer in {:.1} s", quiet.as_secs_f64()),
+    }
 }
 
 /// The live member that stands in for member `d`, gone: the next after it, round robin, of those still on their own part

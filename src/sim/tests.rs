@@ -1278,6 +1278,53 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
     }
 }
 
+/// A member frozen mid-shuffle (SIGSTOP, a long pause, a network that drops without a reset) fails no call: a shuffle
+/// over it waited as long as it was frozen (Google Cloud, 11-30). Now a member that answers no `/healthz` twice in a row
+/// is given up for its steps and its pieces (`spmd::while_answers`, step 11.5d) and stood in for (11.5a/b): frozen as its
+/// first step has put its pieces, the query answers as on one node long before it thaws, its part run again by a live one.
+#[tokio::test(start_paused = true)]
+async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
+    const FROZEN: Duration = Duration::from_secs(120);
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+        let here = c.sql(0, q).await.unwrap();
+        c.faults(2).freeze_at("after_shuffle_put");
+        let thaw = async {
+            let _ = c.until("member 2 freezes", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+            tokio::time::sleep(FROZEN).await;
+            c.faults(2).thaw();
+        };
+        let ask = async {
+            let began = crate::clock::Instant::now();
+            let asked = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- through a freeze").into_bytes()).await;
+            (asked, began.elapsed(), c.faults(2).is_frozen())
+        };
+        let ((), (asked, took, still)) = tokio::join!(thaw, ask);
+        let (status, spread) = asked.unwrap_or_else(|e| panic!("seed {seed}: no answer after {took:?}: {e}"));
+        assert_eq!(status, 200, "seed {seed}: after {took:?}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the freeze");
+        assert!(still, "seed {seed}: answered while member 2 was still frozen ({took:?} in)");
+        let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+        let metrics = String::from_utf8_lossy(&metrics).to_string();
+        let rerun: f64 = metrics.lines().filter(|l| l.starts_with("pondra_shuffle_steps_rerun_total")).filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).sum();
+        assert!(rerun > 0.0, "seed {seed}: the frozen member's part ran again on a live one: {}", metrics.lines().filter(|l| l.contains("shuffle")).collect::<Vec<_>>().join("\n"));
+        println!("seed {seed}: member 2 frozen mid-shuffle, the query answered as on one node after {took:?} ({rerun} steps run again)");
+    }
+}
+
 /// A member gone mid-shuffle is stood in for by a live member, which plays its part from its slice of the tables and the
 /// live members' kept pieces (`spmd::stand_in`, step 11.5). Only that part's steps run again, counted in
 /// `pondra_shuffle_steps_rerun_total` and in the query's trace. With pieces in the store, the pieces of its earlier steps

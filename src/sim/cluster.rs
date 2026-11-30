@@ -114,6 +114,7 @@ impl Cluster {
             // (a point it stops at kills it: every task of its node ends, the one that got there by its panic)
             stops: Some(Arc::new(move |point: &str| {
                 let Some(m) = killed.upgrade() else { return false };
+                m.faults.freezes_at(point); // (or a point it freezes at: its next call waits for its thaw)
                 let stops = m.faults.stops_at(point);
                 if stops {
                     m.kill();
