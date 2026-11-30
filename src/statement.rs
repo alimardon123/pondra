@@ -120,7 +120,8 @@ enum Ran<O> {
 /// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
 /// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
 /// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
-/// read changed it), so a plain statement's plan error may say where it stood (`spanned`, E1).
+/// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
+/// (`codes::placed`), E1.
 async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W, as_sent: bool) -> Result<Ran<W::Own>> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
@@ -153,18 +154,29 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
             at.end(s);
         }
     });
+    // (a statement's plan's spot, counted in the script's text (`codes::lifted`), is one in the caller's where no
+    // language read changed it: E1)
+    let out = out.map_err(|e| match as_sent {
+        true => crate::codes::placed(e, &req.sql),
+        false => e,
+    });
     Ok(Ran::Script(out?.whole().await?))
 }
 
 /// `e` with the spot it stood at in `sql`, the text its caller sent, when its plan says one (DataFusion's span,
-/// `engine::spot`): `text`, the statement planned, is the caller's own (`Expanded::sent`) and stands once in `sql`, so a
-/// place in it is a place in `sql`. Else `e` as it is, and one placed already stays as it is. On an error's way out only.
+/// `engine::spot`, or the spot the door that planned it said in `text`: `App::query_as`, `codes::At::within`): `text`, the
+/// statement planned, is the caller's own (`Expanded::sent`) and stands once in `sql`, so a place in it is a place in
+/// `sql`. Else `e` as it is, and one placed already stays as it is. On an error's way out only.
 fn spanned(sql: &str, text: &str, e: anyhow::Error) -> anyhow::Error {
     if crate::codes::at(&e).is_some() {
         return e;
     }
     let mut stands = sql.match_indices(text).map(|(at, _)| at);
     let (Some(start), None) = (stands.next(), stands.next()) else { return e }; // (once: a comment before it that repeats it would take the spot)
+    if crate::codes::spotted(&e) {
+        // (its door said it in `text` already, which hides the plan's span from `engine::spot`: lifted into `sql`, said there)
+        return crate::codes::placed(crate::codes::lifted(e, text, sql, start), sql);
+    }
     match crate::engine::spot(&e).and_then(|place| crate::codes::position(text, Some(place))) {
         Some(position) => crate::codes::At::on(e, sql[..start].chars().count() + position),
         None => e,
@@ -646,6 +658,22 @@ fn big(batches: &[RecordBatch]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{in_its_language, in_language, spanned};
+
+    /// A plain statement's plan error says where it stood in the text sent, whether its spot comes as the plan's span or
+    /// as the spot its door said in the text planned (`App::query_as`'s `At::within`, which hides the span): the CLI draws
+    /// its caret from it (harness serverless g).
+    #[test]
+    fn a_spot_said_in_the_text_planned_stands_in_the_text_sent() {
+        let text = "SELECT * FROM no_such_table";
+        let within = || crate::codes::At::within(crate::codes::coded("42P01", "table 'no_such_table' not found"), text, 15);
+        assert_eq!(crate::codes::at(&spanned(text, text, within())), Some(15), "the text as sent");
+        let sql = format!("-- a note\n{text}");
+        assert_eq!(crate::codes::at(&spanned(&sql, text, within())), Some(25), "after a comment: counted from the text's start");
+        let placed = crate::codes::At::on(crate::codes::coded("42P01", "x"), 3);
+        assert_eq!(crate::codes::at(&spanned(text, text, placed)), Some(3), "one placed already stays");
+        let other = crate::codes::At::within(crate::codes::coded("42P01", "x"), "SELECT 1", 8);
+        assert_eq!(crate::codes::at(&spanned(text, text, other)), None, "a spot in another text says nothing here");
+    }
 
     /// Only `run` starts SQL from its start (step 8): a script's and a statement's way in (`routines::script`,
     /// `routines::one`) are run's own, a script's statements' (script.rs) and Postgres's until its door moves onto `run`

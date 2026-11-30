@@ -17005,14 +17005,17 @@ def begin():
     want = {"no table": "42P01", "no column": "42703", "syntax": "42601", "check": "23514", "divide": "22012"}
     checks["SQLSTATE over HTTP (x-pondra-sqlstate) and the Postgres port, as Postgres's"] = all(codes[k] == (v, v) for k, v in want.items())
     # Where a syntax error stood (E1): its position in the text as sent, from 1, as Postgres's P counts; a script's from
-    # its own start. A planning error's too, where the front left the text as sent (an unknown column); none where the
-    # front rewrote it (FROM first) or the error is at no spot of the text.
+    # its own start. A planning error's too, where the front left the text as sent (an unknown column), a script's
+    # statement's (one in a transaction too) counted from the script's start; none where the front rewrote it (FROM
+    # first), the error is at no spot of the text, or it stood in another text (a DO block's body).
     def stood(stmt):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode())
         r = c.getresponse(); r.read()
         return r.getheader("x-pondra-position")
-    places = {s: stood(s) for s in ("SELEC 1", "SELECT 1 FORM accounts", "SELECT 1;\nSELECT 2 3", "SELECT (1", "SELECT nope FROM accounts", "FROM accounts SELECT nope", "SELECT 1/0")}
+    scripts = ("SELECT 1;\nSELECT nope FROM accounts", "-- é\nSELECT 1; SELECT nope FROM accounts", "BEGIN; SELECT nope FROM accounts; COMMIT", "SELECT 1; FROM accounts SELECT nope",
+               "DO LANGUAGE sql $$ SELECT nope FROM accounts $$")
+    places = {s: stood(s) for s in ("SELEC 1", "SELECT 1 FORM accounts", "SELECT 1;\nSELECT 2 3", "SELECT (1", "SELECT nope FROM accounts", "FROM accounts SELECT nope", "SELECT 1/0") + scripts}
     try:
         con.sql("SELECT 1 FORM accounts").collect()  # (a query runs when asked)
         py_at = None
@@ -17021,7 +17024,8 @@ def begin():
     stood_info = [places, py_at]
     checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
         "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": "8",
-        "FROM accounts SELECT nope": None, "SELECT 1/0": None} and py_at == 15
+        "FROM accounts SELECT nope": None, "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
+        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": None, "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
