@@ -66,6 +66,8 @@ a client can tell a syntax error from a missing table or a conflict without read
 codes are listed in [error codes](/pondra/reference/postgres/#error-codes). A syntax error also says
 where it stood in the header `x-pondra-position`: its position in the text you sent, counting
 characters from 1, as Postgres's own position does. In a script, it counts from the script's start.
+A query that names a column, table or function that isn't there says where the name stood too, when
+it runs as you sent it (it names no view or macro to expand, and binds no `$name`).
 
 ```bash
 curl -s -i -X POST http://localhost:8080/sql -d "SELECT 1 FORM t" | grep -i "^HTTP\|x-pondra-sqlstate\|x-pondra-position"
@@ -101,7 +103,7 @@ query) and `tables` are for clients that send frames and data along; the clients
 
 | Query parameter | Meaning |
 |---|---|
-| `format` | `json` (the default), `table` (a text table), `arrow` (an Arrow IPC stream, for pandas, Polars and DuckDB) or `typed` (below); or a file of every row to download: `csv`, `tsv`, `ndjson` (JSON lines), `parquet` or `xlsx` (an Excel workbook: one sheet, the names in bold, at most 1,048,575 rows) |
+| `format` | `json` (the default), `table` (a text table), `arrow` (an Arrow IPC stream, for pandas, Polars and DuckDB) or `typed` (below); `agent` is one JSON object sized for an AI agent (each column with its SQL type, the rows as arrays, `total`, `next` where the rows stop at the `agent_answer_bytes` budget, 32 KiB by default, and `"cut": n` when `MAX_ROWS n` holds the user, so `total` counts only the rows it may be sent); or a file of every row to download: `csv`, `tsv`, `ndjson` (JSON lines), `parquet` or `xlsx` (an Excel workbook: one sheet, the names in bold, at most 1,048,575 rows) |
 | `after` | wait until this node has seen this log segment (from an append's `seg`), for reading your own writes |
 | `spread` | `1` runs the query across the cluster even for small tables, `0` only here. Left out, the cluster decides ([clusters](/pondra/guides/clusters/)) |
 | `stale_ms` | accept a remembered answer up to this many milliseconds old |

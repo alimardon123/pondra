@@ -15,14 +15,14 @@ read [AI agents (MCP)](/pondra/guides/agents/).
 | Tool | Arguments | Does |
 |---|---|---|
 | `list_tables` | none | every table and view: its name (`schema.table` outside `public`, `lake.table` for an attached lake), its columns and their types, its kind, and a view's SQL. The kind is `append`, `upsert` (a primary key: the newest row per key wins), `merge` (rows per key combine, as `sum`) or `view`; it is `null`, with no key, to a user who may not read every key column |
-| `query` | `sql` | runs one query and answers `{"rows": […], "total_rows": N}`: the first 1000 rows, and the count of all. A statement that writes, calls `nextval` or `setval`, or is `BEGIN`, `COMMIT` or `ROLLBACK`, is refused (`SQLSTATE 25006`): `this changes data or a transaction: use the write tool` |
+| `query` | `sql` | runs one query and answers the agent format: `columns` (each name and SQL type, once), `rows` as arrays in the columns' order, and `total`. The answer is cut at the session's byte budget, `agent_answer_bytes` (32768 by default; `SET agent_answer_bytes` in a session changes it): then `next` is the position of the first row left out, and the rest comes with `LIMIT` and `OFFSET` or an aggregate. A user whose `MAX_ROWS n` cut the answer gets `"cut": n` beside `total`: there were more rows than it may be sent. What the statement prints comes as a `notices` list. A statement that writes, calls `nextval` or `setval`, or is `BEGIN`, `COMMIT` or `ROLLBACK`, is refused (`SQLSTATE 25006`): `this changes data or a transaction: use the write tool` |
 | `write` | `sql`, `job` (optional) | runs `INSERT`, `UPDATE`, `DELETE` (on any table) and `CALL`, `CREATE`, `ALTER` or `DROP` of tables, views, materialized views and schemas, and `BEGIN`, `COMMIT` and `ROLLBACK`. Outside a transaction, a write is committed and durable when it answers. `job` is an id for the write: sent again with the same id, it is applied once. Inside a session's transaction, it is committed at `COMMIT` ([below](#sessions-and-transactions)) |
-| `changes` | `table`, `after` (optional) | what was committed to a table after a position: every insert, update and delete, about 1000 rows at a time, and the `position` to ask from next |
+| `changes` | `table`, `after` (optional) | what was committed to a table after a position: every insert, update and delete, about 1000 rows at a time, in the format `query` answers (`columns` once, `rows` as arrays), and the `position` to ask from next |
 | `find` | `text`, `kind` (optional) | finds tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, and Pondra's concepts by other products' names: the rows `pondra.find(text)` gives in SQL |
 
 `list_tables` names column types as Arrow does (`Int64`, `Utf8`). `write` answers what the same
 statement answers over [HTTP](/pondra/reference/http/#run-sql): `{"rows": 1}` for an `INSERT`, or
-the table for a `CREATE`.
+the table for a `CREATE`. A query's or a change feed's rows are in the same agent format as HTTP's `?format=agent`: the columns once, then each row as an array in their order.
 
 `changes` takes `after` as a position from an earlier call: `0` for as far back as the log is
 kept, and left out for from now. Each row carries `_change_type`, `_row_id` and `_version`: see
@@ -94,7 +94,7 @@ mcp '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query","arg
 ['list_tables', 'query', 'write', 'changes', 'find', 'add_note']
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"rows\":1}"}],"isError":false}}
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"rows\":1}"}],"isError":false}}
-{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"rows\":[{\"id\":1,\"body\":\"hello agent\"},{\"id\":2,\"body\":\"none\"}],\"total_rows\":2}"}],"isError":false}}
+{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"id\",\"type\":\"BIGINT\"},{\"name\":\"body\",\"type\":\"VARCHAR\"}],\"rows\":[[1,\"hello agent\"],[2,\"none\"]],\"total\":2}"}],"isError":false}}
 {"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"SQLSTATE 25006: this changes data or a transaction: use the write tool"}],"isError":true}}
 ```
 
@@ -136,9 +136,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:8080/mcp -H "mcp-se
 ```text
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"transaction\":\"begin\"}"}],"isError":false}}
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"rows\":1,\"updated\":0,\"deleted\":0,\"inserted\":1}"}],"isError":false}}
-{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"rows\":[{\"n\":3}],\"total_rows\":1}"}],"isError":false}}
+{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"n\",\"type\":\"BIGINT\"}],\"rows\":[[3]],\"total\":1}"}],"isError":false}}
 {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"transaction\":\"rollback\"}"}],"isError":false}}
-{"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"{\"rows\":[{\"n\":2}],\"total_rows\":1}"}],"isError":false}}
+{"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"n\",\"type\":\"BIGINT\"}],\"rows\":[[2]],\"total\":1}"}],"isError":false}}
 204
 404
 ```

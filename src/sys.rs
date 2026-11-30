@@ -131,7 +131,7 @@ pub fn planned_front(front: &crate::front::Expanded) -> anyhow::Result<crate::fr
     let mut stmts = stmts.clone();
     let changed = (asof && crate::asof::as_of_tree(&mut stmts)?) | (hide && hide_tree(&mut stmts, system, deleted));
     Ok(match changed {
-        true => crate::front::Expanded { text: crate::text::text_kept(stmts.clone()), tree: Some(std::sync::Arc::new(Ok(stmts))) }, // (its text printed as `text_kept` prints it: `- -3` stays itself)
+        true => crate::front::Expanded { text: crate::text::text_kept(stmts.clone()), tree: Some(std::sync::Arc::new(Ok(stmts))), sent: false }, // (its text printed as `text_kept` prints it: `- -3` stays itself)
         false => front.clone(),
     })
 }

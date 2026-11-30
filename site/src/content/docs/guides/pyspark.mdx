@@ -76,7 +76,8 @@ spark.sql("SELECT user FROM top WHERE spent > 5 ORDER BY user").toPandas()
 strings in double quotes, `!`, `DIV`, `<=>`, `RLIKE`, `LATERAL VIEW [OUTER] explode(…)`, and Spark's
 functions where Spark and Pondra share a name and differ (`floor` and `ceil` give a `BIGINT`,
 `substring` counts a negative start from the end, `explode` names its column `col`), a `/` that is always
-fractional (`7 / 2` is 3.5; two DECIMALs keep Spark's places), and a cast to an integer that cuts its fraction.
+fractional (`7 / 2` is 3.5; two DECIMALs keep Spark's places), a cast to an integer that cuts its fraction, and
+a cast written as its type's name (`int(x)`, `float('NaN')`, `string(x)`).
 
 ```python
 spark.sql("""

@@ -962,6 +962,47 @@ async fn a_killed_member_makes_no_bucket_call_after_its_kill() {
     }
 }
 
+/// A takeover under a steady load replays little of the catalog's log, and reads each of its files in one call. The
+/// leader checkpoints its catalog a second after the last once 32 commits wait (`Catalog::checkpoint_due`), not only
+/// every five seconds, so a new leader replays a second or two of commits' WAL files, not up to five; and it reads each
+/// file whole (`kv::slate::WholeWal`), where SlateDB read it in five calls one after another. On the sim with the
+/// bucket 50 ms away and about 20 commits a second, a takeover took 7.7 to 9.8 s (11-30), now 6.0 to 7.2 s.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        (0..2).for_each(|m| c.faults(m).far(Duration::from_millis(50))); // (each call is listed too: `Faults::trips`)
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE events (producer TEXT, seq BIGINT)").await.unwrap();
+        c.start(1).await.unwrap();
+        c.until("the follower hears its leader", Duration::from_secs(30), || async { c.known(1).await == 2 }).await.unwrap();
+        // (a steady load: one small commit after another, then the kill in the middle of it)
+        let (began, mut n) = (crate::clock::now(), 0);
+        while began.elapsed() < Duration::from_millis(8_000 + seed % 5 * 700) {
+            c.sql(0, &format!("INSERT INTO events VALUES ('a', {n})")).await.unwrap();
+            n += 1;
+        }
+        let killed = crate::clock::now();
+        let flushes = c.faults(0).trips(began).iter().filter(|t| t.contains("Put lake/catalog/compacted/")).count(); // (each a level-0 file)
+        c.kill(0);
+        let led = c.until("the follower leads", Duration::from_secs(120), || async { c.role(1).await.as_deref() == Some("leader") }).await;
+        let trips = c.faults(1).trips(killed);
+        let mut reads: std::collections::BTreeMap<&str, usize> = Default::default();
+        for t in &trips {
+            if let Some(wal) = t.split_once("Get lake/catalog/wal/").map(|(_, f)| f) {
+                *reads.entry(wal).or_default() += 1;
+            }
+        }
+        let most = reads.values().max().copied().unwrap_or(0);
+        let met = || format!("{}\n{}", trips.join("\n"), c.met());
+        assert!(led.is_ok(), "seed {seed}: the follower leads: {led:?}\n{}", met());
+        let secs = killed.duration_since(began).as_secs_f64();
+        assert!(flushes as f64 >= (secs / 3.5).floor(), "seed {seed}: the leader flushed its catalog {flushes} times in {secs:.1} s of {n} commits: a flush a few seconds at most under a load\n{}", met());
+        assert!(most <= 2, "seed {seed}: a WAL file the new leader read {most} times: once in looking for the log's end, once in its replay, at most\n{}", met());
+        println!("seed {seed}: {n} commits in {secs:.1} s, {flushes} catalog flushes; killed, the follower led {:.1} s on, reading {} WAL files in {} calls", led.unwrap().as_secs_f64(), reads.len(), reads.values().sum::<usize>());
+    }
+}
+
 /// A REVOKE on the leader ends a stream its follower serves, with the commit that revokes (step 6 piece 4): the follower's
 /// rights version moves as it applies the leader's frame, which wakes the stream (`rights::follow_until`). On the sim's
 /// clock no poll's second passes; before, the stream asked once a second.
