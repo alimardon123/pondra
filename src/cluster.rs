@@ -71,10 +71,10 @@ impl Cluster {
     /// from our own restart: `coming_back`). `may_lead` false: our store is another node's (`pondra://`),
     /// which leads its lake; we follow it, and wait for it, and never claim a term (invariant 299). `serves_store`
     /// is the node's own `--serve-store` (`served.rs`), kept for `cut_off`.
-    pub async fn join(store: &Store, addr: &str, reader: bool, may_lead: bool, serves_store: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
+    pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
         let (mut said, mut taken_back) = (false, false);
         let leader = loop {
-            let now = match holder(store, Some(&node)).await {
+            let now = match holder(store, Some(node.at(lake))).await {
                 Ok(h) => h,
                 // (the holder went away since it answered: look again, rather than end the node)
                 Err(_) if !may_lead => {
@@ -100,24 +100,24 @@ impl Cluster {
                 Holder::Led(t) | Holder::Free(Some(t)) if t.addr == addr && !stepped_down(store, t.n).await => {
                     if coming_back(&t, Some(&node.claims)) {
                         relock(&t, &node);
-                        reread_clock(store, t.n, &node).await;
+                        reread_clock(store, t.n, node.at(lake)).await;
                         taken_back = true;
                         break t;
                     }
-                    if let Some(t) = claim(store, t.n + 1, addr, &node).await? {
+                    if let Some(t) = claim(store, t.n + 1, addr, node.at(lake)).await? {
                         break t; // (or someone else just did: look again)
                     }
                 }
                 // (a leader elsewhere that doesn't answer from here, and didn't mark itself when we rang, is gone: the next
                 // term, once it looks dead. Following it would wait for it instead)
                 Holder::Led(t) => {
-                    if answers(&t, &node).await || !deaf(store, &t, Some(&node)).await {
+                    if answers(&t, &node).await || !deaf(store, &t, Some(node.at(lake))).await {
                         break t;
                     }
                 }
-                Holder::Recording(t) => wait_for(store, &t, Some(&node)).await, // a `pondra sql` INSERT is recording: wait
+                Holder::Recording(t) => wait_for(store, &t, Some(node.at(lake))).await, // a `pondra sql` INSERT is recording: wait
                 Holder::Free(t) => {
-                    if let Some(t) = claim(store, t.map_or(1, |t| t.n + 1), addr, &node).await? {
+                    if let Some(t) = claim(store, t.map_or(1, |t| t.n + 1), addr, node.at(lake)).await? {
                         break t; // (or someone else just did: look again)
                     }
                 }
@@ -136,11 +136,11 @@ impl Cluster {
     /// reads, and a write claims the next term with no address and leads it (invariant 17). `may_lead` false is a store
     /// another node serves (`pondra://`): it is never led, so a write whose holder doesn't answer is an error, not a wait.
     /// A lake on a read-only reach (`write::across`) is refused by `Node::start` before this runs.
-    pub async fn guest(store: &Store, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
+    pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
         let writes = guest == Guest::Writes;
         let not_led = || anyhow::anyhow!("the node that serves this store doesn't lead it or answer from here, and a write can't go another way: start it, or read");
         loop {
-            match holder(store, Some(&node)).await? {
+            match holder(store, Some(node.at(lake))).await? {
                 Holder::Led(t) => {
                     let follower = made("", t.clone(), false, false, false, false, node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
@@ -157,7 +157,7 @@ impl Cluster {
                     if !writes {
                         return Ok(made("", t, true, may_lead, false, false, node.clone()));
                     }
-                    wait_for(store, &t, Some(&node)).await;
+                    wait_for(store, &t, Some(node.at(lake))).await;
                 }
                 // (nobody alive: a read reads what is there, and a write claims the next term and leads it)
                 Holder::Free(t) => {
@@ -167,7 +167,7 @@ impl Cluster {
                     if !may_lead {
                         return Err(not_led());
                     }
-                    if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", &node).await? {
+                    if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", node.at(lake)).await? {
                         return Ok(made("", term, false, true, false, false, node.clone()));
                     }
                     // (someone else claimed it just now: look again)
@@ -264,7 +264,8 @@ impl Cluster {
 
     /// Follower loop: heartbeat the leader; if it's gone for `LEASE`, claim the next term. `untaken`: its lake's bell for a
     /// flush the leader didn't take (`log::Kept::untaken`). Each beat says `said`'s headers too.
-    pub fn follow(self: Arc<Self>, store: Store, untaken: Arc<tokio::sync::Notify>, said: Said, node: &crate::node_state::NodeState) {
+    pub fn follow(self: Arc<Self>, store: Store, lake: &str, untaken: Arc<tokio::sync::Notify>, said: Said, node: &crate::node_state::NodeState) {
+        let lake = lake.to_string(); // (its bucket's clock judges the leader's mark: `NodeState::at`)
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             let mut reached: Option<Instant> = None; // (since when we reach the bucket the leader says it can't)
             let mut missed = false; // (the last beat went unanswered)
@@ -290,7 +291,7 @@ impl Cluster {
                     match latest(&store).await {
                         Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]),
                         Ok(_) if reached.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) => {
-                            if claim(&store, self.leader.n + 1, &self.addr, &self.node).await.is_ok() {
+                            if claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.is_ok() {
                                 self.node.life.restart("the leader can't reach the bucket: the next term was claimed", &[]);
                             }
                         }
@@ -320,18 +321,18 @@ impl Cluster {
                     // A leader that stepped down is gone for good: the next term at once.
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
                         if !matches!(latest(&store).await, Ok(Some(t)) if t.n > self.leader.n) {
-                            claim(&store, self.leader.n + 1, &self.addr, &self.node).await.ok();
+                            claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.ok();
                         }
                         self.node.life.restart("the leader stepped down", &[]);
                     }
                     // A member that lost the leader takes over after the lease (if no peer still
                     // hears it). One that never reached it — say, outside the cluster's network —
                     // only once the leader is gone (`alive`): it never deposes a live one.
-                    Err(_) if self.may_lead && if self.heard.load(std::sync::atomic::Ordering::Relaxed) { !self.leader_ok() } else { !alive(&store, &self.leader, Some(&self.node)).await || deaf(&store, &self.leader, Some(&self.node)).await } => match latest(&store).await {
+                    Err(_) if self.may_lead && if self.heard.load(std::sync::atomic::Ordering::Relaxed) { !self.leader_ok() } else { !alive(&store, &self.leader, Some(self.node.at(&lake))).await || deaf(&store, &self.leader, Some(self.node.at(&lake))).await } => match latest(&store).await {
                         Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]), // follow it
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
                         Ok(_) => {
-                            claim(&store, self.leader.n + 1, &self.addr, &self.node).await.ok(); // we win the term, or someone else does
+                            claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.ok(); // we win the term, or someone else does
                             self.node.life.restart("the leader stopped answering (and no peer hears it): the next term was claimed", &[]);
                         }
                         Err(_) => {} // can't reach the bucket either: wait
@@ -518,7 +519,7 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
                 tokio::time::sleep(Duration::from_millis(if since.elapsed() < Duration::from_secs(1) { 50 } else { 200 })).await;
                 continue;
             }
-            if !alive(&store, &leader, Some(&lake.node)).await {
+            if !alive(&store, &leader, Some(lake.node.at(&lake.url))).await {
                 break None;
             }
             let mins = since.elapsed().as_secs() / 60;
@@ -545,7 +546,7 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
             // catalog meanwhile would miss what it committed last (a lone node killed, then the shell).
             None => {
                 let gone = tokio::time::Instant::now() + Duration::from_secs(60);
-                while tokio::time::Instant::now() < gone && !alive(&store, &leader, Some(&lake.node)).await {
+                while tokio::time::Instant::now() < gone && !alive(&store, &leader, Some(lake.node.at(&lake.url))).await {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 eprintln!("the leader at {} is gone and nobody took over in 60 s: answering from this node's own catalog", leader.addr);

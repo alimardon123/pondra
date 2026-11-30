@@ -138,6 +138,9 @@ pub struct Setting {
     /// The DataFusion option a session's is kept as, which DataFusion checks and plans with (`timezone` is
     /// `datafusion.execution.time_zone`).
     pub kept_as: Option<&'static str>,
+    /// The names it had in the environment (`PONDRA_CACHE_MB`), each refused naming this one wherever it is given
+    /// (`renamed`).
+    pub was: &'static [&'static str],
 }
 
 /// A node setting's flag of `pondra serve`, named as the setting is (`--memory-gb` for `memory_gb`). One given on the command line
@@ -211,6 +214,9 @@ impl Setting {
         Setting { only: Some(Only { kept, code, why }), ..self }
     }
 
+    /// The same setting, which was named `was` before: each is refused naming it (`renamed`).
+    pub const fn was(self, was: &'static [&'static str]) -> Setting { Setting { was, ..self } }
+
     /// The same session setting, kept as DataFusion's option `option`.
     pub const fn kept_as(self, option: &'static str) -> Setting { Setting { kept_as: Some(option), ..self } }
 
@@ -224,7 +230,7 @@ impl Setting {
 }
 
 pub const fn of(var: &'static str, who: Who, kind: Kind, unset: Unset) -> Setting {
-    Setting { var, who, kind, unset, scope: Scope::Node, change: Change::Start, flag: None, session: false, also: &[], only: None, kept_as: None }
+    Setting { var, who, kind, unset, scope: Scope::Node, change: Change::Start, flag: None, session: false, also: &[], only: None, kept_as: None, was: &[] }
 }
 pub const fn node(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Node, kind, unset) }
 pub const fn command(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Command, kind, unset) }
@@ -297,7 +303,6 @@ pub const CORE: &[Setting] = &[
         objects (default: <temp dir>/pondra-cache-<uid>, the user's own)."),
     node("PONDRA_CACHE_GB", Gb, No).flag("cache-dir", "Size of that SSD tier in GB (0 turns it off; default: 20, or a quarter of \
         the free disk if that is less)."),
-    node("PONDRA_CACHE_MB", Mb, Is("1024")),
     node("PONDRA_CHANGELOG_SECS", Secs, Is("0")).flag("retain-secs", "Keep the log this many seconds as a change feed: \
         `/watch/{t}?after=N` replays every change since N (upserts and deletes of keyed tables included). 0: only `--retain-secs`.").shows("0"),
     node("PONDRA_CODEC", Text, No),
@@ -354,8 +359,9 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_MATCH_RUN_ROWS", Int, Is("1000000")),
     node("PONDRA_MEMORY_GB", Gb, No).flag("task-ms", "Memory for queries and every cache together, in GB (also \
         PONDRA_MEMORY_GB; default: 72% of the machine's, the caches giving way to queries), except a cache given its own budget (PONDRA_HOT_GB, \
-        PONDRA_CACHE_MB, PONDRA_PAGES_MB, PONDRA_FILES_CACHE_MB, PONDRA_FUNCTION_CACHE_MB). A query that needs more takes it from the caches, then sorts, joins and aggregations spill.")
+        PONDRA_MEMORY_CACHE_MB, PONDRA_PAGES_MB, PONDRA_FILES_CACHE_MB, PONDRA_FUNCTION_CACHE_MB). A query that needs more takes it from the caches, then sorts, joins and aggregations spill.")
         .also(&["memory_limit", "max_memory"]), // (DuckDB's, ClickHouse's: a session's SET of one is refused, saying this)
+    node("PONDRA_MEMORY_CACHE_MB", Mb, Is("1024")).was(&["PONDRA_CACHE_MB"]), // (beside PONDRA_CACHE_GB, the SSD tier)
     node("PONDRA_MEMORY_LAKE_GB", Gb, No),
     node("PONDRA_MEMORY_MAX_GB", Gb, No).process(), // (the process's line: its memory root and its watch, `ledger::Root`, `oom`)
     node("PONDRA_PAGES_MB", Mb, Is("256")),
@@ -385,12 +391,12 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_SHARE_FILES_PER_MINUTE", Int, Is("10000")),
     node("PONDRA_SHARE_URL_SECS", Secs, Is("900")),
     node("PONDRA_SHARING_URL", Url, No),
+    node("PONDRA_SHUFFLE_MEMORY_MB", Mb, Is("64")).was(&["PONDRA_SPILL_MB"]), // (beside PONDRA_SPILL_GB, what a node may spill)
     node("PONDRA_SKEW_MB", Mb, Is("64")),
     node("PONDRA_SLOW_MS", Ms, Is("1000")),
     node("PONDRA_SPILL_DIR", Path, No).also(&["temp_directory"]), // (DuckDB's)
     node("PONDRA_SPILL_FAN_IN", Int, No),
     node("PONDRA_SPILL_GB", Gb, No),
-    node("PONDRA_SPILL_MB", Mb, Is("64")),
     node("PONDRA_SPREAD_MB", Mb, Is("256")),
     node("PONDRA_SQL_OPTIONS", List, No),
     node("PONDRA_STAGED_SECS", Secs, Is("86400")),
@@ -412,7 +418,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_TRUSTED_PROXIES", List, No),
     node("PONDRA_TXN_IDLE_SECS", Secs, Is("600")),
     node("PONDRA_USER_QUERIES", Int, No),
-    node("PONDRA_USER_TIMEOUT", Secs, No),
+    node("PONDRA_USER_STATEMENT_TIMEOUT", Time, No).was(&["PONDRA_USER_TIMEOUT"]), // (a bare number is ms, as PONDRA_STATEMENT_TIMEOUT reads one: the old name took seconds)
     node("PONDRA_VIEW_RUNS", Int, Of(view_runs)),
     node("PONDRA_VIEW_RUN_SECS", Secs, Is("3600")),
     node("PONDRA_WEB_ORIGINS", List, No),
@@ -455,6 +461,8 @@ pub struct Settings {
     by_var: std::collections::HashMap<&'static str, usize>,
     /// By short name and each other name (`named`).
     by_name: std::collections::HashMap<String, usize>,
+    /// By each name a setting had in the environment (`Setting::was`).
+    by_was: std::collections::HashMap<&'static str, usize>,
     /// What a setting is now in the current session (`set::now`): the engine's, which knows a session. Unset in a build
     /// with none, where `pondra.settings` shows no value.
     now: Option<fn(&Setting) -> Option<String>>,
@@ -468,10 +476,13 @@ impl Settings {
     /// An extension's settings; a name another already added is refused when the registry is built.
     pub fn add(&mut self, settings: &[Setting]) {
         for s in settings {
-            assert!(self.by_var.insert(s.var, self.all.len()).is_none(), "two settings are named {}", s.var);
+            assert!(self.by_var.insert(s.var, self.all.len()).is_none() && !self.by_was.contains_key(s.var), "two settings are named {}", s.var);
             // (a short name a command's or a test's shares is theirs alone: a session sets neither, `named`)
             for n in std::iter::once(s.name()).chain(s.also.iter().map(|a| a.to_string())).filter(|_| matches!(s.who, Who::Node | Who::Session)) {
                 assert!(self.by_name.insert(n.clone(), self.all.len()).is_none(), "two settings are named {n}");
+            }
+            for &was in s.was {
+                assert!(was.starts_with("PONDRA_") && !self.by_var.contains_key(was) && self.by_was.insert(was, self.all.len()).is_none(), "{was}: a name a setting had is one setting's, no setting's now, in the environment's spelling");
             }
             self.all.push(*s);
         }
@@ -646,6 +657,25 @@ pub fn find(var: &str) -> Option<&'static Setting> {
     s.by_var.get(var).map(|&i| &s.all[i])
 }
 
+/// The refusal of a name a setting had (`Setting::was`), given in any of its spellings: `PONDRA_CACHE_MB` in the
+/// environment, `cache_mb` as an option of `open` or in `SET`, `--cache-mb` as a flag. It names the setting's name now in
+/// the same spelling. Every door refuses an old name rather than reading it, so a value given under one is never dropped
+/// unseen, nor read in an old unit (a clean break, redesign.md: Settings). None for any other name.
+pub fn renamed(given: &str) -> Option<String> {
+    let flag = given.starts_with("--");
+    let upper = given.trim_start_matches('-').replace('-', "_").to_ascii_uppercase();
+    let full = if upper.starts_with("PONDRA_") { upper } else { format!("PONDRA_{upper}") };
+    let s = crate::registry::get().section::<Settings>();
+    let now = &s.all[*s.by_was.get(full.as_str())?];
+    let named = match () {
+        _ if flag && now.flag.is_some() => format!("--{}", now.name().replace('_', "-")),
+        _ if flag => now.var.to_string(),
+        _ if given.to_ascii_uppercase().starts_with("PONDRA_") => now.var.to_string(),
+        _ => now.name(),
+    };
+    Some(format!("{given} is now {named}: a setting's old name is refused, not read"))
+}
+
 /// The node's or session's setting a session names (`SET memory_gb`, `SET search_path`), by its short name or another
 /// (`memory_limit`, `worker_threads`), any case; None for one no setting has, as the command line's and a test's own.
 pub fn named(n: &str) -> Option<&'static Setting> {
@@ -722,6 +752,20 @@ mod tests {
         assert_eq!(Line::read("{}\n").unwrap().len(), 0);
     }
 
+    /// A name a setting had is refused in the spelling it is given, naming the setting's name now in that spelling: a flag
+    /// as the environment's name where the setting has no flag. A name now, or no setting's, is none of its business.
+    #[test]
+    fn an_old_name_is_refused_naming_the_new() {
+        let said = |n: &str| renamed(n).map(|w| w.split(':').next().unwrap().to_string());
+        assert_eq!(said("PONDRA_CACHE_MB").as_deref(), Some("PONDRA_CACHE_MB is now PONDRA_MEMORY_CACHE_MB"));
+        assert_eq!(said("Spill_MB").as_deref(), Some("Spill_MB is now shuffle_memory_mb"));
+        assert_eq!(said("--user-timeout").as_deref(), Some("--user-timeout is now PONDRA_USER_STATEMENT_TIMEOUT"));
+        assert!(["PONDRA_MEMORY_CACHE_MB", "memory_gb", "statement_timeout", "PONDRA_NOTHING", ""].iter().all(|n| renamed(n).is_none()));
+        for s in all() {
+            assert!(s.was.iter().all(|w| find(w).is_none() && w.starts_with("PONDRA_")), "{}: an old name is no setting's now", s.var);
+        }
+    }
+
     /// Each name once: a node's `PONDRA_*`, and a session's own by a name of its own, which no environment holds.
     #[test]
     fn each_once() {
@@ -783,7 +827,7 @@ mod tests {
         assert!(gb.reads("1.5") && gb.reads(" 0 ") && !gb.reads("-1") && !gb.reads("inf") && !gb.reads("NaN") && !gb.reads("lots"));
         assert!(n.reads("3") && !n.reads("1.5") && !n.reads("-1"));
         assert!(path.reads("-1") && path.reads(""));
-        let (secs, mb) = (find("PONDRA_TXN_IDLE_SECS").unwrap(), find("PONDRA_CACHE_MB").unwrap());
+        let (secs, mb) = (find("PONDRA_TXN_IDLE_SECS").unwrap(), find("PONDRA_MEMORY_CACHE_MB").unwrap());
         assert!(secs.reads("0.5") && mb.reads("512") && !mb.reads("0.5"), "seconds take fractions, MB are whole, as their readers read them");
         let (time, switch) = (find("PONDRA_STATEMENT_TIMEOUT").unwrap(), find("PONDRA_FSYNC").unwrap());
         assert!(time.reads("2s") && time.reads("0") && !time.reads("soon"));

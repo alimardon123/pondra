@@ -11,7 +11,6 @@ use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, RecordBatch, StringArray};
 use datafusion::sql::sqlparser::ast::FunctionArg;
 use serde_json::{json as j, Value};
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Is a `CALL`'s procedure this one: `run`, or `pondra.run`?
@@ -65,10 +64,9 @@ pub async fn run(app: &App, args: &[FunctionArg], who: Who, job: Option<String>,
     let values = crate::routines::values_of(&row)?;
     let session = format!("run-{}", crate::runs::new_id());
     let _ends = Ends(session.clone(), std::sync::Arc::downgrade(&app.lake));
-    let (none, no_views) = (HashMap::new(), HashMap::new());
     let out = crate::vars::own(values, async { // (the run's variables, from the values given: every cell's, and its Python's `db.vars`)
         match kind.as_str() {
-            "sql" => Box::pin(crate::routines::script(app, &text, &none, &no_views, inner, job)).await,
+            "sql" => sql(app, &text, inner, job).await,
             "py" => match cells_py(&text).into_iter().position(|c| c.0) {
                 // (its parameters cell first, the values given over its defaults, then the rest: papermill's order)
                 Some(at) => {
@@ -178,7 +176,7 @@ async fn cells(app: &App, path: &str, text: &str, row: &RecordBatch, session: &s
                 python(app, &name, &format!("{v} = db.sql({})\n{v}", j!(c.code.trim())), None, session, who.clone(), job, heard).await
             }
             false => {
-                let out = Box::pin(crate::routines::script(app, &c.code, &HashMap::new(), &HashMap::new(), who.clone(), job)).await; // (`$name`: the run's variables and values)
+                let out = sql(app, &c.code, who.clone(), job).await; // (`$name`: the run's variables and values)
                 if let (Ok(_), Some(v), true) = (&out, &c.name, query && all[i + 1..].iter().any(|c| c.python)) {
                     python(app, &name, &format!("{v} = db.sql({})", j!(c.code.trim())), None, session, who.clone(), None, heard).await?; // (its answer, a frame, for the Python cells after it)
                 }
@@ -188,6 +186,13 @@ async fn cells(app: &App, path: &str, text: &str, row: &RecordBatch, session: &s
         .map_err(|e| e.context(format!("cell {}", i + 1)))?;
     }
     Ok(last)
+}
+
+/// The run's SQL (a `.sql` file, a cell, a frame's), as every caller inside the node runs SQL (`statement::run_rows`):
+/// Pondra's, in no session's language, with the run's job.
+async fn sql(app: &App, text: &str, who: Who, job: Option<String>) -> Result<Answer> {
+    let req = crate::routines::Request { sql: text.to_string(), ..Default::default() };
+    Ok(Box::pin(crate::statement::run_rows(app, req, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE }, who)).await?.answer())
 }
 
 /// Does `sql` name a table the session's Python holds (pandas, Polars, Arrow, a frame)?
@@ -217,7 +222,7 @@ async fn python(app: &App, name: &str, code: &str, vars: Option<&RecordBatch>, s
     match answer["kind"].as_str() {
         Some("rows") => Ok(Answer::rows(crate::query::read_ipc(parts.first().context("no rows")?)?)),
         Some("images") => Ok(Answer::done(j!({"ran": name, "images": answer["images"]}))),
-        Some("sql") => Box::pin(crate::routines::script(app, answer["sql"].as_str().unwrap_or_default(), &HashMap::new(), &HashMap::new(), who, None)).await, // (a frame's SQL, as a SQL cell runs: its `$name`s and the front's expansion, as line 175)
+        Some("sql") => sql(app, answer["sql"].as_str().unwrap_or_default(), who, None).await, // (a frame's SQL, as a SQL cell runs: its `$name`s and the front's expansion)
         _ => Ok(Answer::done(j!({"ran": name}))),
     }
 }

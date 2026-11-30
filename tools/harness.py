@@ -24781,6 +24781,14 @@ def listings():
     unseen["M2"] = {**{q: [w for w in words if w in v] for q, v in named["ann"].items()}, "the superuser lacks": [w for w in words if not any(w in v for v in named["boss"].values())]}
     checks["of a table ann reads in part, pg_catalog and information_schema name no column ann may not read: no key, index, CHECK, foreign key or comment over one; the superuser sees them all (11-09 audit M2)"] = \
         not any(w in v for v in named["ann"].values() for w in words) and all(any(w in v for v in named["boss"].values()) for w in words)
+    # (and GET /objects, the console's catalog, from the catalog's one listing: of ledger, which ann reads v of, no key k for
+    # ann, as MCP's list_tables gives none; the superuser's has it)
+    def ledger_key(who):
+        got = ask(basic(who, f"{who}-password-1"), b"", method="GET", path="/objects")
+        return next((o.get("key") for o in got["objects"] if o["name"] == "ledger"), "not listed") if isinstance(got, dict) else got[:300]
+    keys = {who: ledger_key(who) for who in ("ann", "boss")}
+    unseen["/objects"] = keys
+    checks["GET /objects names no column of a table ann reads in part that ann may not read (ledger's key k); the superuser's names it"] = keys == {"ann": [], "boss": ["k"]}
     # (a probe that reads no rows, `LIMIT 0` or `WHERE 1=0` as JDBC and Spark send, was planned with no scan, where the
     # columns are checked: it named every column of ledger and its type, k too, at every door, 11-09 audit M1)
     probes = {"LIMIT 0": "SELECT * FROM ledger LIMIT 0", "WHERE 1=0": "SELECT * FROM ledger WHERE 1=0", "a join on FALSE": "SELECT * FROM ledger a JOIN ledger b ON FALSE"}
@@ -31542,7 +31550,7 @@ def answers_big():
         node.kill()
 
     # 2c. A cut answer is never a whole one: a CAST that fails at row 2,999,999 of 3M, with every answer in pieces (0).
-    node = Node(lake, A.port + 6, env={"PONDRA_STREAM_MB": "0"}).start()
+    node = Node(lake, A.port + 6, env={"PONDRA_STREAM_MB": "0", "PONDRA_AUDIT": "role,ddl,function,write"}).start()
     try:
         conn = http_client.HTTPConnection("127.0.0.1", A.port + 6, timeout=900)
         conn.request("POST", "/sql", "SELECT CAST(CASE WHEN a = 2999999 THEN 'x' ELSE CAST(a AS VARCHAR) END AS BIGINT) AS v FROM big".encode())
@@ -31556,6 +31564,34 @@ def answers_big():
             cut = True
         conn.close()
         checks[f"a cut answer is never a whole one (a CAST that fails at row 2,999,999 of 3M, in pieces): {outcome}"] = cut
+        # A write whose answer goes in pieces is all or nothing: an INSERT … RETURNING of 3M rows whose client reads 64 KB
+        # of it and goes has written every row (its commit comes before its answer's first piece) or none.
+        raw_sql(A.port + 6, "CREATE TABLE dropped_w (a BIGINT)")
+        conn = http_client.HTTPConnection("127.0.0.1", A.port + 6, timeout=900)
+        conn.request("POST", "/sql", "INSERT INTO dropped_w SELECT a FROM big RETURNING a".encode())
+        resp = conn.getresponse()
+        head = resp.read(65536)
+        conn.close()
+        time.sleep(2)
+        counted = json.loads(raw_sql(A.port + 6, "SELECT count(*) AS n FROM dropped_w")[3])
+        written = counted[0]["n"] if isinstance(counted, list) and counted else None
+        checks[f"a streamed INSERT … RETURNING whose client goes after 64 KB wrote all its rows or none ({resp.status}, {len(head)} bytes read, {written} rows)"] = written in (0, 3000000)
+        # Its answer's end waits for its statement's (`query::Pieces::end`): the moment a streamed INSERT … RETURNING's body
+        # has ended whole, every row is written and its audit line is queued (one line).
+        raw_sql(A.port + 6, "CREATE TABLE whole_w (a BIGINT)")
+        conn = http_client.HTTPConnection("127.0.0.1", A.port + 6, timeout=900)
+        conn.request("POST", "/sql?format=ndjson", "INSERT INTO whole_w SELECT a FROM big RETURNING a".encode())
+        resp = conn.getresponse()
+        returned = resp.read().count(b"\n")
+        conn.close()
+        said = lambda s: (json.loads(raw_sql(A.port + 6, s)[3]) or [{}])[0].get("n")
+        kept = said("SELECT count(*) AS n FROM whole_w")
+        for _ in range(50):  # (its line is queued before the End: the audit's writer keeps it within 50 ms)
+            lines = said("SELECT count(*) AS n FROM pondra.audit WHERE statement LIKE 'INSERT INTO whole_w%'")
+            if lines:
+                break
+            time.sleep(0.1)
+        checks[f"...one read to its end returned every row, and by then they were all written, with one audit line ({resp.status}, {returned} rows returned, {kept} written, {lines} audit lines)"] = (resp.status, returned, kept, lines) == (200, 3000000, 3000000, 1)
     finally:
         node.kill()
 

@@ -40,9 +40,54 @@ impl NodeState {
     /// (`Given::clock_off_ms`, the sim's).
     pub fn wall_us(&self) -> u64 { (crate::clock::wall_us() as i64 + self.clock_off_ms * 1000).max(0) as u64 }
 
-    /// The bucket's time as it reckons it, in microseconds: its machine's, moved by how far its last claim found the
-    /// bucket's clock ahead (`bucket_ahead_ms`). What its catalog ticks on (`kv::slate`).
-    pub fn bucket_us(&self) -> u64 { (self.wall_us() as i64 + self.bucket_ahead_ms.load(std::sync::atomic::Ordering::Relaxed) * 1000).max(0) as u64 }
+    /// It as it reaches the lake at `lake` (its URL or folder): what it reads of that lake's bucket's clock is that
+    /// bucket's (`At`).
+    pub fn at<'a>(&'a self, lake: &'a str) -> At<'a> { At { node: self, lake } }
+
+    /// What it last read of the clock of the bucket `lake` is in (`clocks`): none read yet, the bucket's time is its
+    /// machine's.
+    pub(crate) fn reading(&self, lake: &str) -> Reading { self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&bucket_of(lake)).copied().unwrap_or_default() }
+
+    /// Changes what it read of the clock of the bucket `lake` is in (`terms::read_clock`), under the lock.
+    pub(crate) fn read_clock<R>(&self, lake: &str, change: impl FnOnce(&mut Reading) -> R) -> R { change(self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(bucket_of(lake)).or_default()) }
+}
+
+/// A node as it reaches one lake (`NodeState::at`). That lake's catalog ticks on its bucket's time, and its leases are
+/// judged on it (`bucket_us`): another lake the node reaches may be in another bucket, with a clock of its own.
+#[derive(Clone, Copy)]
+pub struct At<'a> {
+    pub node: &'a NodeState,
+    /// The lake: its URL or folder.
+    pub lake: &'a str,
+}
+
+impl std::ops::Deref for At<'_> {
+    type Target = NodeState;
+    fn deref(&self) -> &NodeState { self.node }
+}
+
+impl At<'_> {
+    /// The lake's bucket's time as the node reckons it, in microseconds: its machine's, moved by how far it last found
+    /// that bucket's clock ahead (`Reading`). What the lake's catalog ticks on (`kv::slate`).
+    pub fn bucket_us(&self) -> u64 { (self.node.wall_us() as i64 + self.node.reading(self.lake).ahead_ms * 1000).max(0) as u64 }
+}
+
+/// What a node read of one bucket's clock (`terms::read_clock`, `NodeState::clocks`).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Reading {
+    /// How far ahead of its machine's clock the bucket's is, in ms, once more than `terms::OFF_MS`; 0 until then.
+    pub(crate) ahead_ms: i64,
+    /// When it read it: it reads it again to judge a mark at most once a minute (`terms::read_bucket`).
+    pub(crate) at: Option<crate::clock::Instant>,
+}
+
+/// The bucket a lake is in, by which a node keeps what it read of its clock: `scheme://bucket`, or "" for a folder on
+/// this machine, named as a path or a `file://` URL (its clock is this machine's).
+fn bucket_of(lake: &str) -> String {
+    match lake.split_once("://") {
+        Some(("file", _)) | None => String::new(),
+        Some((scheme, rest)) => format!("{scheme}://{}", rest.split('/').next().unwrap_or_default()),
+    }
 }
 
 /// A node's lifecycle and its doors' state, shared by every lake it opens.
@@ -70,11 +115,10 @@ pub struct NodeState {
     pub(crate) one_runtime: bool,
     /// How far its machine's clock reads off (`Given::clock_off_ms`), in ms.
     clock_off_ms: i64,
-    /// How far ahead of its clock the bucket's is, in ms, as its last term claim read it (`terms::claim`), once that is
-    /// more than `terms::OFF_MS`; 0 until then. Its catalog ticks on the bucket's time (`bucket_us`).
-    pub(crate) bucket_ahead_ms: std::sync::atomic::AtomicI64,
-    /// When it last read the bucket's clock (`terms::read_clock`): it reads it again to judge a mark at most once a minute.
-    pub(crate) bucket_read: std::sync::Mutex<Option<crate::clock::Instant>>,
+    /// What it read of each bucket's clock (`Reading`), by the bucket (`bucket_of`): a lake's catalog ticks, and its leases
+    /// are judged, on its own bucket's time (`At::bucket_us`). One reading for the node, which each lake's claim
+    /// overwrote, set a lake in a bucket on a folder's time once the node claimed one there (11-29 audit M2).
+    clocks: std::sync::Mutex<std::collections::HashMap<String, Reading>>,
     /// The space it spills into past its memory: its process's host's (`scratch::install`), or this machine's folders.
     #[cfg(feature = "lake")]
     pub scratch: std::sync::Arc<dyn crate::scratch::Scratch>,
@@ -133,7 +177,7 @@ impl NodeState {
 
     fn made(life: Life, machine: crate::machine::Mach, settings: crate::settings::Values, claims: Arc<Claims>, given: &Given) -> Arc<NodeState> {
         let reaches = crate::reaches::Reaches::inherited(settings.get(crate::reaches::REACH_VAR));
-        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()), bucket_ahead_ms: Default::default(), bucket_read: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
+        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()), clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
     }
 
     /// The state of a lake a test opens, with no node around it (`lifecycle::Unhosted`).

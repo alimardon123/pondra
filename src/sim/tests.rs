@@ -143,6 +143,32 @@ async fn a_delete_on_a_machine_ahead_of_the_bucket_never_takes_a_live_leaders_la
     }
 }
 
+/// A node's reading of its lake's bucket's clock is that bucket's alone (`NodeState::at`): a claim it makes on another
+/// lake, in a bucket whose clock is its machine's, leaves it be. One reading for the node was set to none by that claim,
+/// and its own lake's catalog then ticked, and its leases were judged, a minute off its bucket's (11-29 audit M2).
+#[tokio::test(start_paused = true)]
+async fn a_claim_on_another_bucket_leaves_its_own_lakes_clock_reading() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.bucket().behind(60_000);
+        c.start(0).await.unwrap();
+        let (node, dir) = (c.node(0).expect("member 0 is up"), c.dir(0));
+        let behind = |lake: &str| node.wall_us() as i64 - node.at(lake).bucket_us() as i64; // (µs; the two reads of the clock a moment apart)
+        let own = |b: i64| (58_000_000..=61_000_000).contains(&b);
+        assert!(own(behind(&dir)), "seed {seed}: its claim read its bucket's clock a minute behind: {} µs\n{}", behind(&dir), c.met());
+        let other = format!("other{}", uuid::Uuid::new_v4().simple()); // (a bucket of its own, its clock the sim's)
+        crate::sim::store::give(&other, crate::sim::store::bucket(), crate::sim::faults::Faults::new(seed));
+        let other = format!("sim://{other}/lake");
+        let store = crate::store::open_store(&other, None).unwrap().1;
+        crate::terms::claim(&store, 1, "", node.at(&other)).await.unwrap().expect("the other lake's first term");
+        assert!(behind(&other).abs() < 1_000, "seed {seed}: the other bucket's clock is its machine's: {} µs\n{}", behind(&other), c.met());
+        assert!(own(behind(&dir)), "seed {seed}: its own lake's reading stays: {} µs\n{}", behind(&dir), c.met());
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        assert_eq!(count(&c, 0, "t").await, Some(1), "seed {seed}: its own lake still commits\n{}", c.met());
+    }
+}
+
 /// A follower that never heard its leader (it may be outside the cluster's network) never deposes a live one: with the
 /// leader frozen before the follower's first beat, it takes over only once the leader's alive mark is stale (30 s).
 #[tokio::test(start_paused = true)]
