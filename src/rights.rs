@@ -986,10 +986,13 @@ mod tests {
         assert!(editor.scope.filtered("t") && updater.scope.filtered("t") && !updater.scope.filtered("u") && !Principal::node().scope.filtered("t"));
         assert_eq!(said(may(&updater, Action::Update, Object::Table("t"))), "permission denied: t lets ann update some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT");
         assert_eq!(said(may_in(&updater, Action::Update, Object::Table("t"), Via::Sql)), "ok");
-        // (INSERT's, piece 5c-2: a load's new rows are refused, SQL's INSERT checks each)
+        // (INSERT's, piece 5c-2 and step 9 2a: a door that takes a table whole is refused; SQL's INSERT and a row door's
+        // writer check each row, `Writer::shape`)
         let inserter = as_("ann", &access(vec![grant("select", t(), None), grant("insert", t(), Some("owner = current_user"))]));
-        assert_eq!(said(may(&inserter, Action::Insert, Object::Table("t"))), "permission denied: t lets ann insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, which checks each");
+        assert_eq!(said(may(&inserter, Action::Insert, Object::Table("t"))), "permission denied: t lets ann insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, COPY, Kafka, Flight's DoPut or /append, which check each");
         assert_eq!(said(may_in(&inserter, Action::Insert, Object::Table("t"), Via::Sql)), "ok");
+        assert_eq!(said(may_in(&inserter, Action::Insert, Object::Table("t"), Via::Writer)), "ok", "a row door's writer checks each batch");
+        assert_eq!(said(may_in(&writer, Action::Update, Object::Table("t"), Via::Writer)), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace rows unread, through a writer too");
         assert!(inserter.scope.filtered("t"));
         assert!(!ann.scope.reads("t", ["owner"].into_iter()), "a key lookup: SQL answers it, through its filter");
         assert!(as_("ann", &plain).scope.reads("t", ["owner"].into_iter()));
