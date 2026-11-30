@@ -39,16 +39,13 @@ impl From<Refused> for anyhow::Error {
 
 /// May `who` write rows into `table` (as the catalog names it)? What a row door asks: before it reads a row against the
 /// table's columns, and again for each batch, so a grant taken back stops a load at its next batch. INSERT
-/// (`rights::may`: a token that writes, or a user with the grant, and never a system table) and, with the table's
-/// entry, what its rows change (`rights::changing`): UPDATE for a keyed table (its rows replace their keys'), and
-/// DELETE when `deletes` (rows marked `_deleted`, or a COPY that names that column). `who` None is the request being
-/// served's (`rights::may_here`).
+/// (`rights::may`: a token that writes, or a user with the grant, and never a system table; under a filter on the rows it
+/// may insert, each batch's rows meet it, `Writer::shape`) and, with the table's entry, what its rows change
+/// (`rights::changing`): UPDATE for a keyed table (its rows replace their keys'), and DELETE when `deletes` (rows marked
+/// `_deleted`, or a COPY that names that column). `who` None is the request being served's.
 pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, deletes: bool) -> Result<()> {
-    use crate::rights::{Action, Object};
-    let ask = |action| match who {
-        Some(who) => Ok(crate::rights::may(who, action, Object::Table(table))?),
-        None => crate::rights::may_here(action, Object::Table(table)),
-    };
+    use crate::rights::{Action, Object, Via};
+    let ask = |action| crate::rights::may_via(who, action, Object::Table(table), Via::Writer);
     ask(Action::Insert)?;
     let Some(meta) = meta else { return Ok(()) };
     crate::rights::changing(!meta.key.is_empty(), deletes).try_for_each(ask)
@@ -115,7 +112,7 @@ impl Ask {
     fn asked(&self, who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, marked: bool) -> Result<()> {
         match self {
             Ask::Load { deletes } => may(who, table, meta, *deletes || marked),
-            Ask::Sql(actions) => actions.iter().try_for_each(|a| crate::rights::may_sql(who, *a, table)),
+            Ask::Sql(actions) => actions.iter().try_for_each(|a| crate::rights::may_via(who, *a, crate::rights::Object::Table(table), crate::rights::Via::Sql)),
         }
     }
 }

@@ -12510,7 +12510,8 @@ def row_filters():
         out["kept"] == 1 and all(out[k].startswith("ERROR 403") and "new row violates the filter on ws's rows of your SELECT grant" in out[k] for k in ("update", "merge", "upsert")) \
         and out["after"] == [{"id": 1, "region": "eu", "v": 5}, {"id": 2, "region": "us", "v": 0}]
     # A writer's filter on INSERT's rows (piece 5c-2): each row it inserts must meet it, or the INSERT is refused and writes
-    # nothing (VALUES, a SELECT, a MERGE's insert, in a transaction too); a load's rows aren't checked, so it is refused
+    # nothing (VALUES, a SELECT, a MERGE's insert, in a transaction too); a row door's load too, each batch checked by its
+    # writer (step 9 piece 2a): COPY and /append take rows inside it and refuse a batch with one outside
     assert "ERROR" not in str(as_(boss, "GRANT INSERT ON w TO dee WHERE region = 'eu'"))
     d = pg("dee", "dee-password-1")
     inserted = {"values": n_of(as_(dee, "INSERT INTO w VALUES (5, 'eu', 1)")), "outside": as_(dee, "INSERT INTO w VALUES (6, 'us', 1)"),
@@ -12518,7 +12519,10 @@ def row_filters():
                 "select": n_of(as_(dee, "INSERT INTO w SELECT value + 10, 'eu', 0 FROM range(3)")),
                 "merge": as_(dee, "MERGE INTO w USING (SELECT 20 AS id) AS s ON w.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'us', 0)"),
                 "begun": [pg_said(d, "BEGIN"), pg_said(d, "INSERT INTO w VALUES (30, 'us', 0)"), pg_said(d, "ROLLBACK")],
-                "load": copied("w", "40\tus\t0\n", "dee"), "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
+                "load": copied("w", "40\tus\t0\n", "dee"), "load in": copied("w", "41\teu\t0\n", "dee"),
+                "append": as_(dee, '{"id": 42, "region": "us", "v": 0}\n', path="/append/w?producer=dee-out&seq=1"),
+                "append in": as_(dee, '{"id": 43, "region": "eu", "v": 0}\n', path="/append/w?producer=dee-in&seq=1"),
+                "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
     # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
     for q in ["CREATE TABLE wu (id BIGINT UNIQUE, region VARCHAR)", "GRANT INSERT ON wu TO dee WHERE region = 'eu'"]:
@@ -12526,10 +12530,11 @@ def row_filters():
     unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
               "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
-    checks["a writer's INSERT writes rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
+    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
-        and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and "with SQL's INSERT" in inserted["load"] \
-        and inserted["after"] == [1, 3, 5, 10, 11, 12] \
+        and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and refusal in inserted["load"] \
+        and inserted["load in"] == "copied" and str(inserted["append"]).startswith("ERROR 403") and refusal in str(inserted["append"]) \
+        and "ERROR" not in str(inserted["append in"]) and inserted["after"] == [1, 3, 5, 10, 11, 12, 41, 43] \
         and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
