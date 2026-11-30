@@ -51,13 +51,38 @@ def _arg(v):
     return _col(v) if isinstance(v, str) else _lit(v)
 
 
-def _f(name, *cols, sql=None, label=None, fill=(), shown=None):
+def _f(name, *cols, sql=None, label=None, fill=(), shown=None, lits=()):
     """A call of `name` on `cols`. `fill` is what PySpark writes for the arguments a call leaves out
-    (`make_interval(…, 0)`), `shown` how many arguments its name has (shuffle's seed is not in it)."""
-    cs = [c if isinstance(c, Column) else _col(c) for c in cols]
+    (`make_interval(…, 0)`), `shown` how many arguments its name has (shuffle's seed is not in it), `lits` the
+    positions PySpark takes as a literal: a string there is its text (`'%d'`), not a column's name."""
+    cs = [_lit(c) if i in lits else _col(c) for i, c in enumerate(cols)]
     inner = ", ".join(c.sql for c in cs)
     names = [c._name for c in cs] + [str(v) for v in fill[len(cs):]]
     return Column(f"{sql or name}({inner})", label or f"{name}({', '.join(names[:shown])})")
+
+
+def array_contains(col, value):
+    """Whether the array holds `value`. NULL where the array or the value is NULL, and where the array doesn't hold it but has
+    a NULL in it (Spark's three-valued answer; the node's is false)."""
+    x, v = _col(col), _lit(value)
+    holds_null = f"(array_length(array_intersect({x.sql}, make_array(NULL))) > 0)"
+    return Column(f"(CASE WHEN {x.sql} IS NULL OR {v.sql} IS NULL THEN NULL WHEN array_contains({x.sql}, {v.sql}) THEN true "
+                  f"WHEN {holds_null} THEN NULL ELSE false END)", f"array_contains({x._name}, {v._name})")
+
+
+def array_position(col, value):
+    """The 1-based place of `value` in the array (a BIGINT, as Spark's), 0 where it isn't; NULL where the array or the value
+    is NULL (the node's answer where it isn't found is NULL)."""
+    x, v = _col(col), _lit(value)
+    return Column(f"(CASE WHEN {x.sql} IS NULL OR {v.sql} IS NULL THEN NULL "
+                  f"ELSE CAST(coalesce(array_position({x.sql}, {v.sql}), 0) AS BIGINT) END)",
+                  f"array_position({x._name}, {v._name})")
+
+
+def json_tuple(json, *fields):
+    """Refused: one call makes a column for each field (c0, c1…), and a column is one value here."""
+    raise NotImplementedError("json_tuple: one call makes a column per field, and a column is one value here; "
+                              "write get_json_object(col, '$.field') for each field")
 
 
 def array_remove(col, element):
@@ -423,6 +448,87 @@ def date_trunc(fmt, c):
     x = _col(c)
     unit = _TRUNC.get(fmt.lower(), fmt.lower())
     return Column(f"date_trunc({_lit(unit).sql}, {x.sql})", f"date_trunc({fmt}, {x._name})")
+
+
+_TRUNC_UNIT = {"year": "year", "yyyy": "year", "yy": "year", "month": "month", "mon": "month", "mm": "month",
+               "week": "week", "quarter": "quarter"}  # (trunc's formats, as the node's date_trunc units)
+
+
+def trunc(date, format):  # noqa: A001 (PySpark's name)
+    """The date at the start of its year, month, quarter or week (a Monday), by `format` (`'year'`, `'mm'`…)."""
+    unit = _TRUNC_UNIT.get(format.lower()) if isinstance(format, str) else None
+    if unit is None:
+        raise NotImplementedError(f"trunc(date, {format!r}): the formats are year (yyyy, yy), month (mon, mm), quarter and week")
+    x = _col(date)
+    return Column(f"CAST(date_trunc('{unit}', CAST({x.sql} AS DATE)) AS DATE)", f"trunc({x._name}, {format})")
+
+
+_DAY = {"sun": 0, "sunday": 0, "mon": 1, "monday": 1, "tue": 2, "tuesday": 2, "wed": 3, "wednesday": 3,
+        "thu": 4, "thursday": 4, "fri": 5, "friday": 5, "sat": 6, "saturday": 6}
+
+
+def next_day(date, dayOfWeek):  # (PySpark's name for the argument)
+    """The first date after `date` that is `dayOfWeek` (`'Sun'`, `'sunday'`…, case-insensitive): never `date` itself."""
+    day = _DAY.get(dayOfWeek.lower()) if isinstance(dayOfWeek, str) else None
+    if day is None:
+        raise NotImplementedError(f"next_day(date, {dayOfWeek!r}): the days are Mon to Sun, by their names or their first three letters")
+    x = _col(date)
+    d = f"CAST({x.sql} AS DATE)"  # (dow counts from Sunday = 0; the steps are 1 to 7)
+    return Column(f"date_add({d}, CAST((({day} - CAST(date_part('dow', {d}) AS INT) - 1 + 14) % 7) + 1 AS INT))",
+                  f"next_day({x._name}, {dayOfWeek})")
+
+
+def _utf8(name, charset):
+    if not isinstance(charset, str) or charset.upper().replace("-", "") != "UTF8":
+        raise NotImplementedError(f"{name}(col, {charset!r}): only UTF-8 is here (the node's encode and decode take no charset names)")
+
+
+def encode(col, charset):
+    """A string's UTF-8 bytes: the node's cast of text to bytes (a string is valid UTF-8, so every value is exact)."""
+    _utf8("encode", charset)
+    x = _col(col)
+    return Column(f"CAST({x.sql} AS BYTEA)", f"encode({x._name}, {charset})")
+
+
+def decode(col, charset):
+    """Refused: the node's cast of bytes to text stops at a byte that isn't UTF-8 (where Spark writes U+FFFD)."""
+    raise NotImplementedError(f"decode(col, {charset!r}): the node's cast of bytes to text stops at a byte that isn't UTF-8, where Spark "
+                              "writes U+FFFD; write CAST(col AS VARCHAR) in spark.sql where every value is UTF-8")
+
+
+# A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
+_ZONE = re.compile(r"(?:[A-Za-z][A-Za-z_]*(?:/[A-Za-z0-9_+-]+)+|UTC|GMT|[+-]\d\d:?\d\d)$")
+# The short names Spark reads as Java does (`ZoneId.SHORT_IDS`): each one's zone id.
+_SHORT_ZONES = {"ACT": "Australia/Darwin", "AET": "Australia/Sydney", "AGT": "America/Argentina/Buenos_Aires", "ART": "Africa/Cairo",
+                "AST": "America/Anchorage", "BET": "America/Sao_Paulo", "BST": "Asia/Dhaka", "CAT": "Africa/Harare",
+                "CNT": "America/St_Johns", "CST": "America/Chicago", "CTT": "Asia/Shanghai", "EAT": "Africa/Addis_Ababa",
+                "ECT": "Europe/Paris", "EST": "-05:00", "HST": "-10:00", "IET": "America/Indiana/Indianapolis", "IST": "Asia/Kolkata",
+                "JST": "Asia/Tokyo", "MIT": "Pacific/Apia", "MST": "-07:00", "NET": "Asia/Yerevan", "NST": "Pacific/Auckland",
+                "PLT": "Asia/Karachi", "PNT": "America/Phoenix", "PRT": "America/Puerto_Rico", "PST": "America/Los_Angeles",
+                "SST": "Pacific/Guadalcanal", "VST": "Asia/Ho_Chi_Minh"}
+
+
+def _zone(name, tz):
+    """A time zone argument: a Column, a zone id, or a short name Java reads (PST is America/Los_Angeles, as in Spark)."""
+    if isinstance(tz, Column):
+        return tz
+    zone = _SHORT_ZONES.get(tz, tz) if isinstance(tz, str) else tz
+    if not isinstance(zone, str) or not _ZONE.match(zone):
+        raise NotImplementedError(f"{name}(ts, {tz!r}): the node reads zone ids such as America/Los_Angeles, Java's short names "
+                                  "such as PST, and offsets such as +09:00; write one of those")
+    out = _lit(zone)
+    out._name = _lit(tz)._name  # (named as it was written: from_utc_timestamp(ts, PST))
+    return out
+
+
+def from_utc_timestamp(timestamp, tz):
+    x, z = _col(timestamp), _zone("from_utc_timestamp", tz)
+    return Column(f"from_utc_timestamp({x.sql}, {z.sql})", f"from_utc_timestamp({x._name}, {z._name})")
+
+
+def to_utc_timestamp(timestamp, tz):
+    x, z = _col(timestamp), _zone("to_utc_timestamp", tz)
+    return Column(f"to_utc_timestamp({x.sql}, {z.sql})", f"to_utc_timestamp({x._name}, {z._name})")
 
 
 def to_date(c, fmt=None):
@@ -797,6 +903,11 @@ def current_schema():
     return Column("(CASE WHEN current_schema() = 'public' THEN 'default' ELSE current_schema() END)", "current_schema()")
 
 
+def current_database():
+    """PySpark's name for the current schema (`current_schema`): `default`, as Spark's default database."""
+    return current_schema()
+
+
 # Functions of the node whose answer is the UTC one: refused while the session's time zone is set to another.
 _UTC_ONLY = {"from_unixtime", "unix_timestamp", "unix_seconds", "unix_millis", "unix_micros"}
 
@@ -819,12 +930,16 @@ FALLBACK.update({"shuffle", "to_json", "flatten", "from_unixtime", "unix_timesta
 # leaves out (`make_interval(…, 0)`, `overlay(…, -1)`), the one it hides (shuffle's seed), and an alias.
 _UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "hypot",
           "pi", "radians", "regexp_like", "sec", "signum", "sin", "sinh", "tan", "tanh"}
-_ALIAS = {"current_database": "current_schema"}
 _FILL = {"make_dt_interval": ("0",) * 4, "make_interval": ("0",) * 7, "overlay": (None, None, None, "-1"),
          "regexp_instr": (None, None, "0"), "str_to_map": (None, ",", ":"),
          "substr": (None, None, "2147483647"), "from_unixtime": (None, "yyyy-MM-dd HH:mm:ss"),
          "unix_timestamp": (None, "yyyy-MM-dd HH:mm:ss")}
 _SHOWN = {"shuffle": 1}
+# The arguments PySpark's signature takes as a literal (`str`, or `Any`), by their place in the call: a string there is
+# its text (`trunc(d, 'year')`, `lpad(s, 6, '#')`), where a column's name is the default.
+_LITS = {"array_join": (1, 2), "collate": (1,), "date_format": (1,), "format_string": (0,),
+         "from_unixtime": (1,), "instr": (1,), "lpad": (2,), "rpad": (2,), "substring_index": (1,), "translate": (1, 2),
+         "unix_timestamp": (1,)}
 
 
 def __getattr__(name):
@@ -834,8 +949,8 @@ def __getattr__(name):
     if name.startswith("_"):
         raise AttributeError(name)
     FALLBACK.add(name)  # (a node without it refuses it by name: errors.for_node_error)
-    label = name.upper() if name in _UPPER else _ALIAS.get(name, name)
-    call = lambda *cols: _f(label, *cols, sql=name, fill=_FILL.get(name, ()), shown=_SHOWN.get(name))
+    label = name.upper() if name in _UPPER else name
+    call = lambda *cols: _f(label, *cols, sql=name, fill=_FILL.get(name, ()), shown=_SHOWN.get(name), lits=_LITS.get(name, ()))
     if name in _UTC_ONLY:
         return lambda *cols: (_utc_session(name), call(*cols))[1]
     return call
