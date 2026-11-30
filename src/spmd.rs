@@ -845,7 +845,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 };
                 for &d in &lost {
                     hosts[d] = nodes[stand_in(nodes, &hosts, &lost, d)].clone();
-                    eprintln!("shuffle: node {d} is gone; {} stands in for it from step 0", hosts[d]);
+                    eprintln!("shuffle: node {d} is gone; {} stands in for it from step {}", hosts[d], if in_store { step } else { 0 });
                 }
                 // A member's pieces went with it, so its part's steps before this one are run again on its stand-in, from
                 // its slice of the tables and the live members' pieces for it, kept until the job ends. In the store
