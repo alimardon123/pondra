@@ -405,28 +405,20 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         let comments = cols.iter().filter_map(|(c, ..)| Some((c.clone(), notes.get(&format!("column/{name}/{c}"))?.clone()))).collect();
         rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: view.into(), kind: 'v', columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
     }
-    // A user granted some tables sees those, and of one granted by columns those columns, as at every other
-    // listing (`ddl::listed_for`, invariant 382). Postgres's pg_class names every table; Pondra names none its
-    // reader may not read, so a BI tool's table list is the user's.
+    // A user granted some tables sees those, and of one granted by columns those columns, by every listing's rule
+    // (`ddl::seen`, invariant 382). Postgres's pg_class names every table; Pondra names none its reader may not read,
+    // so a BI tool's table list is the user's.
     let mut hidden: BTreeMap<u32, Vec<String>> = BTreeMap::new(); // (each relation's columns its reader may not read)
     if !scope.whole() {
         // (a lake attached here, under `USE`, is read by the grants naming its tables, `l.t`, as its reads are: 11-09 audit L1)
-        let granted = |table: String| match attached {
-            Some(db) => scope.columns_named(&format!("{db}.{table}")),
-            None => scope.columns(&table),
-        };
-        // (a table a grant's filter on its rows reads in part: its count and size are its hidden rows' too, so unknown)
-        let filtered = |table: String| match attached {
-            Some(db) => scope.rows_named(&crate::rights::Privilege::Select, &format!("{db}.{table}")).is_some(),
-            None => scope.rows(&crate::rights::Privilege::Select, &table).is_some(),
-        };
-        for r in rels.iter_mut().filter(|r| r.kind != 'v' && filtered(crate::text::join(&r.schema, &r.name))) {
-            (r.rows, r.bytes) = (None, 0);
-        }
-        rels.retain_mut(|r| match granted(crate::text::join(&r.schema, &r.name)) {
+        rels.retain_mut(|r| match crate::ddl::seen(scope, attached, &r.schema, &r.name) {
             None => false,
-            Some(None) => true,
-            Some(Some(these)) => {
+            Some(seen) => {
+                // (a table a grant's filter on its rows reads in part: its count and size are its hidden rows' too, so unknown)
+                if seen.filtered && r.kind != 'v' {
+                    (r.rows, r.bytes) = (None, 0);
+                }
+                let Some(these) = seen.shown else { return true };
                 let gone: Vec<String> = r.columns.iter().map(|(c, ..)| c.clone()).filter(|c| !these.contains(c)).collect();
                 r.columns.retain(|(c, ..)| these.contains(c));
                 // (and what names one: its key, a constraint or CHECK over it, its comment, so no definition names a

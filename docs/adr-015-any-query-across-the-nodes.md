@@ -95,7 +95,7 @@ query added up its floating-point sums in a different order each run. Now each e
 **once**, into `nodes × partitions` buckets: bucket `i` goes to node `i / partitions` and lands in
 partition `i % partitions` — the partition DataFusion itself would put the row in, so there is no
 second pass on the receiving side — and a partition reads every node's bucket for it **in node
-order** (`spill::chain`, `Received`). The coordinator reads what the nodes send the same way.
+order** (`spill::chain`, `ExchangeExec`). The coordinator reads what the nodes send the same way.
 
 This is not cosmetic. TPC-H q15 over the benchmark copy's DOUBLE columns asks for
 `total_revenue = (SELECT max(total_revenue) …)` — two sums of the same rows that must come out

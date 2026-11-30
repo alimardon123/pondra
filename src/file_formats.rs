@@ -79,6 +79,16 @@ pub trait BlockIndex: Send + Sync {
     fn holding(&self, column: &str, key: &ScalarValue) -> Result<Vec<usize>>;
     /// Block `b`'s rows, decoded.
     fn read<'a>(&'a self, file: &'a Stored, b: usize) -> BoxFuture<'a, Result<RecordBatch>>;
+    /// About the bytes block `b`'s rows decode to, where the index says (None: it doesn't). A lookup keeps a small block
+    /// whole, and of a big one only its key, reading the row it finds by its place (`serve::block`).
+    fn decoded(&self, _b: usize) -> Option<u64> { None }
+    /// Block `b`'s columns `columns` alone, decoded: a lookup's key. Without a way to read some columns: every column.
+    fn read_columns<'a>(&'a self, file: &'a Stored, b: usize, _columns: &'a [&'a str]) -> BoxFuture<'a, Result<RecordBatch>> { self.read(file, b) }
+    /// Block `b`'s row at place `row`, every column: where the format can, only what holds it (Parquet: its pages).
+    /// Without a way to: the block read whole, and the row taken from it.
+    fn read_row<'a>(&'a self, file: &'a Stored, b: usize, row: usize) -> BoxFuture<'a, Result<RecordBatch>> {
+        Box::pin(async move { Ok(self.read(file, b).await?.slice(row, 1)) })
+    }
 }
 
 /// A file's columns decoded from its bytes (`hot.rs`: a file's columns kept in memory, decoded one at a time).

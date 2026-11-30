@@ -26,7 +26,9 @@ Read from the code, not reproduced:
 
 1. **On a cluster, the plan shown is one node's.** The Plan tab runs `EXPLAIN` and its Query profile
    `EXPLAIN ANALYZE`; neither spreads (the spread analysis refuses an EXPLAIN's operators), but the
-   query itself may run across the nodes when the guard says it pays.
+   query itself may run across the nodes when the guard says it pays. (Since step 11.2 a plain
+   `EXPLAIN ANALYZE` spreads as its query does, with a row for each step on each member; `EXPLAIN` still
+   plans on one node.)
 2. **A query out of memory runs again with other joins** (sort-merge instead of hash); the plan shown
    has hash joins.
 3. **The same query can plan differently a moment later**: once the hot columns hold a table, its scan
