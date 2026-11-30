@@ -421,14 +421,14 @@ impl App {
             // Up to 4 tables at once: on object storage each round is a few storage round trips, so
             // tables side by side finish in the time of one (memory stays bounded: ≤4M rows a job).
             let busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
-            // Tables with files to merge or seal, busy or not (bulk INSERTs don't go through the log).
-            let untidy = tables.iter().filter(|(t, b)| b.untidy && !busy.contains(*t)).map(|(t, _)| t.clone());
+            // Tables with files to merge or seal, busy or not (bulk INSERTs don't go through the log), or history to let go.
+            let now = crate::log::now_ms();
+            let untidy = tables.iter().filter(|(t, b)| (b.untidy || b.past_until.is_some_and(|at| now > at)) && !busy.contains(*t)).map(|(t, _)| t.clone());
             let untidy: Vec<String> = busy.iter().cloned().chain(untidy).collect();
             // (tables whose changed rows may wait in files: `tier::purge` says whether it's time. Those whose tombstones were
             // tiered since their last purge, or are this round; one whose purges settle (`tier::Brief::settles`), or whose
             // purged tombstones' files are past its retention while it has some (`kept_until`). Not every changed table every
             // round: an idle one's mark stays, `tier::expire`)
-            let now = crate::log::now_ms();
             let due = |t: &str, b: &crate::tier::Brief| {
                 let d = tables.get(&crate::sys::deleted(t));
                 busy.contains(&crate::sys::deleted(t))

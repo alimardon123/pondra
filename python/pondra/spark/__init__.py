@@ -74,7 +74,7 @@ def _spark_type(t):
     if m := re.fullmatch(r"decimal128\((\d+), (\d+)\)", name):
         return f"decimal({m.group(1)},{m.group(2)})"
     if m := re.fullmatch(r"timestamp\[\w+(, tz=.+)?\]", name):
-        return "timestamp" if m.group(1) else "timestamp_ntz"
+        return "timestamp"  # (with a zone or without: Pondra's one TIMESTAMP is Spark's, read in the session's zone)
     return name
 
 
