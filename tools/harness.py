@@ -5321,7 +5321,17 @@ def flight():
     put_as_reader = lambda: rpc.stream_stream(svc + "DoPut", request_serializer=ident, response_deserializer=ident)(iter([ld(1, path_desc)]), metadata=auth)
     get_missing = lambda: rpc.unary_stream(svc + "DoGet", request_serializer=ident, response_deserializer=ident)(ld(1, json.dumps({"table": "no_such_table"}).encode()), metadata=auth)
     put_refusal, get_refusal = refusal(put_as_reader), refusal(get_missing)
+    # A JSON command's info is its ticket's answer (11-30 audit M5): a write is refused as the ticket refuses it (25006), and
+    # not written, even for a token that may write; a script is answered once, its info announcing what its ticket reads back.
+    rows_before_info = count()["n"]
+    info_of = lambda sql, token: lambda: [rpc.unary_unary(svc + "GetFlightInfo", request_serializer=ident, response_deserializer=ident)(bytes([8, 2]) + ld(2, json.dumps({"sql": sql}).encode()), metadata=(("authorization", f"Bearer {token}"),))]
+    insert_info = refusal(info_of("INSERT INTO ev VALUES ('info', 1, TIMESTAMP '2026-09-22 10:00:00')", "a"))
     rpc.close()
+    script_info = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT 1 AS a; SELECT 'x' AS b"})), opts("r"))
+    script_rows = client.do_get(script_info.endpoints[0].ticket, options=opts("r")).read_all()
+    checks["a JSON command's GetFlightInfo: an INSERT is refused 25006, as its ticket is, and not written; a script's info announces the columns its ticket reads back"] = \
+        insert_info is not None and insert_info[1] == "25006" and count()["n"] == rows_before_info \
+        and script_info.schema.equals(script_rows.schema) and script_rows.num_rows == 1 and not script_info.endpoints[0].ticket.ticket.startswith(b"{")
     checks["a refusal carries its SQLSTATE in x-pondra-sqlstate: a read token's DoPut is PermissionDenied (42501), a DoGet of no table NotFound (42P01)"] = \
         put_refusal == (grpc.StatusCode.PERMISSION_DENIED, "42501") and get_refusal == (grpc.StatusCode.NOT_FOUND, "42P01")
     node.kill(); follower.kill()
@@ -31852,8 +31862,8 @@ def answers_big():
     the whole answer's: a node with PONDRA_STREAM_MB=0 (every answer in pieces) answers what the
     default node does, in JSON, CSV, TSV, NDJSON and Arrow (Arrow as tables). An answer counts in
     the node's query memory (`query::collect`): 3M rows of json over a 0.25 GB node come back whole,
-    at a peak at least half their JSON under the same answer's rendered whole (442 MB against 715
-    when written); an answer bigger than that memory is refused
+    at a peak at least half their JSON under the same answer's held whole before its first piece
+    (259 MB against 439 when written); an answer bigger than that memory is refused
     with 53200 and the node answers after. Queries take one of PONDRA_QUERIES' turns: with two turns
     and a second's queue, four slow queries at once answer two at once and refuse the rest with
     53300 (or answer after), and a query run inside a query (PIVOT asks the data) takes no turn of its
@@ -31933,13 +31943,13 @@ def answers_big():
         checks["…and the node answers after: SELECT 1 is 1"] = json.loads(raw_sql(A.port + 2, "SELECT 1 AS one")[3]) == [{"one": 1}]
     finally:
         node.kill()
-    # (the same answer rendered whole, as before pieces: its JSON held in memory at once)
+    # (the same answer held whole before its first piece: PONDRA_STREAM_MB past it, so its plan's rows are all collected)
     node = Node(lake, A.port + 2, memory_gb=0.25, env={"PONDRA_STREAM_MB": "100000"}).start()
     try:
         status, _, _, body = raw_sql(A.port + 2, "SELECT * FROM big")
         peak_whole = vm_hwm(node.p.pid)
         del body
-        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's rendered whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
+        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's held whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
     finally:
         node.kill()
 
@@ -31974,7 +31984,7 @@ def answers_big():
             outcome = f"{resp.status} ({resp.getheader('x-pondra-sqlstate')}), refused: {'the answer is bigger than this node' in text}"
         conn.close()
         peak_csv = vm_hwm(node.p.pid)
-        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer rendered whole ({peak_whole >> 20} MB)"] = (
+        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer held whole ({peak_whole >> 20} MB)"] = (
             resp.status == 200 and not pending and lines_read == streamed_rows and sums_ok and peak_csv < peak_whole)
     finally:
         node.kill()

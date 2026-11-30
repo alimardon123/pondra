@@ -399,7 +399,10 @@ fn may_open(s: &str) -> bool {
     !s.is_ascii() || s.starts_with('$') || s.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').trim_start().starts_with(':') || KINDS.iter().any(|(w, _)| *w == word)
 }
 
-fn names_identifier(s: &str) -> bool { s.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"identifier")) && IDENTIFIER.is_match(s) }
+fn names_identifier(s: &str) -> bool {
+    let b = s.as_bytes(); // (compared only where an `i` stands: a window compared at every byte cost ~35k instructions a TPC-H query)
+    (0..b.len().saturating_sub(9)).any(|i| b[i] | 0x20 == b'i' && b[i..i + 10].eq_ignore_ascii_case(b"identifier")) && IDENTIFIER.is_match(s)
+}
 
 static IDENTIFIER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bidentifier\s*\(").expect("a regex"));
 
@@ -1448,6 +1451,16 @@ mod tests {
     use super::*;
 
     fn split(s: &str) -> Vec<String> { crate::routines::split(s).into_iter().map(|x| x.trim().to_string()).collect() }
+
+    #[test]
+    fn identifier_is_found_wherever_it_is_called() {
+        for named in ["identifier(", "SELECT * FROM IDENTIFIER('t')", "x Identifier ($t.name)", "SELECT 1 FROM identifier('a' || 'b')"] {
+            assert!(names_identifier(named), "{named}");
+        }
+        for not in ["", "identifie(", "SELECT identifier FROM t", "SELECT my_identifier(1)", "SELECT 1"] {
+            assert!(!names_identifier(not), "{not}");
+        }
+    }
 
     /// §2.2's whole example of a pipeline (design/etl-and-bi-tools.md), as written there.
     const PIPELINE_SECTION_2_2: &str = r#"

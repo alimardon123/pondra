@@ -2209,14 +2209,15 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    batches come, each buffer once (`RecordBatchMemoryCounter`: a page's batches share their
    strings' buffers), and one that would pass it is refused (53200) instead of growing the node
    past it. Over HTTP the count is held (`query::HELD`) until the body's last byte is sent. An
-   answer of `PONDRA_STREAM_MB` (8) or more as Arrow goes as JSON, CSV, TSV, NDJSON or Arrow in
+   answer bigger than the results cache keeps (1 MB of Arrow, or `PONDRA_STREAM_MB` when lower;
+   `statement::big`) goes as JSON, CSV, TSV, NDJSON or Arrow, at every door that takes a format, in
    pieces of about 1 MB, written on the queries' runtime a piece or two ahead of the client, never
    rendered whole. Only a whole body is remembered (`Results`) or handed to the requests that
    waited for the same query; those a streamed run covered run on their own. The Postgres port,
    Flight and MCP let the count go when the answer is made. `harness.py answers_big`: every
    format's pieces == the whole answer; a text table bigger than a 0.25 GB node's memory refused
-   (53200), the node answering after; 3M rows' peak at least half their JSON under rendering them
-   whole (442 MB against 715 when written). A door's own query sends its answer from its plan
+   (53200), the node answering after; 3M rows' peak at least half their JSON under holding them
+   whole before the first piece (259 MB against 439 when written). A door's own query sends its answer from its plan
    (invariant 421).
 289. **A node runs at most `PONDRA_QUERIES` queries at once** (`app::TURNS`: four a core, 16 at
    least), the rest in the order they asked, and one that waits `PONDRA_QUEUE_SECS` (60) is

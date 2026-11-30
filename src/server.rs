@@ -19,7 +19,6 @@ use serde::Deserialize;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use crate::statement::Rendered;
 
 pub fn router(app: App) -> Router {
     let leader_only = Router::new()
@@ -103,6 +102,7 @@ pub fn router(app: App) -> Router {
         .route("/cluster/copy", post(copy))
         .route("/cluster/insert", post(insert_share))
         .route("/cluster/shuffle", get(bucket))
+        .route("/cluster/shuffle/filter", post(shuffle_filter))
         .route("/cluster/job", post(job))
         .route("/cluster/probe", get(|Query(p): Query<HashMap<String, usize>>| async move { crate::guard::probe(p.get("bytes").copied().unwrap_or(0)) }))
         .route("/cluster/beat", post(beat))
@@ -633,6 +633,18 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
     Ok(Body::from_stream(crate::spmd::reply("", buckets, None)).into_response()) // (a piece at a time: a big bucket is on disk)
 }
 
+/// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
+async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<crate::join_filters::Sent>) -> Result<Json<()>, E> {
+    crate::spmd::told(&app.lake, &p.id, p.step, Some(&keys))?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct FilterParams {
+    id: String,
+    step: usize,
+}
+
 /// A share of the leader's data work (tiering, merging, compaction): the files written.
 async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(job): Json<crate::tier::Job>) -> Result<Json<Vec<DataFile>>, E> {
     let who = signed_of(who);
@@ -1147,8 +1159,8 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     let sessions = crate::temp::sessions(&app.lake); // (the node's: whether the session holds anything here, `held_session`)
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let mut r = match said.reply {
-        Ok(crate::statement::Reply::Rendered(r)) => respond(r, format.as_deref(), &node),
-        Ok(crate::statement::Reply::Done(v)) => Json(v).into_response(),
+        Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
+        Ok(r) => respond(r, format.as_deref(), &node),
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, said.session.as_deref(), sessions.as_deref());
@@ -1203,11 +1215,13 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
 
 /// An answer as the HTTP door sends it, in `format`'s content type: its bytes, or its pieces (`pieces`), or no body for
 /// `Sent` (its answer went to the door in pieces as its plan made them, `query::collect_or_send`, and the door has it).
-fn respond(r: Rendered, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+    use crate::answer::Settled;
     let body = match r {
-        Rendered::Whole(bytes) => Body::from(bytes),
-        Rendered::Pieces(h) => pieces(h, node),
-        Rendered::Sent => return StatusCode::NO_CONTENT.into_response(),
+        Settled::Whole(bytes) => Body::from(bytes),
+        Settled::Pieces(h) => pieces(h, node),
+        Settled::Said(v) => return Json(v).into_response(),
+        Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
     };
     ([("content-type", crate::answer::content_type(format))], body).into_response()
 }

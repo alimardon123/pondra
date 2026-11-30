@@ -15,8 +15,9 @@ without (a threshold nothing reaches). What this proves:
 - with sharing, hot partitions were shared out (`pondra_skew_splits_total`), and the busiest node
   read much less than without (`pondra_shuffle_received_bytes_total`: busiest over average, over the queries above).
 
-A join whose build side is a few keys the planner can't see reports the bytes it shuffled: one after another,
-its probe side's rows are filtered by every member's build keys before they move (step 11.8); at once, not yet.
+A join whose build side is a few keys the planner can't see reports the bytes it shuffled: its probe side's rows are
+filtered by every member's build keys before they move (step 11.8). One after another, its probe step starts with them;
+at once (11.8b), they reach it while it runs, so only what it hasn't read or sent by then stays home.
 
 Then once more with `PONDRA_BROADCAST_MB=1` (redesign step 11, piece 11.7): a join the plan shuffles
 both sides of (the options never collect a side), but whose filtered side comes out a few
@@ -118,8 +119,8 @@ def main():
     }
     # (steps all at once unless PONDRA_DEBUG_STEPPED=1 steps them: run both ways, the answers and shares are the same)
     stepped = os.environ.get("PONDRA_DEBUG_STEPPED") == "1"
-    if stepped:  # (a join's build keys filter its probe side once the build side's step is in: one after another, step 11.8)
-        checks["a join's probe side took every member's build keys as one filter"] = without["filters"] > 0
+    checks["a join's probe side took every member's build keys as one filter"] = without["filters"] > 0
+    if stepped:  # (its probe step starts with them: at once they come while it runs, and how much they save is a race, 11.8b)
         checks["a few build keys: the probe rows that match none stayed home"] = without["moved_mb"][FILTERED] < without["moved_mb"]["inner join"] / 10
     result = {"rows": A.rows, "steps": "one after another" if stepped else "at once", "without": without, "shared_out": shared, "broadcast_after_all": late,
               "planted_secs": {"shuffled": without["spread_secs"][PLANTED], "broadcast after all": late["spread_secs"][PLANTED]},
