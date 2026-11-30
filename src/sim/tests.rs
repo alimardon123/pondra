@@ -1084,3 +1084,54 @@ async fn a_query_spreads_only_over_the_members_that_run_its_release() {
         println!("seed {seed}: spread over the 2 members of its release from the leader and a follower, the third left out and counted");
     }
 }
+
+/// A shuffle's pieces wait between its steps with the members that made them, which the others call for them, or in the
+/// lake's store, where each member reads its own (step 11, piece 11.3: `spmd::pieces`). A spread join over three
+/// members answers as it does on one either way; in the store every member wrote its pieces there, and each one is gone
+/// once the query has answered.
+#[tokio::test(start_paused = true)]
+async fn a_spread_join_answers_alike_with_its_pieces_on_the_members_or_in_the_store() {
+    for seed in seeds() {
+        for in_store in [false, true] {
+            let way = if in_store { "in the store" } else { "on the members" };
+            let c = Cluster::new(seed, 3);
+            for m in 0..3 {
+                if in_store {
+                    c.faults(m).keep_pieces_in_store();
+                }
+                c.start(m).await.unwrap();
+            }
+            c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+            for i in 0..4 {
+                c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+            }
+            for m in 1..3 {
+                c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            }
+            let q = "SELECT a.v, count(*) AS n, sum(b.k) AS s FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v";
+            let here = c.sql(0, q).await.unwrap();
+            let asked = crate::clock::now();
+            (0..3).for_each(|m| c.faults(m).far(Duration::from_millis(1))); // (from now on each bucket call is listed: `Faults::trips`)
+            let (status, spread) = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}, {way}: {}", String::from_utf8_lossy(&spread));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}, {way}: the spread answer");
+            let calls: Vec<String> = (0..3).flat_map(|m| c.faults(m).trips(asked)).collect();
+            let paths = |op: &str| calls.iter().filter_map(|t| t.split_once(&format!("{op} lake/.shuffle/")).map(|(_, p)| p.to_string())).collect::<std::collections::BTreeSet<_>>();
+            let (written, deleted) = (paths("Put"), paths("Delete"));
+            let on = || async {
+                let a = c.sql(0, "SELECT nodes FROM pondra.history WHERE statement LIKE '%JOIN t b%' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL").await.ok()?;
+                rows(&a).first()?["nodes"].as_i64()
+            };
+            c.until("the spread query's history", Duration::from_secs(30), || async { on().await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            assert_eq!(on().await, Some(3), "seed {seed}, {way}: it spread over the three members");
+            match in_store {
+                // (each member's for each member, by exchange: nine at least)
+                true => assert!(written.len() >= 9 && deleted == written, "seed {seed}, {way}: {} pieces written, {} of them deleted:\n{}", written.len(), deleted.intersection(&written).count(), calls.join("\n")),
+                false => assert!(written.is_empty(), "seed {seed}, {way}: no piece goes to the store: {written:?}"),
+            }
+            println!("seed {seed}: a spread join over 3 members answered as on one with its pieces {way} ({} objects written and deleted)", written.len());
+        }
+    }
+}
