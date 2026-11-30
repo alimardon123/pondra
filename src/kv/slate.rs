@@ -24,6 +24,7 @@ pub(crate) struct Writer {
     db: Db,
     upkeep: Upkeep,
     blocks: [Blocks; 2],
+    wal: Arc<WholeWal>,
     flush_now: bool, // a local lake's writer: each write's WAL flushed at once (`write`)
     node: Arc<crate::node_state::NodeState>, // whose: its flushes and upkeep are on its list, and end with it (its `serving` says the upkeep may start)
 }
@@ -32,6 +33,7 @@ pub(crate) struct Writer {
 pub(crate) struct Reader {
     r: DbReader,
     blocks: [Blocks; 2],
+    wal: Arc<WholeWal>,
 }
 
 impl Writer {
@@ -73,9 +75,10 @@ impl Writer {
         // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
-        let db = Db::builder("catalog", store.clone()).with_system_clock(Clock::started(node.bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
+        let wal = WholeWal::over(store.clone());
+        let db = Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
         let upkeep = upkeep(store, compactor_options.unwrap_or_default(), garbage_collector_options.unwrap_or_default(), local, &node);
-        Ok(Writer { db, upkeep, blocks, flush_now: local, node })
+        Ok(Writer { db, upkeep, blocks, wal, flush_now: local, node })
     }
 }
 
@@ -86,8 +89,9 @@ impl Reader {
         let opts = DbReaderOptions { manifest_poll_interval: poll, skip_wal_replay: streamed, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
         // FollowLatest writes nothing, so readers work with read-only bucket credentials.
         let (cache, blocks) = caches();
-        let r = DbReader::builder("catalog", store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
-        Ok(Reader { r, blocks })
+        let wal = WholeWal::over(store);
+        let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
+        Ok(Reader { r, blocks, wal })
     }
 }
 
@@ -170,7 +174,7 @@ impl Kv for Writer {
 
 impl crate::ledger::Charged for Writer {
     fn held(&self) -> usize {
-        self.blocks.iter().map(Blocks::weighted_size).sum()
+        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held()
     }
 }
 
@@ -208,7 +212,7 @@ impl Kv for Reader {
 
 impl crate::ledger::Charged for Reader {
     fn held(&self) -> usize {
-        self.blocks.iter().map(Blocks::weighted_size).sum()
+        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held()
     }
 }
 
@@ -236,6 +240,125 @@ async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>,
         all.insert(String::from_utf8(kv.key.to_vec()).map_err(|e| Error::new(false, e))?, kv.value);
     }
     Ok(all)
+}
+
+/// The catalog's store as SlateDB reads it, where the size of a write-ahead-log file is asked for with a read of all of
+/// it, and the reads of its parts that follow are answered from that. SlateDB reads a WAL file it replays in five calls,
+/// one after another: its size, its footer, its info, its index, its blocks; and its own object cache leaves the WAL
+/// out. So a new leader's replay (and a reader's) waited five round trips a file, four files at a time: 11-30, in the
+/// sim with the bucket 50 ms away, about 2 s of a 7.7 s takeover, for 29 files of a steady load. Read whole, a file is
+/// one round trip. SlateDB writes each WAL file once and never changes it, so what is kept is the file; the size itself
+/// is always asked of the bucket (a file the collector deleted is gone, not kept). Kept: files of `WHOLE_FILE` at most,
+/// `WHOLE_KEPT` bytes in all, each for `WHOLE_FOR`; a bigger file is read as SlateDB asks. Its bytes are the catalog's
+/// (`Charged::held`).
+#[derive(Debug)]
+struct WholeWal {
+    store: Store,
+    kept: Mutex<std::collections::VecDeque<Kept>>,
+}
+
+/// A WAL file read whole (`WholeWal`).
+#[derive(Debug)]
+struct Kept {
+    at: object_store::path::Path,
+    meta: object_store::ObjectMeta,
+    attributes: object_store::Attributes,
+    bytes: Bytes,
+    when: crate::clock::Instant,
+}
+
+const WHOLE_FILE: u64 = 1 << 20; // a WAL file read whole at most this big (`WholeWal`)…
+const WHOLE_KEPT: usize = 8 << 20; // …those kept, this many bytes at most…
+const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a replay reads a file's parts within a second
+
+impl WholeWal {
+    fn over(store: Store) -> Arc<WholeWal> {
+        Arc::new(WholeWal { store, kept: Mutex::default() })
+    }
+
+    /// One of SlateDB's WAL files: `…/wal/<id>.sst`.
+    fn wal(at: &object_store::path::Path) -> bool {
+        let at = at.as_ref();
+        at.ends_with(".sst") && at.rsplit('/').nth(1) == Some("wal")
+    }
+
+    /// The bytes kept.
+    fn held(&self) -> usize {
+        self.kept.lock().unwrap().iter().map(|k| k.bytes.len()).sum()
+    }
+
+    /// The file at `at`, if it was read whole within `WHOLE_FOR` (an older one is let go).
+    fn kept(&self, at: &object_store::path::Path) -> Option<(object_store::ObjectMeta, object_store::Attributes, Bytes)> {
+        let mut kept = self.kept.lock().unwrap();
+        kept.retain(|k| k.when.elapsed() < WHOLE_FOR);
+        kept.iter().find(|k| k.at == *at).map(|k| (k.meta.clone(), k.attributes.clone(), k.bytes.clone()))
+    }
+
+    fn keep(&self, at: &object_store::path::Path, meta: object_store::ObjectMeta, attributes: object_store::Attributes, bytes: Bytes) {
+        let mut kept = self.kept.lock().unwrap();
+        kept.retain(|k| k.at != *at && k.when.elapsed() < WHOLE_FOR);
+        kept.push_back(Kept { at: at.clone(), meta, attributes, bytes, when: crate::clock::now() });
+        while kept.iter().map(|k| k.bytes.len()).sum::<usize>() > WHOLE_KEPT {
+            kept.pop_front();
+        }
+    }
+}
+
+impl std::fmt::Display for WholeWal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.store.fmt(f) }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for WholeWal {
+    async fn get_opts(&self, at: &object_store::path::Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        use futures::StreamExt;
+        let plain = opts.if_match.is_none() && opts.if_none_match.is_none() && opts.if_modified_since.is_none() && opts.if_unmodified_since.is_none() && opts.version.is_none();
+        if !plain || !WholeWal::wal(at) {
+            return self.store.get_opts(at, opts).await;
+        }
+        if !opts.head {
+            // (a part of a file read whole, or as asked)
+            let Some((meta, attributes, bytes)) = self.kept(at) else { return self.store.get_opts(at, opts).await };
+            let range = match opts.range.as_ref().map(|r| r.as_range(meta.size)) {
+                None => 0..meta.size,
+                Some(Ok(range)) => range,
+                Some(Err(_)) => return self.store.get_opts(at, opts).await, // (the bucket's own answer to a range past the end)
+            };
+            let part = bytes.slice(range.start as usize..range.end as usize);
+            let payload = object_store::GetResultPayload::Stream(futures::stream::once(async move { Ok(part) }).boxed());
+            return Ok(object_store::GetResult { payload, meta, range, attributes, extensions: Default::default() });
+        }
+        // Its size: the whole file in its place (a bigger one, its answer's meta, with the rest left unread).
+        let whole = self.store.get_opts(at, object_store::GetOptions { extensions: opts.extensions, ..Default::default() }).await?;
+        let (meta, attributes, extensions) = (whole.meta.clone(), whole.attributes.clone(), whole.extensions.clone());
+        if meta.size <= WHOLE_FILE {
+            self.keep(at, meta.clone(), attributes.clone(), whole.bytes().await?);
+        }
+        let payload = object_store::GetResultPayload::Stream(futures::stream::empty().boxed());
+        Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions })
+    }
+    async fn put_opts(&self, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        self.store.put_opts(at, body, opts).await
+    }
+    async fn put_multipart_opts(&self, at: &object_store::path::Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.store.put_multipart_opts(at, opts).await
+    }
+    fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.store.delete_stream(at)
+    }
+    fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.store.list(prefix)
+    }
+    // (forwarded: the store's own offset, not the trait's default that lists everything)
+    fn list_with_offset(&self, prefix: Option<&object_store::path::Path>, offset: &object_store::path::Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.store.list_with_offset(prefix, offset)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+        self.store.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, from: &object_store::path::Path, to: &object_store::path::Path, opts: object_store::CopyOptions) -> object_store::Result<()> {
+        self.store.copy_opts(from, to, opts).await
+    }
 }
 
 /// The catalog's own object cache: on the SSD tier beside the lake's objects when there is one (`cache_dir`), and none

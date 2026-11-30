@@ -565,12 +565,11 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         // …and any table as soon as a million rows wait in the log (bounds memory and read cost).
         let a = app.clone();
         every(&app.lake.node, if s.tier_secs == 0.0 { Duration::ZERO } else { Duration::from_secs(1) }, move || { let a = a.clone(); async move { a.tier_all(1_000_000).await.map(|_| ()) } });
-        // Persist the catalog's memtable every few seconds when something changed, so a
-        // restart (or a new leader, reader or `pondra sql`) replays only a few seconds of
-        // catalog WAL. Not more often: each is a level-0 file that SlateDB's compactor
-        // has to keep up with, and writes stall when too many pile up.
+        // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
+        // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
+        // of the catalog's WAL files. Looked at each second.
         let l = lake.clone();
-        every(&app.lake.node, Duration::from_secs(5), move || { let l = l.clone(); async move { l.cat.checkpoint().await } });
+        every(&app.lake.node, Duration::from_secs(1), move || { let l = l.clone(); async move { l.cat.checkpoint_due().await } });
         if lake.cat.replicas > 1 {
             replica::members(lake.clone(), app.members.clone());
         }
