@@ -88,12 +88,16 @@ impl ExecutionPlan for OfferExec {
         Ok(Arc::new(OfferExec { input: children[0].clone(), filter: self.filter.clone() }))
     }
     fn execute(&self, partition: usize, ctx: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
-        let (rows, filter) = (self.input.execute(partition, ctx)?, self.filter.current()?);
-        if filter.downcast_ref::<datafusion::physical_expr::expressions::Literal>().is_some_and(|l| l.value() == &ScalarValue::Boolean(Some(true))) {
-            return Ok(rows); // (nothing to keep back: no filter, or it runs before its build side is in)
-        }
+        let (rows, filter) = (self.input.execute(partition, ctx)?, self.filter.clone());
         let schema = rows.schema();
-        let kept = futures::StreamExt::map(rows, move |b| b.and_then(|b| datafusion::physical_plan::filter::batch_filter(&b, &filter)));
+        // (read for each batch: steps at once, the keys may come while it runs, `spmd::told`)
+        let kept = futures::StreamExt::map(rows, move |b| {
+            let (b, now) = (b?, filter.current()?);
+            match now.downcast_ref::<datafusion::physical_expr::expressions::Literal>().is_some_and(|l| l.value() == &ScalarValue::Boolean(Some(true))) {
+                true => Ok(b), // (nothing to keep back: no filter, or its build side isn't in yet)
+                false => datafusion::physical_plan::filter::batch_filter(&b, &now),
+            }
+        });
         Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, kept)))
     }
     fn gather_filters_for_pushdown(&self, phase: FilterPushdownPhase, parent_filters: Vec<Arc<dyn PhysicalExpr>>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<FilterDescription> {
