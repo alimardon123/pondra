@@ -1890,16 +1890,16 @@ fn link_key(key: &str, path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// `secrets()`: each secret's name, type and scope — never its values.
-pub fn register_secrets(ctx: &datafusion::prelude::SessionContext, lake: Arc<Lake>) {
+pub fn register_secrets(ctx: &datafusion::prelude::SessionContext, lake: std::sync::Weak<Lake>) {
     ctx.register_udtf("secrets", Arc::new(Listing(lake)));
 }
 
 #[derive(Debug)]
-struct Listing(Arc<Lake>);
+struct Listing(std::sync::Weak<Lake>); // (in the session the lake keeps: `engine::Tier::Lake`)
 
 impl datafusion::catalog::TableFunctionImpl for Listing {
     fn call(&self, _: &[datafusion::prelude::Expr]) -> datafusion::error::Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        Ok(Arc::new(Secrets(self.0.clone())))
+        Ok(Arc::new(Secrets(crate::store::Lake::of(&self.0)?)))
     }
 }
 

@@ -135,6 +135,54 @@ pub(super) fn kept(job: &Job, exchange: usize, to: usize) -> Result<Vec<Spill>> 
     job.buckets.lock().unwrap().get(&(exchange, to)).cloned().with_context(|| format!("shuffle {}: step {exchange} hasn't run on this node", job.id))
 }
 
+/// `kept`, once step `exchange` has put them here (a streamed job's take can come first: redesign step 11, piece
+/// 11.4b): an error if that step failed here, with its SQLSTATE, or the job was given up on here (`spmd::forget`). Its
+/// caller bounds the wait (`spmd::WAITED`).
+pub(super) async fn kept_when(job: &Job, exchange: usize, to: usize) -> Result<Vec<Spill>> {
+    let mut steps = job.steps.subscribe();
+    loop {
+        let now = {
+            let s = steps.borrow_and_update();
+            match s.put.get(&exchange) {
+                Some(Ok(())) => Some(Ok(())),
+                Some(Err((code, said))) => Some(Err(crate::codes::coded(code, format!("shuffle {}: step {exchange} failed here: {said}", job.id)))),
+                None if s.forgotten => Some(Err(anyhow::anyhow!("shuffle abandoned"))),
+                None => None,
+            }
+        };
+        match now {
+            Some(put) => return put.and_then(|()| kept(job, exchange, to)),
+            None => steps.changed().await?,
+        }
+    }
+}
+
+/// This node's own buckets of a streamed job's exchange `k` for member `to`, as `take` gives them, while the step that
+/// makes them may still be on its way: whole once it has put them (`kept_when`), on a task of this node's own, or failed
+/// as that step failed.
+fn later(job: &Arc<Job>, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+    let dir = crate::spill::dir(&job.id, &job.node)?;
+    let n = if part.is_some() { 1 } else { parts };
+    let (fillers, fills): (Vec<Filler>, Vec<Fill>) = (0..n).map(|p| Filler::new(dir.clone(), format!("own-{k}-{to}-{p}"), &job.node.metrics)).unzip();
+    let (job, tasks) = (job.clone(), &job.node.tasks);
+    let _ = tasks.aside(crate::auth::caller(), async move { // (as the step that starts it, as `filled`'s)
+        let kept = tokio::time::timeout(super::WAITED, kept_when(&job, k, to)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("shuffle {}: step {k} didn't put its pieces here in {} s", job.id, super::WAITED.as_secs())));
+        let bucket = kept.map(|b| one(b, part)).and_then(|b| {
+            ensure!(b.len() <= n, "this member made {} partitions where the exchange has {n}: the members planned the query apart", b.len());
+            Ok(b)
+        });
+        match bucket {
+            Ok(bucket) => {
+                crate::metrics::add(&job.node.metrics.received, bucket.iter().map(|s| s.bytes()).sum());
+                let mut bucket = bucket.into_iter();
+                fillers.into_iter().for_each(|f| f.adopt(bucket.next().unwrap_or_default()));
+            }
+            Err(e) => fillers.into_iter().for_each(|f| f.fail(&e)),
+        }
+    });
+    Ok(fills)
+}
+
 impl Pieces for Members {
     fn put<'a>(&'a self, job: &'a Job, sh: &'a Shuffle, made: Vec<Vec<Spill>>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
@@ -149,11 +197,15 @@ impl Pieces for Members {
     // (another member's is streamed onto this node's disk piece by piece, never held whole in memory)
     fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
         if from == sh.me {
-            return whole(job, one(kept(job, k, to)?, part), part, parts);
+            return match sh.streamed {
+                true => later(job, k, to, part, parts),
+                false => whole(job, one(kept(job, k, to)?, part), part, parts),
+            };
         }
         let (here, node) = (job.node.clone(), sh.nodes[from].clone());
         let only = part.map(|q| format!("&part={q}")).unwrap_or_default();
-        let path = format!("/cluster/shuffle?id={}&exchange={k}&to={to}{only}", sh.id);
+        let wait = if sh.streamed { "&wait=true" } else { "" }; // (its step may not have put them yet: `spmd::bucket`)
+        let path = format!("/cluster/shuffle?id={}&exchange={k}&to={to}{only}{wait}", sh.id);
         filled(job, sh, k, to, &node.clone(), part, parts, None, async move {
             let res = crate::dial::call(&here, &node, crate::dial::Call::get(path)).await?;
             ensure!(res.ok(), "{node}: {}", res.text().await?);

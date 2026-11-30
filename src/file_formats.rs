@@ -54,6 +54,10 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// Whether a scan of its files gives each row's place in its file (`place`: what a lake's own row ids are read by,
     /// `lake_scan.rs`). false: such a scan of its files is refused, naming it.
     fn numbers(&self) -> bool { false }
+    /// Whether a part of one of its files is read by a range of its bytes (`PartitionedFile::range`: Parquet's reader takes
+    /// the row groups whose middle falls in it), so one big file is shared out among members by ranges
+    /// (`table_formats::splits`). false: its files are read whole.
+    fn ranges(&self) -> bool { false }
 }
 
 /// A file's bytes where they are, read by range: a lookup reads only a file's index and the blocks it needs.
@@ -200,7 +204,7 @@ pub fn parquet() -> &'static dyn TableFileFormat { named(parquet::PARQUET.name()
 pub fn of(f: &crate::data_file::DataFile) -> Result<&'static dyn TableFileFormat> {
     match f.format.as_str() {
         "" => Ok(parquet()),
-        name => named(name).ok_or_else(|| anyhow::anyhow!("{}: a file in the {name} format, which this build doesn't have", f.path)),
+        name => named(name).ok_or_else(|| crate::codes::coded("0A000", format!("{}: a file in the {name} format, which this build doesn't have", f.path))),
     }
 }
 
@@ -215,7 +219,7 @@ pub fn table(file_format: &str) -> Result<&'static dyn TableFileFormat> {
 /// The format `file_format = '…'` names (any case), refused naming the ones this build has when it has no such format.
 pub fn chosen(name: &str) -> Result<&'static dyn TableFileFormat> {
     let name = name.trim().to_lowercase();
-    named(&name).ok_or_else(|| anyhow::anyhow!("file_format: this build has no {name} format (it has {})", all().map(|f| f.name()).collect::<Vec<_>>().join(", ")))
+    named(&name).ok_or_else(|| crate::codes::coded("0A000", format!("file_format: this build has no {name} format (it has {})", all().map(|f| f.name()).collect::<Vec<_>>().join(", "))))
 }
 
 /// What a file's entry says of its format (`DataFile::format`): nothing for Parquet.
@@ -289,7 +293,8 @@ mod tests {
         assert_eq!(read.map(|b| b.unwrap().num_rows()).sum::<usize>(), 3);
     }
 
-    /// A file's entry names its format only when it isn't Parquet; one this build lacks is refused, naming it; files are
+    /// A file's entry names its format only when it isn't Parquet; one this build lacks is refused, naming it, as a feature
+    /// it doesn't support (0A000: so CHECKPOINT passes over its table, `App::checkpoint`); files are
     /// grouped by their formats in the order each is first met.
     #[test]
     fn a_files_format_is_its_entrys() {
@@ -297,8 +302,10 @@ mod tests {
         let (a, b, c) = (file("a", ""), file("b", "lance"), file("c", ""));
         assert_eq!(of(&a).unwrap().name(), "parquet");
         assert_eq!(recorded(of(&a).unwrap()), "", "Parquet goes unsaid");
-        let err = of(&b).err().expect("no lance here").to_string();
-        assert!(err.contains("b: a file in the lance format"), "{err}");
+        let err = of(&b).err().expect("no lance here");
+        assert!(err.to_string().contains("b: a file in the lance format"), "{err}");
+        assert_eq!(crate::codes::of(&err), "0A000", "feature_not_supported, not an internal error");
+        assert_eq!(crate::codes::of(&chosen("Lance").err().expect("no lance here")), "0A000");
         let groups = by_format([&a, &c]).unwrap();
         assert_eq!(groups.iter().map(|(f, g)| (f.name(), g.iter().map(|f| f.path.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>(), [("parquet", vec!["a", "c"])]);
         assert!(by_format([&a, &b]).is_err());
@@ -334,7 +341,7 @@ mod tests {
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
             let key = path.to_str().unwrap().trim_start_matches('/').to_string();
             let stats = Arc::new(datafusion::common::Statistics::new_unknown(&schema));
-            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, stats, modified: None, format }
+            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format }
         };
         let files_of = |files| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None };
         let ctx = datafusion::prelude::SessionContext::new();

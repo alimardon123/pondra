@@ -57,6 +57,9 @@ pub fn format(name: Option<&str>) -> &'static Format {
 
 pub fn content_type(format: Option<&str>) -> &'static str { self::format(format).content_type }
 
+/// Every format's name, as `?format=` and `pondra sql --format` take them.
+pub fn format_names() -> impl Iterator<Item = &'static str> { FORMATS.iter().map(|f| f.name) }
+
 /// The formats an answer can be sent in pieces of (the others are rendered whole).
 pub fn streams(format: Option<&str>) -> bool { self::format(format).shape.is_some() }
 
@@ -774,7 +777,8 @@ pub fn agent_cut(batches: &[RecordBatch], budget: usize, with: &[(&str, Value)])
 }
 
 /// An answer as `agent` writes it: its columns, its rows as arrays while the whole answer stays within `budget` bytes (the
-/// first row is always sent, even alone over it), its total, and `next` when rows were left out.
+/// first row is always sent, even alone over it), its total, `next` when rows were left out, and `cut` when `MAX_ROWS` cut
+/// the answer (`CUT`): then the total is the rows sent the user, of more.
 fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<Vec<u8>> {
     agent_with(schema, batches, budget, &[])
 }
@@ -793,6 +797,11 @@ fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, with: 
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
     let mut out = format!("{{\"columns\":{},\"rows\":[", serde_json::to_string(&columns)?).into_bytes();
     let mut tail = String::new(); // (`with`'s fields, after `total` and `next`)
+    // (an answer `MAX_ROWS` cut says so: its `total` is the rows its user may be sent, not every row there is, and no `next`
+    // reaches past them; 11-30 audit M9)
+    if let Some(n) = cut_at(schema).or_else(|| batches.first().and_then(|b| cut_at(b.schema_ref()))) {
+        tail.push_str(&format!(",\"cut\":{n}"));
+    }
     for (k, v) in with {
         tail.push_str(&format!(",{}:{}", serde_json::to_string(k)?, serde_json::to_string(v)?));
     }
@@ -1208,7 +1217,7 @@ mod tests {
     }
 
     /// An answer cut at n rows (`MAX_ROWS`) keeps its first n, across batches, and its schema says where it was cut, as its
-    /// Arrow stream and its typed form do; one of n rows or fewer is as it was.
+    /// Arrow stream, its typed form and the agent's do; one of n rows or fewer is as it was.
     #[test]
     fn a_cut_answer_keeps_its_first_rows_and_says_where() -> Result<()> {
         let (whole, cut_off) = cut(vec![sample(2), sample(3)], 5)?;
@@ -1221,6 +1230,10 @@ mod tests {
         assert_eq!(read.schema().metadata().get(CUT).map(String::as_str), Some("4"), "an Arrow stream says it");
         let typed: Value = serde_json::from_slice(&typed(&some, SHOWN, &|_| None)?)?;
         assert_eq!((typed["cut"].as_u64(), typed["total"].as_u64()), (Some(4), Some(4)));
+        let told: Value = serde_json::from_slice(&agent(&some[0].schema(), &some, AGENT_BYTES)?)?;
+        assert_eq!((told["cut"].as_u64(), told["total"].as_u64(), told.get("next")), (Some(4), Some(4), None), "an agent is told too (11-30 audit M9)");
+        let told: Value = serde_json::from_slice(&agent(&whole[0].schema(), &whole, AGENT_BYTES)?)?;
+        assert!(told.get("cut").is_none(), "a whole answer says nothing of a cut");
         assert_eq!(cut_heard(&[Notice::notice("a procedure's line"), cut_said(4)]), Some(4));
         assert_eq!(cut_heard(&[Notice::notice(cut_said(4).text)]), None, "a procedure that prints the words cuts nothing");
         assert_eq!(cut_said(4).severity, Severity::Warning, "Postgres's door sends it as a WARNING");
