@@ -38,8 +38,8 @@ impl Target {
 /// name's extension. A name ending in `/` is a folder of files; otherwise one file, replaced if it
 /// is there. A folder that holds files already takes `OVERWRITE` (replace them) or `APPEND`
 /// (DuckDB's). With the secret covering it (an admin's statement anyway: `rights::may_run`), or, on
-/// the node's machine, from its owner. `nodes`: the cluster's live members, `me` among them.
-pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<String, String>, nodes: &[String], me: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
+/// the node's machine, from its owner. `over`: the cluster's members it may spread over, `me` among them.
+pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<String, String>, over: &crate::spmd::Over, me: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
     if let Some(k) = options.iter().find(|(k, v)| !KNOWN.contains(&k.as_str()) && writer(k, v).is_none()) {
         bail!("COPY … TO has no option {}: {} (or DataFusion's writers' own: 'format.data_page_row_count_limit', …)", k.0, KNOWN.join(", "));
     }
@@ -121,7 +121,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         // grants, which is planned here only (`App::here_only_for`): a node plans its share as the node's own work, which
         // reads every row and column (step 6 piece 5: before role options let a user export).
         if remote && scope.whole() {
-            match crate::spmd::copy(lake, nodes, me, &query, &target, scope).await {
+            match crate::spmd::copy(lake, over, me, &query, &target, scope).await {
                 Ok(Some(rows)) => return Ok(serde_json::json!({"copied": rows, "to": to})),
                 Ok(None) => {}
                 Err(e) => {

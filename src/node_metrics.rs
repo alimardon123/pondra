@@ -102,6 +102,10 @@ static CORE: &[Metric] = &[
     counter("spread_queries_total", "queries run across the cluster from here", |l| one(get(&l.node.metrics.spread))),
     counter("shuffled_queries_total", "queries run across the cluster from here with a shuffle", |l| one(get(&l.node.metrics.shuffled))),
     counter("ranged_queries_total", "queries run across the cluster from here with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
+    counter("spread_fewer_total", "statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead", |l| {
+        let m = &l.node.metrics;
+        by("reason", [("release", get(&m.fewer_release)), ("planned", get(&m.fewer_planned))])
+    }),
     counter("files_scanned_total", "Parquet files queries read", |l| one(get(&l.node.metrics.files_scanned))),
     counter("catalog_records_total", "catalog records this node read and wrote", |l| {
         let m = &l.node.metrics;

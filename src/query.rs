@@ -1035,6 +1035,30 @@ impl TableProvider for Pruned {
     }
 }
 
+/// A keyed table's versions while its past is kept (`tier::keeps_past`), over `raw_table` (with `_ord`: a file's rows
+/// its own, the log's each its own), sorted by key and `_ord`: every row, with `__next` (when its key's next version
+/// came, none for the newest), `_dead_at` (that, or its own time when it is the newest), `_dead_in` (the version its
+/// key's next came in, or its own), and `__stays` (the `stays` condition: live). A version is the table's at commit `n`
+/// when `_version <= n < _dead_in`: a marker, or a newest row let go, never is. `collapse`: rows from the log, so a commit may hold a key twice: its last row stands for it. (A
+/// file holds one row per key.) Delete markers and rows past their TTL are versions too.
+pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &str) -> String {
+    let q = |c: &str| format!("\"{c}\"");
+    let key = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
+    let source = match collapse {
+        false => q(raw_table),
+        true => {
+            let cols = meta.columns().map(|(c, _)| match meta.key.iter().any(|k| k == c) {
+                true => q(c),
+                false => format!("first_value({} ORDER BY \"_ord\" DESC) AS {}", q(c), q(c)),
+            });
+            format!("(SELECT {}, max(\"_ord\") AS \"_ord\" FROM \"{raw_table}\" GROUP BY {key}, \"_ord\" / {}) AS v", cols.collect::<Vec<_>>().join(", "), 1u64 << crate::log::ORD_BITS)
+        }
+    };
+    let (u, v) = (q(crate::text::UPDATED), q(crate::text::VERSION));
+    let w = format!("OVER (PARTITION BY {key} ORDER BY \"_ord\")");
+    format!("SELECT *, coalesce(__next, {u}) AS \"_dead_at\", coalesce(__next_in, {v}) AS \"_dead_in\" FROM (SELECT *, lead({u}) {w} AS __next, lead({v}) {w} AS __next_in, {stays} AS __stays FROM {source}) AS w ORDER BY {key}, \"_ord\"")
+}
+
 /// Keyed tables as their users see them. Upsert tables: the latest row per key, without deleted
 /// rows (a true `_deleted` column). Merge tables: each key's rows combined by their merge
 /// functions. `sorted` orders by key, so a file prunes well on key lookups (used when writing

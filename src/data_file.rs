@@ -76,6 +76,10 @@ pub struct DataFile {
     /// How many of its rows those delete (a file mostly deleted is rewritten: `tier::maintain`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deleted: u64,
+    /// A keyed table's history file (`TableMeta::versions`): the time (ms) its last version leaves the past, the latest
+    /// of its rows' `_dead_at` (they carry their `_ord` and `_dead_in` too). 0: one of the table's own files.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub until: u64,
     /// A file outside the lake: its listing's time (nanoseconds), which its reads open it with, so the footer
     /// cached at planning (by that time and its size) is the one each read finds. None: a lake file, which never
     /// changes under its name.
