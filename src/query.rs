@@ -2417,6 +2417,61 @@ mod tests {
         })
         .await
     }
+    /// What a statement pays for its session, part by part (step 8's session tiers): a measure run by hand, never a check.
+    /// `cargo test --release --lib what_a_session_costs -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn what_a_session_costs() -> anyhow::Result<()> {
+        crate::auth::as_node(async move {
+            use super::*;
+            let dir = std::env::temp_dir().join(format!("pondra-costs-{}", uuid::Uuid::new_v4()));
+            let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+            crate::write::create_table(&lake, "kv", r#"{"columns": [["k", "Int64"], ["v", "Utf8"]]}"#).await?;
+            let scope = crate::auth::Principal::node().scope;
+            const N: u32 = 4000;
+            macro_rules! took {
+                ($body:expr) => {{
+                    for _ in 0..N / 4 {
+                        $body;
+                    }
+                    let t = std::time::Instant::now();
+                    for _ in 0..N {
+                        $body;
+                    }
+                    t.elapsed().as_secs_f64() * 1e6 / N as f64
+                }};
+            }
+            for round in ["a lake with no functions of its own", "a lake with 20 Python and 5 Flight functions"] {
+                if round.contains("Python") {
+                    let mut puts = vec![];
+                    for i in 0..20 {
+                        let r = serde_json::json!({"kind": "macro", "params": [{"name": "x", "type": "BIGINT"}], "language": "python", "body": "return x", "returns": "BIGINT"});
+                        puts.push((crate::routines::key(&format!("py{i}")), serde_json::to_vec(&r)?));
+                    }
+                    for i in 0..5 {
+                        let f = crate::udf::Udf { flight: "http://127.0.0.1:1".into(), args: vec!["Int64".into()], returns: "Int64".into(), rows: None };
+                        puts.push((crate::udf::key(&format!("fl{i}")), serde_json::to_vec(&f)?));
+                    }
+                    lake.cat.commit(puts, &[]).await?;
+                }
+                let ctx = lake.session();
+                let session = took!({ let _ = lake.session(); });
+                let state = took!({ let _ = lake.sessions.lock().unwrap().get(&lake.partitions()).cloned(); });
+                let flight = took!({ crate::udf::register(&lake, &ctx).await? });
+                let python = took!({ crate::pyfn::register(&lake, &ctx).await? });
+                let one = took!({ let _ = session_for(&lake, "SELECT 1", "", None, &scope).await?; });
+                let point = "SELECT v FROM kv WHERE k = 1";
+                let read = took!({ let _ = session_for(&lake, point, "", None, &scope).await?; });
+                let planned = took!({ let ctx = session_for(&lake, point, "", None, &scope).await?; crate::engine::sql(&ctx, point).await?.create_physical_plan().await?; });
+                println!("{round}, µs per statement:\n  lake.session() {session:.1} (its state's copy {state:.1}; its catalog and the lake's functions {:.1})\n  Flight functions {flight:.1}, Python functions {python:.1}\n  session_for: SELECT 1 {one:.1}, a point read {read:.1}; planned {planned:.1}", session - state);
+            }
+            lake.cat.close().await?;
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        })
+        .await
+    }
+
     /// A session is planned for the scope it is given, whoever the task is (`session_for`): one for nobody reads no table
     /// and lists none, even in the node's own work. And a session made without a scope sees nothing: a provider never falls
     /// back to whole (M8 piece 3; `pg_catalog`'s test: its catalog in such a session).
