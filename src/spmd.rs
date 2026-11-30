@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod filters;
 mod pieces;
 
 /// Tables smaller than this aren't worth spreading (`PONDRA_SPREAD_MB`, 256).
