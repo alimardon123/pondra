@@ -19,13 +19,15 @@ mod functions;
 pub use functions::{spark_functions, SPARK};
 
 /// Spark SQL, as a language of the registry's (`languages.rs`): its text read with Spark's grammar and turned into
-/// Pondra's statements, and `spark_sql('…')` its table function in a FROM. `databricks` names it too, as DataFusion's
-/// dialect setting does.
-pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, inline: Some("spark_sql"), about: "Spark SQL" };
+/// Pondra's statements, `spark_sql('…')` its table function in a FROM, and `spark_expr('…')` its expression function (an
+/// expression where Pondra's statement has one: pondra.spark's `F.expr`, `selectExpr` and `filter` text). `databricks`
+/// names it too, as DataFusion's dialect setting does.
+pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
 
-/// The front's look of this module (`passes.rs`): `spark_sql` in the text means its tree pass may have a query to inline.
+/// The front's look of this module (`passes.rs`): `spark_sql` or `spark_expr` in the text means its tree pass may have a
+/// query or an expression to inline.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.calls", order: 5, words: vec![], marks: vec![&["spark_sql"]], run: crate::passes::Run::Wants(crate::languages::calls) }
+    crate::passes::Pass { name: "sparksql.calls", order: 5, words: vec![], marks: vec![&["spark_sql"], &["spark_expr"]], run: crate::passes::Run::Wants(crate::languages::calls) }
 }
 
 /// The front's tree pass of this module (`front::Trees`), first: each `spark_sql('…')` in a FROM as its query in Pondra's
@@ -162,7 +164,8 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 FunctionArguments::List(l) => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
                 _ => vec![],
             };
-            // (a plain call of a type's name, one argument: a user's own function or `x.int(…)` is left as it is)
+            // (a plain call of a type's name, one argument, is a cast: Spark's built-ins come before a user's function of the
+            // same name, so a user's own `int(…)` is one too; `x.int(…)`, a name of two parts, is left as it is)
             let plain = f.over.is_none() && f.filter.is_none() && matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none() && l.clauses.is_empty());
             if let (true, [a]) = (plain, &args[..]) {
                 if let Some(cast) = cast_as(&name, a) {

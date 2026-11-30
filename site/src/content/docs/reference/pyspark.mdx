@@ -64,7 +64,7 @@ True
 | Name | Does |
 |---|---|
 | `F.col(name)`, `F.column(name)` | a column. `"t.x"` names column `x` of table `t` in a join. A name finds its column whatever its case: `F.col("a")` is the column `A`, and it is named `A` |
-| `F.lit(value)`, `F.expr(sql)` | a constant, and a SQL expression |
+| `F.lit(value)`, `F.expr(sql)` | a constant, and an expression in Spark SQL, as PySpark reads it: Spark's `/` (`7 / 2` is 3.5), its strings in double quotes, its functions |
 | `column.alias(name)`, `column.name_(name)` | the column under a new name. `name_` is the same: the name `name` is the column's own |
 | `column.cast(type)`, `column.astype(type)` | the type, as a name (`"double"`) or a type (`types.DoubleType()`) |
 | `isNull()`, `isNotNull()` | a test for null |
@@ -152,7 +152,7 @@ ann
 
 | Name | Does |
 |---|---|
-| `select(*cols)`, `selectExpr(*sql)` | the columns, as names, columns or SQL: `selectExpr("qty * price AS total")`. Two columns of one name raise `NotImplementedError`: alias one of them |
+| `select(*cols)`, `selectExpr(*sql)` | the columns, as names, columns or Spark SQL: `selectExpr("qty * price AS total")`. Two columns of one name raise `NotImplementedError`: alias one of them |
 | `withColumn(name, col)`, `withColumns({name: col})` | adds a column, or several |
 | `withColumnRenamed(old, new)`, `withColumnsRenamed({old: new})` | renames a column, or several |
 | `toDF(*names)` | every column's new name, in order |
@@ -193,7 +193,7 @@ root
 
 | Name | Does |
 |---|---|
-| `filter(cond)`, `where(cond)` | keeps the rows where the condition holds. A condition is a column, or SQL text such as `"qty > 1"` |
+| `filter(cond)`, `where(cond)` | keeps the rows where the condition holds. A condition is a column, or Spark SQL text such as `"qty > 1"` or `'item = "tea"'` |
 | `orderBy(*cols, ascending=True)`, `sort(...)` | sorts. `ascending=False` reverses it. Columns or sort keys |
 | `limit(n)` | the first `n` rows, in the order they have |
 | `offset(n)` | the rows after the first `n` |

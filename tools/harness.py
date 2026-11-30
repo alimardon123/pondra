@@ -25422,6 +25422,22 @@ def sparksql():
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
         [(str(r["c"]), r["d"]) for r in got["spark cast"]] == [("9007199254740993", 3)] and [(r["a"], r["b"]) for r in got["spark cast"]] == [(2, -2)] \
         and got["plain cast"] == [{"a": 3, "b": -3}] and got["dialect cast"] == [{"a": 2, "b": -2}] and got["frame cast"] == [(-2, -2), (2, 2)]
+    # (11-30 audit H2: an expression's text is Spark SQL wherever PySpark takes one, selectExpr, expr and filter, so its `/`
+    # is Spark's and "ann" a string; a column's `/` is Spark's too)
+    people = spark.table("people")
+    got["selectExpr"] = tried(lambda: rows(people.where('name = "ann" OR id = 2').selectExpr("id", "id / 2 AS h", 'name = "ann" AS is_ann').orderBy("id")))
+    got["expr"] = tried(lambda: rows(people.select("id", F.expr("id / 2").alias("h"), F.expr("substring(name, -2, 2) AS tail")).orderBy("id").limit(2)))
+    got["column /"] = tried(lambda: rows(people.select((F.col("id") / 2).alias("h")).orderBy("h").limit(1)))
+    # (11-30 audit M10: a column named by a keyword is quoted; a name only case tells apart is ambiguous, as PySpark says)
+    kw = spark.createDataFrame([(1, "a", 2)], "order bigint, group string, desc bigint")
+    got["keywords"] = tried(lambda: rows(kw.select("order", F.col("group"), kw["desc"])))
+    got["case only"] = tried(lambda: spark.createDataFrame([(1, 2)], "id bigint, Id bigint").select("ID").collect())
+    info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only")}
+    checks["columns named order, group and desc are selected as PySpark selects them; ID, of id and Id, is ambiguous (42702), as PySpark says (11-30 audit M10)"] = \
+        got["keywords"] == [{"order": 1, "group": "a", "desc": 2}] and "AMBIGUOUS_REFERENCE" in str(got["case only"])
+    checks["selectExpr, expr and filter read Spark SQL (id / 2 is 0.5, \"ann\" a string, substring from the end), and a column's / is Spark's (11-30 audit H2)"] = \
+        got["selectExpr"] == [{"id": 1, "h": 0.5, "is_ann": True}, {"id": 2, "h": 1.0, "is_ann": False}] \
+        and got["expr"] == [{"id": 1, "h": 0.5, "tail": "nn"}, {"id": 2, "h": 1.0, "tail": "ob"}] and got["column /"] == [{"h": 0.5}]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
