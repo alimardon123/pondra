@@ -23,6 +23,11 @@ pub struct How<'a> {
     pub stale: Option<Duration>, // accept a cached result up to this old (see `Results`)
 }
 
+impl How<'_> {
+    /// Asking nothing beyond the text: no job, where the node decides, as fresh as it is.
+    pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None };
+}
+
 /// What a door's wire needs from the core's path, and nothing more.
 pub trait Wire: Send + Sync {
     /// What this door's own caller takes: HTTP's `Rendered`, Postgres's and Flight's batches, MCP's JSON.
@@ -55,14 +60,66 @@ pub enum Answer<O> {
 
 /// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as `wire` encodes it. It is read in
 /// a context of its own (`context::scope`), and a script's statements each in theirs (`routines::one`). An error that
-/// stood at a spot in the text as sent says where (`parsed::located`, E1).
+/// stood at a spot in the text as sent says where (`parsed::located`, E1). Every door's entry, and through `run_rows`
+/// every caller's inside the node: no other runs SQL from its start (step 8, l6/step8-run-plan.md; `only_run_starts_sql`).
 pub async fn run<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
     let sent = req.sql.clone();
     crate::context::scope(run_in(app, req, how, who, wire)).await.map_err(|e| crate::parsed::located(&sent, e))
 }
 
 async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
-    in_its_language(crate::set::language(), &mut req)?; // (the session's language read once, as the request arrives: what follows reads Pondra's SQL)
+    in_its_language(crate::set::language(), &mut req)?; // (phase 1: the session's language read once, as the request arrives; what follows reads Pondra's SQL)
+    Ok(match ran(app, req, how, who, wire).await? {
+        Ran::Plain(answer) => answer,
+        Ran::Script(whole) => match whole.status.said {
+            Some(v) => Answer::Done(v),
+            None => Answer::Rows(whole.rows),
+        },
+    })
+}
+
+/// `run` for a caller inside the node that takes the answer whole: a task's tick, a file's or a notebook's SQL, a
+/// project's apply and its tests, Iceberg's REST, MCP's procedure tools. Its SQL is Pondra's, as stored or made, so no
+/// session's language reads it (phase 1 is a door's: a procedure a Spark session calls runs as written). Nothing it
+/// asks is answered from a door's results cache or kept in one (`Rows`).
+pub async fn run_rows(app: &App, req: Request, how: How<'_>, who: Who) -> Result<crate::answer::Whole> {
+    match crate::context::scope(ran(app, req, how, who, &Rows)).await? {
+        Ran::Plain(answer) => answer.whole(),
+        Ran::Script(whole) => Ok(whole),
+    }
+}
+
+/// The wire of a caller that takes the rows (`run_rows`, MCP's write tool): no results cache's name, so nothing is
+/// remembered under a door's key or answered from one; no pieces.
+pub struct Rows;
+
+impl Wire for Rows {
+    type Own = Vec<RecordBatch>;
+    fn kept_as(&self) -> Option<Cow<'_, str>> { None }
+    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, Vec<RecordBatch>)> { Ok((None, rows)) }
+}
+
+impl Answer<Vec<RecordBatch>> {
+    /// The answer `Rows` gave, whole: its rows, or what a statement that isn't a query said.
+    pub fn whole(self) -> Result<crate::answer::Whole> {
+        match self {
+            Answer::Own(rows) | Answer::Rows(rows) => Ok(crate::answer::Whole::rows(rows)),
+            Answer::Done(said) => Ok(crate::answer::Whole::done(said)),
+            Answer::Kept(_) | Answer::Sent => anyhow::bail!("an answer kept or sent in pieces, which a caller of rows never asks for"),
+        }
+    }
+}
+
+/// What a request ran as: one plain statement, its answer as its wire made it; or a script, its last answer whole.
+enum Ran<O> {
+    Plain(Answer<O>),
+    Script(crate::answer::Whole),
+}
+
+/// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
+/// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
+/// a script whose statements each take theirs (`routines::script`).
+async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Ran<W::Own>> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
@@ -71,7 +128,7 @@ async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wi
         if let Some((sent, one)) = plain_of(app, &req.sql, &who.scope).await? {
             if !crate::txn::open() {
                 crate::query::mark("request read and checked");
-                return audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, wire)).await; // (the audit log and history keep it as it was sent)
+                return audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, wire)).await.map(Ran::Plain); // (the audit log and history keep it as it was sent)
             }
         }
     }
@@ -89,11 +146,7 @@ async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wi
             at.end(s);
         }
     });
-    let whole = out?.whole().await?;
-    Ok(match whole.status.said {
-        Some(v) => Answer::Done(v),
-        None => Answer::Rows(whole.rows),
-    })
+    Ok(Ran::Script(out?.whole().await?))
 }
 
 /// A request as Pondra's SQL: its text and each of its frames read in `language` (the session's as it arrives:
@@ -257,6 +310,33 @@ pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope)
     Ok(plain.then_some((sent, one)))
 }
 
+/// What a statement's answer will be, found without running it (`describe`).
+pub enum Described {
+    /// A query: the columns of its rows, planned for the caller.
+    Rows(datafusion::arrow::datatypes::SchemaRef),
+    /// A write sent as a query (DB-API's `execute`): its answer is the count it wrote, once it has run.
+    Count,
+    /// Known only by running it: a CALL or DO, a write with RETURNING, several statements.
+    Runs,
+}
+
+/// What `sql`'s answer will be, without running it, as `scope` would be answered: Flight's GetFlightInfo asks it (and a
+/// prepared statement's Describe may). Phase 1 (the session's language), then for one plain statement the front and its
+/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited.
+pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
+    let read = as_pondra(sql)?;
+    if routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
+        return Ok(Described::Runs);
+    }
+    if crate::write::parse(&read).is_some() {
+        return Ok(Described::Count);
+    }
+    Ok(match plain_of(app, &read, scope).await? {
+        Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
+        None => Described::Runs,
+    })
+}
+
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
 /// statements: anything but a query, or a setting or variable of the session's own, and a query that moves a sequence
 /// (`nextval`, `setval`). A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
@@ -396,7 +476,7 @@ pub enum Rendered {
     /// (`query::hand_out`), so the pieces together are the answer's bytes. The first piece is written before the body
     /// starts, so a format that can't write the answer's columns (a list in CSV) is refused as `render` refuses it,
     /// with its message; a failure later cuts the body short. (The door sends it: `server::pieces`.)
-    Pieces(crate::query::Handed),
+    Pieces(crate::answer::Answer),
     Sent,
 }
 
@@ -423,7 +503,8 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     };
     let vars = crate::auth::lent_vars(&app.lake, crate::auth::Credential::of_headers(&headers).token()); // (Python code a run lent a connection to: the run's variables)
     let (hand, mut handed) = tokio::sync::oneshot::channel(); // (the door's end of an answer in pieces: `query::Pieces`)
-    let statement = crate::query::PIECES.scope(crate::query::Pieces::new(hand), sql_as(app, p, role, by, headers, body));
+    let pieces = crate::query::Pieces::new(hand);
+    let statement = crate::query::PIECES.scope(pieces.clone(), sql_as(app, p, role, by, headers, body));
     // (the answer's memory is counted here until its body is sent: `query::collect`, `answer`)
     let go = crate::query::HELD.scope(Default::default(), scoped(named, vars.clone(), crate::ext::scope(files, crate::pg_catalog::speaking(postgres, Box::pin(statement)))));
     // (`guard` gave this request its principal and its apply flag, outside this handler: a request whose answer is
@@ -441,14 +522,32 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
             // pieces and the statement's end, is polled on the queries' runtime while its client reads; the plan's
             // partition tasks stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
             // What it said before its first piece is in the header; what it says later, its procedures' run log has.
-            node.tasks.aside(crate::auth::caller(), crate::panics::work(&node, true, go));
+            // Its answer's End goes once the whole statement has ended (`Pieces::end`).
+            let rest = crate::panics::work(&node, true, go);
+            node.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await)).await });
             return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard: ear.take(), session };
         }
     };
     let heard = ear.take();
     match handed.try_recv() {
-        Ok(h) => Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }, // (handed over as the request ended: its rows still come in pieces)
+        Ok(h) => {
+            // (handed over as the request ended: its rows still come in pieces, then its End, which waits aside for room in
+            // the answer's two parts: its door reads none until this returns)
+            let how = ended(Ok(out));
+            node.tasks.aside(crate::auth::caller(), async move { pieces.end(how).await });
+            Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }
+        }
         Err(_) => Said { reply: out, heard, session },
+    }
+}
+
+/// How a statement whose answer was handed over ended, for its answer's `End` (`query::Pieces::end`): well, or with its
+/// error, or a panic's words.
+pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> Result<(), String> {
+    match out {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(panicked) => Err(panicked),
     }
 }
 
@@ -520,6 +619,39 @@ fn big(batches: &[RecordBatch]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{in_its_language, in_language};
+
+    /// Only `run` starts SQL from its start (step 8): a script's and a statement's way in (`routines::script`,
+    /// `routines::one`) are run's own, a script's statements' (script.rs) and Postgres's until its door moves onto `run`
+    /// (step 10). A new door or a runner inside the node calls `run`, or `run_rows`.
+    #[test]
+    fn only_run_starts_sql() {
+        let allowed = ["statement.rs", "routines.rs", "script.rs", "pg.rs"];
+        let starts = regex::Regex::new(r"routines::(?:script|one)\s*\(").unwrap();
+        let (mut found, mut dirs) = (vec![], vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))]);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().and_then(|x| x.to_str()) == Some("rs") && !allowed.iter().any(|a| path.ends_with(a)) {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    found.extend(text.lines().enumerate().filter(|(_, l)| starts.is_match(l)).map(|(i, _)| format!("{}:{}", path.display(), i + 1)));
+                }
+            }
+        }
+        assert!(found.is_empty(), "these start SQL outside statement::run (call run, or run_rows inside the node): {found:?}");
+    }
+
+    /// A caller inside the node is answered from no door's results cache and keeps nothing in one, whole.
+    #[test]
+    fn a_caller_inside_the_node_keeps_no_answer() {
+        use super::Wire;
+        assert!(super::Rows.kept_as().is_none() && super::Rows.pieces("SELECT 1").is_none() && !super::Rows.takes_point_json());
+        let said = serde_json::json!({"command": "INSERT 0 1"});
+        let done = super::Answer::<Vec<datafusion::arrow::record_batch::RecordBatch>>::Done(said.clone()).whole().unwrap();
+        assert_eq!(done.status.said, Some(said));
+        assert!(super::Answer::<Vec<datafusion::arrow::record_batch::RecordBatch>>::Sent.whole().is_err());
+    }
 
     /// A Spark session's request is Pondra's SQL once read: each statement by Spark's grammar and turned, Pondra's own
     /// as written, a text Spark's grammar refuses in its words (42601), and Pondra's SQL as it is.

@@ -98,6 +98,39 @@ pub struct Listed {
     pub kind: &'static str,
     pub meta: Option<TableMeta>, // (a table's, as its users see it)
     pub sql: Option<String>,     // (a view's definition; a materialized view's query: for a caller who may see code, `views::code_for_caller`)
+    /// The columns the asker may read: None for every one, or those a grant in part names (`Scope::columns`, S27).
+    pub shown: Option<std::collections::HashSet<String>>,
+    /// May the asker read every column and every row of it (what streaming a whole table asks: `Action::SelectAll`)?
+    pub whole: bool,
+    /// What `COMMENT ON TABLE` or `VIEW` says of it.
+    pub about: Option<String>,
+}
+
+impl Listed {
+    /// May the asker read column `c`?
+    pub fn reads(&self, c: &str) -> bool { self.shown.as_ref().is_none_or(|s| s.contains(c)) }
+
+    /// A table's columns the asker may read, in SQL's order, with their types (`TableMeta::sql_columns`); a view's are
+    /// planned, not kept in the catalog, so none.
+    pub fn columns(&self) -> Vec<(String, String)> {
+        self.meta.as_ref().map(|m| m.sql_columns().into_iter().filter(|(c, _)| self.reads(c)).collect()).unwrap_or_default()
+    }
+
+    /// Its key, when the asker may read every column of it; none otherwise, as that would say there is one.
+    pub fn key(&self) -> &[String] {
+        match &self.meta {
+            Some(m) if m.key.iter().all(|c| self.reads(c)) => &m.key,
+            _ => &[],
+        }
+    }
+
+    /// Its name as this lake's catalog names it: `s.t` (`t` in public), with another lake's name first (`l.s.t`).
+    pub fn named(&self, here: &str) -> String {
+        match self.lake == here {
+            true => join(&self.schema, &self.name),
+            false => format!("{}.{}", self.lake, join(&self.schema, &self.name)),
+        }
+    }
 }
 
 /// Every table and view of this lake and the lakes attached to it, lake by lake, as `scope` may see them (the asker's, or
@@ -110,6 +143,9 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             continue; // (another database that signs in on its own: not even its tables' names)
         }
         // (a materialized view of any kind: windows, sessions and joins keep more than its SQL)
+        // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there)
+        let about: std::collections::HashMap<String, String> =
+            l.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
         let materialized: std::collections::HashMap<String, String> = l.cat.scan::<Value>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default()))).collect();
         for (k, m) in l.cat.scan::<TableMeta>("t/", "t0").await? {
             let name = &k[2..];
@@ -120,11 +156,12 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             let found = materialized.get(name).or_else(|| materialized.get(name.trim_end_matches("_final"))).or_else(|| materialized.get(&crate::once::open(name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, about: about.get(name).cloned() });
         }
         for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
             let (schema, view) = split(&k[2..]);
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)) });
+            let about = about.get(&k[2..]).cloned();
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, about });
         }
     }
     if !scope.whole() {
@@ -132,8 +169,19 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
         // (a user's: what it may read, at every listing: S27; another lake's by the grants naming it, as its reads ask)
         all.retain(|o| match o.lake == here {
             true => scope.sees(crate::rights::Object::Table(&join(&o.schema, &o.name))),
-            false => scope.sees_named(&format!("{}.{}", o.lake, join(&o.schema, &o.name))),
+            false => scope.sees_named(&o.named(&here)),
         });
+        // (of one granted in part, the columns granted; whole, when every column and every row are: `rights::may`'s SelectAll)
+        let select = crate::rights::Privilege::Select;
+        for o in &mut all {
+            let named = o.named(&here);
+            let (columns, rows) = match o.lake == here {
+                true => (scope.columns(&named), scope.rows(&select, &named)),
+                false => (scope.columns_named(&named), scope.rows_named(&select, &named)),
+            };
+            o.whole = columns == Some(None) && rows.is_none();
+            o.shown = columns.flatten();
+        }
     }
     Ok(all)
 }
@@ -789,7 +837,10 @@ pub fn full(dir: &str) -> Result<String> {
 }
 
 /// Refused while a process leads the lake at `dir` (reached as `reaches` say, the asking node's: `store::open_store`):
-/// what deletes it, or marks it dropped, stops that process first.
+/// what deletes it, or marks it dropped, stops that process first. Its leader's mark is judged on that lake's bucket's
+/// clock, read for it (`terms::age` with no node), never on this machine's alone: a minute ahead, a live leader's mark
+/// looked a minute old and its lake was deleted under it (11-29 audit H2). Nor on the asking node's reading of its own
+/// lake's bucket, which this other lake's may not share, and which is left as it is (audit M2).
 pub async fn unled(dir: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<()> {
     let store = crate::store::open_store(dir, reaches)?.1;
     if let crate::terms::Holder::Led(t) | crate::terms::Holder::Recording(t) = crate::terms::holder(&store, None).await? {

@@ -24,8 +24,9 @@ pub enum Rows {
     /// The build's: read from the registry the list is in, the same on every node (functions, settings, statements).
     Built(fn(&Registry) -> Vec<Value>),
     /// The node's now: read from the lake a query runs on, each time a query names the list (`pondra.metrics`). The lake
-    /// comes as `Any`, since this floor names no lake: the function knows its type.
-    Now(fn(&dyn std::any::Any) -> Vec<Value>),
+    /// comes as `Any`, since this floor names no lake: the function knows its type. The flag: whether the reader's scope is
+    /// whole (`Scope::whole`), for rows that are the whole process's.
+    Now(fn(&dyn std::any::Any, bool) -> Vec<Value>),
 }
 
 /// One list: `pondra.<name>`, its columns in order, and its rows, each a JSON object of those columns.
@@ -74,11 +75,11 @@ pub fn rows(list: &List) -> Vec<Value> {
     }
 }
 
-/// A list's rows as a query on `lake` reads them.
-pub fn rows_on(list: &List, lake: &dyn std::any::Any) -> Vec<Value> {
+/// A list's rows as a query on `lake` reads them, for a reader whose scope is whole or not (`whole`).
+pub fn rows_on(list: &List, lake: &dyn std::any::Any, whole: bool) -> Vec<Value> {
     match list.rows {
         Rows::Built(rows) => rows(crate::registry::get()),
-        Rows::Now(rows) => rows(lake),
+        Rows::Now(rows) => rows(lake, whole),
     }
 }
 
@@ -97,12 +98,13 @@ pub fn batch(list: &List, rows: &[Value]) -> datafusion::error::Result<RecordBat
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// The lists `sql` names, as tables of the `pondra` schema, as a query on `lake` reads them.
-pub fn tables(sql: &str, lake: &dyn std::any::Any) -> datafusion::error::Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
+/// The lists `sql` names, as tables of the `pondra` schema, as a query on `lake` reads them for a reader whose scope is
+/// whole or not (`whole`).
+pub fn tables(sql: &str, lake: &dyn std::any::Any, whole: bool) -> datafusion::error::Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
     mentioned(sql)
         .into_iter()
         .map(|l| {
-            let b = batch(l, &rows_on(l, lake))?;
+            let b = batch(l, &rows_on(l, lake, whole))?;
             Ok((l.name, Arc::new(datafusion::datasource::MemTable::try_new(b.schema(), vec![vec![b]])?) as Arc<dyn datafusion::catalog::TableProvider>))
         })
         .collect()

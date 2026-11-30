@@ -2554,13 +2554,13 @@ async fn deliver(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, 
     }
     let store = crate::store::counted(open_store(dir, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
     loop {
-        match holder(&store, Some(&node)).await? {
+        match holder(&store, Some(node.at(dir))).await? {
             // (another `pondra sql` is recording: wait)
-            Holder::Recording(t) => wait_for(&store, &t, Some(&node)).await,
+            Holder::Recording(t) => wait_for(&store, &t, Some(node.at(dir))).await,
             Holder::Led(t) => {
                 let Some(r) = &req else {
                     // (the lake is led, so its inbox is answered: unless its leader elsewhere doesn't mark itself when rung)
-                    if crate::terms::deaf(&store, &t, Some(&node)).await {
+                    if crate::terms::deaf(&store, &t, Some(node.at(dir))).await {
                         continue;
                     }
                     return Ok(j!({"duplicate": true}));
@@ -2572,18 +2572,18 @@ async fn deliver(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, 
                     Some(Err(e)) if !crate::dial::unreached(node, &e) => return Err(e),
                     _ => {} // this machine can't reach the leader: through the bucket
                 }
-                if let Some(v) = crate::inbox::send(&store, r, None, Some(&t), Some(&node)).await? {
+                if let Some(v) = crate::inbox::send(&store, r, None, Some(&t), Some(node.at(dir))).await? {
                     return summary(matches!(r, Request::Flush(_)), v);
                 }
             }
             Holder::Free(_) if !one_off => {
                 let Some(r) = &req else { return Ok(j!({"duplicate": true})) };
-                if let Some(v) = crate::inbox::send(&store, r, Some((dir, node)), None, Some(&node)).await? {
+                if let Some(v) = crate::inbox::send(&store, r, Some((dir, node)), None, Some(node.at(dir))).await? {
                     return summary(matches!(r, Request::Flush(_)), v);
                 }
             }
             Holder::Free(t) => {
-                let Some(term) = claim(&store, t.map_or(1, |t| t.n + 1), "", &node).await? else { continue };
+                let Some(term) = claim(&store, t.map_or(1, |t| t.n + 1), "", node.at(dir)).await? else { continue };
                 return match lead(dir, &store, term.n, &mut req, node).await {
                     // Another one-off writer took the catalog while this one was leading (both
                     // found the lake idle). Start over with the same job: whoever wins records it
@@ -2663,7 +2663,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, stmt: &Stmt, job
 /// records them with their lineage instead (the inbox, or no leader yet).
 pub async fn reserve(lake: &Lake) -> Option<crate::log::Reserved> {
     let t = latest(&lake.store).await.ok()??;
-    if t.addr.is_empty() || !alive(&lake.store, &t, Some(&lake.node)).await || crate::env::is_set("PONDRA_NO_DIRECT") {
+    if t.addr.is_empty() || !alive(&lake.store, &t, Some(lake.node.at(&lake.url))).await || crate::env::is_set("PONDRA_NO_DIRECT") {
         return None;
     }
     crate::log::To::leader(lake, t.addr).reserve().await.ok()
@@ -2707,7 +2707,7 @@ async fn across(dir: &str, r: &crate::reaches::Reach, req: Option<Request>, node
         None => {
             let store = open_store(dir, Some(&node.reaches))?.1; // (with its read-only key: `r`, the node's for it)
             match latest(&store).await? {
-                Some(t) if !t.addr.is_empty() && alive(&store, &t, Some(&node)).await => crate::dial::url(node, &t.addr),
+                Some(t) if !t.addr.is_empty() && alive(&store, &t, Some(node.at(dir))).await => crate::dial::url(node, &t.addr),
                 _ => bail!("nobody leads {dir}"),
             }
         }

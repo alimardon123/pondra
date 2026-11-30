@@ -139,7 +139,7 @@ pub async fn recover(lake: &Lake, me: &str, term: u64, own: Option<&ReplicaLog>)
     let in_bucket = lake.cat.committed();
     let members: Vec<String> = lake.cat.get("m").await?.unwrap_or_default();
     let outside = !members.is_empty() && !members.iter().any(|m| m == me);
-    let fresh = outside && crate::terms::marked_before(&lake.store, term, &lake.node).await.is_some_and(|d| d < Duration::from_secs(30));
+    let fresh = outside && crate::terms::marked_before(&lake.store, term, lake.node.at(&lake.url)).await.is_some_and(|d| d < Duration::from_secs(30));
     let mut found: BTreeMap<u64, (u64, Arc<Delta>)> = BTreeMap::new();
     let mut merge = |bytes: &[u8]| -> Result<()> {
         let mut buf = BytesMut::from(bytes);

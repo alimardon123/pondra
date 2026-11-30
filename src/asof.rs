@@ -44,12 +44,23 @@ type Expr = Arc<dyn PhysicalExpr>;
 /// The SQL with each `ASOF JOIN … MATCH_CONDITION (…) [ON …]` turned into a LEFT JOIN on its keys whose condition carries
 /// the marker; as it was if it has none. `*` is left as it is (`sys::planned` hides the system columns too).
 pub fn as_of(sql: &str) -> anyhow::Result<Cow<'_, str>> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
-    use std::ops::ControlFlow;
-    if !sql.to_ascii_lowercase().contains("asof") {
+    if !asked(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let Ok(mut stmts) = crate::parsed::generic(sql) else { return Ok(Cow::Borrowed(sql)) };
+    Ok(match as_of_tree(&mut stmts)? {
+        true => Cow::Owned(crate::text::text_kept(stmts)), // (kept as its parse: the engine plans from it, `parsed::keep`)
+        false => Cow::Borrowed(sql),
+    })
+}
+
+/// Whether `sql` may hold an ASOF JOIN (a word of it): only then is its tree walked (`as_of_tree`).
+pub(crate) fn asked(sql: &str) -> bool { sql.to_ascii_lowercase().contains("asof") }
+
+/// `as_of` over a parse (phase 6, step 8: the front's tree, never printed and parsed again): whether it changed it.
+pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>) -> anyhow::Result<bool> {
+    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use std::ops::ControlFlow;
     fn name(t: &TableFactor) -> Option<String> {
         match t {
             TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(a.name.value.to_lowercase()),
@@ -157,13 +168,10 @@ pub fn as_of(sql: &str) -> anyhow::Result<Cow<'_, str>> {
         }
     }
     let mut v = Joins(false);
-    if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut v) {
+    if let ControlFlow::Break(e) = crate::walk::visit_mut(stmts, &mut v) {
         return Err(e);
     }
-    Ok(match v.0 {
-        true => Cow::Owned(crate::text::text_kept(stmts)), // (kept as its parse: the engine plans from it, `parsed::keep`)
-        false => Cow::Borrowed(sql),
-    })
+    Ok(v.0)
 }
 
 /// The marker: it only tells the planner which join is an as-of one.

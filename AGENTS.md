@@ -297,7 +297,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
   (`PONDRA_SKEW_MB`): one side stays where it was hashed, the other goes to every node
   (`Shuffle::splits`, `received`). NOT IN all-gathers its subquery side (`Exchange::whole`).
 - **What a shuffle moves lives in pieces** (`spill.rs`): a bucket is Arrow IPC pieces of
-  `PONDRA_SPILL_MB` (64 MB), held in memory while small and written to the node's scratch folder
+  `PONDRA_SHUFFLE_MEMORY_MB` (64 MB), held in memory while small and written to the node's scratch folder
   beyond. A piece is what is written, what crosses the wire (length-prefixed) and what one
   partition of the next stage reads, so nothing holds a whole bucket — including the coordinator,
   which reads each node's results onto its own disk and finishes the query over them.

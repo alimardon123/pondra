@@ -1089,7 +1089,8 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         // (INTERSECT ALL and EXCEPT ALL by counting, `set_all.rs`: each node counts and takes only its own keys' copies, so
         // both sides shuffled by every column; a whole side beside a split one would be counted on every node)
         "CountsExec" if kids[..] == [Ranged, Ranged] && counts_meet(p) => Some(Ranged),
-        "CountsExec" => (kids[..] == [Keyed, Keyed]).then_some(Keyed),
+        // (…and keyed only when it counts each partition alone, as a hash join is only when partitioned: 11-29 audit L5)
+        "CountsExec" => (kids[..] == [Keyed, Keyed] && p.downcast_ref::<crate::set_all::CountsExec>().is_some_and(|c| c.partitioned())).then_some(Keyed),
         "SortMergeJoinExec" | "SortMergeJoin" => join(&line, kids[0], kids[1], true),
         // (every node's own rows of each input: a copy read whole on every node would repeat)
         "UnionExec" => (!kids.contains(&Whole)).then_some(Split),
@@ -1735,6 +1736,40 @@ mod tests {
         let (small, double) = (shaped("SELECT g, avg(i) FROM t GROUP BY g").await?, shaped("SELECT g, avg(d) FROM t GROUP BY g").await?);
         assert!(small.contains("states=[Int64 Decimal128(38, 0)]"), "small integers' exact sum: {small}");
         assert!(double.contains("states=[Int64 Float64 Float64]"), "a DOUBLE's sum and its error: {double}");
+        Ok(())
+    }
+
+    /// INTERSECT ALL's count over two keyed inputs is keyed only when it counts each partition alone: one that counts
+    /// all of its input at once is not taken as keyed, whatever a node's partitions (11-29 audit L5).
+    #[tokio::test]
+    async fn a_count_is_keyed_only_when_it_counts_each_partition_alone() -> Result<()> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::physical_plan::{repartition::RepartitionExec, Partitioning, PhysicalExpr};
+        for partitions in [1, 2] {
+            let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(partitions), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+            let plan = ctx.sql("SELECT a FROM (VALUES (1), (2)) AS l(a) INTERSECT ALL SELECT a FROM (VALUES (2)) AS r(a)").await?.create_physical_plan().await?;
+            let mut counts = None;
+            plan.apply(|p| {
+                Ok(match p.name() == "CountsExec" {
+                    true => {
+                        counts = Some(p.clone());
+                        TreeNodeRecursion::Stop
+                    }
+                    false => TreeNodeRecursion::Continue,
+                })
+            })?;
+            let counts = counts.expect("INTERSECT ALL is counted");
+            let c = counts.downcast_ref::<crate::set_all::CountsExec>().expect("a CountsExec");
+            assert_eq!(c.partitioned(), partitions > 1);
+            let (l, r) = c.keys();
+            // (each side sliced over the nodes, then hashed by its keys: keyed, as a shuffle makes it)
+            let keyed = |side: &Arc<dyn ExecutionPlan>, keys: &[Arc<dyn PhysicalExpr>]| -> Result<Arc<dyn ExecutionPlan>> {
+                let shared: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(side.clone(), "t", 2, 0, None, None)?);
+                Ok(Arc::new(RepartitionExec::try_new(shared, Partitioning::Hash(keys.to_vec(), 2))?))
+            };
+            let over_keyed = datafusion::physical_plan::execution_plan::replace_children_if_necessary(counts.clone(), vec![keyed(counts.children()[0], l)?, keyed(counts.children()[1], r)?])?;
+            assert_eq!(spread(&over_keyed, &mut vec![]), (partitions > 1).then_some(Spread::Keyed), "over {partitions} partitions");
+        }
         Ok(())
     }
 }
