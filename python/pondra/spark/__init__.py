@@ -27,7 +27,7 @@ _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 _NOVALUE = object()  # (na.replace's value, when it isn't given: None is a value)
 TYPES = {"int": "INT", "integer": "INT", "bigint": "BIGINT", "long": "BIGINT", "short": "SMALLINT", "smallint": "SMALLINT", "byte": "TINYINT",
          "tinyint": "TINYINT", "double": "DOUBLE", "float": "REAL", "string": "VARCHAR", "boolean": "BOOLEAN", "bool": "BOOLEAN",
-         "date": "DATE", "timestamp": "TIMESTAMP", "binary": "BYTEA"}
+         "date": "DATE", "timestamp": "TIMESTAMP", "binary": "BYTEA", "decimal": "DECIMAL(10, 0)"}  # (Spark's `decimal` alone: (10, 0))
 
 
 def _type(t):
@@ -149,13 +149,13 @@ class Column:
     __invert__ = lambda s: Column(f"(NOT {s.sql})", f"(NOT {s._name})")
     __neg__ = lambda s: Column(f"(- {s.sql})", f"(- {s._name})")
 
-    def __truediv__(self, o):  # (PySpark: a double, whatever the operands)
+    def __truediv__(self, o):  # (Spark's `/`, the node's own: a double of whole numbers, a DECIMAL of decimals)
         o = o if isinstance(o, Column) else _lit(o)
-        return Column(f"(CAST({self.sql} AS DOUBLE) / {o.sql})", f"({self._name} / {o._name})")
+        return Column(f"spark_divide({self.sql}, {o.sql})", f"({self._name} / {o._name})")
 
     def __rtruediv__(self, o):
         o = o if isinstance(o, Column) else _lit(o)
-        return Column(f"(CAST({o.sql} AS DOUBLE) / {self.sql})", f"({o._name} / {self._name})")
+        return Column(f"spark_divide({o.sql}, {self.sql})", f"({o._name} / {self._name})")
 
     def alias(self, *names, **options):
         if len(names) != 1:  # (several names are a generator's: inline, stack, with a column each)
@@ -263,16 +263,18 @@ def _marked(text):
 
 
 def _match(name, names):
-    """The column of `names` that `name` means: the one it is exactly, else the only one that differs in case; else None."""
-    if name in names:
-        return name
-    hits = [n for n in names if n.lower() == name.lower()]
-    return hits[0] if len(hits) == 1 else None
+    """The column of `names` that `name` means, whatever its case, as PySpark reads a name; None when there is none. Two
+    columns that only case tells apart (`id`, `Id`) are both what `id` means: PySpark refuses it, AMBIGUOUS_REFERENCE."""
+    hits = [n for n in dict.fromkeys(names) if n.lower() == name.lower()]
+    if len(hits) > 1:
+        raise errors.AnalysisException(f"[AMBIGUOUS_REFERENCE] Reference `{name}` is ambiguous, could be: {', '.join(f'`{h}`' for h in hits)}.", "42702")
+    return hits[0] if hits else None
 
 
 def _ident(name):
-    """A column's name as SQL: plain when the node reads it as it is (lower case, a plain word), else quoted."""
-    return name if _SIMPLE.match(name) and name == name.lower() else _quote(name)
+    """A column's name, as the frame has it, as SQL: quoted, so a name that is a keyword (`order`, `group`) reads as the
+    column."""
+    return _quote(name)
 
 
 def _bind_text(text, names, label=False):
@@ -998,9 +1000,10 @@ class DataFrame:
         this one came from (`people.deptId` after `people.filter(…)`) still mean their columns in a join."""
         return DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage)
 
-    def _step(self, select, where="", tail="", order=None):
+    def _step(self, select, where="", tail="", order=None, gone=False):
         """The next step: over the join's FROM if one was just made (its aliases in scope). Otherwise
-        the columns are this frame's own, so the alias in their names goes (`_strip`)."""
+        the columns are this frame's own, so the alias in their names goes (`_strip`). `gone`: the step leaves out a
+        column the frame is sorted by, and its rows stay in that sort (`_sorted_by_gone`)."""
         select, where, tail = _bind_text(select, None), _bind_text(where, None), _bind_text(tail, None)  # (a step takes bound columns)
         if self._join and not select.startswith(("*", "DISTINCT")):
             src, conds, _ = self._join
@@ -1008,7 +1011,39 @@ class DataFrame:
             by = f" ORDER BY {', '.join(o for o, _ in order)}" if order else ""
             return self._new(self._f._with(f"SELECT {select} FROM {src}" + (f" WHERE {w}" if w else "") + by + tail, self._f._ctes, order=order))
         select, where = _strip(select, self._alias), _strip(where, self._alias)
-        return self._new(self._f._step(lambda r: f"SELECT {select} FROM {r}" + (f" WHERE {where}" if where else ""), order, tail))
+        build = lambda r: f"SELECT {select} FROM {r}" + (f" WHERE {where}" if where else "")
+        kept = self._sorted_by_gone(build) if gone and not tail else None
+        return kept if kept is not None else self._new(self._f._step(build, order, tail))
+
+    def _sorted_by_gone(self, build):
+        """A step (`build(rel)`, its SELECT) that leaves out a column the frame is sorted by. PySpark keeps its rows in that
+        sort. SQL drops a CTE's ORDER BY, and the step's own columns can't name the one it left out, so the sort goes on the
+        step's own query, over the columns it reads. A LIMIT or OFFSET after it goes on that query too (`_cut`), so
+        `collect`, `show`, `first`, `take` and `tail` have the rows in order; a step of another kind after it reads them in
+        no order. None when the step can't be sorted by a column it doesn't keep (an aggregate's one row: no order to keep)."""
+        order = self._f._order
+        if not order:
+            return None
+        ctes = dict(self._f._ctes)
+        query = build(self._f._as_rel(ctes)) + f" ORDER BY {', '.join(o for o, _ in order)}"
+        out = self._new(self._f._with(query, ctes))
+        try:
+            out.columns  # (planned: a step the sort doesn't fit is refused here, and goes unsorted, as before)
+        except Exception:
+            return None
+        out._cut = (query, None, 0)
+        return out
+
+    def _cut_by(self, n, skip):
+        """`offset(skip)`, then `limit(n)` (None: no limit), of a frame sorted by a column it left out (`_cut`: its sorted
+        query, and the LIMIT and OFFSET already on it). PySpark takes each from the rows the one before left, so they make
+        one LIMIT and OFFSET on the sorted query."""
+        query, limit, offset = self._cut
+        offset, limit = offset + skip, None if limit is None else max(limit - skip, 0)
+        limit = n if limit is None else limit if n is None else min(limit, n)
+        out = self._new(self._f._with(query + (f" LIMIT {limit}" if limit is not None else "") + (f" OFFSET {offset}" if offset else ""), self._f._ctes))
+        out._cut = (query, limit, offset)
+        return out
 
     def _names(self):
         """The frame's column names, or none when the frame doesn't plan: its error comes when it runs, as it did before."""
@@ -1030,8 +1065,8 @@ class DataFrame:
 
     def _sort_after(self, outs):
         """The sort a step keeps. `outs` are the step's columns (`*`: every column as it is). A sorted
-        column the step keeps, or renames, keeps the sort (under its new name). One it drops ends the
-        sort: SQL drops a CTE's ORDER BY, so the steps after it don't sort. One it replaces is refused,
+        column the step keeps, or renames, keeps the sort (under its new name). One it drops: None, and
+        the step's own query sorts its rows (`_sorted_by_gone`). One it replaces is refused,
         since PySpark sorts by the old values and the step no longer has them."""
         order = self._f._order
         if not order:
@@ -1077,7 +1112,8 @@ class DataFrame:
     def select(self, *cols):
         cs = self._bound(_cols(cols))
         _distinct(cs, self._names())
-        return self._step(", ".join(_named(c) for c in cs), order=self._sort_after(cs))
+        order = self._sort_after(cs)
+        return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
 
     def selectExpr(self, *exprs):
         from .functions import expr
@@ -1088,6 +1124,11 @@ class DataFrame:
 
     def withColumns(self, cols):
         have = {c.lower(): c for c in self.columns}
+        for n in cols:
+            two = [c for c in self.columns if c.lower() == n.lower()]
+            if len(two) > 1:  # (PySpark sets both, under one name: the node keeps one column of a name)
+                raise NotImplementedError(f"withColumn({n!r}) over the columns {', '.join(two)}, which only case tells apart: PySpark sets "
+                                          "both, and the node keeps one column of a name; rename one of them first")
         made = [(have.get(n.lower(), n), v) for n, v in zip(cols, self._bound([_as_val(c) for c in cols.values()]))]  # (the column's name, its value)
         replace = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() in have]
         new = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() not in have]
@@ -1120,6 +1161,10 @@ class DataFrame:
             return self
         if len(set(gone)) == len(self.columns):  # every column: no columns left, and the rows stay (PySpark's count)
             return self._new(self._f._step(lambda r: f"SELECT FROM {r}"))
+        if self._f._order and any(n in gone for _, n in self._f._order) and not self._join:  # (a sorted column: its rows stay in the sort)
+            kept = self._sorted_by_gone(lambda r: f"SELECT * EXCLUDE ({', '.join(map(_quote, gone))}) FROM {r}")
+            if kept is not None:
+                return kept
         return self._new(self._f.drop(*gone))
 
     def _ambiguous(self, c):
@@ -1134,7 +1179,7 @@ class DataFrame:
 
     # rows
     def filter(self, condition):
-        c = condition if isinstance(condition, Column) else Column(f"({condition})", condition)
+        c = condition if isinstance(condition, Column) else Column(f"spark_expr({_literal(condition)})", condition)  # (text: Spark SQL)
         c = self._bound([c])[0]
         if self._join:
             src, conds, sel = self._join
@@ -1162,9 +1207,13 @@ class DataFrame:
     sort = orderBy
 
     def limit(self, n):
+        if getattr(self, "_cut", None):  # (sorted by a column it left out: the LIMIT goes on its sorted query)
+            return self._cut_by(int(n), 0)
         return self._step("*", tail=f" LIMIT {int(n)}", order=self._f._kept())
 
     def offset(self, n):
+        if getattr(self, "_cut", None):
+            return self._cut_by(None, int(n))
         return self._step("*", tail=f" OFFSET {int(n)}", order=self._f._kept())
 
     def isEmpty(self):
@@ -1638,7 +1687,7 @@ class _Na:
         cond = " AND ".join(nn) if how == "any" else " OR ".join(nn)
         if thresh is not None:
             cond = " + ".join(f"CASE WHEN {x} THEN 1 ELSE 0 END" for x in nn) + f" >= {int(thresh)}"
-        return self.df.filter(cond)
+        return self.df.filter(Column(f"({cond})", cond))  # (the node's SQL, not Spark's: its names are in double quotes)
 
 
 class GroupedData:
