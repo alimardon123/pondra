@@ -96,8 +96,9 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     if hwm <= meta.tiered {
         return Ok((0, true));
     }
-    let (mut segs, mut n) = (vec![], 0); // (segment, this table's rows in it), up to MAX_ROWS
+    let (mut segs, mut n, mut first_ms) = (vec![], 0, None); // (segment, this table's rows in it), up to MAX_ROWS
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
+        first_ms.get_or_insert(seg.ts_ms);
         let rows = seg.parts.get(table).map_or(0, |p| p.iter().map(|p| p.2).sum());
         segs.push((key[2..].parse::<u64>()?, rows));
         n += rows;
@@ -120,9 +121,13 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
         meta.past_from = match keep {
             false => None,
             true if was_at && meta.past_from.is_some() => meta.past_from,
-            // (from here on, this round's folds keeping it; one set before the lake was at the format starts again here:
-            // its merges then may have let versions go unkept)
-            true => Some((meta.tiered, crate::log::now_ms())),
+            // (from here on, this round's folds keeping it: whole when none of it was folded yet; else from its last fold,
+            // whose state its files are, and in time from the commit after it. One set before the lake was at the format
+            // starts again here: its merges then may have let versions go unkept)
+            true => Some(match meta.tiered {
+                0 => (0, 0),
+                v => (v, first_ms.unwrap_or_else(crate::log::now_ms)),
+            }),
         };
     }
     let (mut jobs, mut from, mut acc, mut done) = (vec![], meta.tiered, 0, 0);
@@ -374,7 +379,9 @@ pub(crate) fn upsert(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.me
 /// I2 (step 5), while `PONDRA_KEYED_PAST` measures it: an upsert table nobody else reads keeps its past from `past_from`
 /// on, which only a tier round sets (it checks the setting and the lake's format: `tier_table`). Its folds and merges keep
 /// one row per key in its files, as always, and the versions they let go in its history (`TableMeta::versions`), each
-/// with its `_ord`, until their next version is older than its retention.
+/// with its `_ord`, until their next version is older than its retention. Published (a share publishes it), it keeps none
+/// and is read only as it is: a table's publish only grows, and the two that take it away say where their past is whole
+/// again (a clone's from its own first round, `ddl::clone`; a replaced one's, set aside, from nowhere, `replace.rs`).
 pub(crate) fn keeps_past(meta: &TableMeta) -> bool { upsert(meta) && meta.publish.is_empty() && meta.past_from.is_some() }
 
 /// How long a table keeps its past (ms): its retention, or the lake's.
