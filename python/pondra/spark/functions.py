@@ -577,8 +577,17 @@ def _part(name, part, plus=""):
     return lambda c: Column(f"CAST(date_part('{part}', {(_col(c)).sql}){plus} AS INT)", f"{name}({(_col(c))._name})")
 
 
-year, month, dayofmonth, hour, minute, second = (_part(n, p) for n, p in (("year", "year"), ("month", "month"), ("dayofmonth", "day"), ("hour", "hour"), ("minute", "minute"), ("second", "second")))
-dayofweek = _part("dayofweek", "dow", " + 1")  # (Sunday = 1)
+hour, minute, second = (_part(n, p) for n, p in (("hour", "hour"), ("minute", "minute"), ("second", "second")))
+
+
+def _field(name):
+    """Spark's `name` of a date, a timestamp or text of one (`year`, `quarter`, `dayofweek`, `dayname`…): the node's
+    `spark_<name>`, which Spark SQL's `name` is too."""
+    return lambda c: Column(f"spark_{name}({_col(c).sql})", f"{name}({_col(c)._name})")
+
+
+year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname = (
+    _field(n) for n in ("year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"))
 
 
 def _on_date(name):
