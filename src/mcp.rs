@@ -262,11 +262,8 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
         };
         let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
         let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| json!({"name": c, "type": sql_type(m, c, t)})).collect();
-        // (a key it may not read all of: no kind, key or merge either, which would say there is one)
-        let key = o.key();
-        let keyed = key.len() == m.key.len();
-        let merge: std::collections::BTreeMap<&String, &String> = m.merge.iter().filter(|(c, _)| keyed && o.reads(c)).collect();
-        tables.push(json!({"table": table, "kind": keyed.then_some(kind), "key": key, "merge": merge, "columns": columns, "view": o.sql, "about": o.about}));
+        // (a key it may not read all of: no kind, key or merge either, which would say there is one: `Listed::keyed`)
+        tables.push(json!({"table": table, "kind": o.keyed().then_some(kind), "key": o.key(), "merge": o.merge(), "columns": columns, "view": o.sql, "about": o.about}));
     }
     Ok(json!({"tables": tables}))
 }
