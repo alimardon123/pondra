@@ -7,11 +7,13 @@
 //!   others take theirs from it over the dial (`GET /cluster/shuffle`, answered by `served`). A job given up on is
 //!   forgotten on every member (`spmd::abandon`); the others' jobs go with the sweep (`spmd::gc`).
 //! - `InStore`: each sender writes them to the lake's store, one object per exchange, sender and receiver
-//!   (`_shuffle/<job>/<exchange>/<sender>-<receiver>`), and each receiver reads its own from there: no member asks
+//!   (`.shuffle/<job>/<exchange>/<sender>-<receiver>`), and each receiver reads its own from there: no member asks
 //!   another for pieces, and a sender's pieces outlast it. The coordinator deletes the job's objects when it ends. For a
 //!   form whose members can't reach each other's disks; today only the sim's members use it, so every shuffle test can
 //!   run both ways (`sim::Faults::keep_pieces_in_store`). Before a form makes it its default it needs a sweep of what a
-//!   coordinator that died left behind.
+//!   coordinator that died left behind, and an index of each object's partitions, so a skew split's read of one
+//!   partition is one ranged read, not the whole object (`take`). The prefix starts with a dot, so whatever lists a
+//!   lake's own content skips it by the rule a lake's `.versions` meets (`sync::hidden`).
 use super::{read_framed, Job, Shuffle};
 use crate::spill::Spill;
 use crate::store::{Lake, Store};
@@ -100,8 +102,11 @@ impl Pieces for Members {
 /// In the lake's store: each sender writes its buckets there, and each receiver reads its own.
 struct InStore(Store);
 
-/// Where sender `from`'s buckets of exchange `k` for receiver `to` wait in the store.
-fn at(id: &str, k: usize, from: usize, to: usize) -> object_store::path::Path { object_store::path::Path::from(format!("_shuffle/{id}/{k}/{from}-{to}")) }
+/// Where sender `from`'s buckets of exchange `k` for receiver `to` wait in the store. A second try of the step writes to
+/// the same place (where `Members` names its files apart): that is safe because a step is the same work every time, and
+/// a PUT or a finished multipart upload replaces the object whole, so a receiver reads one try's or the other's, never
+/// a mix.
+fn at(id: &str, k: usize, from: usize, to: usize) -> object_store::path::Path { object_store::path::Path::from(format!(".shuffle/{id}/{k}/{from}-{to}")) }
 
 /// An object's part as it is written: past it, the object goes up in parts (`write`).
 const PART: usize = 8 << 20;
@@ -158,7 +163,7 @@ impl Pieces for InStore {
 
     fn gone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let prefix = object_store::path::Path::from(format!("_shuffle/{id}"));
+            let prefix = object_store::path::Path::from(format!(".shuffle/{id}"));
             let listed = self.0.list(Some(&prefix)).map_ok(|m| m.location).boxed();
             let mut deleted = self.0.delete_stream(listed);
             while let Some(d) = deleted.next().await {

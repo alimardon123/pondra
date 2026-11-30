@@ -1077,7 +1077,7 @@ async fn a_spread_join_answers_alike_with_its_pieces_on_the_members_or_in_the_st
             assert_eq!(status, 200, "seed {seed}, {way}: {}", String::from_utf8_lossy(&spread));
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}, {way}: the spread answer");
             let calls: Vec<String> = (0..3).flat_map(|m| c.faults(m).trips(asked)).collect();
-            let paths = |op: &str| calls.iter().filter_map(|t| t.split_once(&format!("{op} lake/_shuffle/")).map(|(_, p)| p.to_string())).collect::<std::collections::BTreeSet<_>>();
+            let paths = |op: &str| calls.iter().filter_map(|t| t.split_once(&format!("{op} lake/.shuffle/")).map(|(_, p)| p.to_string())).collect::<std::collections::BTreeSet<_>>();
             let (written, deleted) = (paths("Put"), paths("Delete"));
             let on = || async {
                 let a = c.sql(0, "SELECT nodes FROM pondra.history WHERE statement LIKE '%JOIN t b%' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL").await.ok()?;
