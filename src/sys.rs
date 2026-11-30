@@ -68,13 +68,22 @@ pub fn planned(sql: &str) -> anyhow::Result<Cow<'_, str>> {
 /// A keyed table's `_deleted` too, which reads leave out unless a query names it
 /// (`query::named`): `SELECT *, _deleted FROM t` shows it once.
 pub fn hide(sql: &str) -> Cow<'_, str> {
-    use datafusion::sql::sqlparser::ast::*;
-    use std::ops::ControlFlow;
     let (system, deleted) = crate::mentioned::columns(sql); // (as the session gives the tables theirs: `query::session_reading`)
     if !system && !deleted {
         return Cow::Borrowed(sql);
     }
     let Ok(mut stmts) = crate::parsed::generic(sql) else { return Cow::Borrowed(sql) }; // (the front's, or a look's: `parsed.rs`)
+    match hide_tree(&mut stmts, system, deleted) {
+        true => Cow::Owned(crate::text::text_kept(stmts)), // (kept as its parse: the engine plans from it, `parsed::keep`)
+        false => Cow::Borrowed(sql),
+    }
+}
+
+/// `hide` over a parse whose text names a system column (`system`) or `_deleted` (`mentioned::columns`): whether it
+/// changed it.
+fn hide_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>, system: bool, deleted: bool) -> bool {
+    use datafusion::sql::sqlparser::ast::*;
+    use std::ops::ControlFlow;
     struct Hide {
         ctes: Vec<String>,
         changed: bool,
@@ -102,11 +111,29 @@ pub fn hide(sql: &str) -> Cow<'_, str> {
     }
     let names = NAMES.iter().copied().filter(|_| system).chain(deleted.then_some("_deleted")).collect();
     let mut v = Hide { ctes: vec![], changed: false, names };
-    let _ = crate::walk::visit_mut(&mut stmts, &mut v);
-    match v.changed {
-        true => Cow::Owned(crate::text::text_kept(stmts)), // (kept as its parse: the engine plans from it, `parsed::keep`)
-        false => Cow::Borrowed(sql),
+    let _ = crate::walk::visit_mut(stmts, &mut v);
+    v.changed
+}
+
+/// `planned` over the front's statement (phase 6, step 8): its tree, when the front made one, rewritten as `planned`
+/// rewrites the text (ASOF JOIN, `*` without the system columns) and never printed and parsed again. The text that goes
+/// with it is the tree's (what a caller shows, sends another node or keeps in its history). With no tree the text is
+/// `planned`'s, and the engine parses it once.
+pub fn planned_front(front: &crate::front::Expanded) -> anyhow::Result<crate::front::Expanded> {
+    let Some(Ok(stmts)) = front.tree.as_deref() else {
+        return Ok(crate::front::Expanded::of_text(planned(&front.text)?.into_owned()));
+    };
+    let (system, deleted) = crate::mentioned::columns(&front.text);
+    let (asof, hide) = (crate::asof::asked(&front.text), system || deleted);
+    if !asof && !hide {
+        return Ok(front.clone());
     }
+    let mut stmts = stmts.clone();
+    let changed = (asof && crate::asof::as_of_tree(&mut stmts)?) | (hide && hide_tree(&mut stmts, system, deleted));
+    Ok(match changed {
+        true => crate::front::Expanded { text: crate::text::text_kept(stmts.clone()), tree: Some(std::sync::Arc::new(Ok(stmts))) }, // (its text printed as `text_kept` prints it: `- -3` stays itself)
+        false => front.clone(),
+    })
 }
 
 /// The table holding a table's replaced rows (`{t}$deleted`, with UPDATE, DELETE and MERGE on an

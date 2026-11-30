@@ -1081,6 +1081,36 @@ mod tests {
         .await
     }
 
+    /// Phase 6 (step 8): a statement the front made is planned from its tree, handed down as a value rather than found
+    /// again by its text in a statement's context (none here), and rewritten as a tree (`sys::planned_front`). A tree and
+    /// a text that differ show which one is planned: the tree's answer, or, under the one-parse check, its refusal of a
+    /// tree that isn't its text's parse. With no tree, the text is planned.
+    #[tokio::test]
+    async fn a_statement_the_front_made_is_planned_from_its_tree() {
+        use crate::front::Expanded;
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let tree = |sql: &str| Some(std::sync::Arc::new(crate::parsed::generic(sql)));
+            let one = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b[0].column(0).as_primitive::<Int64Type>().value(0);
+            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a") };
+            match (app.query_front(&front, &[], Some("0"), &node.scope).await, crate::parsed::checked()) {
+                (Err(e), true) => assert!(format!("{e:#}").contains("one parse"), "{e:#}"),
+                (r, checked) => assert_eq!((one(r.unwrap()), checked), (2, false), "planned from the tree"),
+            }
+            assert_eq!(one(app.query_front(&Expanded::of_text("SELECT 1 AS a".into()), &[], Some("0"), &node.scope).await.unwrap()), 1, "no tree: its text");
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
+            crate::write::on_node(&app, crate::write::parse("INSERT INTO t VALUES (7)").unwrap(), None, &node).await.unwrap();
+            let sql = "SELECT *, _row_id FROM t";
+            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql) }, &[], Some("0"), &node.scope).await.unwrap();
+            let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
+            assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
+        })
+        .await
+    }
+
     /// A table's files are planned from their catalog entries (step 5 piece 14b): no footer is read to plan a query over
     /// them, and an aggregate their exact ranges answer reads no file at all. Here the files are gone from the store
     /// after tiering: a plan of a filter still comes, and `min` and `max` of an integer column still answer. (A file
