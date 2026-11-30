@@ -100,6 +100,7 @@ pub fn router(app: App) -> Router {
         .route("/cluster/copy", post(copy))
         .route("/cluster/insert", post(insert_share))
         .route("/cluster/shuffle", get(bucket))
+        .route("/cluster/shuffle/filter", post(shuffle_filter))
         .route("/cluster/job", post(job))
         .route("/cluster/probe", get(|Query(p): Query<HashMap<String, usize>>| async move { crate::guard::probe(p.get("bytes").copied().unwrap_or(0)) }))
         .route("/cluster/beat", post(beat))
@@ -628,6 +629,18 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
     }
     let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
     Ok(Body::from_stream(crate::spmd::reply("", buckets, None)).into_response()) // (a piece at a time: a big bucket is on disk)
+}
+
+/// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
+async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<crate::join_filters::Sent>) -> Result<Json<()>, E> {
+    crate::spmd::told(&app.lake, &p.id, p.step, Some(&keys))?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct FilterParams {
+    id: String,
+    step: usize,
 }
 
 /// A share of the leader's data work (tiering, merging, compaction): the files written.
