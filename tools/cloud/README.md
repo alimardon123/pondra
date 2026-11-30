@@ -121,6 +121,7 @@ On the client VM, with the data loaded as in Round 34 (`--sf` is the scale that 
 made):
 
 ```
+. ./env.sh      # (its PONDRA_ADMIN_TOKEN: the nodes answer only it, and the kit's scripts send it)
 tools/cloud/chaos.py --hosts hosts.internal.txt --env env.sh --sf 10 --nodes 3
 ```
 

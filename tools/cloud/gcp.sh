@@ -11,9 +11,9 @@
 #
 # `up` writes, in this folder: hosts.txt (`user@external_ip private_ip` per node, what cluster.sh
 # reads), hosts.internal.txt (the same over private addresses, for the client VM), client.txt
-# (the client in the same form) and env.sh (`LAKE=gs://<project>-<name>/lake`). No secret is
-# written anywhere: the VMs have the storage scope, and a node opens `gs://` with the VM's own
-# account. `--dry-run` prints every command instead of running it.
+# (the client in the same form) and env.sh (`LAKE=gs://<project>-<name>/lake`, and a random
+# PONDRA_ADMIN_TOKEN that the nodes answer). No cloud key is written anywhere: the VMs have the
+# storage scope, and a node opens `gs://` with the VM's own account. `--dry-run` prints every command instead of running it.
 #
 # `--iap` is for a shell that can't reach port 22 (a cloud session's only way out is HTTPS): ssh goes
 # through Google's IAP tunnel, the firewall lets in only the tunnel's addresses, the host lists name
@@ -143,7 +143,7 @@ EOF
   if [ $dry = 1 ]; then
     [ $iap = 1 ] && say "ssh_config: Host $name-*, ProxyCommand gcloud compute start-iap-tunnel %h 22 --listen-on-stdin"
     say "then: wait until each VM answers ssh, and write hosts.txt ($n lines), hosts.internal.txt, client.txt, env.sh"
-    say "env.sh: LAKE=gs://$bucket/lake  BUCKET=gs://$bucket"
+    say "env.sh: LAKE=gs://$bucket/lake  BUCKET=gs://$bucket  PONDRA_ADMIN_TOKEN=<random>"
     return
   fi
   vms=$(gcloud compute instances list --project "$project" --filter "labels.pondra-bench=$name" \
@@ -164,7 +164,9 @@ EOF
   done
   read -r ext int <<< "$(echo "$vms" | awk -v v="$name-client" '$1 == v { print $2, $3 }')"
   echo "$user@$(at "$name-client" "$ext") $int" > client.txt
-  printf 'LAKE=gs://%s/lake\nBUCKET=gs://%s\n' "$bucket" "$bucket" > env.sh
+  # (the nodes listen on the network, so they answer only a token, the same on every node: cluster.sh sources
+  # env.sh on each, and the kit's scripts send it; a new one each `up`)
+  printf 'LAKE=gs://%s/lake\nBUCKET=gs://%s\nexport PONDRA_ADMIN_TOKEN=%s\n' "$bucket" "$bucket" "$(openssl rand -hex 24)" > env.sh
   # The first ssh to each VM also puts its key in known_hosts (cluster.sh's ssh can't ask). Through
   # IAP the timeout covers gcloud's start and the tunnel's too.
   if [ $iap = 1 ]; then wait_s=30; else wait_s=5; fi
