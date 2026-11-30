@@ -425,6 +425,68 @@ pub(crate) fn option_text(v: &ast::Expr) -> String {
 /// The WITH options a table takes.
 const OPTIONS: [&str; 8] = ["publish", "cluster_by", "partition_by", "ttl", "order_by", "merge", "retention", "file_format"];
 
+/// A Postgres storage parameter's value, as Postgres checks it (`reloptions.c`).
+enum Takes {
+    Int(i64, i64),
+    Real(f64, f64),
+    Bool,
+    Choice(&'static [&'static str]),
+}
+
+/// Postgres 16's storage parameters of a table's heap, as `CREATE TABLE … WITH`
+/// and `ALTER TABLE … SET` take them: how its pages fill and when autovacuum runs. They tune Postgres's heap, which Pondra
+/// doesn't have (its files are rewritten whole and merged as rows arrive), so they are taken and kept nowhere, as `ANALYZE`
+/// is (`set::current`): pgbench's `WITH (fillfactor=100)` and pg_dump's `WITH (autovacuum_enabled='false')` run. (Its TOAST
+/// table's, `toast.…`, don't parse here: a dotted option name.)
+const STORAGE: [(&str, Takes); 22] = [
+    ("fillfactor", Takes::Int(10, 100)),
+    ("toast_tuple_target", Takes::Int(128, 8160)),
+    ("parallel_workers", Takes::Int(0, 1024)),
+    ("autovacuum_enabled", Takes::Bool),
+    ("vacuum_index_cleanup", Takes::Choice(&["auto", "on", "off", "true", "false", "yes", "no", "1", "0"])),
+    ("vacuum_truncate", Takes::Bool),
+    ("autovacuum_vacuum_threshold", Takes::Int(0, i32::MAX as i64)),
+    ("autovacuum_vacuum_insert_threshold", Takes::Int(-1, i32::MAX as i64)),
+    ("autovacuum_analyze_threshold", Takes::Int(0, i32::MAX as i64)),
+    ("autovacuum_vacuum_cost_limit", Takes::Int(1, 10000)),
+    ("autovacuum_freeze_min_age", Takes::Int(0, 1_000_000_000)),
+    ("autovacuum_freeze_max_age", Takes::Int(100_000, 2_000_000_000)),
+    ("autovacuum_freeze_table_age", Takes::Int(0, 2_000_000_000)),
+    ("autovacuum_multixact_freeze_min_age", Takes::Int(0, 1_000_000_000)),
+    ("autovacuum_multixact_freeze_max_age", Takes::Int(10_000, 2_000_000_000)),
+    ("autovacuum_multixact_freeze_table_age", Takes::Int(0, 2_000_000_000)),
+    ("log_autovacuum_min_duration", Takes::Int(-1, i32::MAX as i64)),
+    ("autovacuum_vacuum_scale_factor", Takes::Real(0.0, 100.0)),
+    ("autovacuum_vacuum_insert_scale_factor", Takes::Real(0.0, 100.0)),
+    ("autovacuum_analyze_scale_factor", Takes::Real(0.0, 100.0)),
+    ("autovacuum_vacuum_cost_delay", Takes::Real(-1.0, 100.0)),
+    ("user_catalog_table", Takes::Bool),
+];
+
+/// Is `key` (lowercase) one of Postgres's storage parameters of a table (`STORAGE`), its value one Postgres takes? Ok(false):
+/// not one. Refused as Postgres refuses a value it doesn't take (22023).
+pub fn storage_parameter(key: &str, value: &str) -> Result<bool> {
+    let Some((_, takes)) = STORAGE.iter().find(|(k, _)| *k == key) else { return Ok(false) };
+    let v = value.trim().to_lowercase();
+    let refused = |what: &str| Err(crate::codes::coded("22023", format!("invalid value for {what} option \"{key}\": {value}")));
+    match takes {
+        Takes::Int(lo, hi) => match v.parse::<i64>() {
+            Ok(n) if (*lo..=*hi).contains(&n) => {}
+            Ok(_) => return Err(crate::codes::coded("22023", format!("value {value} out of bounds for option \"{key}\": valid values are between \"{lo}\" and \"{hi}\""))),
+            Err(_) => return refused("integer"),
+        },
+        Takes::Real(lo, hi) => match v.parse::<f64>() {
+            Ok(n) if (*lo..=*hi).contains(&n) => {}
+            Ok(_) => return Err(crate::codes::coded("22023", format!("value {value} out of bounds for option \"{key}\": valid values are between \"{lo}\" and \"{hi}\""))),
+            Err(_) => return refused("floating point"),
+        },
+        Takes::Bool if !["true", "false", "on", "off", "yes", "no", "1", "0", "t", "f", "y", "n"].contains(&v.as_str()) => return refused("boolean"),
+        Takes::Choice(c) if !c.contains(&v.as_str()) => return refused("enum"),
+        _ => {}
+    }
+    Ok(true)
+}
+
 /// What a `CREATE TABLE` declares, read from its AST alone. `write::create_spec` keeps it in a table's spec. It is computed
 /// in the order a node refuses a statement's faults: the key, the identity columns, the NOT NULLs, the DEFAULTs, the CHECKs,
 /// the WITH options (an unknown one, or MySQL's `ENGINE=`, refused), MERGE, and the constraints.
@@ -499,6 +561,11 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         // (MySQL's `ENGINE=…` and the like: a feature of another engine, refused by name with its SQLSTATE)
         return Err(crate::codes::coded("0A000", format!("CREATE TABLE {} … {o}: a table's options go in WITH (name = value, …)", c.name)));
     }
+    // (Postgres's storage parameters: checked as Postgres checks them, and kept nowhere)
+    for (k, v) in &opts {
+        storage_parameter(k, v)?;
+    }
+    opts.retain(|k, v| !matches!(storage_parameter(k, v), Ok(true)));
     if let Some(k) = opts.keys().find(|k| !OPTIONS.contains(&k.as_str())) {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
     }
@@ -695,6 +762,25 @@ mod tests {
         }
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// pgbench's `WITH (fillfactor=100)` and pg_dump's autovacuum settings are taken and kept nowhere; a value Postgres refuses
+    /// is refused in its words (22023), and an option neither Postgres nor Pondra has still is.
+    #[test]
+    fn postgres_storage_parameters_are_taken_and_kept_nowhere() -> Result<()> {
+        let d = declared(&create("CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int) WITH (fillfactor=100, autovacuum_enabled='false', autovacuum_vacuum_scale_factor=0.05, cluster_by=(bid))"))?;
+        assert_eq!(d.options.keys().collect::<Vec<_>>(), ["cluster_by"], "only Pondra's own are kept");
+        for (sql, words) in [
+            ("CREATE TABLE t (a int) WITH (fillfactor=5)", "value 5 out of bounds for option \"fillfactor\": valid values are between \"10\" and \"100\""),
+            ("CREATE TABLE t (a int) WITH (fillfactor='full')", "invalid value for integer option \"fillfactor\": full"),
+            ("CREATE TABLE t (a int) WITH (autovacuum_enabled='maybe')", "invalid value for boolean option \"autovacuum_enabled\": maybe"),
+            ("CREATE TABLE t (a int) WITH (fill_factor=90)", "CREATE TABLE … WITH (fill_factor = …): tables take publish, cluster_by, partition_by, ttl, order_by, merge, retention, file_format"),
+        ] {
+            let Err(e) = declared(&create(sql)) else { panic!("taken: {sql}") };
+            assert_eq!((crate::codes::of(&e), crate::codes::words(&e)), ("22023", words.to_string()), "{sql}");
+        }
+        assert!(storage_parameter("vacuum_index_cleanup", "AUTO")? && !storage_parameter("publish", "delta")?);
         Ok(())
     }
 

@@ -178,7 +178,7 @@ impl Words {
         }
     }
     /// Whether the words still to take begin with `pattern`'s, a statement entry's upper-cased words (`statements`):
-    /// each is an unquoted word, in any case, and `*` a name (`a`, `"A"`, `s.t`, or written with `-` as a lake's folder
+    /// each is an unquoted word, in any case, `(` the parenthesis, and `*` a name (`a`, `"A"`, `s.t`, or written with `-` as a lake's folder
     /// names it, `pondra-ab12`: `joined`). Takes none.
     pub(crate) fn begins(&self, pattern: &[&str]) -> bool {
         let mut k = 0;
@@ -194,6 +194,8 @@ impl Words {
                 }
             } else if matches!(self.ahead(k), Some(W::Word(w, false)) if w.eq_ignore_ascii_case(p)) {
                 k += 1;
+            } else if *p == "(" && matches!(self.ahead(k), Some(W::Sym('('))) {
+                k += 1; // (`SET (` apart from `SET DEFAULT`: an option list's parenthesis)
             } else {
                 return false;
             }

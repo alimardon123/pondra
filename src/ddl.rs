@@ -62,6 +62,9 @@ pub struct StoredView {
     /// Its query as its author wrote it, comments kept, while `sql` is still that query (`authored.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<crate::authored::Authored>,
+    /// What its columns mean, by column (`about.rs`): kept by CREATE OR REPLACE for the columns its new query still has.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub about: std::collections::BTreeMap<String, crate::store::About>,
 }
 
 /// Another lake, attached in SQL (`ATTACH 'dir' AS name`): every node attaches it.
@@ -184,24 +187,45 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
     }
     if !scope.whole() {
         let here = lake_name(lake);
-        // (a user's: what it may read, at every listing: S27; another lake's by the grants naming it, as its reads ask)
-        all.retain(|o| match o.lake == here {
-            true => scope.sees(crate::rights::Object::Table(&join(&o.schema, &o.name))),
-            false => scope.sees_named(&o.named(&here)),
+        all.retain_mut(|o| match seen(scope, (o.lake != here).then_some(o.lake.as_str()), &o.schema, &o.name) {
+            Some(s) => {
+                (o.shown, o.whole, o.filtered) = (s.shown, s.whole, s.filtered);
+                true
+            }
+            None => false,
         });
-        // (of one granted in part, the columns granted; whole, when every column and every row are: `rights::may`'s SelectAll)
-        let select = crate::rights::Privilege::Select;
-        for o in &mut all {
-            let named = o.named(&here);
-            let (columns, filtered, whole) = match o.lake == here {
-                true => (scope.columns(&named), scope.rows(&select, &named).is_some(), scope.reads_all(&named)),
-                false => (scope.columns_named(&named), scope.rows_named(&select, &named).is_some(), scope.reads_all_named(&named)),
-            };
-            (o.whole, o.filtered) = (whole, filtered);
-            o.shown = columns.flatten();
-        }
     }
     Ok(all)
+}
+
+/// What a listing shows `scope` of a table or view (`Listed`'s `shown`, `whole` and `filtered`).
+pub struct Seen {
+    pub shown: Option<std::collections::HashSet<String>>,
+    pub whole: bool,
+    pub filtered: bool,
+}
+
+/// What `scope` sees of `schema.name`, of this lake or of the one attached here as `attached`, at every listing
+/// (`listed_for`, `pg_catalog`): none when it may read none of it (S27; another lake's by the grants naming it, as its
+/// reads ask); else, of one granted in part, the columns granted, and whole when every column and every row are
+/// (`rights::may`'s SelectAll).
+pub fn seen(scope: &crate::rights::Scope, attached: Option<&str>, schema: &str, name: &str) -> Option<Seen> {
+    let (select, table) = (crate::rights::Privilege::Select, join(schema, name));
+    Some(match attached {
+        None => {
+            if !scope.sees(crate::rights::Object::Table(&table)) {
+                return None;
+            }
+            Seen { shown: scope.columns(&table).flatten(), whole: scope.reads_all(&table), filtered: scope.rows(&select, &table).is_some() }
+        }
+        Some(db) => {
+            let named = format!("{db}.{table}");
+            if !scope.sees_named(&named) {
+                return None;
+            }
+            Seen { shown: scope.columns_named(&named).flatten(), whole: scope.reads_all_named(&named), filtered: scope.rows_named(&select, &named).is_some() }
+        }
+    })
 }
 
 pub async fn schemas(lake: &Lake) -> Result<Vec<String>> {
@@ -353,6 +377,7 @@ pub enum Ddl {
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
+    About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW t ALTER [COLUMN] c SET (label = …) | RESET (…): what a column means (`about.rs`)
     ViewFacts { view: String, #[serde(default)] if_exists: bool, change: crate::constraints::Change }, // ALTER [MATERIALIZED] VIEW [IF EXISTS] v ADD | DROP CONSTRAINT: a view's key facts (ADR-065 §2, `facts.rs`)
     PlaceViewColumn { view: String, column: String, place: Place, #[serde(default)] materialized: bool }, // ALTER [MATERIALIZED] VIEW v ALTER COLUMN c FIRST | AFTER b
     Object(crate::objects::Op),                              // the registry's: COMMENT ON, CREATE OR ALTER TABLE (`objects.rs`)
@@ -509,6 +534,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             Box::pin(apply(lake, *then, by)).await
         }
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
+        Ddl::About(c) => crate::about::apply(lake, c).await,
         Ddl::PlaceViewColumn { view, column, place, materialized } => {
             let name = local(lake, &view).ok_or_else(|| anyhow::anyhow!("{view} is an attached lake's: ALTER it from a node of that lake"))?;
             match materialized {
@@ -1283,7 +1309,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
     ensure!(lake.cat.get::<Value>(&crate::views::view_key(&name)).await?.is_none(), "{name} is a materialized view");
     let before = lake.cat.get::<StoredView>(&query_key(&name)).await?;
     ensure!(replace || before.is_none(), "view {name} already exists (CREATE OR REPLACE VIEW)");
-    if before.is_some_and(|b| b.sql != sql) {
+    if before.as_ref().is_some_and(|b| b.sql != sql) {
         made_from(lake, &name, "replace").await?;
     }
     crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key: ADR-065 §3)
@@ -1296,7 +1322,9 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         Some(text) => (None, crate::authored::commented(&text)),
         None => (None, false),
     };
-    lake.cat.commit(vec![(query_key(&name), json(&StoredView { sql, external, facts, authored }))], &[]).await?;
+    let has = |c: &str| df.schema().fields().iter().any(|f| f.name() == c);
+    let about = before.map(|b| b.about.into_iter().filter(|(c, _)| has(c)).collect()).unwrap_or_default(); // (what its columns still there mean)
+    lake.cat.commit(vec![(query_key(&name), json(&StoredView { sql, external, facts, authored, about }))], &[]).await?;
     Ok(match (external, unkept) {
         (true, _) => j!({"table": name, "files": true}),
         (false, false) => j!({"view": name}),
@@ -2021,7 +2049,7 @@ async fn published_after_move(lake: &Lake, m: &TableMeta, readers: &[String]) ->
 
 /// A view's query's outputs, as it plans now: (name, type, may be NULL), in its order. Planned as the node's own: a query
 /// the lake keeps (or one a column's move rewrote from it), whose shape is the lake's, whoever moves the column.
-async fn view_outputs(lake: &Lake, sql: &str) -> Result<Vec<(String, datafusion::arrow::datatypes::DataType, bool)>> {
+pub(crate) async fn view_outputs(lake: &Lake, sql: &str) -> Result<Vec<(String, datafusion::arrow::datatypes::DataType, bool)>> {
     let node = &crate::auth::Principal::node().scope;
     let expanded = crate::routines::expand(lake, sql, node).await?;
     let planned = crate::sys::planned(&expanded)?;

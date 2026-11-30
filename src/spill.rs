@@ -100,7 +100,7 @@ impl Spill {
 
     /// Its pieces in the order they were made: the files, then what is still in memory.
     fn parts(self) -> Vec<Piece> {
-        let rows = (!self.rows.is_empty()).then_some(Piece::Rows(self.rows));
+        let rows = (!self.rows.is_empty()).then_some(Piece::Rows(self.rows, self.bytes as u64));
         self.files.into_iter().map(Piece::File).chain(rows).collect()
     }
 
@@ -110,7 +110,7 @@ impl Spill {
         futures::stream::iter(self.parts()).then(|piece| async move {
             let bytes = match piece {
                 Piece::File(path) => tokio::fs::read(path).await?,
-                Piece::Rows(rows) => crate::log::encode_ipc(&rows).map_err(std::io::Error::other)?,
+                Piece::Rows(rows, _) => crate::log::encode_ipc(&rows).map_err(std::io::Error::other)?,
             };
             Ok(frame(&bytes))
         })
@@ -119,6 +119,36 @@ impl Spill {
     /// How many bytes it holds (what it wrote, plus what is still in memory).
     pub fn bytes(&self) -> u64 {
         self.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>() + self.bytes as u64
+    }
+
+    /// The bytes of rows it holds in memory (what giving back a kept bucket can write: `spmd::Kept`, step 11.6).
+    pub fn in_memory(&self) -> usize { if self.rows.is_empty() { 0 } else { self.bytes } }
+
+    /// Which rows it holds in memory, as an address: the same for each of a bucket's copies (a whole exchange's bucket is
+    /// kept once for every member, `vec![..; n]`: one set of rows under n entries), so a bucket's rows count once. None
+    /// when it holds none in memory.
+    pub fn rows_id(&self) -> Option<usize> { self.rows.first()?.columns().first().map(|c| Arc::as_ptr(c) as *const () as usize) }
+
+    /// Writes the rows it holds in memory to its disk, as its next piece (its pieces stay in order: the files, then
+    /// these), and says how many bytes of memory that let go. `copies` are its clones kept beside it (the same rows,
+    /// name and pieces: `rows_id`): the rows are written once, and each copy takes the written piece in place of them.
+    /// None are written while anything else holds them too (a step or another member's take reading this bucket now):
+    /// that would free nothing.
+    pub fn put_down(&mut self, copies: &mut [&mut Spill]) -> Result<usize> {
+        let holders = 1 + copies.len();
+        let read_now = self.rows.iter().any(|b| b.columns().iter().any(|c| Arc::strong_count(c) > holders));
+        let alike = copies.iter().all(|c| c.rows_id() == self.rows_id() && c.name == self.name && c.files == self.files);
+        if self.rows.is_empty() || read_now || !alike {
+            return Ok(0);
+        }
+        let bytes = self.bytes;
+        self.write()?;
+        let piece = self.files.last().cloned().expect("the piece just written");
+        for c in copies {
+            (c.rows, c.bytes) = (vec![], 0);
+            c.files.push(piece.clone());
+        }
+        Ok(bytes)
     }
 
     /// The rows' schema, once something has been put in (None while it is empty).
@@ -217,11 +247,12 @@ impl<S: futures::Stream<Item = Result<bytes::Bytes>> + Unpin> Frames<S> {
     }
 }
 
-/// One piece: a file, or rows small enough to have stayed in memory.
+/// One piece: a file, or rows small enough to have stayed in memory, with the bytes its node counted it at
+/// (`pondra_shuffle_received_bytes_total`: a piece's bytes as they came, or a bucket's own as `Spill::bytes` holds them).
 #[derive(Debug, Clone)]
 enum Piece {
     File(PathBuf),
-    Rows(Vec<RecordBatch>),
+    Rows(Vec<RecordBatch>, u64),
 }
 
 /// Buckets read one after another as one partition, in the order given. Every node lists what
@@ -245,7 +276,7 @@ impl PartitionStream for Chain {
         let read = |piece: Piece| async move {
             let rows = match piece {
                 Piece::File(path) => crate::log::decode(&tokio::fs::read(path).await?)?,
-                Piece::Rows(rows) => rows,
+                Piece::Rows(rows, _) => rows,
             };
             Ok::<_, anyhow::Error>(futures::stream::iter(rows.into_iter().map(Ok)))
         };
@@ -257,7 +288,7 @@ impl PartitionStream for Chain {
 
 /// A bucket that fills while it is read (redesign step 11, piece 11.4a): the pieces a take has brought in so far, in the
 /// order they came, then its end, or why it has none. A take fills it as the pieces arrive (`spmd::pieces`), and the
-/// partition above reads each piece as soon as it is in (`streamed`), so a step's operators start on a bucket's first
+/// partition above reads each piece as soon as it is in (`counted`), so a step's operators start on a bucket's first
 /// piece, not after every sender's last. A clone is the same bucket.
 #[derive(Clone)]
 pub struct Fill(tokio::sync::watch::Receiver<Filled>);
@@ -277,9 +308,9 @@ impl Fill {
     }
 
     /// Its pieces as they come in, in order; Err where its take failed, or ended without saying its bucket was whole.
-    fn pieces(self, waits: Arc<Waits>) -> impl futures::Stream<Item = Result<Piece>> {
+    fn pieces(self, waits: Arc<Waits>, waited: datafusion::physical_plan::metrics::Time) -> impl futures::Stream<Item = Result<Piece>> {
         futures::stream::try_unfold((self.0, 0), move |(mut rx, i)| {
-            let waits = waits.clone();
+            let (waits, waited) = (waits.clone(), waited.clone());
             async move {
                 loop {
                     let next = {
@@ -296,8 +327,9 @@ impl Fill {
                         Some(None) => return Ok(None),
                         None => {
                             waits.start();
+                            let timer = waited.timer(); // (this bucket's own wait: `Counted`)
                             let changed = rx.changed().await;
-                            waits.stop();
+                            (drop(timer), waits.stop());
                             // (its filler gone: what it sent last is still read, and a bucket it never ended is an error, never a short one)
                             if changed.is_err() && rx.borrow().pieces.len() <= i && rx.borrow().end.is_none() {
                                 anyhow::bail!("a take ended before its bucket did");
@@ -340,7 +372,7 @@ impl Filler {
         let kept = match self.held + piece.len() < self::piece() / 8 {
             true => {
                 self.held += piece.len();
-                Piece::Rows(crate::log::decode(piece)?)
+                Piece::Rows(crate::log::decode(piece)?, piece.len() as u64)
             }
             false => {
                 // (into its job's folder, which its take made: one cleared since, its job over, fails the write)
@@ -399,14 +431,29 @@ impl Waits {
     }
 }
 
+/// What an exchange counts of one sender's bucket as it reads it (`spmd::ExchangeExec`, step 11.2): its rows, its pieces'
+/// bytes as its node counted them in (`Piece`), and the time it waited for a piece still on its way.
+#[derive(Clone, Debug, Default)]
+pub struct Counted {
+    pub rows: datafusion::physical_plan::metrics::Count,
+    pub bytes: datafusion::physical_plan::metrics::Count,
+    pub waited: datafusion::physical_plan::metrics::Time,
+    pub all: datafusion::physical_plan::metrics::Count, // (every sender's rows: the reader's `output_rows`)
+}
+
 /// Buckets read one after another as one partition, each as it fills, in the order given (node order, as `chain`'s),
-/// every batch checked against `schema`: a member that planned the query apart is an error, never rows of another shape.
-pub fn streamed(buckets: Vec<Fill>, schema: SchemaRef, waits: Arc<Waits>) -> Arc<dyn PartitionStream> {
+/// each counting what it brings as it is read (`Counted`), every batch checked against `schema`: a member that planned
+/// the query apart is an error, never rows of another shape.
+pub fn counted(buckets: Vec<(Fill, Counted)>, schema: SchemaRef, waits: Arc<Waits>) -> Arc<dyn PartitionStream> {
     Arc::new(Streamed { buckets, schema, waits })
 }
 
+/// `counted`, counting into nothing (tests that read buckets alone).
+#[cfg(test)]
+pub fn streamed(buckets: Vec<Fill>, schema: SchemaRef, waits: Arc<Waits>) -> Arc<dyn PartitionStream> { counted(buckets.into_iter().map(|b| (b, Counted::default())).collect(), schema, waits) }
+
 struct Streamed {
-    buckets: Vec<Fill>,
+    buckets: Vec<(Fill, Counted)>,
     schema: SchemaRef,
     waits: Arc<Waits>,
 }
@@ -420,21 +467,26 @@ impl PartitionStream for Streamed {
 
     fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
         let schema = self.schema.clone();
-        let read = move |piece: Piece| {
+        let read = move |(piece, counted): (Piece, Counted)| {
             let schema = schema.clone();
             async move {
-                let rows = match piece {
-                    Piece::File(path) => crate::log::decode(&tokio::fs::read(path).await?)?,
-                    Piece::Rows(rows) => rows,
+                let (rows, bytes) = match piece {
+                    Piece::File(path) => {
+                        let bytes = tokio::fs::read(path).await?;
+                        (crate::log::decode(&bytes)?, bytes.len() as u64)
+                    }
+                    Piece::Rows(rows, bytes) => (rows, bytes),
                 };
                 if let Some(other) = rows.iter().map(|b| b.schema()).find(|s| s.fields() != schema.fields()) {
                     anyhow::bail!("nodes planned the query differently: {schema:?} / {other:?}");
                 }
+                let n = rows.iter().map(RecordBatch::num_rows).sum();
+                (counted.bytes.add(bytes as usize), counted.rows.add(n), counted.all.add(n));
                 Ok::<_, anyhow::Error>(futures::stream::iter(rows.into_iter().map(Ok)))
             }
         };
         let waits = self.waits.clone();
-        let pieces = futures::stream::iter(self.buckets.clone()).flat_map(move |b| b.pieces(waits.clone()).boxed());
+        let pieces = futures::stream::iter(self.buckets.clone()).flat_map(move |(b, c)| b.pieces(waits.clone(), c.waited.clone()).map(move |p| p.map(|p| (p, c.clone()))).boxed());
         let stream = pieces.and_then(read).try_flatten().map_err(crate::codes::for_datafusion);
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream))
     }

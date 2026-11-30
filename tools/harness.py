@@ -2694,7 +2694,13 @@ def clients():
         req = urllib.request.Request(f"http://127.0.0.1:{A.port}/mcp", data=body, headers={"content-type": "application/json", "authorization": f"Bearer {token}"})
         return json.loads(urllib.request.urlopen(req).read())["result"]
     tool = lambda token, name, **args: (lambda r: (mcp_dicts(json.loads(r["content"][0]["text"])) if not r["isError"] else None))(mcp(token, "tools/call", {"name": name, "arguments": args}))
+    bare = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    # (the database's own COMMENT, its owners' words on the domain, ends what initialize tells an agent first: A2)
+    here = admin.sql("SELECT current_database() AS d").rows()[0]["d"]
+    admin.sql(f"COMMENT ON DATABASE {here} IS 'a shop: users and their events; score is points, not money'")
     init = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    checks["MCP's opening words end with the database's own COMMENT, none before it is written"] = "Start with list_tables." in bare["instructions"] \
+        and "About this database" not in bare["instructions"] and init["instructions"].endswith("About this database, from its owners: a shop: users and their events; score is points, not money")
     names = [t["name"] for t in mcp("r-tok", "tools/list")["tools"]]
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
@@ -12514,11 +12520,17 @@ def row_filters():
                 "begun": [pg_said(d, "BEGIN"), pg_said(d, "INSERT INTO w VALUES (30, 'us', 0)"), pg_said(d, "ROLLBACK")],
                 "load": copied("w", "40\tus\t0\n", "dee"), "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
+    # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
+    for q in ["CREATE TABLE wu (id BIGINT UNIQUE, region VARCHAR)", "GRANT INSERT ON wu TO dee WHERE region = 'eu'"]:
+        assert "ERROR" not in str(as_(boss, q)), q
+    unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
+              "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
     checks["a writer's INSERT writes rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
         and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and "with SQL's INSERT" in inserted["load"] \
-        and inserted["after"] == [1, 3, 5, 10, 11, 12]
+        and inserted["after"] == [1, 3, 5, 10, 11, 12] \
+        and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
     refused = {
@@ -19672,6 +19684,17 @@ def ddlgaps():
     info["alias"] = [upd, da_left, dk_left, sa_left, sk_left]
     checks["DELETE / UPDATE with an alias and a correlated EXISTS (append and keyed), and a self-reference"] = \
         upd == [[1, 0, 0], [1, 0, 0]] and da_left == [1] and dk_left == [1] and sa_left == [[1, 7], [2, 3]] and sk_left == [2]
+    # Postgres's storage parameters (pgbench's tables, pg_dump's autovacuum settings): taken over Postgres and HTTP, kept
+    # nowhere; a value Postgres refuses refused as it words it (22023), and so is an option neither has
+    store = [pg_state("CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int, tbalance int, filler char(84)) WITH (fillfactor=100)"),
+             pg_state("ALTER TABLE pgbench_tellers SET (fillfactor = 90, autovacuum_enabled = false)"),
+             pg_state("INSERT INTO pgbench_tellers (tid, bid, tbalance) VALUES (1, 1, 0)"),
+             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)")]
+    low = err("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)")
+    info["storage"] = [store, low, count("pgbench_tellers")]
+    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
+        store[:4] == [None, None, None, "22023"] and store[4] is not None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
+        and count("pgbench_tellers") == 1
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"ddlgaps": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -25359,6 +25382,37 @@ def measures():
     info["qualified_dimension"] = [made_user, by_user]
     checks["a dimension written e.user (a qualified column, its word a function's too) is named user"] = \
         made_user[0] == 200 and by_user == [{"user": "a", "t": 3}, {"user": "b", "t": 5}]
+
+    # 15b. what a column means (semantic layer S1): set on a view's measure and on a table's column, at the HTTP and the Postgres
+    # doors; written back by SHOW CREATE; kept by CREATE OR REPLACE for the columns still there, and through a column's rename;
+    # RESET takes a key off; a key no one knows, one for later, the wrong kind and a column not there refused by name
+    show = lambda kind, n: q(f"SHOW CREATE {kind} {n}")[0]["definition"]
+    q("CREATE VIEW meant AS SELECT c.region, o.status, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q("ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER VIEW meant ALTER status SET (instructions = 'paid, open or void')")
+    with_status = show("VIEW", "meant")
+    q("CREATE OR REPLACE VIEW meant AS SELECT c.region, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q("CREATE TABLE meant_t (id BIGINT, region VARCHAR)")
+    q("ALTER TABLE meant_t ALTER COLUMN region SET (synonyms = ['area'], label = 'Region')")
+    q("ALTER TABLE meant_t RENAME COLUMN region TO territory")
+    q("ALTER TABLE meant_t ALTER territory RESET (label)")
+    view_def, table_def = show("VIEW", "meant"), show("TABLE", "meant_t")
+    info["meaning"] = [with_status, view_def, table_def]
+    checks["a column's meaning is set at every door, written back by SHOW CREATE, kept by CREATE OR REPLACE and a rename, and RESET takes a key off"] = \
+        "ALTER VIEW meant ALTER COLUMN status SET (instructions = 'paid, open or void')" in with_status \
+        and "ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')" in view_def and "instructions" not in view_def \
+        and "ALTER TABLE meant_t ALTER COLUMN territory SET (synonyms = ['area'])" in table_def and "label" not in table_def
+    meaning_refusals = [
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (over_time = 'last')", "S3"),
+        ("ALTER TABLE meant ALTER COLUMN revenue SET (label = 'x')", "is a view: ALTER VIEW"),
+        ("ALTER VIEW meant ALTER COLUMN nothing SET (label = 'x')", "has no column nothing"),
+    ]
+    meaning_refused = [http(s) for s, _ in meaning_refusals]
+    info["meaning_refused"] = meaning_refused
+    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name"] = \
+        all(st_code >= 400 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
@@ -32002,8 +32056,8 @@ def answers_big():
     the whole answer's: a node with PONDRA_STREAM_MB=0 (every answer in pieces) answers what the
     default node does, in JSON, CSV, TSV, NDJSON and Arrow (Arrow as tables). An answer counts in
     the node's query memory (`query::collect`): 3M rows of json over a 0.25 GB node come back whole,
-    at a peak at least half their JSON under the same answer's rendered whole (442 MB against 715
-    when written); an answer bigger than that memory is refused
+    at a peak at least half their JSON under the same answer's held whole before its first piece
+    (259 MB against 439 when written); an answer bigger than that memory is refused
     with 53200 and the node answers after. Queries take one of PONDRA_QUERIES' turns: with two turns
     and a second's queue, four slow queries at once answer two at once and refuse the rest with
     53300 (or answer after), and a query run inside a query (PIVOT asks the data) takes no turn of its
@@ -32083,13 +32137,13 @@ def answers_big():
         checks["…and the node answers after: SELECT 1 is 1"] = json.loads(raw_sql(A.port + 2, "SELECT 1 AS one")[3]) == [{"one": 1}]
     finally:
         node.kill()
-    # (the same answer rendered whole, as before pieces: its JSON held in memory at once)
+    # (the same answer held whole before its first piece: PONDRA_STREAM_MB past it, so its plan's rows are all collected)
     node = Node(lake, A.port + 2, memory_gb=0.25, env={"PONDRA_STREAM_MB": "100000"}).start()
     try:
         status, _, _, body = raw_sql(A.port + 2, "SELECT * FROM big")
         peak_whole = vm_hwm(node.p.pid)
         del body
-        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's rendered whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
+        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's held whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
     finally:
         node.kill()
 
@@ -32124,7 +32178,7 @@ def answers_big():
             outcome = f"{resp.status} ({resp.getheader('x-pondra-sqlstate')}), refused: {'the answer is bigger than this node' in text}"
         conn.close()
         peak_csv = vm_hwm(node.p.pid)
-        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer rendered whole ({peak_whole >> 20} MB)"] = (
+        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer held whole ({peak_whole >> 20} MB)"] = (
             resp.status == 200 and not pending and lines_read == streamed_rows and sums_ok and peak_csv < peak_whole)
     finally:
         node.kill()
