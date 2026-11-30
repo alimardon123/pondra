@@ -276,6 +276,8 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
             Some((0..n).map(|_| r.str()).collect::<Result<_>>()?)
         }
     };
+    // (every topic the client `knows`, by any privilege on its table: not `ddl::listed_for`'s, which lists what it may
+    // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table.)
     let tables: std::collections::BTreeSet<String> = app.lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| !crate::sys::hidden(t) && who.scope.knows(t)).collect();
     let topics: Vec<(String, bool)> = match asked {
         None => tables.into_iter().map(|t| (t, true)).collect(),
