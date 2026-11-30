@@ -43,8 +43,11 @@ Where DataFusion and Spark both have a name and answer differently, the plain na
 and Spark's is the name with `spark_` in front: `spark_abs`, `spark_array_contains`,
 `spark_array_repeat`, `spark_ascii`, `spark_atan2`, `spark_ceil`, `spark_concat`, `spark_concat_ws`,
 `spark_date_part`, `spark_date_trunc`, `spark_factorial`, `spark_floor`, `spark_length`, `spark_pow`,
-`spark_round`, `spark_substring` and `spark_trunc`. A query in Spark's grammar, `spark_sql('…')`,
-calls Spark's where it says the plain name:
+`spark_round`, `spark_substring` and `spark_trunc`. Spark's functions of a date's fields are there the same way, so
+Pondra's SQL keeps their names free: `spark_year`, `spark_quarter`, `spark_month`, `spark_day`, `spark_dayofmonth`,
+`spark_dayofyear`, `spark_weekofyear` (ISO's week), `spark_dayofweek` (Sunday is 1) and `spark_dayname` (`Wed`), of a
+date, a timestamp or text of one. A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
+name:
 
 ```sql
 SELECT floor(2.5) AS pondra, spark_floor(2.5) AS spark, s.* FROM spark_sql('SELECT floor(-2.5) AS f, substring("Spark SQL", -3) AS s') s;
