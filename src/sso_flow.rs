@@ -234,8 +234,10 @@ pub async fn redeem(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>
     match session.await {
         Ok(v) => Json(v).into_response(),
         Err(e) => {
-            crate::audit::refused_by(&app, "", "http", Some(peer.addr), Some(peer.client(&headers)), "sign in", &format!("a sign-in's code: {e:#}")).await;
-            (StatusCode::UNAUTHORIZED, crate::ext::said(&e)).into_response()
+            // (audited, then said after the pause every refusal has, as the browser's step is: 11-30 audit L7)
+            let attempt = crate::signin::Attempt { client: Some(peer.client(&headers)), ..crate::signin::Attempt::at(&app, "http", Some(peer.addr)) };
+            let refused = attempt.provider_refused(&format!("a sign-in's code: {e:#}"), crate::ext::said(&e)).await;
+            (StatusCode::UNAUTHORIZED, refused.words).into_response()
         }
     }
 }
