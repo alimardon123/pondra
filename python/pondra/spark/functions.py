@@ -809,6 +809,38 @@ def try_to_number(c, fmt):
                               "write TRY_CAST(s AS DECIMAL(38, 0)) for plain digits")
 
 
+def mask(col, upperChar=None, lowerChar=None, digitChar=None, otherChar=None):
+    """The string with each upper-case letter replaced by `upperChar` ('X'), each lower-case one by `lowerChar` ('x'), each
+    digit by `digitChar` ('n'), and each other character by `otherChar` (NULL, which keeps it), as the node's `spark_mask`.
+    PySpark passes all five (`mask(data, X, x, n, NULL)`); a string there is a column's name, as PySpark reads it."""
+    cs = [_col(col)] + [_lit(d) if v is None else _arg(v) for v, d in zip((upperChar, lowerChar, digitChar, otherChar), ("X", "x", "n", None))]
+    return Column(f"spark_mask({', '.join(c.sql for c in cs)})", f"mask({', '.join(c._name for c in cs)})")
+
+
+def _binary(name, col, fmt):
+    """`to_binary` and `try_to_binary`: the bytes of text read as `fmt` (hex where there is none), as the node's
+    `spark_<name>`. A string there is a column's name, as PySpark reads it."""
+    cs = [_col(col)] + ([] if fmt is None else [_arg(fmt)])
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
+def to_binary(col, format=None):  # noqa: A002 (PySpark's name)
+    """The bytes of text read as `format` ('hex' by default, 'utf-8' or 'base64'); an error where the text isn't that format."""
+    return _binary("to_binary", col, format)
+
+
+def try_to_binary(col, format=None):  # noqa: A002 (PySpark's name)
+    """As to_binary, but NULL where the text isn't that format."""
+    return _binary("try_to_binary", col, format)
+
+
+def try_element_at(col, extraction):
+    """The element of an array at a 1-based index (a negative one counts from the end), or the value of a map at a key; NULL
+    where there is none. A string there is a column's name, as PySpark reads it (`try_element_at(data, 'b')`)."""
+    x, e = _col(col), _arg(extraction)
+    return Column(f"spark_try_element_at({x.sql}, {e.sql})", f"try_element_at({x._name}, {e._name})")
+
+
 def current_catalog():
     raise NotImplementedError("current_catalog(): the lake has no catalog named as Spark's spark_catalog; current_database() is the lake's schema")
 
@@ -818,6 +850,13 @@ def string_agg(col, delimiter=None):
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"string_agg({x.sql}, {d.sql})", f"string_agg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
+
+
+def string_agg_distinct(col, delimiter=None):
+    """As string_agg, of the distinct values."""
+    x = _col(col)
+    d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
+    return Column(f"string_agg(DISTINCT {x.sql}, {d.sql})", f"string_agg(DISTINCT {x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 def levenshtein(left, right, threshold=None):
@@ -1194,6 +1233,15 @@ def listagg(col, delimiter=None):
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"string_agg({x.sql}, {d.sql})", f"listagg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
+
+
+def listagg_distinct(col, delimiter=None):
+    """As listagg, of the distinct values. Bytes are refused, as listagg refuses them."""
+    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
+        raise NotImplementedError("listagg_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    x = _col(col)
+    d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
+    return Column(f"string_agg(DISTINCT {x.sql}, {d.sql})", f"listagg(DISTINCT {x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 # Functions of the node whose answer is the UTC one: refused while the session's time zone is set to another.
