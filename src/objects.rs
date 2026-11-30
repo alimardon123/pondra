@@ -13,7 +13,7 @@
 use crate::ddl::Ddl;
 use crate::rights::Scope;
 use crate::text::{join, split, PUBLIC};
-use crate::store::{json, table_key, Lake, TableMeta};
+use crate::store::{json, table_key, About, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use futures::future::BoxFuture;
@@ -278,7 +278,7 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
 /// This lake and the lakes attached to it that `scope` may use, by name: one that signs in on
 /// its own is listed only for whoever runs the nodes (invariant 240), as its tables are read.
 pub(crate) async fn lakes(lake: &Lake, scope: &Scope) -> Vec<(String, Arc<Lake>)> {
-    let mut all = vec![(crate::ddl::lake_name(lake), lake.arc())];
+    let mut all = vec![(crate::naming::lake_name(lake), lake.arc())];
     let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
     for (name, l) in attached {
         if crate::users::across(&l, &name, scope).await.is_ok() {
@@ -292,7 +292,7 @@ pub(crate) async fn lakes(lake: &Lake, scope: &Scope) -> Vec<(String, Arc<Lake>)
 /// by a node of that lake: their statements are shown there.)
 fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (name, l) in lakes(lake, scope).await {
             for s in crate::ddl::schemas(&l).await? {
@@ -316,7 +316,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
                 facts.insert((name.clone(), k[2..].to_string()), (v.facts, v.authored));
             }
         }
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let all = crate::ddl::listed_for(lake, scope).await?;
         Ok(all.into_iter().map(|o| {
             let local = join(&o.schema, &o.name);
@@ -344,7 +344,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
 /// Sequences of this lake and those attached; an identity column's is its table's, not listed.
 fn sequences<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (name, l) in lakes(lake, scope).await {
             for (k, s) in l.cat.scan::<crate::seq::Sequence>("sq/", "sq0").await?.into_iter().filter(|(_, s)| s.owned.is_none()) {
@@ -359,7 +359,7 @@ fn sequences<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
 /// Indexes of this lake and those attached, each in its table's schema.
 fn indexes<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (name, l) in lakes(lake, scope).await {
             for (k, i) in l.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
@@ -379,7 +379,7 @@ fn indexes<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
 /// Types of this lake and those attached (`types.rs`: enums), each in its schema.
 fn types<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (name, l) in lakes(lake, scope).await {
             for (k, t) in l.cat.scan::<crate::types::Type>("ty/", "ty0").await? {
@@ -393,7 +393,7 @@ fn types<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Objec
 
 fn routines<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut out = vec![];
         for (name, l) in lakes(lake, scope).await {
             let all = crate::routines::listed(&l).await?;
@@ -410,7 +410,7 @@ fn routines<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Ob
 
 fn tasks<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut out = vec![];
         for (name, l) in lakes(lake, scope).await {
             for (k, t) in l.cat.scan::<crate::runs::Task>("j/", "j0").await? {
@@ -466,14 +466,14 @@ fn providers<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
         if !scope.sees(crate::rights::Object::Lake) {
             return Ok(vec![]); // (an admin's to list, as users are)
         }
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         Ok(crate::sso::all(lake).await?.iter().map(|(n, p)| Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
     })
 }
 
 fn users<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         if !scope.sees(crate::rights::Object::Lake) {
             return Ok(vec![]); // (an admin's to list: a user sees itself in pondra.users)
         }
@@ -487,7 +487,7 @@ fn users<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Objec
 
 fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (k, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await? {
             let made = branched(lake, &k[2..], &a.dir).await.unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..])));
@@ -525,7 +525,7 @@ async fn branched(lake: &Lake, name: &str, dir: &str) -> Option<String> {
     let lakes = lake.attached.read().unwrap().clone();
     let branch = lakes.iter().find(|(n, _)| n == name)?.1.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()??;
     let base = match branch.base == lake.url {
-        true => crate::ddl::lake_name(lake),
+        true => crate::naming::lake_name(lake),
         false => lakes.iter().find(|(_, l)| l.url == branch.base)?.0.clone(), // (a base not attached here can't be named)
     };
     let beside = crate::ddl::full(&crate::ddl::beside(&lake.url, name)).ok();
@@ -543,7 +543,7 @@ fn shares<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obje
         if !scope.sees(crate::rights::Object::Lake) {
             return Ok(vec![]); // (an admin's, as pondra.shares is)
         }
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (n, s) in crate::shares::shares(lake).await? {
             all.push(Object::new("share", &here, &n, Some(share_sql(lake, &n, &s).await?)));
@@ -557,7 +557,7 @@ fn recipients<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
         if !scope.sees(crate::rights::Object::Lake) {
             return Ok(vec![]);
         }
-        let here = crate::ddl::lake_name(lake);
+        let here = crate::naming::lake_name(lake);
         Ok(crate::shares::recipients(lake).await?.into_iter().map(|(n, _)| Object::new("recipient", &here, &n, None)).collect()) // (its token was shown once)
     })
 }
@@ -1150,7 +1150,7 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
         n
     };
     let wanted = kind(&word).context("SHOW CREATE TABLE | VIEW | MATERIALIZED VIEW | FUNCTION | PROCEDURE | TASK | SCHEMA | ROLE | DATABASE | SHARE name")?;
-    let here = crate::ddl::lake_name(lake);
+    let here = crate::naming::lake_name(lake);
     let parts: Vec<&str> = name.split('.').collect();
     if let ([n], "relation") = (&parts[..], wanted.family) {
         if let Some((_, made)) = crate::temp::made(n).filter(|(k, _)| *k == wanted.name || wanted.name == "table") {
@@ -1204,8 +1204,29 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
             };
             script.push(format!("COMMENT ON COLUMN {named}.{} IS {}", ident(column), literal(&text)));
         }
+        // (what its columns mean: a table's on its column records, a view's in its entry; `about.rs`)
+        let about: Vec<(String, About)> = match &meta {
+            Some(m) => {
+                let d = m.described();
+                d.live().filter_map(|(s, n, _)| Some((n.to_string(), d.col(s)?.about.as_deref()?.clone()))).collect()
+            }
+            None => lake.cat.get::<Value>(&crate::ddl::query_key(&o.local())).await?.and_then(|v| serde_json::from_value(v["about"].clone()).ok()).map(|m: BTreeMap<String, About>| m.into_iter().collect()).unwrap_or_default(),
+        };
+        for (column, about) in about {
+            script.push(format!("ALTER {word} {named} ALTER COLUMN {} SET ({})", ident(&column), about_sql(&about)));
+        }
     }
     Ok(Some(format!("SELECT {} AS definition", literal(&format!("{};", script.join(";\n"))))))
+}
+
+/// A column's *about* as `SET (…)`'s options, written back: `label = 'Net revenue', synonyms = ['sales', 'turnover']`.
+pub fn about_sql(about: &About) -> String {
+    let value = |v: &Value| match v {
+        Value::String(s) => literal(s),
+        Value::Array(a) => format!("[{}]", a.iter().map(|s| literal(s.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", ")),
+        v => literal(&v.to_string()),
+    };
+    about.iter().map(|(k, v)| format!("{k} = {}", value(v))).collect::<Vec<_>>().join(", ")
 }
 
 /// Does `sql` read `pondra.objects` or `pondra.parts`?
