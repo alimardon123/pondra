@@ -54,19 +54,22 @@ pub struct Over {
 }
 
 impl Over {
-    pub fn of(members: &dyn crate::members::Members) -> Over { Over { nodes: members.alike(), live: members.nodes().len() } }
+    pub fn of(members: &dyn crate::members::Members) -> Over {
+        let live = members.nodes(); // (one look: the members alike are some of these)
+        Over { live: live.len(), nodes: members.alike(live) }
+    }
 
     /// Here alone: a statement that isn't spread.
     pub fn here() -> Over { Over { nodes: vec![], live: 0 } }
 
-    /// Does it leave out a live member, for its release? Counted then (`pondra_spread_fewer_total{reason="release"}`), and
+    /// Does it leave out a live member, for its release (another one, or none on record)? Counted then (`pondra_spread_fewer_total{reason="release"}`), and
     /// said in the statement's trace: a rolling upgrade's big queries run on the members that make the same plans, not
     /// quietly on one node.
     fn fewer(&self, lake: &Lake) -> bool {
         let out = self.live.saturating_sub(self.nodes.len());
         if out > 0 {
             crate::metrics::add(&lake.node.metrics.fewer_release, 1);
-            crate::history::span(format!("{out} of {} live members left out: they run another release", self.live), "", crate::clock::Instant::now());
+            crate::history::span(format!("{out} of {} live members left out: they run another or an unknown release", self.live), "", crate::clock::Instant::now());
         }
         out > 0
     }

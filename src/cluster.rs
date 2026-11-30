@@ -425,18 +425,18 @@ impl Members for Cluster {
     /// Leader: the newest format every live follower knows (None: no followers).
     fn least_known(&self) -> Option<u32> { self.beats.lock().unwrap().values().filter(|(t, ..)| t.elapsed() < LEASE).map(|(_, _, f)| *f).min() }
 
-    /// The live members that say this node's release, so make its plans: the leader knows each one's from its beats, a
-    /// follower from the leader's answer (`crate::format::RELEASES_HEADER`). Under a leader that doesn't say them, every live member, as
-    /// before: plans that differ are still found when they come back (`spmd::run`).
-    fn alike(&self) -> Vec<String> {
+    /// Of the live members `live`, those that say this node's release, so make its plans: the leader knows each one's from
+    /// its beats, a follower from the leader's answer (`format::RELEASES_HEADER`). One with none on record is left out, as
+    /// one of another release is. Under a leader that doesn't say them, every live member, as before: plans that differ are
+    /// still found when they come back (`spmd::run`).
+    fn alike(&self, live: Vec<String>) -> Vec<String> {
         let releases = match self.is_leader() {
             true => Some(self.releases()),
             false => self.view_releases.lock().unwrap().clone(),
         };
-        let nodes = self.nodes();
         match releases {
-            Some(r) => nodes.into_iter().filter(|n| r.get(n).is_some_and(|v| *v == self.node.release)).collect(),
-            None => nodes,
+            Some(r) => live.into_iter().filter(|n| r.get(n).is_some_and(|v| *v == self.node.release)).collect(),
+            None => live,
         }
     }
 
