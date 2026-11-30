@@ -675,21 +675,27 @@ pub fn followed(app: crate::app::App, who: Option<Principal>, operator: bool, he
                 Some(Err(_)) => return,
             };
             now.send_replace(who.clone());
-            // (its end, on the core's clock, as `stale` reads it: a millisecond past, so `stale` sees it ended. An end
-            // already past, as an open node's anyone may keep, waits for the rights alone)
-            let at = crate::clock::wall_ms();
-            let ends = who.until.filter(|u| *u >= at).map(|u| std::time::Duration::from_millis(u - at + 1));
-            tokio::select! {
-                moved = moved.changed() => {
-                    if moved.is_err() {
-                        return; // (the catalog is gone: its node stops)
-                    }
-                }
-                _ = async { match ends { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => {}
+            if !moved_or_ended(&mut moved, &who).await {
+                return; // (the catalog is gone: its node stops)
             }
         }
     };
     (follow, current)
+}
+
+/// Until `who` may have to sign in again: a commit moves the lake's rights (`moved`, from `Catalog::rights_changed`, past
+/// what it last saw) or its credential ends (`Principal::until`). False once the catalog is gone (its node stops). What
+/// `follow_until` waits on between sign-ins, and Kafka's long-poll fetch, which answers then with what it has so its next
+/// request signs in again (`kafka::fetch`).
+pub async fn moved_or_ended(moved: &mut tokio::sync::watch::Receiver<u64>, who: &Principal) -> bool {
+    // (its end, on the core's clock, as `stale` reads it: a millisecond past, so `stale` sees it ended. An end already
+    // past, as an open node's anyone may keep, waits for the rights alone)
+    let at = crate::clock::wall_ms();
+    let ends = who.until.filter(|u| *u >= at).map(|u| std::time::Duration::from_millis(u - at + 1));
+    tokio::select! {
+        moved = moved.changed() => moved.is_ok(),
+        _ = async { match ends { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => true,
+    }
 }
 
 #[cfg(test)]

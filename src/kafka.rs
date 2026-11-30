@@ -1085,10 +1085,22 @@ impl FetchReq {
     }
 }
 
+/// One topic's fetch from `offset` on, waiting up to `wait`, as a client's Fetch v4 asks it (a test's, beside the node:
+/// `node::tests`).
+#[cfg(test)]
+pub(crate) async fn fetch_one(app: &App, who: &crate::auth::Principal, topic: &str, offset: u64, wait: Duration) -> Result<Vec<u8>> {
+    fetch(app, 4, FetchReq { max_wait: wait, max_bytes: 1 << 20, topics: vec![(topic.to_string(), vec![(0, offset, 1 << 20)])] }, who).await
+}
+
 /// Records from each asked offset on, one batch per log segment. With nothing new yet, it waits
-/// up to the client's max wait for the next commit.
+/// up to the client's max wait for the next commit, or until a commit moves the lake's rights or its credential ends
+/// (`rights::moved_or_ended`): answered then with what it has, nothing, its next request signs in again (`conn`), so
+/// rows written after a REVOKE never reach its long poll.
 async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal) -> Result<Vec<u8>> {
-    let mut hwm = app.lake.hwm.subscribe();
+    let (mut hwm, mut moved) = (app.lake.hwm.subscribe(), app.lake.cat.rights_changed());
+    if who.stale(&app.lake) {
+        moved.mark_changed(); // (moved since its request was let in: answered after this read, waiting for nothing)
+    }
     let deadline = tokio::time::Instant::now() + req.max_wait;
     let answers = loop {
         hwm.borrow_and_update();
@@ -1115,8 +1127,16 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
             }
             answers.push((name.clone(), out));
         }
-        if any || tokio::time::timeout_at(deadline, hwm.changed()).await.is_err() {
+        if any {
             break answers;
+        }
+        tokio::select! {
+            biased; // (the rights first: a revoke and a new row at once answer nothing)
+            _ = crate::rights::moved_or_ended(&mut moved, who) => break answers,
+            more = tokio::time::timeout_at(deadline, hwm.changed()) => if more.is_err() { break answers },
+        }
+        if moved.has_changed().unwrap_or(true) {
+            break answers; // (moved as the rows came: not read as it was let in)
         }
     };
     let mut w = vec![];

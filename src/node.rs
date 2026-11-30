@@ -938,6 +938,45 @@ mod tests {
         .await;
     }
 
+    /// A Kafka fetch's long poll ends with the commit that takes its reader's grant, with no time passing, and the rows
+    /// written after it never reach it (step 6 piece 4, the fetch onto `rights::moved_or_ended`); a commit that moves no
+    /// rights leaves it waiting, and one that writes its topic answers it.
+    #[tokio::test(start_paused = true)]
+    async fn a_kafka_fetch_ends_with_the_commit_that_takes_its_grant() {
+        use crate::auth::{Credential, Principal};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            for sql in ["CREATE TABLE t (a BIGINT)", "CREATE TABLE x (a BIGINT)", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON t TO ann"] {
+                run(sql).await.unwrap();
+            }
+            let ann = crate::signin::again(&app, &Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await.unwrap();
+            let end = || crate::log::ord(app.lake.visible() + 1, 0);
+            let wait = std::time::Duration::from_secs(30);
+            let fetch = |offset: u64| {
+                let (app, ann) = (app.clone(), ann.clone());
+                tokio::spawn(async move { crate::kafka::fetch_one(&app, &ann, "t", offset, wait).await.unwrap() })
+            };
+            // (a reply's last four bytes are its one partition's records' length: 0, none)
+            let none = |reply: &[u8]| reply.ends_with(&0i32.to_be_bytes());
+            let rows = fetch(end());
+            run("INSERT INTO t VALUES (1)").await.unwrap();
+            assert!(!none(&rows.await.unwrap()), "a row of its topic answers it");
+            let waiting = fetch(end());
+            run("INSERT INTO x VALUES (1)").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            assert!(!waiting.is_finished(), "commits that move no rights leave it waiting");
+            let t = crate::clock::now();
+            run("REVOKE SELECT ON t FROM ann").await.unwrap();
+            run("INSERT INTO t VALUES (2)").await.unwrap();
+            assert!(none(&waiting.await.unwrap()), "no row written after the revoke");
+            assert!(t.elapsed() < std::time::Duration::from_secs(1), "ended with the commit, not at its wait's end: {:?}", t.elapsed());
+            marks.abort();
+        })
+        .await;
+    }
+
     /// The write-set rule (designs/redesign/redesign.md §4, step 5 piece 10e): a statement reads and writes the catalog
     /// records of what it names, not of every table. Among 2,000 tables, each reads and writes fewer than 50. (Here, with
     /// the node: a test in `write` may not start one, a floor below.)
