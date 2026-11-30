@@ -77,7 +77,9 @@ async fn a_frozen_leader_is_fenced_and_rejoins_as_a_follower() {
 /// lease, 5 s), and the leader, member 0, is killed then. A live member stands in for member 0's part
 /// (`spmd::stand_in`), member 1 claims the next term (member 2 can't), and restarts to lead it: before it does, its
 /// requests answer (`drain::rejoin`). The query answers as on one node while member 1 waits to restart, which it does
-/// once it has. (Before, member 1's node was halted under the query, which answered an error: Google Cloud, 11-30.)
+/// once it has. (Before, member 1 restarted under the query. In the program a restart runs the binary again, which
+/// dropped the query: it answered an error on Google Cloud, 11-30. In the sim a halted node's request runs on, so what
+/// this checks is that the restart waited for it: with `PONDRA_REJOIN_DRAIN_SECS=0` member 1 isn't waiting.)
 #[tokio::test(start_paused = true)]
 async fn a_leaders_death_drops_no_query_a_member_is_running() {
     const FROZEN: Duration = Duration::from_secs(12);
