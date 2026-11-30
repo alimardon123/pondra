@@ -1,6 +1,7 @@
 //! Where a shuffle's pieces wait between its steps (redesign step 11, piece 11.3), named by job, exchange, sender,
 //! receiver and partition. A step puts what it made for each member (`Pieces::put`); each member's next step takes what
-//! every sender made for it (`take`); the job's end lets them go (`gone`). A bucket is kept until the job ends, not
+//! every sender made for it (`take`), each bucket read in as it comes and read by the step as it fills (`spill::Fill`,
+//! piece 11.4a); the job's end lets them go (`gone`). A bucket is kept until the job ends, not
 //! taken away, so a step that is tried again reads it again. Two ways, chosen by the coordinator for the whole job
 //! (`Shuffle::in_store`, from its node's `NodeState::pieces_in_store`):
 //! - `Members`, a node's: the member that made them keeps them (in memory, then on its disk: `spill.rs`), and the
@@ -14,8 +15,8 @@
 //!   coordinator that died left behind, and an index of each object's partitions, so a skew split's read of one
 //!   partition is one ranged read, not the whole object (`take`). The prefix starts with a dot, so whatever lists a
 //!   lake's own content skips it by the rule a lake's `.versions` meets (`sync::hidden`).
-use super::{read_framed, Job, Shuffle};
-use crate::spill::Spill;
+use super::{Job, Shuffle};
+use crate::spill::{Fill, Filler, Spill};
 use crate::store::{Lake, Store};
 use anyhow::{ensure, Context, Result};
 use futures::future::BoxFuture;
@@ -28,9 +29,10 @@ pub(super) trait Pieces: Send + Sync {
     /// Sender `sh.me`'s buckets of exchange `sh.step`, kept for its receivers: `made[to]`, one per partition.
     fn put<'a>(&'a self, job: &'a Job, sh: &'a Shuffle, made: Vec<Vec<Spill>>) -> BoxFuture<'a, Result<()>>;
 
-    /// What member `from` (a number in `sh.nodes`) made of exchange `k` for member `to`: every partition, or `part`
-    /// alone, read onto this node.
-    fn take<'a>(&'a self, job: &'a Job, sh: &'a Shuffle, from: usize, k: usize, to: usize, part: Option<usize>) -> BoxFuture<'a, Result<Vec<Spill>>>;
+    /// What member `from` (a number in `sh.nodes`) made of exchange `k` for member `to`: its `parts` partitions, or `part`
+    /// alone, each a bucket that fills as its pieces come in onto this node, read in on a task of the node's own
+    /// (`filled`). A sender with fewer partitions (an all-gather's one) leaves the rest empty.
+    fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>>;
 
     /// The coordinator's job `id` has ended, its last step in or given up on: nobody takes its pieces any more.
     fn gone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, ()>;
@@ -59,6 +61,68 @@ pub(super) fn one(bucket: Vec<Spill>, part: Option<usize>) -> Vec<Spill> {
     }
 }
 
+/// This node's own buckets, whole already, as `take` gives them: `part`'s one, or `parts` of them, the missing ones
+/// empty.
+fn whole(job: &Job, bucket: Vec<Spill>, part: Option<usize>, parts: usize) -> Vec<Fill> {
+    crate::metrics::add(&job.node.metrics.received, bucket.iter().map(|s| s.bytes()).sum());
+    let n = if part.is_some() { 1 } else { parts.max(bucket.len()) };
+    let mut out: Vec<Fill> = bucket.into_iter().map(Fill::whole).collect();
+    out.resize_with(n, || Fill::whole(Spill::default()));
+    out
+}
+
+/// The buckets of a take from `from` (a member's address, or its number): `parts` of them, or `part`'s one, filled on a
+/// task of this node's own from the frames `body` brings (what `reply` framed), each as its pieces come; `pick` is the
+/// one partition of those it brings to keep (a store's object holds them all; a member sends the one asked for). A
+/// take that fails fails every bucket it hadn't ended, and one nobody reads any more (its step ended, or was given
+/// up on) stops at its next piece. The pieces take names of their own on this node's disk (`named`).
+#[allow(clippy::too_many_arguments)]
+fn filled(job: &Job, sh: &Shuffle, k: usize, to: usize, from: &str, part: Option<usize>, parts: usize, pick: Option<usize>, body: impl std::future::Future<Output = Result<futures::stream::BoxStream<'static, Result<bytes::Bytes>>>> + Send + 'static) -> Result<Vec<Fill>> {
+    let (dir, name) = (crate::spill::dir(&sh.id, &job.node)?, named(sh, k, to, from, part));
+    let n = if part.is_some() { 1 } else { parts };
+    let (fillers, fills): (std::collections::VecDeque<Filler>, Vec<Fill>) = (0..n).map(|p| Filler::new(dir.clone(), format!("{name}-{p}"), &job.node.metrics)).unzip();
+    let _ = job.node.tasks.aside(crate::spawns::Node, async move {
+        let mut fillers = fillers;
+        let read = async {
+            let body = body.await?;
+            read_into(body, &mut fillers, pick).await
+        };
+        if let Err(e) = read.await {
+            fillers.into_iter().for_each(|f| f.fail(&e));
+        }
+    });
+    Ok(fills)
+}
+
+/// What `reply` framed for a shuffle, read from `body` into `into`, in order: every partition (the sender's may be
+/// fewer, and the rest end empty), or `only` the one, into its one bucket, the others' pieces read past. Each bucket is
+/// ended as its last piece is in, and taken off `into`; what is left on it when this fails, its caller fails.
+async fn read_into(body: futures::stream::BoxStream<'static, Result<bytes::Bytes>>, into: &mut std::collections::VecDeque<Filler>, only: Option<usize>) -> Result<()> {
+    let mut frames = crate::spill::Frames::new(body);
+    frames.next().await?.context("an empty reply")?; // (a shuffle's shape: none)
+    let sent = frames.count().await?;
+    ensure!(only.is_some() || sent <= into.len(), "a member sent {sent} partitions where this one has {}", into.len());
+    for p in 0..sent {
+        let (pieces, mine) = (frames.count().await?, only.is_none_or(|q| q == p));
+        for _ in 0..pieces {
+            let piece = frames.next().await?.context("the stream ended early")?;
+            if into.iter().all(Filler::unread) {
+                return Ok(()); // (nobody reads them any more)
+            }
+            if mine {
+                into.front_mut().context("more partitions than asked for")?.keep(&piece)?;
+            }
+        }
+        if mine {
+            into.pop_front().context("more partitions than asked for")?.end();
+        }
+    }
+    while let Some(empty) = into.pop_front() {
+        empty.end();
+    }
+    Ok(())
+}
+
 /// Kept by the members that made them, and taken from them over the dial.
 struct Members;
 
@@ -81,16 +145,17 @@ impl Pieces for Members {
     }
 
     // (another member's is streamed onto this node's disk piece by piece, never held whole in memory)
-    fn take<'a>(&'a self, job: &'a Job, sh: &'a Shuffle, from: usize, k: usize, to: usize, part: Option<usize>) -> BoxFuture<'a, Result<Vec<Spill>>> {
-        Box::pin(async move {
-            if from == sh.me {
-                return Ok(one(kept(job, k, to)?, part));
-            }
-            let (id, node) = (&sh.id, &sh.nodes[from]);
-            let only = part.map(|q| format!("&part={q}")).unwrap_or_default();
-            let res = crate::dial::call(&job.node, node, crate::dial::Call::get(format!("/cluster/shuffle?id={id}&exchange={k}&to={to}{only}"))).await?;
+    fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+        if from == sh.me {
+            return Ok(whole(job, one(kept(job, k, to)?, part), part, parts));
+        }
+        let (here, node) = (job.node.clone(), sh.nodes[from].clone());
+        let only = part.map(|q| format!("&part={q}")).unwrap_or_default();
+        let path = format!("/cluster/shuffle?id={}&exchange={k}&to={to}{only}", sh.id);
+        filled(job, sh, k, to, &node.clone(), part, parts, None, async move {
+            let res = crate::dial::call(&here, &node, crate::dial::Call::get(path)).await?;
             ensure!(res.ok(), "{node}: {}", res.text().await?);
-            Ok(read_framed(res.stream(), id, &named(sh, k, to, node, part), &job.node).await?.1)
+            Ok(res.stream())
         })
     }
 
@@ -151,13 +216,12 @@ impl Pieces for InStore {
         })
     }
 
-    fn take<'a>(&'a self, job: &'a Job, sh: &'a Shuffle, from: usize, k: usize, to: usize, part: Option<usize>) -> BoxFuture<'a, Result<Vec<Spill>>> {
-        Box::pin(async move {
-            let path = at(&sh.id, k, from, to);
-            let got = self.0.get(&path).await.with_context(|| format!("shuffle {}: member {from}'s step {k} for member {to}", sh.id))?;
-            let body = got.into_stream().map_err(anyhow::Error::from);
-            // (a partition alone: the object holds them all, and the others are let go with the job's folder)
-            Ok(one(read_framed(body, &sh.id, &named(sh, k, to, &from.to_string(), part), &job.node).await?.1, part))
+    // (a partition alone: the object holds them all, and the others' pieces are read past)
+    fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+        let (store, path, id) = (self.0.clone(), at(&sh.id, k, from, to), sh.id.clone());
+        filled(job, sh, k, to, &from.to_string(), part, parts, part, async move {
+            let got = store.get(&path).await.with_context(|| format!("shuffle {id}: member {from}'s step {k} for member {to}"))?;
+            Ok(got.into_stream().map_err(anyhow::Error::from).boxed())
         })
     }
 
@@ -172,5 +236,69 @@ impl Pieces for InStore {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    /// A take reads what `reply` framed into its buckets as it comes (piece 11.4a): a sender's fewer partitions leave the
+    /// rest empty, a partition asked for alone is read past the others', and a stream cut off fails every bucket not yet
+    /// whole, so the step reading it fails and is tried again, never answering short.
+    #[tokio::test]
+    async fn a_take_fills_its_buckets_from_the_frames_and_fails_what_a_cut_leaves() {
+        let node = crate::node_state::NodeState::unhosted();
+        let job = format!("take-{}", uuid::Uuid::new_v4().simple());
+        let dir = crate::spill::dir(&job, &node).unwrap();
+        let batch = |v: i64| RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![v])) as ArrayRef)]).unwrap();
+        let schema = batch(0).schema();
+        let bucket = |vs: &[i64]| {
+            let mut s = Spill::new(dir.clone(), format!("made-{}", uuid::Uuid::new_v4().simple()), &node.metrics);
+            vs.iter().for_each(|v| s.push(batch(*v)).unwrap());
+            s
+        };
+        let framed = |parts: Vec<Spill>| async move {
+            let frames: Vec<Vec<u8>> = super::super::reply("", parts, None).try_collect().await.unwrap();
+            frames.concat()
+        };
+        let body = |bytes: Vec<u8>| futures::stream::iter([Ok(bytes::Bytes::from(bytes))]).boxed();
+        let fillers = |n: usize| -> (std::collections::VecDeque<Filler>, Vec<Fill>) { (0..n).map(|p| Filler::new(dir.clone(), format!("got-{p}"), &node.metrics)).unzip() };
+        let (ctx, waits) = (Arc::new(datafusion::execution::TaskContext::default()), crate::spill::Waits::new(&node.metrics));
+        let rows = |fill: Fill| {
+            let read = crate::spill::streamed(vec![fill], schema.clone(), waits.clone()).execute(ctx.clone());
+            async move {
+                let got: Result<Vec<RecordBatch>, _> = read.try_collect().await;
+                got.map(|b| b.iter().map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0)).collect::<Vec<_>>())
+            }
+        };
+
+        // (two partitions sent where three are asked for: the third is empty)
+        let (mut into, fills) = fillers(3);
+        read_into(body(framed(vec![bucket(&[1, 2]), bucket(&[3])]).await), &mut into, None).await.unwrap();
+        assert!(into.is_empty(), "every bucket ended");
+        let mut got = vec![];
+        for f in fills {
+            got.push(rows(f).await.unwrap());
+        }
+        assert_eq!(got, [vec![1, 2], vec![3], vec![]]);
+
+        // (the second partition alone)
+        let (mut into, fills) = fillers(1);
+        read_into(body(framed(vec![bucket(&[1]), bucket(&[4, 5])]).await), &mut into, Some(1)).await.unwrap();
+        assert_eq!(rows(fills[0].clone()).await.unwrap(), [4, 5]);
+
+        // (cut off in the third partition's piece: the first two are whole, the third fails)
+        let whole = framed(vec![bucket(&[1]), bucket(&[2]), bucket(&[3])]).await;
+        let (mut into, fills) = fillers(3);
+        let cut = read_into(body(whole[..whole.len() - 40].to_vec()), &mut into, None).await.expect_err("a cut stream is an error");
+        assert_eq!(into.len(), 1, "the buckets the cut left, for its caller to fail: {cut:#}");
+        into.into_iter().for_each(|f| f.fail(&cut));
+        assert_eq!((rows(fills[0].clone()).await.unwrap(), rows(fills[1].clone()).await.unwrap()), (vec![1], vec![2]));
+        let e = rows(fills[2].clone()).await.expect_err("the cut bucket is an error, never a short one");
+        assert!(e.to_string().contains("cut short"), "{e}");
+        crate::spill::clear(&job, &node);
     }
 }

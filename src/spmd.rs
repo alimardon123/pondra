@@ -22,7 +22,7 @@
 use crate::manifest::Manifest;
 use crate::query::{session_for, table_ref, Pruned};
 use crate::node_state::NodeState;
-use crate::spill::Spill;
+use crate::spill::{Fill, Spill};
 use crate::store::*;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -1411,41 +1411,35 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
     Ok((format!("{}\n{}", job.shape, serde_json::to_string(&sent)?), vec![]))
 }
 
-/// `top` with the exchanges right below it replaced by what they brought this node: every node's
-/// buckets for it, read a piece at a time (they are on disk past 64 MB) — an `own` exchange's
-/// are this node's alone.
-async fn received(job: &Job, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+/// `top` with the exchanges right below it replaced by what they bring this node: every node's
+/// buckets for it, each read a piece at a time as it comes in (they are on disk past 64 MB), so the
+/// operators above start on the first piece — an `own` exchange's are this node's alone.
+async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let mut inputs = vec![];
     collect_inputs(top, &job.exchanges, &mut inputs);
-    let mut replaced = vec![];
+    let (mut replaced, waits) = (vec![], crate::spill::Waits::new(&job.node.metrics));
     for x in inputs {
         let k = job.exchanges.iter().position(|e| Arc::ptr_eq(&e.plan, &x)).context("an unknown exchange")?;
-        let own = job.exchanges[k].own;
-        let fetches = (0..sh.nodes.len()).filter(|i| !own || *i == sh.me).map(|i| job.pieces.take(job, sh, i, k, sh.me, None));
-        let waited = crate::clock::Instant::now();
-        let from = futures::future::try_join_all(fetches).await?;
-        crate::metrics::add(&job.node.metrics.wait_us, waited.elapsed().as_micros() as u64);
-        let mut parts: Vec<Vec<Spill>> = (0..x.output_partitioning().partition_count()).map(|q| from.iter().map(|f| f.get(q).cloned().unwrap_or_default()).collect()).collect();
+        let (own, n) = (job.exchanges[k].own, x.output_partitioning().partition_count());
+        let from: Vec<Vec<Fill>> = (0..sh.nodes.len()).filter(|i| !own || *i == sh.me).map(|i| job.pieces.take(job, sh, i, k, sh.me, None, n)).collect::<Result<_>>()?;
+        let mut parts: Vec<Vec<Fill>> = (0..n).map(|q| from.iter().map(|f| f[q].clone()).collect()).collect();
         // A hot partition shared out (`skew.rs`): on its split side, each node keeps the share it
         // hashed there itself; on the other, every node gets all of it — in its own partition of
         // the same number, beside its own keys (a join only ever pairs equal keys).
         for sp in sh.splits.iter().filter(|sp| sp.exchange == k || sp.with == k) {
             let q = sp.part;
-            let more: Vec<Spill> = match (sp.exchange == k, sp.node == sh.me) {
+            let more: Vec<Fill> = match (sp.exchange == k, sp.node == sh.me) {
                 (true, true) => {
                     parts[q] = from.get(sh.me).and_then(|f| f.get(q)).cloned().into_iter().collect(); // (only my share)
                     continue;
                 }
-                (true, false) => job.pieces.take(job, sh, sh.me, k, sp.node, Some(q)).await?,
+                (true, false) => job.pieces.take(job, sh, sh.me, k, sp.node, Some(q), n)?,
                 (false, true) => continue,
-                (false, false) => {
-                    let all = (0..sh.nodes.len()).map(|i| job.pieces.take(job, sh, i, k, sp.node, Some(q)));
-                    futures::future::try_join_all(all).await?.concat()
-                }
+                (false, false) => (0..sh.nodes.len()).map(|i| job.pieces.take(job, sh, i, k, sp.node, Some(q), n)).collect::<Result<Vec<_>>>()?.concat(),
             };
             parts[q].extend(more);
         }
-        replaced.push((x.clone(), Received::new(&x, parts, &job.node.metrics)?));
+        replaced.push((x.clone(), Received::new(&x, parts, &waits)));
     }
     let top = top.clone().transform_down(|p| match replaced.iter().find(|(x, _)| Arc::ptr_eq(x, &p)) {
         Some((_, input)) => Ok(Transformed::yes(input.clone())),
@@ -1546,13 +1540,10 @@ struct Received {
 
 impl Received {
     /// `parts[partition]`: what this node reads for each of the exchange's partitions, in order
-    /// (every node's bucket for it, in node order).
-    fn new(x: &Arc<dyn ExecutionPlan>, parts: Vec<Vec<Spill>>, metrics: &crate::metrics::Metrics) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = x.schema();
-        ensure!(parts.iter().flatten().filter_map(|s| s.schema()).all(|s| s.fields() == schema.fields()), "nodes planned the query differently: {schema:?} / {:?}", parts.iter().flatten().filter_map(|s| s.schema()).find(|s| s.fields() != schema.fields()));
-        crate::metrics::add(&metrics.received, parts.iter().flatten().map(|s| s.bytes()).sum());
-        let parts = parts.into_iter().map(|p| crate::spill::chain(p, schema.clone())).collect();
-        Ok(Arc::new(Received { props: x.properties().clone(), parts }))
+    /// (every node's bucket for it, in node order), each as it fills, its waits counted into `waits`.
+    fn new(x: &Arc<dyn ExecutionPlan>, parts: Vec<Vec<Fill>>, waits: &Arc<crate::spill::Waits>) -> Arc<dyn ExecutionPlan> {
+        let parts = parts.into_iter().map(|p| crate::spill::streamed(p, x.schema(), waits.clone())).collect();
+        Arc::new(Received { props: x.properties().clone(), parts })
     }
 }
 
