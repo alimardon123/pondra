@@ -19,6 +19,7 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         r.section_mut::<crate::engine::Functions>().add("spark", add);
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::pass());
+        r.section_mut::<crate::front::Trees>().add(crate::sparksql::tree_pass());
         r.section_mut::<crate::languages::Languages>().add(&crate::sparksql::LANGUAGE);
     },
 };

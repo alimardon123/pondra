@@ -260,8 +260,26 @@ pub struct Answer {
 /// One part of an answer.
 pub enum Part {
     Rows(RecordBatch),
+    /// Rows already written in a format, named by its entry (`FormatId`): a piece of an answer a door asked for in that
+    /// format, written on the queries' runtime as its plan makes it (`query::send_rest`). A door that asks for none
+    /// (Postgres) is never given one.
+    Encoded(FormatId, bytes::Bytes),
     End(Status),
 }
+
+/// A format entry's handle, which `Part::Encoded` names its bytes by: its place in the formats' list, as the registry's
+/// list will be when an extension adds formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatId(u16);
+
+/// The handle of the format `name`s (`format`).
+pub fn format_id(name: Option<&str>) -> FormatId {
+    let f = format(name);
+    FormatId(FORMATS.iter().position(|e| std::ptr::eq(e, f)).unwrap_or(0) as u16)
+}
+
+/// The format a handle names (JSON's for one this build doesn't have).
+pub fn format_of(id: FormatId) -> &'static Format { FORMATS.get(usize::from(id.0)).unwrap_or(&FORMATS[0]) }
 
 /// What an answer says once its rows are done: what a statement that isn't a query answers (`said`: a write's rows and
 /// job, a checkpoint's, a CALL's), which a door sends instead of rows (Postgres's command tag, HTTP's JSON).
@@ -285,19 +303,42 @@ impl Answer {
     /// What a statement that isn't a query answered: no rows, and `said`.
     pub fn done(said: Value) -> Answer { Whole::done(said).answer() }
 
-    /// The whole answer: its rows, and its status (the default when the stream ended with none).
+    /// The whole answer: its rows, and its status. One that stops before its `End` is an error, never a whole answer cut
+    /// short; one already written in a format has no rows to give.
     pub async fn whole(self) -> Result<Whole> {
         use futures::StreamExt;
-        let (mut rows, mut status, mut parts) = (vec![], Status::default(), self.parts);
+        let (mut rows, mut status, mut parts) = (vec![], None, self.parts);
         while let Some(part) = parts.next().await {
             match part? {
                 Part::Rows(b) => rows.push(b),
-                Part::End(s) => status = s,
+                Part::Encoded(..) => anyhow::bail!("an answer written in a format has no rows to take whole"),
+                Part::End(s) => status = Some(s),
             }
         }
+        let status = status.ok_or_else(stopped)?;
         Ok(Whole { schema: self.schema, rows, status })
     }
+
+    /// Its bytes, as a door that asked for a format writes them: each `Encoded` part as it comes, until its `End`. An
+    /// error, or a stream that stops before its `End`, ends them with an error, so a client never takes a cut answer for a
+    /// whole one.
+    pub fn encoded(self) -> futures::stream::BoxStream<'static, Result<bytes::Bytes>> {
+        use futures::StreamExt;
+        Box::pin(futures::stream::unfold(Some(self.parts), |parts| async move {
+            let mut parts = parts?;
+            match parts.next().await {
+                Some(Ok(Part::Encoded(_, b))) => Some((Ok(b), Some(parts))),
+                Some(Ok(Part::End(_))) => None,
+                Some(Ok(Part::Rows(_))) => Some((Err(anyhow::anyhow!("rows in an answer asked for in a format")), None)),
+                Some(Err(e)) => Some((Err(e), None)),
+                None => Some((Err(stopped()), None)),
+            }
+        }))
+    }
 }
+
+/// An answer that stopped before its end.
+fn stopped() -> anyhow::Error { anyhow::anyhow!("the answer stopped before its end") }
 
 impl Whole {
     /// `Answer::rows`, whole.
@@ -983,6 +1024,18 @@ mod tests {
         assert_eq!(done.status.said, Some(j!({"rows": 3})));
         let none = Answer::rows(vec![]).whole().await?;
         assert!(none.is_rows() && none.schema.fields().is_empty(), "no batches: rows, of an empty schema");
+        // (whole only with its End: one cut short, or that fails after rows, is an error, at every door)
+        let parts = |p: Vec<Result<Part>>| Answer { schema: sample(1).schema(), parts: Box::pin(futures::stream::iter(p)) };
+        let cut_short = parts(vec![Ok(Part::Rows(sample(2)))]).whole().await;
+        assert!(cut_short.is_err_and(|e| e.to_string().contains("stopped before its end")));
+        assert!(parts(vec![Ok(Part::Rows(sample(2))), Err(anyhow::anyhow!("22012"))]).whole().await.is_err());
+        let json = format_id(Some("json"));
+        assert_eq!((format_of(json).name, format_of(format_id(Some("csv"))).name, format_of(format_id(Some("nope"))).name), ("json", "csv", "json"));
+        let bytes = |p| futures::executor::block_on(futures::TryStreamExt::try_collect::<Vec<_>>(parts(p).encoded()));
+        let piece = || Ok(Part::Encoded(json, bytes::Bytes::from_static(b"[1]")));
+        assert_eq!(bytes(vec![piece(), piece(), Ok(Part::End(Status::default()))])?.concat(), b"[1][1]");
+        assert!(bytes(vec![piece()]).is_err(), "the door's bytes stop with an error, never as a whole answer");
+        assert!(parts(vec![piece(), Ok(Part::End(Status::default()))]).whole().await.is_err(), "encoded bytes are no rows");
         Ok(())
     }
 

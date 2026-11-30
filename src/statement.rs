@@ -310,6 +310,33 @@ pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope)
     Ok(plain.then_some((sent, one)))
 }
 
+/// What a statement's answer will be, found without running it (`describe`).
+pub enum Described {
+    /// A query: the columns of its rows, planned for the caller.
+    Rows(datafusion::arrow::datatypes::SchemaRef),
+    /// A write sent as a query (DB-API's `execute`): its answer is the count it wrote, once it has run.
+    Count,
+    /// Known only by running it: a CALL or DO, a write with RETURNING, several statements.
+    Runs,
+}
+
+/// What `sql`'s answer will be, without running it, as `scope` would be answered: Flight's GetFlightInfo asks it (and a
+/// prepared statement's Describe may). Phase 1 (the session's language), then for one plain statement the front and its
+/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited.
+pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
+    let read = as_pondra(sql)?;
+    if routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
+        return Ok(Described::Runs);
+    }
+    if crate::write::parse(&read).is_some() {
+        return Ok(Described::Count);
+    }
+    Ok(match plain_of(app, &read, scope).await? {
+        Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
+        None => Described::Runs,
+    })
+}
+
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
 /// statements: anything but a query, or a setting or variable of the session's own, and a query that moves a sequence
 /// (`nextval`, `setval`). A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
@@ -449,7 +476,7 @@ pub enum Rendered {
     /// (`query::hand_out`), so the pieces together are the answer's bytes. The first piece is written before the body
     /// starts, so a format that can't write the answer's columns (a list in CSV) is refused as `render` refuses it,
     /// with its message; a failure later cuts the body short. (The door sends it: `server::pieces`.)
-    Pieces(crate::query::Handed),
+    Pieces(crate::answer::Answer),
     Sent,
 }
 
@@ -476,7 +503,8 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     };
     let vars = crate::auth::lent_vars(&app.lake, crate::auth::Credential::of_headers(&headers).token()); // (Python code a run lent a connection to: the run's variables)
     let (hand, mut handed) = tokio::sync::oneshot::channel(); // (the door's end of an answer in pieces: `query::Pieces`)
-    let statement = crate::query::PIECES.scope(crate::query::Pieces::new(hand), sql_as(app, p, role, by, headers, body));
+    let pieces = crate::query::Pieces::new(hand);
+    let statement = crate::query::PIECES.scope(pieces.clone(), sql_as(app, p, role, by, headers, body));
     // (the answer's memory is counted here until its body is sent: `query::collect`, `answer`)
     let go = crate::query::HELD.scope(Default::default(), scoped(named, vars.clone(), crate::ext::scope(files, crate::pg_catalog::speaking(postgres, Box::pin(statement)))));
     // (`guard` gave this request its principal and its apply flag, outside this handler: a request whose answer is
@@ -494,14 +522,32 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
             // pieces and the statement's end, is polled on the queries' runtime while its client reads; the plan's
             // partition tasks stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
             // What it said before its first piece is in the header; what it says later, its procedures' run log has.
-            node.tasks.aside(crate::auth::caller(), crate::panics::work(&node, true, go));
+            // Its answer's End goes once the whole statement has ended (`Pieces::end`).
+            let rest = crate::panics::work(&node, true, go);
+            node.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await)).await });
             return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard: ear.take(), session };
         }
     };
     let heard = ear.take();
     match handed.try_recv() {
-        Ok(h) => Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }, // (handed over as the request ended: its rows still come in pieces)
+        Ok(h) => {
+            // (handed over as the request ended: its rows still come in pieces, then its End, which waits aside for room in
+            // the answer's two parts: its door reads none until this returns)
+            let how = ended(Ok(out));
+            node.tasks.aside(crate::auth::caller(), async move { pieces.end(how).await });
+            Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }
+        }
         Err(_) => Said { reply: out, heard, session },
+    }
+}
+
+/// How a statement whose answer was handed over ended, for its answer's `End` (`query::Pieces::end`): well, or with its
+/// error, or a panic's words.
+pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> Result<(), String> {
+    match out {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(panicked) => Err(panicked),
     }
 }
 
