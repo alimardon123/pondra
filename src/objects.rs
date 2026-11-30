@@ -856,6 +856,13 @@ static KIND_WORDS: LazyLock<String> = LazyLock::new(|| {
 pub(crate) fn comment_of(rest: &str) -> Result<(String, Option<String>)> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(rest)?;
     let name = crate::text::object(&p.parse_object_name(false)?);
+    Ok((name, said(p)?))
+}
+
+/// `IS 'text' | NULL` alone, where the name was read before (a database's, written with `-` as a lake's folder names it).
+pub(crate) fn comment_text(rest: &str) -> Result<Option<String>> { said(Parser::new(&GenericDialect {}).try_with_sql(rest)?) }
+
+fn said(mut p: Parser<'_>) -> Result<Option<String>> {
     p.expect_keyword_is(Keyword::IS)?;
     let text = match p.next_token().token {
         Token::Word(w) if w.keyword == Keyword::NULL => None,
@@ -865,7 +872,7 @@ pub(crate) fn comment_of(rest: &str) -> Result<(String, Option<String>)> {
     };
     let _ = p.consume_token(&Token::SemiColon);
     ensure!(p.peek_token().token == Token::EOF, "one name, then IS 'text' or IS NULL");
-    Ok((name, text.filter(|t| !t.is_empty())))
+    Ok(text.filter(|t| !t.is_empty()))
 }
 
 /// How `or_alter` changes a column's type: `ddl::apply`, as the statement's asker (`ddl::carry_out` hands it in).
@@ -908,7 +915,8 @@ async fn there(lake: &Lake, key: &str) -> Result<bool> {
         "schema" => name == PUBLIC || has(crate::ddl::schema_key(name)).await?,
         "secret" => has(format!("e/{name}")).await?,
         "user" => has(format!("u/{name}")).await?,
-        "database" => has(crate::ddl::attachment_key(name)).await? || has(format!("o/{name}")).await?,
+        // (this lake's own too: its COMMENT is what MCP's opening words end with, `own_comment`, A2)
+        "database" => name == crate::naming::lake_name(lake) || has(crate::ddl::attachment_key(name)).await? || has(format!("o/{name}")).await?,
         "share" => has(crate::shares::share_key(name)).await?,
         "recipient" => has(crate::shares::recipient_key(name)).await?,
         "identity provider" => has(crate::sso::key(name)).await?,
@@ -950,6 +958,12 @@ async fn comment(lake: &Lake, word: &str, name: &str, text: Option<String>, if_e
         None => lake.cat.commit(vec![], &[format!("cm/{key}")]).await?,
     };
     Ok(j!({word: name, "comment": text}))
+}
+
+/// What this lake's owners wrote of it (`COMMENT ON DATABASE name IS '…'`, its own name): a domain's words for whoever
+/// reads it, which MCP's `initialize` gives an agent after its fixed text (A2). None where none was written.
+pub async fn own_comment(lake: &Lake) -> Result<Option<String>> {
+    lake.cat.get::<String>(&format!("cm/database/{}", crate::naming::lake_name(lake))).await
 }
 
 /// A (stored) view's columns as its query names them now, or None for no such view, planned for `scope` (the statement's
@@ -1286,6 +1300,21 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `COMMENT ON DATABASE` takes this lake's own name, and `own_comment` reads what it says (MCP's opening words end
+    /// with it, A2); another name is no database here, and `IS NULL` takes it away.
+    #[tokio::test]
+    async fn a_lakes_own_name_takes_its_comment() -> Result<()> {
+        let lake = Lake::open(&format!("memory://own-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let (here, scope) = (crate::naming::lake_name(&lake), Scope::everything());
+        assert_eq!(own_comment(&lake).await?, None);
+        comment(&lake, "database", &here, Some("a shop".into()), false, &scope).await?;
+        assert_eq!(own_comment(&lake).await?.as_deref(), Some("a shop"));
+        assert!(comment(&lake, "database", "elsewhere", Some("x".into()), false, &scope).await.is_err(), "no database elsewhere");
+        comment(&lake, "database", &here, None, false, &scope).await?;
+        assert_eq!(own_comment(&lake).await?, None);
+        Ok(())
+    }
 
     /// (COMMENT ON's and CREATE OR ALTER's statements: `core_statements.rs`'s tests)
     #[test]

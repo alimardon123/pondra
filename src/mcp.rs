@@ -48,13 +48,16 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
                 let _ = at.with(&crate::temp::id(&who.name, &raw), false, |_| Ok(())); // (held from now: idle ends it, `reap`)
             }
             minted = Some(raw);
+            // (then what the lake's owners wrote of it, `COMMENT ON DATABASE`: the domain an agent is about to read, A2)
+            let mut instructions = INSTRUCTIONS.to_string();
+            if let Some(about) = crate::objects::own_comment(&app.lake).await.ok().flatten() {
+                instructions.push_str(&format!("\n\nAbout this database, from its owners: {about}"));
+            }
             json!({
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "pondra", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Pondra is a streaming lakehouse: tables that take appends, upserts and deletes and \
-                    are queryable within milliseconds, in SQL: PostgreSQL's, with DuckDB's forms and Pondra's own. \
-                    Start with list_tables."})
+                "instructions": instructions})
         }
         "ping" => json!({}),
         "tools/list" => {
@@ -118,6 +121,10 @@ fn gone(id: &Value) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001,
         "message": "Mcp-Session-Id: no such session (it ended, went idle, or was never made here): send initialize again"}}))).into_response()
 }
+
+/// What `initialize` tells every agent first (`instructions`), before the database's own comment.
+const INSTRUCTIONS: &str = "Pondra is a streaming lakehouse: tables that take appends, upserts and deletes and \
+    are queryable within milliseconds, in SQL: PostgreSQL's, with DuckDB's forms and Pondra's own. Start with list_tables.";
 
 fn tools() -> Value {
     let args = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});

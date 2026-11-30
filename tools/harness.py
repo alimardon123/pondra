@@ -2694,7 +2694,13 @@ def clients():
         req = urllib.request.Request(f"http://127.0.0.1:{A.port}/mcp", data=body, headers={"content-type": "application/json", "authorization": f"Bearer {token}"})
         return json.loads(urllib.request.urlopen(req).read())["result"]
     tool = lambda token, name, **args: (lambda r: (mcp_dicts(json.loads(r["content"][0]["text"])) if not r["isError"] else None))(mcp(token, "tools/call", {"name": name, "arguments": args}))
+    bare = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    # (the database's own COMMENT, its owners' words on the domain, ends what initialize tells an agent first: A2)
+    here = admin.sql("SELECT current_database() AS d").rows()[0]["d"]
+    admin.sql(f"COMMENT ON DATABASE {here} IS 'a shop: users and their events; score is points, not money'")
     init = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    checks["MCP's opening words end with the database's own COMMENT, none before it is written"] = "Start with list_tables." in bare["instructions"] \
+        and "About this database" not in bare["instructions"] and init["instructions"].endswith("About this database, from its owners: a shop: users and their events; score is points, not money")
     names = [t["name"] for t in mcp("r-tok", "tools/list")["tools"]]
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
@@ -25852,6 +25858,23 @@ def sparksql():
         and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["sequence"] == [[-2, -1, 0, 1, 2], [5, 4, 3, 2, 1]] and gn["array_insert"] == [["a", "d", "b", "c"]] \
         and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
+    # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
+    # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
+    lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
+    # lists don't take a lambda over a column, so the frame is built from rows)
+    got["lambdas"] = tried(lambda: {
+        "transform with index": [r[0] for r in lam.select(F.transform("a", lambda x, i: F.when(i % 2 == 0, x).otherwise(-x))).collect()],
+        "exists with NULL": [r[0] for r in lam.select(F.exists("n", lambda x: x > 5)).collect()],
+        "forall with NULL": [r[0] for r in lam.select(F.forall("n", lambda x: x > 0)).collect()],
+        "map_filter": [dict(r[0]) for r in lam.select(F.map_filter("m", lambda k, v: v > 5)).collect()],
+        "zip_with": [r[0] for r in lam.select(F.zip_with("a", "n", lambda x, y: x * y)).collect()],
+        "aggregate": tried(lambda: F.aggregate("a", F.lit(0), lambda acc, x: acc + x)),
+    })
+    gl = got["lambdas"]
+    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs; aggregate is refused by name"] = \
+        isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
+        and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
+        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

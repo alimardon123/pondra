@@ -374,7 +374,11 @@ fn comment(w: &mut Words) -> Result<Stmt> {
     for _ in kind.split(' ') {
         w.next();
     }
-    Ok(match crate::objects::comment_of(w.rest()) {
+    let read = match kind {
+        "database" => database(w).and_then(|name| Ok((name, crate::objects::comment_text(w.rest())?))),
+        _ => crate::objects::comment_of(w.rest()),
+    };
+    Ok(match read {
         Ok((name, text)) => Stmt::Ddl(vec![Ddl::Object(crate::objects::Op::Comment { kind: kind.to_string(), name, text, if_exists })]),
         Err(e) => Stmt::Invalid(format!("COMMENT ON {} name IS 'text' | NULL: {}", kind.to_uppercase(), crate::ext::said(&e))),
     })
@@ -536,6 +540,9 @@ mod tests {
         assert_eq!((ddl("COMMENT ON SHARE acme IS 'for Acme'")["kind"].clone(), ddl("comment on recipient acme_corp is null")["kind"].clone()), (j!("share"), j!("recipient")));
         assert_eq!(ddl("COMMENT IF EXISTS ON COLUMN t.\"Amount\" IS $$in euros$$")["name"], "t.Amount");
         assert_eq!(ddl("COMMENT ON TASK nightly IS ''")["text"], j!(null));
+        // (a database's name as a lake's folder gives it, `-` and all, as its other statements take it)
+        assert_eq!((ddl("COMMENT ON DATABASE pondra-ab12 IS 'a shop'")["name"].clone(), ddl("comment on database \"Shop\" is null")["name"].clone()), (j!("pondra-ab12"), j!("Shop")));
+        assert!(ddl("COMMENT ON DATABASE pondra-ab12 'a shop'")["error"].is_string());
         assert!(ddl("COMMENT ON TABLE t IS 42")["error"].is_string());
         assert_eq!(ddl("COMMENT ON SECRETS s IS 'x'")["error"], "COMMENT ON <kind> name IS 'text' | NULL: expected a kind of object (TABLE, COLUMN, VIEW, …) near secrets");
         assert_eq!(ddl("CREATE OR ALTER TABLE t (a BIGINT) CLUSTER BY (a)")["do"], "or_alter_table");
