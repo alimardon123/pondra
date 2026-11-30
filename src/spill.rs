@@ -357,6 +357,14 @@ impl Filler {
     /// The bucket is whole.
     pub fn end(self) { self.tx.send_modify(|f| f.end = Some(Ok(()))); }
 
+    /// The bucket is `bucket`, whole: one this node made (a streamed job's own, once its step has kept it).
+    pub fn adopt(self, bucket: Spill) {
+        self.tx.send_modify(|f| {
+            f.pieces.extend(bucket.parts());
+            f.end = Some(Ok(()));
+        });
+    }
+
     /// The bucket won't be whole: `e` is what its readers get, its SQLSTATE kept.
     pub fn fail(self, e: &anyhow::Error) { self.tx.send_modify(|f| f.end = Some(Err((crate::codes::of(e), format!("{e:#}"))))); }
 
