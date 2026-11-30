@@ -50,6 +50,11 @@ struct Published {
     /// the table's changes passes over).
     #[serde(default)]
     rows: (u64, u64),
+    /// The table's `made` when its log was last written. Another (one made in place of it: CREATE OR REPLACE) goes on
+    /// in the same log, as Delta's own replace keeps its history, but under a Delta table id of its own, so a reader
+    /// knows the versions before for another table's (`sharing::log_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made: Option<(u64, u64)>,
 }
 
 /// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
@@ -329,13 +334,15 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
     let adds: Vec<(String, &DataFile)> = want.iter().filter(|(p, _)| !was(p) || changed(p)).map(|(p, f)| (p.clone(), *f)).collect();
     adds.iter().try_for_each(|(_, f)| crate::file_formats::published(f))?; // (other engines read Parquet: a file kept from another format holds the commit back)
     let removes: Vec<String> = gone.keys().filter(|p| !want.contains_key(*p)).chain(want.keys().filter(|p| changed(p))).cloned().collect();
-    if state.version.is_some() && adds.is_empty() && removes.is_empty() && state.schema == schema {
+    let anew = state.version.is_some() && state.made.is_some() && state.made != meta.made; // (made in place of the one published)
+    if state.version.is_some() && adds.is_empty() && removes.is_empty() && state.schema == schema && !anew {
         return Ok(None);
     }
     let (mut version, ms) = (state.version.map_or(0, |v| v + 1), crate::log::now_ms());
-    if state.id.is_empty() {
+    if state.id.is_empty() || anew {
         state.id = uuid::Uuid::new_v4().to_string();
     }
+    state.made = meta.made;
     let vectors = state.vectors || !dvs.is_empty();
     let rows_now = (meta.rows_at, meta.purged());
     let change = state.version.is_none() || state.rows != rows_now;
@@ -345,7 +352,7 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
         if version == 0 || protocol(&state.schema, state.vectors) != protocol(&schema, vectors) {
             actions.push(protocol(&schema, vectors));
         }
-        if state.schema != schema || state.vectors != vectors {
+        if state.schema != schema || state.vectors != vectors || anew {
             actions.push(metadata(&state.id, table, &schema, ms, vectors));
         }
         actions.extend(removes.iter().map(|p| remove(p, ms, state.dvs.get(p), change)));

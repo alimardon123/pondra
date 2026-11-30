@@ -431,11 +431,12 @@ impl Members for Cluster {
     /// one of another release is. Under a leader that doesn't say them, every live member, as before: plans that differ are
     /// still found when they come back (`spmd::run`).
     fn alike(&self, live: Vec<String>) -> Vec<String> {
-        let releases = match self.is_leader() {
-            true => Some(self.releases()),
-            false => self.view_releases.lock().unwrap().clone(),
-        };
-        match releases {
+        if self.is_leader() {
+            let r = self.releases();
+            return live.into_iter().filter(|n| r.get(n).is_some_and(|v| *v == self.node.release)).collect();
+        }
+        // (filtered under the lock, the follower's map not cloned: it is the leader's answer, kept as it came)
+        match self.view_releases.lock().unwrap().as_ref() {
             Some(r) => live.into_iter().filter(|n| r.get(n).is_some_and(|v| *v == self.node.release)).collect(),
             None => live,
         }
@@ -610,10 +611,11 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
     lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, move || down.store(true, std::sync::atomic::Ordering::Relaxed), true));
 }
 
-/// A client (a connection pool) for calls between nodes, sending `token` (none: unsigned) and who calls (ADR-039).
-pub fn client(token: Option<String>) -> reqwest::Client {
+/// A client (a connection pool) for calls between nodes, sending `token` (none: unsigned), the `release` it says it runs, and who
+/// calls (ADR-039).
+pub fn client(token: Option<String>, release: &str) -> reqwest::Client {
     let mut headers: reqwest::header::HeaderMap = token.iter().filter_map(|t| format!("Bearer {t}").parse().ok()).map(|v| (reqwest::header::AUTHORIZATION, v)).collect();
-    headers.extend(crate::format::headers().into_iter().filter_map(|(k, v)| Some((reqwest::header::HeaderName::from_static(k), v.parse().ok()?)))); // (who calls: ADR-039)
+    headers.extend(crate::format::headers(release).into_iter().filter_map(|(k, v)| Some((reqwest::header::HeaderName::from_static(k), v.parse().ok()?)))); // (who calls: ADR-039)
     let client = |b: reqwest::ClientBuilder| crate::tls::client(b).default_headers(headers.clone()).build(); // (HTTPS between nodes: `tls.rs`)
     client(reqwest::Client::builder()).unwrap_or_else(|e| {
         // (a minimal container image with no CA certificates: nodes talk plain HTTP anyway)
@@ -624,7 +626,7 @@ pub fn client(token: Option<String>) -> reqwest::Client {
 
 /// The client node `node` calls its lake's other nodes with: its token (`NodeState::token`: this process's, else its lake's
 /// own key for its nodes, known once the lake is open: the client is made again then). Kept on the node (`Calls`).
-pub fn http(node: &crate::node_state::NodeState) -> reqwest::Client { held(&node.calls.client, node.token(), |t| for_nodes(node.net.as_ref(), t)) }
+pub fn http(node: &crate::node_state::NodeState) -> reqwest::Client { held(&node.calls.client, node.token(), |t| for_nodes(node.net.as_ref(), t, &node.release)) }
 
 /// The client `kept` holds if it was made with `token`, else one `make` makes with it now, kept.
 pub fn held(kept: &std::sync::Mutex<Option<(Option<String>, reqwest::Client)>>, token: Option<String>, make: impl FnOnce(Option<String>) -> reqwest::Client) -> reqwest::Client {
@@ -639,11 +641,11 @@ pub fn held(kept: &std::sync::Mutex<Option<(Option<String>, reqwest::Client)>>, 
 
 /// A client for the lake's nodes signed with `token`, made by `net` (`net::Net::nodes`), else as a native host makes one
 /// (`client`): the calls between nodes go through the form's `Net` (audit 11-09 L5).
-pub fn for_nodes(net: &dyn crate::net::Net, token: Option<String>) -> reqwest::Client { net.nodes(token.as_deref()).unwrap_or_else(|| client(token)) }
+pub fn for_nodes(net: &dyn crate::net::Net, token: Option<String>, release: &str) -> reqwest::Client { net.nodes(token.as_deref()).unwrap_or_else(|| client(token, release)) }
 
 /// A client with this process's own token (`node_state::process_token`) and no node's key, for a call no node makes: a store's
 /// door's (`served.rs`, whose link is made at its first request, before any lake's key is known).
-pub fn process_http() -> reqwest::Client { for_nodes(crate::net::process(), crate::node_state::process_token()) }
+pub fn process_http() -> reqwest::Client { for_nodes(crate::net::process(), crate::node_state::process_token(), crate::node_state::BUILD) } // (no node makes it: this build's release)
 
 /// The node's dial: HTTP between nodes, signed by the calling node's token (`http`).
 pub struct Http;
@@ -761,7 +763,7 @@ mod tests {
         let net = Own::default();
         let kept = Mutex::new(None);
         for token in ["the-lakes-key", "the-lakes-key", "an-admin-token"] {
-            super::held(&kept, Some(token.to_string()), |t| super::for_nodes(&net, t));
+            super::held(&kept, Some(token.to_string()), |t| super::for_nodes(&net, t, crate::node_state::BUILD));
         }
         assert_eq!(*net.0.lock().unwrap(), [Some("the-lakes-key".to_string()), Some("an-admin-token".to_string())]);
     }

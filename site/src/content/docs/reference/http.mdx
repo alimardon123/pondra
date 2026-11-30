@@ -94,7 +94,7 @@ another node takes over. A node that has just started answers queries `503` with
 | Method and path | Role | Meaning |
 |---|---|---|
 | `POST /sql` | read (write and admin for statements that change things) | run one or more statements; answer with the last one's rows or outcome |
-| `GET /sql/pages/{id}?from=&rows=` | read | more rows of an answer of more than 10,000 (`format=typed`'s `pages`), kept on the node a while: `410` once it isn't |
+| `GET /sql/pages/{id}?from=&rows=` | read | more rows of an answer of more than 10,000 (`format=typed`'s `pages`), kept on the node a while: `410` once it isn't. With `format=agent&from=` its `next`, the rest of a cut agent answer, a page in the budget at a time |
 
 The body is SQL text. To send parameters, send JSON with `Content-Type: application/json`:
 `{"sql": "…", "params": {"min": 5}}`. Parameters are `$name` in the SQL; a value is JSON, or
@@ -103,7 +103,7 @@ query) and `tables` are for clients that send frames and data along; the clients
 
 | Query parameter | Meaning |
 |---|---|
-| `format` | `json` (the default), `table` (a text table), `arrow` (an Arrow IPC stream, for pandas, Polars and DuckDB) or `typed` (below); `agent` is one JSON object sized for an AI agent (each column with its SQL type, the rows as arrays, `total`, `next` where the rows stop at the `agent_answer_bytes` budget, 32 KiB by default, and `"cut": n` when `MAX_ROWS n` holds the user, so `total` counts only the rows it may be sent); or a file of every row to download: `csv`, `tsv`, `ndjson` (JSON lines), `parquet` or `xlsx` (an Excel workbook: one sheet, the names in bold, at most 1,048,575 rows) |
+| `format` | `json` (the default), `table` (a text table), `arrow` (an Arrow IPC stream, for pandas, Polars and DuckDB) or `typed` (below); `agent` is one JSON object sized for an AI agent (each column with its SQL type, the rows as arrays, `total`, `next` where the rows stop at the `agent_answer_bytes` budget, 32 KiB by default, with `pages`, the id the whole answer is kept under for its next pages, and `"cut": n` when `MAX_ROWS n` holds the user, so `total` counts only the rows it may be sent); or a file of every row to download: `csv`, `tsv`, `ndjson` (JSON lines), `parquet` or `xlsx` (an Excel workbook: one sheet, the names in bold, at most 1,048,575 rows) |
 | `after` | wait until this node has seen this log segment (from an append's `seg`), for reading your own writes |
 | `spread` | `1` runs the query across the cluster even for small tables, `0` only here. Left out, the cluster decides ([clusters](/pondra/guides/clusters/)) |
 | `stale_ms` | accept a remembered answer up to this many milliseconds old |
