@@ -221,19 +221,34 @@ impl std::fmt::Display for Violation {
 impl std::error::Error for Violation {}
 
 /// Where in its statement's own text an error stood (E1, l6/e1-plan.md): its position in characters from the text's
-/// start, the first at 1, as Postgres's `P` field counts. An error carries it only where the spot is known in the text
-/// its caller sent (`parsed::located`), and each door says it once, beside the SQLSTATE (`x-pondra-position`), in no
-/// new words. It stands in the error's chain in place of the error it carries, which says the same words and whose
-/// causes follow it, so `{e}`, `{e:#}` and `words` read as they did; `of` and the rest that look for a typed error
-/// look through it (`links`).
+/// start, the first at 1, as Postgres's `P` field counts. A door says it only where the spot is known in the text its
+/// caller sent (`parsed::located`, `statement::spanned`; a script's statement's, `placed`), and says it once, beside
+/// the SQLSTATE (`x-pondra-position`), in no new words. It stands in the error's chain in place of the error it
+/// carries, which says the same words and whose causes follow it, so `{e}`, `{e:#}` and `words` read as they did; `of`
+/// and the rest that look for a typed error look through it (`links`).
 pub struct At {
     position: usize,
     error: anyhow::Error,
+    /// Not yet the caller's: `position` counts in a text of the node's own running (a script's statement, a procedure's
+    /// body), which this names (`id`). No door says it; whoever ran that text as part of a longer one counts it there
+    /// (`lifted`), and the door, in the text its caller sent (`placed`).
+    within: Option<u64>,
 }
 
 impl At {
     /// `error`, standing at `position` in its statement's text.
-    pub fn on(error: anyhow::Error, position: usize) -> anyhow::Error { anyhow::Error::new(At { position, error }) }
+    pub fn on(error: anyhow::Error, position: usize) -> anyhow::Error { anyhow::Error::new(At { position, error, within: None }) }
+
+    /// `error`, standing at `position` in `text`, which may not be its caller's (`At::within`).
+    pub fn within(error: anyhow::Error, text: &str, position: usize) -> anyhow::Error { anyhow::Error::new(At { position, error, within: Some(id(text)) }) }
+}
+
+/// A text as an `At` names it: no copy kept, and only compared on an error's way out.
+fn id(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 impl std::fmt::Display for At {
@@ -241,15 +256,60 @@ impl std::fmt::Display for At {
 }
 
 impl std::fmt::Debug for At {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("At").field("position", &self.position).field("error", &self.error).finish() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("At").field("position", &self.position).field("within", &self.within).field("error", &self.error).finish() }
 }
 
 impl std::error::Error for At {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.error.chain().nth(1) }
 }
 
-/// Where `e` stood in its statement's text (`At`): its position from 1, in characters; None where it isn't known.
-pub fn at(e: &anyhow::Error) -> Option<usize> { e.chain().find_map(|c| c.downcast_ref::<At>()).map(|a| a.position) }
+/// Where `e` stood in its statement's text (`At`): its position from 1, in characters; None where it isn't known, or
+/// known only in a text of the node's own (`At::within`).
+pub fn at(e: &anyhow::Error) -> Option<usize> { ats(e).into_iter().find(|a| a.within.is_none()).map(|a| a.position) }
+
+/// Whether `e` says where it stood in any text, its caller's or one of the node's own.
+pub fn spotted(e: &anyhow::Error) -> bool { !ats(e).is_empty() }
+
+/// `e`, a spot in `inner` that stands at byte `start` of `outer`, standing in `outer` too, which may not be its caller's
+/// either: a script's statement's, in the script's text. Else `e` as it is.
+pub fn lifted(e: anyhow::Error, inner: &str, outer: &str, start: usize) -> anyhow::Error {
+    match (outer.get(..start), outer.get(start..).is_some_and(|rest| rest.starts_with(inner)), in_text(&e, inner)) {
+        (Some(before), true, Some(position)) => {
+            let position = before.chars().count() + position;
+            At::within(e, outer, position)
+        }
+        _ => e,
+    }
+}
+
+/// `e`, a spot in `sent`, the text its caller sent, said there (`at`): no door says a spot until it is placed so. Else
+/// `e` as it is, and one placed already stays as it is.
+pub fn placed(e: anyhow::Error, sent: &str) -> anyhow::Error {
+    match (at(&e), in_text(&e, sent)) {
+        (None, Some(position)) => At::on(e, position),
+        _ => e,
+    }
+}
+
+/// Where `e` stood in `text`, when one of its spots counts there (`At::within`).
+fn in_text(e: &anyhow::Error, text: &str) -> Option<usize> {
+    let id = id(text);
+    ats(e).into_iter().find(|a| a.within == Some(id)).map(|a| a.position)
+}
+
+/// `e`'s spots, the outermost first: each `At` stands in the chain in place of the error it carries (`source`), so the
+/// ones under it are found in that error.
+fn ats(e: &anyhow::Error) -> Vec<&At> {
+    let mut out = vec![];
+    for c in e.chain() {
+        if let Some(a) = c.downcast_ref::<At>() {
+            out.push(a);
+            out.extend(ats(&a.error));
+            break;
+        }
+    }
+    out
+}
 
 /// `e`'s chain with an `At` read as the error it carries, so a typed error under one is still found.
 fn links(e: &anyhow::Error) -> Vec<&(dyn std::error::Error + 'static)> {
@@ -580,6 +640,26 @@ mod tests {
         assert_eq!(position("SELECT 'é' x y", Some((1, 14))), Some(14), "characters, not bytes");
         assert_eq!(position("SELECT (1  \n", None), Some(10), "the end: one past the last character that isn't a space");
         assert_eq!((position("SELECT 1", Some((2, 1))), position("SELECT 1", Some((1, 10))), position("SELECT 1", Some((1, 9)))), (None, None, Some(9)));
+    }
+
+    /// A spot in a text of the node's own is said by no door until whoever ran that text as part of the caller's counts
+    /// it there: a script's statement's, at the statement's place in the script, in characters. A spot in another text
+    /// (a procedure's body, under the statement that called it) is never counted in this one.
+    #[test]
+    fn a_spot_in_a_statement_of_a_script_is_counted_in_the_script() {
+        use super::{at, lifted, placed, spotted, At};
+        let (statement, script) = ("SELECT nope FROM t", "SELECT 'é';\nSELECT nope FROM t");
+        let start = script.find(statement).unwrap();
+        let e = || At::within(super::coded("42703", "no column nope").context("planning"), statement, 8);
+        assert_eq!((at(&e()), spotted(&e())), (None, true), "no door says a spot within the node's own text");
+        assert_eq!(at(&placed(e(), statement)), Some(8), "a statement sent alone is its caller's text");
+        let in_script = lifted(e(), statement, script, start);
+        assert_eq!((at(&in_script), super::of(&in_script)), (None, "42703"), "still within: the script may not be its caller's");
+        assert_eq!(at(&placed(in_script.context("statement 2"), script)), Some(12 + 8), "after `SELECT 'é';` and its newline, 12 characters");
+        assert_eq!(at(&placed(lifted(e(), statement, script, 0), script)), None, "the statement doesn't stand there");
+        assert_eq!(at(&placed(lifted(e(), "CALL p()", "SELECT 1; CALL p()", 10), "SELECT 1; CALL p()")), None, "a spot in another text (a body CALL ran) stays there");
+        assert_eq!(at(&placed(At::on(e(), 3), statement)), Some(3), "one placed already stays");
+        assert!(!spotted(&super::coded("42703", "no column nope")));
     }
 
     #[test]
