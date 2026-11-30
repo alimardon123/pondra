@@ -91,28 +91,117 @@ fn keyed(p: &Arc<dyn ExecutionPlan>) -> bool {
     }
 }
 
-/// The partitions to share out in a step: `sizes[exchange][from][to][part]`, the bytes each node
-/// hashed to each node's partition.
-pub fn splits(joins: &[Join], step: usize, sizes: &std::collections::HashMap<usize, Vec<Vec<Vec<u64>>>>) -> Vec<Split> {
-    let mut out = vec![];
+/// A shuffled join gone broadcast after all (redesign step 11, piece 11.7): what came out of the steps below says one
+/// side is small. Its `stays` side doesn't move: each node joins the rows it hashed itself, of every partition. Its
+/// `goes` side goes whole to every node.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Broadcast {
+    pub stays: usize,
+    pub goes: usize,
+}
+
+/// What a step's joins make of what the steps below them sent: those that go broadcast after all, and the hot
+/// partitions of the others, shared out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Adapt {
+    pub broadcasts: Vec<Broadcast>,
+    pub splits: Vec<Split>,
+    /// The merged build keys of the joins whose probe side this step runs, by the probe's exchange: their join filters
+    /// across nodes (`join_filters`, step 11.8; set by the run, which merged them, not by `adapt`).
+    pub filters: Vec<(usize, crate::join_filters::Sent)>,
+}
+
+/// A side under this in all may go whole to every node after all (`PONDRA_BROADCAST_MB`, 64; 0 never), as at plan time.
+pub fn broadcast_bytes() -> u64 { crate::env::value::<u64>("PONDRA_BROADCAST_MB") << 20 }
+
+/// What step `step`'s joins do with what the steps below them sent (`sizes[exchange][from][to][part]`, the bytes each
+/// node hashed to each node's partition). A join may go whole only while its pieces are with the members that made them
+/// (`on_members`): a side nobody takes across then never moves. In the store, every side is read from there anyway.
+pub fn adapt(joins: &[Join], step: usize, sizes: &std::collections::HashMap<usize, Vec<Vec<Vec<u64>>>>, on_members: bool) -> Adapt {
+    let mut out = Adapt::default();
     for j in joins.iter().filter(|j| j.step == step) {
         let (Some(l), Some(r)) = (sizes.get(&j.sides[0]), sizes.get(&j.sides[1])) else { continue };
-        // bytes arriving at (node, part), per side
-        let into = |s: &Vec<Vec<Vec<u64>>>, to: usize, part: usize| s.iter().map(|from| from.get(to).and_then(|t| t.get(part)).copied().unwrap_or(0)).sum::<u64>();
-        let (nodes, parts) = (l.first().map_or(0, |f| f.len()), l.first().and_then(|f| f.first()).map_or(0, |t| t.len()));
-        let cells: Vec<(usize, usize, u64, u64)> = (0..nodes).flat_map(|to| (0..parts).map(move |p| (to, p))).map(|(to, p)| (to, p, into(l, to, p), into(r, to, p))).collect();
-        let mean = cells.iter().map(|c| c.2 + c.3).sum::<u64>() / cells.len().max(1) as u64;
-        for (node, part, lb, rb) in cells {
-            if lb + rb <= skew_bytes().max(2 * mean) {
-                continue;
-            }
-            // Share out the bigger side where the join allows it; the other goes to every node.
-            let (big, small) = if lb >= rb { (j.sides[0], j.sides[1]) } else { (j.sides[1], j.sides[0]) };
-            let (exchange, with) = if j.split.contains(&big) { (big, small) } else { (small, big) };
-            if j.split.contains(&exchange) {
-                out.push(Split { exchange, with, node, part });
-            }
+        match broadcast(j, [l, r], if on_members { broadcast_bytes() } else { 0 }) {
+            Some(w) => out.broadcasts.push(w),
+            None => out.splits.extend(hot(j, l, r)),
         }
     }
     out
+}
+
+/// Whether join `j`, its sides having sent `sizes` (left, right), goes broadcast after all, a side under `cap` bytes in
+/// all allowed to go whole to every node. The small side goes where the join lets the other stay (`Join::split`), and
+/// when moving it whole moves at most half what the shuffle would: S × (n − 1) against (S + B) × (n − 1) / n, so
+/// B ≥ (2n − 1) × S. (Seam 2's per-link byte term would weigh in here: it is 0 today.)
+fn broadcast(j: &Join, sizes: [&Vec<Vec<Vec<u64>>>; 2], cap: u64) -> Option<Broadcast> {
+    let n = sizes[0].len() as u64;
+    let total = |s: &Vec<Vec<Vec<u64>>>| s.iter().flatten().flatten().sum::<u64>();
+    let (l, r) = (total(sizes[0]), total(sizes[1]));
+    let (stays, goes, big, small) = if l >= r { (j.sides[0], j.sides[1], l, r) } else { (j.sides[1], j.sides[0], r, l) };
+    (n >= 2 && small <= cap && big > 0 && big >= (2 * n - 1) * small && j.split.contains(&stays)).then_some(Broadcast { stays, goes })
+}
+
+/// The partitions of join `j` to share out, its sides having sent `l` and `r`.
+fn hot(j: &Join, l: &[Vec<Vec<u64>>], r: &[Vec<Vec<u64>>]) -> Vec<Split> {
+    let mut out = vec![];
+    // bytes arriving at (node, part), per side
+    let into = |s: &[Vec<Vec<u64>>], to: usize, part: usize| s.iter().map(|from| from.get(to).and_then(|t| t.get(part)).copied().unwrap_or(0)).sum::<u64>();
+    let (nodes, parts) = (l.first().map_or(0, |f| f.len()), l.first().and_then(|f| f.first()).map_or(0, |t| t.len()));
+    let cells: Vec<(usize, usize, u64, u64)> = (0..nodes).flat_map(|to| (0..parts).map(move |p| (to, p))).map(|(to, p)| (to, p, into(l, to, p), into(r, to, p))).collect();
+    let mean = cells.iter().map(|c| c.2 + c.3).sum::<u64>() / cells.len().max(1) as u64;
+    for (node, part, lb, rb) in cells {
+        if lb + rb <= skew_bytes().max(2 * mean) {
+            continue;
+        }
+        // Share out the bigger side where the join allows it; the other goes to every node.
+        let (big, small) = if lb >= rb { (j.sides[0], j.sides[1]) } else { (j.sides[1], j.sides[0]) };
+        let (exchange, with) = if j.split.contains(&big) { (big, small) } else { (small, big) };
+        if j.split.contains(&exchange) {
+            out.push(Split { exchange, with, node, part });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes per sender, receiver and partition: `n` members, two partitions each, `each` bytes in every cell.
+    fn sent(n: usize, each: u64) -> Vec<Vec<Vec<u64>>> {
+        vec![vec![vec![each; 2]; n]; n]
+    }
+
+    #[test]
+    fn a_join_goes_broadcast_after_all_when_one_side_came_out_small_and_the_other_may_stay() {
+        let inner = Join { sides: [0, 1], split: vec![0, 1], step: 2 };
+        let (big, small) = (sent(3, 1000), sent(3, 10));
+        // The small side goes, whichever side it is; the big one stays.
+        assert_eq!(broadcast(&inner, [&big, &small], 1 << 20), Some(Broadcast { stays: 0, goes: 1 }));
+        assert_eq!(broadcast(&inner, [&small, &big], 1 << 20), Some(Broadcast { stays: 1, goes: 0 }));
+        // Over the cap, or with the cap at 0 (never), it doesn't.
+        assert_eq!(broadcast(&inner, [&big, &small], 179), None, "the small side sent 180 bytes in all");
+        assert_eq!(broadcast(&inner, [&big, &small], 180), Some(Broadcast { stays: 0, goes: 1 }));
+        assert_eq!(broadcast(&inner, [&big, &small], 0), None);
+        // Only where moving it whole moves at most half what the shuffle would: B >= (2n - 1) x S.
+        assert_eq!(broadcast(&inner, [&sent(3, 50), &sent(3, 10)], 1 << 20), Some(Broadcast { stays: 0, goes: 1 }), "5 x the small side, n = 3");
+        assert_eq!(broadcast(&inner, [&sent(3, 49), &sent(3, 10)], 1 << 20), None);
+        // A left join keeps its left side: only that may stay, so a small left side can't go.
+        let left = Join { sides: [0, 1], split: vec![0], step: 2 };
+        assert_eq!(broadcast(&left, [&big, &small], 1 << 20), Some(Broadcast { stays: 0, goes: 1 }));
+        assert_eq!(broadcast(&left, [&small, &big], 1 << 20), None);
+        // One member: nothing to save.
+        assert_eq!(broadcast(&inner, [&sent(1, 1000), &sent(1, 10)], 1 << 20), None);
+        // Nothing on either side: nothing to save either.
+        assert_eq!(broadcast(&inner, [&sent(3, 0), &sent(3, 0)], 1 << 20), None);
+    }
+
+    #[test]
+    fn a_step_s_joins_go_whole_only_with_their_pieces_on_the_members() {
+        let joins = [Join { sides: [0, 1], split: vec![0, 1], step: 2 }];
+        let sizes = std::collections::HashMap::from([(0, sent(3, 1000)), (1, sent(3, 10))]);
+        assert_eq!(adapt(&joins, 2, &sizes, true).broadcasts, vec![Broadcast { stays: 0, goes: 1 }]);
+        assert_eq!(adapt(&joins, 2, &sizes, false), Adapt::default(), "in the store, every side is read from there anyway");
+        assert_eq!(adapt(&joins, 1, &sizes, true), Adapt::default(), "another step's join");
+    }
 }

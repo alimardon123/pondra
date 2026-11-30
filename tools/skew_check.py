@@ -13,7 +13,16 @@ without (a threshold nothing reaches). What this proves:
 - every answer equals one node's, both ways: an inner join, a LEFT JOIN keeping the fact rows, a
   semi join (IN) and an aggregation by the join key (whose partitions must not be shared out);
 - with sharing, hot partitions were shared out (`pondra_skew_splits_total`), and the busiest node
-  read much less than without (`pondra_shuffle_received_bytes_total`: busiest over average).
+  read much less than without (`pondra_shuffle_received_bytes_total`: busiest over average, over the queries above).
+
+A join whose build side is a few keys the planner can't see reports the bytes it shuffled: its probe side's rows are
+filtered by every member's build keys before they move (step 11.8). One after another, its probe step starts with them;
+at once (11.8b), they reach it while it runs, so only what it hasn't read or sent by then stays home.
+
+Then once more with `PONDRA_BROADCAST_MB=1` (redesign step 11, piece 11.7): a join the plan shuffles
+both sides of (the options never collect a side), but whose filtered side comes out a few
+thousand rows, goes broadcast after all (`pondra_shuffle_joins_broadcast_total`), its answer
+unchanged; both runs' times for it are in the report.
 """
 import argparse, itertools, json, os, sys, time
 
@@ -23,11 +32,20 @@ from harness import Node, call
 from shuffle_spill import metrics
 
 RUNS = itertools.count()
+PLANTED = "a small side planned big"
+FILTERED = "a few build keys"
 QUERIES = {
     "inner join": "SELECT count(*) AS n, sum(f.v * d.w) AS s FROM f JOIN d ON f.k = d.k",
     "LEFT JOIN": "SELECT count(*) AS n, count(d.w) AS m FROM f LEFT JOIN d ON f.k = d.k AND d.w < 50",
     "IN": "SELECT count(*) AS n FROM f WHERE k IN (SELECT k FROM d WHERE w % 2 = 0)",
     "grouped by the key": "SELECT f.k, count(*) AS n FROM f JOIN d ON f.k = d.k GROUP BY f.k ORDER BY n DESC, f.k LIMIT 5",
+    # (one side planned big, a slice of f, that comes out small: what step 11.7 sends whole after all; the last one)
+    # (by k, which no slicing by ranges serves, and not the hot key 0, so the shuffled run isn't slow for that; 1,500 keys
+    # over all of k's range, too many for a join filter's list, so f's rows aren't filtered small first, step 11.8)
+    PLANTED: "SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN (SELECT k FROM f WHERE (id * 7919) % 1000 < 30) g ON f.k = g.k WHERE f.k <> 0",
+    # (a build side of 40 keys the planner can't see, spread over all of them and not the hot key 0: its merged keys
+    # filter f's rows before they are shuffled, step 11.8)
+    FILTERED: "SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN (SELECT k FROM d WHERE (k * 7919) % 100000 BETWEEN 1 AND 40) g ON f.k = g.k",
 }
 
 
@@ -43,9 +61,9 @@ def caught_up(port, wait=90):
             time.sleep(0.5)
 
 
-def run(lake, skew_mb, first):
+def run(lake, skew_mb, first, broadcast_mb=0):
     scratch = os.path.join(harness.tempfile.gettempdir(), f"pondra-skew-{os.getpid()}")
-    env = lambda i: {"PONDRA_SKEW_MB": str(skew_mb), "PONDRA_BROADCAST_MB": "0", "PONDRA_CACHE_DIR": f"{scratch}/{i}",
+    env = lambda i: {"PONDRA_SKEW_MB": str(skew_mb), "PONDRA_BROADCAST_MB": str(broadcast_mb), "PONDRA_CACHE_DIR": f"{scratch}/{i}",
                      "PONDRA_SQL_OPTIONS": "datafusion.optimizer.hash_join_single_partition_threshold=0,datafusion.optimizer.hash_join_single_partition_threshold_rows=0"}
     nodes = [Node(lake, A.port + i, env=env(i), memory_gb=1.5, tier_secs=0).start() for i in range(A.nodes)]
     port = A.port
@@ -61,23 +79,27 @@ def run(lake, skew_mb, first):
         call(port, "POST", "/sql", b"INSERT INTO d VALUES (0, 1), (0, 2)")
         call(port, "POST", "/tier", timeout=3600)
     before = [caught_up(A.port + i) for i in range(A.nodes)]
-    out, secs = {}, {}
+    out, secs, moved = {}, {}, {}
+    received = lambda: sum(metrics(A.port + i).get("pondra_shuffle_received_bytes_total", 0) for i in range(A.nodes))
     for name, sql in QUERIES.items():
+        if name == PLANTED:  # (the last ones, their bytes apart: they have no hot key, so they would even out the busiest node's share)
+            hot = [metrics(A.port + i) for i in range(A.nodes)]
         once = lambda: (sql + f" -- {next(RUNS)}").encode()
         one = call(port, "POST", "/sql?spread=0", once(), timeout=3600)
-        began = time.time()
+        began, was = time.time(), received()
         many = call(port, "POST", "/sql?spread=1", once(), timeout=3600)
         secs[name] = round(time.time() - began, 2)
+        moved[name] = round((received() - was) / 1e6, 2)
         out[name] = one == many if "ORDER BY" in sql else sorted(map(json.dumps, one)) == sorted(map(json.dumps, many))
     after = [metrics(A.port + i) for i in range(A.nodes)]
     got = lambda m: [a.get(f"pondra_{m}", 0) - b.get(f"pondra_{m}", 0) for a, b in zip(after, before)]
-    read = got("shuffle_received_bytes_total")
+    read = [h.get("pondra_shuffle_received_bytes_total", 0) - b.get("pondra_shuffle_received_bytes_total", 0) for h, b in zip(hot, before)]
     # (a shuffle whose steps ran at once and was given up whole, run again one step after another: `spmd::at_once`)
     reruns = sum(v - before[0].get(k, 0) for k, v in after[0].items() if k.startswith("pondra_shuffle_reruns_total"))
     for n in nodes:
         n.kill()
     harness.subprocess.run(["rm", "-rf", scratch])
-    return {"same": out, "splits": sum(got("skew_splits_total")), "read_mb": [round(r / 1e6, 1) for r in read],
+    return {"same": out, "splits": sum(got("skew_splits_total")), "broadcast": sum(got("shuffle_joins_broadcast_total")), "filters": sum(got("shuffle_join_filters_total")), "moved_mb": moved, "read_mb": [round(r / 1e6, 1) for r in read],
             "busiest_over_average": round(max(read) * len(read) / max(sum(read), 1), 2), "reruns": reruns, "spread_secs": secs}
 
 
@@ -85,16 +107,24 @@ def main():
     lake = harness.new_lake()
     without = run(lake, 1 << 20, True)
     shared = run(lake, 1, False)
+    late = run(lake, 1 << 20, False, broadcast_mb=1)
     checks = {
         "every answer equals one node's, without sharing": all(without["same"].values()),
         "every answer equals one node's, with hot partitions shared out": all(shared["same"].values()),
         "hot partitions were shared out": shared["splits"] > 0 and without["splits"] == 0,
         "the busiest node read much less": shared["busiest_over_average"] < without["busiest_over_average"] - 0.3,
-        "no shuffle was given up and run again": without["reruns"] == 0 and shared["reruns"] == 0,
+        "no shuffle was given up and run again": without["reruns"] == 0 and shared["reruns"] == 0 and late["reruns"] == 0,
+        "every answer equals one node's, with joins gone broadcast after all": all(late["same"].values()),
+        "a join went broadcast after all only where a side under the cap may": late["broadcast"] > 0 and without["broadcast"] == 0 and shared["broadcast"] == 0,
     }
     # (steps all at once unless PONDRA_DEBUG_STEPPED=1 steps them: run both ways, the answers and shares are the same)
     stepped = os.environ.get("PONDRA_DEBUG_STEPPED") == "1"
-    result = {"rows": A.rows, "steps": "one after another" if stepped else "at once", "without": without, "shared_out": shared, "checks": checks, "ok": all(checks.values())}
+    checks["a join's probe side took every member's build keys as one filter"] = without["filters"] > 0
+    if stepped:  # (its probe step starts with them: at once they come while it runs, and how much they save is a race, 11.8b)
+        checks["a few build keys: the probe rows that match none stayed home"] = without["moved_mb"][FILTERED] < without["moved_mb"]["inner join"] / 10
+    result = {"rows": A.rows, "steps": "one after another" if stepped else "at once", "without": without, "shared_out": shared, "broadcast_after_all": late,
+              "planted_secs": {"shuffled": without["spread_secs"][PLANTED], "broadcast after all": late["spread_secs"][PLANTED]},
+              "few_build_keys": {"moved_mb": without["moved_mb"][FILTERED], "secs": without["spread_secs"][FILTERED], "filters": without["filters"]}, "checks": checks, "ok": all(checks.values())}
     print(json.dumps(result, indent=1))
     sys.exit(0 if result["ok"] else 1)
 

@@ -290,6 +290,8 @@ mod tests {
         assert_eq!(q("SELECT floor(d) AS f, CEIL(d) FROM t"), r#"SELECT spark_floor(d) AS f, spark_ceil(d) AS "CEIL(d)" FROM t"#);
         assert_eq!(q("SELECT year(d) AS y, dayofweek(d) AS w, DayName(d) AS n FROM t"), "SELECT spark_year(d) AS y, spark_dayofweek(d) AS w, spark_dayname(d) AS n FROM t"); // (Spark's date fields)
         assert_eq!(q("SELECT mask(a) AS m, try_element_at(a, 1) AS e FROM t"), "SELECT spark_mask(a) AS m, spark_try_element_at(a, 1) AS e FROM t"); // (Spark's functions of DataFusion-less names)
+        assert_eq!(q("SELECT element_at(a, 1) AS e FROM t"), "SELECT spark_element_at(a, 1) AS e FROM t"); // (DataFusion's element_at is a map's only)
+        assert_eq!(q("SELECT startswith(a, b) AS s, contains(a, b) AS c FROM t"), "SELECT spark_startswith(a, b) AS s, spark_contains(a, b) AS c FROM t"); // (and of bytes too)
         assert_eq!(q("SELECT try_add(a, b) AS s, try_divide(a, 0) AS d, try_avg(a) AS v FROM t"), "SELECT spark_try_add(a, b) AS s, spark_try_divide(a, 0) AS d, spark_try_avg(a) AS v FROM t"); // (and these: `TryArith`, `TryAvg`)
         assert_eq!(q("SELECT id, x FROM t LATERAL VIEW explode(xs) v AS x"), "SELECT id, x FROM (SELECT t.*, unnest(xs) AS x FROM t) AS t");
         assert_eq!(q("SELECT a.id, v.x FROM t a LATERAL VIEW OUTER explode(a.xs) v AS x"),

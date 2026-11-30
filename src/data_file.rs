@@ -68,6 +68,10 @@ pub struct DataFile {
     /// doesn't hold, from here (`lake_scan::adopted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<Lineage>,
+    /// The byte offsets its row groups start at, as another engine's catalog lists them (Iceberg's `split_offsets`): cut
+    /// points for its splits (`table_formats::splits`). Empty when none is known; our own tables never set it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_offsets: Vec<u64>,
     /// Rows deleted from it by position (ADR-029 §4), in Iceberg's position-delete files (paths in
     /// the lake) that name it: another engine's merge-on-read change, or Pondra's own changes
     /// (`tier::positions`). Reads skip them without decoding them (`lake_scan::lake_gone`).

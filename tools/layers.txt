@@ -180,6 +180,7 @@ seq engine
 serve engine
 set engine
 set_all engine
+join_filters engine
 skew engine
 spill engine
 node_metrics engine

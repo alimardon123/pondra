@@ -5321,7 +5321,17 @@ def flight():
     put_as_reader = lambda: rpc.stream_stream(svc + "DoPut", request_serializer=ident, response_deserializer=ident)(iter([ld(1, path_desc)]), metadata=auth)
     get_missing = lambda: rpc.unary_stream(svc + "DoGet", request_serializer=ident, response_deserializer=ident)(ld(1, json.dumps({"table": "no_such_table"}).encode()), metadata=auth)
     put_refusal, get_refusal = refusal(put_as_reader), refusal(get_missing)
+    # A JSON command's info is its ticket's answer (11-30 audit M5): a write is refused as the ticket refuses it (25006), and
+    # not written, even for a token that may write; a script is answered once, its info announcing what its ticket reads back.
+    rows_before_info = count()["n"]
+    info_of = lambda sql, token: lambda: [rpc.unary_unary(svc + "GetFlightInfo", request_serializer=ident, response_deserializer=ident)(bytes([8, 2]) + ld(2, json.dumps({"sql": sql}).encode()), metadata=(("authorization", f"Bearer {token}"),))]
+    insert_info = refusal(info_of("INSERT INTO ev VALUES ('info', 1, TIMESTAMP '2026-09-22 10:00:00')", "a"))
     rpc.close()
+    script_info = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT 1 AS a; SELECT 'x' AS b"})), opts("r"))
+    script_rows = client.do_get(script_info.endpoints[0].ticket, options=opts("r")).read_all()
+    checks["a JSON command's GetFlightInfo: an INSERT is refused 25006, as its ticket is, and not written; a script's info announces the columns its ticket reads back"] = \
+        insert_info is not None and insert_info[1] == "25006" and count()["n"] == rows_before_info \
+        and script_info.schema.equals(script_rows.schema) and script_rows.num_rows == 1 and not script_info.endpoints[0].ticket.ticket.startswith(b"{")
     checks["a refusal carries its SQLSTATE in x-pondra-sqlstate: a read token's DoPut is PermissionDenied (42501), a DoGet of no table NotFound (42P01)"] = \
         put_refusal == (grpc.StatusCode.PERMISSION_DENIED, "42501") and get_refusal == (grpc.StatusCode.NOT_FOUND, "42P01")
     node.kill(); follower.kill()
@@ -17107,9 +17117,9 @@ def begin():
     want = {"no table": "42P01", "no column": "42703", "syntax": "42601", "check": "23514", "divide": "22012"}
     checks["SQLSTATE over HTTP (x-pondra-sqlstate) and the Postgres port, as Postgres's"] = all(codes[k] == (v, v) for k, v in want.items())
     # Where a syntax error stood (E1): its position in the text as sent, from 1, as Postgres's P counts; a script's from
-    # its own start. A planning error's too, where the front left the text as sent (an unknown column), a script's
-    # statement's (one in a transaction too) counted from the script's start; none where the front rewrote it (FROM
-    # first), the error is at no spot of the text, or it stood in another text (a DO block's body).
+    # its own start. A planning error's too, where the front left the text as sent (an unknown column) or changed only
+    # its tree (FROM first with its SELECT), a script's statement's (one in a transaction too) counted from the script's
+    # start; none where the error is at no spot of the text, or it stood in another text (a DO block's body).
     def stood(stmt):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode())
@@ -17126,8 +17136,25 @@ def begin():
     stood_info = [places, py_at]
     checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
         "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": "8",
-        "FROM accounts SELECT nope": None, "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
-        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": None, "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
+        "FROM accounts SELECT nope": "22", "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
+        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": "32", "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
+    # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
+    # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
+    # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
+    def stood_in(stmt, session=None):
+        c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
+        c.request("POST", "/sql", stmt.encode(), {"x-pondra-session": session} if session else {})
+        r = c.getresponse(); r.read()
+        return r.getheader("x-pondra-position")
+    http(A.port, "CREATE OR REPLACE VIEW e1_accounts AS SELECT * FROM accounts")
+    pathed = f"harness-e1-{uuid.uuid4().hex[:8]}"
+    stood_in("SET search_path = public", pathed)
+    trees = {"view": stood_in("SELECT nope FROM e1_accounts"), "path": stood_in("SELECT nope FROM accounts", pathed),
+             "path script": stood_in("SELECT 1; SELECT nope FROM accounts", pathed), "path table": stood_in("SELECT 1 FROM nope_t", pathed),
+             "text pass": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
+    stood_info.append(trees)
+    checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
+        "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
@@ -25571,7 +25598,7 @@ def sparksql():
     lake = new_lake()
     node = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 12}").start()  # (its Postgres port: a session there reads Spark SQL too)
     db = _client(A.port)
-    from pondra.spark import SparkSession, functions as F
+    from pondra.spark import Row, SparkSession, functions as F
     spark = SparkSession(db)
     q = lambda s: sql(A.port, s)
     checks, info = {}, {}
@@ -25750,8 +25777,7 @@ def sparksql():
         return [None if v is None else bytes(v).hex() for v in row]
     masks = spark.createDataFrame([("AbCD123-@$#",), ("abcd-EFGH-8765-4321",)], "data string")
     bins = spark.createDataFrame([("414243", "abc", "malformed", "YWJj")], "hx string, u string, bad string, b64 string")
-    elems = spark.createDataFrame([(["a", "b", "c"], {"a": 1.0, "b": 2.0})], "data array<string>, m map<string,double>")
-    strs = spark.createDataFrame([("a",), ("b",), ("a",)], "strings string")
+    strs = spark.createDataFrame([("b",), ("a",), (None,), ("c",), ("b",)], "strings string")
     y, yy, d, star = F.lit("Y"), F.lit("y"), F.lit("d"), F.lit("*")
     got["mask, binary, element"] = tried(lambda: {
         "mask F": [list(r) for r in masks.select(F.mask("data"), F.mask("data", y), F.mask("data", y, yy), F.mask("data", y, yy, d),
@@ -25764,28 +25790,135 @@ def sparksql():
         "to_binary sql": [hexes(r) for r in spark.sql("SELECT to_binary('414243') AS a, to_binary('abc', 'utf-8') AS b, "
                                                       "try_to_binary('malformed', 'hex') AS c").collect()],
         "to_binary error": _raises_text(lambda: bins.select(F.to_binary("bad")).collect()),
-        "try_element_at F": [list(r) for r in elems.select(F.try_element_at("data", F.lit(1)), F.try_element_at("data", F.lit(-1)),
-                                                           F.try_element_at("data", F.lit(4)), F.try_element_at("m", F.lit("a")),
-                                                           F.try_element_at("m", F.lit("c"))).collect()],
-        "try_element_at names": elems.select(F.try_element_at("data", 1), F.try_element_at("m", F.lit("a"))).columns,
-        "try_element_at of a column": [list(r) for r in elems.withColumn("k", F.lit("b")).select(F.try_element_at("m", "k")).collect()],
+        "try_element_at sql": [list(r) for r in spark.sql("SELECT try_element_at(array('a', 'b', 'c'), 1) AS a, try_element_at(array('a', 'b', 'c'), -1) AS b, "
+                                                          "try_element_at(array('a', 'b', 'c'), 4) AS c, try_element_at(map('a', CAST(1.0 AS DOUBLE), 'b', CAST(2.0 AS DOUBLE)), 'a') AS d, "
+                                                          "try_element_at(map('a', CAST(1.0 AS DOUBLE)), 'c') AS e").collect()],
+        "affixes": [list(r) for r in bins.select(F.to_binary("hx").alias("e"), F.to_binary(F.lit("4243")).alias("f"))
+                    .select(F.startswith("e", "f"), F.endswith("e", "f"), F.endswith("f", "e"), F.contains("e", "f"), F.startswith(F.lit("Spark SQL"), F.lit("Spark"))).collect()],
         "names": masks.select(F.mask("data"), F.mask("data", y)).columns + bins.select(F.to_binary("hx"), F.try_to_binary("u", F.lit("utf-8"))).columns,
-        "string_agg_distinct": sorted(strs.agg(F.string_agg_distinct("strings", ", ")).collect()[0][0].split(", ")),
-        "string_agg_distinct name": strs.agg(F.string_agg_distinct("strings", ", ")).columns,
+        "distinct": [list(r) for r in strs.agg(F.string_agg_distinct("strings", ", "), F.listagg_distinct("strings")).collect()],
+        "distinct names": strs.agg(F.string_agg_distinct("strings", ", "), F.listagg_distinct("strings")).columns,
         "Pondra's SQL": _raises_text(lambda: q("SELECT mask('a') AS m")),
     })
     mk = got["mask, binary, element"]
-    checks["Spark's mask, to_binary, try_to_binary, try_element_at and string_agg_distinct, as F and spark.sql read them, are Spark's (the docstring examples, NULLs and malformed input too); Pondra's SQL has no plain mask"] = \
+    checks["Spark's mask, to_binary, try_to_binary, string_agg_distinct and listagg_distinct (F and spark.sql), try_element_at (spark.sql), and startswith, endswith and contains of bytes are Spark's (the docstring examples, NULLs and malformed input too); Pondra's SQL has no plain mask"] = \
         isinstance(mk, dict) and mk["mask F"] == [["XxXXnnn-@$#", "YxYYnnn-@$#", "YyYYnnn-@$#", "YyYYddd-@$#", "YyYYddd****"],
                                                   ["xxxx-XXXX-nnnn-nnnn", "xxxx-YYYY-nnnn-nnnn", "yyyy-YYYY-nnnn-nnnn", "yyyy-YYYY-dddd-dddd", "yyyy*YYYY*dddd*dddd"]] \
         and mk["mask sql"] == [["XxXXnnn-@$#", "YxYYnnn-@$#", "YyYYnnn-@$#", "YyYYddd-@$#", "YyYYddd****"]] \
         and mk["to_binary F"] == [["414243", "616263", None, None, "616263"]] and mk["to_binary sql"] == [["414243", "616263", None]] \
         and "malformed" in mk["to_binary error"] and "hex" in mk["to_binary error"] \
-        and mk["try_element_at F"] == [["a", "c", None, 1.0, None]] and mk["try_element_at names"] == ["try_element_at(data, 1)", "try_element_at(m, a)"] \
-        and mk["try_element_at of a column"] == [[2.0]] \
+        and mk["try_element_at sql"] == [["a", "c", None, 1.0, None]] and mk["affixes"] == [[False, True, False, True, True]] \
         and mk["names"] == ["mask(data, X, x, n, NULL)", "mask(data, Y, x, n, NULL)", "to_binary(hx)", "try_to_binary(u, utf-8)"] \
-        and mk["string_agg_distinct"] == ["a", "b"] and mk["string_agg_distinct name"] == ["string_agg(DISTINCT strings, , )"] \
+        and mk["distinct"] == [["a, b, c", "abc"]] and mk["distinct names"] == ["string_agg(DISTINCT strings, , )", "listagg(DISTINCT strings, NULL)"] \
         and "mask" in mk["Pondra's SQL"]
+    # (a dict in a row is a map, as PySpark makes it, and F.element_at and F.try_element_at read it: PySpark's docstring examples)
+    held = spark.createDataFrame([({"a": 1.0, "b": 2.0}, "a", ["a", "b", "c"])], ["data", "b", "xs"])
+    got["dict rows"] = tried(lambda: {
+        "types": held.dtypes,
+        "rows": [r.asDict() for r in held.collect()],
+        "element_at": [list(r) for r in held.select(F.element_at("data", F.lit("a")), F.element_at("data", "b"), F.element_at("data", F.lit("c")),
+                                                    F.element_at("xs", 1), F.element_at("xs", -1)).collect()],
+        "try_element_at": [list(r) for r in held.select(F.try_element_at("data", "b"), F.try_element_at("data", F.lit("c")), F.try_element_at("xs", F.lit(1)),
+                                                        F.try_element_at("xs", F.lit(-1)), F.try_element_at("xs", F.lit(4))).collect()],
+        "names": held.select(F.element_at("data", "b"), F.try_element_at("data", "b"), F.try_element_at("xs", F.lit(-1))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT element_at(array('a', 'b', 'c'), 2) AS e").collect()],
+        "a Row is a struct": spark.createDataFrame([(Row(x=1),)], ["r"]).dtypes,
+    })
+    dr = got["dict rows"]
+    checks["a dict in a row is a map, as PySpark makes it (a Row a struct), and F.element_at (a string a key) and F.try_element_at (a string a column) read it as PySpark's docstrings do"] = \
+        isinstance(dr, dict) and dr["types"][0][1].startswith("map<") and dr["types"][1] == ("b", "string") \
+        and dr["rows"] == [{"data": {"a": 1.0, "b": 2.0}, "b": "a", "xs": ["a", "b", "c"]}] \
+        and dr["element_at"] == [[1.0, 2.0, None, "a", "c"]] and dr["try_element_at"] == [[1.0, None, "a", "c", None]] \
+        and dr["names"] == ["element_at(data, b)", "try_element_at(data, b)", "try_element_at(xs, -1)"] and dr["spark.sql"] == [["b"]] \
+        and dr["a Row is a struct"][0][1].startswith("struct<")
+    # (explode, posexplode, sequence and array_insert as PySpark's docstrings: a NULL or empty array drops its row, the _outer keeps
+    # it; a map and inline are refused by name)
+    arrs = spark.sql("SELECT * FROM VALUES (1, make_array(1, 2, 3, NULL)), (2, make_array()), (3, NULL) AS t(i, a)")
+    got["generators"] = tried(lambda: {
+        "explode": [list(r) for r in arrs.select("i", F.explode("a")).collect()],
+        "posexplode alias": [list(r) for r in arrs.where("i = 1").select(F.posexplode("a").alias("p", "v")).collect()],
+        "explode_outer": [r[0] for r in arrs.select("i", F.explode_outer("a")).collect()],
+        "posexplode": arrs.select("*", F.posexplode("a")).columns,
+        "posexplode_outer": [r[0] for r in arrs.select("i", F.posexplode_outer("a")).collect()],
+        "sequence": [list(r[0]) for r in spark.createDataFrame([(-2, 2), (5, 1)], ["start", "stop"]).select(F.sequence("start", "stop")).collect()],
+        "array_insert": [list(r[0]) for r in spark.createDataFrame([(["a", "b", "c"],)], ["data"]).select(F.array_insert("data", 2, "d")).collect()],
+        "map": tried(lambda: spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()),
+        "inline": tried(lambda: arrs.select(F.inline("a")).collect()),
+    })
+    gn = got["generators"]
+    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop, array_insert places the value at a 1-based or negative position, as PySpark's docstrings; a map and inline are refused"] = \
+        isinstance(gn, dict) and gn["explode"] == [[1, 1], [1, 2], [1, 3], [1, None]] and gn["explode_outer"] == [1, 1, 1, 1, 2, 3] \
+        and gn["posexplode alias"] == [[0, 1], [1, 2], [2, 3], [3, None]] \
+        and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
+        and gn["sequence"] == [[-2, -1, 0, 1, 2], [5, 4, 3, 2, 1]] and gn["array_insert"] == [["a", "d", "b", "c"]] \
+        and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
+    # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
+    # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
+    lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
+    # lists don't take a lambda over a column, so the frame is built from rows)
+    got["lambdas"] = tried(lambda: {
+        "transform with index": [r[0] for r in lam.select(F.transform("a", lambda x, i: F.when(i % 2 == 0, x).otherwise(-x))).collect()],
+        "exists with NULL": [r[0] for r in lam.select(F.exists("n", lambda x: x > 5)).collect()],
+        "forall with NULL": [r[0] for r in lam.select(F.forall("n", lambda x: x > 0)).collect()],
+        "map_filter": [dict(r[0]) for r in lam.select(F.map_filter("m", lambda k, v: v > 5)).collect()],
+        "zip_with": [r[0] for r in lam.select(F.zip_with("a", "n", lambda x, y: x * y)).collect()],
+        "aggregate": tried(lambda: F.aggregate("a", F.lit(0), lambda acc, x: acc + x)),
+    })
+    gl = got["lambdas"]
+    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs; aggregate is refused by name"] = \
+        isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
+        and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
+        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
+    # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
+    # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
+    # built with F.struct as PySpark does (NULL empty, a comma quoted), from_csv reads it back by a DDL string; a to_csv of a column is refused)
+    mb = spark.createDataFrame([("1997-02-28 10:30:00", "1996-10-30", "2024-03-15", "2024-01-15", "2024-02-29", "2023-01-31")],
+                               ["d1", "d2", "e1", "e2", "f1", "f2"])
+    st = spark.createDataFrame([(1, 2, 3)], ["a", "b", "c"])
+    rt = spark.createDataFrame([(1, "x", None), (2, None, "z")], ["a", "b", "c"])
+    rq = spark.createDataFrame([(1, "x,y", 'q"t')], ["a", "b", "c"])
+    got["csv"] = tried(lambda: {
+        "months_between": [list(r) for r in mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", False),
+                                                      F.months_between("e1", "e2"), F.months_between("f1", "f2")).collect()],
+        "names": mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", roundOff=False)).columns,
+        "stack": [list(r) for r in st.select("a", F.stack(2, "a", "b", "c").alias("x", "y")).collect()],
+        "stack names": st.select("*", F.stack(2, "a", "b", "c")).columns,
+        "to_csv": [r[0] for r in rt.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "to_csv quoted": [r[0] for r in rq.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "from_csv round trip": [list(r[0]) for r in rt.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "from_csv quoted": [list(r[0]) for r in rq.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "to_csv of a column": tried(lambda: rt.select(F.to_csv("b")).collect()),
+    })
+    gc = got["csv"]
+    checks["months_between is whole months on the same day or the last day of the months, else the days and seconds over 31 days, rounded to 8 digits unless roundOff is False; stack spreads values over rows and .alias names its columns; to_csv and from_csv round trip as PySpark's docstrings (a quoted field's separators and quotes too), and to_csv of a column is refused by name"] = \
+        isinstance(gc, dict) and abs(gc["months_between"][0][0] - 3.94959677) < 1e-9 and abs(gc["months_between"][0][1] - 3.9495967741935) < 1e-9 \
+        and gc["months_between"][0][2] == 2.0 and gc["months_between"][0][3] == 13.0 \
+        and gc["names"] == ["months_between(d1, d2, true)", "months_between(d1, d2, false)"] \
+        and gc["stack"] == [[1, 1, 2], [1, 3, None]] and gc["stack names"] == ["a", "b", "c", "col0", "col1"] \
+        and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q""t"'] \
+        and gc["from_csv round trip"] == [[1, "x", None], [2, None, "z"]] and gc["from_csv quoted"] == [[1, "x,y", 'q"t']] \
+        and gc["to_csv of a column"].startswith("error: ") and "struct" in gc["to_csv of a column"]
+    # (from_json reads a nested struct, a blank text is NULL and an invalid one gives NULL fields; schema_of_json infers a literal's DDL,
+    # and reads an unquoted key with its option; json_tuple makes a column per field; a MAP schema is refused by name)
+    jt = spark.createDataFrame([("1", '{"f1": "value1", "f2": "value2"}'), ("2", '{"f1": "value12"}'), ("3", None)], ["key", "jstring"])
+    jv = spark.createDataFrame([(1, '{"a": 1, "n": {"b": "x", "c": [1, 2]}}'), (2, ""), (3, '{"a": 1')], ["k", "v"])
+    got["json"] = tried(lambda: {
+        "from_json": [str(r[0]) for r in jv.select(F.from_json("v", "a INT, n STRUCT<b: STRING, c: ARRAY<INT>>")).collect()],
+        "schema_of_json": [list(r) for r in spark.range(1).select(F.schema_of_json(F.lit('{"a": 0}')),
+                                                                 F.schema_of_json("{a: 1}", {"allowUnquotedFieldNames": "true"})).collect()],
+        "json_tuple": [list(r) for r in jt.select("key", F.json_tuple("jstring", "f1", "f2")).collect()],
+        "json_tuple names": jt.select("key", F.json_tuple("jstring", "f1", "f2")).columns,
+        "map": tried(lambda: jv.select(F.from_json("v", "a INT, m MAP<STRING, INT>")).collect()),
+        "nested as text": [r[0]["o"] for r in spark.createDataFrame([('{"o": { "k": "a b", "l": [1, 2] }}',)], ["v"]).select(F.from_json("v", "o STRING")).collect()],
+        "sorted": spark.range(1).select(F.schema_of_json('{"b": 1, "a": {"d": "2020-01-01", "c": 1.5}}')).first()[0],
+    })
+    gj = got["json"]
+    checks["from_json reads a nested struct, a blank text is NULL and an invalid one NULL fields; schema_of_json infers a literal's DDL (an unquoted key with its option); json_tuple makes c0, c1 with NULL where a field is missing; a MAP schema is refused by name; an object read as text is compact, as Spark writes it back, and an inferred struct's fields are sorted by name"] = \
+        isinstance(gj, dict) and gj["from_json"] == ["Row(a=1, n=Row(b='x', c=[1, 2]))", "None", "Row(a=None, n=None)"] \
+        and gj["schema_of_json"] == [["STRUCT<a: BIGINT>", "STRUCT<a: BIGINT>"]] \
+        and gj["json_tuple"] == [["1", "value1", "value2"], ["2", "value12", None], ["3", None, None]] and gj["json_tuple names"] == ["key", "c0", "c1"] \
+        and gj["map"].startswith("error: ") and "MAP" in gj["map"] \
+        and gj["nested as text"] == ['{"k":"a b","l":[1,2]}'] and gj["sorted"] == "STRUCT<a: STRUCT<c: DOUBLE, d: STRING>, b: BIGINT>"
     # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
     # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
     # none of the plain names)

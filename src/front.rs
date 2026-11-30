@@ -2,6 +2,7 @@
 //! FROM first, files by name, …), generic over what it asks of where it runs (`Host`). A node is a host
 //! (`host.rs`), and so is a browser page (`page.rs`). Each pass runs once a statement or once a name.
 
+use crate::codes::Places;
 use crate::ext_names::Attached;
 use crate::expander::{Kind, Routine};
 use crate::measures::Definition;
@@ -235,14 +236,15 @@ pub fn trees() -> &'static Trees {
 pub struct Expanded {
     pub text: String,
     pub tree: Option<crate::context::Parsed>,
-    /// Whether `text` is the front's input as it came: no text pass, host statement or tree pass changed it, so a place
-    /// in its plan (a DataFusion span, E1) is a place in the caller's text (`statement::ran`, `statement::spanned`).
-    pub sent: bool,
+    /// Where a place in its plan (a DataFusion span, E1) stands in the front's input (`codes::Places`): `Sent` where no
+    /// text pass, host statement or tree pass changed it; `Tree` where only tree passes did, on the input's own parse;
+    /// `Lost` where text changed before the parse (`statement::ran`, `statement::spanned`).
+    pub sent: Places,
 }
 
 impl Expanded {
     /// A statement's text as it is, with no tree of the front's.
-    pub fn of_text(text: String) -> Expanded { Expanded { text, tree: None, sent: false } }
+    pub fn of_text(text: String) -> Expanded { Expanded { text, tree: None, sent: Places::Lost } }
 }
 
 /// The front, as text: `expand_front`'s.
@@ -275,7 +277,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
             Some(apart) => Expanded::of_text(apart),
-            None => Expanded { text: sql.to_string(), tree: None, sent: sql == input }, // (the caller's own, unless a text pass or the host's statements changed it)
+            None => Expanded { text: sql.to_string(), tree: None, sent: Places::of(sql, input) }, // (the caller's own, unless a text pass or the host's statements changed it)
         })
     };
     let measure_views = Host::measure_views(host, sql).await?;
@@ -323,7 +325,14 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     }
     let text = crate::text::text_kept(stmts); // (kept as the printed text's parse: the engine plans from the tree, `parsed::keep`)
     let tree = crate::context::already(&text);
-    Ok(Expanded { text, tree, sent: false }) // (a tree pass may have put in another text's nodes: a view's, a macro's)
+    // (the input's parse, changed as a tree: its nodes keep their places in the input, and a node a pass put in from
+    // another text (a view's, a macro's) its own text's, which `codes::checked` tells apart; DuckDB's FROM first, read as
+    // `SELECT * FROM …`, counts its places in another text)
+    let sent = match facts.read_apart && crate::parsed::from_first(sql) {
+        false => Places::of(sql, input).and(Places::Tree),
+        true => Places::Lost,
+    };
+    Ok(Expanded { text, tree, sent })
 }
 
 #[cfg(test)]
@@ -339,7 +348,15 @@ mod tests {
         let lake = crate::store::Lake::open(&format!("memory://sent-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         let scope = crate::auth::Principal::node().scope;
         let (host, views) = (crate::host::Asking::of(&lake, &scope), HashMap::new());
-        for (sql, sent) in [("SELECT 1 AS a", true), ("FROM (VALUES (1)) AS v(a) SELECT a", false), ("SELECT * FROM spark_sql('SELECT 1 AS a') AS s", false)] {
+        // (FROM first with its SELECT, which the parse reads as written, and Spark's query put in, by tree passes: the
+        // caller's nodes keep their places, others' are checked by name; FROM first with none, read as `SELECT * FROM …`)
+        let cases = [
+            ("SELECT 1 AS a", Places::Sent),
+            ("FROM (VALUES (1)) AS v(a) SELECT a", Places::Tree),
+            ("FROM (VALUES (1)) AS v(a) WHERE a > 0", Places::Lost),
+            ("SELECT * FROM spark_sql('SELECT 1 AS a') AS s", Places::Tree),
+        ];
+        for (sql, sent) in cases {
             assert_eq!(crate::context::scope(expand_front(&host, sql, &views)).await?.sent, sent, "{sql}");
         }
         Ok(())
