@@ -31914,8 +31914,8 @@ def answers_big():
     the whole answer's: a node with PONDRA_STREAM_MB=0 (every answer in pieces) answers what the
     default node does, in JSON, CSV, TSV, NDJSON and Arrow (Arrow as tables). An answer counts in
     the node's query memory (`query::collect`): 3M rows of json over a 0.25 GB node come back whole,
-    at a peak at least half their JSON under the same answer's rendered whole (442 MB against 715
-    when written); an answer bigger than that memory is refused
+    at a peak at least half their JSON under the same answer's held whole before its first piece
+    (259 MB against 439 when written); an answer bigger than that memory is refused
     with 53200 and the node answers after. Queries take one of PONDRA_QUERIES' turns: with two turns
     and a second's queue, four slow queries at once answer two at once and refuse the rest with
     53300 (or answer after), and a query run inside a query (PIVOT asks the data) takes no turn of its
@@ -31995,13 +31995,13 @@ def answers_big():
         checks["…and the node answers after: SELECT 1 is 1"] = json.loads(raw_sql(A.port + 2, "SELECT 1 AS one")[3]) == [{"one": 1}]
     finally:
         node.kill()
-    # (the same answer rendered whole, as before pieces: its JSON held in memory at once)
+    # (the same answer held whole before its first piece: PONDRA_STREAM_MB past it, so its plan's rows are all collected)
     node = Node(lake, A.port + 2, memory_gb=0.25, env={"PONDRA_STREAM_MB": "100000"}).start()
     try:
         status, _, _, body = raw_sql(A.port + 2, "SELECT * FROM big")
         peak_whole = vm_hwm(node.p.pid)
         del body
-        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's rendered whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
+        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's held whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
     finally:
         node.kill()
 
@@ -32036,7 +32036,7 @@ def answers_big():
             outcome = f"{resp.status} ({resp.getheader('x-pondra-sqlstate')}), refused: {'the answer is bigger than this node' in text}"
         conn.close()
         peak_csv = vm_hwm(node.p.pid)
-        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer rendered whole ({peak_whole >> 20} MB)"] = (
+        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer held whole ({peak_whole >> 20} MB)"] = (
             resp.status == 200 and not pending and lines_read == streamed_rows and sums_ok and peak_csv < peak_whole)
     finally:
         node.kill()
