@@ -127,6 +127,20 @@ impl Listed {
         }
     }
 
+    /// Does the asker read its whole key (a table with none, too)? Only then may it be told the table's kind (upsert,
+    /// merge) and its merge rules: of a key read in part, they would say there is one (`key`). MCP's list_tables and
+    /// `/objects` tell them so.
+    pub fn keyed(&self) -> bool { self.meta.as_ref().is_some_and(|m| self.key().len() == m.key.len()) }
+
+    /// Its merge rules (`column → how`) of the columns the asker reads, when it reads the whole key (`keyed`); none
+    /// otherwise.
+    pub fn merge(&self) -> std::collections::BTreeMap<&String, &String> {
+        match (&self.meta, self.keyed()) {
+            (Some(m), true) => m.merge.iter().filter(|(c, _)| self.reads(c)).collect(),
+            _ => Default::default(),
+        }
+    }
+
     /// Its name as this lake's catalog names it: `s.t` (`t` in public), with another lake's name first (`l.s.t`).
     pub fn named(&self, here: &str) -> String {
         match self.lake == here {

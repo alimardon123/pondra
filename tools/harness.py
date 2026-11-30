@@ -24859,6 +24859,22 @@ def listings():
     keys = {who: ledger_key(who) for who in ("ann", "boss")}
     unseen["/objects"] = keys
     checks["GET /objects names no column of a table ann reads in part that ann may not read (ledger's key k); the superuser's names it"] = keys == {"ann": [], "boss": ["k"]}
+    # (11-30 audit L13: a table's kind and merge rules, from one `Listed::keyed` at both doors: of tally, whose key and n ann
+    # reads, kind merge and n's rule, not s's; of tally_part, whose key ann may not read, no kind and no rule)
+    for q in ["CREATE TABLE tally (k BIGINT PRIMARY KEY, n BIGINT, s BIGINT) WITH (merge = 'n:sum,s:max')", "GRANT SELECT (k, n) ON tally TO ann",
+              "CREATE TABLE tally_part (k BIGINT PRIMARY KEY, n BIGINT) WITH (merge = 'n:sum')", "GRANT SELECT (n) ON tally_part TO ann"]:
+        ask(boss, q)
+    def merged(auth):
+        got = ask(auth, b"", method="GET", path="/objects")
+        objects = {o["name"]: o for o in got["objects"]} if isinstance(got, dict) else {}
+        mcp = tables_of(auth)
+        return {t: {"MCP": (mcp[t]["kind"], mcp[t]["merge"]) if isinstance(mcp, dict) and t in mcp else str(mcp)[:200],
+                    "/objects": objects[t].get("merge") if t in objects else str(got)[:200]} for t in ("tally", "tally_part")}
+    rules = {who: merged(auth) for who, auth in (("ann", ann), ("boss", boss))}
+    unseen["L13"] = rules
+    checks["a table's kind and merge rules, at MCP's list_tables and GET /objects: of a key ann reads whole, the rules of the columns ann reads; of one read in part, none; the superuser's all (11-30 audit L13)"] = rules == {
+        "ann": {"tally": {"MCP": ("merge", {"n": "sum"}), "/objects": {"n": "sum"}}, "tally_part": {"MCP": (None, {}), "/objects": {}}},
+        "boss": {"tally": {"MCP": ("merge", {"n": "sum", "s": "max"}), "/objects": {"n": "sum", "s": "max"}}, "tally_part": {"MCP": ("merge", {"n": "sum"}), "/objects": {"n": "sum"}}}}
     # (a probe that reads no rows, `LIMIT 0` or `WHERE 1=0` as JDBC and Spark send, was planned with no scan, where the
     # columns are checked: it named every column of ledger and its type, k too, at every door, 11-09 audit M1)
     probes = {"LIMIT 0": "SELECT * FROM ledger LIMIT 0", "WHERE 1=0": "SELECT * FROM ledger WHERE 1=0", "a join on FALSE": "SELECT * FROM ledger a JOIN ledger b ON FALSE"}
