@@ -36,6 +36,8 @@ the body of `POST /sql`; the answer is JSON rows. Over the Postgres port, any Po
 
 Before you write a query, look at what is there, and read what the owners wrote about it:
 
+- What the owners wrote of the whole database (`COMMENT ON DATABASE`) ends MCP's opening words, after "About this
+  database". It names the domain and its terms: read it first.
 - `list_tables` (MCP), or `SHOW TABLES`, lists every table and view. A table's **kind** tells you how to read it:
   - **append**: every row ever written;
   - **upsert**: a primary key, and the newest row per key wins, so each key's current row is the one you see;

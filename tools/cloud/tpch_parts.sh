@@ -30,6 +30,11 @@ read -r first ip < "$hosts"
 . "$env"  # (LAKE, BUCKET: put into the scripts below, so the machines need no copy of it)
 : "${LAKE:?$env sets no LAKE}" "${BUCKET:?$env sets no BUCKET (gs://…: gcp.sh up writes both)}"
 data=$BUCKET/tpch-sf$sf
+# (the nodes listen on the network and answer only env.sh's PONDRA_ADMIN_TOKEN: /stats lists no members without it)
+auth_py= auth_curl=
+if [ -n "${PONDRA_ADMIN_TOKEN:-}" ]; then
+  auth_py="'Authorization': 'Bearer $PONDRA_ADMIN_TOKEN'"; auth_curl="-H 'Authorization: Bearer $PONDRA_ADMIN_TOKEN'"
+fi
 
 # What machine $1 (counting from 1) runs. Each is sent as one command: ssh -n, nothing on stdin.
 gen_script() {
@@ -75,7 +80,7 @@ EOF
 wait_script() {  # on machine 1: until all N nodes are in the cluster
   cat <<EOF
 for _ in \$(seq 1 120); do
-  if python3 -c "import json, urllib.request as u; s = json.load(u.urlopen('http://$ip:8080/stats', timeout=3)); raise SystemExit(len(s['nodes']) < $n)" 2>/dev/null; then exit 0; fi
+  if python3 -c "import json, urllib.request as u; s = json.load(u.urlopen(u.Request('http://$ip:8080/stats', headers={$auth_py}), timeout=3)); raise SystemExit(len(s.get('nodes', [])) < $n)" 2>/dev/null; then exit 0; fi
   sleep 5
 done
 echo "not all $n nodes joined" >&2; exit 1
@@ -85,7 +90,7 @@ EOF
 count_script() {
   cat <<EOF
 for t in region nation supplier customer part partsupp orders lineitem; do
-  echo "\$t \$(curl -s -X POST --data "SELECT count(*) AS n FROM \$t" http://$ip:8080/sql | sed 's/[^0-9]*\([0-9]*\).*/\1/')"
+  echo "\$t \$(curl -s $auth_curl -X POST --data "SELECT count(*) AS n FROM \$t" http://$ip:8080/sql | sed 's/[^0-9]*\([0-9]*\).*/\1/')"
 done
 EOF
 }

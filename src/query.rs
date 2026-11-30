@@ -1152,7 +1152,7 @@ pub fn sent() -> bool { SENT.try_with(|t| !t.is_empty()).unwrap_or(false) }
 
 tokio::task_local! {
     /// The memory of the last answer a request collected (`collect`), counted until the request's body
-    /// is sent: an answer sent in pieces (`statement::Rendered`) takes it over. Only the last one is kept:
+    /// is sent: an answer sent in pieces (`answer::Settled::Pieces`) takes it over. Only the last one is kept:
     /// an earlier statement's batches were dropped when that statement ended.
     pub static HELD: std::cell::RefCell<Option<MemoryReservation>>;
 }

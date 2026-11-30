@@ -294,6 +294,11 @@ AggregateExec: mode=FinalPartitioned, gby=[item@0 as item], aggr=[sum(orders.qty
       DataSourceExec: partitions=1, partition_sizes=[1], expected_rows=4
 ```
 
+On a cluster, `EXPLAIN ANALYZE` of a query that runs across the nodes runs it across them too. Its first row
+(`Plan with Metrics`) is what this node did with the others' results; then one row for each step on each member
+(`step 0, member 1`), with what each exchange brought it from each member (`rows_from_2`, `bytes_from_2`,
+`wait_from_2`: the time it waited for them).
+
 Every statement is kept in `pondra.history`, with its plan when it was slow: see [Observability](/pondra/guides/observability/).
 
 Queries also teach the planner. A query of 100 ms or more notes each filter on a table that kept far more or far fewer of its
