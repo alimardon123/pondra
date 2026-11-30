@@ -2367,6 +2367,22 @@ def serverless_guest(port):
     p = subprocess.run([BIN, "sql", "--dir", ":memory:", "CREATE TABLE m AS SELECT 7 AS a; SELECT a FROM m"], capture_output=True, text=True, cwd=there, timeout=120)
     checks["h --dir :memory: answers from a lake in memory and writes nothing where it ran"] = \
         p.returncode == 0 and shown(p.stdout, 7) and os.listdir(there) == []
+    # `--format`: a program's answer alone on stdout, in any format of POST /sql?format= (what the statement printed on stderr);
+    # the agent format's columns once and rows as arrays, a Parquet file's bytes as sent (read back), an unknown name refused
+    as_ = lambda f, q: subprocess.run([BIN, "sql", "--dir", ":memory:", "--format", f, q], capture_output=True, cwd=there, timeout=120)
+    agent = as_("agent", "PRINT 'hello'; SELECT value AS n FROM generate_series(1, 3) AS g(value) ORDER BY n")
+    said = json.loads(agent.stdout) if agent.returncode == 0 and agent.stdout.startswith(b"{") else {}
+    pq = as_("parquet", "SELECT value AS n FROM generate_series(1, 5) AS g(value)")
+    with open(os.path.join(there, "five.parquet"), "wb") as f:
+        f.write(pq.stdout)
+    back = subprocess.run([BIN, "sql", "--dir", ":memory:", "--format", "csv", "SELECT sum(n) AS s FROM 'five.parquet'"], capture_output=True, text=True, cwd=there, timeout=120)
+    wrong = as_("yaml", "SELECT 1")
+    checks["h pondra sql --format: the agent format alone on stdout (columns once, rows as arrays, what it printed on stderr); a Parquet answer's bytes read back; an unknown format refused, naming agent"] = \
+        said.get("columns") == [{"name": "n", "type": "BIGINT"}] and said.get("rows") == [[1], [2], [3]] and said.get("total") == 3 \
+        and b"hello" in agent.stderr and pq.returncode == 0 and pq.stdout.endswith(b"PAR1") and back.stdout.split() == ["s", "15"] \
+        and wrong.returncode != 0 and b"agent" in wrong.stderr or (agent.stdout[:300], agent.stderr[-300:], back.stdout[-200:], wrong.stderr[-300:])
+    for left in os.listdir(there):
+        os.remove(os.path.join(there, left))
     shutil.rmtree(there, ignore_errors=True)
     shutil.rmtree(folder, ignore_errors=True)
     return checks, times
