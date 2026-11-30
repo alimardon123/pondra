@@ -445,6 +445,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.element_at(col, at)`, `F.try_element_at(col, at)` | an array's element at a place counted from 1 (from the end below 0), or a map's value at a key; NULL where there is none. `element_at` takes a string as the key, `try_element_at` as a column's name, as PySpark does |
 | `F.explode(col)`, `F.explode_outer(col)` | one row per element, the element as `col`; a NULL or empty array drops its row (`explode_outer` keeps it, with NULL). A map is refused: write `map_keys` and `map_values` in `spark.sql` |
 | `F.posexplode(col)`, `F.posexplode_outer(col)` | as explode, with the 0-based position as `pos`. It is two columns, so it goes in a `select` as one of its arguments (`select("*", F.posexplode("a"))`), and `.alias("p", "v")` names both |
+| `F.stack(n, *cols)` | the values spread over `n` rows, each row holding the next ceil(len / n) of them as `col0`, `col1`, … (NULL past the last). Like posexplode it goes in a `select`, and `.alias(…)` names its columns |
 | `F.sequence(start, stop, step)` | the integers from `start` to `stop`, both included, by `step`; without one, by 1, or by -1 when `start` is above `stop` |
 | `F.array_insert(arr, pos, value)` | the value inserted at a 1-based `pos`; a negative `pos` counts from the end (-1 is after the last element); past the end it pads with NULLs |
 | `F.transform(col, f)`, `F.filter(col, f)` | each element through `f`, or the elements `f` is true for (a NULL answer drops one); `f` takes the element, or the element and its 0-based index. NULL for a NULL array |
@@ -457,6 +458,10 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.map_concat(m1, m2, …)` | the entries of the maps in one map. A key in two of them is an error, as Spark's default is; the `LAST_WIN` policy isn't here |
 | `F.aggregate`, `F.reduce` | refused by name: the node has no fold, so an accumulator can't run over the elements. Write the fold in `spark.sql` |
 | `F.to_unix_timestamp(col)` | the epoch seconds of a timestamp, or of text in `yyyy-MM-dd HH:mm:ss` (other text raises, as in Spark's ANSI mode), read in UTC (raises for a session zone other than UTC); a `format` is refused |
+| `F.months_between(d1, d2, roundOff=True)` | the months from `d2` to `d1`: whole when both fall on the same day of their months, or both on the last day; otherwise the whole months plus the days and seconds past over 31 days, rounded to 8 digits unless `roundOff` is `False`. Dates are read at midnight, text as an ISO timestamp |
+| `F.to_csv(struct, options)` | a struct's fields as one CSV line: NULL is empty, an empty text `""`, and a text with the separator or a quote quoted. The struct is built in the call with `F.struct(…)`; `sep` is the only option. A column's struct is refused by name |
+| `F.from_csv(col, schema, options)` | a line cut at the separator (`sep`, or `delimiter`) and read into a struct by a DDL schema (`"a INT, b STRING"`, with INT, BIGINT, DOUBLE, BOOLEAN, STRING), or `schema_of_csv` of a literal; a field that doesn't read as its type is NULL. `ignoreLeadingWhiteSpace` is the other option; a quoted field keeps its separators, and `""` in it is a quote |
+| `F.schema_of_csv(csv, options)` | the DDL of a literal line's fields, `STRUCT<_c0: INT, _c1: STRING>`, each typed from its text (quotes off). A date or timestamp text is refused: its inference isn't here |
 
 ```python
 o = spark.table("orders")
@@ -768,8 +773,7 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   or `spark.sql`), `pivot` (write a `CASE WHEN`), `readStream` (a materialized view),
   `DeltaTable.forPath` (a Pondra table goes by name). So do global temporary views, `Observation`,
   `Column.outer` (a correlated subquery), `udtf` and `spark.udtf`, `aggregate` and `reduce` (the node has no fold), `rand(seed)`
-  and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `months_between` and
-  `percentile_approx` (their answers differ), `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
+  and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `percentile_approx` (its answers differ), `to_csv` of a column (its fields aren't known until its frame is: build the struct with `F.struct`), `schema_of_csv` of a column, `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
   node's CSV reader drops a file's empty lines, which PySpark keeps as rows), `json_tuple` and `inline`/`inline_outer` (one column for each field), `regexp_extract_all` (the node has no all-matches regex),
   `select` of `struct.*` (a struct's fields as columns), `explode` of a map (two columns),

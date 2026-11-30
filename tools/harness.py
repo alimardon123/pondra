@@ -25881,6 +25881,35 @@ def sparksql():
         isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
         and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
         and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
+    # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
+    # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
+    # built with F.struct as PySpark does (NULL empty, a comma quoted), from_csv reads it back by a DDL string; a to_csv of a column is refused)
+    mb = spark.createDataFrame([("1997-02-28 10:30:00", "1996-10-30", "2024-03-15", "2024-01-15", "2024-02-29", "2023-01-31")],
+                               ["d1", "d2", "e1", "e2", "f1", "f2"])
+    st = spark.createDataFrame([(1, 2, 3)], ["a", "b", "c"])
+    rt = spark.createDataFrame([(1, "x", None), (2, None, "z")], ["a", "b", "c"])
+    rq = spark.createDataFrame([(1, "x,y", 'q"t')], ["a", "b", "c"])
+    got["csv"] = tried(lambda: {
+        "months_between": [list(r) for r in mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", False),
+                                                      F.months_between("e1", "e2"), F.months_between("f1", "f2")).collect()],
+        "names": mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", roundOff=False)).columns,
+        "stack": [list(r) for r in st.select("a", F.stack(2, "a", "b", "c").alias("x", "y")).collect()],
+        "stack names": st.select("*", F.stack(2, "a", "b", "c")).columns,
+        "to_csv": [r[0] for r in rt.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "to_csv quoted": [r[0] for r in rq.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "from_csv round trip": [list(r[0]) for r in rt.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "from_csv quoted": [list(r[0]) for r in rq.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "to_csv of a column": tried(lambda: rt.select(F.to_csv("b")).collect()),
+    })
+    gc = got["csv"]
+    checks["months_between is whole months on the same day or the last day of the months, else the days and seconds over 31 days, rounded to 8 digits unless roundOff is False; stack spreads values over rows and .alias names its columns; to_csv and from_csv round trip as PySpark's docstrings (a quoted field's separators and quotes too), and to_csv of a column is refused by name"] = \
+        isinstance(gc, dict) and abs(gc["months_between"][0][0] - 3.94959677) < 1e-9 and abs(gc["months_between"][0][1] - 3.9495967741935) < 1e-9 \
+        and gc["months_between"][0][2] == 2.0 and gc["months_between"][0][3] == 13.0 \
+        and gc["names"] == ["months_between(d1, d2, true)", "months_between(d1, d2, false)"] \
+        and gc["stack"] == [[1, 1, 2], [1, 3, None]] and gc["stack names"] == ["a", "b", "c", "col0", "col1"] \
+        and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q""t"'] \
+        and gc["from_csv round trip"] == [[1, "x", None], [2, None, "z"]] and gc["from_csv quoted"] == [[1, "x,y", 'q"t']] \
+        and gc["to_csv of a column"].startswith("error: ") and "struct" in gc["to_csv of a column"]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
