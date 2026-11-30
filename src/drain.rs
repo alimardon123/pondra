@@ -37,14 +37,56 @@ pub async fn drain(node: &NodeState) {
     tokio::time::sleep(crate::env::secs("PONDRA_DRAIN_GRACE_SECS")).await;
     let (start, most) = (tokio::time::Instant::now(), crate::env::secs("PONDRA_DRAIN_SECS"));
     *d.started.lock().unwrap_or_else(|e| e.into_inner()) = Some(start); // (the door's wait is what is left of `most`: `door_bound`)
-    while d.in_flight() > 0 && start.elapsed() < most {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let left = d.in_flight();
+    let left = settle(node, 0, most, |_| {}).await;
     if left > 0 {
-        eprintln!("stopping with {left} request{} still running after {:?} (PONDRA_DRAIN_SECS)", if left == 1 { "" } else { "s" }, most);
+        eprintln!("stopping with {left} {} still running after {:?} (PONDRA_DRAIN_SECS)", requests(left), most);
     }
 }
+
+/// The most a restart to rejoin the cluster waits for its requests (`rejoin`): `PONDRA_REJOIN_DRAIN_SECS` (10), never past
+/// 15 s, well under the lease (30 s), so a node that claimed the next term leads, and says so in its alive mark, before
+/// anyone could take the term from it.
+const REJOIN_AT_MOST: Duration = Duration::from_secs(15);
+
+/// Before a node restarts to rejoin its cluster (`Lifecycle::restart`: it follows a newer term, leads the one it claimed,
+/// or was fenced), its requests in flight answer first, as before a stop (rules 2 and 3): new ones are turned away with an
+/// answer a client retries elsewhere, the cluster's own calls still taken (another member's shuffle reading this one's
+/// pieces), for at most `PONDRA_REJOIN_DRAIN_SECS` (0: none, as a restart was before). A leader's death cost every member
+/// the queries it was running, reads too, though nothing they needed was gone (11.11, Google Cloud, 11-30). `own` are the
+/// requests the restart was asked from (`panics::own`), which can't answer before it. A restart doesn't wait for a load
+/// balancer to notice (rule 1's grace): the node comes back at once.
+pub async fn rejoin(node: &NodeState, own: usize) {
+    let bound = crate::env::secs("PONDRA_REJOIN_DRAIN_SECS").min(REJOIN_AT_MOST);
+    if bound.is_zero() {
+        return;
+    }
+    node.drain.begin();
+    let say = |left: usize| eprintln!("restarting to rejoin the cluster once {left} {} answer (at most {} s)", requests(left), bound.as_secs_f64());
+    let left = settle(node, own, bound, say).await;
+    if left > 0 {
+        eprintln!("restarting with {left} {} still running after {} s (PONDRA_REJOIN_DRAIN_SECS)", requests(left), bound.as_secs_f64());
+    }
+}
+
+/// Waits until no more than `own` requests are in flight on `node`, or `bound` has passed, and gives how many others are
+/// left. Once a second has passed with some still running, `waiting` is told how many, once.
+async fn settle(node: &NodeState, own: usize, bound: Duration, waiting: impl Fn(usize)) -> usize {
+    let start = tokio::time::Instant::now();
+    let mut said = false;
+    loop {
+        let left = node.drain.in_flight().saturating_sub(own);
+        if left == 0 || start.elapsed() >= bound {
+            return left;
+        }
+        if !said && start.elapsed() >= Duration::from_secs(1) {
+            said = true;
+            waiting(left);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn requests(n: usize) -> &'static str { if n == 1 { "request" } else { "requests" } }
 
 /// How long `close_door` waits: what is left of the drain's `PONDRA_DRAIN_SECS`, a second when no drain ran (a
 /// library's stop after a failure), nothing after a second signal.
@@ -92,5 +134,36 @@ pub async fn close_door(node: &NodeState) {
     }
     if !shut {
         eprintln!("stopping with a door still open after {:?}", started.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_once_the_requests_but_its_own_answer_or_at_its_bound() {
+        let node = NodeState::unhosted();
+        let ten = Duration::from_secs(10);
+        let t = tokio::time::Instant::now();
+        assert_eq!(settle(&node, 0, ten, |_| panic!("nothing to wait for")).await, 0);
+        assert_eq!(t.elapsed(), Duration::ZERO, "nothing in flight: at once");
+        let (own, other) = (node.drain.busy(), node.drain.busy());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(other);
+        });
+        let said = std::sync::Mutex::new(vec![]);
+        let t = tokio::time::Instant::now();
+        assert_eq!(settle(&node, 1, ten, |n| said.lock().unwrap().push(n)).await, 0, "the other answered; its own is not waited for");
+        assert!(t.elapsed() >= Duration::from_secs(3) && t.elapsed() < Duration::from_millis(3100), "until the other answered: {:?}", t.elapsed());
+        assert_eq!(*said.lock().unwrap(), vec![1], "said once, a second on, with one left");
+        let stuck = node.drain.busy();
+        let t = tokio::time::Instant::now();
+        assert_eq!(settle(&node, 1, ten, |_| {}).await, 1, "one never answers");
+        assert!(t.elapsed() >= ten && t.elapsed() < Duration::from_millis(10_100), "given up at the bound: {:?}", t.elapsed());
+        rejoin(&node, 2).await;
+        assert!(node.drain.draining() && !node.drain.busy().counted(), "a rejoin turns new requests away");
+        drop((own, stuck));
     }
 }

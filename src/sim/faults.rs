@@ -62,6 +62,8 @@ pub struct Faults {
     cut: AtomicBool,
     /// The points it stops at, each with its chance.
     points: Mutex<HashMap<String, f64>>,
+    /// The points it freezes at, the first time it passes each (`freeze_at`).
+    freezes: Mutex<Vec<String>>,
     /// What it met, in order.
     met: Mutex<Vec<String>>,
     /// How far away its bucket is: each call to it waits this long before it goes (`far`).
@@ -91,6 +93,7 @@ impl Faults {
             frozen: tokio::sync::watch::Sender::new(false),
             cut: AtomicBool::new(false),
             points: Default::default(),
+            freezes: Default::default(),
             met: Default::default(),
             far: Default::default(),
             trips: Default::default(),
@@ -144,6 +147,7 @@ impl Faults {
         *lock(&self.far) = Duration::ZERO;
         lock(&self.odds).clear();
         lock(&self.points).clear();
+        lock(&self.freezes).clear();
         self.cut.store(false, SeqCst);
         self.frozen.send_replace(false);
     }
@@ -153,6 +157,24 @@ impl Faults {
 
     /// Its calls go on.
     pub fn thaw(&self) { self.frozen.send_replace(false); }
+
+    /// Is it frozen now (`freeze`, `freeze_at`)?
+    pub fn is_frozen(&self) -> bool { *self.frozen.borrow() }
+
+    /// It freezes (`freeze`) the first time it passes `point` (`store::maybe_crash`'s names), as a process stopped there
+    /// (SIGSTOP) would: its work goes on to its next call, which waits until `thaw`.
+    pub fn freeze_at(&self, point: &str) { lock(&self.freezes).push(point.to_string()); }
+
+    /// Does it freeze at `point` now? Then it is frozen, and the point is used up.
+    pub fn freezes_at(&self, point: &str) -> bool {
+        let mut freezes = lock(&self.freezes);
+        let Some(i) = freezes.iter().position(|p| p == point) else { return false };
+        freezes.remove(i);
+        drop(freezes);
+        self.note(format!("frozen at {point}"));
+        self.freeze();
+        true
+    }
 
     /// Its calls fail at once from now on (`true`: cut off from the bucket), or go again (`false`).
     pub fn cut(&self, cut: bool) { self.cut.store(cut, SeqCst); }

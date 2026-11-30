@@ -85,6 +85,14 @@ other products' words too: "foreign key" finds Pondra's `link`. `kind` narrows i
 and only what the agent's token may see. Comments on tables and columns (`COMMENT ON`) are what make it
 useful.
 
+Say what the whole database is about with `COMMENT ON DATABASE`, under its own name: what it holds, what its
+words mean, which views hold the business rules. An agent gets it first: MCP's `initialize` ends its opening
+words with it.
+
+```sql
+COMMENT ON DATABASE lake IS 'A shop: customers, orders and their lines. Revenue is paid orders only (the revenue view).';
+```
+
 ## Query
 
 `query` runs one SQL query and answers the first 1000 rows and the total. A statement that writes is refused

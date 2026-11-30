@@ -135,7 +135,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::Replacing { name, then } => std::iter::once(Touch::Object(name.clone())).chain(ddl_touches(then)).collect(),
         Ddl::Unless { then, .. } => ddl_touches(then),
         Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => object(name),
-        Ddl::Object(crate::objects::Op::Comment { .. }) => vec![], // (a comment changes no object's definition)
+        Ddl::Object(crate::objects::Op::Comment { .. }) | Ddl::About(_) => vec![], // (a comment, or what a column means, changes no object's definition)
         Ddl::DropSchema { name, .. } => vec![Touch::Schema(name.clone())],
         Ddl::Refresh { database, .. } => vec![Touch::Database(database.clone(), "refreshed")],
         Ddl::SetLocation { database, .. } => vec![Touch::Database(Some(database.clone()), "moved")],

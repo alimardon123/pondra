@@ -22,12 +22,12 @@ fi
 while read -r login ip; do
   [ -z "$login" ] && continue
   case $cmd in
-    clock)
+    clock)  # (time sync is chrony on one image, systemd-timesyncd on another: whichever there is)
       if [ "$env" = sync ]; then
-        ssh -n "$login" "sudo systemctl start chronyd 2>/dev/null || sudo systemctl start systemd-timesyncd 2>/dev/null || true; sudo chronyc makestep 2>/dev/null || true"
+        ssh -n "$login" "for u in chrony chronyd systemd-timesyncd; do sudo systemctl start \$u 2>/dev/null && break; done; sudo chronyc makestep 2>/dev/null || true"
         echo "synced $login"
       else
-        ssh -n "$login" "sudo systemctl stop chronyd 2>/dev/null || sudo systemctl stop systemd-timesyncd 2>/dev/null || true; sudo date -s \"@\$(( \$(date +%s) + $env ))\""
+        ssh -n "$login" "for u in chrony chronyd systemd-timesyncd; do sudo systemctl stop \$u 2>/dev/null; done; sudo date -s \"@\$(( \$(date +%s) + $env ))\""
         echo "clock of $login moved by $env s"
       fi ;;
     start)
