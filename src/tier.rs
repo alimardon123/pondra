@@ -96,8 +96,9 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     if hwm <= meta.tiered {
         return Ok((0, true));
     }
-    let (mut segs, mut n) = (vec![], 0); // (segment, this table's rows in it), up to MAX_ROWS
+    let (mut segs, mut n, mut first_ms) = (vec![], 0, None); // (segment, this table's rows in it), up to MAX_ROWS
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
+        first_ms.get_or_insert(seg.ts_ms);
         let rows = seg.parts.get(table).map_or(0, |p| p.iter().map(|p| p.2).sum());
         segs.push((key[2..].parse::<u64>()?, rows));
         n += rows;
@@ -112,7 +113,12 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     // key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
     if upsert(&meta) && meta.publish.is_empty() && meta.past_from.is_none() && lake.node.settings.flag("PONDRA_KEYED_PAST") {
-        meta.past_from = Some((meta.tiered, crate::log::now_ms())); // (its past from here on: this round's folds keep it)
+        // (its past from here on, this round's folds keeping it: whole when none of it was folded yet; else from its last
+        // fold, whose state its files are, and in time from the commit after it)
+        meta.past_from = Some(match meta.tiered {
+            0 => (0, 0),
+            v => (v, first_ms.unwrap_or_else(crate::log::now_ms)),
+        });
     }
     let (mut jobs, mut from, mut acc, mut done) = (vec![], meta.tiered, 0, 0);
     for &(seg, r) in &segs {
