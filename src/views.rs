@@ -1816,10 +1816,11 @@ async fn fill_one(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Lo
     }
     let sql = format!("SELECT *, \"{}\", \"{}\", \"{v2}\" FROM {} WHERE \"{v2}\" <= {upto}", crate::text::ROW_ID, crate::text::CREATED, crate::write::sql_name(&v.source), v2 = crate::text::VERSION);
     let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
+    let node = crate::auth::Principal::node().scope; // (the view's own work: its source read whoever wrote it)
     if streams(lake, name, v, &meta).await? {
-        return fill_streamed(lake, seq, log, name, v, &meta, &sql, upto, producer).await;
+        return fill_streamed(lake, seq, log, name, v, &meta, &sql, upto, producer, &node).await;
     }
-    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &crate::auth::Principal::node().scope).await?, &crate::sys::planned(&sql)?).await?.collect().await?;
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &node).await?, &crate::sys::planned(&sql)?).await?.collect().await?;
     let out = match rows.iter().any(|b| b.num_rows() > 0) {
         true => view_rows(lake, v, &meta, &rows, false).await?,
         false => RecordBatch::new_empty(meta.schema()?),
@@ -1855,17 +1856,16 @@ async fn streams(lake: &Lake, name: &str, v: &View, meta: &TableMeta) -> Result<
 /// no commit names (the sweep takes them) and is tried again. Memory: the query's (it spills) and a file being written
 /// per partition; the rows the expectations drop are held until the end (`{producer}:rejects`, once).
 #[allow(clippy::too_many_arguments)]
-async fn fill_streamed(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Log, name: &str, v: &View, meta: &TableMeta, sql: &str, upto: u64, producer: String) -> Result<()> {
+async fn fill_streamed(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Log, name: &str, v: &View, meta: &TableMeta, sql: &str, upto: u64, producer: String, node: &crate::rights::Scope) -> Result<()> {
     use futures::StreamExt;
     // (the source as `fill_one` reads it, at `upto`; a view that isn't row by row reads it without its system columns, as
     // `over` gives them. The view's query itself is planned as `fresh::run` plans it: the other tables it reads as they are)
-    let node = crate::auth::Principal::node().scope;
     let sql = match v.ids {
         true => sql.to_string(),
         false => format!("SELECT * FROM {} WHERE \"{}\" <= {upto}", crate::write::sql_name(&v.source), crate::text::VERSION),
     };
-    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &node).await?, &crate::sys::planned(&sql)?).await?;
-    let ctx = session_for(lake, &v.sql, &v.source, None, &node).await?;
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), node).await?, &crate::sys::planned(&sql)?).await?;
+    let ctx = session_for(lake, &v.sql, &v.source, None, node).await?;
     ctx.register_table(crate::query::table_ref(&v.source), rows.into_view())?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?;
     let (df, target) = match v.ids {
