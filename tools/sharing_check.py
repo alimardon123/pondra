@@ -172,6 +172,8 @@ def sharing_check(bin, work, port, s3):
     pay = delta_sharing.load_as_pandas(f"{path}#acme.public.pay")
     checks["a table made in place of another: its share serves the new table, never the versions before it (the other table's)"] = \
         p0 >= 0 and st_was == 400 and "in place of" in was_said and frame(pay[["id"]]) == [(11,)] and "salary" not in pay.columns
+    q("ALTER SHARE acme REMOVE TABLE pay")  # (the share as the checks below list it)
+    q("DROP TABLE pay")
 
     # Columns renamed: Delta's column mapping, read by the new name.
     q("ALTER TABLE kv RENAME COLUMN v TO label")
