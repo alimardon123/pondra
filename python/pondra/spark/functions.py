@@ -21,11 +21,23 @@ def lit(value):
     return _lit(value)
 
 
+_ALIAS = re.compile(r"(?is)\s*(.+?)\s+AS\s+(`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_]*)\s*")
+
+
 def expr(sql):
-    """A SQL expression, as it is (PySpark's `expr`): `F.expr("amount * 0.9 AS net")`."""
-    from ..frame import sql_expr
-    e = sql_expr(sql)
-    return Column(e.sql, e.name or _spark_text(sql.strip()))
+    """An expression in Spark SQL (PySpark's `expr`): `F.expr("amount * 0.9 AS net")`. The node reads it with Spark's own
+    front (`spark_expr`), as it reads `spark.sql`'s queries: Spark's `/`, its strings in double quotes, its functions."""
+    from ..frame import _balanced, _literal, sql_expr
+    text, name = sql.strip(), None
+    if text == "*":  # (every column, no expression: `count(expr("*"))`)
+        e = sql_expr(text)
+        return Column(e.sql, e.name or text)
+    m = _ALIAS.fullmatch(sql)
+    if m and _balanced(m.group(1)):
+        text, name = m.group(1).strip(), m.group(2)
+        if name[0] in "`\"":  # (a quoted name, as written: Spark's backticks, or double quotes)
+            name = name[1:-1].replace(name[0] * 2, name[0])
+    return Column(f"spark_expr({_literal(text)})", name or _spark_text(text))
 
 
 def _spark_text(sql):
@@ -318,14 +330,14 @@ def pow(c, p):  # noqa: A001
 def floor(c, scale=None):
     """floor(c), or with `scale` the floor at that many decimal places (floor(2.1267, 2) is 2.12)."""
     if scale is None:
-        return _f("FLOOR", c, sql="floor")
+        return _f("FLOOR", c, sql="spark_floor")  # (Spark's: a BIGINT)
     return _at_scale("floor", c, scale)
 
 
 def ceil(c, scale=None):
     """ceil(c), or with `scale` the ceiling at that many decimal places."""
     if scale is None:
-        return _f("CEIL", c, sql="ceil")
+        return _f("CEIL", c, sql="spark_ceil")
     return _at_scale("ceil", c, scale)
 
 
@@ -391,7 +403,7 @@ def _trim(where, c, chars):
 
 def substring(c, pos, length):
     x, p, n = _col(c), _arg(pos), _arg(length)
-    return Column(f"substr({x.sql}, {p.sql}, {n.sql})", f"substring({x._name}, {_name_of(pos)}, {_name_of(length)})")
+    return Column(f"spark_substring({x.sql}, {p.sql}, {n.sql})", f"substring({x._name}, {_name_of(pos)}, {_name_of(length)})")  # (Spark's: a start below 0 counts from the end)
 
 
 def concat(*cols):
