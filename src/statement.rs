@@ -576,10 +576,14 @@ struct HttpWire<'a>(&'a SqlParams, &'a crate::store::Lake);
 impl Wire for HttpWire<'_> {
     type Own = Rendered;
     fn kept_as(&self) -> Option<Cow<'_, str>> {
-        // (the key starts with the format, JSON when none is given, then a typed first page's rows)
-        let format = self.0.format.as_deref().unwrap_or("json");
+        // (the key starts with the format, JSON when none is given, then a typed first page's rows; an agent answer's
+        // budget is its session's, so one cut to another budget is never this one)
+        let format = match self.0.format.as_deref().unwrap_or("json") {
+            "agent" => Cow::Owned(format!("agent:{}", crate::answer::agent_budget())),
+            format => Cow::Borrowed(format),
+        };
         Some(match self.0.rows {
-            None => Cow::Borrowed(format),
+            None => format,
             Some(n) => Cow::Owned(format!("{format}:{n}")),
         })
     }
