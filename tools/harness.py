@@ -25898,6 +25898,27 @@ def sparksql():
         and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q""t"'] \
         and gc["from_csv round trip"] == [[1, "x", None], [2, None, "z"]] and gc["from_csv quoted"] == [[1, "x,y", 'q"t']] \
         and gc["to_csv of a column"].startswith("error: ") and "struct" in gc["to_csv of a column"]
+    # (from_json reads a nested struct, a blank text is NULL and an invalid one gives NULL fields; schema_of_json infers a literal's DDL,
+    # and reads an unquoted key with its option; json_tuple makes a column per field; a MAP schema is refused by name)
+    jt = spark.createDataFrame([("1", '{"f1": "value1", "f2": "value2"}'), ("2", '{"f1": "value12"}'), ("3", None)], ["key", "jstring"])
+    jv = spark.createDataFrame([(1, '{"a": 1, "n": {"b": "x", "c": [1, 2]}}'), (2, ""), (3, '{"a": 1')], ["k", "v"])
+    got["json"] = tried(lambda: {
+        "from_json": [str(r[0]) for r in jv.select(F.from_json("v", "a INT, n STRUCT<b: STRING, c: ARRAY<INT>>")).collect()],
+        "schema_of_json": [list(r) for r in spark.range(1).select(F.schema_of_json(F.lit('{"a": 0}')),
+                                                                 F.schema_of_json("{a: 1}", {"allowUnquotedFieldNames": "true"})).collect()],
+        "json_tuple": [list(r) for r in jt.select("key", F.json_tuple("jstring", "f1", "f2")).collect()],
+        "json_tuple names": jt.select("key", F.json_tuple("jstring", "f1", "f2")).columns,
+        "map": tried(lambda: jv.select(F.from_json("v", "a INT, m MAP<STRING, INT>")).collect()),
+        "nested as text": [r[0]["o"] for r in spark.createDataFrame([('{"o": { "k": "a b", "l": [1, 2] }}',)], ["v"]).select(F.from_json("v", "o STRING")).collect()],
+        "sorted": spark.range(1).select(F.schema_of_json('{"b": 1, "a": {"d": "2020-01-01", "c": 1.5}}')).first()[0],
+    })
+    gj = got["json"]
+    checks["from_json reads a nested struct, a blank text is NULL and an invalid one NULL fields; schema_of_json infers a literal's DDL (an unquoted key with its option); json_tuple makes c0, c1 with NULL where a field is missing; a MAP schema is refused by name; an object read as text is compact, as Spark writes it back, and an inferred struct's fields are sorted by name"] = \
+        isinstance(gj, dict) and gj["from_json"] == ["Row(a=1, n=Row(b='x', c=[1, 2]))", "None", "Row(a=None, n=None)"] \
+        and gj["schema_of_json"] == [["STRUCT<a: BIGINT>", "STRUCT<a: BIGINT>"]] \
+        and gj["json_tuple"] == [["1", "value1", "value2"], ["2", "value12", None], ["3", None, None]] and gj["json_tuple names"] == ["key", "c0", "c1"] \
+        and gj["map"].startswith("error: ") and "MAP" in gj["map"] \
+        and gj["nested as text"] == ['{"k":"a b","l":[1,2]}'] and gj["sorted"] == "STRUCT<a: STRUCT<c: DOUBLE, d: STRING>, b: BIGINT>"
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
