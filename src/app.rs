@@ -278,7 +278,7 @@ impl App {
             };
             match spread_out {
                 Ok(Some(batches)) => {
-                    crate::guard::ran_spread(&self.lake, query, start.elapsed());
+                    crate::guard::ran_spread(&self.lake, spread_sql, start.elapsed()); // (an EXPLAIN ANALYZE's time is its query's: it ran its spread plan)
                     crate::history::spread(over.nodes.len());
                     return Ok((batches, true));
                 }

@@ -15,11 +15,11 @@ pub fn asked(sql: &str) -> bool {
 /// over the members as the query alone would, answering what each member's steps ran (`spmd::query`, step 11.2). None
 /// for anything else, which runs here as it always has.
 pub fn analyzed(sql: &str) -> Option<String> {
-    use datafusion::sql::sqlparser::{ast::{DescribeAlias, Statement}, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::{DescribeAlias, Statement};
     if !crate::text::begins(&crate::text::first_words(sql, 2), &["EXPLAIN", "ANALYZE"]) {
         return None;
     }
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let stmts = crate::parsed::read(sql).ok()?; // (as the front reads it: our own forms and the dialects' hooks too)
     let [Statement::Explain { describe_alias: DescribeAlias::Explain, analyze: true, verbose: false, query_plan: false, estimate: false, statement, format: None, options: None }] = &stmts[..] else { return None };
     if !matches!(**statement, Statement::Query(_)) {
         return None;
