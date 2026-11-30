@@ -6,7 +6,7 @@ against a fresh node, so the docs can't fall behind the code.
   python3 tools/docs_check.py site/src/content/docs/guides/views.mdx
   python3 tools/docs_check.py --links              # every link between pages lands on a page and a heading
   python3 tools/docs_check.py --write-glossary     # docs/glossary.md and the site's glossary, written from GET /kinds
-  python3 tools/docs_check.py --write-tables       # the tables written from the lists: statements.mdx's refusals, observability.mdx's metrics
+  python3 tools/docs_check.py --write-tables       # the tables written from the lists: statements.mdx's refusals, observability.mdx's metrics, the agent guide's (and its llms.txt, SKILL.md)
 
 A page gets its own lake and a node on the ports the docs use: HTTP 8080, Postgres 5432, Kafka
 9092, Flight 8815 (and Python functions on). Its frontmatter's `setup:` SQL runs first, unseen.
@@ -349,6 +349,61 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         lambda r: (code_span("pondra_" + r["name"]), r["kind"], prose(r["help"])),
     ),
 }
+# The guide for AI agents (reference/agent-guide.mdx): its tables are written from the same lists, the MCP door's tools
+# from the node's own `tools/list` (`MCP_TOOLS`), and the page itself, as Markdown, is served as llms.txt and as an Agent
+# Skill (`AGENT_FILES`, written with the tables), so the guide an agent reads says what the product does today.
+AGENT_PAGE = os.path.join(DOCS, "reference", "agent-guide.mdx")
+MCP_TOOLS = "mcp:tools/list"
+GENERATED |= {
+    "agent:tools": (AGENT_PAGE, MCP_TOOLS, ("Tool", "What it does"), lambda r: (code_span(r["name"]), prose(r["description"]))),
+    "agent:refused": (AGENT_PAGE, GENERATED["refused:statements"][1], ("Statement", "What it says"), GENERATED["refused:statements"][3]),
+    "agent:statements": (
+        AGENT_PAGE,
+        "SELECT string_agg(statement, '; ' ORDER BY statement) AS forms, about FROM pondra.statements WHERE refused IS NULL GROUP BY about ORDER BY min(statement)",
+        ("Statement", "What it does"),
+        lambda r: (", ".join(code_span(f) for f in r["forms"].split("; ")), prose(r["about"])),
+    ),
+    "agent:functions": (
+        AGENT_PAGE,
+        "SELECT source, string_agg(name, '; ' ORDER BY name) AS names FROM pondra.functions WHERE refused IS NULL AND source NOT IN ('datafusion', 'postgres', 'spark') AND name NOT LIKE 'pondra\\_%' GROUP BY source ORDER BY source",
+        ("From", "Functions"),
+        lambda r: (r["source"], ", ".join(code_span(n) for n in r["names"].split("; "))),
+    ),
+}
+SITE = "https://alimardon123.github.io"
+SKILL_HEAD = """---
+name: pondra
+description: Work with a Pondra lakehouse through SQL over MCP, HTTP or the Postgres port. Use when asked to find, query or change data in Pondra, or to read one of its errors.
+---
+"""
+AGENT_FILES = {os.path.join(ROOT, "site", "public", "llms.txt"): "", os.path.join(ROOT, "site", "public", "agent-skill", "SKILL.md"): SKILL_HEAD}
+
+
+def agent_files(page):
+    """The agent guide's page as Markdown, each file's (`AGENT_FILES`): llms.txt's title and summary first, then the page
+    with MDX's imports and markers taken out and the site's links made whole."""
+    _, front, body = page.split("---\n", 2)
+    summary = re.search(r"^description: (.*)$", front, re.M).group(1)
+    body = re.sub(r"^import .*\n", "", body, flags=re.M)
+    body = re.sub(r"^\{/\* /?[\w:]+ \*/\}\n", "", body, flags=re.M)
+    body = body.replace("](/pondra/", f"]({SITE}/pondra/")
+    return {path: f"{head}# Pondra\n\n> {summary}\n{body}" for path, head in AGENT_FILES.items()}
+
+
+def write_agent_files(page):
+    for path, text in agent_files(page).items():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w", encoding="utf-8").write(text)
+        print(f"wrote {os.path.relpath(path, ROOT)}", flush=True)
+
+
+def mcp_tools():
+    """The node's MCP tools, as `tools/list` gives them (no session: a stateless call)."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{PORTS['http']}/mcp", data=body, method="POST", headers={"content-type": "application/json", "accept": "application/json, text/event-stream"})
+    return json.loads(urllib.request.urlopen(req, timeout=60).read().decode())["result"]["tools"]
+
+
 # The statements a page must name (`pondra.statements`' taken ones): each in a code span that reads as it, a span's
 # `[…]` being words it may leave out, `|` a choice, and a name standing for each `…` of the entry's words.
 NAMED = {os.path.join(DOCS, "sql", "statements.mdx"): "SELECT statement FROM pondra.statements WHERE refused IS NULL ORDER BY statement"}
@@ -386,7 +441,8 @@ def generated_rows():
     try:
         if not wait_http(f"http://127.0.0.1:{PORTS['http']}/stats"):
             raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
-        return {name: json.loads(sql(q)) for name, (_, q, _, _) in GENERATED.items()} | {page: json.loads(sql(q)) for page, q in NAMED.items()}
+        rows = lambda q: mcp_tools() if q == MCP_TOOLS else json.loads(sql(q))
+        return {name: rows(q) for name, (_, q, _, _) in GENERATED.items()} | {page: rows(q) for page, q in NAMED.items()}
     finally:
         stop_node(node)
         shutil.rmtree(work, ignore_errors=True)
@@ -468,6 +524,9 @@ def generated_checks(paths):
         missing = unnamed(text, [r["statement"] for r in rows.get(path, [])])
         if ok and missing:
             ok, error = False, "doesn't name these statements the registry takes: " + ", ".join(missing)
+        stale = [os.path.relpath(f, ROOT) for f, want in (agent_files(text).items() if path == AGENT_PAGE else []) if not os.path.exists(f) or open(f, encoding="utf-8").read() != want]
+        if ok and stale:
+            ok, error = False, f"{', '.join(stale)} out of date: python3 tools/docs_check.py --write-tables"
         reports.append({"page": path, "ran": 0, "ok": ok, **({} if ok else {"error": error})})
     return reports
 
@@ -653,7 +712,7 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--offset", type=int, default=0, help="move every port by this much (and the examples' too), to run beside another check")
     ap.add_argument("--write-glossary", action="store_true", help="write docs/glossary.md and the site's glossary from GET /kinds, and stop")
-    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (statements.mdx's refusals, observability.mdx's metrics), and stop")
+    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (statements.mdx's refusals, observability.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
     a = ap.parse_args()
@@ -669,9 +728,11 @@ def main():
     if a.write_tables:
         rows = generated_rows()
         for path in GENERATED_PAGES:
-            text = open(path, encoding="utf-8").read()
-            open(path, "w", encoding="utf-8").write(generated_page(path, text, rows))
+            text = generated_page(path, open(path, encoding="utf-8").read(), rows)
+            open(path, "w", encoding="utf-8").write(text)
             print(f"wrote {os.path.relpath(path, ROOT)}", flush=True)
+            if path == AGENT_PAGE:
+                write_agent_files(text)
         sys.exit(0)
     everything = not a.paths and not a.coverage and not a.links
     if everything:
