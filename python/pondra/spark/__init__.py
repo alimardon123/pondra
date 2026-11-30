@@ -303,6 +303,8 @@ def _bind_col(c, names):
     ordered = getattr(c, "_ordered", None)
     if ordered is not None:
         out._ordered = lambda order: _bind_text(ordered(order), names)
+    if getattr(c, "_explode_of", None) is not None:  # (a generator's source, which select checks for a map)
+        out._explode_of = _bind_text(c._explode_of, names, label=True)
     return out
 
 
@@ -534,11 +536,14 @@ class SparkSession:
                     rows, names = [(r,) for r in rows], names or ["value"]
                 cols = names or [f"_{i + 1}" for i in range(len(rows[0]))]
                 rows = [dict(zip(cols, r)) for r in rows]
-            rows = [{k: _plain(v) for k, v in r.items()} for r in rows]
+            maps = _map_columns(rows)
+            rows = [{k: v if k in maps else _plain(v) for k, v in r.items()} for r in rows]
             rows = _as_text(rows)
             empty = not rows
             import pyarrow as pa
             data = pa.Table.from_pylist(rows) if rows else pa.table({n: [] for n in names})
+            if maps:  # (a dict is Spark's map, where Arrow would make a struct of it)
+                data = pa.table({n: _map_array(maps[n], [r.get(n) for r in rows]) if n in maps else data.column(n) for n in data.column_names})
         if empty and names:  # (a zero-row Arrow table loses its columns on the node: the named columns are made in SQL)
             frame = self.con.sql(f"SELECT {', '.join(f'NULL AS {_quote(n)}' for n in names)} WHERE FALSE")
         else:
@@ -639,6 +644,30 @@ class UserDefinedFunction:
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
     return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+
+
+def _map_columns(rows):
+    """The columns of rows (dicts) whose values are dicts, PySpark's maps, each with its key and value types as Arrow infers
+    them from every key and every value: {name: (key type, value type)}. A dict inside a list or a Row stays a struct."""
+    import pyarrow as pa
+    out = {}
+    for n in (rows[0] if rows else {}):
+        vals = [r.get(n) for r in rows if r.get(n) is not None]
+        if vals and all(isinstance(v, dict) for v in vals):
+            keys = [k for v in vals for k in v]
+            items = [_plain(x) for v in vals for x in v.values()]
+            try:
+                out[n] = (pa.array(keys).type, pa.array(items).type)
+            except (pa.ArrowInvalid, pa.ArrowTypeError):  # (keys or values of more than one type: a struct, as before)
+                continue
+    return out
+
+
+def _map_array(types, values):
+    """A column's dicts as an Arrow map of `types` (key, value), None a NULL map."""
+    import pyarrow as pa
+    k, v = types
+    return pa.array([None if d is None else [(a, _plain(b)) for a, b in d.items()] for d in values], type=pa.map_(k, v))
 
 
 def _plain(v):
@@ -1108,9 +1137,31 @@ class DataFrame:
     def printSchema(self):
         print("root\n" + "\n".join(f" |-- {f.name}: {f.type} (nullable = {str(f.nullable).lower()})" for f in self._f.schema))
 
+    def _refuse_maps(self, cs):
+        """Refused by the frame's type of the source column (a name the schema doesn't have is left to the node): explode /
+        posexplode of a map is two columns (key, value) that one column of a select can't be, and `struct.*` (the
+        struct's fields as columns) isn't expanded here."""
+        srcs = [c._explode_of.lower() for c in cs if getattr(c, "_explode_of", None)]
+        stars = [c.sql[1:-3].lower() for c in cs if c.sql.startswith('"') and c.sql.endswith('.*"')]
+        if not srcs and not stars:
+            return
+        try:
+            types = {f.name.lower(): str(f.type).lower() for f in self.schema}
+        except Exception:
+            return
+        for s in srcs:
+            if "map" in types.get(s, ""):
+                raise NotImplementedError(f"explode of a map ({s}): a map is two columns, key and value, and a select's column is one; "
+                                          "write map_keys and map_values in spark.sql, or LATERAL VIEW explode")
+        for s in stars:
+            if types.get(s, "").startswith("struct"):
+                raise NotImplementedError(f"select({s}.*): the struct's fields as columns aren't expanded here; select each field "
+                                          f"({s}.field), or write the select in spark.sql")
+
     # columns
     def select(self, *cols):
         cs = self._bound(_cols(cols))
+        self._refuse_maps(cs)
         _distinct(cs, self._names())
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))

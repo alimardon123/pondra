@@ -49,7 +49,8 @@ it, and `gcp.sh … --dry-run` prints every command instead of running it.
 - A Linux or macOS shell with `gcloud`, `ssh` and this repository: Google Cloud Shell has all
   three (WSL on Windows works too).
 - The Linux binary: a release's (`curl -fsSL https://github.com/alimardon123/pondra/releases/latest/download/pondra-linux-x64.tar.gz | tar xz`,
-  then `export PONDRA_BIN=$PWD/pondra`), or `cargo build --profile dist` on Linux (`target/dist/pondra`).
+  then `export PONDRA_BIN=$PWD/pondra`), a pull request's CI build (its `pr-linux-x64` artifact: the VMs are
+  Ubuntu 24.04, whose glibc it needs), or `cargo build --profile dist` on Linux (`target/dist/pondra`).
 
 **The commands, in order**
 
@@ -107,6 +108,31 @@ and `--ssh-from` too (`gcp.sh` has the list). The nodes' serve flags are `--memo
 says otherwise. To check the kit without a cloud, `tools/cloud/scale.py --local --nodes 3` runs
 the same steps on this machine (nodes on 127.0.0.1, a small stand-in for the data; the binary
 at `target/release/pondra`): it checks the plumbing, it is not a benchmark.
+
+## Failures on real machines (chaos.py)
+
+`chaos.py` runs TPC-H queries on three nodes and, partway through each one, kills a member,
+freezes one for `--stop-secs`, kills the leader, or kills the coordinator. Each answer must still
+equal the one-node answer. A killed member is started again, and the cluster must form before the
+next case. Each case is printed on one line as it finishes, and everything goes to `chaos.json`:
+the baseline, then per case whether the fault landed while the query ran, whether the answer was
+the same, the time, and how the nodes' counters moved (reruns, spread, shuffles).
+
+On the client VM, with the data loaded as in Round 34 (`--sf` is the scale that `tpch_parts.sh`
+made):
+
+```
+. ./env.sh      # (its PONDRA_ADMIN_TOKEN: the nodes answer only it, and the kit's scripts send it)
+tools/cloud/chaos.py --hosts hosts.internal.txt --env env.sh --sf 10 --nodes 3
+```
+
+On this machine, with the stand-in data and the binary at `target/release/pondra`:
+`tools/cloud/chaos.py --local --nodes 3 --rows 2000000 --only 3`. `--dry-run` prints the plan.
+
+To move clocks, `cluster.sh` does it over ssh: `tools/cloud/cluster.sh clock hosts.txt +120` sets
+every listed host's clock 120 s ahead (`-120` behind), with time sync stopped, and
+`tools/cloud/cluster.sh clock hosts.txt sync` starts time sync again and steps the clock right. A
+one-line hosts file shifts one host. `chaos.py` does not move clocks; run the shift between runs.
 
 ## On a Google Cloud free trial, from a Claude session
 

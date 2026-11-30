@@ -25604,7 +25604,7 @@ def sparksql():
     lake = new_lake()
     node = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 12}").start()  # (its Postgres port: a session there reads Spark SQL too)
     db = _client(A.port)
-    from pondra.spark import SparkSession, functions as F
+    from pondra.spark import Row, SparkSession, functions as F
     spark = SparkSession(db)
     q = lambda s: sql(A.port, s)
     checks, info = {}, {}
@@ -25817,6 +25817,47 @@ def sparksql():
         and mk["names"] == ["mask(data, X, x, n, NULL)", "mask(data, Y, x, n, NULL)", "to_binary(hx)", "try_to_binary(u, utf-8)"] \
         and mk["distinct"] == [["a, b, c", "abc"]] and mk["distinct names"] == ["string_agg(DISTINCT strings, , )", "listagg(DISTINCT strings, NULL)"] \
         and "mask" in mk["Pondra's SQL"]
+    # (a dict in a row is a map, as PySpark makes it, and F.element_at and F.try_element_at read it: PySpark's docstring examples)
+    held = spark.createDataFrame([({"a": 1.0, "b": 2.0}, "a", ["a", "b", "c"])], ["data", "b", "xs"])
+    got["dict rows"] = tried(lambda: {
+        "types": held.dtypes,
+        "rows": [r.asDict() for r in held.collect()],
+        "element_at": [list(r) for r in held.select(F.element_at("data", F.lit("a")), F.element_at("data", "b"), F.element_at("data", F.lit("c")),
+                                                    F.element_at("xs", 1), F.element_at("xs", -1)).collect()],
+        "try_element_at": [list(r) for r in held.select(F.try_element_at("data", "b"), F.try_element_at("data", F.lit("c")), F.try_element_at("xs", F.lit(1)),
+                                                        F.try_element_at("xs", F.lit(-1)), F.try_element_at("xs", F.lit(4))).collect()],
+        "names": held.select(F.element_at("data", "b"), F.try_element_at("data", "b"), F.try_element_at("xs", F.lit(-1))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT element_at(array('a', 'b', 'c'), 2) AS e").collect()],
+        "a Row is a struct": spark.createDataFrame([(Row(x=1),)], ["r"]).dtypes,
+    })
+    dr = got["dict rows"]
+    checks["a dict in a row is a map, as PySpark makes it (a Row a struct), and F.element_at (a string a key) and F.try_element_at (a string a column) read it as PySpark's docstrings do"] = \
+        isinstance(dr, dict) and dr["types"][0][1].startswith("map<") and dr["types"][1] == ("b", "string") \
+        and dr["rows"] == [{"data": {"a": 1.0, "b": 2.0}, "b": "a", "xs": ["a", "b", "c"]}] \
+        and dr["element_at"] == [[1.0, 2.0, None, "a", "c"]] and dr["try_element_at"] == [[1.0, None, "a", "c", None]] \
+        and dr["names"] == ["element_at(data, b)", "try_element_at(data, b)", "try_element_at(xs, -1)"] and dr["spark.sql"] == [["b"]] \
+        and dr["a Row is a struct"][0][1].startswith("struct<")
+    # (explode, posexplode, sequence and array_insert as PySpark's docstrings: a NULL or empty array drops its row, the _outer keeps
+    # it; a map and inline are refused by name)
+    arrs = spark.sql("SELECT * FROM VALUES (1, make_array(1, 2, 3, NULL)), (2, make_array()), (3, NULL) AS t(i, a)")
+    got["generators"] = tried(lambda: {
+        "explode": [list(r) for r in arrs.select("i", F.explode("a")).collect()],
+        "posexplode alias": [list(r) for r in arrs.where("i = 1").select(F.posexplode("a").alias("p", "v")).collect()],
+        "explode_outer": [r[0] for r in arrs.select("i", F.explode_outer("a")).collect()],
+        "posexplode": arrs.select("*", F.posexplode("a")).columns,
+        "posexplode_outer": [r[0] for r in arrs.select("i", F.posexplode_outer("a")).collect()],
+        "sequence": [list(r[0]) for r in spark.createDataFrame([(-2, 2), (5, 1)], ["start", "stop"]).select(F.sequence("start", "stop")).collect()],
+        "array_insert": [list(r[0]) for r in spark.createDataFrame([(["a", "b", "c"],)], ["data"]).select(F.array_insert("data", 2, "d")).collect()],
+        "map": tried(lambda: spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()),
+        "inline": tried(lambda: arrs.select(F.inline("a")).collect()),
+    })
+    gn = got["generators"]
+    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop, array_insert places the value at a 1-based or negative position, as PySpark's docstrings; a map and inline are refused"] = \
+        isinstance(gn, dict) and gn["explode"] == [[1, 1], [1, 2], [1, 3], [1, None]] and gn["explode_outer"] == [1, 1, 1, 1, 2, 3] \
+        and gn["posexplode alias"] == [[0, 1], [1, 2], [2, 3], [3, None]] \
+        and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
+        and gn["sequence"] == [[-2, -1, 0, 1, 2], [5, 4, 3, 2, 1]] and gn["array_insert"] == [["a", "d", "b", "c"]] \
+        and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

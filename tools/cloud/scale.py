@@ -231,6 +231,7 @@ def standin(work):
     """Two small tables written as Parquet by Pondra itself, in parts as tpch_parts.sh lays them out."""
     d, n = os.path.join(work, "data"), A.rows
     orders = max(n // 4, 1)
+    pondra(os.path.join(work, "scratch"), "CREATE TABLE made AS SELECT 1 AS a")  # (a folder is a lake once a table is made in it: a statement alone is refused there)
     for table, part, lo, hi in (("lineitem", 1, 1, n // 2), ("lineitem", 2, n // 2 + 1, n), ("orders", 1, 1, orders)):
         os.makedirs(f"{d}/{table}", exist_ok=True)
         select = " ".join((LINEITEM if table == "lineitem" else ORDERS).format(lo=lo, hi=hi, orders=orders).split())

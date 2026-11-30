@@ -3,6 +3,9 @@
 #
 #   cluster.sh start hosts.txt env.sh [extra serve flags…]
 #   cluster.sh stop  hosts.txt
+#   cluster.sh clock hosts.txt +120     every listed host's clock 120 s ahead (-120: behind), time sync off
+#   cluster.sh clock hosts.txt sync     time sync back on, and the clock stepped to the right time
+#   (a one-line hosts.txt shifts one host: chaos.py's clock experiments)
 #
 # hosts.txt: one "user@host private_ip" per line. env.sh: the bucket's credentials, sourced on
 # each machine (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT, AWS_REGION, and LAKE,
@@ -13,9 +16,20 @@ set -euo pipefail
 cmd=$1 hosts=$2 env=${3:-}
 shift $(( $# < 3 ? $# : 3 ))
 bin=${PONDRA_BIN:-$(dirname "$0")/../../target/dist/pondra}
+if [ "$cmd" = clock ] && [ "$env" != sync ] && ! [[ $env =~ ^[+-]?[0-9]+$ ]]; then
+  echo "usage: cluster.sh clock hosts.txt +N|-N|sync" >&2; exit 2
+fi
 while read -r login ip; do
   [ -z "$login" ] && continue
   case $cmd in
+    clock)  # (time sync is chrony on one image, systemd-timesyncd on another: whichever there is)
+      if [ "$env" = sync ]; then
+        ssh -n "$login" "for u in chrony chronyd systemd-timesyncd; do sudo systemctl start \$u 2>/dev/null && break; done; sudo chronyc makestep 2>/dev/null || true"
+        echo "synced $login"
+      else
+        ssh -n "$login" "for u in chrony chronyd systemd-timesyncd; do sudo systemctl stop \$u 2>/dev/null; done; sudo date -s \"@\$(( \$(date +%s) + $env ))\""
+        echo "clock of $login moved by $env s"
+      fi ;;
     start)
       scp -q "$bin" "$env" "$login":/tmp/
       ssh -n "$login" "chmod +x /tmp/pondra; . /tmp/$(basename "$env"); nohup /tmp/pondra serve --dir \$LAKE --addr $ip:8080 \
