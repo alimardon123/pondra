@@ -1100,8 +1100,8 @@ async fn a_spread_join_answers_alike_with_its_pieces_on_the_members_or_in_the_st
 /// of two exchanges and one with a scalar subquery answer as on one either way, and the coordinator's trace of their
 /// steps says they overlapped only when they ran at once (member 2's calls are slow, so its step 0 ends late). Then a
 /// member killed as its first step has kept its pieces: the query still answers as on one, over the two left; run at
-/// once, it was given up whole and run again one step after another first (`pondra_shuffle_reruns_total`), which then
-/// where a live member stood in for it (`spmd::stand_in`, step 11.5).
+/// once, it was given up whole and run again one step after another first (`pondra_shuffle_reruns_total`), where a
+/// live member stood in for it (`spmd::stand_in`, step 11.5).
 #[tokio::test(start_paused = true)]
 async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_another_and_through_a_kill() {
     use super::faults::Op;
