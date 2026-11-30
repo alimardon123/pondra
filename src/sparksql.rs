@@ -22,13 +22,24 @@ pub use functions::{spark_functions, SPARK};
 /// dialect setting does.
 pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, inline: Some("spark_sql"), about: "Spark SQL" };
 
-/// The front's pass of this module (`passes.rs`): Spark's queries in a FROM (`languages::inline`), triggered by `spark_sql`.
+/// The front's look of this module (`passes.rs`): `spark_sql` in the text means its tree pass may have a query to inline.
 pub(crate) fn pass() -> crate::passes::Pass {
-    fn run(sql: &str) -> Result<std::borrow::Cow<'_, str>> {
-        let out = crate::languages::inline(sql)?;
-        Ok(if out == sql { std::borrow::Cow::Borrowed(sql) } else { std::borrow::Cow::Owned(out) })
-    }
-    crate::passes::Pass { name: "sparksql.inline", order: 10, words: vec![], marks: vec![&["spark_sql"]], run: crate::passes::Run::Text(run) }
+    crate::passes::Pass { name: "sparksql.calls", order: 5, words: vec![], marks: vec![&["spark_sql"]], run: crate::passes::Run::Wants(crate::languages::calls) }
+}
+
+/// The front's tree pass of this module (`front::Trees`), first: each `spark_sql('…')` in a FROM as its query in Pondra's
+/// SQL (`languages::inline_tree`), so every pass after it reads Pondra's SQL. It was a text pass that printed the
+/// statement; on the tree, nothing before the front's own print rewrites the text (step 8).
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.inline", order: 5, looks: &["sparksql.calls"], run: tree } }
+
+fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        let done = crate::languages::inline_tree(stmts)?;
+        if done {
+            facts.expand(); // (the query it put in may name views and macros, which the expander's pass then expands)
+        }
+        Ok(done)
+    })
 }
 
 /// Spark SQL's statements as Pondra's: each read with Spark's grammar, and what Spark means by it turned into Pondra's SQL.
@@ -257,6 +268,23 @@ mod tests {
         let hex = super::statements(r"SELECT X'\'' AS b").unwrap_err(); // (Spark's \' read into a hex literal: its quote would print past its end)
         assert_eq!((crate::codes::of(&hex), q("SELECT X'0aFF' AS b")), ("42601", "SELECT X'0aFF' AS b".to_string()));
         assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too)
+    }
+
+    /// The front inlines `spark_sql('…')` on the statement's tree (its tree pass, step 8): a text the door never placed,
+    /// such as a view's body, reads as Pondra's SQL, planned from the front's tree; a text without one is as written.
+    #[tokio::test]
+    async fn the_front_inlines_a_spark_query_on_the_tree() -> anyhow::Result<()> {
+        let lake = crate::store::Lake::open(&format!("memory://spark-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let scope = crate::auth::Principal::node().scope;
+        let (host, views) = (crate::host::Asking::of(&lake, &scope), std::collections::HashMap::new());
+        let front = crate::context::scope(crate::front::expand_front(&host, r#"SELECT a FROM spark_sql('SELECT "x" AS a, 7 DIV 2 AS h') AS s WHERE a <> ''"#, &views)).await?; // (in a statement's context, which keeps the tree)
+        assert_eq!(front.text, r#"SELECT a FROM (SELECT 'x' AS a, CAST(pondra_truncate((7) / (2)) AS BIGINT) AS h) AS s WHERE a <> ''"#);
+        assert!(front.tree.is_some(), "planned from the front's tree");
+        let plain = crate::front::expand_front(&host, "SELECT 'spark_sql' AS a", &views).await?;
+        assert_eq!((plain.text.as_str(), plain.tree.is_none()), ("SELECT 'spark_sql' AS a", true));
+        let refused = crate::front::expand_front(&host, "SELECT * FROM spark_sql('SELECT 1; SELECT 2')", &views).await.err().map(|e| e.to_string());
+        assert!(refused.as_deref().is_some_and(|e| e.contains("spark_sql takes one query, not 2")), "{refused:?}");
+        Ok(())
     }
 
     /// A statement in Spark SQL is planned from its tree printed (`languages::inline` prints the statement it is in, and
