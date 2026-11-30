@@ -170,7 +170,7 @@ impl Ranges {
         let mut out = Ranges::default();
         for (i, f) in schema.fields().iter().enumerate() {
             let t = f.data_type();
-            if (i < 32 || crate::text::NAMES.contains(&f.name().as_str())) && crate::manifest::orderable(t) && !t.is_floating() {
+            if crate::manifest::ranged(i, f) && !t.is_floating() {
                 if let (Ok(lo), Ok(hi)) = (MinAccumulator::try_new(t), MaxAccumulator::try_new(t)) {
                     out.ranged.push((f.name().clone(), lo, hi));
                     out.at.push(i);

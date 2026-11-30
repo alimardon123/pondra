@@ -12164,6 +12164,14 @@ def row_filters():
     before = pg_said(c, "SELECT id FROM orders ORDER BY id")
     counted = pg_said(c, "SELECT reltuples, relpages FROM pg_class WHERE relname = 'orders'")
     checks["pg_class counts a table a filter holds unknown for its reader"] = counted == [(-1.0, 0)]
+    # (and GET /objects, the console's catalog, tells her none of its rows, bytes or files, which count the rows she may
+    # not read; the superuser's are told: 11-30 audit M11)
+    def told(auth):
+        got = as_(auth, "", method="GET", path="/objects")
+        return next(({k: o[k] for k in ("rows", "bytes", "files")} for o in got["objects"] if o["name"] == "orders"), "not listed") if isinstance(got, dict) else str(got)[:300]
+    counts = {"ann": told(basic("ann", "ann-password-1")), "boss": told(boss)}
+    checks["...and GET /objects tells her no rows, bytes or files of it; the superuser all three"] = counts["ann"] == {"rows": None, "bytes": None, "files": None} \
+        and isinstance(counts["boss"], dict) and all(isinstance(counts["boss"][k], int) for k in ("rows", "bytes", "files"))
     as_(boss, "GRANT SELECT ON orders TO ann WHERE region = 'us'")
     widened = pg_said(c, "SELECT id FROM orders ORDER BY id")
     as_(boss, "REVOKE SELECT ON orders FROM ann WHERE region='eu'")  # (that grant only, matched as kept)
@@ -12328,7 +12336,7 @@ def row_filters():
     checks["under a search path a grant's table is the path's, and its current_user is whoever reads, not whoever grants"] = \
         placed["bob"] == [2] and placed["grants"] == [{"on_name": "crm.orders", "rows": "owner = current_user"}]
     b.close()
-    info = {"said": said, "pg": [before, widened, narrowed, counted], "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
+    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"row_filters": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -12591,6 +12599,12 @@ def max_rows():
     typed = jload(typed_body)
     info["typed"] = {"status": st, "cut": typed.get("cut") if isinstance(typed, dict) else None}
     checks["?format=typed answers \"cut\": 3 and 3 rows"] = isinstance(typed, dict) and typed.get("cut") == 3 and len(typed.get("rows") or []) == 3
+    # (and the agent's answer: its total is the 3 rows ann may be sent, so it says "cut", and has no next: 11-30 audit M9)
+    sg, hg, agent_body = raw(ann, "SELECT id FROM t ORDER BY id", path="/sql?format=agent")
+    agent = jload(agent_body)
+    info["agent"] = {"status": sg, "body": agent}
+    checks["?format=agent answers \"cut\": 3, a total of 3 and 3 rows, and no next"] = isinstance(agent, dict) and agent.get("cut") == 3 \
+        and agent.get("total") == 3 and agent.get("rows") == [[1], [2], [3]] and "next" not in agent
 
     # Postgres as ann: the WARNING notice comes before the rows; a cursor's FETCH ALL answers 3 rows
     notes, pg_rows = [], None
@@ -12670,6 +12684,7 @@ def max_rows():
     info["mcp"] = mq
     checks["the MCP query tool as ann answers 3 rows, and its notices list holds the WARNING line"] = \
         len(mq.get("rows") or []) == 3 and any(n.startswith(CUT3) for n in mq.get("notices") or [])
+    checks["...and says \"cut\": 3 beside its total, as ?format=agent does"] = mq.get("cut") == 3 and mq.get("total") == 3
 
     # Writes run whole: a capped writer's INSERT ... SELECT inserts all 10 rows
     ins = raw(ann, "INSERT INTO u SELECT id FROM t")

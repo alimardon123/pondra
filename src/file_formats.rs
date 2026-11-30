@@ -204,7 +204,7 @@ pub fn parquet() -> &'static dyn TableFileFormat { named(parquet::PARQUET.name()
 pub fn of(f: &crate::data_file::DataFile) -> Result<&'static dyn TableFileFormat> {
     match f.format.as_str() {
         "" => Ok(parquet()),
-        name => named(name).ok_or_else(|| anyhow::anyhow!("{}: a file in the {name} format, which this build doesn't have", f.path)),
+        name => named(name).ok_or_else(|| crate::codes::coded("0A000", format!("{}: a file in the {name} format, which this build doesn't have", f.path))),
     }
 }
 
@@ -219,7 +219,7 @@ pub fn table(file_format: &str) -> Result<&'static dyn TableFileFormat> {
 /// The format `file_format = '…'` names (any case), refused naming the ones this build has when it has no such format.
 pub fn chosen(name: &str) -> Result<&'static dyn TableFileFormat> {
     let name = name.trim().to_lowercase();
-    named(&name).ok_or_else(|| anyhow::anyhow!("file_format: this build has no {name} format (it has {})", all().map(|f| f.name()).collect::<Vec<_>>().join(", ")))
+    named(&name).ok_or_else(|| crate::codes::coded("0A000", format!("file_format: this build has no {name} format (it has {})", all().map(|f| f.name()).collect::<Vec<_>>().join(", "))))
 }
 
 /// What a file's entry says of its format (`DataFile::format`): nothing for Parquet.
@@ -293,7 +293,8 @@ mod tests {
         assert_eq!(read.map(|b| b.unwrap().num_rows()).sum::<usize>(), 3);
     }
 
-    /// A file's entry names its format only when it isn't Parquet; one this build lacks is refused, naming it; files are
+    /// A file's entry names its format only when it isn't Parquet; one this build lacks is refused, naming it, as a feature
+    /// it doesn't support (0A000: so CHECKPOINT passes over its table, `App::checkpoint`); files are
     /// grouped by their formats in the order each is first met.
     #[test]
     fn a_files_format_is_its_entrys() {
@@ -301,8 +302,10 @@ mod tests {
         let (a, b, c) = (file("a", ""), file("b", "lance"), file("c", ""));
         assert_eq!(of(&a).unwrap().name(), "parquet");
         assert_eq!(recorded(of(&a).unwrap()), "", "Parquet goes unsaid");
-        let err = of(&b).err().expect("no lance here").to_string();
-        assert!(err.contains("b: a file in the lance format"), "{err}");
+        let err = of(&b).err().expect("no lance here");
+        assert!(err.to_string().contains("b: a file in the lance format"), "{err}");
+        assert_eq!(crate::codes::of(&err), "0A000", "feature_not_supported, not an internal error");
+        assert_eq!(crate::codes::of(&chosen("Lance").err().expect("no lance here")), "0A000");
         let groups = by_format([&a, &c]).unwrap();
         assert_eq!(groups.iter().map(|(f, g)| (f.name(), g.iter().map(|f| f.path.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>(), [("parquet", vec!["a", "c"])]);
         assert!(by_format([&a, &b]).is_err());
