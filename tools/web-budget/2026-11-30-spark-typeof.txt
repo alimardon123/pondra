@@ -1,0 +1,6 @@
++52_400
+
+Spark's typeof (#958: spark_typeof, Spark's type names for Spark SQL and pondra.spark), measured on CI's modules at
+brotli 11 as web_check.mjs runs it. This PR's module, merged with main as 0f6c31f6: wasm 60,259,523 B, 5,503 B over
+main's 60,254,020 (#954's run); brotli 9,562,333 against 9,496,307, 66.0 KB over, mostly code order, as #899's and
+#837's were. The budget was 9,513,000, so this is the 49.3 KB over it plus 3 KB of room.

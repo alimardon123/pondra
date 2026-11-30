@@ -47,6 +47,7 @@ const FORMATS: &[Format] = &[
     Format { name: "ndjson", content_type: "application/x-ndjson", shape: Some(Shape::Lines), whole: |_, b, _, _| json_lines(b) },
     Format { name: "parquet", content_type: "application/vnd.apache.parquet", shape: None, whole: |_, b, _, _| parquet(b) },
     Format { name: "xlsx", content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", shape: None, whole: |_, b, _, _| crate::xlsx::workbook(b) },
+    Format { name: "agent", content_type: "application/json", shape: None, whole: |s, b, _, _| agent(s, b, agent_budget()) },
 ];
 
 /// The format `name`s (`?format=`): its entry, JSON's when none is named or this build has none of that name.
@@ -722,6 +723,143 @@ pub fn typed(batches: &[RecordBatch], shown: usize, keep: Keep<'_>) -> anyhow::R
     Ok(serde_json::to_vec(&answer)?)
 }
 
+// ---------------------------------------------------------------- the agent's answer
+//
+// `?format=agent`: what an agent pays per token for, in one JSON object: each column once, with its SQL type; the rows as
+// arrays in the columns' order; the total; and `next`, the 0-based position of the first row left out, when the rows were
+// cut to the budget (`SET agent_answer_bytes`, 32 KiB when the session sets none). Each value is written as `json_array`
+// writes it, so a DECIMAL keeps every digit and a NULL is `null`.
+
+/// The budget of an `agent` answer when its session sets none.
+pub const AGENT_BYTES: usize = 32 << 10;
+
+/// What an `agent` answer takes from the layers above it, as the registry's section (`Shown` is the same): a column's SQL
+/// type for its Arrow type's text (`objects::sql_type`), and the session's byte budget (`set::agent_budget`: the session's
+/// `agent_answer_bytes`, read while the statement runs). The engine fills it (`engine.rs`); a build without it writes the
+/// Arrow type's text and the default budget.
+#[derive(Default)]
+pub struct Agent {
+    sql_type: Option<fn(&str) -> String>,
+    budget: Option<fn() -> Option<usize>>,
+}
+
+impl crate::registry::Section for Agent {
+    const NAME: &'static str = "agent answers";
+}
+
+impl Agent {
+    pub fn set(&mut self, sql_type: fn(&str) -> String, budget: fn() -> Option<usize>) {
+        self.sql_type = Some(sql_type);
+        self.budget = Some(budget);
+    }
+}
+
+/// The byte budget an `agent` answer is cut to now: the session's, else `AGENT_BYTES` (a render with no session, a page or a
+/// test, has the default).
+pub fn agent_budget() -> usize {
+    let budget = crate::registry::get().find::<Agent>().and_then(|a| a.budget);
+    budget.and_then(|budget| budget()).unwrap_or(AGENT_BYTES)
+}
+
+/// Rows as an agent reads them (`agent`), cut to the session's budget, and `with`'s fields after them: what a statement
+/// printed (`notices`), a follow's `position`. MCP's tools answer so (`mcp.rs`).
+pub fn agent_answer(batches: &[RecordBatch], with: &[(&str, Value)]) -> Result<String> {
+    agent_cut(batches, agent_budget(), with)
+}
+
+/// `agent_answer` within `budget` bytes, the fields of `with` reserved for in full.
+pub fn agent_cut(batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<String> {
+    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+    Ok(String::from_utf8(agent_with(&schema, batches, budget, with)?)?)
+}
+
+/// An answer as `agent` writes it: its columns, its rows as arrays while the whole answer stays within `budget` bytes (the
+/// first row is always sent, even alone over it), its total, and `next` when rows were left out.
+fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<Vec<u8>> {
+    agent_with(schema, batches, budget, &[])
+}
+
+fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<Vec<u8>> {
+    let sql_type = crate::registry::get().find::<Agent>().and_then(|a| a.sql_type);
+    let columns: Vec<Value> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let arrow = type_name(f.data_type());
+            let sql = sql_type.map_or_else(|| arrow.clone(), |sql| sql(&arrow));
+            j!({"name": f.name(), "type": sql})
+        })
+        .collect();
+    let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let mut out = format!("{{\"columns\":{},\"rows\":[", serde_json::to_string(&columns)?).into_bytes();
+    let mut tail = String::new(); // (`with`'s fields, after `total` and `next`)
+    for (k, v) in with {
+        tail.push_str(&format!(",{}:{}", serde_json::to_string(k)?, serde_json::to_string(v)?));
+    }
+    // (what is written after the rows is reserved for in full, `next` included: a cut answer is never over the budget)
+    let after = format!("],\"total\":{total},\"next\":{total}{tail}}}").len();
+    let mut used = out.len() + after;
+    let mut sent = 0;
+    'cut: for b in batches {
+        let (mut at, mut step) = (0, 1);
+        while at < b.num_rows() {
+            let n = step.min(b.num_rows() - at);
+            for row in agent_rows(&b.slice(at, n))? {
+                let sep = usize::from(sent > 0);
+                if sent > 0 && used + sep + row.len() > budget {
+                    break 'cut;
+                }
+                if sep > 0 {
+                    out.push(b',');
+                }
+                used += sep + row.len();
+                out.extend_from_slice(&row);
+                sent += 1;
+            }
+            at += n;
+            step = (step * 2).min(1024); // (a chunk doubles while all of it fits, so few rows are encoded that are not sent)
+        }
+    }
+    out.extend_from_slice(format!("],\"total\":{total}").as_bytes());
+    if sent < total {
+        out.extend_from_slice(format!(",\"next\":{sent}").as_bytes());
+    }
+    out.extend_from_slice(tail.as_bytes());
+    out.push(b'}');
+    Ok(out)
+}
+
+/// `b`'s rows as JSON arrays of their values in the columns' order, each value as `json_array` writes it (a NULL as `null`).
+fn agent_rows(b: &RecordBatch) -> Result<Vec<Vec<u8>>> {
+    #[derive(serde::Deserialize)]
+    struct Cell<'a> {
+        #[serde(borrow)]
+        v: &'a serde_json::value::RawValue,
+    }
+    let mut columns: Vec<Vec<Vec<u8>>> = vec![];
+    for (f, c) in b.schema_ref().fields().iter().zip(b.columns()) {
+        // (one column alone, named `v`: a row object whose key no other column shares, though two columns may share a name)
+        let one_schema = Arc::new(Schema::new(vec![f.as_ref().clone().with_name("v")]));
+        let one = RecordBatch::try_new_with_options(one_schema, vec![c.clone()], &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?;
+        let bytes = json_array([&one], true)?;
+        let cells: Vec<Cell> = serde_json::from_slice(&bytes)?;
+        columns.push(cells.iter().map(|x| x.v.get().as_bytes().to_vec()).collect());
+    }
+    Ok((0..b.num_rows())
+        .map(|r| {
+            let mut row = vec![b'['];
+            for (i, col) in columns.iter().enumerate() {
+                if i > 0 {
+                    row.push(b',');
+                }
+                row.extend_from_slice(&col[r]);
+            }
+            row.push(b']');
+            row
+        })
+        .collect())
+}
+
 /// A column as JavaScript can hold it exactly: decimals as their digits (`1.50`), and 64-bit
 /// integers past 2^53 as text.
 fn exact(c: &datafusion::arrow::array::ArrayRef) -> anyhow::Result<datafusion::arrow::array::ArrayRef> {
@@ -1034,7 +1172,7 @@ pub fn storable(batch: &RecordBatch) -> Result<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Float64Array, Int64Array, StringArray, StringViewArray};
+    use datafusion::arrow::array::{BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray, StringViewArray};
     use datafusion::arrow::compute::{cast, concat_batches};
     use datafusion::arrow::datatypes::{Field, Fields};
     use datafusion::arrow::ipc::reader::StreamReader;
@@ -1242,5 +1380,90 @@ mod tests {
         let schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(StringArray::from(vec![text.as_str()])) as ArrayRef]).unwrap();
         assert_eq!(piece_rows(&batch), vec![batch.clone()]);
+    }
+
+    /// `(id BIGINT, item VARCHAR)` of `rows` rows: the id is the row's number from 1, the item is `item`'s for its row.
+    fn id_item(rows: usize, item: impl Fn(usize) -> Option<String>) -> RecordBatch {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("item", DataType::Utf8, true)]);
+        let items: Vec<Option<String>> = (0..rows).map(item).collect();
+        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(1..=rows as i64)), Arc::new(StringArray::from(items))];
+        RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+    }
+
+    /// The answer `agent` writes for `batches` in the budget, as JSON.
+    fn agent_of(batches: &[RecordBatch], budget: usize) -> Value {
+        let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+        serde_json::from_slice(&agent(&schema, batches, budget).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn agent_answers_columns_with_sql_types_rows_as_arrays_and_the_total() -> Result<()> {
+        let b = id_item(2, |i| (i == 0).then(|| "tea".to_string()));
+        let out = agent(&b.schema(), &[b.clone()], AGENT_BYTES)?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            r#"{"columns":[{"name":"id","type":"BIGINT"},{"name":"item","type":"VARCHAR"}],"rows":[[1,"tea"],[2,null]],"total":2}"#
+        );
+        assert_eq!((format(Some("agent")).name, streams(Some("agent")), content_type(Some("agent"))), ("agent", false, "application/json"));
+        let none = agent_of(&[], AGENT_BYTES);
+        assert_eq!(none, j!({"columns": [], "rows": [], "total": 0}), "no columns, no rows: a statement that is DDL");
+        let empty = RecordBatch::new_empty(b.schema());
+        assert_eq!(agent_of(&[empty], AGENT_BYTES), j!({"columns": [{"name": "id", "type": "BIGINT"}, {"name": "item", "type": "VARCHAR"}], "rows": [], "total": 0}));
+        Ok(())
+    }
+
+    #[test]
+    fn agent_writes_a_decimal_with_every_digit() -> Result<()> {
+        let digits = 12_345_678_901_234_567_890_123_456_781_234_567_890i128; // 38 digits: 28 before the point, 10 after
+        let amounts = Decimal128Array::from(vec![Some(digits), None]).with_precision_and_scale(38, 10)?;
+        let b = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("amount", DataType::Decimal128(38, 10), true)])), vec![Arc::new(amounts) as ArrayRef])?;
+        let out = String::from_utf8(agent(&b.schema(), &[b.clone()], AGENT_BYTES)?)?;
+        assert!(out.contains(r#""columns":[{"name":"amount","type":"DECIMAL(38, 10)"}]"#), "{out}");
+        assert!(out.contains(r#""rows":[[1234567890123456789012345678.1234567890],[null]]"#), "{out}");
+        Ok(())
+    }
+
+    #[test]
+    fn agent_cuts_rows_to_the_budget_and_says_where_they_stop() -> Result<()> {
+        let b = id_item(100, |_| Some("xxxxxxxxxx".to_string()));
+        let budget = 400;
+        let out = agent(&b.schema(), &[b.clone()], budget)?;
+        let v: Value = serde_json::from_slice(&out)?;
+        let rows = v["rows"].as_array().expect("rows");
+        assert!(rows.len() > 1 && rows.len() < 100, "{} rows fit", rows.len());
+        assert_eq!((v["total"].as_u64(), v["next"].as_u64()), (Some(100), Some(rows.len() as u64)), "the first row left out is next");
+        assert_eq!((rows[0][0].as_u64(), rows[rows.len() - 1][0].as_u64()), (Some(1), Some(rows.len() as u64)), "the first rows, in order");
+        assert!(out.len() <= budget, "{} bytes over a budget of {budget}", out.len());
+        let all = agent_of(&[b.clone()], 1 << 20);
+        assert!(all.get("next").is_none(), "every row fits: no next");
+        assert_eq!((all["rows"].as_array().map(Vec::len), all["total"].as_u64()), (Some(100), Some(100)));
+        Ok(())
+    }
+
+    #[test]
+    fn agent_sends_a_row_bigger_than_the_budget_and_says_one_more_is_there() {
+        let big = "y".repeat(10_000);
+        let three = agent_of(&[id_item(3, |_| Some(big.clone()))], 100);
+        assert_eq!(three["rows"].as_array().map(Vec::len), Some(1), "the first row, alone, over the budget");
+        assert_eq!((three["next"].as_u64(), three["total"].as_u64()), (Some(1), Some(3)));
+        assert_eq!(three["rows"][0][1].as_str().map(str::len), Some(10_000));
+        let one = agent_of(&[id_item(1, |_| Some(big.clone()))], 100);
+        assert!(one.get("next").is_none(), "one row, and it is all of the answer");
+        assert_eq!(one["rows"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn agent_writes_nulls_as_null_in_every_type() -> Result<()> {
+        let b = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true), Field::new("f", DataType::Float64, true), Field::new("b", DataType::Boolean, true)])),
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(2)])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![Some(1.5), None])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![None, Some(true)])) as ArrayRef,
+            ],
+        )?;
+        let v = agent_of(&[b], AGENT_BYTES);
+        assert_eq!(v["rows"], j!([[null, 1.5, null], [2, null, true]]));
+        Ok(())
     }
 }
