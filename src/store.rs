@@ -970,6 +970,9 @@ pub struct TableMeta {
 impl TableMeta {
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }
+    /// The log's last commit before the table was made: a segment at or below it that holds rows under this name holds
+    /// another table's (one this replaced, or a dropped one of the same name), so the log's readers start after it.
+    pub fn begins(&self) -> u64 { self.made.map_or(0, |(n, _)| n) }
 
     /// Is this column an upsert table's delete markers (`_deleted`)? Others never see it: published,
     /// its rows are positions (`tier::shadow`), and Iceberg keeps the name for its own.
