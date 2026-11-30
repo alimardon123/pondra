@@ -190,11 +190,23 @@ impl App {
     pub fn log(&self) -> anyhow::Result<&Log> { self.log.as_deref().ok_or_else(|| anyhow::anyhow!("read-only node")) }
 
     /// Phase 6's entry (step 8, l6/step8-run-plan.md): a statement as the front made it (`front::Expanded`), its `$n`
-    /// bound to `params`, planned and run. Until it plans from `front.tree` (L1's part), it runs `front.text`, whose
-    /// tree the statement's context keeps, so the engine plans it without parsing it again.
+    /// bound to `params`, planned and run. It is planned from `front.tree`, the front's parse, handed down as a value
+    /// (`engine::planned_from`) and rewritten as a tree (`sys::planned_front`); with none, its text is parsed once. The
+    /// text goes along for what reads it as text: its history, the nodes a spread query is sent to, the checks of what it
+    /// reads (`here_only_for`).
     pub async fn query_front(&self, front: &crate::front::Expanded, params: &[datafusion::scalar::ScalarValue], spread: Option<&str>, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
         anyhow::ensure!(params.is_empty(), "typed parameters are bound in phase 6, which takes none yet");
-        self.query(&front.text, spread, scope).await
+        match self.query_planned(&crate::sys::planned_front(front)?, spread, scope).await {
+            // (as `query`: `*` left as it is when `sys::hide`'s EXCLUDE names a column its table lacks)
+            Err(e) if crate::query::handed().is_none() && excluded(&front.text, &format!("{e:#}")) => self.query_as(&crate::asof::as_of(&front.text)?, spread, false, scope).await,
+            r => r,
+        }
+    }
+
+    /// `query_as` for a statement the front made, planned from its tree (`query_front`), its work on the heap as there.
+    #[inline(never)]
+    fn query_planned<'a>(&'a self, front: &'a crate::front::Expanded, spread: Option<&'a str>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<RecordBatch>>> {
+        Box::pin(crate::ext::listing(self.query_listed(&front.text, front.tree.as_ref(), spread, false, scope)))
     }
 
     /// Run a query for `scope` (its asker's: `routines::Who`): across the cluster when the tables are big (`spread`: "1"
@@ -214,7 +226,7 @@ impl App {
     /// procedures calling procedures 16 deep don't run out of stack.
     #[inline(never)]
     pub fn query_as<'a>(&'a self, query: &'a str, spread: Option<&'a str>, files: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<RecordBatch>>> {
-        Box::pin(crate::ext::listing(self.query_listed(query, spread, files, scope))) // (every door: files listed once a statement)
+        Box::pin(crate::ext::listing(self.query_listed(query, None, spread, files, scope))) // (every door: files listed once a statement)
     }
 
     /// Whether `query` must run on this node alone: rows sent with the request are here only; so are
@@ -231,16 +243,17 @@ impl App {
 
     /// A query on one of the node's turns (`TURNS`): a query run inside another one this task runs
     /// (a procedure's, a view's) is served by the turn its caller holds, never waiting for one.
-    async fn query_listed(&self, query: &str, spread: Option<&str>, files: bool, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
+    /// `tree`: `query`'s parse, when the caller has it (`query_front`).
+    async fn query_listed(&self, query: &str, tree: Option<&crate::context::Parsed>, spread: Option<&str>, files: bool, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
         if TURN.try_with(|_| ()).is_ok() {
-            return self.run_query(query, spread, files, false, scope).await; // (a query inside another one: never the door's answer)
+            return self.run_query(query, tree, spread, files, false, scope).await; // (a query inside another one: never the door's answer)
         }
         let _turn = turn().await?; // (held until the answer is made)
-        TURN.scope((), self.run_query(query, spread, files, true, scope)).await
+        TURN.scope((), self.run_query(query, tree, spread, files, true, scope)).await
     }
 
     /// `top`: the query a door sent (it took a turn), whose answer may go to the door in pieces (`query::collect_or_send`).
-    async fn run_query(&self, query: &str, spread: Option<&str>, files: bool, top: bool, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
+    async fn run_query(&self, query: &str, tree: Option<&crate::context::Parsed>, spread: Option<&str>, files: bool, top: bool, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
         use crate::metrics::add;
         let m = &self.lake.node.metrics; // (the node's own counters: `metrics::Metrics`)
         if crate::pg_catalog::asked(query) {
@@ -276,7 +289,7 @@ impl App {
             crate::explain::prepare(&ctx, query); // (each operator's expected rows: `explain::expected`)
             let peak = &crate::query::peak_pool(&ctx); // (this statement's own memory pool: the peak its cost reports; the closure below runs again on a retry)
             let out = crate::query::frugally(&self.lake.node, &ctx, |ctx| async move {
-                let df = crate::engine::sql(&ctx, query).await?;
+                let df = crate::engine::sql_from(&ctx, query, tree).await?; // (from the front's parse, where the caller has it)
                 crate::query::mark("parsed to logical plan");
                 let (state, logical) = df.into_parts();
                 let task = crate::query::task_with_peak(&state, peak)?;

@@ -231,6 +231,7 @@ pub fn trees() -> &'static Trees {
 /// caller shows, and its tree where the front wrote one (`tree`, the statement context's kept parse of `text`). None: the
 /// text is the statement as it came, which the run parses once (`context::parse`). Phase 6 plans from it
 /// (`App::query_front`).
+#[derive(Clone)]
 pub struct Expanded {
     pub text: String,
     pub tree: Option<crate::context::Parsed>,

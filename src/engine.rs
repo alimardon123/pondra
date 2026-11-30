@@ -476,7 +476,15 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 /// the tree). A session in another dialect reads its own lambdas, and its own strings: read as the
 /// generic dialect, Databricks' `"a"` became a column.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    sql_checked(ctx, sql, |plan| Ok(read_only().verify_plan(plan)?)).await
+    sql_from(ctx, sql, None).await
+}
+
+/// `sql` for the front's statement (phase 6, step 8): planned from `tree`, the front's parse of `sql`, where it made one
+/// (`planned_from`).
+pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    let plan = planned_from(ctx, sql, tree).await?;
+    read_only().verify_plan(&plan)?;
+    run(ctx, plan).await
 }
 
 /// A user's statement planned as `sql` plans it, refused unless `may` allows its plan. `may` runs before
@@ -489,7 +497,12 @@ pub async fn sql_checked(ctx: &SessionContext, sql: &str, may: impl Fn(&LogicalP
 
 /// A user's statement planned, and nothing run: `run` runs the plan. A caller that must judge the plan first, or hold a
 /// lock across the run, takes the two apart. Planning makes no change; a DDL statement takes effect when it runs.
-pub async fn planned(ctx: &SessionContext, sql: &str) -> anyhow::Result<LogicalPlan> {
+pub async fn planned(ctx: &SessionContext, sql: &str) -> anyhow::Result<LogicalPlan> { planned_from(ctx, sql, None).await }
+
+/// `planned`, from `tree` when the caller has the statement's parse (the front's: `App::query_front`), handed down as a
+/// value rather than found again by its text in the statement's context (`parsed::already`, which a caller with none
+/// still goes by). `tree` is `sql`'s parse: the one-parse check holds it to DataFusion's parse of `sql` (`checked`).
+pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
     let state = ctx.state(); // (one copy of the session's state: each is a clone of all of it, ~80K instructions a query)
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
@@ -498,7 +511,7 @@ pub async fn planned(ctx: &SessionContext, sql: &str) -> anyhow::Result<LogicalP
     let as_looks = generic && state.config().options().sql_parser.recursion_limit.get() == LOOKS_DEPTH;
     let (stmt, kept) = match crate::friendly::lambdas(sql).filter(|_| generic) {
         Some(stmt) => (Some(stmt), false),
-        None => match as_looks.then(|| parsed_query(sql)).flatten() {
+        None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
             Some(stmt) => (Some(stmt), true),
             None => (None, false),
         },
@@ -535,9 +548,9 @@ const LOOKS_DEPTH: usize = 50;
 /// DataFusion parses a query as this parse did: sqlparser's tokenizer and parser, for any statement but its own CREATE,
 /// COPY, EXPLAIN and RESET. So only one statement that is a query is taken, and a text that didn't parse is parsed by
 /// DataFusion, for its own words.
-fn parsed_query(sql: &str) -> Option<datafusion::sql::parser::Statement> {
+fn parsed_query(parsed: Option<crate::context::Parsed>) -> Option<datafusion::sql::parser::Statement> {
     use datafusion::sql::sqlparser::ast::Statement;
-    match crate::parsed::already(sql)?.as_ref() {
+    match parsed?.as_ref() {
         Ok(stmts) => match stmts.as_slice() {
             [q @ Statement::Query(_)] => Some(datafusion::sql::parser::Statement::Statement(Box::new(q.clone()))),
             _ => None,
@@ -556,7 +569,7 @@ pub(crate) fn kept_query(state: &datafusion::execution::SessionState, sql: &str)
         return None;
     }
     if crate::parsed::already(sql).is_some() || !["select", "with", "values", "from"].contains(&crate::text::head(sql).as_str()) {
-        return parsed_query(sql);
+        return parsed_query(crate::parsed::already(sql));
     }
     // (a query's head: DataFusion would parse it as this does; kept in the statement's context for its plan)
     match crate::parsed::generic(sql) {
@@ -933,7 +946,7 @@ mod tests {
             let (text, kept) = (0..20)
                 .find_map(|_| {
                     let text = crate::text::text_kept(stmts.clone());
-                    parsed_query(&text).map(|kept| (text, kept))
+                    parsed_query(crate::parsed::already(&text)).map(|kept| (text, kept))
                 })
                 .expect("kept as its text's parse");
             assert_eq!(text, r#"SELECT (x + 1) AS "x + 1" FROM t WHERE x > 1"#);
