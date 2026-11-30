@@ -181,6 +181,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod cache;
 #[cfg(feature = "lake")] mod catalogs;
 #[cfg(feature = "lake")] mod change;
+#[cfg(feature = "lake")] mod follow; // (one follow reader for /watch, Flight and MCP: step 13-3)
 #[cfg(feature = "lake")] mod copy;
 #[cfg(feature = "lake")] pub mod crypto;
 #[cfg(feature = "lake")] mod cursors;
