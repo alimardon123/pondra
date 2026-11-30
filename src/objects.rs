@@ -1221,11 +1221,14 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
 
 /// A column's *about* as `SET (…)`'s options, written back: `label = 'Net revenue', synonyms = ['sales', 'turnover']`.
 pub fn about_sql(about: &About) -> String {
-    let value = |v: &Value| match v {
-        Value::String(s) => literal(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(|s| literal(s.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", ")),
-        v => literal(&v.to_string()),
-    };
+    fn value(v: &Value) -> String {
+        match v {
+            Value::String(s) => literal(s),
+            Value::Array(a) => format!("[{}]", a.iter().map(value).collect::<Vec<_>>().join(", ")),
+            Value::Null => "NULL".into(),
+            v => v.to_string(), // (a number or a boolean, bare, so it reads back as itself)
+        }
+    }
     about.iter().map(|(k, v)| format!("{k} = {}", value(v))).collect::<Vec<_>>().join(", ")
 }
 

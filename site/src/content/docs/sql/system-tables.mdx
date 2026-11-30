@@ -300,22 +300,23 @@ part of that table, and not its definition.
 | `type` | a column's or parameter's type, or null |
 | `comment` | a column's comment, or null |
 | `definition` | a key's, link's, check's or expectation's SQL, or a parameter's `DEFAULT`; else null |
+| `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-a-column-means)): one column for each option `pondra.about_options` lists, `synonyms` joined with `, `; null where none is said |
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when
-every word is in one of its fields: its name, its comment, its definition, or for a concept the names
+every word is in one of its fields: its name, a column's label and synonyms, its comment, its definition, or for a concept the names
 other products use for it, so `pondra.find('foreign key')` finds the `link` part and
 `pondra.find('pipeline')` the `flow` pattern. `kind => 'column'` searches one kind only, and then no
 concepts.
 
 | Column | Meaning |
 |---|---|
-| `rank` | its place in the answer: a name that is the whole text first, then by the field that matched (name before comment before definition), then shorter names first |
+| `rank` | its place in the answer: a name that is the whole text first, then by the field that matched (name before label, synonyms, comment and definition), then shorter names first |
 | `is` | `object`, `part` or `pattern` (a concept is listed under what it is) |
 | `kind` | its kind |
 | `lake`, `schema`, `object` | where it is (the object itself, or the one a part is inside); null for a concept |
 | `name` | its name |
 | `about` | its comment, or a concept's line from [`pondra.kinds`](#every-object) |
-| `matched` | the field that held the words: `name`, `comment`, `definition`, `also` or `about` |
+| `matched` | the field that held the words: `name`, `label`, `synonyms`, `comment`, `definition`, `also` or `about` |
 
 ```sql
 CREATE TABLE sales (id BIGINT, net DOUBLE, region VARCHAR);
@@ -345,6 +346,21 @@ SELECT rank, is, kind, object, name, matched FROM pondra.find('revenue');
 +------+------+--------+--------+------+---------+
 | 1    | part | column | sales  | net  | comment |
 +------+------+--------+--------+------+---------+
+```
+
+A column's own words for itself find it too:
+
+```sql
+ALTER TABLE sales ALTER COLUMN net SET (label = 'Net revenue', synonyms = ['turnover', 'takings']);
+SELECT kind, object, name, matched FROM pondra.find('turnover');
+```
+
+```text
++--------+--------+------+----------+
+| kind   | object | name | matched  |
++--------+--------+------+----------+
+| column | sales  | net  | synonyms |
++--------+--------+------+----------+
 ```
 
 Other products' words find Pondra's concepts:

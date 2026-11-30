@@ -111,6 +111,8 @@ pub struct Listed {
     pub filtered: bool,
     /// What `COMMENT ON TABLE` or `VIEW` says of it.
     pub about: Option<String>,
+    /// What a view's columns mean, by column (`about.rs`); a table's are on its columns (`meta`).
+    pub columns_about: std::collections::BTreeMap<String, crate::store::About>,
 }
 
 impl Listed {
@@ -177,12 +179,12 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             let found = materialized.get(name).or_else(|| materialized.get(name.trim_end_matches("_final"))).or_else(|| materialized.get(&crate::once::open(name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned() });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default() });
         }
         for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
             let (schema, view) = split(&k[2..]);
             let about = about.get(&k[2..]).cloned();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about });
         }
     }
     if !scope.whole() {

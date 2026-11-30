@@ -125,6 +125,16 @@ later step, never ignored. `pondra.about_options` lists them:
 
 A column's comment stays `COMMENT ON COLUMN`'s.
 
+Agents and tools read it where they read the columns. MCP's `list_tables` puts each key beside the column's name
+(a view lists the columns that say what they mean), `find` matches a label and synonyms, so an agent asked
+about turnover finds `revenue`, and [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things)
+has a column for each key:
+
+```sql
+SELECT name, label, synonyms, unit FROM pondra.parts WHERE object = 'sales' AND name = 'revenue';
+SELECT kind, name, matched FROM pondra.find('turnover', kind => 'measure');
+```
+
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says

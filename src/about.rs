@@ -100,7 +100,7 @@ pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
     let keys = crate::registry::get().find::<Keys>().map(|k| k.all()).unwrap_or_default();
     Ok(match read_in(w, keys) {
         Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]),
-        Err(e) => Stmt::Invalid(format!("{e:#}")),
+        Err(e) => Stmt::of_error(&e, format!("{e:#}")),
     })
 }
 

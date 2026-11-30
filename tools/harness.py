@@ -25386,6 +25386,21 @@ def measures():
         "ALTER VIEW meant ALTER COLUMN status SET (instructions = 'paid, open or void')" in with_status \
         and "ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')" in view_def and "instructions" not in view_def \
         and "ALTER TABLE meant_t ALTER COLUMN territory SET (synonyms = ['area'])" in table_def and "label" not in table_def
+    # agents read it (S1-2): find matches a label and synonyms, pondra.parts has a column for each key, and MCP's list_tables
+    # puts the keys beside a column's name (a view lists the columns that say what they mean)
+    by_synonym = q("SELECT kind, object, name, matched FROM pondra.find('turnover')")
+    by_label = q("SELECT object, name, matched FROM pondra.find('net revenue', kind => 'measure') WHERE object = 'meant'")
+    in_parts = q("SELECT object, name, label, synonyms, unit FROM pondra.parts WHERE object IN ('meant', 'meant_t') AND (label IS NOT NULL OR synonyms IS NOT NULL) ORDER BY object, name")
+    listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
+                  headers={"content-type": "application/json"})
+    listed = {t["table"]: t for t in json.loads(listed["result"]["content"][0]["text"])["tables"]}
+    info["meaning_read"] = [by_synonym, by_label, in_parts, listed.get("meant"), listed.get("meant_t")]
+    checks["agents read a column's meaning: find matches its label and synonyms, pondra.parts and MCP's list_tables show it"] = \
+        by_synonym == [{"kind": "measure", "object": "meant", "name": "revenue", "matched": "synonyms"}] \
+        and by_label == [{"object": "meant", "name": "revenue", "matched": "label"}] \
+        and in_parts == [{"object": "meant", "name": "revenue", "label": "Net revenue", "synonyms": "sales, turnover", "unit": "USD"}, {"object": "meant_t", "name": "territory", "synonyms": "area"}] \
+        and listed["meant"].get("columns") == [{"name": "revenue", "label": "Net revenue", "synonyms": ["sales", "turnover"], "unit": "USD"}] \
+        and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
         ("ALTER VIEW meant ALTER COLUMN revenue SET (over_time = 'last')", "S3"),
@@ -25394,8 +25409,8 @@ def measures():
     ]
     meaning_refused = [http(s) for s, _ in meaning_refusals]
     info["meaning_refused"] = meaning_refused
-    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name"] = \
-        all(st_code >= 400 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
+    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name, each with its own code (never a server error)"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)

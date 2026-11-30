@@ -135,7 +135,9 @@ fn tools() -> Value {
          "description": "Every table and view, as SQL names it (schema.table in a schema other than public; attached lakes' as lake.table or lake.schema.table): \
              its columns; its kind — append, upsert (a primary key: the newest row per key wins), merge (rows per key combine, e.g. sum) \
              or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner \
-             wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row."},
+             wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row. \
+             A column may also say what it means: its label, synonyms (other words people use for it), format, unit and \
+             instructions; a view lists only the columns that do."},
         {"name": "query", "annotations": {"readOnlyHint": true}, "inputSchema": args(sql.clone(), &["sql"]),
          "description": format!("Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' \
              order, `total`, and `next`, the first row left out, when the answer was cut at agent_answer_bytes ({} bytes; SET \
@@ -263,12 +265,19 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
     let mut tables = vec![];
     for o in crate::ddl::listed_for(&app.lake, scope).await? {
         let table = o.named(&here);
+        // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name)
+        let meant = |mut column: Value, about: Option<&crate::store::About>| {
+            about.into_iter().flatten().for_each(|(k, v)| column[k] = v.clone());
+            column
+        };
         let Some(m) = &o.meta else {
-            tables.push(json!({"table": table, "kind": "view", "view": o.sql, "about": o.about})); // (CREATE VIEW: run when read)
+            // (CREATE VIEW: run when read, so its columns are planned, not listed; those that say what they mean are)
+            let columns: Vec<Value> = o.columns_about.iter().filter(|(c, _)| o.reads(c)).map(|(c, a)| meant(json!({"name": c}), Some(a))).collect();
+            tables.push(json!({"table": table, "kind": "view", "view": o.sql, "about": o.about, "columns": (!columns.is_empty()).then_some(columns)}));
             continue;
         };
         let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
-        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| json!({"name": c, "type": sql_type(m, c, t)})).collect();
+        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| meant(json!({"name": c, "type": sql_type(m, c, t)}), m.col(c).and_then(|c| c.about.as_deref()))).collect();
         // (a key it may not read all of: no kind, key or merge either, which would say there is one: `Listed::keyed`)
         tables.push(json!({"table": table, "kind": o.keyed().then_some(kind), "key": o.key(), "merge": o.merge(), "columns": columns, "view": o.sql, "about": o.about}));
     }
