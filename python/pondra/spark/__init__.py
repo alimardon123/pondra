@@ -534,11 +534,14 @@ class SparkSession:
                     rows, names = [(r,) for r in rows], names or ["value"]
                 cols = names or [f"_{i + 1}" for i in range(len(rows[0]))]
                 rows = [dict(zip(cols, r)) for r in rows]
-            rows = [{k: _plain(v) for k, v in r.items()} for r in rows]
+            maps = _map_columns(rows)
+            rows = [{k: v if k in maps else _plain(v) for k, v in r.items()} for r in rows]
             rows = _as_text(rows)
             empty = not rows
             import pyarrow as pa
             data = pa.Table.from_pylist(rows) if rows else pa.table({n: [] for n in names})
+            if maps:  # (a dict is Spark's map, where Arrow would make a struct of it)
+                data = pa.table({n: _map_array(maps[n], [r.get(n) for r in rows]) if n in maps else data.column(n) for n in data.column_names})
         if empty and names:  # (a zero-row Arrow table loses its columns on the node: the named columns are made in SQL)
             frame = self.con.sql(f"SELECT {', '.join(f'NULL AS {_quote(n)}' for n in names)} WHERE FALSE")
         else:
@@ -639,6 +642,30 @@ class UserDefinedFunction:
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
     return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+
+
+def _map_columns(rows):
+    """The columns of rows (dicts) whose values are dicts, PySpark's maps, each with its key and value types as Arrow infers
+    them from every key and every value: {name: (key type, value type)}. A dict inside a list or a Row stays a struct."""
+    import pyarrow as pa
+    out = {}
+    for n in (rows[0] if rows else {}):
+        vals = [r.get(n) for r in rows if r.get(n) is not None]
+        if vals and all(isinstance(v, dict) for v in vals):
+            keys = [k for v in vals for k in v]
+            items = [_plain(x) for v in vals for x in v.values()]
+            try:
+                out[n] = (pa.array(keys).type, pa.array(items).type)
+            except (pa.ArrowInvalid, pa.ArrowTypeError):  # (keys or values of more than one type: a struct, as before)
+                continue
+    return out
+
+
+def _map_array(types, values):
+    """A column's dicts as an Arrow map of `types` (key, value), None a NULL map."""
+    import pyarrow as pa
+    k, v = types
+    return pa.array([None if d is None else [(a, _plain(b)) for a, b in d.items()] for d in values], type=pa.map_(k, v))
 
 
 def _plain(v):

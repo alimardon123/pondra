@@ -25571,7 +25571,7 @@ def sparksql():
     lake = new_lake()
     node = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 12}").start()  # (its Postgres port: a session there reads Spark SQL too)
     db = _client(A.port)
-    from pondra.spark import SparkSession, functions as F
+    from pondra.spark import Row, SparkSession, functions as F
     spark = SparkSession(db)
     q = lambda s: sql(A.port, s)
     checks, info = {}, {}
@@ -25784,6 +25784,26 @@ def sparksql():
         and mk["names"] == ["mask(data, X, x, n, NULL)", "mask(data, Y, x, n, NULL)", "to_binary(hx)", "try_to_binary(u, utf-8)"] \
         and mk["distinct"] == [["a, b, c", "abc"]] and mk["distinct names"] == ["string_agg(DISTINCT strings, , )", "listagg(DISTINCT strings, NULL)"] \
         and "mask" in mk["Pondra's SQL"]
+    # (a dict in a row is a map, as PySpark makes it, and F.element_at and F.try_element_at read it: PySpark's docstring examples)
+    held = spark.createDataFrame([({"a": 1.0, "b": 2.0}, "a", ["a", "b", "c"])], ["data", "b", "xs"])
+    got["dict rows"] = tried(lambda: {
+        "types": held.dtypes,
+        "rows": [r.asDict() for r in held.collect()],
+        "element_at": [list(r) for r in held.select(F.element_at("data", F.lit("a")), F.element_at("data", "b"), F.element_at("data", F.lit("c")),
+                                                    F.element_at("xs", 1), F.element_at("xs", -1)).collect()],
+        "try_element_at": [list(r) for r in held.select(F.try_element_at("data", "b"), F.try_element_at("data", F.lit("c")), F.try_element_at("xs", F.lit(1)),
+                                                        F.try_element_at("xs", F.lit(-1)), F.try_element_at("xs", F.lit(4))).collect()],
+        "names": held.select(F.element_at("data", "b"), F.try_element_at("data", "b"), F.try_element_at("xs", F.lit(-1))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT element_at(array('a', 'b', 'c'), 2) AS e").collect()],
+        "a Row is a struct": spark.createDataFrame([(Row(x=1),)], ["r"]).dtypes,
+    })
+    dr = got["dict rows"]
+    checks["a dict in a row is a map, as PySpark makes it (a Row a struct), and F.element_at (a string a key) and F.try_element_at (a string a column) read it as PySpark's docstrings do"] = \
+        isinstance(dr, dict) and dr["types"][0][1].startswith("map<") and dr["types"][1] == ("b", "string") \
+        and dr["rows"] == [{"data": {"a": 1.0, "b": 2.0}, "b": "a", "xs": ["a", "b", "c"]}] \
+        and dr["element_at"] == [[1.0, 2.0, None, "a", "c"]] and dr["try_element_at"] == [[1.0, None, "a", "c", None]] \
+        and dr["names"] == ["element_at(data, b)", "try_element_at(data, b)", "try_element_at(xs, -1)"] and dr["spark.sql"] == [["b"]] \
+        and dr["a Row is a struct"][0][1].startswith("struct<")
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

@@ -36,7 +36,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
     ctx.register_udf(ScalarUDF::new_from_impl(Mask::new()));
     [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
-    ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new()));
+    ["spark_try_element_at", "spark_element_at"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     ctx
 }
@@ -64,7 +64,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     let mut names: std::collections::HashMap<String, String> = shared.iter().flat_map(|f| std::iter::once(f.name().to_string()).chain(f.aliases().iter().cloned()).map(|n| (n, format!("spark_{}", f.name())))).collect();
     names.insert("typeof".into(), TYPEOF.into()); // (Spark SQL's typeof is Spark's own: `TypeOf`)
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
-    names.extend(["mask", "to_binary", "try_to_binary", "try_element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
+    names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
@@ -374,15 +374,17 @@ fn unbase64(s: &str) -> Option<Vec<u8>> {
 /// Spark's `try_element_at(collection, extraction)` as `spark_try_element_at`: of an array, the element at a 1-based index
 /// (a negative one counts from the end), NULL where there is none (0 and out of range); of a map, the value at the key, NULL
 /// when the key is absent. Simplified to DataFusion's `array_element`, and of a map to `map_extract` then `array_element`
-/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`.
+/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is the same
+/// one as `spark_element_at`, Spark's answer without ANSI (NULL past the end), but for index 0, NULL here where Spark raises.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TryElementAt {
+    name: &'static str,
     signature: Signature,
 }
 
 impl TryElementAt {
-    fn new() -> TryElementAt {
-        TryElementAt { signature: Signature::user_defined(Volatility::Immutable) }
+    fn new(name: &'static str) -> TryElementAt {
+        TryElementAt { name, signature: Signature::user_defined(Volatility::Immutable) }
     }
 }
 
@@ -396,48 +398,51 @@ fn map_types(entries: &datafusion::arrow::datatypes::FieldRef) -> Option<(DataTy
 
 impl ScalarUDFImpl for TryElementAt {
     fn name(&self) -> &str {
-        "spark_try_element_at"
+        self.name
     }
     fn signature(&self) -> &Signature {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        let short = &self.name["spark_".len()..];
         use DataType::*;
         match types {
             [Null, _] => Ok(vec![Null, Int64]),
             [List(_) | LargeList(_), Null | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64] => Ok(vec![types[0].clone(), Int64]),
-            [List(_) | LargeList(_), other] => datafusion::common::plan_err!("try_element_at(array, index): the index is an integer, not {}", spark_type(other)),
+            [List(_) | LargeList(_), other] => datafusion::common::plan_err!("{short}(array, index): the index is an integer, not {}", spark_type(other)),
             [Map(entries, _), _] => match map_types(entries) {
                 Some((key, _)) => Ok(vec![types[0].clone(), key]),
-                None => datafusion::common::plan_err!("try_element_at: a map's entries are a struct of its key and value"),
+                None => datafusion::common::plan_err!("{short}: a map's entries are a struct of its key and value"),
             },
-            [other, _] => datafusion::common::plan_err!("try_element_at(collection, extraction) takes an array or a map, not {}", spark_type(other)),
-            _ => datafusion::common::plan_err!("try_element_at takes two arguments: try_element_at(collection, extraction)"),
+            [other, _] => datafusion::common::plan_err!("{short}(collection, extraction) takes an array or a map, not {}", spark_type(other)),
+            _ => datafusion::common::plan_err!("{short} takes two arguments: {short}(collection, extraction)"),
         }
     }
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
+        let short = &self.name["spark_".len()..];
         match &types[0] {
             DataType::Null => Ok(DataType::Null),
             DataType::List(f) | DataType::LargeList(f) => Ok(f.data_type().clone()),
             DataType::Map(entries, _) => match map_types(entries) {
                 Some((_, value)) => Ok(value),
-                None => datafusion::common::plan_err!("try_element_at: a map's entries are a struct of its key and value"),
+                None => datafusion::common::plan_err!("{short}: a map's entries are a struct of its key and value"),
             },
-            other => datafusion::common::plan_err!("try_element_at takes an array or a map, not {}", spark_type(other)),
+            other => datafusion::common::plan_err!("{short} takes an array or a map, not {}", spark_type(other)),
         }
     }
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
-        datafusion::common::internal_err!("spark_try_element_at runs as array_element or map_extract, which it is simplified to")
+        datafusion::common::internal_err!("{} runs as array_element or map_extract, which it is simplified to", self.name)
     }
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> datafusion::common::Result<ExprSimplifyResult> {
+        let short = &self.name["spark_".len()..];
         use datafusion::logical_expr::{cast, expr::ScalarFunction, lit};
-        let [collection, extraction] = <[Expr; 2]>::try_from(args).map_err(|_| datafusion::common::DataFusionError::Plan("try_element_at takes two arguments".into()))?;
+        let [collection, extraction] = <[Expr; 2]>::try_from(args).map_err(|_| datafusion::common::DataFusionError::Plan(format!("{short} takes two arguments")))?;
         let call = |f: Arc<ScalarUDF>, args: Vec<Expr>| Expr::ScalarFunction(ScalarFunction::new_udf(f, args));
         let element = datafusion::functions_nested::extract::array_element_udf();
         Ok(ExprSimplifyResult::Simplified(match info.get_data_type(&collection)? {
             DataType::List(_) | DataType::LargeList(_) => call(element, vec![collection, cast(extraction, DataType::Int64)]),
             DataType::Map(entries, _) => {
-                let (key, _) = map_types(&entries).ok_or_else(|| datafusion::common::DataFusionError::Plan("try_element_at: a map's entries are a struct of its key and value".into()))?;
+                let (key, _) = map_types(&entries).ok_or_else(|| datafusion::common::DataFusionError::Plan(format!("{short}: a map's entries are a struct of its key and value")))?;
                 let found = call(datafusion::functions_nested::map_extract::map_extract_udf(), vec![collection, cast(extraction, key)]);
                 call(element, vec![found, lit(1i64)]) // (the value at the key, or NULL from the empty list)
             }
@@ -653,6 +658,10 @@ mod tests {
         let map = "map(make_array('a', 'b'), make_array(1.0, 2.0))";
         assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({map}, 'a')")).await.unwrap(), "1.0");
         assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({map}, 'c')")).await.unwrap(), "NULL");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({array}, 2)")).await.unwrap(), "b"); // (Spark's element_at, the same lookup)
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({map}, 'b')")).await.unwrap(), "2.0");
+        let named = text_of(&ctx, "SELECT spark_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(named.contains("element_at(collection, extraction) takes an array or a map, not bigint") && !named.contains("try_"), "{named}");
         let not_a_collection = text_of(&ctx, "SELECT spark_try_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(not_a_collection.contains("try_element_at(collection, extraction) takes an array or a map, not bigint"), "{not_a_collection}");
         let affixes = [("spark_startswith(spark_to_binary('414243'), spark_to_binary('4142'))", "true"),
