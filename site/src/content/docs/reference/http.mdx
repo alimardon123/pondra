@@ -67,7 +67,9 @@ codes are listed in [error codes](/pondra/reference/postgres/#error-codes). A sy
 where it stood in the header `x-pondra-position`: its position in the text you sent, counting
 characters from 1, as Postgres's own position does. In a script, it counts from the script's start.
 A query that names a column, table or function that isn't there says where the name stood too, when
-it runs as you sent it (it names no view or macro to expand, and binds no `$name`).
+it runs as you sent it (it names no view or macro to expand, and binds no `$name`). So does such a query
+among a script's statements, counted from the script's start; a statement in a procedure or a `DO`
+block says none, since its text isn't the one you sent.
 
 ```bash
 curl -s -i -X POST http://localhost:8080/sql -d "SELECT 1 FORM t" | grep -i "^HTTP\|x-pondra-sqlstate\|x-pondra-position"
