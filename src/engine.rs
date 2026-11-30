@@ -47,9 +47,9 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
     ctx
 }
 
-/// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set in the
-/// registry (`Functions`): the engine's own, Spark's, Postgres's, MATCH_RECOGNIZE's, the AI functions. A node's
-/// statements add the lake's own (`LakeFunctions`, `query::session_for`).
+/// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
+/// process tier in the registry (`Functions`, `Tier::Process`): the engine's own, Spark's, Postgres's, MATCH_RECOGNIZE's,
+/// the AI functions. A lake keeps it with its own tier added (`Lake::session_on`), and a node's statements add theirs.
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     let config = crate::optimize::config(config.with_information_schema(true));
     let state = SessionStateBuilder::new().with_config(config).with_runtime_env(rt).with_default_features();
@@ -61,22 +61,84 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
-        ctx = (set.add)(ctx);
+        if let Tier::Process(add) = set.tier {
+            ctx = add(ctx);
+        }
     }
     ctx
 }
 
-/// The registry's functions section (designs/redesign/redesign.md §6): the sets of functions every session has, each
-/// added by the extension that owns it, in the order the build lists them (`crate::built_in`). Each set is added to the
-/// session the sets before it made, so it sees their functions, and where two name one function the later one's stays.
+/// The registry's functions section (designs/redesign/redesign.md §6): the sets of functions sessions have, each added by
+/// the extension that owns it, in the order the build lists them (`crate::built_in`), and each in its tier (`Tier`), which
+/// says how often a session is given it: a statement pays for no set that its tier lets a session keep. Within a tier each
+/// set is added to the session the sets before it made, so it sees their functions, and where two name one function the
+/// later one's stays.
 #[derive(Default)]
 pub struct Functions(Vec<FunctionSet>);
 
-/// One extension's functions: `add` registers them with a session, or builds the session again with them (Postgres's
-/// JSON puts its operators' planner ahead of the others).
+/// One extension's functions, and the tier they are added in.
 pub struct FunctionSet {
     pub name: &'static str,
-    pub add: fn(SessionContext) -> SessionContext,
+    pub tier: Tier,
+}
+
+/// Where a set of functions is added (the session recipe's tiers, designs/redesign/redesign.md §5), from the one paid for
+/// least often to the one paid for only when asked.
+pub enum Tier {
+    /// In the session every query starts from (`session`), which a lake makes once for each partition count: functions
+    /// that read no lake. `add` registers them, or builds the session again with them (Postgres's JSON puts its
+    /// operators' planner ahead of the others).
+    Process(fn(SessionContext) -> SessionContext),
+    /// In the session a lake keeps (`Lake::session_on`), once for each partition count: functions that read the lake when
+    /// they are called (`files('…')`, `secrets()`). They hold it weakly: a lake whose kept session held it would keep
+    /// itself.
+    #[cfg(feature = "lake")]
+    Lake(fn(&SessionContext, std::sync::Weak<crate::store::Lake>)),
+    /// In each statement's session (`Lake::session_on`): functions that keep what is the statement's own, as `currval`
+    /// keeps the connection it was made in.
+    #[cfg(feature = "lake")]
+    Session(fn(&SessionContext, Arc<crate::store::Lake>)),
+    /// In a statement's session only when it names one of them, or lists the session's functions (`Calls`,
+    /// `query::session_for`): the functions a lake's users make, read from its catalog (Flight's, Python's, an installed
+    /// extension's).
+    #[cfg(feature = "lake")]
+    Mentioned(Mentioned),
+}
+
+/// A mentioned set's `add`: it registers, in the statement's session, those of its functions that `Calls` asks for.
+#[cfg(feature = "lake")]
+pub type Mentioned = for<'a> fn(&'a crate::store::Lake, &'a SessionContext, &'a Calls<'a>) -> futures::future::BoxFuture<'a, anyhow::Result<()>>;
+
+/// What a statement asks of the mentioned sets (`Tier::Mentioned`). A function it calls that its session misses would fail
+/// it, or, where the function has a built-in's name, run the built-in: so where a call may be anywhere but its text and its
+/// views' (`query::session_reading`), every function is asked for.
+#[cfg(feature = "lake")]
+pub struct Calls<'a> {
+    /// Whether it calls a function by this name: its parse's calls and its views', by the last part of the name
+    /// (`mentioned.rs`), or an unparsed text's words.
+    pub named: &'a (dyn Fn(&str) -> bool + Sync),
+    /// Every function: it lists the session's functions (`SHOW FUNCTIONS`, `information_schema.routines`), or may call one
+    /// its text doesn't show.
+    pub every: bool,
+}
+
+#[cfg(feature = "lake")]
+impl Calls<'_> {
+    /// Whether a set registers its function `name` (`schema.name` or `name`) in the statement's session `ctx`.
+    pub fn wants(&self, ctx: &SessionContext, name: &str) -> bool { self.every || self.names(ctx, name) }
+
+    /// `wants`, but not every function where it asks for every one: an installed extension's are loaded only where named.
+    /// A function with the name of one `ctx` has already stands in for it wherever that name is called, which no reading
+    /// of the text rules out (a built-in a release added after the function was made, or a Flight function named so), so
+    /// it is in every statement's session, as before the tiers.
+    pub fn names(&self, ctx: &SessionContext, name: &str) -> bool {
+        let short = crate::text::split(name).1;
+        (self.named)(short) || {
+            let state = ctx.state_ref();
+            let s = state.read();
+            s.scalar_functions().contains_key(short) || s.aggregate_functions().contains_key(short) || s.window_functions().contains_key(short) || s.table_functions().contains_key(short)
+        }
+    }
 }
 
 impl crate::registry::Section for Functions {
@@ -84,46 +146,62 @@ impl crate::registry::Section for Functions {
 }
 
 impl Functions {
-    pub fn add(&mut self, name: &'static str, add: fn(SessionContext) -> SessionContext) {
+    /// A set of the process tier (`Tier::Process`).
+    pub fn add(&mut self, name: &'static str, add: fn(SessionContext) -> SessionContext) { self.set(name, Tier::Process(add)) }
+
+    /// A set of the lake tier (`Tier::Lake`).
+    #[cfg(feature = "lake")]
+    pub fn lake(&mut self, name: &'static str, add: fn(&SessionContext, std::sync::Weak<crate::store::Lake>)) { self.set(name, Tier::Lake(add)) }
+
+    /// A set of each statement's session (`Tier::Session`).
+    #[cfg(feature = "lake")]
+    pub fn session(&mut self, name: &'static str, add: fn(&SessionContext, Arc<crate::store::Lake>)) { self.set(name, Tier::Session(add)) }
+
+    /// A set added only where a statement names it (`Tier::Mentioned`).
+    #[cfg(feature = "lake")]
+    pub fn mentioned(&mut self, name: &'static str, add: Mentioned) { self.set(name, Tier::Mentioned(add)) }
+
+    fn set(&mut self, name: &'static str, tier: Tier) {
         assert!(self.0.iter().all(|s| s.name != name), "two function sets are named {name}");
-        self.0.push(FunctionSet { name, add });
+        self.0.push(FunctionSet { name, tier });
     }
 
-    /// The sets' names, in the order a session gets them.
-    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.iter().map(|s| s.name)
+    /// The sets' names and tiers, in the order a session gets them.
+    pub fn names(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.0.iter().map(|s| (s.name, s.tier.name()))
+    }
+
+    /// The lake tier's sets (`Tier::Lake`), in order.
+    #[cfg(feature = "lake")]
+    fn of_lake(&self) -> impl Iterator<Item = fn(&SessionContext, std::sync::Weak<crate::store::Lake>)> + '_ {
+        self.0.iter().filter_map(|s| match s.tier { Tier::Lake(add) => Some(add), _ => None })
+    }
+
+    /// Each statement's sets (`Tier::Session`), in order.
+    #[cfg(feature = "lake")]
+    fn of_session(&self) -> impl Iterator<Item = fn(&SessionContext, Arc<crate::store::Lake>)> + '_ {
+        self.0.iter().filter_map(|s| match s.tier { Tier::Session(add) => Some(add), _ => None })
+    }
+
+    /// The mentioned sets (`Tier::Mentioned`), in order.
+    #[cfg(feature = "lake")]
+    pub fn of_mentioned(&self) -> impl Iterator<Item = Mentioned> + '_ {
+        self.0.iter().filter_map(|s| match s.tier { Tier::Mentioned(add) => Some(add), _ => None })
     }
 }
 
-/// The registry's lake functions section: functions that read or change the lake a session queries (`files('…')`,
-/// `nextval`, `secrets()`, `extensions()`), each added by the module that owns it and given to each of that lake's
-/// sessions (`Lake::session_with`). A session made without a lake (`session`) has none of them.
-#[cfg(feature = "lake")]
-#[derive(Default)]
-pub struct LakeFunctions(Vec<(&'static str, fn(&SessionContext, Arc<crate::store::Lake>))>);
-
-#[cfg(feature = "lake")]
-impl crate::registry::Section for LakeFunctions {
-    const NAME: &'static str = "lake_functions";
-
-    fn check(&self, _: &crate::registry::Registry) -> std::result::Result<(), String> {
-        match self.0.iter().enumerate().find(|(i, (name, _))| self.0[..*i].iter().any(|(n, _)| n == name)) {
-            Some((_, (name, _))) => Err(format!("two sets of a lake's functions are named {name}")),
-            None => Ok(()),
+impl Tier {
+    /// As the docs and `pondra.functions` name it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Tier::Process(_) => "process",
+            #[cfg(feature = "lake")]
+            Tier::Lake(_) => "lake",
+            #[cfg(feature = "lake")]
+            Tier::Session(_) => "session",
+            #[cfg(feature = "lake")]
+            Tier::Mentioned(_) => "mentioned",
         }
-    }
-}
-
-#[cfg(feature = "lake")]
-impl LakeFunctions {
-    pub fn add(&mut self, name: &'static str, add: fn(&SessionContext, Arc<crate::store::Lake>)) {
-        self.0.push((name, add));
-    }
-
-    /// The sets' names, in the order a lake's session gets them.
-    #[cfg_attr(not(test), allow(dead_code))] // (step 12's generated docs list them)
-    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.iter().map(|(name, _)| *name)
     }
 }
 
@@ -155,12 +233,12 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         for n in crate::friendly::OTHER_TYPES.iter().chain(crate::dialect_fns::OURS) {
             r.section_mut::<crate::refusals::Refusals>().add_name(n);
         }
-        #[cfg(feature = "lake")] // (the functions of the lake a session queries: `Lake::session_with`)
+        #[cfg(feature = "lake")] // (the functions of the lake a session queries: `Lake::session_on`)
         {
-            let lake = r.section_mut::<LakeFunctions>();
-            lake.add("files", crate::files::register); // files('…'), file_read(path)
-            lake.add("sequences", crate::seq::register); // nextval, currval, setval
-            lake.add("secrets", crate::ext::register_secrets); // secrets()
+            let sets = r.section_mut::<Functions>();
+            sets.lake("files", crate::files::register); // files('…'), file_read(path)
+            sets.session("sequences", crate::seq::register); // nextval, currval, setval: `currval` is the connection's
+            sets.lake("secrets", crate::ext::register_secrets); // secrets()
         }
         #[cfg(feature = "lake")] // (what a lake does as it opens: `store::OpenHooks`)
         r.section_mut::<crate::store::OpenHooks>().add("branch bases", |lake| Box::pin(crate::branch::load(lake)));
@@ -256,7 +334,8 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
     let mut ctx = SessionContext::new();
     let mut set: BTreeMap<(String, &'static str), (&'static str, usize)> = now(&ctx).into_iter().map(|(k, p)| (k, ("datafusion", p))).collect();
     for s in &r.section::<Functions>().0 {
-        ctx = (s.add)(ctx);
+        let Tier::Process(add) = s.tier else { continue }; // (a lake's are its sessions' only)
+        ctx = add(ctx);
         let has = now(&ctx);
         set.retain(|k, _| has.contains_key(k)); // (a set may take a name away)
         for (k, p) in has {
@@ -701,17 +780,28 @@ impl crate::store::Lake {
     /// `session_with`, its statements' memory going through the pool `over` makes over the lake's when given: a
     /// principal's under `MAX_MEMORY` (`users::capped_session`, `query::session_for`). Only the pool differs: the caches, the
     /// object stores and the spill disk are the lake's.
+    ///
+    /// The functions are the registry's by their tier (`Tier`): the process's and the lake's are in the session the lake
+    /// keeps, so a statement copies them, and only each statement's own are added to the copy.
     pub fn session_on(&self, partitions: usize, over: Option<&dyn Fn(Pool) -> Pool>) -> SessionContext {
         crate::store::spill_room(); // (the spill disk's room as it is now: `Spills` looked at it once, when the first spill made the disk)
-        let mut state = self.sessions.lock().unwrap().entry(partitions).or_insert_with(|| self.made(partitions).state()).clone();
+        let sets = crate::registry::get().section::<Functions>();
+        let kept = || {
+            let ctx = self.made(partitions);
+            for add in sets.of_lake() {
+                add(&ctx, Arc::downgrade(&self.arc()));
+            }
+            ctx.state()
+        };
+        let mut state = self.sessions.lock().unwrap().entry(partitions).or_insert_with(kept).clone();
         if let Some(over) = over {
             let rt = Arc::new(RuntimeEnv { memory_pool: over(state.runtime_env().memory_pool.clone()), ..(**state.runtime_env()).clone() });
             state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
         }
         let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
         let ctx = with_catalog(state, Arc::new(catalog));
-        for (_, add) in &crate::registry::get().section::<LakeFunctions>().0 {
-            add(&ctx, self.arc()); // (here, not in what is kept: the lake would keep itself)
+        for add in sets.of_session() {
+            add(&ctx, self.arc());
         }
         ctx
     }
@@ -723,13 +813,16 @@ mod tests {
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::util::display::array_value_to_string;
 
-    /// A lake's sessions get the functions of the lake each module adds (`LakeFunctions`): `files('…')`, the sequences',
-    /// `secrets()` and `extensions()`. A session made without a lake has none of them.
+    /// A lake's sessions get the functions of the lake each module adds (`Tier::Lake`, `Tier::Session`): `files('…')`, the
+    /// sequences', `secrets()` and `extensions()`. A session made without a lake has none of them. The lake's own are in
+    /// the session it keeps, which holds it weakly: a lake let go is gone, its kept sessions with it.
     #[cfg(feature = "lake")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lakes_sessions_have_its_functions() -> anyhow::Result<()> {
-        let names: Vec<_> = crate::registry::get().section::<LakeFunctions>().names().collect();
-        assert_eq!(names, ["files", "sequences", "secrets", "extensions"]);
+        let sets = crate::registry::get().section::<Functions>();
+        let tier = |t: &str| sets.names().filter(|(_, n)| *n == t).map(|(s, _)| s).collect::<Vec<_>>();
+        assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["sequences"]));
+        assert_eq!(tier("mentioned"), ["flight", "python", "installed"], "the functions a lake's users make, only where a statement names them");
         let url = format!("memory://lake-functions-{}", uuid::Uuid::new_v4().simple());
         let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
         use datafusion::execution::FunctionRegistry;
@@ -740,6 +833,10 @@ mod tests {
         for f in ["files", "secrets", "extensions"] {
             assert!(ctx.table_function(f).is_ok() && bare.table_function(f).is_err(), "{f}");
         }
+        drop(ctx);
+        let held = Arc::strong_count(&lake);
+        drop(lake.session_with(7)); // (a partition count not asked for yet: the lake makes and keeps its session)
+        assert_eq!(Arc::strong_count(&lake), held, "the session a lake keeps holds it weakly");
         Ok(())
     }
 
@@ -747,7 +844,7 @@ mod tests {
     /// each set's functions (one of each, by a name only it registers).
     #[test]
     fn a_session_has_every_function_set_in_order() {
-        let sets: Vec<_> = crate::registry::get().section::<Functions>().names().collect();
+        let sets: Vec<_> = crate::registry::get().section::<Functions>().names().filter(|(_, tier)| *tier == "process").map(|(set, _)| set).collect();
         assert_eq!(sets, ["spark", "engine", "postgres", "match_recognize", "ai"]);
         let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         use datafusion::execution::FunctionRegistry;
