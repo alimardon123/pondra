@@ -106,6 +106,9 @@ pub struct Broadcast {
 pub struct Adapt {
     pub broadcasts: Vec<Broadcast>,
     pub splits: Vec<Split>,
+    /// The merged build keys of the joins whose probe side this step runs, by the probe's exchange: their join filters
+    /// across nodes (`join_filters`, step 11.8; set by the run, which merged them, not by `adapt`).
+    pub filters: Vec<(usize, crate::join_filters::Sent)>,
 }
 
 /// A side under this in all may go whole to every node after all (`PONDRA_BROADCAST_MB`, 64; 0 never), as at plan time.

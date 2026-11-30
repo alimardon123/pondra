@@ -15,6 +15,7 @@ pub struct Metrics {
     pub ranged: AtomicU64,        // …of them with their tables sliced by a key's ranges
     pub skew_splits: AtomicU64,   // hot partitions of shuffled joins shared out
     pub joins_broadcast: AtomicU64, // shuffled joins gone broadcast after all, one side come out small (step 11.7)
+    pub join_filters: AtomicU64, // shuffled joins whose probe side's scans took the merged build keys' filter (step 11.8)
     pub fewer_release: AtomicU64, // statements worth spreading that left out live members running another release…
     pub fewer_planned: AtomicU64, // …and shuffles given up on because members of its release planned it apart
     pub streamed_failed: AtomicU64, // streamed shuffles that failed and ran again one step after another…

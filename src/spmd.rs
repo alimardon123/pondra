@@ -140,6 +140,10 @@ pub struct Shuffle {
     /// This step's joins gone broadcast after all, one side come out small (`skew::adapt`, step 11.7).
     #[serde(default)]
     pub broadcasts: Vec<crate::skew::Broadcast>,
+    /// The merged build keys of the joins whose probe side this step runs, by its exchange, for its scans' filter
+    /// (`join_filters`, step 11.8).
+    #[serde(default)]
+    pub filters: Vec<(usize, crate::join_filters::Sent)>,
     /// A second try of this step: the coordinator ran it again after a failure (`run`).
     #[serde(default)]
     pub again: bool,
@@ -767,7 +771,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tabl
         let cut = |t: &String, meta: &TableMeta| how == How::Sliced || t == main || size(meta).1 >= broadcast_bytes() || scheme.as_ref().is_some_and(|s| s.columns.contains_key(t));
         let big: Vec<(String, TableMeta)> = appends.into_iter().filter(|(t, m)| cut(t, m)).collect();
         let id = uuid::Uuid::new_v4().to_string();
-        let shuffle = |me| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false });
+        let shuffle = |me| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false });
         let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone() }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
@@ -835,8 +839,9 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
         // it (step 11.5: `Shuffle::hosts`), which every later step's takes from it are sent to.
         let in_store = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store);
         let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
+        let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (merged build keys, by the probe side's exchange)
         for step in 0..=job.exchanges.len() {
-            let adapt = adapted(lake, &job, step, &sizes, in_store); // (what this step's joins make of their sides' sizes)
+            let adapt = adapted(lake, &job, step, &sizes, in_store, &keyed); // (what this step's joins make of their sides' sizes)
             adapts.insert(step, adapt.clone());
             let runs = (0..nodes.len()).map(|i| tried(lake, nodes, mine, slices, i, step, &hosts, &adapt, scope));
             let mut outs = futures::future::join_all(runs).await;
@@ -870,9 +875,9 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
             }
             let outs = outs.into_iter().collect::<Result<Vec<_>>>()?;
             // (an exchange's step also says how much each node sent to each node's partitions)
-            let outs: Vec<(&str, &str, Vec<Spill>)> = outs.iter().map(|(reply, parts)| {
-                let (shape, sent) = reply.split_once('\n').unwrap_or((reply, ""));
-                (shape, sent, parts.clone())
+            let outs: Vec<(&str, &str, &str, Vec<Spill>)> = outs.iter().map(|(reply, parts)| {
+                let (shape, sent, keys) = answered(reply);
+                (shape, sent, keys, parts.clone())
             }).collect();
             if let Some((other, ..)) = outs.iter().find(|(shape, ..)| *shape != job.shape) {
                 crate::metrics::add(&lake.node.metrics.fewer_planned, 1); // (members alike that planned it apart: `pondra_spread_fewer_total{reason="planned"}`)
@@ -880,7 +885,13 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 bail!("nodes planned the query differently");
             }
             if step < job.exchanges.len() {
-                sizes.insert(step, outs.iter().map(|(_, sent, _)| serde_json::from_str(sent).unwrap_or_default()).collect());
+                sizes.insert(step, outs.iter().map(|(_, sent, ..)| serde_json::from_str(sent).unwrap_or_default()).collect());
+            }
+            // (a join's build side: every member's keys merged, for its probe side's step: `join_filters`)
+            for f in job.filters.iter().filter(|f| f.build == step) {
+                if let Some(merged) = merged_keys(&job, f, outs.iter().map(|(_, _, keys, _)| *keys))? {
+                    keyed.insert(f.probe, merged);
+                }
             }
             last = outs.into_iter().flat_map(|(.., parts)| parts).collect();
         }
@@ -901,11 +912,42 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
 /// all (only with pieces on the members: `in_store`), and the others' hot partitions shared out.
-fn adapted(lake: &Lake, job: &Job, step: usize, sizes: &HashMap<usize, Vec<Vec<Vec<u64>>>>, in_store: bool) -> crate::skew::Adapt {
-    let adapt = crate::skew::adapt(&job.joins, step, sizes, !in_store);
+fn adapted(lake: &Lake, job: &Job, step: usize, sizes: &HashMap<usize, Vec<Vec<Vec<u64>>>>, in_store: bool, keyed: &HashMap<usize, crate::join_filters::Sent>) -> crate::skew::Adapt {
+    let mut adapt = crate::skew::adapt(&job.joins, step, sizes, !in_store);
+    adapt.filters = keyed.get(&step).map(|keys| (step, keys.clone())).into_iter().collect(); // (a probe side's step: its join's merged build keys)
     crate::metrics::add(&lake.node.metrics.skew_splits, adapt.splits.len() as u64);
     crate::metrics::add(&lake.node.metrics.joins_broadcast, adapt.broadcasts.len() as u64);
+    crate::metrics::add(&lake.node.metrics.join_filters, adapt.filters.len() as u64);
     adapt
+}
+
+/// A step's reply: the shape of the plan its member made, the bytes it sent each member's partitions, and the summary of
+/// a build side's keys (`join_filters::Sent`, or null).
+fn answered(reply: &str) -> (&str, &str, &str) {
+    let mut lines = reply.splitn(3, '\n');
+    (lines.next().unwrap_or(""), lines.next().unwrap_or(""), lines.next().unwrap_or(""))
+}
+
+/// Join `f`'s build keys, every member's (`keys`, as their replies carry them) merged into one: None where a member's
+/// say nothing (none hashed is still a summary: an empty side's), so its probe side runs unfiltered.
+fn merged_keys<'a>(job: &Job, f: &crate::join_filters::Join, keys: impl Iterator<Item = &'a str>) -> Result<Option<crate::join_filters::Sent>> {
+    let Partitioning::Hash(exprs, _) = job.exchanges[f.build].plan.output_partitioning() else { return Ok(None) };
+    let schema = job.exchanges[f.build].plan.schema();
+    let types = exprs.iter().map(|e| e.data_type(&schema)).collect::<datafusion::error::Result<Vec<_>>>()?;
+    let cap = job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size;
+    let mut merged: Option<crate::join_filters::Keys> = None;
+    for k in keys {
+        let Some(sent) = serde_json::from_str::<Option<crate::join_filters::Sent>>(k).ok().flatten() else { return Ok(None) };
+        let Some(one) = crate::join_filters::Keys::from_sent(&sent, &types, cap)? else { return Ok(None) };
+        match merged.as_mut() {
+            Some(m) => m.merge(one)?,
+            None => merged = Some(one),
+        }
+    }
+    Ok(match merged {
+        Some(mut m) => m.sent()?,
+        None => None,
+    })
 }
 
 /// Member `i`'s part of step `step`, as it runs now (`hosts`): its slice, told where every part is served, and whether it
@@ -913,7 +955,7 @@ fn adapted(lake: &Lake, job: &Job, step: usize, sizes: &HashMap<usize, Vec<Vec<V
 fn part(nodes: &[String], slices: &[Slice], i: usize, step: usize, hosts: &[String], adapt: &crate::skew::Adapt, again: bool) -> Slice {
     let mut s = slices[i].clone();
     let sh = s.shuffle.as_mut().expect("a shuffle");
-    (sh.step, sh.splits, sh.broadcasts, sh.again) = (step, adapt.splits.clone(), adapt.broadcasts.clone(), again);
+    (sh.step, sh.splits, sh.broadcasts, sh.filters, sh.again) = (step, adapt.splits.clone(), adapt.broadcasts.clone(), adapt.filters.clone(), again);
     sh.stands_in = hosts[i] != nodes[i];
     sh.hosts = if hosts == nodes { vec![] } else { hosts.to_vec() };
     s
@@ -1011,7 +1053,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
     for steps in segments(&job.joins, n) {
         for step in steps.clone() {
-            adapts.insert(step, adapted(lake, job, step, &sizes, in_store));
+            adapts.insert(step, adapted(lake, job, step, &sizes, in_store, &HashMap::new())); // (join filters at once: 11.8b)
         }
         // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
         let cells: Vec<(usize, usize)> = steps.clone().flat_map(|step| (0..nodes.len()).map(move |i| (step, i))).collect();
@@ -1056,7 +1098,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
         }
         for (&(step, _), out) in cells.iter().zip(outs) {
             let (reply, parts) = out?;
-            let (shape, sent) = reply.split_once('\n').unwrap_or((reply.as_str(), ""));
+            let (shape, sent, _) = answered(&reply);
             if shape != job.shape {
                 crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
                 refused::<()>(format!("plans differ:\n  here:  {}\n  there: {shape}", job.shape));
@@ -1123,6 +1165,8 @@ struct Job {
     pieces: Arc<dyn pieces::Pieces>, // where its pieces wait between steps, as its coordinator chose
     subqueries: Vec<Subquery>, // answered as soon as the exchanges they need are done
     joins: Vec<crate::skew::Join>, // shuffled joins that may share out a hot partition
+    filters: Vec<crate::join_filters::Join>, // shuffled joins whose build keys may filter their probe side's scans…
+    probes: HashMap<usize, Arc<datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr>>, // …each one's filter here, by its probe's exchange
     at: crate::clock::Instant,
     done: std::sync::atomic::AtomicBool, // its last step ran here (others may still fetch)
     node: Arc<NodeState>, // its lake's node: its folder (`spill::dir`), and the counters of what its steps spill, take in and wait for
@@ -1282,6 +1326,12 @@ impl Job {
         let (id, key, in_store) = s.shuffle.as_ref().map(|sh| (sh.id.clone(), sh.key(), sh.in_store)).expect("a shuffle");
         let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
         let joins = crate::skew::joins(&region, &which, exchanges.len());
+        let filters = crate::join_filters::joins(&region, &which);
+        // (each probe side's scans get its join's filter as `true`, made the merged one once the build side is in)
+        let probes = filters.iter().filter_map(|f| match exchanges[f.probe].plan.output_partitioning() {
+            Partitioning::Hash(keys, _) => Some((f.probe, Arc::new(datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr::new(keys.clone(), datafusion::physical_expr::expressions::lit(true))))),
+            _ => None,
+        }).collect();
         let shape = shape(&region);
         held(lake, |held| {
             // (a shuffle given up on while this one was being planned must not be left behind)
@@ -1292,7 +1342,7 @@ impl Job {
             if let Some(open) = held.jobs.get(&key) {
                 return Ok(Some(open.clone()));
             }
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, buckets: Default::default(), steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, buckets: Default::default(), steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })
@@ -1733,6 +1783,23 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
     out
 }
 
+/// `top`, a step's plan, with its join's filter across nodes offered to its scans where it is a join's probe side
+/// (`join_filters`, step 11.8): the merged build keys it was given, or, where it runs before them (all steps at once,
+/// or a probe side's step below its build side's), every row passing. Either way the filter is complete here, so
+/// nothing waits on it.
+fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some(filter) = job.probes.get(&sh.step) else { return Ok(top) };
+    if let (Some((_, sent)), Partitioning::Hash(probe, _)) = (sh.filters.iter().find(|(k, _)| *k == sh.step), job.exchanges[sh.step].plan.output_partitioning()) {
+        let (schema, options) = (top.schema(), job.ctx.state().config_options().clone());
+        let types = probe.iter().map(|e| e.data_type(&schema)).collect::<datafusion::error::Result<Vec<_>>>()?;
+        if let Some(mut keys) = crate::join_filters::Keys::from_sent(sent, &types, options.optimizer.hash_join_inlist_pushdown_max_size)? {
+            filter.update(keys.filter(probe, &schema, options.optimizer.hash_join_inlist_pushdown_max_distinct_values)?)?;
+        }
+    }
+    filter.mark_complete();
+    crate::join_filters::offered(top, filter.clone(), job.ctx.state().config_options())
+}
+
 /// What `step` runs once its job is open here: the subqueries its exchanges allow, then its stage.
 async fn exchange_step(job: &Arc<Job>, sh: &Shuffle) -> Result<(String, Vec<Spill>)> {
     // The subqueries whose exchanges are done are answered first, here as on every node: each once, by the first step
@@ -1755,6 +1822,7 @@ async fn exchange_step(job: &Arc<Job>, sh: &Shuffle) -> Result<(String, Vec<Spil
         },
     };
     let top = received(job, sh, &top).await?;
+    let top = filtered(job, sh, top)?;
     // A second try's pieces take names of their own: a first try still finishing on this node must not
     // write over them (the step's number with an `r` after it).
     let tag = format!("{}{}", sh.step, sh.tried());
@@ -1767,9 +1835,19 @@ async fn exchange_step(job: &Arc<Job>, sh: &Shuffle) -> Result<(String, Vec<Spil
     // Split by the exchange's hash (the same on every node): a bucket per node and partition. A
     // bucket past 64 MB goes to this node's disk as it is filled, so a shuffle isn't bounded by memory.
     let x = &job.exchanges[sh.step];
+    let mut keys: Option<crate::join_filters::Sent> = None;
     let made = match x.plan.output_partitioning().clone() {
         _ if x.whole => vec![drain(&top, stage_ctx(&job.ctx), &job.id, &format!("{tag}-all"), &job.node).await?; sh.nodes.len()], // (every node, every partition)
-        Partitioning::Hash(exprs, parts) => scatter(&top, stage_ctx(&job.ctx), &job.id, &tag, exprs, sh.nodes.len(), parts, x.own.then_some(sh.me), &job.node).await?,
+        Partitioning::Hash(exprs, parts) => {
+            // (a join's build side, one after another: what it hashes is summed up for its probe side's filter, step 11.8)
+            let summed = (!sh.streamed && job.filters.iter().any(|f| f.build == sh.step)).then(|| {
+                let types = exprs.iter().map(|e| e.data_type(&top.schema())).collect::<datafusion::error::Result<Vec<_>>>();
+                types.map(|t| (t, job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size))
+            }).transpose()?;
+            let (made, summary) = scatter(&top, stage_ctx(&job.ctx), &job.id, &tag, exprs, sh.nodes.len(), parts, x.own.then_some(sh.me), summed, &job.node).await?;
+            keys = summary.map(|mut k| k.sent()).transpose()?.flatten();
+            made
+        }
         _ => {
             // An all-gather (`everywhere`): every node is sent all of what this one has.
             let mut all = Spill::new(crate::spill::dir(&job.id, &job.node)?, format!("{tag}-gathered"), &job.node.metrics);
@@ -1788,7 +1866,7 @@ async fn exchange_step(job: &Arc<Job>, sh: &Shuffle) -> Result<(String, Vec<Spil
         maybe_crash("after_shuffle_step_1_put", &job.node); // (…or its second step's: its first step's pieces are gone with it, and its stand-in makes them again)
     }
     fails_once(sh, "PONDRA_DEBUG_FAIL_STEP_AFTER")?;
-    Ok((format!("{}\n{}", job.shape, serde_json::to_string(&sent)?), vec![]))
+    Ok((format!("{}\n{}\n{}", job.shape, serde_json::to_string(&sent)?, serde_json::to_string(&keys)?), vec![]))
 }
 
 /// `top` with the exchanges right below it replaced by what they bring this node: every node's
@@ -1857,17 +1935,21 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
 /// above it find each key where they expect it. The partitions run at once, each filling buckets
 /// of its own; they are joined at the end in partition order, so a bucket's rows are always in
 /// the same order.
-async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>, job: &str, tag: &str, exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, nodes: usize, parts: usize, only: Option<usize>, here: &NodeState) -> Result<Vec<Vec<Spill>>> {
+async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>, job: &str, tag: &str, exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, nodes: usize, parts: usize, only: Option<usize>, summed: Option<(Vec<datafusion::arrow::datatypes::DataType>, usize)>, here: &NodeState) -> Result<(Vec<Vec<Spill>>, Option<crate::join_filters::Keys>)> {
     use datafusion::physical_plan::repartition::BatchPartitioner;
     let (dir, n, metrics) = (crate::spill::dir(job, here)?, nodes * parts, &here.metrics);
     let runs = (0..plan.output_partitioning().partition_count()).map(|p| {
-        let (plan, ctx, dir, exprs, tag) = (plan.clone(), ctx.clone(), dir.clone(), exprs.clone(), tag.to_string());
+        let (plan, ctx, dir, exprs, tag, summed) = (plan.clone(), ctx.clone(), dir.clone(), exprs.clone(), tag.to_string(), summed.clone());
         async move {
             let mut into: Vec<Spill> = (0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect();
+            let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap)).transpose()?, exprs.clone());
             let (mut split, mut rows) = (BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)?, plan.execute(p, ctx)?);
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
-                let mut wrote = Ok(());
-                split.partition(b?, |i, b| {
+                let (mut wrote, b) = (Ok(()), b?);
+                if let Some(keys) = keys.as_mut() {
+                    keys.add(&by.iter().map(|e| e.evaluate(&b)?.into_array(b.num_rows())).collect::<datafusion::error::Result<Vec<_>>>()?)?;
+                }
+                split.partition(b, |i, b| {
                     if only.is_none_or(|me| i / parts == me) && wrote.is_ok() {
                         wrote = into[i].push(b); // (after a refusal nothing more is written, and the refusal is kept as it was: its SQLSTATE too)
                     }
@@ -1875,14 +1957,21 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
                 })?;
                 wrote?;
             }
-            Ok::<_, anyhow::Error>(into)
+            Ok::<_, anyhow::Error>((into, keys))
         }
     });
-    let mut out: Vec<Spill> = (0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}"), metrics)).collect();
-    for made in futures::future::try_join_all(runs).await? {
+    let (mut out, mut summary): (Vec<Spill>, Option<crate::join_filters::Keys>) = ((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}"), metrics)).collect(), None);
+    for (made, keys) in futures::future::try_join_all(runs).await? {
         for (i, s) in made.into_iter().enumerate() {
             out[i].absorb(s)?;
         }
+        summary = match (summary, keys) {
+            (Some(mut all), Some(more)) => {
+                all.merge(more)?;
+                Some(all)
+            }
+            (all, more) => all.or(more),
+        };
     }
     let mut by_node: Vec<Vec<Spill>> = vec![vec![]; nodes];
     for (i, s) in out.into_iter().enumerate() {
@@ -1891,7 +1980,7 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
     if only.is_none() {
         skew(&by_node, metrics);
     }
-    Ok(by_node)
+    Ok((by_node, summary))
 }
 
 /// How uneven the buckets came out: the biggest against the average (1 = even). Rows are dealt by
