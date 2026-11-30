@@ -212,6 +212,7 @@ print(o.select("user").distinct().orderBy("user").collect())
 print(o.dropDuplicates(["user"]).count(), o.drop_duplicates(["item"]).count())
 print(o.orderBy(F.desc("qty"), "id").limit(2).collect())
 print(o.sort("qty", ascending=False).limit(1).collect())
+print(o.orderBy("price", "id").select("user").limit(3).collect())
 print(o.sample(fraction=1.0).count())
 ```
 
@@ -221,6 +222,7 @@ print(o.sample(fraction=1.0).count())
 3 3
 [Row(id=4, user='cy', item='coffee', qty=3, price=3.0), Row(id=1, user='ann', item='tea', qty=2, price=3.5)]
 [Row(id=4, user='cy', item='coffee', qty=3, price=3.0)]
+[Row(user='cy'), Row(user='ann'), Row(user='ann')]
 4
 ```
 
@@ -763,7 +765,10 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   names for the plain types (`bigint`, `string`, `double`, `timestamp`, `decimal(10,2)`) and Arrow's for the rest.
 - A UDF runs in Python on the nodes with the imports, helpers and constants it uses. Anything
   else from your notebook (a DataFrame, a connection) is refused with the fix in the message.
-- Put `orderBy` last. A `select`, `withColumn` or `withColumns` after it drops the sort.
+- A sort holds through a `filter`, `withColumn` or `select` after it, as PySpark's does. After a `select` or `drop` that
+  leaves out a column it sorts by, the rows still come in its order to `collect`, `show`, `limit`, `offset`, `first`,
+  `take` and `tail`, but a `filter`, `withColumn` or second `select` after that reads them in no order: sort after it.
+  A step that replaces a column the sort is by is refused: sort after the replacement.
 - Some names don't do all that PySpark's do yet. `sample` ignores its `seed`, so each run picks
   other rows. `unionByName` takes `allowMissingColumns` but doesn't check it. `approxQuantile` answers exactly, so
   its `relativeError` isn't used. `first` and `last` without a sort

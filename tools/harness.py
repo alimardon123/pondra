@@ -25487,7 +25487,25 @@ def sparksql():
     kw = spark.createDataFrame([(1, "a", 2)], "order bigint, group string, desc bigint")
     got["keywords"] = tried(lambda: rows(kw.select("order", F.col("group"), kw["desc"])))
     got["case only"] = tried(lambda: spark.createDataFrame([(1, 2)], "id bigint, Id bigint").select("ID").collect())
-    info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only")}
+    # (a sort holds through a select or drop that leaves out its column, as PySpark keeps it: to collect, and to a limit and
+    # offset after it, so show, first, take and tail have the rows in order; an aggregate after it is one row, as before)
+    got["order kept"] = tried(lambda: {
+        "select": [r["name"] for r in people.orderBy("d").select("name").collect()],
+        "renamed": [r["n"] for r in people.orderBy("d").select(F.col("name").alias("n")).collect()],
+        "drop": [r["name"] for r in people.orderBy(F.desc("d")).drop("d").collect()],
+        "limit": [r["name"] for r in people.orderBy("d").select("name").limit(2).collect()],
+        "offset, limit": [r["name"] for r in people.orderBy("d").select("name").offset(1).limit(2).collect()],
+        "limit, offset": [r["name"] for r in people.orderBy("d").select("name").limit(3).offset(1).collect()],
+        "first": people.orderBy(F.desc("d")).select("id").first()["id"],
+        "take": [r["id"] for r in people.orderBy("d").select("id", "name").take(3)],
+        "tail": [r["name"] for r in people.orderBy("d").select("name").tail(2)],
+        "aggregate": people.orderBy("d").select(F.max("id").alias("m")).collect()[0]["m"],
+    })
+    info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only", "order kept")}
+    checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
+        got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
+                              "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
+                              "tail": ["ann", "dee"], "aggregate": 4}
     checks["columns named order, group and desc are selected as PySpark selects them; ID, of id and Id, is ambiguous (42702), as PySpark says (11-30 audit M10)"] = \
         got["keywords"] == [{"order": 1, "group": "a", "desc": 2}] and "AMBIGUOUS_REFERENCE" in str(got["case only"])
     checks["selectExpr, expr and filter read Spark SQL (id / 2 is 0.5, \"ann\" a string, substring from the end), and a column's / is Spark's (11-30 audit H2)"] = \
