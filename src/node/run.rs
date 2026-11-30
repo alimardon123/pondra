@@ -259,8 +259,8 @@ impl Node {
         // the bucket, and the start waits for the later of them, not for both in turn)
         let mut beside = Beside::start(&dir, guest, &here);
         let cluster = match guest {
-            None => cluster::Cluster::join(&store, &addr, start.reader, !store::served(&dir), serve_store, here.clone()).await?,
-            Some(g) => cluster::Cluster::guest(&store, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
+            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, here.clone()).await?,
+            Some(g) => cluster::Cluster::guest(&store, &dir, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
         };
         // (a guest that reads is a reader from here on: no log, whose history and audit lines would go to a leader it doesn't have)
         let reader = start.reader || cluster.reader;
@@ -384,7 +384,7 @@ impl Node {
                 let weak = Arc::downgrade(&lake); // (its running statements, said to the leader: their files stay, `readings.rs`)
                 let said: crate::cluster::Said = Arc::new(move || weak.upgrade().map(|l| crate::readings::said(&l)).unwrap_or_default());
                 match reader {
-                    false => cluster.clone().follow(store, lake.log.untaken.clone(), said, &here),
+                    false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), said, &here),
                     true => cluster.clone().watch_leader(store, streamed, down.clone(), said, &here), // a reader never votes or leads
                 }
             }

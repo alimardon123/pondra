@@ -319,6 +319,9 @@ impl Cluster {
 
     /// The cluster's one bucket (what every member's lake is).
     pub fn bucket(&self) -> &Arc<Bucket> { &self.bucket }
+
+    /// Member `m`'s node as it runs now, if it is up.
+    pub fn node(&self, m: usize) -> Option<Arc<crate::node_state::NodeState>> { lock(&self.members[m].node).upgrade() }
 }
 
 impl Drop for Cluster {
