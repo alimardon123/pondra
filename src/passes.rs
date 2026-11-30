@@ -120,9 +120,9 @@ impl Passes {
         self.all.sort_by_key(|p| (p.phase(), p.order));
     }
 
-    /// Has a text pass this word alone as a mark (a language's table function, `languages.rs`)?
+    /// Has a look (a `Wants` pass) this word alone as a mark (a language's table function, `languages.rs`)?
     pub fn marked(&self, word: &str) -> bool {
-        self.all.iter().any(|p| matches!(p.run, Run::Text(_)) && p.marks.iter().any(|m| *m == [word]))
+        self.all.iter().any(|p| matches!(p.run, Run::Wants(_)) && p.marks.iter().any(|m| *m == [word]))
     }
 
     /// The passes, in the order the front runs them.
@@ -585,10 +585,10 @@ pub(crate) mod tests {
                 (Phase::Refuse, "kept.refused"),
                 (Phase::Refuse, "dialect_stmts.refused"),
                 (Phase::Refuse, "pattern.refused"),
-                (Phase::Text, "sparksql.inline"), // (a tree pass at PR 9: it parses the statement to walk it already)
                 (Phase::Text, "past_names.syntax"),
                 (Phase::Text, "friendly.text"),
                 (Phase::Text, "pattern.text"),
+                (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
                 (Phase::Wants, "friendly.forms"),
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
