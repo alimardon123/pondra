@@ -285,8 +285,9 @@ fn may_in(who: &Principal, action: Action, object: Object, sql: bool) -> Result<
         Action::SelectAll => a.columns(&privilege, &table) == Some(None),
         _ => a.may(&privilege, &table),
     };
-    // (every column and every row: a table some of whose rows its grants hide is read with SELECT, which filters them)
-    if granted && action == Action::SelectAll && a.rows(&privilege, &table, false).is_some() {
+    // (every column and every row, `Scope::reads_all`: a table some of whose rows its grants hide is read with SELECT, which
+    // filters them)
+    if granted && action == Action::SelectAll && !who.scope.reads_all(&table) {
         return Err(Refusal::new(format!("permission denied: {table} shows {} some of its rows only (a filter on its rows in a grant): read it with SELECT", who.name)));
     }
     // (a load's rows replace their keys' rows or delete them, unread: a writer some of whose rows its grants hide changes them
@@ -563,6 +564,14 @@ impl Scope {
 
     /// SELECT's columns of `table`, a table of another lake attached here (`named`): as `columns`, of the grants naming it.
     pub fn columns_named(&self, table: &str) -> Option<Option<std::collections::HashSet<String>>> { self.named(&Privilege::Select, table) }
+
+    /// Does it read all of `table` (as the catalog names it): every column, and every row (no grant's filter on its rows)?
+    /// Whole: always. `may`'s SelectAll asks it (a whole read: a load, COPY TO, a stream), and a listing tells it of each
+    /// table it lists (`ddl::Listed::whole`), so the two never differ.
+    pub fn reads_all(&self, table: &str) -> bool { self.columns(table) == Some(None) && self.rows(&Privilege::Select, table).is_none() }
+
+    /// The same, for a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count (`named`).
+    pub fn reads_all_named(&self, table: &str) -> bool { self.columns_named(table) == Some(None) && self.rows_named(&Privilege::Select, table).is_none() }
 
     /// `privilege`'s columns of `table`, a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count;
     /// ON ALL TABLES and ON SCHEMA are this lake's.
@@ -906,6 +915,12 @@ mod tests {
         assert_eq!(said(may(&ann, Action::Select, Object::Table("t"))), "ok");
         assert_eq!(said(may(&ann, Action::SelectAll, Object::Table("t"))), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): read it with SELECT");
         assert_eq!(said(may(&as_("ann", &every), Action::SelectAll, Object::Table("t"))), "ok");
+        // (what a listing calls whole, `Scope::reads_all`, is what `may`'s SelectAll lets: every column and every row)
+        let part = as_("ann", &access(vec![Grant { privilege: "select".into(), on: t(), columns: vec!["a".into()], rows: None }]));
+        for (who, table) in [(&ann, "t"), (&as_("ann", &every), "t"), (&as_("ann", &plain), "t"), (&as_("ann", &plain), "u"), (&part, "t")] {
+            assert_eq!(who.scope.reads_all(table), may(who, Action::SelectAll, Object::Table(table)).is_ok(), "{table}");
+        }
+        assert!(!part.scope.reads_all("t") && as_("ann", &plain).scope.reads_all("t") && Principal::node().scope.reads_all("t"));
         let writer = as_("ann", &access(vec![grant("select", t(), Some("owner = current_user")), grant("insert", t(), None), grant("update", t(), None), grant("delete", t(), None)]));
         for action in [Action::Update, Action::Delete] {
             assert_eq!(said(may(&writer, action, Object::Table("t"))), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace or delete rows by their key, unread");

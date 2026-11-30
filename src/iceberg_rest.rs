@@ -134,14 +134,17 @@ fn quoted(n: &str) -> String {
     format!("\"{}\"", n.replace('"', "\"\""))
 }
 
-/// The tables with Iceberg metadata published, those a user may read (S27: a name it isn't granted isn't shown).
+/// The tables with Iceberg metadata published, of those the catalog's one listing gives the caller (`ddl::listed_for`, as
+/// SQL's, MCP's and `/objects` list them; S27: a name it isn't granted isn't shown).
 async fn tables(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Reply {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let published = lake.cat.scan::<Published>("i/", "i0").await.unwrap_or_default();
-    let scope = who.scope.clone();
-    let ids: Vec<Value> = published.iter().filter(|(k, p)| p.version > 0 && crate::text::split(&k[2..]).0 == schema)
-        .filter(|(k, _)| scope.sees(crate::rights::Object::Table(&k[2..])))
-        .map(|(k, _)| json!({"namespace": parts, "name": crate::text::split(&k[2..]).1})).collect();
+    let catalog = if std::sync::Arc::ptr_eq(&lake, &app.lake) { crate::naming::lake_name(&app.lake) } else { parts[0].clone() };
+    let listed = crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
+    let shown: std::collections::HashSet<&str> = listed.iter().filter(|o| o.lake == catalog && o.schema == schema).map(|o| o.name.as_str()).collect();
+    let ids: Vec<Value> = published.iter().map(|(k, p)| (crate::text::split(&k[2..]), p))
+        .filter(|((s, t), p)| p.version > 0 && *s == schema && shown.contains(t))
+        .map(|((_, t), _)| json!({"namespace": parts, "name": t})).collect();
     Ok(axum::Json(json!({"identifiers": ids})))
 }
 
