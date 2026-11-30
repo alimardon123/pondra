@@ -447,7 +447,9 @@ def ask(n, v, ids=None):
                     ids[r] = False
         out[name] = canonical(n.q(sql))
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
-    out["the change feed"] = canonical(json.loads(mcp["result"]["content"][0]["text"])["rows"])
+    feed = json.loads(mcp["result"]["content"][0]["text"])
+    names = [c["name"] for c in feed.get("columns", [])]  # (a row as an object, as older nodes answer it; arrays by the columns)
+    out["the change feed"] = canonical([r if isinstance(r, dict) else dict(zip(names, r)) for r in feed["rows"]])
     if since(v, "0.24.0"):
         out["a lake's file"] = [n.get("/files/notes/readme.md").decode()]
     if since(v, "0.30.0"):  # a user signs in as before, and may do what was granted, no more

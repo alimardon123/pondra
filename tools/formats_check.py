@@ -126,7 +126,9 @@ def commits(con, spark):
     state, pos = {}, 0
     for _ in range(100):
         ask = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "spark_in", "after": pos}}}).encode()
-        got = json.loads(json.loads(con._call("POST", "/mcp", ask, {"content-type": "application/json"}))["result"]["content"][0]["text"])
+        ans = json.loads(json.loads(con._call("POST", "/mcp", ask, {"content-type": "application/json"}))["result"]["content"][0]["text"])
+        names = [c["name"] for c in ans["columns"]]  # (the agent format: rows as arrays, their columns named once)
+        got = {**ans, "rows": [dict(zip(names, r)) for r in ans["rows"]]}
         for r in got["rows"]:
             if r["_change_type"] in ("insert", "update_postimage"):
                 state[r["_row_id"]] = r["id"]

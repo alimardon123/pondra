@@ -25,6 +25,9 @@ pub trait Members: Send + Sync + 'static {
     fn by_inbox(&self) -> bool { false }
     /// Live members, sorted, itself among them when it leads or is alone; none while a follower hasn't heard its leader.
     fn nodes(&self) -> Vec<String>;
+    /// Of the live members `live` (one look at `nodes()`), those that make the plans it makes (they run its release), in
+    /// the same order: what a query spreads over (`spmd::Over`).
+    fn alike(&self, live: Vec<String>) -> Vec<String> { live }
     /// It leads its term.
     fn is_leader(&self) -> bool { !self.reader() && self.leader().addr == self.me() }
     /// Shard `s` of a task (a feed's partition) runs here: nodes()[s % len] is me.

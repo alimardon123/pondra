@@ -255,6 +255,10 @@ The cluster keeps serving and taking writes the whole time, with nodes of both r
 
 </Steps>
 
+Meanwhile, a query big enough to spread runs only on the nodes of the release that plans it, since two releases may
+plan it differently. The nodes of the other release are left out of it, not given a wrong share, and
+`pondra_spread_fewer_total{reason="release"}` counts each such query.
+
 On machines of their own that looks like this, however you run the binary:
 
 ```bash norun

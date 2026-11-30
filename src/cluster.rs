@@ -46,6 +46,7 @@ pub struct Cluster {
     pub leader: Term, // fixed for this process's lifetime: a new leader means a restart
     beats: Mutex<BTreeMap<String, (Instant, String, u32)>>, // leader: follower -> last heartbeat, its release and format
     view: Mutex<Vec<String>>,                // follower: live nodes, as told by the leader
+    view_releases: Mutex<Option<BTreeMap<String, String>>>, // follower: their releases, as told with them (None: a leader that doesn't)
     last_ok: Mutex<Instant>,                 // follower: last heartbeat the leader answered
     heard: std::sync::atomic::AtomicBool,    // follower: the leader has answered us at least once
     cut_off: std::sync::atomic::AtomicBool,       // leader: it can't reach the bucket (`keep_alive`)
@@ -190,7 +191,7 @@ impl Cluster {
     pub fn releases(&self) -> BTreeMap<String, String> {
         let beats = self.beats.lock().unwrap();
         let mut out: BTreeMap<String, String> = beats.iter().filter(|(_, (t, ..))| t.elapsed() < LEASE).map(|(a, (_, v, _))| (a.clone(), if v.is_empty() { "older".into() } else { v.clone() })).collect();
-        out.insert(self.addr.clone(), crate::format::VERSION.into());
+        out.insert(self.addr.clone(), self.node.release.clone());
         out
     }
 
@@ -302,6 +303,7 @@ impl Cluster {
                 reached = None;
                 match answer.and_then(crate::dial::Reply::checked) {
                     Ok(r) => {
+                        let releases = r.headers.get(crate::format::RELEASES_HEADER).and_then(|v| serde_json::from_slice(v.as_bytes()).ok());
                         let (term, nodes): (u64, Vec<String>) = r.json().await.unwrap_or_default();
                         if term != self.leader.n {
                             self.node.life.restart("a new leader answers at the leader's address", &[]);
@@ -312,6 +314,7 @@ impl Cluster {
                             self.node.life.restart("its holder answers again after the lease: it may hold another lake now (a lake in memory started again)", &[]);
                         }
                         *self.view.lock().unwrap() = nodes;
+                        *self.view_releases.lock().unwrap() = releases;
                         *self.last_ok.lock().unwrap() = Instant::now();
                         self.heard.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -423,6 +426,21 @@ impl Members for Cluster {
     /// Leader: the newest format every live follower knows (None: no followers).
     fn least_known(&self) -> Option<u32> { self.beats.lock().unwrap().values().filter(|(t, ..)| t.elapsed() < LEASE).map(|(_, _, f)| *f).min() }
 
+    /// Of the live members `live`, those that say this node's release, so make its plans: the leader knows each one's from
+    /// its beats, a follower from the leader's answer (`format::RELEASES_HEADER`). One with none on record is left out, as
+    /// one of another release is. Under a leader that doesn't say them, every live member, as before: plans that differ are
+    /// still found when they come back (`spmd::run`).
+    fn alike(&self, live: Vec<String>) -> Vec<String> {
+        let releases = match self.is_leader() {
+            true => Some(self.releases()),
+            false => self.view_releases.lock().unwrap().clone(),
+        };
+        match releases {
+            Some(r) => live.into_iter().filter(|n| r.get(n).is_some_and(|v| *v == self.node.release)).collect(),
+            None => live,
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any { self }
 }
 
@@ -441,12 +459,12 @@ async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
 
 /// A cluster as a node's start decided it (`Cluster::join`, `Cluster::guest`): the term it follows or leads, and what it is.
 fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bool, taken_back: bool, node: Arc<crate::node_state::NodeState>) -> Arc<Cluster> {
-    let view = Mutex::new(vec![]); // a follower runs no shards until the leader lists it
+    let (view, view_releases) = (Mutex::new(vec![]), Mutex::new(None)); // a follower runs no shards until the leader lists it
     // (a node that never leads gets no startup grace: a holder that changed under its name shows at
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.

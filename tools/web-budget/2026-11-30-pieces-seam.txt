@@ -1,0 +1,8 @@
++59_200
+
+The module's code order, mostly (#957, step 11.3: a shuffle's pieces go through one seam, `spmd/pieces.rs`, kept by the
+members that made them or in the lake's store). Into main's 1f2b0190 with #945 under it (measured on CI's modules,
+brotli 11 as web_check.mjs runs it), against #954's module on main: its wasm 20,615 B over (60,274,635 against
+60,254,020), its gzip 6,988 B over (15,897,881 against 15,890,893), its brotli 72.8 KB over (9,569,103 against
+9,496,307), as #798's, #837's and #899's were: brotli's window finds fewer matches when the same code lands in another
+order. The budget was 16.7 KB above main, so this is the rest plus 3 KB of room.
