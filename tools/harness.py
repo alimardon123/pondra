@@ -31595,6 +31595,65 @@ def answers_big():
     finally:
         node.kill()
 
+    # 2e. Postgres takes a query's rows as its plan makes them (`pg::streamed`): the 12M-row answer of 2b, past the 256 MB a
+    # query may hold, answers every row over the Postgres port of the same 0.25 GB node (collected whole it was 53200), and
+    # its first row comes long before its last.
+    import psycopg, asyncio, asyncpg
+    node = Node(lake, A.port + 8, memory_gb=0.25, pg=f"127.0.0.1:{A.port + 18}").start()
+    try:
+        with psycopg.connect(f"host=127.0.0.1 port={A.port + 18} dbname=pondra user=u", autocommit=True) as c:
+            t0, first, n, total = time.time(), None, 0, 0
+            for a, b, a2 in c.cursor().stream(f"SELECT b1.a + b2.a - b2.a AS a, b1.b + b2.a - b2.a AS b, b2.a AS a2 FROM big b1 CROSS JOIN (SELECT a FROM big LIMIT {copies}) b2"):
+                first = first or time.time() - t0
+                n, total = n + 1, total + a
+            took = time.time() - t0
+        checks[f"a {n:,}-row SELECT past the node's memory for queries answers every row over Postgres, its first row after {first:.2f} s of {took:.1f} s"] = \
+            n == streamed_rows and total == copies * rows * (rows + 1) // 2 and first < took / 4
+    finally:
+        node.kill()
+    # A node that sends every answer as it is made (0), with one turn and sessions idle after 2 s: an answer that fails after
+    # its first rows ends with its error over Postgres (22P02), never as if whole; a portal's rows come across Execute's
+    # suspends; and one left suspended gives its turn back once it waits past the idle timeout (57014 on its next Execute).
+    node = Node(lake, A.port + 9, env={"PONDRA_STREAM_MB": "0", "PONDRA_QUERIES": "1", "PONDRA_SESSION_IDLE_SECS": "2"}, pg=f"127.0.0.1:{A.port + 19}").start()
+    try:
+        dsn = f"host=127.0.0.1 port={A.port + 19} dbname=pondra user=u"
+        got, said = 0, None
+        try:
+            with psycopg.connect(dsn, autocommit=True) as c:
+                for _ in c.cursor().stream("SELECT CAST(CASE WHEN a = 2999999 THEN 'x' ELSE CAST(a AS VARCHAR) END AS BIGINT) AS v FROM big"):
+                    got += 1
+        except psycopg.Error as e:
+            said = e.sqlstate
+        checks[f"an answer that fails after its rows ends with its error over Postgres ({got:,} rows, then {said})"] = 0 < got < rows and said == "22P02"
+        running = lambda: int(re.search(r"\npondra_queries_running (\d+)", call(A.port + 9, "GET", "/metrics").decode()).group(1))
+        async def portals():
+            con = await asyncpg.connect(host="127.0.0.1", port=A.port + 19, user="u", database="pondra")
+            try:
+                async with con.transaction():
+                    cur = await con.cursor("SELECT a FROM big")
+                    one, two = await cur.fetch(10), await cur.fetch(10)
+                    held = running()
+                    await asyncio.sleep(5)  # (the portal suspended past the 2 s its rows wait for)
+                    freed = running()
+                    late, after = "every row", 0  # (the rows made before it stopped come first, then why it stopped)
+                    try:
+                        while after < rows and (more := await cur.fetch(10000)):
+                            after += len(more)
+                    except asyncpg.PostgresError as e:
+                        late = e.sqlstate
+            except asyncpg.PostgresError:
+                pass  # (its transaction, failed by the stopped portal, ends with it)
+            finally:
+                await con.close()
+            return one, two, held, freed, late, after
+        one, two, held, freed, late, after = asyncio.run(portals())
+        a1, a2 = {r["a"] for r in one}, {r["a"] for r in two}
+        checks[f"a portal's rows come across Execute's suspends (10, then 10 more), holding its turn ({held} running)"] = len(a1) == len(a2) == 10 and not a1 & a2 and held == 1
+        checks[f"a portal left suspended past the idle timeout gives its turn back ({freed} running), then its rows already made ({after:,}) and {late}, and the node answers after"] = \
+            freed == 0 and late == "57014" and 20 + after < rows and json.loads(raw_sql(A.port + 9, "SELECT 1 AS one")[3]) == [{"one": 1}]
+    finally:
+        node.kill()
+
     # 2d. An identical query doesn't wait for another client's reading: A reads 1 MB of a CSV and stops; B asks the same
     # and gets every row; then A reads the rest, and it is every row too.
     node = Node(lake, A.port + 7).start()
