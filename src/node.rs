@@ -1189,11 +1189,112 @@ mod tests {
         .await
     }
 
+    /// I2's keyed past, PR C (his pick 11-29: exact to the statement): a keyed table that keeps its past is read as it
+    /// was at every commit since it began to, through folds, merges, two changes to a key in one round, deletes and a key
+    /// that comes back, as of a version and as of a time. Before its past was whole it is refused, and RESTORE takes it
+    /// back to a commit, by key.
+    #[tokio::test]
+    async fn a_keyed_table_is_read_as_it_was_at_every_commit() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        use std::collections::BTreeMap;
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-at-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"], ["_deleted", "Boolean"]], "key": ["id"]}"#).await.unwrap();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await; // (each commit its own millisecond: AT TIMESTAMP below)
+                }
+            };
+            let query = |sql: String| {
+                let (app, scope) = (&app, node.scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let rows = |sql: String| {
+                let query = &query;
+                async move {
+                    let b = query(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| (0..b.num_rows()).map(|i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i))).collect::<Vec<_>>()).collect::<BTreeMap<i64, i64>>()
+                }
+            };
+            let (mut model, mut seen) = (BTreeMap::new(), vec![]);
+            run("INSERT INTO k (id, v) VALUES (1, 10), (2, 20), (3, 30)".into()).await;
+            model.extend([(1, 10), (2, 20), (3, 30)]);
+            app.tier_all(0).await.unwrap(); // (its first round: its past is kept from here on)
+            seen.push((lake.visible(), model.clone()));
+            for round in 0..12i64 {
+                run(format!("UPDATE k SET v = {} WHERE id = 1", 100 + round)).await;
+                model.insert(1, 100 + round);
+                seen.push((lake.visible(), model.clone()));
+                if round % 3 == 0 {
+                    run(format!("UPDATE k SET v = {} WHERE id = 1", 200 + round)).await; // (twice in a round)
+                    model.insert(1, 200 + round);
+                    seen.push((lake.visible(), model.clone()));
+                }
+                if round == 4 {
+                    run("DELETE FROM k WHERE id = 2".into()).await;
+                    model.remove(&2);
+                    seen.push((lake.visible(), model.clone()));
+                }
+                if round == 7 {
+                    run("INSERT INTO k (id, v) VALUES (2, 77), (4, 40)".into()).await; // (2 comes back)
+                    model.extend([(2, 77), (4, 40)]);
+                    seen.push((lake.visible(), model.clone()));
+                }
+                if round == 9 {
+                    run("DELETE FROM k WHERE id = 3".into()).await;
+                    model.remove(&3);
+                    seen.push((lake.visible(), model.clone()));
+                }
+                app.tier_all(0).await.unwrap();
+            }
+            run("UPDATE k SET v = 999 WHERE id = 4".into()).await; // (one in the log, not yet folded)
+            model.insert(4, 999);
+            seen.push((lake.visible(), model.clone()));
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            assert!(!meta.versions.is_empty() && meta.files.len() < 13, "it has a history, and a merge ran: {} files", meta.files.len());
+            for (v, want) in &seen {
+                assert_eq!(&rows(format!("SELECT id, v FROM k AT (VERSION => {v}) ORDER BY id")).await, want, "as of version {v}");
+            }
+            // (as of a time: the newest change by then, and so the table as it was from it until the next)
+            for (v, want) in seen.iter().step_by(5) {
+                let b = query(format!("SELECT max(_updated_at) FROM k AT (VERSION => {v})")).await.unwrap();
+                let us = b[0].column(0).as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>().value(0);
+                assert_eq!(&rows(format!("SELECT id, v FROM k AT (TIMESTAMP => to_timestamp_micros({us})) ORDER BY id")).await, want, "as of the time of version {v}");
+            }
+            let b = query(format!("SELECT _version, _row_id FROM k AT (VERSION => {}) WHERE id = 1", seen[3].0)).await.unwrap();
+            assert_eq!(b[0].num_rows(), 1, "with its system columns");
+            // (its past whole only from a later commit, as once its history's oldest versions went: refused before it)
+            let (first, (last, _)) = (seen[0].0, seen.last().unwrap());
+            let mut m = meta.clone();
+            m.past_from = Some((seen[2].0, 0));
+            lake.cat.commit(vec![(crate::store::table_key("k"), crate::store::json(&m))], &[]).await.unwrap();
+            let e = query(format!("SELECT * FROM k AT (VERSION => {first})")).await.unwrap_err();
+            assert!(format!("{e:#}").contains("its past is kept from version"), "{e:#}");
+            assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {}) ORDER BY id", seen[2].0)).await, seen[2].1);
+            // (RESTORE: back to the commit before key 2 was deleted, by key)
+            let (at, want) = seen.iter().find(|(_, m)| m.get(&2) == Some(&20) && m.get(&1).is_some_and(|v| *v >= 104)).unwrap().clone();
+            let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+            let req = crate::routines::Request { sql: format!("RESTORE TABLE k TO VERSION AS OF {at}"), ..Default::default() };
+            crate::statement::run_rows(&app, req, crate::statement::How::NONE, who).await.unwrap_or_else(|e| panic!("RESTORE: {e:#}"));
+            assert_eq!(rows("SELECT id, v FROM k ORDER BY id".into()).await, want, "restored to version {at}");
+            assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {last}) ORDER BY id")).await, model, "and its past before the restore stays");
+        })
+        .await
+    }
+
     /// 11-29 audit H1 (#904): AT before a CREATE OR REPLACE reads the table it replaced, another object, as UNDROP takes it
     /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
     /// naming the replace; one who may read every table reads it; the new table reads as before.
     #[tokio::test]
-    async fn a_replaced_tables_past_is_read_only_by_one_who_may_undrop_it() {
+    async fn a_replaced_tables_past_is_read_only_by_one_who_may_read_every_table() {
         use crate::users::{Access, Grant, On};
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
@@ -1226,6 +1327,69 @@ mod tests {
         .await
     }
 
+    /// 11-30 audit M2 (#932's siblings): the log's readers start where a table was made (`TableMeta::begins`). After a
+    /// CREATE OR REPLACE, the change feed (MCP `changes`, `/watch?changes`) and the log's tail (`/watch`, Kafka's fetch
+    /// floors its offset the same way) give none of the rows the replaced table had under the name, salaries and all.
+    #[tokio::test]
+    async fn a_replaced_tables_log_is_not_read_as_the_new_ones() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE pay (id BIGINT, salary BIGINT)", "INSERT INTO pay VALUES (1, 100)", "CREATE OR REPLACE TABLE pay AS SELECT id + 10 AS id FROM pay", "INSERT INTO pay VALUES (12)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ids = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b.iter().flat_map(|b| b.column_by_name("id").expect("id").as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
+            assert_eq!(ids(crate::change::feed(&app.lake, "pay", 0, None).await.unwrap()), [12], "the change feed from 0: the new table's changes");
+            assert_eq!(ids(crate::query::tail_of(&app.lake, "pay", 0, None, false, false, true).await.unwrap()), [12], "the log from 0");
+            let begins = app.lake.cat.meta(&crate::store::table_key("pay")).await.unwrap().unwrap().begins();
+            let below = app.lake.cat.segments(&crate::store::seg_key(1), &crate::store::seg_key(begins + 1)).await.unwrap();
+            assert!(below.iter().any(|(_, s)| s.parts.contains_key("pay")), "the replaced table's rows are still in the log below it, under the name");
+            let b = app.query("SELECT id FROM pay ORDER BY id", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(ids(b), [11, 12], "the table reads as before");
+        })
+        .await
+    }
+
+    /// 11-30 audit M2: a table made in place of one that publishes Delta goes on in the same log, as Delta's own replace
+    /// keeps its history, under a Delta table id of its own, by which a share knows the versions before for another
+    /// table's (`sharing::log_of`). The same table keeps its id from version to version.
+    #[tokio::test]
+    async fn a_table_made_in_place_of_a_published_one_is_another_delta_table() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    app.tier_all(0).await.unwrap();
+                    crate::delta::publish_all(&app.lake).await.unwrap();
+                }
+            };
+            let id = |v: Option<i64>| {
+                let lake = app.lake.clone();
+                async move {
+                    let reach = crate::ext::Asking { lake: &lake, scope: &crate::rights::Scope::nothing() };
+                    let folder = lake.cat.meta(&crate::store::table_key("pay")).await.unwrap().unwrap().folder("pay").to_string();
+                    let log = crate::read_delta::replay(&reach, &format!("{}/data/{folder}", lake.url.trim_end_matches('/')), v).await.unwrap();
+                    (log.version, log.metadata["id"].as_str().unwrap_or_default().to_string())
+                }
+            };
+            run("CREATE TABLE pay (id BIGINT, salary BIGINT) WITH (publish = 'delta')").await;
+            run("INSERT INTO pay VALUES (1, 100)").await;
+            let (v, first) = id(None).await;
+            run("INSERT INTO pay VALUES (2, 200)").await;
+            assert_eq!(id(None).await.1, first, "the same table: the same id");
+            run("CREATE OR REPLACE TABLE pay WITH (publish = 'delta') AS SELECT id FROM pay").await;
+            let (now, other) = id(None).await;
+            assert!(now > v && other != first && !first.is_empty(), "another table, in the same log: an id of its own ({first} at {v}, {other} at {now})");
+            assert_eq!(id(Some(v)).await.1, first, "its versions before are the other table's");
+        })
+        .await
+    }
+
     /// Phase 6 (step 8): a statement the front made is planned from its tree, handed down as a value rather than found
     /// again by its text in a statement's context (none here), and rewritten as a tree (`sys::planned_front`). A tree and
     /// a text that differ show which one is planned: the tree's answer, or, under the one-parse check, its refusal of a
@@ -1252,6 +1416,62 @@ mod tests {
             let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: false }, &[], Some("0"), &node.scope).await.unwrap();
             let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
+        })
+        .await
+    }
+
+    /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection
+    /// between (`hot::TopFirst`), so the first file sets its bound and the rest are pruned as they open, by the ranges and
+    /// the no-NULLs their entries keep: `DESC` puts NULLs first, so its bound is `at IS NULL OR at > b`. Before, going down
+    /// none was left out, and going up as many as the luck of their order gave.
+    #[tokio::test]
+    async fn a_top_n_of_the_newest_rows_reads_the_newest_file_alone() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let fill = (0..6).map(|f| format!("INSERT INTO t SELECT value + {} AS at, value % 7 AS v FROM range(10000)", f * 10000)); // (more than a batch each; 8 of a size would merge)
+            for sql in std::iter::once("CREATE TABLE t (at BIGINT, v BIGINT)".to_string()).chain(fill) {
+                crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                app.tier_all(0).await.unwrap(); // (a file each)
+            }
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert_eq!(meta.files.len(), 6);
+            let run = |sql: String| {
+                let (lake, scope) = (app.lake.clone(), node.scope.clone());
+                async move {
+                    let ctx = crate::query::session_for(&lake, &sql, "", None, &scope).await.unwrap();
+                    // (one partition: its files open one after another, as a big table's many do in each)
+                    ctx.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
+                    crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap()
+                }
+            };
+            // (a lake held in memory loads a file's columns on its first read, `hot`: once the last query's loads are done,
+            // they are let go of, so the next reads the table's files from the store, the path this is about)
+            let cold = || async {
+                let hot = app.lake.hot();
+                for _ in 0..2000 {
+                    if hot.usage().2 == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert_eq!(hot.usage().2, 0, "the last query's loads are done");
+                hot.trim(usize::MAX);
+                assert_eq!(hot.usage().0, 0, "no column is held");
+            };
+            let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
+            for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
+                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
+                cold().await;
+                let b = run(sql.clone()).await;
+                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order}");
+                cold().await;
+                let told = datafusion::arrow::util::pretty::pretty_format_batches(&run(format!("EXPLAIN ANALYZE {sql}")).await).unwrap().to_string();
+                let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
+                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
+            }
         })
         .await
     }

@@ -63,6 +63,8 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
 /// view held every segment up to it (commits number them in order).
 async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
+    let meta = lake.cat.meta(&table_key(table)).await?;
+    let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
     let (mut segs, mut seen) = (vec![], after);
     for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
         let n = key[2..].parse::<u64>()?;
@@ -81,7 +83,7 @@ async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, 
         anyhow::Ok(rows)
     }).collect();
     let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
-    let target = match lake.cat.meta(&table_key(table)).await? {
+    let target = match meta {
         Some(m) if sys => Some(crate::sys::with_sys(&m).schema()?),
         Some(m) => Some(m.schema()?),
         None => None,
@@ -1197,6 +1199,60 @@ impl Pieces {
     }
 }
 
+/// What a door's statement gave (`told`): its own output, or the answer it handed over as its plan made it.
+pub enum Told<T> {
+    Done(T),
+    Handed(crate::answer::Answer),
+}
+
+/// A door's statement, run where its answer may be handed over as its plan makes it: the hand-off, written once for
+/// every door (HTTP, Flight, Postgres). `statement` comes boxed where it is made (a statement's future is big, and each
+/// scope it went into would move it) with every scope it runs in around it, since once its answer is handed over its
+/// rest runs on aside in them, on `node` (`panics::work`), as its caller (`auth::caller`). `ended` says how that rest
+/// ended, for the answer's `End`, which waits for it (`Pieces::end`). `hands`: false runs it with no hand, so its
+/// answer is collected. What it said before its first row (all it said, if nothing was handed) comes back with it;
+/// what it says later goes with the `End` (`answer::Status::notices`). The door's own `panics::work` covers it until
+/// it returns.
+pub async fn told<T, F>(node: &Arc<crate::node_state::NodeState>, statement: std::pin::Pin<Box<F>>, hands: bool, ended: fn(Result<T, String>) -> Result<()>) -> (Told<T>, Vec<crate::answer::Notice>)
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let ear = crate::routines::Ear::default();
+    if !hands {
+        return (Told::Done(ear.scope(statement).await), ear.take());
+    }
+    let (hand, handed) = tokio::sync::oneshot::channel();
+    let pieces = Pieces::new(hand);
+    let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
+    let mut go = Box::pin(ear.scope(PIECES.scope(pieces.clone(), statement)));
+    tokio::select! {
+        biased;
+        done = &mut go => match handed.try_recv() {
+            Ok(answer) => {
+                // (handed as the statement ended: its End waits aside for room in the answer's two parts, which its door
+                // reads only once this returns; all it said came before its rows)
+                let how = ended(Ok(done));
+                node.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await });
+                (Told::Handed(answer), ear.take())
+            }
+            Err(_) => (Told::Done(done), ear.take()),
+        },
+        Ok(answer) = &mut handed => {
+            // Its answer goes in pieces as its plan makes them (`send_rest`): the rest of the statement (its transaction's
+            // state, its audit line) is polled on the queries' runtime while its client reads; the plan's partition tasks
+            // stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
+            let (said, late) = (ear.take(), ear.clone());
+            let rest = crate::panics::work(node, true, go);
+            node.tasks.aside(crate::auth::caller(), async move {
+                let how = ended(rest.await);
+                pieces.end(how, late.take()).await
+            });
+            (Told::Handed(answer), said)
+        }
+    }
+}
+
 /// What a door that arms the hand takes: a format's pieces, written on the plan's side (HTTP, the page, Flight), or the
 /// rows as the plan makes them, which the door writes itself (Postgres's DataRows). `patience`: how long a part waits for
 /// its door to take it before the plan stops (57014), read only when the answer goes in pieces (a setting's read costs
@@ -1983,7 +2039,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
-        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, scope.whole())?) {
+        let process = crate::node_metrics::sees_process(lake, scope).await; // (the process's samples in `pondra.metrics`: whoever runs the nodes')
+        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, process)?) {
             system.register_table(name.into(), table)?;
         }
         let runs = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {

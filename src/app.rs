@@ -329,6 +329,9 @@ impl App {
                 add(&m.spread, spread as u64);
                 crate::history::rows(handed.unwrap_or_else(|| batches.iter().map(|b| b.num_rows() as u64).sum()));
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
+                // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
+                // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
+                debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
                 let batches = match cap {
                     Some(n) => match crate::answer::cut(batches, n)? {
                         (batches, true) => {
@@ -648,6 +651,7 @@ impl App {
             (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.parts", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
         };
         let volatile = asks(query) || crate::pg_catalog::asked(query) // (Postgres's catalog: another answer to the same text)
+            || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
             || crate::set::any() // (and its settings may change the answer)
             || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && asks(&t)) // (and so may a view it reads: `now()`, files)
