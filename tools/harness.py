@@ -2694,7 +2694,13 @@ def clients():
         req = urllib.request.Request(f"http://127.0.0.1:{A.port}/mcp", data=body, headers={"content-type": "application/json", "authorization": f"Bearer {token}"})
         return json.loads(urllib.request.urlopen(req).read())["result"]
     tool = lambda token, name, **args: (lambda r: (mcp_dicts(json.loads(r["content"][0]["text"])) if not r["isError"] else None))(mcp(token, "tools/call", {"name": name, "arguments": args}))
+    bare = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    # (the database's own COMMENT, its owners' words on the domain, ends what initialize tells an agent first: A2)
+    here = admin.sql("SELECT current_database() AS d").rows()[0]["d"]
+    admin.sql(f"COMMENT ON DATABASE {here} IS 'a shop: users and their events; score is points, not money'")
     init = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    checks["MCP's opening words end with the database's own COMMENT, none before it is written"] = "Start with list_tables." in bare["instructions"] \
+        and "About this database" not in bare["instructions"] and init["instructions"].endswith("About this database, from its owners: a shop: users and their events; score is points, not money")
     names = [t["name"] for t in mcp("r-tok", "tools/list")["tools"]]
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
