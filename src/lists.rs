@@ -24,8 +24,8 @@ pub enum Rows {
     /// The build's: read from the registry the list is in, the same on every node (functions, settings, statements).
     Built(fn(&Registry) -> Vec<Value>),
     /// The node's now: read from the lake a query runs on, each time a query names the list (`pondra.metrics`). The lake
-    /// comes as `Any`, since this floor names no lake: the function knows its type. The flag: whether the reader's scope is
-    /// whole (`Scope::whole`), for rows that are the whole process's.
+    /// comes as `Any`, since this floor names no lake: the function knows its type. The flag: whether the reader is given
+    /// rows that are the whole process's (`node_metrics::sees_process`).
     Now(fn(&dyn std::any::Any, bool) -> Vec<Value>),
 }
 
@@ -67,6 +67,10 @@ pub fn mentioned(sql: &str) -> Vec<&'static List> {
     all().iter().filter(|l| s.contains(&format!("pondra.{}", l.name))).collect()
 }
 
+/// Does `sql` name a list read now (`Rows::Now`: `pondra.metrics`)? Its answer is another each time, and its reader's
+/// (`node_metrics::sees_process`): never a remembered one (`App::remembers`).
+pub fn now(sql: &str) -> bool { mentioned(sql).iter().any(|l| matches!(l.rows, Rows::Now(_))) }
+
 /// A list's rows now, as a docs page reads them: a node's list has none without its lake.
 pub fn rows(list: &List) -> Vec<Value> {
     match list.rows {
@@ -75,11 +79,11 @@ pub fn rows(list: &List) -> Vec<Value> {
     }
 }
 
-/// A list's rows as a query on `lake` reads them, for a reader whose scope is whole or not (`whole`).
-pub fn rows_on(list: &List, lake: &dyn std::any::Any, whole: bool) -> Vec<Value> {
+/// A list's rows as a query on `lake` reads them, for a reader given the whole process's rows or not (`process`).
+pub fn rows_on(list: &List, lake: &dyn std::any::Any, process: bool) -> Vec<Value> {
     match list.rows {
         Rows::Built(rows) => rows(crate::registry::get()),
-        Rows::Now(rows) => rows(lake, whole),
+        Rows::Now(rows) => rows(lake, process),
     }
 }
 
@@ -98,13 +102,13 @@ pub fn batch(list: &List, rows: &[Value]) -> datafusion::error::Result<RecordBat
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// The lists `sql` names, as tables of the `pondra` schema, as a query on `lake` reads them for a reader whose scope is
-/// whole or not (`whole`).
-pub fn tables(sql: &str, lake: &dyn std::any::Any, whole: bool) -> datafusion::error::Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
+/// The lists `sql` names, as tables of the `pondra` schema, as a query on `lake` reads them for a reader given the whole
+/// process's rows or not (`process`).
+pub fn tables(sql: &str, lake: &dyn std::any::Any, process: bool) -> datafusion::error::Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
     mentioned(sql)
         .into_iter()
         .map(|l| {
-            let b = batch(l, &rows_on(l, lake, whole))?;
+            let b = batch(l, &rows_on(l, lake, process))?;
             Ok((l.name, Arc::new(datafusion::datasource::MemTable::try_new(b.schema(), vec![vec![b]])?) as Arc<dyn datafusion::catalog::TableProvider>))
         })
         .collect()

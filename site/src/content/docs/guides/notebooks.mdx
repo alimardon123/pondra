@@ -80,6 +80,8 @@ shell.user_ns["top"].rows(), run.result.rows()
  [{'id': 1, 'item': 'TEA!'}, {'id': 2, 'item': 'CAKE!'}, {'id': 3, 'item': 'TEA!'}, {'id': 4, 'item': 'COFFEE!'}, {'id': 5, 'item': 'TEA!'}])
 ```
 
+Each SQL cell is a session of its own: its `BEGIN … COMMIT` is one transaction, and a `SET` in it ends with the cell.
+
 Stop the node when you're done, or let the kernel end:
 
 ```python

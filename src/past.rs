@@ -67,12 +67,17 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     let Was { meta, deleted: kept, name: local, upto } = was(lake, t, meta, local, &at, upto, scope).await?;
     let kept: Option<Option<Arc<TableMeta>>> = kept.map(|d| d.map(Arc::new)); // (Some: a table set aside, and its `$deleted` kept with it)
     readable(t, &meta)?; // (the table it replaced, when the asked time is before that)
-    if let Some((v, ms)) = kept_since(&meta) {
-        ensure!(!before(&at, v, ms), "{t} AT (…): its past is kept from version {v} ({}) on (its retention: ALTER TABLE {t} SET (retention = '7 days') keeps more from now on)", stamp(ms));
+    // (a moment the table has no past for is a value out of its range: 22023, as a bad argument is)
+    if let Some((v, ms)) = kept_since(&meta).filter(|(v, ms)| before(&at, *v, *ms)) {
+        return Err(crate::codes::coded("22023", format!("{t} AT (…): its past is kept from version {v} ({}) on (its retention: ALTER TABLE {t} SET (retention = '7 days') keeps more from now on)", stamp(ms))));
     }
-    if let Some((v, ms)) = meta.made {
+    if let Some((v, ms)) = meta.made.filter(|(v, ms)| before(&at, *v, *ms)) {
         // (strictly before `v`: at `v` itself the table may already be there, as after CREATE TABLE)
-        ensure!(!before(&at, v, ms), "{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms));
+        return Err(crate::codes::coded("22023", format!("{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms))));
+    }
+    if !meta.key.is_empty() {
+        let rows = keyed(lake, ctx, &local, &meta, &at, upto, sys, scope).await?;
+        return Ok((named, crate::query::named(ctx, rows.into_view(), &meta, false)?, attached));
     }
     let ts = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
     let user: Vec<Expr> = meta.columns().map(|(c, _)| ident(c)).collect();
@@ -123,10 +128,54 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     Ok((named, crate::query::named(ctx, out.into_view(), &meta, false)?, attached))
 }
 
-/// Whether `meta`, `t`'s entry, is one read as it was: an append table, not a history view.
+/// A keyed table as of `at` (I2, his pick 11-29: exact to the statement): of each key, the version that was its newest
+/// then, unless that was a delete. Its files and its log hold each key's versions from its last fold or merge on, and
+/// its history (`TableMeta::versions`) the ones those let go, each with the commit and time its next one came in
+/// (`_dead_in`, `_dead_at`). As of commit `n`: the versions made by `n` from the files and the log (`_version <= n`),
+/// and those from the history that were still the newest at `n` (`_dead_in > n` too); of each key, the newest of them,
+/// by `_version` and then `_ord`. As of a time, the same by `_updated_at` and `_dead_at`. A history version is the newest
+/// of its key while it is there, so the newest of these is the one the table held, whichever file holds an older one.
+async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
+    use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
+    use datafusion::functions_window::expr_fn::row_number;
+    use datafusion::logical_expr::ExprFunctionExt;
+    let meta = crate::sys::with_sys(table);
+    let ts = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
+    let columns: Vec<Expr> = meta.columns().map(|(c, _)| ident(c)).chain([col("_ord")]).collect();
+    let made = match at {
+        At::Version(n) => col(VERSION).lt_eq(lit(*n)),
+        At::Time(us) => col(UPDATED).lt_eq(ts(*us)),
+    };
+    let mut rows = crate::query::raw(lake, ctx, name, &meta, upto, scope).await?.filter(made.clone())?.select(columns.clone())?;
+    if !meta.versions.is_empty() {
+        let history = crate::query::files_once(lake, ctx, &meta.versions.iter().collect::<Vec<_>>(), &meta, &crate::tier::history_schema(&meta)?).await?;
+        let newest = match at {
+            At::Version(n) => col("_dead_in").gt(lit(*n)),
+            At::Time(us) => col("_dead_at").gt(ts(*us)),
+        };
+        rows = rows.union(history.filter(made.and(newest))?.select(columns)?)?;
+    }
+    let key: Vec<Expr> = meta.key.iter().map(|k| ident(k)).collect();
+    let order = vec![col(VERSION).sort(false, false), col("_ord").sort(false, false)];
+    let rank = row_number().partition_by(key).order_by(order).build()?.alias("__newest");
+    let mut rows = rows.window(vec![rank])?.filter(col("__newest").eq(lit(1u64)))?;
+    if meta.columns().any(|(c, _)| c == "_deleted") {
+        rows = rows.filter(col("_deleted").is_not_true())?;
+    }
+    let system = if sys { [ROW_ID, VERSION, CREATED, UPDATED].map(col).to_vec() } else { vec![] };
+    Ok(rows.select(table.columns().map(|(c, _)| ident(c)).chain(system).collect::<Vec<Expr>>())?) // (the columns a plain read of it has)
+}
+
+/// Whether `meta`, `t`'s entry, is one read as it was: an append table, or a keyed one that keeps its past
+/// (`tier::keeps_past`), and not a history view.
 fn readable(t: &str, meta: &TableMeta) -> Result<()> {
-    if !meta.key.is_empty() {
+    if !meta.key.is_empty() && !crate::tier::keeps_past(meta) {
         return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table keeps only each key's newest version, so only append tables are read as they were")));
+    }
+    if !meta.key.is_empty() && meta.ttl.is_some() {
+        // (its rows past the ttl leave the past when it is next tiered, not when they expired: as of a time between, a
+        // row would be there that its ttl had taken out)
+        return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table with a ttl isn't read as it was yet; one without a ttl is")));
     }
     ensure!(meta.history.is_none(), "{t} AT (…): a history view keeps every version already (__start_at, __end_at)");
     Ok(())
@@ -209,8 +258,9 @@ async fn when(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Result<
 
 /// `RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF …`, Delta's words): t's rows as they
 /// were then, by one MERGE from `t AT (…)`. A row changed since gets its old values back (its
-/// `_row_id` kept), a row made since goes, a row deleted since comes back as a new row. It is a
-/// change like any, so it can be undone the same way. None: not a RESTORE.
+/// `_row_id` kept), a row made since goes, a row deleted since comes back as a new row. A keyed
+/// table's rows are matched by their key. It is a change like any, so it can be undone the same
+/// way. None: not a RESTORE.
 pub async fn restore(lake: &Lake, sql: &str) -> Result<Option<String>> {
     if crate::text::head(sql) != "restore" {
         return Ok(None);
@@ -219,14 +269,27 @@ pub async fn restore(lake: &Lake, sql: &str) -> Result<Option<String>> {
     let name = crate::text::object_of(&c[1]);
     let t = crate::ddl::local(lake, &name).ok_or_else(|| anyhow!("RESTORE {name}: a table of this lake (run it on a node of {name}'s)"))?;
     let meta: TableMeta = lake.cat.get(&table_key(&t)).await?.ok_or_else(|| anyhow!("no table {name}"))?;
-    let cols: Vec<String> = meta.live().map(|(_, n, _)| format!("\"{}\"", n.replace('"', "\"\""))).collect();
+    let cols: Vec<String> = meta.live().filter(|(_, n, _)| meta.key.is_empty() || *n != "_deleted").map(|(_, n, _)| format!("\"{}\"", n.replace('"', "\"\""))).collect();
     let all = |p: &str| cols.iter().map(|c| format!("{p}{c}")).collect::<Vec<_>>();
-    let changed = cols.iter().map(|c| format!("(__now.{c} IS DISTINCT FROM __was.{c})")).collect::<Vec<_>>().join(" OR ");
-    let set = cols.iter().map(|c| format!("{c} = __was.{c}")).collect::<Vec<_>>().join(", ");
     let target = &c[1];
+    // (a row by its `_row_id`; a keyed table's by its key, whose versions are its rows (I2), and whose key stays)
+    let key: Vec<String> = meta.key.iter().map(|k| format!("\"{}\"", k.replace('"', "\"\""))).collect();
+    let (row, on) = match key.is_empty() {
+        true => ("_row_id AS __row, ".to_string(), "__now._row_id = __was.__row".to_string()),
+        false => (String::new(), key.iter().map(|k| format!("__now.{k} = __was.{k}")).collect::<Vec<_>>().join(" AND ")),
+    };
+    let rest: Vec<&String> = cols.iter().filter(|c| !key.contains(c)).collect();
+    let matched = match rest.is_empty() {
+        true => String::new(), // (only its key: a row there then and now is the same)
+        false => format!(
+            "WHEN MATCHED AND ({}) THEN UPDATE SET {} ",
+            rest.iter().map(|c| format!("(__now.{c} IS DISTINCT FROM __was.{c})")).collect::<Vec<_>>().join(" OR "),
+            rest.iter().map(|c| format!("{c} = __was.{c}")).collect::<Vec<_>>().join(", ")
+        ),
+    };
     Ok(Some(format!(
-        "MERGE INTO {target} AS __now USING (SELECT _row_id AS __row, {} FROM {target} AT ({} => {})) AS __was ON __now._row_id = __was.__row \
-         WHEN MATCHED AND ({changed}) THEN UPDATE SET {set} WHEN NOT MATCHED THEN INSERT ({}) VALUES ({}) WHEN NOT MATCHED BY SOURCE THEN DELETE",
+        "MERGE INTO {target} AS __now USING (SELECT {row}{} FROM {target} AT ({} => {})) AS __was ON {on} \
+         {matched}WHEN NOT MATCHED THEN INSERT ({}) VALUES ({}) WHEN NOT MATCHED BY SOURCE THEN DELETE",
         cols.join(", "), &c[2], &c[3], cols.join(", "), all("__was.").join(", ")
     )))
 }

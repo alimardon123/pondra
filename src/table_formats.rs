@@ -115,11 +115,42 @@ pub fn splits(format: Option<&TableFormat>, meta: &TableMeta, target: u64) -> Ve
     }
     let mut out = vec![];
     for f in &meta.files {
-        let ranges = crate::file_formats::of(f).is_ok_and(|ff| ff.ranges());
-        match if ranges && target > 0 { f.bytes.div_ceil(target) } else { 1 } {
-            0 | 1 => out.push(Split { file: f.clone(), range: None }),
-            n => out.extend((0..n).map(|i| Split { file: f.clone(), range: Some((i * f.bytes / n, (i + 1) * f.bytes / n)) })),
+        by_file_format(f, target, &mut out);
+    }
+    out
+}
+
+/// One file as splits by its file format: whole, or cut into equal ranges when it is bigger than `target` and its format
+/// reads by range.
+fn by_file_format(f: &crate::data_file::DataFile, target: u64, out: &mut Vec<Split>) {
+    let ranges = crate::file_formats::of(f).is_ok_and(|ff| ff.ranges());
+    match if ranges && target > 0 { f.bytes.div_ceil(target) } else { 1 } {
+        0 | 1 => out.push(Split { file: f.clone(), range: None }),
+        n => out.extend((0..n).map(|i| Split { file: f.clone(), range: Some((i * f.bytes / n, (i + 1) * f.bytes / n)) })),
+    }
+}
+
+/// An Iceberg table's files as splits (`TableFormat::splits`): each file with `split_offsets` cut at its row groups' starts,
+/// greedily, so a range is at least `target` bytes long (the last may be shorter). A file without them, no bigger than
+/// `target`, or of a file format that doesn't read by range (`TableFileFormat::ranges`), goes by its file format
+/// (`by_file_format`), so no range of one is ever read whole twice.
+pub fn by_offsets(meta: &TableMeta, target: u64) -> Vec<Split> {
+    let mut out = vec![];
+    for f in &meta.files {
+        if f.split_offsets.is_empty() || target == 0 || f.bytes <= target || !crate::file_formats::of(f).is_ok_and(|ff| ff.ranges()) {
+            by_file_format(f, target, &mut out);
+            continue;
         }
+        let (mut start, mut cuts) = (0, vec![]);
+        for &o in &f.split_offsets[1..] {
+            if o.saturating_sub(start) >= target {
+                cuts.push((start, o));
+                start = o;
+            }
+        }
+        let one = cuts.is_empty();
+        cuts.push((start, f.bytes));
+        out.extend(cuts.into_iter().map(|r| Split { file: f.clone(), range: (!one).then_some(r) }));
     }
     out
 }
@@ -241,5 +272,77 @@ mod tests {
         assert_eq!((cut.len(), cut[0].range.map(|r| r.0), cut.last().and_then(|s| s.range).map(|r| r.1)), (4, Some(0), Some(1001)), "{cut:?}");
         assert!(cut.windows(2).all(|w| w[0].range.unwrap().1 == w[1].range.unwrap().0), "no gap, no overlap: {cut:?}");
         assert!(whole(&meta).iter().all(|s| s.range.is_none()) && whole(&meta).len() == 2, "the lake's own: whole");
+    }
+
+    /// An Iceberg file's splits cut on its row groups' starts (`by_offsets`): greedy, each range at least the target long;
+    /// a file without offsets is cut as its format cuts it; a file no bigger than the target stays whole.
+    #[test]
+    fn iceberg_offsets_cut_on_row_group_starts() {
+        let file = |path: &str, bytes: u64, offsets: Vec<u64>| crate::data_file::DataFile { path: path.into(), bytes, rows: 10, split_offsets: offsets, ..Default::default() };
+        let of = |files| {
+            let mut m = TableMeta::default();
+            m.files = files;
+            m
+        };
+        let ranges = |got: &[Split]| got.iter().map(|s| (s.file.path.clone(), s.range)).collect::<Vec<_>>();
+        let meta = of(vec![file("s3://b/rg.parquet", 500, vec![4, 100, 200, 300, 400])]);
+        let got = by_offsets(&meta, 150);
+        assert_eq!(ranges(&got), [("s3://b/rg.parquet".to_string(), Some((0, 200))), ("s3://b/rg.parquet".to_string(), Some((200, 400))), ("s3://b/rg.parquet".to_string(), Some((400, 500)))], "{got:?}");
+        let none = of(vec![file("s3://b/none.parquet", 300 << 20, vec![])]);
+        assert_eq!(ranges(&by_offsets(&none, 100 << 20)), ranges(&splits(None, &none, 100 << 20)), "no offsets: the default");
+        assert_eq!(by_offsets(&none, 100 << 20).len(), 3);
+        let small = of(vec![file("s3://b/small.parquet", 50 << 20, vec![4, 1 << 20, 2 << 20])]);
+        let got = by_offsets(&small, 100 << 20);
+        assert_eq!(ranges(&got), [("s3://b/small.parquet".to_string(), None)], "smaller than the target: whole");
+        let other = of(vec![crate::data_file::DataFile { format: "vortex".into(), ..file("s3://b/t.vortex", 300 << 20, vec![3, 100 << 20, 200 << 20]) }]);
+        assert_eq!(ranges(&by_offsets(&other, 100 << 20)), [("s3://b/t.vortex".to_string(), None)], "a format that doesn't read by range: whole");
+    }
+
+    /// An Iceberg file's splits on its row groups' starts (`by_offsets`, from the footer's column chunks): cut into about a
+    /// third of its bytes, each range read alone, every row is read once and each range holds whole row groups. (In this
+    /// module, not `scan`: scan is a lower layer than this one, and `tools/layers.py` refuses the edge.)
+    #[tokio::test]
+    async fn a_files_offset_splits_read_each_row_group_once() -> Result<()> {
+        use datafusion::arrow::array::{AsArray, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("pondra-offsets-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
+        w.close()?;
+        let bytes = std::fs::metadata(&path)?.len();
+        // (each row group's first column chunk: its dictionary page, else its first data page)
+        let footer = SerializedFileReader::new(std::fs::File::open(&path)?)?;
+        let offsets: Vec<u64> = footer.metadata().row_groups().iter().map(|g| g.column(0).dictionary_page_offset().unwrap_or(g.column(0).data_page_offset()) as u64).collect();
+        assert_eq!(offsets.len(), 10, "ten row groups: {offsets:?}");
+        let file = crate::data_file::DataFile { path: format!("file://{}", path.display()), bytes, rows: 10_000, split_offsets: offsets, ..Default::default() };
+        let mut meta = TableMeta::default();
+        meta.files = vec![file.clone()];
+        let got = by_offsets(&meta, bytes / 3);
+        assert!(got.len() >= 2, "cut into several splits: {got:?}");
+        let mut all = vec![];
+        for s in &got {
+            let ctx = datafusion::prelude::SessionContext::new();
+            if let Some(r) = s.range {
+                let by = [(file.path.clone(), vec![r])].into_iter().collect();
+                ctx.state_ref().write().config_mut().set_extension(Arc::new(crate::scan::Ranges { by, read: Default::default() }));
+            }
+            let df = crate::scan::read(&ctx, &[&file], &schema, None).await?;
+            let n = df.clone().count().await?;
+            let ids: Vec<i64> = df.collect().await?.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+            assert_eq!(n, ids.len(), "{s:?}: its count is its own rows");
+            assert_eq!(n % 1000, 0, "{s:?}: whole row groups");
+            all.extend(ids);
+        }
+        all.sort_unstable();
+        assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "every row once across the splits");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

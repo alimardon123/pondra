@@ -90,7 +90,10 @@ pub fn router(app: App) -> Router {
             }))
         }))
         .route("/objects", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move { Ok::<_, E>(Json(crate::objects::listed(&app.lake, &scope_of(who)).await?)) }))
-        .route("/metrics", get(|State(app): State<App>| async move { crate::prometheus::render(&app).await.map_err(E) }))
+        .route("/metrics", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
+            let process = crate::node_metrics::sees_process(&app.lake, &scope_of(who)).await; // (the process's samples: whoever runs the nodes')
+            crate::prometheus::render(&app, process).await.map_err(E)
+        }))
         .route("/metrics/tables", get(|State(app): State<App>| async move { crate::prometheus::tables(&app).await.map_err(E) }))
         .route("/cluster/commit", post(commit))
         .route("/cluster/log", get(feed))
@@ -1229,11 +1232,22 @@ fn pieces(answer: crate::answer::Answer, node: &crate::node_state::NodeState) ->
 
 /// `GET /sql/pages/{id}?from=10000&rows=10000`: more rows of an answer the console was sent
 /// (`pages.rs`), as `typed` has them; with `&format=csv|tsv|ndjson|parquet|xlsx`, every row of it as
-/// a file to download (`render`), not run again. 410 once it is no longer kept (run it again).
-async fn page(State(app): State<App>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+/// a file to download (`render`), not run again; with `&format=agent&from=k`, an agent's cut answer from its `next`, k.
+/// 410 once it is no longer kept (run it again).
+async fn page(State(app): State<App>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     let num = |k: &str, or: usize| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(or);
     let (from, rows, format) = (num("from", 0), num("rows", crate::answer::SHOWN).clamp(1, crate::answer::MOST), q.get("format").map(String::as_str).filter(|f| *f != "typed"));
     let got = match format {
+        // (an agent's next page, from its `next`: within the budget, `next` again while rows are left; `answer::agent_page`)
+        // (in the budget of the session it names, `agent_answer_bytes`, as its first page was)
+        Some("agent") => {
+            let session = match crate::temp::of(&app.lake, &headers, &crate::auth::name()) {
+                Ok(s) => crate::temp::named(&app.lake, s),
+                Err(e) => return E(e).into_response(),
+            };
+            let budget = crate::temp::SESSION.sync_scope(session, crate::answer::agent_budget);
+            crate::pages::page(&app.lake, &id, 0, usize::MAX).map(|b| crate::answer::agent_page(&b, from, &id, budget).map(bytes::Bytes::from))
+        }
         Some(f) => crate::pages::page(&app.lake, &id, 0, usize::MAX).map(|b| crate::answer::render(&b, Some(f), &|rows| crate::pages::keep(&app.lake, rows))),
         None => crate::pages::page(&app.lake, &id, from, rows).map(|b| crate::answer::typed(&b, rows, &|rows| crate::pages::keep(&app.lake, rows)).map(bytes::Bytes::from)),
     };

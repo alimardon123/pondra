@@ -1,0 +1,280 @@
+---
+title: Guide for AI agents
+description: What an AI agent needs to work with Pondra, on one page. The same text is served as llms.txt and as an Agent Skill, and its lists are written from the node's own registry, so it can't fall behind the product.
+---
+
+This guide is written for an AI agent that reads and writes a Pondra lake. The same text is served as
+[`llms.txt`](https://alimardon123.github.io/pondra/llms.txt) and as an Agent Skill
+([`SKILL.md`](https://alimardon123.github.io/pondra/agent-skill/SKILL.md)). Its tables of tools, statements,
+refusals and functions are written from a running node's own lists, the same lists `pondra.statements` and
+`pondra.functions` answer, so they say what the product does today. To connect an agent and choose its rights, see
+[AI agents (MCP)](/pondra/guides/agents/).
+
+## What Pondra is
+
+Pondra is a lakehouse that streams: tables take appends, upserts and deletes, and a query sees them within
+milliseconds. You speak SQL to it: PostgreSQL's, with DuckDB's forms and Pondra's own. A lake is a folder or a bucket
+of files; one node or many serve it, and every door (MCP, HTTP, the Postgres port, Arrow Flight, the Python client)
+answers the same SQL with the same rights.
+
+## How you reach it
+
+Over MCP, at `POST /mcp` on the node's HTTP port. These are its tools:
+
+{/* agent:tools */}
+| Tool | What it does |
+|---|---|
+| `list_tables` | Every table and view, as SQL names it (schema.table in a schema other than public; attached lakes' as lake.table or lake.schema.table): its columns; its kind — append, upsert (a primary key: the newest row per key wins), merge (rows per key combine, e.g. sum) or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row. |
+| `query` | Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' order, `total`, and `next`, the first row left out, when the answer was cut at agent_answer_bytes (32768 bytes; SET agent_answer_bytes in a session for more), and `pages`, the id the whole answer is kept under: the page tool gives its rows from `next` on, the same rows in the same order. `WHERE key = …` on an upsert table is a fast point lookup. Vector search: ORDER BY cosine_distance(embedding, [0.1, …]) LIMIT k. In a session (see write) it reads the transaction's snapshot and its own writes, and the session's variables. |
+| `page` | More rows of an answer query or write cut: its rows from `from` on, cut at agent_answer_bytes (32768 bytes) as query's are, with `total`, and `next` while more are left. They are the rows of the answer as it was sent, kept for 20 minutes after it was last read; past that, or for another user's, it is an error (SQLSTATE 55000): run the query again. |
+| `write` | Runs any script: one statement or several, a SELECT or a CALL among them, and BEGIN … COMMIT or ROLLBACK (see below). INSERT, UPDATE or DELETE; CREATE/DROP of a TABLE, VIEW, MATERIALIZED VIEW or SCHEMA. Outside a transaction, committed and durable when this returns. Needs a write token; CREATE and DROP an admin token. In a session (the client keeps the Mcp-Session-Id that initialize gave, as MCP's SDKs do), BEGIN … COMMIT and ROLLBACK make a transaction, committed as one; without a session each call is on its own. A session idle for PONDRA_SESSION_IDLE_SECS (3600) ends, its transaction rolled back, and its next call is HTTP 404: send initialize again. |
+| `changes` | What was committed to a table after a position — every insert, update and delete, each row with its `_change_type` (insert, update_preimage, update_postimage, delete; upsert on a keyed table), `_row_id` and `_version` — about 1000 rows at a time, written as query's answer is (columns once, rows as arrays), and `position`, to ask from next. |
+| `find` | Find tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, and the concepts Pondra has under other products' names ("field" finds column, "relationship" finds link). Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched). |
+{/* /agent:tools */}
+
+Each procedure the lake's owner wrote is a tool too, under its own name, with its own arguments. Over HTTP, send SQL as
+the body of `POST /sql`; the answer is JSON rows. Over the Postgres port, any Postgres client or driver works.
+
+## Find your way first
+
+Before you write a query, look at what is there, and read what the owners wrote about it:
+
+- `list_tables` (MCP), or `SHOW TABLES`, lists every table and view. A table's **kind** tells you how to read it:
+  - **append**: every row ever written;
+  - **upsert**: a primary key, and the newest row per key wins, so each key's current row is the one you see;
+  - **merge**: rows per key are combined as their columns say (a sum, a count);
+  - **view**: a stored query.
+- `about` (MCP), or `COMMENT ON TABLE` and `COMMENT ON COLUMN`, is what the owner wrote of a table or a column. Read it:
+  it says, for example, that each row is one change to a key rather than the key's current row, or what a code means.
+- `DESCRIBE t` gives a table's columns and their types.
+- A view often holds a business rule (what "active" means, what counts as revenue). When one exists, use it rather than
+  writing the rule again yourself.
+
+```sql
+CREATE TABLE orders (id BIGINT PRIMARY KEY, customer VARCHAR, amount DOUBLE, status VARCHAR);
+COMMENT ON COLUMN orders.status IS 'paid, refunded or open; only paid orders count as revenue';
+CREATE VIEW revenue AS SELECT customer, sum(amount) AS total FROM orders WHERE status = 'paid' GROUP BY customer;
+INSERT INTO orders VALUES (1, 'ana', 30.0, 'paid'), (2, 'ben', 12.5, 'open'), (3, 'ana', 8.0, 'paid');
+SHOW TABLES;
+DESCRIBE orders;
+SELECT * FROM revenue ORDER BY total DESC;
+```
+
+## Read
+
+- Write PostgreSQL's SQL. DuckDB's forms work too: `FROM t` first, `SELECT * EXCLUDE (c)`, `GROUP BY ALL`.
+- A table's past: `t AT (VERSION => n)`, `t AT (TIMESTAMP => '…')` or `t AT (OFFSET => -3600)` reads it as it was then.
+  Each row has `_version`, the commit that wrote it.
+- `WHERE key = …` on an upsert table is a point lookup, the fastest read there is.
+- An answer over MCP is cut at a size limit (`next` and `pages` say so): ask for the rest with `page`, or aggregate
+  first.
+
+```sql
+SELECT customer, count(*) AS orders, sum(amount) AS amount FROM orders GROUP BY ALL ORDER BY customer;
+FROM orders SELECT id, amount WHERE status = 'paid' ORDER BY id;
+```
+
+## Write
+
+- `INSERT`, `UPDATE`, `DELETE` and `MERGE` commit when the call returns. On a table with a primary key, a plain
+  `INSERT` of a key it holds is refused (`23505`, as in Postgres): to replace the row, write `INSERT OR REPLACE` or
+  `INSERT … ON CONFLICT (id) DO UPDATE SET …`.
+- `BEGIN` … `COMMIT` makes a transaction, committed as one. Over MCP that needs a session: keep the `Mcp-Session-Id`
+  that `initialize` gave, as MCP's SDKs do.
+- Undo a wrong load: `RESTORE TABLE t TO VERSION AS OF n` puts the table back as it was, in one change, and
+  `CREATE TABLE c CLONE t` copies a table without copying a file, to try something first.
+- To try changes on a whole database, branch it: `CREATE DATABASE dev CLONE base` copies no data file, and
+  `pondra.diff('a', 'b')` shows the rows that differ.
+- Give a write a `job` id (the MCP `write` tool takes one): retried with the same id, it is applied once.
+
+```sql
+INSERT OR REPLACE INTO orders VALUES (2, 'ben', 12.5, 'paid');
+SELECT id, status, _version FROM orders ORDER BY id;
+CREATE TABLE orders_try CLONE orders;
+DELETE FROM orders_try WHERE status = 'open';
+SELECT count(*) AS n FROM orders_try;
+```
+
+## When a call fails
+
+Every error carries a **SQLSTATE**, Postgres's five-character code (`42P01` no such table, `42703` no such column,
+`42601` a syntax error, `0A000` not supported, `42501` not allowed), and its words. Where the error stood at a spot in
+your SQL, MCP shows the line with a `^` under the spot, and HTTP sends `x-pondra-position`. Read the words: they say
+what to write instead. A statement another database has and Pondra doesn't is refused by name, with Pondra's way:
+
+{/* agent:refused */}
+| Statement | What it says |
+|---|---|
+| `ALTER DASHBOARD` | `ALTER DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ALTER IDENTITY PROVIDER` | `ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one` (`0A000`) |
+| `ALTER PIPELINE` | `ALTER PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
+| `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `CREATE DASHBOARD` | `CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `CREATE EXTENSION IF NOT EXISTS pg_trgm` | `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (`0A000`) |
+| `CREATE NONCLUSTERED INDEX ix ON orders (customer_id)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `CREATE OR REPLACE DASHBOARD` | `CREATE OR REPLACE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `CREATE OR REPLACE DATABASE` | `CREATE OR REPLACE DATABASE: replacing one would drop everything in it; CREATE DATABASE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE PIPELINE` | `CREATE OR REPLACE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE OR REPLACE RECIPIENT` | `CREATE OR REPLACE RECIPIENT: replacing one would drop its token and the shares granted to it; CREATE RECIPIENT IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE ROLE` | `CREATE OR REPLACE ROLE: replacing one would drop the rights given to it; CREATE ROLE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SCHEMA` | `CREATE OR REPLACE SCHEMA: replacing one would drop everything in it; CREATE SCHEMA IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SHARE` | `CREATE OR REPLACE SHARE: replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE OR REPLACE TEMP EXTERNAL TABLE` | `CREATE OR REPLACE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE OR REPLACE TEMP SEQUENCE` | `CREATE OR REPLACE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE` | `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE OR REPLACE TEMPORARY SEQUENCE` | `CREATE OR REPLACE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE OR REPLACE TYPE` | `CREATE OR REPLACE TYPE: a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)` (`0A000`) |
+| `CREATE OR REPLACE USER` | `CREATE OR REPLACE USER: replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE PIPELINE` | `CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE TEMP EXTERNAL TABLE` | `CREATE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE TEMP SEQUENCE` | `CREATE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE TEMPORARY EXTERNAL TABLE` | `CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE TEMPORARY SEQUENCE` | `CREATE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
+| `CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `DECLARE @n INT = 5` | `DECLARE @n is SQL Server's: write DECLARE $n = value, then $n` (`0A000`) |
+| `DESC TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
+| `DESCRIBE TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
+| `DROP DASHBOARD` | `DROP DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `DROP PIPELINE` | `DROP PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `EXECUTE PIPELINE nightly` | `EXECUTE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `EXPLAIN CODEGEN SELECT 1` | `EXPLAIN CODEGEN is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN COST SELECT 1` | `EXPLAIN COST is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN EXTENDED SELECT 1` | `EXPLAIN EXTENDED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN FORMAT=JSON SELECT 1` | `EXPLAIN FORMAT=JSON is MySQL's: write EXPLAIN FORMAT pgjson query for JSON, or EXPLAIN FORMAT tree query` (`0A000`) |
+| `EXPLAIN FORMATTED SELECT 1` | `EXPLAIN FORMATTED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
+| `EXPLAIN PIPELINE` | `EXPLAIN PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `EXPLAIN USING TEXT SELECT 1` | `EXPLAIN USING TEXT is Snowflake's: write EXPLAIN query, or EXPLAIN FORMAT pgjson query for JSON` (`0A000`) |
+| `EXPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
+| `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `GRANT SELECT ON PIPELINE nightly TO analyst` | `GRANT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `IMPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
+| `LISTEN` | `LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
+| `NOTIFY` | `NOTIFY: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
+| `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |
+| `PREPARE by_status FROM 'SELECT id FROM orders WHERE status = ?'` | `PREPARE … FROM is MySQL's: write PREPARE by_status AS statement, with $1, $2 … for its ? marks` (`0A000`) |
+| `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
+| `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `SET @min_amount = 50` | `SET @min_amount is MySQL's for a variable: here a variable is $min_amount = …, and $min_amount reads it` (`0A000`) |
+| `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `SHOW CREATE PIPELINE` | `SHOW CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `SHOW DASHBOARDS` | `SHOW DASHBOARDS: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `SHOW FULL TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW PIPELINES` | `SHOW PIPELINES: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `SHOW TABLES DROPPED` | `SHOW TABLES DROPPED is Databricks': SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
+| `SHOW TABLES FROM sales` | `SHOW TABLES FROM … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
+| `SHOW TABLES IN sales` | `SHOW TABLES IN … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
+| `SHOW VOLUMES IN main.raw` | `SHOW VOLUMES is Databricks': here a volume's files are the lake's own (files/), SELECT * FROM files() lists them, and SELECT * FROM pondra.dropped WHERE kind = 'file' those deleted, with the UNDROP FILE that brings each back` (`0A000`) |
+| `UNLISTEN` | `UNLISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
+| `UPSERT INTO orders VALUES (1, 'new')` | `UPSERT is CockroachDB's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
+{/* /agent:refused */}
+
+A `42501` means your token or role may not do it: don't look for a way around it; say what you needed.
+
+## Pondra's own statements
+
+Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW` and the rest), these are Pondra's.
+`SELECT * FROM pondra.statements` lists them, with the right each needs:
+
+{/* agent:statements */}
+| Statement | What it does |
+|---|---|
+| `ALTER CONNECTION` | changes a connection: ALTER CONNECTION [IF EXISTS] name SET (option = value, …) \| RESET (option, …) \| RENAME TO new_name |
+| `ALTER DATABASE` | a branch refreshed from its base, a lake in memory moved to a folder, a database's protection |
+| `ALTER INDEX` | renames an index |
+| `ALTER MATERIALIZED VIEW IF EXISTS … RENAME` | a view's new name: a materialized view keeps its own |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … AFTER`, `ALTER MATERIALIZED VIEW … ALTER … AFTER`, `ALTER VIEW … ALTER COLUMN … AFTER`, `ALTER VIEW … ALTER … AFTER` | puts a view's column after another |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … FIRST`, `ALTER MATERIALIZED VIEW … ALTER … FIRST`, `ALTER VIEW … ALTER COLUMN … FIRST`, `ALTER VIEW … ALTER … FIRST` | puts a view's column first in SQL's order |
+| `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name |
+| `ALTER MATERIALIZED VIEW … RENAME` | a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one) |
+| `ALTER RECIPIENT` | a recipient's token, rotated |
+| `ALTER ROLE` | a role's superuser, sign-in and limits |
+| `ALTER SEQUENCE` | a sequence's options, its next value (RESTART) or its name |
+| `ALTER SHARE` | a share's tables: ADD TABLE, REMOVE TABLE |
+| `ALTER TABLE … ALTER COLUMN … AFTER`, `ALTER TABLE … ALTER … AFTER` | puts a column after another in SQL's order |
+| `ALTER TABLE … ALTER COLUMN … FIRST`, `ALTER TABLE … ALTER … FIRST` | puts a column first in SQL's order |
+| `ALTER TASK` | suspends or resumes a task |
+| `ALTER TYPE` | an enum's new label (ADD VALUE) or its name |
+| `ALTER USER` | a user's password, superuser, sign-in and limits |
+| `ALTER VIEW IF EXISTS … RENAME` | renames a view |
+| `ALTER VIEW … RENAME` | renames a view (dbt's ALTER VIEW v RENAME TO w) |
+| `ATTACH` | another lake's tables, or a Delta, Iceberg or shared table's, or a connection's, by name |
+| `BACKUP DATABASE` | a database's backup, a lake of its own (ADR-070) |
+| `COMMENT IF EXISTS ON` | a comment on an object, where it is there |
+| `COMMENT ON` | a comment on an object (COMMENT ON TABLE t IS 'text'), or none (IS NULL) |
+| `COPY` | a query's rows to files (COPY (SELECT …) TO 's3://…' (FORMAT parquet)) |
+| `COPY INTO` | loads files into a table, each once (COPY INTO t FROM 's3://…/*.csv') |
+| `CREATE CONNECTION`, `CREATE OR REPLACE CONNECTION` | makes a connection: CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE t [WITH (option = value, …)] |
+| `CREATE DATABASE IF NOT EXISTS … CLONE` | a branch, unless a database of its name is there |
+| `CREATE DATABASE IF NOT EXISTS … LOCATION` | a database in a folder, unless one of its name is there |
+| `CREATE DATABASE … CLONE` | a branch of a database, copying none of its files (ADR-047) |
+| `CREATE DATABASE … LOCATION` | a database in a folder of its own, or a branch there |
+| `CREATE EXTERNAL TABLE` | a stored view of files (DataFusion's words) |
+| `CREATE FUNCTION` | a function: SQL, or Python (LANGUAGE python) |
+| `CREATE IDENTITY PROVIDER` | an identity provider whose tokens sign users in (ADR-062) |
+| `CREATE INDEX` | an index, kept as it is written (nothing is built for it) |
+| `CREATE OR ALTER …` | a table made or altered to the columns given, a view made anew |
+| `CREATE OR REPLACE EXTERNAL TABLE` | a stored view of files, in place of one of its name |
+| `CREATE OR REPLACE FUNCTION` | a function, in place of one of its name |
+| `CREATE OR REPLACE IDENTITY PROVIDER` | an identity provider, in place of one of its name |
+| `CREATE OR REPLACE PERSISTENT SECRET`, `CREATE OR REPLACE SECRET` | a secret, in place of one of its name |
+| `CREATE OR REPLACE PROCEDURE` | a procedure, in place of one of its name |
+| `CREATE OR REPLACE SEQUENCE` | a sequence, in place of one of its name |
+| `CREATE OR REPLACE TASK` | a task, in place of one of its name |
+| `CREATE OR REPLACE TEMP FUNCTION`, `CREATE OR REPLACE TEMPORARY FUNCTION` | a function of the session's, in place of one of its name |
+| `CREATE OR REPLACE TEMP SECRET`, `CREATE OR REPLACE TEMPORARY SECRET` | a secret of the session's, in place of one of its name |
+| `CREATE OR REPLACE UNBOUNDED EXTERNAL TABLE` | a stored view of files that grow, in place of one of its name |
+| `CREATE PERSISTENT SECRET` | a secret, the lake's (as every secret not TEMP is) |
+| `CREATE PROCEDURE` | a procedure: statements run in order, or Python |
+| `CREATE RECIPIENT` | a recipient of shares, and its token |
+| `CREATE ROLE` | a role: a user who can't sign in, whose grants its members have |
+| `CREATE SECRET` | a secret: what reading a place takes (CREATE SECRET s (TYPE s3, KEY_ID '…', SECRET '…')) |
+| `CREATE SEQUENCE` | a sequence: numbers in order, nextval('s') (Postgres's) |
+| `CREATE SHARE` | a share: tables a recipient reads by Delta Sharing (ADR-045) |
+| `CREATE TABLE IF NOT EXISTS … CLONE`, `CREATE TABLE IF NOT EXISTS … SHALLOW CLONE` | a clone of a table, unless one of its name is there |
+| `CREATE TABLE … CLONE` | a table of another's files as they are now, copying none (ADR-043) |
+| `CREATE TABLE … SHALLOW CLONE` | a table of another's files as they are now, copying none |
+| `CREATE TASK` | a task: a statement run on a schedule (ADR-045) |
+| `CREATE TEMP FUNCTION`, `CREATE TEMPORARY FUNCTION` | a function of the session's |
+| `CREATE TEMP SECRET`, `CREATE TEMPORARY SECRET` | a secret of the session's, in memory |
+| `CREATE TOKEN` | a token a user signs in with |
+| `CREATE TYPE` | an enum type (CREATE TYPE mood AS ENUM ('sad', 'ok')) |
+| `CREATE UNBOUNDED EXTERNAL TABLE` | a stored view of files that grow |
+| `CREATE UNIQUE INDEX` | a UNIQUE constraint on a table's columns, written as an index |
+| `CREATE USER` | a user, who signs in (ADR-035) |
+| `DROP CONNECTION` | drops a connection: DROP CONNECTION [IF EXISTS] name |
+| `DROP IDENTITY PROVIDER` | drops an identity provider |
+| `DROP INDEX` | drops indexes |
+| `DROP MACRO` | drops a macro (DuckDB's DROP MACRO [TABLE]) |
+| `DROP PERSISTENT SECRET`, `DROP SECRET`, `DROP TEMPORARY SECRET` | drops a secret |
+| `DROP RECIPIENT` | drops a recipient |
+| `DROP ROLE` | drops a role |
+| `DROP SEQUENCE` | drops sequences |
+| `DROP SHARE` | drops a share |
+| `DROP TASK` | drops a task |
+| `DROP TOKEN` | drops a token |
+| `DROP TYPE` | drops types |
+| `DROP USER` | drops a user |
+| `RESTORE DATABASE` | a database brought back from a backup (ADR-070) |
+{/* /agent:statements */}
+
+## Functions
+
+PostgreSQL's and DuckDB's functions work by their names. These are Pondra's own, beside them;
+`SELECT name, kind, source FROM pondra.functions` lists every one:
+
+{/* agent:functions */}
+| From | Functions |
+|---|---|
+| ai | `ai_complete`, `ai_embed`, `array_cosine_distance`, `array_cosine_similarity`, `array_distance`, `array_dot_product`, `array_inner_product`, `cosine_distance`, `cosine_similarity`, `dot_product`, `inner_product`, `l2_distance`, `list_cosine_distance`, `list_cosine_similarity`, `list_distance`, `list_dot_product`, `list_inner_product` |
+| engine | `avg`, `json_as_text`, `json_contains`, `json_from_scalar`, `json_get`, `json_get_array`, `json_get_bool`, `json_get_float`, `json_get_int`, `json_get_json`, `json_get_str`, `json_len`, `json_length`, `json_union_to_text`, `mean`, `safe_divide`, `scalar_to_json`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `substr`, `substring`, `sum`, `var`, `var_pop`, `var_population`, `var_samp`, `var_sample`, `variance` |
+{/* /agent:functions */}
