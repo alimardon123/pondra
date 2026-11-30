@@ -74,6 +74,8 @@ pub struct Faults {
     release: Mutex<Option<String>>,
     /// A shuffle it coordinates keeps its pieces in the store (`keep_pieces_in_store`).
     pieces_in_store: std::sync::atomic::AtomicBool,
+    /// A shuffle it coordinates runs its steps one after another (`step_shuffles`).
+    shuffles_stepped: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Faults {
@@ -95,6 +97,7 @@ impl Faults {
             clock_off_ms: Default::default(),
             release: Default::default(),
             pieces_in_store: Default::default(),
+            shuffles_stepped: Default::default(),
         })
     }
 
@@ -125,6 +128,13 @@ impl Faults {
 
     /// Does a shuffle it coordinates keep its pieces in the store (`keep_pieces_in_store`)?
     pub fn pieces_in_store(&self) -> bool { self.pieces_in_store.load(std::sync::atomic::Ordering::Relaxed) }
+
+    /// From its next start, a shuffle this member coordinates runs its steps one after another, each once every member
+    /// answered the one before, never all at once (`spmd::Shuffle::streamed`), so a test runs its shuffles both ways.
+    pub fn step_shuffles(&self) { self.shuffles_stepped.store(true, std::sync::atomic::Ordering::Relaxed); }
+
+    /// Does a shuffle it coordinates run its steps one after another (`step_shuffles`)?
+    pub fn shuffles_stepped(&self) -> bool { self.shuffles_stepped.load(std::sync::atomic::Ordering::Relaxed) }
 
     /// The release it says it runs, when set (`say_release`).
     pub fn release(&self) -> Option<String> { lock(&self.release).clone() }

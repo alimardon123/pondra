@@ -497,17 +497,23 @@ impl App {
             self.lake.cat.tidy(8, Duration::from_secs(60), false).await?;
         }
         let rows = self.tier_all(0).await?;
-        let (mut purged, nodes) = (vec![], if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() });
+        let (mut purged, mut skipped, nodes) = (vec![], vec![], if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() });
         {
             let _guard = self.lock.lock().await;
             for (k, m) in self.lake.cat.scan::<TableMeta>("t/", "t0").await? {
                 // (changed rows out of the files; keyed tables that publish, compacted)
                 let done = match m.key.is_empty() {
-                    true => m.changed && crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await?,
-                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true).await?,
+                    true if !m.changed => Ok(false),
+                    true => crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await,
+                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true).await,
                 };
-                if done {
-                    purged.push(k[2..].to_string());
+                // (a table this build can't rewrite, one in a file format it wasn't built with, is named and left as it
+                // is: it stops no other table's round)
+                match done {
+                    Ok(true) => purged.push(k[2..].to_string()),
+                    Ok(false) => {}
+                    Err(e) if crate::codes::of(&e) == "0A000" => skipped.push(j!({"table": &k[2..], "error": format!("{e:#}")})),
+                    Err(e) => return Err(e),
                 }
             }
             if !purged.is_empty() {
@@ -518,7 +524,11 @@ impl App {
             true => self.lake.cat.tidy(8, Duration::from_secs(60), true).await?, // (and its old WAL and manifests cleared)
             false => self.lake.cat.checkpoint().await?,
         }
-        Ok(j!({"checkpoint": true, "rows_tiered": rows, "rewritten": purged}))
+        let mut out = j!({"checkpoint": true, "rows_tiered": rows, "rewritten": purged});
+        if !skipped.is_empty() {
+            out["skipped"] = Value::Array(skipped);
+        }
+        Ok(out)
     }
 
     /// A one-off writer's last steps (`Node::finish`: a guest that led the lake for its statement), what a node's loops

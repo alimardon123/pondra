@@ -31,6 +31,18 @@ def _ident(name):
     return ".".join(_quote(p) for p in str(name).split(".")) if name != "*" else "*"
 
 
+def _table_name(name):
+    """A table's name as SQL, each dotted part quoted: a plain word in lower case, as the node reads one unquoted (so `order`
+    is a name, not a word of SQL's); a part already quoted ("…", or Spark's `…`) as written; any other part as it is."""
+    def one(p):
+        if p.startswith('"'):
+            return p
+        if p.startswith("`"):
+            return _quote(p[1:-1].replace("``", "`"))
+        return _quote(p.lower() if _WORD.match(p) else p)
+    return ".".join(one(p) for p in re.findall(r'"(?:[^"]|"")*"|`(?:[^`]|``)*`|[^.]+', str(name)))
+
+
 def _literal(v):
     """A Python value as a SQL literal."""
     if v is None:
@@ -849,9 +861,11 @@ class Frame:
         return self._con.table(name)
 
     def write_table(self, name, mode="create"):
-        """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT), `overwrite` (a new table in its place)."""
-        body = {"create": f"CREATE TABLE {name} AS {self.sql}", "append": f"INSERT INTO {name} {self.sql}",
-                "overwrite": f"DROP TABLE IF EXISTS {name}; CREATE TABLE {name} AS {self.sql}"}[mode]
+        """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT), `overwrite` (a new table in its place, in
+        one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was)."""
+        t = _table_name(name)
+        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {t} {self.sql}",
+                "overwrite": f"CREATE OR REPLACE TABLE {t} AS {self.sql}"}[mode]
         return self._con._run(body, self._params, self._sent)
 
     def write_parquet(self, path, partition_by=None, mode=None):

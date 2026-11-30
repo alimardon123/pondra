@@ -1231,6 +1231,7 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
     use datafusion::arrow::datatypes::Int64Type;
     use std::collections::HashSet;
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
+    let after = after.max(meta.begins()); // (what came before it was made is another table's changes: one it replaced)
     let rows = crate::query::tail_of(lake, table, after, upto, false, true, true).await?;
     let mut gone = match meta.changed {
         true => crate::query::tail_of(lake, &sys::deleted(table), after, upto, false, true, false).await?,

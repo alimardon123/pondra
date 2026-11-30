@@ -2313,16 +2313,18 @@ def serverless_guest(port):
     checks["f on a lake nobody leads, a CALL that writes and two statements in one argument both write and answer"] = \
         rc8 == 0 and rc9 == 0 and shown(out9, 12) and count() == 12
 
-    # g. A bad statement prints Error: with the words a node's POST /sql gives it, and exits 1
+    # g. A bad statement prints Error: with the words a node's POST /sql gives it, and where it stood as psql draws it (the
+    # node's x-pondra-position: the table's name, E1), and exits 1
     node = Node(lake, port).start()
     ready_at(port)
     conn = http_client.HTTPConnection("127.0.0.1", port, timeout=30)
     conn.request("POST", "/sql", b"SELECT * FROM no_such_table")
     reply = conn.getresponse()
-    words = reply.read().decode().strip()
+    words, stood = reply.read().decode().strip(), reply.getheader("x-pondra-position")
     rc10, _, err10 = run("SELECT * FROM no_such_table")
+    caret = "LINE 1: SELECT * FROM no_such_table\n" + " " * len("LINE 1: SELECT * FROM ") + "^"
     checks["g a bad statement prints Error: with a node's words for it, and exits 1"] = \
-        reply.status != 200 and rc10 == 1 and err10 == f"Error: {words}"
+        reply.status != 200 and rc10 == 1 and stood == "15" and err10 == f"Error: {words}\n{caret}"
     node.kill()
 
     # i. On a lake nobody leads, CREATE MATERIALIZED VIEW answers once its view is filled, with the rows already there (the
@@ -2376,6 +2378,22 @@ def serverless_guest(port):
     p = subprocess.run([BIN, "sql", "--dir", ":memory:", "CREATE TABLE m AS SELECT 7 AS a; SELECT a FROM m"], capture_output=True, text=True, cwd=there, timeout=120)
     checks["h --dir :memory: answers from a lake in memory and writes nothing where it ran"] = \
         p.returncode == 0 and shown(p.stdout, 7) and os.listdir(there) == []
+    # `--format`: a program's answer alone on stdout, in any format of POST /sql?format= (what the statement printed on stderr);
+    # the agent format's columns once and rows as arrays, a Parquet file's bytes as sent (read back), an unknown name refused
+    as_ = lambda f, q: subprocess.run([BIN, "sql", "--dir", ":memory:", "--format", f, q], capture_output=True, cwd=there, timeout=120)
+    agent = as_("agent", "PRINT 'hello'; SELECT value AS n FROM generate_series(1, 3) AS g(value) ORDER BY n")
+    said = json.loads(agent.stdout) if agent.returncode == 0 and agent.stdout.startswith(b"{") else {}
+    pq = as_("parquet", "SELECT value AS n FROM generate_series(1, 5) AS g(value)")
+    with open(os.path.join(there, "five.parquet"), "wb") as f:
+        f.write(pq.stdout)
+    back = subprocess.run([BIN, "sql", "--dir", ":memory:", "--format", "csv", "SELECT sum(n) AS s FROM 'five.parquet'"], capture_output=True, text=True, cwd=there, timeout=120)
+    wrong = as_("yaml", "SELECT 1")
+    checks["h pondra sql --format: the agent format alone on stdout (columns once, rows as arrays, what it printed on stderr); a Parquet answer's bytes read back; an unknown format refused, naming agent"] = \
+        said.get("columns") == [{"name": "n", "type": "BIGINT"}] and said.get("rows") == [[1], [2], [3]] and said.get("total") == 3 \
+        and b"hello" in agent.stderr and pq.returncode == 0 and pq.stdout.endswith(b"PAR1") and back.stdout.split() == ["s", "15"] \
+        and wrong.returncode != 0 and b"agent" in wrong.stderr or (agent.stdout[:300], agent.stderr[-300:], back.stdout[-200:], wrong.stderr[-300:])
+    for left in os.listdir(there):
+        os.remove(os.path.join(there, left))
     shutil.rmtree(there, ignore_errors=True)
     shutil.rmtree(folder, ignore_errors=True)
     return checks, times
@@ -12248,6 +12266,14 @@ def row_filters():
     before = pg_said(c, "SELECT id FROM orders ORDER BY id")
     counted = pg_said(c, "SELECT reltuples, relpages FROM pg_class WHERE relname = 'orders'")
     checks["pg_class counts a table a filter holds unknown for its reader"] = counted == [(-1.0, 0)]
+    # (and GET /objects, the console's catalog, tells her none of its rows, bytes or files, which count the rows she may
+    # not read; the superuser's are told: 11-30 audit M11)
+    def told(auth):
+        got = as_(auth, "", method="GET", path="/objects")
+        return next(({k: o[k] for k in ("rows", "bytes", "files")} for o in got["objects"] if o["name"] == "orders"), "not listed") if isinstance(got, dict) else str(got)[:300]
+    counts = {"ann": told(basic("ann", "ann-password-1")), "boss": told(boss)}
+    checks["...and GET /objects tells her no rows, bytes or files of it; the superuser all three"] = counts["ann"] == {"rows": None, "bytes": None, "files": None} \
+        and isinstance(counts["boss"], dict) and all(isinstance(counts["boss"][k], int) for k in ("rows", "bytes", "files"))
     as_(boss, "GRANT SELECT ON orders TO ann WHERE region = 'us'")
     widened = pg_said(c, "SELECT id FROM orders ORDER BY id")
     as_(boss, "REVOKE SELECT ON orders FROM ann WHERE region='eu'")  # (that grant only, matched as kept)
@@ -12412,7 +12438,7 @@ def row_filters():
     checks["under a search path a grant's table is the path's, and its current_user is whoever reads, not whoever grants"] = \
         placed["bob"] == [2] and placed["grants"] == [{"on_name": "crm.orders", "rows": "owner = current_user"}]
     b.close()
-    info = {"said": said, "pg": [before, widened, narrowed, counted], "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
+    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"row_filters": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -12675,6 +12701,12 @@ def max_rows():
     typed = jload(typed_body)
     info["typed"] = {"status": st, "cut": typed.get("cut") if isinstance(typed, dict) else None}
     checks["?format=typed answers \"cut\": 3 and 3 rows"] = isinstance(typed, dict) and typed.get("cut") == 3 and len(typed.get("rows") or []) == 3
+    # (and the agent's answer: its total is the 3 rows ann may be sent, so it says "cut", and has no next: 11-30 audit M9)
+    sg, hg, agent_body = raw(ann, "SELECT id FROM t ORDER BY id", path="/sql?format=agent")
+    agent = jload(agent_body)
+    info["agent"] = {"status": sg, "body": agent}
+    checks["?format=agent answers \"cut\": 3, a total of 3 and 3 rows, and no next"] = isinstance(agent, dict) and agent.get("cut") == 3 \
+        and agent.get("total") == 3 and agent.get("rows") == [[1], [2], [3]] and "next" not in agent
 
     # Postgres as ann: the WARNING notice comes before the rows; a cursor's FETCH ALL answers 3 rows
     notes, pg_rows = [], None
@@ -12754,6 +12786,7 @@ def max_rows():
     info["mcp"] = mq
     checks["the MCP query tool as ann answers 3 rows, and its notices list holds the WARNING line"] = \
         len(mq.get("rows") or []) == 3 and any(n.startswith(CUT3) for n in mq.get("notices") or [])
+    checks["...and says \"cut\": 3 beside its total, as ?format=agent does"] = mq.get("cut") == 3 and mq.get("total") == 3
 
     # Writes run whole: a capped writer's INSERT ... SELECT inserts all 10 rows
     ins = raw(ann, "INSERT INTO u SELECT id FROM t")
@@ -16981,21 +17014,23 @@ def begin():
     want = {"no table": "42P01", "no column": "42703", "syntax": "42601", "check": "23514", "divide": "22012"}
     checks["SQLSTATE over HTTP (x-pondra-sqlstate) and the Postgres port, as Postgres's"] = all(codes[k] == (v, v) for k, v in want.items())
     # Where a syntax error stood (E1): its position in the text as sent, from 1, as Postgres's P counts; a script's from
-    # its own start; none for an error at no spot of the text.
+    # its own start. A planning error's too, where the front left the text as sent (an unknown column); none where the
+    # front rewrote it (FROM first) or the error is at no spot of the text.
     def stood(stmt):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode())
         r = c.getresponse(); r.read()
         return r.getheader("x-pondra-position")
-    places = {s: stood(s) for s in ("SELEC 1", "SELECT 1 FORM accounts", "SELECT 1;\nSELECT 2 3", "SELECT (1", "SELECT nope FROM accounts")}
+    places = {s: stood(s) for s in ("SELEC 1", "SELECT 1 FORM accounts", "SELECT 1;\nSELECT 2 3", "SELECT (1", "SELECT nope FROM accounts", "FROM accounts SELECT nope", "SELECT 1/0")}
     try:
         con.sql("SELECT 1 FORM accounts").collect()  # (a query runs when asked)
         py_at = None
     except pondra.PondraError as e:
         py_at = e.position
     stood_info = [places, py_at]
-    checks["…and where a syntax error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
-        "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": None} and py_at == 15
+    checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
+        "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": "8",
+        "FROM accounts SELECT nope": None, "SELECT 1/0": None} and py_at == 15
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
