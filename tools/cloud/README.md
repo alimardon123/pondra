@@ -115,8 +115,12 @@ these do, in us-central1 by the bucket (about $0.40 an hour each, from the $300 
 
 | | `gcp.sh up …` | vCPUs |
 |---|---|---|
-| small cluster (forming, failures, shuffles, soak) | `3 --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 100` | 3 × 2 + 2 |
-| one box for single-node runs (SF10, ClickBench) | `1 --machine n2-highmem-4 --client-machine e2-standard-2 --disk-gb 100` | 4 + 2 |
+| small cluster (forming, failures, shuffles, soak) | `3 --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 60` | 3 × 2 + 2 |
+| one box for single-node runs (SF10, ClickBench) | `1 --machine n2-highmem-4 --client-machine e2-standard-2 --disk-gb 200` | 4 + 2 |
+
+The trial project's quotas in us-central1 (read 2026-11-30): E2 8 vCPUs, 4 external addresses (a
+cluster of 3 and its client), 250 GB of SSD, which `pd-balanced` disks count against (the client
+takes 30).
 
 Once, the owner runs `gcp_setup.sh` in Cloud Shell: a project of its own, a service account
 `pondra-claude` with only the VMs, firewall rules, buckets and IAP ssh of that project, one
@@ -126,9 +130,10 @@ it makes a new key and the old one stops working). Then, in a session:
 
 ```
 tools/cloud/gcp.sh login                       # gcloud as pondra-claude, its project, ssh and a key
+unset CLOUDSDK_AUTH_ACCESS_TOKEN               # (a placeholder the session's proxy never fills; gcp.sh unsets it itself)
 p=$(gcloud config get-value project)
 tools/cloud/gcp.sh up 3 --iap --vm-account "pondra-vm@$p.iam.gserviceaccount.com" --max-hours 4 \
-  --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 100
+  --machine e2-highmem-2 --client-machine e2-standard-2 --disk-gb 60
 tools/cloud/gcp.sh sync
 ssh -F ssh_config "$(cut -d' ' -f1 client.txt)"   # on the client: PONDRA_SERVE_FLAGS='--memory-gb 12 --cache-dir /mnt/ssd/pondra-cache'
 tools/cloud/gcp.sh down                        # always, when the run is over
