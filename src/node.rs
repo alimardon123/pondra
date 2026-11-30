@@ -1420,6 +1420,62 @@ mod tests {
         .await
     }
 
+    /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection
+    /// between (`hot::TopFirst`), so the first file sets its bound and the rest are pruned as they open, by the ranges and
+    /// the no-NULLs their entries keep: `DESC` puts NULLs first, so its bound is `at IS NULL OR at > b`. Before, going down
+    /// none was left out, and going up as many as the luck of their order gave.
+    #[tokio::test]
+    async fn a_top_n_of_the_newest_rows_reads_the_newest_file_alone() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let fill = (0..6).map(|f| format!("INSERT INTO t SELECT value + {} AS at, value % 7 AS v FROM range(10000)", f * 10000)); // (more than a batch each; 8 of a size would merge)
+            for sql in std::iter::once("CREATE TABLE t (at BIGINT, v BIGINT)".to_string()).chain(fill) {
+                crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                app.tier_all(0).await.unwrap(); // (a file each)
+            }
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert_eq!(meta.files.len(), 6);
+            let run = |sql: String| {
+                let (lake, scope) = (app.lake.clone(), node.scope.clone());
+                async move {
+                    let ctx = crate::query::session_for(&lake, &sql, "", None, &scope).await.unwrap();
+                    // (one partition: its files open one after another, as a big table's many do in each)
+                    ctx.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
+                    crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap()
+                }
+            };
+            // (a lake held in memory loads a file's columns on its first read, `hot`: once the last query's loads are done,
+            // they are let go of, so the next reads the table's files from the store, the path this is about)
+            let cold = || async {
+                let hot = app.lake.hot();
+                for _ in 0..2000 {
+                    if hot.usage().2 == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert_eq!(hot.usage().2, 0, "the last query's loads are done");
+                hot.trim(usize::MAX);
+                assert_eq!(hot.usage().0, 0, "no column is held");
+            };
+            let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
+            for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
+                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
+                cold().await;
+                let b = run(sql.clone()).await;
+                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order}");
+                cold().await;
+                let told = datafusion::arrow::util::pretty::pretty_format_batches(&run(format!("EXPLAIN ANALYZE {sql}")).await).unwrap().to_string();
+                let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
+                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
+            }
+        })
+        .await
+    }
+
     /// A table's files are planned from their catalog entries (step 5 piece 14b): no footer is read to plan a query over
     /// them, and an aggregate their exact ranges answer reads no file at all. Here the files are gone from the store
     /// after tiering: a plan of a filter still comes, and `min` and `max` of an integer column still answer. (A file
