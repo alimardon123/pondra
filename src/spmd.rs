@@ -1970,31 +1970,34 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
         // the side that goes, every sender's buckets for every node. A key hashes to one (node, partition) bucket, so
         // partition q here meets every row of the side that goes that a row of its own in q can match, and every row
         // that stays is on one node only.
-        let from: Vec<Vec<Fill>> = match sh.broadcasts.iter().find(|w| w.stays == k || w.goes == k) {
+        // (each with its sender, for the exchange's counts: `ExchangeExec`)
+        let (from, kind): (Vec<(usize, Vec<Fill>)>, &'static str) = match sh.broadcasts.iter().find(|w| w.stays == k || w.goes == k) {
             Some(w) => {
                 let senders = if w.stays == k { sh.me..sh.me + 1 } else { 0..members };
-                senders.flat_map(|i| (0..members).map(move |to| (i, to))).map(|(i, to)| job.pieces.take(job, sh, i, k, to, None, n)).collect::<Result<_>>()?
+                let from = senders.flat_map(|i| (0..members).map(move |to| (i, to))).map(|(i, to)| Ok((i, job.pieces.take(job, sh, i, k, to, None, n)?))).collect::<Result<_>>()?;
+                (from, if w.stays == k { "broadcast after all, stays" } else { "broadcast after all, goes" })
             }
-            None => (0..members).filter(|i| !own || *i == sh.me).map(|i| job.pieces.take(job, sh, i, k, sh.me, None, n)).collect::<Result<_>>()?,
+            None => ((0..members).filter(|i| !own || *i == sh.me).map(|i| Ok((i, job.pieces.take(job, sh, i, k, sh.me, None, n)?))).collect::<Result<_>>()?, if own { "own" } else { "hash" }),
         };
-        let mut parts: Vec<Vec<Fill>> = (0..n).map(|q| from.iter().map(|f| f[q].clone()).collect()).collect();
+        let mut parts: Vec<Vec<(usize, Fill)>> = (0..n).map(|q| from.iter().map(|(i, f)| (*i, f[q].clone())).collect()).collect();
         // A hot partition shared out (`skew.rs`): on its split side, each node keeps the share it
         // hashed there itself; on the other, every node gets all of it — in its own partition of
         // the same number, beside its own keys (a join only ever pairs equal keys).
         for sp in sh.splits.iter().filter(|sp| sp.exchange == k || sp.with == k) {
             let q = sp.part;
-            let more: Vec<Fill> = match (sp.exchange == k, sp.node == sh.me) {
+            let more: Vec<(usize, Fill)> = match (sp.exchange == k, sp.node == sh.me) {
                 (true, true) => {
-                    parts[q] = from.get(sh.me).and_then(|f| f.get(q)).cloned().into_iter().collect(); // (only my share)
+                    parts[q] = from.iter().find(|(i, _)| *i == sh.me).and_then(|(i, f)| Some((*i, f.get(q)?.clone()))).into_iter().collect(); // (only my share)
                     continue;
                 }
-                (true, false) => job.pieces.take(job, sh, sh.me, k, sp.node, Some(q), n)?,
+                (true, false) => job.pieces.take(job, sh, sh.me, k, sp.node, Some(q), n)?.into_iter().map(|f| (sh.me, f)).collect(),
                 (false, true) => continue,
-                (false, false) => (0..sh.nodes.len()).map(|i| job.pieces.take(job, sh, i, k, sp.node, Some(q), n)).collect::<Result<Vec<_>>>()?.concat(),
+                (false, false) => (0..sh.nodes.len()).map(|i| Ok(job.pieces.take(job, sh, i, k, sp.node, Some(q), n)?.into_iter().map(move |f| (i, f)))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect(),
             };
             parts[q].extend(more);
         }
-        replaced.push((x.clone(), Received::new(&x, parts, &waits)));
+        let kind = if sh.splits.iter().any(|sp| sp.exchange == k || sp.with == k) { "hash, a hot partition shared out" } else { kind };
+        replaced.push((x.clone(), ExchangeExec::new(&x, k, kind, parts, &waits)));
     }
     let top = top.clone().transform_down(|p| match replaced.iter().find(|(x, _)| Arc::ptr_eq(x, &p)) {
         Some((_, input)) => Ok(Transformed::yes(input.clone())),
@@ -2113,38 +2116,59 @@ pub async fn bucket(lake: &Lake, id: &str, exchange: usize, to: usize, part: Opt
     Ok(pieces::one(kept, part)) // (what `pieces::Members` keeps)
 }
 
-/// What an exchange brought this node, standing where the exchange was: one partition for each
-/// of the exchange's own, each the nodes' rows for it in node order. It reports the exchange's
-/// partitioning, so what is above it runs as planned.
-#[derive(Debug)]
-struct Received {
+/// What an exchange brought this node, standing where the exchange was (step 11.2): one partition for each of the
+/// exchange's own, each the senders' buckets for it in member order. It reports the exchange's partitioning, so what is
+/// above it runs as planned, names its exchange and how its rows came (`kind`), and counts each sender's rows, bytes
+/// (another member's as `pondra_shuffle_received_bytes_total` counted them in, this node's own as it holds them) and the
+/// time it waited for them, which EXPLAIN ANALYZE shows as `rows_from_1`, `bytes_from_1` and `wait_from_1` (one name
+/// each: EXPLAIN ANALYZE sums a metric's labels away).
+struct ExchangeExec {
     props: Arc<datafusion::physical_plan::PlanProperties>,
-    parts: Vec<Arc<dyn datafusion::physical_plan::streaming::PartitionStream>>,
+    exchange: usize,
+    kind: &'static str,
+    parts: Vec<Vec<(usize, Fill)>>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    waits: Arc<crate::spill::Waits>,
+    metrics: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
 }
 
-impl Received {
-    /// `parts[partition]`: what this node reads for each of the exchange's partitions, in order
-    /// (every node's bucket for it, in node order), each as it fills, its waits counted into `waits`.
-    fn new(x: &Arc<dyn ExecutionPlan>, parts: Vec<Vec<Fill>>, waits: &Arc<crate::spill::Waits>) -> Arc<dyn ExecutionPlan> {
-        let parts = parts.into_iter().map(|p| crate::spill::streamed(p, x.schema(), waits.clone())).collect();
-        Arc::new(Received { props: x.properties().clone(), parts })
+impl ExchangeExec {
+    /// Exchange `k` (plan `x`) as this node reads it: `parts[partition]`, each sender's bucket for each of its partitions,
+    /// in order, each read as it fills, its waits counted into `waits` too (the node's).
+    fn new(x: &Arc<dyn ExecutionPlan>, k: usize, kind: &'static str, parts: Vec<Vec<(usize, Fill)>>, waits: &Arc<crate::spill::Waits>) -> Arc<dyn ExecutionPlan> {
+        Arc::new(ExchangeExec { props: x.properties().clone(), exchange: k, kind, parts, schema: x.schema(), waits: waits.clone(), metrics: Default::default() })
     }
 }
 
-impl datafusion::physical_plan::DisplayAs for Received {
-    fn fmt_as(&self, _: datafusion::physical_plan::DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Received: partitions={}", self.parts.len()) }
+impl std::fmt::Debug for ExchangeExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { datafusion::physical_plan::DisplayAs::fmt_as(self, datafusion::physical_plan::DisplayFormatType::Default, f) }
 }
 
-impl ExecutionPlan for Received {
-    fn name(&self) -> &str { "Received" }
+impl datafusion::physical_plan::DisplayAs for ExchangeExec {
+    fn fmt_as(&self, _: datafusion::physical_plan::DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut from: Vec<usize> = self.parts.iter().flatten().map(|(i, _)| *i).collect();
+        (from.sort_unstable(), from.dedup());
+        write!(f, "ExchangeExec: exchange={}, {}, from={from:?}, partitions={}", self.exchange, self.kind, self.parts.len())
+    }
+}
+
+impl ExecutionPlan for ExchangeExec {
+    fn name(&self) -> &str { "ExchangeExec" }
     fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> { &self.props }
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> { vec![] }
     fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn datafusion::physical_plan::PhysicalExpr>) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion>) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
     fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { Ok(self) }
+    fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> { Some(self.metrics.clone_inner()) }
     fn execute(&self, partition: usize, ctx: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
-        Ok(self.parts[partition].execute(ctx))
+        use datafusion::physical_plan::metrics::MetricBuilder;
+        let (m, all) = (|| MetricBuilder::new(&self.metrics), MetricBuilder::new(&self.metrics).output_rows(partition));
+        let buckets = self.parts[partition].iter().map(|(i, fill)| {
+            let counted = crate::spill::Counted { rows: m().counter(format!("rows_from_{i}"), partition), bytes: m().counter(format!("bytes_from_{i}"), partition), waited: m().subset_time(format!("wait_from_{i}"), partition), all: all.clone() };
+            (fill.clone(), counted)
+        });
+        Ok(crate::spill::counted(buckets.collect(), self.schema.clone(), self.waits.clone()).execute(ctx))
     }
 }
 
@@ -2313,6 +2337,53 @@ mod tests {
         assert_eq!(segments(&[join(2)], 3), vec![0..2, 2..4], "a join in step 2 waits for steps 0 and 1, which run at once");
         assert_eq!(segments(&[join(3), join(1), join(3)], 4), vec![0..1, 1..3, 3..5], "two joins in step 3 cut once; in order");
         assert_eq!(segments(&[join(0)], 1), vec![0..2], "a join in step 0 has nothing below it to wait for");
+    }
+
+    /// What an exchange brought this node (step 11.2): each sender's rows, bytes and wait under a name of its own, so
+    /// EXPLAIN ANALYZE shows them apart. The other senders' bytes are what the node counted in
+    /// (`pondra_shuffle_received_bytes_total`), and a bucket still filling counts the time its reader waited for it.
+    #[tokio::test]
+    async fn an_exchange_counts_what_each_sender_brought() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use std::sync::atomic::Ordering::Relaxed;
+        let node = NodeState::unhosted();
+        let job = format!("exchange-{}", uuid::Uuid::new_v4().simple());
+        let dir = crate::spill::dir(&job, &node).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let batch = |n: i64| RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let piece = |n: i64| crate::log::encode_ipc(&[batch(n)]).unwrap();
+        let filling = |name: &str, rows: &[i64]| {
+            let (mut filler, fill) = crate::spill::Filler::new(dir.clone(), name.into(), &node.metrics);
+            rows.iter().for_each(|n| filler.keep(&piece(*n)).unwrap());
+            (filler, fill)
+        };
+        let mut own = Spill::new(dir.clone(), "own".into(), &node.metrics);
+        own.push(batch(1)).unwrap();
+        let ((a, one), (b, two), (late, three)) = (filling("a", &[2]), filling("b", &[3]), filling("c", &[4]));
+        (a.end(), b.end());
+        let parts = vec![vec![(0, Fill::whole(own)), (1, one), (2, two)], vec![(2, three)]]; // (this node is member 0)
+        let x: Arc<dyn ExecutionPlan> = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(batch(0).schema()).with_partitions(2));
+        let exec = ExchangeExec::new(&x, 1, "hash", parts, &crate::spill::Waits::new(&node.metrics));
+        assert_eq!(displayable(exec.as_ref()).one_line().to_string().trim(), "ExchangeExec: exchange=1, hash, from=[0, 1, 2], partitions=2");
+
+        let five = piece(5);
+        let ends = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut late = late;
+            late.keep(&five).unwrap();
+            late.end();
+        });
+        let rows = datafusion::physical_plan::collect(exec.clone(), Arc::new(datafusion::execution::TaskContext::default())).await.unwrap();
+        ends.await.unwrap();
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 15);
+        let m = exec.metrics().unwrap().aggregate_by_name();
+        let n = |name: &str| m.sum_by_name(name).map(|v| v.as_usize()).unwrap_or(0);
+        assert_eq!([n("rows_from_0"), n("rows_from_1"), n("rows_from_2"), m.output_rows().unwrap_or(0)], [1, 2, 12, 15]);
+        assert_eq!(n("bytes_from_1") + n("bytes_from_2"), node.metrics.received.load(Relaxed) as usize, "the others' bytes, as the node counted them in");
+        assert!(n("bytes_from_0") > 0, "its own bucket's, as it holds them");
+        assert!(n("wait_from_2") >= 40_000_000, "the late bucket's wait: {}ns", n("wait_from_2"));
+        assert!(n("wait_from_1") < n("wait_from_2"));
+        crate::spill::clear(&job, &node);
     }
 
     #[test]
