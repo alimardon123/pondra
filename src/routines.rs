@@ -20,6 +20,7 @@
 //!   `pondra run` sends, a procedure's body (`split`, `prepare`, then `one` each in turn).
 use crate::auth::Role;
 use crate::rights::Scope;
+use crate::codes::Places;
 use crate::ddl::Ddl;
 use crate::app::App;
 use crate::answer::Answer;
@@ -471,9 +472,9 @@ pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, vi
     Ok(prepare_sent(lake, sql, params, views, scope).await?.0)
 }
 
-/// `prepare`'s text, and whether it is `sql` as it came: nothing was bound, no path or `current_*` changed it, and the
-/// front left it as written (`front::Expanded::sent`), so a place in its plan is a place in `sql` (E1).
-pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, bool)> {
+/// `prepare`'s text, and where a place in its plan stands in `sql` (E1, `codes::Places`): nothing bound, the path and
+/// the front as they leave it (`path::door_placed`, `front::Expanded::sent`), and no `current_*` written in.
+pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, Places)> {
     let sql = input;
     let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
     let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
@@ -484,11 +485,12 @@ pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<Stri
             out => out?,
         },
     };
-    let sql = crate::path::door(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
+    let bound = Places::of(&sql, input);
+    let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
     // (a macro's body brings its `current_*` in as its caller's session has them: `door` kept them in its body)
     let text = crate::path::currents(lake, &front.text);
-    let sent = front.sent && sql == input && text == front.text;
+    let sent = bound.and(door).and(front.sent).and(Places::of(&text, &front.text));
     Ok((text, sent))
 }
 
@@ -637,11 +639,11 @@ pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { O
 
 /// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
 pub(crate) async fn expand_front(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
-    let sql = crate::path::door(lake, input, &std::collections::HashSet::new()).await?;
+    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new()).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
     let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
     let tree = front.tree.filter(|_| text == front.text);
-    let sent = front.sent && sql == input && text == front.text; // (and neither the path nor a `current_*` changed it)
+    let sent = door.and(front.sent).and(Places::of(&text, &front.text)); // (the path's places, then the front's, and no `current_*` written in)
     Ok(crate::front::Expanded { text, tree, sent })
 }
 
@@ -1435,21 +1437,24 @@ mod tests {
         crate::temp::SESSION
             .scope(crate::temp::named(&lake, Some(session.clone())), async {
                 crate::temp::with(&session, true, |x| Ok(x.settings.insert("search_path".into(), "crm".into())))?;
-                for (sql, want) in [
-                    ("SELECT a FROM t", "SELECT a FROM crm.t"),
-                    ("INSERT INTO t VALUES (1)", "INSERT INTO crm.t VALUES (1)"),
-                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t"),
+                // (and the places its tree keeps are the text's as sent where it placed names on the text's own parse, E1)
+                for (sql, want, places) in [
+                    ("SELECT a FROM t", "SELECT a FROM crm.t", Places::Tree),
+                    ("INSERT INTO t VALUES (1)", "INSERT INTO crm.t VALUES (1)", Places::Tree),
+                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Lost),
+                    ("SELECT 1 AS a", "SELECT 1 AS a", Places::Sent),
                 ] {
                     crate::context::scope(async {
-                        let placed = crate::path::door(&lake, sql, &Default::default()).await?;
-                        assert_eq!(placed, want, "{sql}");
-                        assert!(crate::context::already(&placed).is_some(), "the door's print is kept as its parse: {sql}");
+                        let (placed, said) = crate::path::door_placed(&lake, sql, &Default::default()).await?;
+                        assert_eq!((placed.as_str(), said), (want, places), "{sql}");
+                        assert!(placed == sql || crate::context::already(&placed).is_some(), "the door's print is kept as its parse: {sql}");
                         Ok::<_, anyhow::Error>(())
                     })
                     .await?;
                     // (the front reads the door's tree; `t AT (…)` comes out as its table's spec, `"at:…"`, which names it too)
-                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?.text;
-                    assert!(front.contains("crm.t") || front.contains("\"at:"), "{sql}: {front}");
+                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?;
+                    assert!(front.text.contains("crm.t") || front.text.contains("\"at:") || places == Places::Sent, "{sql}: {}", front.text);
+                    assert_eq!(front.sent, places, "{sql}: the door's places, then the front's");
                 }
                 crate::context::scope(async {
                     let current = crate::path::currents(&lake, "SELECT current_schema() AS s");

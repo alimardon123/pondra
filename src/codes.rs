@@ -273,7 +273,19 @@ pub fn spotted(e: &anyhow::Error) -> bool { !ats(e).is_empty() }
 /// `e`, a spot in `inner` that stands at byte `start` of `outer`, standing in `outer` too, which may not be its caller's
 /// either: a script's statement's, in the script's text. Else `e` as it is.
 pub fn lifted(e: anyhow::Error, inner: &str, outer: &str, start: usize) -> anyhow::Error {
-    match (outer.get(..start), outer.get(start..).is_some_and(|rest| rest.starts_with(inner)), in_text(&e, inner)) {
+    let position = in_text(&e, inner);
+    lift(e, inner, outer, start, position)
+}
+
+/// `lifted` for a statement whose tree is `inner`'s parse, changed since only as a tree (`Places::Tree`): the planner's
+/// own place in `inner`, where `inner` spells there the name its words quote (`checked`).
+pub fn lifted_checked(e: anyhow::Error, inner: &str, outer: &str, start: usize) -> anyhow::Error {
+    let position = checked(&e, inner);
+    lift(e, inner, outer, start, position)
+}
+
+fn lift(e: anyhow::Error, inner: &str, outer: &str, start: usize, position: Option<usize>) -> anyhow::Error {
+    match (outer.get(..start), outer.get(start..).is_some_and(|rest| rest.starts_with(inner)), position) {
         (Some(before), true, Some(position)) => {
             let position = before.chars().count() + position;
             At::within(e, outer, position)
@@ -289,6 +301,89 @@ pub fn placed(e: anyhow::Error, sent: &str) -> anyhow::Error {
         (None, Some(position)) => At::on(e, position),
         _ => e,
     }
+}
+
+/// Where the places a statement's plan says stand in the text its caller sent (E1), from what the door and the front did
+/// to that text (`path::door_placed`, `front::Expanded::sent`). Ordered `Lost` < `Tree` < `Sent`: two steps, one after
+/// the other, leave the lesser (`and`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Places {
+    /// Nowhere: a text pass, a host's statement, a variable's value or a language changed the text before it was read.
+    Lost,
+    /// The caller's text's parse, changed since only as a tree (a name the path placed, a view or a macro put in, a form
+    /// written another way): the caller's nodes keep their places in the caller's text, a node from another text (a
+    /// view's) keeps its own text's, so a place is said only where the caller's text spells there the name the error
+    /// quotes (`checked`).
+    Tree,
+    /// The caller's text as it came: every place is one in it.
+    Sent,
+}
+
+impl Places {
+    /// The places after `self`'s step and then `then`'s.
+    pub fn and(self, then: Places) -> Places { self.min(then) }
+
+    /// `Sent` when `text` is `input` as it came, else `Lost`.
+    pub fn of(text: &str, input: &str) -> Places { if text == input { Places::Sent } else { Places::Lost } }
+}
+
+/// Where the planner said `e` stood in the text it planned (`collect_spans`), under any spot a door said (`At`): its
+/// `Diagnostic`'s place (line and column, from 1, as `position` takes them) and the name its words quote first, as
+/// DataFusion says each (`column 'x' not found`, `table 's.t' not found`, `Invalid function 'f'`). None where it says
+/// no place, or names nothing.
+fn planned(e: &anyhow::Error) -> Option<((u64, u64), &str)> {
+    let said = links(e).into_iter().find_map(|c| c.downcast_ref::<datafusion::error::DataFusionError>())?.diagnostic()?;
+    let place = said.span.map(|s| (s.start.line, s.start.column)).filter(|&(line, column)| line > 0 && column > 0)?;
+    Some((place, said.message.split('\'').nth(1).filter(|n| !n.is_empty())?))
+}
+
+/// Where `e` stood in `sql`, the text whose parse its plan's tree is (`Places::Tree`): the planner's place (`planned`),
+/// where the name standing there in `sql` is the one its words quote (`spells`). A node another text brought (a view's
+/// query) carries its own text's place, which seldom lands on that name in `sql`.
+pub fn checked(e: &anyhow::Error, sql: &str) -> Option<usize> {
+    let (place, name) = planned(e)?;
+    let position = position(sql, Some(place))?;
+    spells(sql, position, name).then_some(position)
+}
+
+/// Whether a name starts at `position` in `sql` (in characters, from 1) and ends as `name` does: its last part the same
+/// word, in any case (`t.x` and `x` for `x`, `t` for `s.t`).
+pub fn spells(sql: &str, position: usize, name: &str) -> bool {
+    let Some((at, _)) = position.checked_sub(1).and_then(|p| sql.char_indices().nth(p)) else { return false };
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    if sql[..at].chars().next_back().is_some_and(|c| word(c) || c == '"') {
+        return false; // (inside a word, not at a name's start)
+    }
+    match (name_parts(&sql[at..]).pop(), name_parts(name).pop()) {
+        (Some(here), Some(said)) => here.to_lowercase() == said.to_lowercase(),
+        _ => false,
+    }
+}
+
+/// The parts of the dotted name `s` starts with (`a."B c".d`), each as it reads (a quoted one without its quotes).
+fn name_parts(s: &str) -> Vec<String> {
+    let (mut out, mut rest) = (vec![], s);
+    loop {
+        let part = if let Some(quoted) = rest.strip_prefix('"') {
+            let Some(end) = quoted.find('"') else { break }; // ("" inside a quoted name is no name of this test's)
+            rest = &quoted[end + 1..];
+            &quoted[..end]
+        } else {
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
+            let part = &rest[..end];
+            rest = &rest[end..];
+            part
+        };
+        if part.is_empty() {
+            break;
+        }
+        out.push(part.to_string());
+        match rest.strip_prefix('.') {
+            Some(r) => rest = r,
+            None => break,
+        }
+    }
+    out
 }
 
 /// Where `e` stood in `text`, when one of its spots counts there (`At::within`).
@@ -582,6 +677,30 @@ pub fn http(code: &str) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    /// A place counts where a name starts there whose last part is the one the error names, in any case: `t.nope` and
+    /// `"Nope"` for `nope`, `t` for `crm.t`; never inside a word, nor on another name.
+    #[test]
+    fn a_place_is_checked_by_the_name_standing_there() {
+        let sql = "SELECT t.nope, \"Nope\", nope2 FROM t";
+        for (position, name, spells) in [
+            (8, "nope", true),    // (`t.nope`, from its first part)
+            (10, "nope", true),   // (`nope` after `t.`)
+            (16, "nope", true),   // (`"Nope"`)
+            (24, "nope", false),  // (`nope2`, another name)
+            (9, "nope", false),   // (on the dot)
+            (11, "nope", false),  // (inside `nope`)
+            (35, "crm.t", true),  // (`t`, the name the path placed `crm.` before)
+            (35, "\"Crm\".u", false),
+            (99, "nope", false),  // (past the text)
+            (0, "nope", false),
+        ] {
+            assert_eq!(super::spells(sql, position, name), spells, "{position} {name}");
+        }
+        assert_eq!(super::Places::Tree.and(super::Places::Sent), super::Places::Tree);
+        assert_eq!(super::Places::Sent.and(super::Places::Lost), super::Places::Lost);
+        assert_eq!(super::Places::of("a", "a"), super::Places::Sent);
+    }
+
     #[test]
     fn each_code_has_one_kind_and_each_door_reads_the_kind() {
         use super::{http, kind, Kind::*};

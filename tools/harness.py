@@ -17107,9 +17107,9 @@ def begin():
     want = {"no table": "42P01", "no column": "42703", "syntax": "42601", "check": "23514", "divide": "22012"}
     checks["SQLSTATE over HTTP (x-pondra-sqlstate) and the Postgres port, as Postgres's"] = all(codes[k] == (v, v) for k, v in want.items())
     # Where a syntax error stood (E1): its position in the text as sent, from 1, as Postgres's P counts; a script's from
-    # its own start. A planning error's too, where the front left the text as sent (an unknown column), a script's
-    # statement's (one in a transaction too) counted from the script's start; none where the front rewrote it (FROM
-    # first), the error is at no spot of the text, or it stood in another text (a DO block's body).
+    # its own start. A planning error's too, where the front left the text as sent (an unknown column) or changed only
+    # its tree (FROM first with its SELECT), a script's statement's (one in a transaction too) counted from the script's
+    # start; none where the error is at no spot of the text, or it stood in another text (a DO block's body).
     def stood(stmt):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode())
@@ -17126,8 +17126,25 @@ def begin():
     stood_info = [places, py_at]
     checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
         "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": "8",
-        "FROM accounts SELECT nope": None, "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
-        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": None, "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
+        "FROM accounts SELECT nope": "22", "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
+        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": "32", "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
+    # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
+    # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
+    # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
+    def stood_in(stmt, session=None):
+        c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
+        c.request("POST", "/sql", stmt.encode(), {"x-pondra-session": session} if session else {})
+        r = c.getresponse(); r.read()
+        return r.getheader("x-pondra-position")
+    http(A.port, "CREATE OR REPLACE VIEW e1_accounts AS SELECT * FROM accounts")
+    pathed = f"harness-e1-{uuid.uuid4().hex[:8]}"
+    stood_in("SET search_path = public", pathed)
+    trees = {"view": stood_in("SELECT nope FROM e1_accounts"), "path": stood_in("SELECT nope FROM accounts", pathed),
+             "path script": stood_in("SELECT 1; SELECT nope FROM accounts", pathed), "path table": stood_in("SELECT 1 FROM nope_t", pathed),
+             "text pass": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
+    stood_info.append(trees)
+    checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
+        "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
