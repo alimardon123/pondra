@@ -187,7 +187,8 @@ The counters cover the rows a node took into the log, the queries it ran and how
 spent in queries, the queries it spread across the nodes, the files a query read and the ones it skipped
 by their ranges, and the requests it made to the bucket. `pondra_object_requests_total` is split by
 `op` (`write`, `list`, `delete`, `read`): what a bucket bills and rate-limits. With tokens on, a read
-token is needed to read `/metrics`. [Deploy](/pondra/guides/deploy/) shows a Prometheus scrape of a cluster.
+token is needed to read `/metrics`. A user who signs in reads it too, without the whole process's metrics (the queries'
+turns, the buckets' turns, the AI endpoint's requests, the process's memory, jemalloc's count): those are the nodes'. [Deploy](/pondra/guides/deploy/) shows a Prometheus scrape of a cluster.
 The same metrics are rows of [`pondra.metrics`](/pondra/sql/system-tables/#metrics), for a client or a form that
 reads by SQL.
 
@@ -225,6 +226,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_rows_in_total` | counter | rows taken into the log here |
 | `pondra_shuffle_disk_bytes` | gauge | shuffle buckets on this node's disk now |
 | `pondra_shuffle_received_bytes_total` | counter | shuffle bytes this node's steps read |
+| `pondra_shuffle_reruns_total` | counter | shuffles whose steps ran at once on every member, given up whole and run again one step after another: `out_of_room`, a step ran out of disk or memory (53xxx); `failed`, any other failure |
 | `pondra_shuffle_skew` | gauge | worst bucket vs the average one in a shuffle here (1 = even) |
 | `pondra_shuffle_spilled_bytes_total` | counter | shuffle rows written to this node's disk |
 | `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |

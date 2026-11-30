@@ -158,6 +158,23 @@ def sharing_check(bin, work, port, s3):
     checks["WITH HISTORY: an older version reads as it was; a table shared without it refuses a version"] = \
         frame(old[["id", "region", "total"]]) == every and st_eu == 400 and "history" in eu_said
 
+    # A table made in place of another (CREATE OR REPLACE) that publishes Delta goes on in the same log, as Delta's own
+    # replace does; a share of the new table never serves the versions before it, which are the other table's (11-30 M2).
+    q("CREATE TABLE pay (id BIGINT, salary BIGINT) WITH (publish = 'delta')")
+    q("INSERT INTO pay VALUES (1, 100)")
+    q("ALTER SHARE acme ADD TABLE pay WITH HISTORY")
+    tier()
+    p0 = int(door(port, "GET", "/shares/acme/schemas/public/tables/pay/version", token)[1].get("delta-table-version", -1))
+    q("CREATE OR REPLACE TABLE pay WITH (publish = 'delta') AS SELECT id + 10 AS id FROM pay")
+    q("ALTER SHARE acme ADD TABLE pay WITH HISTORY")  # (a replace takes a table out of its shares)
+    tier()
+    st_was, _, was_said = door(port, "POST", "/shares/acme/schemas/public/tables/pay/query", token, {"version": p0})
+    pay = delta_sharing.load_as_pandas(f"{path}#acme.public.pay")
+    checks["a table made in place of another: its share serves the new table, never the versions before it (the other table's)"] = \
+        p0 >= 0 and st_was == 400 and "in place of" in was_said and frame(pay[["id"]]) == [(11,)] and "salary" not in pay.columns
+    q("ALTER SHARE acme REMOVE TABLE pay")  # (the share as the checks below list it)
+    q("DROP TABLE pay")
+
     # Columns renamed: Delta's column mapping, read by the new name.
     q("ALTER TABLE kv RENAME COLUMN v TO label")
     q("INSERT INTO kv VALUES (4, 'd', 4)")

@@ -1091,6 +1091,48 @@ mod tests {
         .await
     }
 
+    /// 11-30 audit H1 and M8: a keyed table keeps its past only in a lake at `format::HISTORY`, which a tier round moves it
+    /// to once every node knows it. While a node of a release before runs (whose leader would take the history files for
+    /// the table's own), it keeps none and says so; once that node has gone, its next round moves the lake on and its past
+    /// starts there. A clone's or a replaced one's past begins at its own first round, never with the setting off.
+    #[tokio::test]
+    async fn a_keyed_tables_past_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-format-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"]], "key": ["id"]}"#).await.unwrap();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); }
+            };
+            let meta = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap() }
+            };
+            crate::format::as_if_a_node_knew(&lake, crate::format::HISTORY - 1);
+            run("INSERT INTO k VALUES (1, 10), (2, 20)".into()).await;
+            for v in 11..14 {
+                run(format!("UPDATE k SET v = {v} WHERE id = 1")).await;
+                app.tier_all(0).await.unwrap();
+            }
+            let m = meta("k").await;
+            assert!(m.past_from.is_none() && m.versions.is_empty(), "no past kept while a node of a release before runs");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::HISTORY, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::HISTORY);
+            run("UPDATE k SET v = 14 WHERE id = 1".into()).await;
+            app.tier_all(0).await.unwrap();
+            assert!(meta("k").await.past_from.is_some(), "every node knows the format: the past is kept from this round");
+            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::HISTORY);
+            run("CREATE TABLE c CLONE k".into()).await;
+            assert!(meta("c").await.past_from.is_none(), "a clone's past begins at its own first round");
+        })
+        .await
+    }
+
     /// I2's keyed past, PR B: a keyed table's history files merge among themselves, 8 of about one size at a time, every
     /// version kept; and once its retention has passed they go, the table written to or not.
     #[tokio::test]
@@ -1151,7 +1193,7 @@ mod tests {
     /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
     /// naming the replace; one who may read every table reads it; the new table reads as before.
     #[tokio::test]
-    async fn a_replaced_tables_past_is_read_only_by_one_who_may_undrop_it() {
+    async fn a_replaced_tables_past_is_read_only_by_one_who_may_read_every_table() {
         use crate::users::{Access, Grant, On};
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
@@ -1180,6 +1222,69 @@ mod tests {
             assert_eq!((b[0].num_columns(), b[0].column(1).as_primitive::<Int64Type>().value(0)), (2, 100), "one who may read every table reads the old one");
             let b = app.query("SELECT * FROM pay", Some("0"), &ann).await.unwrap();
             assert_eq!(b[0].num_columns(), 1, "the new table, as granted");
+        })
+        .await
+    }
+
+    /// 11-30 audit M2 (#932's siblings): the log's readers start where a table was made (`TableMeta::begins`). After a
+    /// CREATE OR REPLACE, the change feed (MCP `changes`, `/watch?changes`) and the log's tail (`/watch`, Kafka's fetch
+    /// floors its offset the same way) give none of the rows the replaced table had under the name, salaries and all.
+    #[tokio::test]
+    async fn a_replaced_tables_log_is_not_read_as_the_new_ones() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE pay (id BIGINT, salary BIGINT)", "INSERT INTO pay VALUES (1, 100)", "CREATE OR REPLACE TABLE pay AS SELECT id + 10 AS id FROM pay", "INSERT INTO pay VALUES (12)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ids = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b.iter().flat_map(|b| b.column_by_name("id").expect("id").as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
+            assert_eq!(ids(crate::change::feed(&app.lake, "pay", 0, None).await.unwrap()), [12], "the change feed from 0: the new table's changes");
+            assert_eq!(ids(crate::query::tail_of(&app.lake, "pay", 0, None, false, false, true).await.unwrap()), [12], "the log from 0");
+            let begins = app.lake.cat.meta(&crate::store::table_key("pay")).await.unwrap().unwrap().begins();
+            let below = app.lake.cat.segments(&crate::store::seg_key(1), &crate::store::seg_key(begins + 1)).await.unwrap();
+            assert!(below.iter().any(|(_, s)| s.parts.contains_key("pay")), "the replaced table's rows are still in the log below it, under the name");
+            let b = app.query("SELECT id FROM pay ORDER BY id", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(ids(b), [11, 12], "the table reads as before");
+        })
+        .await
+    }
+
+    /// 11-30 audit M2: a table made in place of one that publishes Delta goes on in the same log, as Delta's own replace
+    /// keeps its history, under a Delta table id of its own, by which a share knows the versions before for another
+    /// table's (`sharing::log_of`). The same table keeps its id from version to version.
+    #[tokio::test]
+    async fn a_table_made_in_place_of_a_published_one_is_another_delta_table() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    app.tier_all(0).await.unwrap();
+                    crate::delta::publish_all(&app.lake).await.unwrap();
+                }
+            };
+            let id = |v: Option<i64>| {
+                let lake = app.lake.clone();
+                async move {
+                    let reach = crate::ext::Asking { lake: &lake, scope: &crate::rights::Scope::nothing() };
+                    let folder = lake.cat.meta(&crate::store::table_key("pay")).await.unwrap().unwrap().folder("pay").to_string();
+                    let log = crate::read_delta::replay(&reach, &format!("{}/data/{folder}", lake.url.trim_end_matches('/')), v).await.unwrap();
+                    (log.version, log.metadata["id"].as_str().unwrap_or_default().to_string())
+                }
+            };
+            run("CREATE TABLE pay (id BIGINT, salary BIGINT) WITH (publish = 'delta')").await;
+            run("INSERT INTO pay VALUES (1, 100)").await;
+            let (v, first) = id(None).await;
+            run("INSERT INTO pay VALUES (2, 200)").await;
+            assert_eq!(id(None).await.1, first, "the same table: the same id");
+            run("CREATE OR REPLACE TABLE pay WITH (publish = 'delta') AS SELECT id FROM pay").await;
+            let (now, other) = id(None).await;
+            assert!(now > v && other != first && !first.is_empty(), "another table, in the same log: an id of its own ({first} at {v}, {other} at {now})");
+            assert_eq!(id(Some(v)).await.1, first, "its versions before are the other table's");
         })
         .await
     }

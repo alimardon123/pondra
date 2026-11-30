@@ -39,7 +39,9 @@ use std::time::Duration;
 /// again (`SPECS`).
 /// 10: a file in another format than Parquet (`DataFile::format`, step 5 piece 15c), which a node from before reads as
 /// Parquet (`FORMATS`).
-pub const FORMAT: u32 = 10;
+/// 11: a keyed table's history files (`DataFile::until`, `TableMeta::versions`, step 5 I2), which a node from before takes
+/// for the table's own files, its old versions and deletes back in its rows (`HISTORY`, 11-30 audit H1).
+pub const FORMAT: u32 = 11;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -65,6 +67,10 @@ pub const SPECS: u32 = 9;
 /// The format whose files may be in another format than Parquet (`DataFile::format`), which a node from before reads as
 /// Parquet. A lake moves to it only by `require`, when a table's `file_format` first names another.
 pub const FORMATS: u32 = 10;
+/// The format whose keyed tables may keep the versions their folds and merges let go, in history files of their own
+/// (`tier::keeps_past`), which a node from before takes for the table's files. A lake moves to it only by `require`, at the
+/// round a keyed table first keeps its past.
+pub const HISTORY: u32 = 11;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -83,15 +89,16 @@ pub fn known() -> u32 {
     static KNOWN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| crate::env::or("PONDRA_TEST_FORMAT", FORMAT));
     *KNOWN
 }
-/// This build's release.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// This build's release (`node_state::BUILD`).
+pub const VERSION: &str = crate::node_state::BUILD;
 /// The catalog key that holds it.
 const KEY: &str = "format";
 
 /// The format's record in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: KEY, owner: "format", holds: "the lake's format: what a node must read to open it" }];
-/// What a node says of itself on every call to another: its release, and the newest format it knows.
-pub fn headers() -> [(&'static str, String); 2] { [("x-pondra-version", VERSION.into()), ("x-pondra-format", known().to_string())] }
+/// What a node says of itself on every call to another: the release it says it runs (`NodeState::release`, which its plans
+/// follow: `VERSION` unless its host says another), and the newest format it knows.
+pub fn headers(release: &str) -> [(&'static str, String); 2] { [("x-pondra-version", release.into()), ("x-pondra-format", known().to_string())] }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Stamp {
@@ -317,6 +324,10 @@ pub fn watch(lake: Arc<Lake>) {
         }
     });
 }
+
+/// As if a node of this lake's cluster knew only format `n` (a test's node of a release before: `require` refuses past it).
+#[cfg(test)]
+pub(crate) fn as_if_a_node_knew(lake: &Lake, n: u32) { lake.format.ready.store(n + 2, std::sync::atomic::Ordering::Relaxed) }
 
 #[cfg(test)]
 mod tests {

@@ -988,7 +988,9 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
     w.put_i32(n as i32);
     for _ in 0..n {
         let name = r.str()?;
-        let exists = app.lake.cat.meta(&table_key(&name)).await?.is_some() && who.scope.knows(&crate::auth::catalog_name(&name)); // (one it doesn't know of isn't, for it: `metadata`)
+        let meta = app.lake.cat.meta(&table_key(&name)).await?;
+        let exists = meta.is_some() && who.scope.knows(&crate::auth::catalog_name(&name)); // (one it doesn't know of isn't, for it: `metadata`)
+        let begins = meta.as_ref().map_or(0, |m| m.begins() + 1); // (the log before it was made is another table's: `read`)
         put_str(&mut w, &name);
         let parts = r.len()?;
         w.put_i32(parts as i32);
@@ -1000,8 +1002,8 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
             let at = r.i64()?;
             let offset = match at {
                 -1 => crate::log::ord(app.lake.visible() + 1, 0),
-                -2 => crate::log::ord(first_segment(app).await?, 0),
-                t => crate::log::ord(after_time(app, t).await?, 0),
+                -2 => crate::log::ord(first_segment(app).await?.max(begins), 0),
+                t => crate::log::ord(after_time(app, t).await?.max(begins), 0),
             };
             w.put_i32(index);
             w.put_i16(if exists && index == 0 { 0 } else { UNKNOWN_TOPIC });
@@ -1161,6 +1163,7 @@ fn fetch_error(ver: i16, e: &anyhow::Error) -> Vec<u8> {
 /// Record batches of `table` from `offset` on, up to about `limit` bytes (at least one batch).
 async fn read(app: &App, table: &str, meta: &TableMeta, offset: u64, visible: u64, limit: usize) -> Result<Vec<u8>> {
     // (from a few segments back: a big one's rows run on past its number, `log::span`)
+    let offset = offset.max(crate::log::ord(meta.begins() + 1, 0)); // (the log before it was made is another table's)
     let (mut out, mut at) = (vec![], (offset >> crate::log::ORD_BITS).saturating_sub(64));
     let s = meta.schema()?;
     'fetch: while out.is_empty() && at <= visible {

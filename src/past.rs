@@ -142,8 +142,8 @@ struct Was {
 }
 
 /// The table it replaced is another object, as a dropped one is (11-29 audit H1): only one who may read every table (an
-/// admin, a token, the node's own work) reads it, as only such a one takes it back with UNDROP. A grant on the name now is
-/// the new table's, and would show the old one's columns and rows that a replace left out.
+/// admin, a token, the node's own work) reads it. A grant on the name now is the new table's, and would show the old one's
+/// columns and rows that a replace left out. (UNDROP's own right is Define's: taking it back is not reading it.)
 async fn was(lake: &Lake, t: &str, mut meta: Arc<TableMeta>, mut name: String, at: &At, mut upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Was> {
     let mut deleted = None;
     while let (Some((v, ms)), Some(key)) = (meta.made, meta.in_place_of.clone()) {
@@ -151,7 +151,7 @@ async fn was(lake: &Lake, t: &str, mut meta: Arc<TableMeta>, mut name: String, a
             break;
         }
         if !scope.whole() {
-            return Err(crate::codes::coded("42501", format!("permission denied: {t} AT (…) before version {v} ({}) reads the table CREATE OR REPLACE replaced then, another table, which only an admin reads (as only one may UNDROP it): ask one, or read {t} AT a moment after the replace", stamp(ms))));
+            return Err(crate::codes::coded("42501", format!("permission denied: {t} AT (…) before version {v} ({}) reads the table CREATE OR REPLACE replaced then, another table, which only one who may read every table reads: ask an admin, or read {t} AT a moment after the replace", stamp(ms))));
         }
         let Some(old) = lake.cat.get::<crate::ddl::Dropped>(&key).await? else {
             bail!("{t} AT (…): CREATE OR REPLACE made {t} anew at version {v} ({}), and the table it replaced is no longer kept (it is kept for its retention, until UNDROP takes it back)", stamp(ms));

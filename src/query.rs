@@ -63,6 +63,8 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
 /// view held every segment up to it (commits number them in order).
 async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
+    let meta = lake.cat.meta(&table_key(table)).await?;
+    let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
     let (mut segs, mut seen) = (vec![], after);
     for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
         let n = key[2..].parse::<u64>()?;
@@ -81,7 +83,7 @@ async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, 
         anyhow::Ok(rows)
     }).collect();
     let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
-    let target = match lake.cat.meta(&table_key(table)).await? {
+    let target = match meta {
         Some(m) if sys => Some(crate::sys::with_sys(&m).schema()?),
         Some(m) => Some(m.schema()?),
         None => None,
@@ -750,7 +752,7 @@ pub async fn aside_view(lake: &Lake, name: &str, meta: &Arc<TableMeta>, deleted:
         false => Arc::new({ let mut entry = (*meta).clone(); entry.changed = changed; entry }), // (set aside before any change made its `$deleted`)
     };
     let deleted = Some(deleted.unwrap_or_default()); // (none: no row of it is an old one)
-    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted }))
+    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted, splits: None }))
 }
 
 pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
@@ -771,7 +773,7 @@ async fn view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMet
         return upsert_view(lake, ctx, name, &meta, upto, scope).await; // (by event time: every source's rows grouped by key, below)
     }
     if let Some(facts) = facts {
-        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None }));
+        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None, splits: None }));
     }
     let (tail, files) = sources(lake, ctx, name, &meta, upto, scope).await?;
     let logged = tail.is_some(); // (rows in the log after its files: the mark of a table with none stays where it was, `tier::expire`)
@@ -936,6 +938,7 @@ pub struct Pruned {
     pub own: std::sync::OnceLock<(datafusion::common::Statistics, Arc<std::collections::HashMap<String, crate::hot::Known>>)>, // a slice's own, worked out once (`sized`)
     pub scope: crate::rights::Scope, // whom it is planned for: the external files a scan reads are theirs to read (`ext`)
     pub deleted: Option<Arc<TableMeta>>, // its `{t}$deleted`, when it isn't the catalog's under its name: a table set aside, kept with it (`past::was`)
+    pub splits: Option<Vec<crate::table_formats::Split>>, // a spread query's share of its files, by split (11.9); None: its files whole
 }
 
 impl std::fmt::Debug for Pruned {
@@ -960,6 +963,15 @@ impl Pruned {
     async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
+        // (a share of its files by range: given to the reader of another engine's files, `scan::Ranges`)
+        let ranges = self.splits.iter().flatten().filter_map(|s| s.range.map(|r| (s.file.path.clone(), r))).fold(std::collections::HashMap::<String, Vec<(u64, u64)>>::new(), |mut by, (path, r)| {
+            by.entry(path).or_default().push(r);
+            by
+        });
+        let ranges = (!ranges.is_empty()).then(|| Arc::new(crate::scan::Ranges { by: ranges, read: Default::default() }));
+        if let Some(r) = &ranges {
+            ctx.state_ref().write().config_mut().set_extension(r.clone());
+        }
         if meta.changed {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
             // refuses once a join has built its dynamic filter)
@@ -974,7 +986,12 @@ impl Pruned {
             None => df,
         };
         let df = df.select_columns(&projection.iter().map(|&i| self.facts.schema.field(i).name().as_str()).collect::<Vec<_>>())?;
-        df.create_physical_plan().await
+        let plan = df.create_physical_plan().await?;
+        if ranges.is_some_and(|r| !r.read.load(std::sync::atomic::Ordering::Relaxed)) {
+            // (its files were read by a reader that reads them whole: every member would read all of each)
+            return Err(datafusion::error::DataFusionError::Internal(format!("{}: a share of its files by range reached a scan that reads them whole", self.name)));
+        }
+        Ok(plan)
     }
 }
 
@@ -1178,6 +1195,60 @@ impl Pieces {
             if let Err(e) = give(&feed, part, patience).await {
                 tell(&feed, &why, e); // (a client gone: nothing hears it; one that took nothing for `patience` hears why)
             }
+        }
+    }
+}
+
+/// What a door's statement gave (`told`): its own output, or the answer it handed over as its plan made it.
+pub enum Told<T> {
+    Done(T),
+    Handed(crate::answer::Answer),
+}
+
+/// A door's statement, run where its answer may be handed over as its plan makes it: the hand-off, written once for
+/// every door (HTTP, Flight, Postgres). `statement` comes boxed where it is made (a statement's future is big, and each
+/// scope it went into would move it) with every scope it runs in around it, since once its answer is handed over its
+/// rest runs on aside in them, on `node` (`panics::work`), as its caller (`auth::caller`). `ended` says how that rest
+/// ended, for the answer's `End`, which waits for it (`Pieces::end`). `hands`: false runs it with no hand, so its
+/// answer is collected. What it said before its first row (all it said, if nothing was handed) comes back with it;
+/// what it says later goes with the `End` (`answer::Status::notices`). The door's own `panics::work` covers it until
+/// it returns.
+pub async fn told<T, F>(node: &Arc<crate::node_state::NodeState>, statement: std::pin::Pin<Box<F>>, hands: bool, ended: fn(Result<T, String>) -> Result<()>) -> (Told<T>, Vec<crate::answer::Notice>)
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let ear = crate::routines::Ear::default();
+    if !hands {
+        return (Told::Done(ear.scope(statement).await), ear.take());
+    }
+    let (hand, handed) = tokio::sync::oneshot::channel();
+    let pieces = Pieces::new(hand);
+    let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
+    let mut go = Box::pin(ear.scope(PIECES.scope(pieces.clone(), statement)));
+    tokio::select! {
+        biased;
+        done = &mut go => match handed.try_recv() {
+            Ok(answer) => {
+                // (handed as the statement ended: its End waits aside for room in the answer's two parts, which its door
+                // reads only once this returns; all it said came before its rows)
+                let how = ended(Ok(done));
+                node.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await });
+                (Told::Handed(answer), ear.take())
+            }
+            Err(_) => (Told::Done(done), ear.take()),
+        },
+        Ok(answer) = &mut handed => {
+            // Its answer goes in pieces as its plan makes them (`send_rest`): the rest of the statement (its transaction's
+            // state, its audit line) is polled on the queries' runtime while its client reads; the plan's partition tasks
+            // stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
+            let (said, late) = (ear.take(), ear.clone());
+            let rest = crate::panics::work(node, true, go);
+            node.tasks.aside(crate::auth::caller(), async move {
+                let how = ended(rest.await);
+                pieces.end(how, late.take()).await
+            });
+            (Told::Handed(answer), said)
         }
     }
 }
@@ -1792,8 +1863,6 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let ctx = crate::set::apply(session).await?; // (the session's `SET datafusion.…`)
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
-    crate::udf::register(lake, &ctx).await?; // the lake's own functions (`POST /functions/…`)
-    crate::pyfn::register(lake, &ctx).await?; // …and its Python functions (`CREATE FUNCTION … LANGUAGE python`)
     let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
     for (_, v) in temps.iter_mut() {
@@ -1826,8 +1895,21 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(m) => m.functions.contains(&f.to_lowercase()),
         None => mentions(&text, f),
     };
-    crate::extension::functions(lake, &ctx, &calls).await?; // the installed extensions' functions it names (`INSTALL … FROM`, ADR-075; a page refuses them)
-    if crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open") {
+    // (the functions the lake's users made that it names, `engine::Tier::Mentioned`: Flight's (`POST /functions/…`), Python's
+    // (`CREATE FUNCTION … LANGUAGE python`), the installed extensions' (`INSTALL … FROM`, ADR-075; a page refuses them). Every
+    // one but the extensions' where it may list the session's functions or call one its text and its views' don't show: a
+    // listing, SHOW FUNCTIONS, a text the parser doesn't take, anything but a query (a write's rows, a procedure, EXECUTE),
+    // and a lake with others attached (their views are planned here, below))
+    // (a match's spec carries its DEFINEs as text (`pondra_match`, `pondra_open`): a function only a DEFINE calls is in no parse,
+    // and the matcher plans the DEFINE that reads the match with the session's functions, so it needs every one: a Python
+    // one there is refused by name, 0A000, not as unknown)
+    let matched = crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open");
+    let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(|t| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema"))));
+    let wanted = crate::engine::Calls { named: &calls, every };
+    for add in crate::registry::get().section::<crate::engine::Functions>().of_mentioned() {
+        add(lake, &ctx, &wanted).await?;
+    }
+    if matched {
         crate::matcher::register(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
     }
     // (a system column named: the tables get theirs; `_deleted` named: a keyed table's deleted rows are read too. What the
@@ -1957,7 +2039,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
-        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, scope.whole())?) {
+        let process = crate::node_metrics::sees_process(lake, scope).await; // (the process's samples in `pondra.metrics`: whoever runs the nodes')
+        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, process)?) {
             system.register_table(name.into(), table)?;
         }
         let runs = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
@@ -2554,6 +2637,114 @@ mod tests {
         })
         .await
     }
+    /// What a statement pays for its session, part by part (step 8's session tiers): a measure run by hand, never a check.
+    /// `cargo test --release --lib what_a_session_costs -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn what_a_session_costs() -> anyhow::Result<()> {
+        crate::auth::as_node(async move {
+            use super::*;
+            let dir = std::env::temp_dir().join(format!("pondra-costs-{}", uuid::Uuid::new_v4()));
+            let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+            crate::write::create_table(&lake, "kv", r#"{"columns": [["k", "Int64"], ["v", "Utf8"]]}"#).await?;
+            let scope = crate::auth::Principal::node().scope;
+            const N: u32 = 4000;
+            macro_rules! took {
+                ($body:expr) => {{
+                    for _ in 0..N / 4 {
+                        $body;
+                    }
+                    let t = std::time::Instant::now();
+                    for _ in 0..N {
+                        $body;
+                    }
+                    t.elapsed().as_secs_f64() * 1e6 / N as f64
+                }};
+            }
+            for round in ["a lake with no functions of its own", "a lake with 20 Python and 5 Flight functions"] {
+                if round.contains("Python") {
+                    let mut puts = vec![];
+                    for i in 0..20 {
+                        let r = serde_json::json!({"kind": "macro", "params": [{"name": "x", "type": "BIGINT"}], "language": "python", "body": "return x", "returns": "BIGINT"});
+                        puts.push((crate::routines::key(&format!("py{i}")), serde_json::to_vec(&r)?));
+                    }
+                    for i in 0..5 {
+                        let f = serde_json::json!({"flight": "http://127.0.0.1:1", "args": ["Int64"], "returns": "Int64"});
+                        puts.push((format!("f/fl{i}"), serde_json::to_vec(&f)?)); // (a Flight function's record, `udf.rs`)
+                    }
+                    lake.cat.commit(puts, &[]).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(1100)).await; // (the Flight functions' list is kept a second)
+                }
+                let ctx = lake.session();
+                let session = took!({ let _ = lake.session(); });
+                let state = took!({ let _ = lake.sessions.lock().unwrap().get(&lake.partitions()).cloned(); });
+                // (the mentioned tier: Flight's, Python's and the installed extensions' functions, every one and none of them)
+                let (none, every) = (crate::engine::Calls { named: &|_| false, every: false }, crate::engine::Calls { named: &|_| false, every: true });
+                let sets: Vec<_> = crate::registry::get().section::<crate::engine::Functions>().of_mentioned().collect();
+                let all = took!({ for add in &sets { add(&lake, &ctx, &every).await? } });
+                let bare = lake.session(); // (one that has none of them: a function it has already would stand in for a built-in, `Calls::names`)
+                let unnamed = took!({ for add in &sets { add(&lake, &bare, &none).await? } });
+                let one = took!({ let _ = session_for(&lake, "SELECT 1", "", None, &scope).await?; });
+                // (the rest of `session_reading`'s own work for SELECT 1, part by part)
+                let caught = took!({ let _r = lake.state::<crate::readings::Readings>()?.begin(); lake.caught_up().await? });
+                let set = took!({ let _ = crate::set::apply(ctx.clone()).await?; });
+                let records = took!({ let _ = named_records(&lake, &ctx, &["SELECT 1"], &scope).await?; });
+                let schemas = took!({ let _ = crate::ddl::schemas(&lake).await?; lake.cat.settle().await? });
+                let point = "SELECT v FROM kv WHERE k = 1";
+                let read = took!({ let _ = session_for(&lake, point, "", None, &scope).await?; });
+                let planned = took!({ let ctx = session_for(&lake, point, "", None, &scope).await?; crate::engine::sql(&ctx, point).await?.create_physical_plan().await?; });
+                println!("{round}, µs per statement:\n  lake.session() {session:.1} (its state's copy {state:.1}; its catalog and the lake's functions {:.1})\n  the lake's users' functions: every one {all:.1}, none of them named {unnamed:.1}\n  session_for: SELECT 1 {one:.1}, a point read {read:.1}; planned {planned:.1}\n  in SELECT 1's: readings and caught up {caught:.1}, SET {set:.1}, its names' records {records:.1}, schemas and settle {schemas:.1}", session - state);
+            }
+            lake.cat.close().await?;
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        })
+        .await
+    }
+
+    /// A statement's session has the functions the lake's users made only where it may call them (`engine::Tier::Mentioned`):
+    /// a Python function and a Flight one are in the session of a query that calls them, or reads a view that does, of one
+    /// that lists the session's functions, and of anything but a query; and in no other, nor in the session the lake keeps.
+    /// One with a built-in's name is in every statement's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_has_the_lakes_own_functions_it_names() -> anyhow::Result<()> {
+        crate::auth::as_node(async move {
+            use super::*;
+            use datafusion::execution::FunctionRegistry;
+            let url = format!("memory://named-functions-{}", uuid::Uuid::new_v4().simple());
+            let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+            crate::write::create_table(&lake, "kv", r#"{"columns": [["k", "Int64"], ["v", "Utf8"]]}"#).await?;
+            let python = serde_json::json!({"kind": "macro", "params": [{"name": "x", "type": "BIGINT"}], "language": "python", "body": "return x", "returns": "BIGINT"});
+            let flight = serde_json::json!({"flight": "http://127.0.0.1:1", "args": ["Int64"], "returns": "Int64"}); // (a Flight function's record, `udf.rs`)
+            let view = serde_json::json!({"sql": "SELECT fl(k) AS f FROM kv"});
+            let made = [(crate::routines::key("py"), python), ("f/fl".into(), flight.clone()), ("f/abs".into(), flight), ("q/v".into(), view)];
+            lake.cat.commit(made.iter().map(|(k, v)| serde_json::to_vec(v).map(|v| (k.clone(), v))).collect::<Result<_, _>>()?, &[]).await?;
+            let scope = crate::auth::Principal::node().scope;
+            let has = |sql: &'static str| {
+                let (lake, scope) = (lake.clone(), scope.clone());
+                async move {
+                    let ctx = session_for(&lake, sql, "", None, &scope).await?;
+                    anyhow::Ok((ctx.udf("py").is_ok(), ctx.udf("fl").is_ok()))
+                }
+            };
+            assert_eq!(has("SELECT v FROM kv WHERE k = 1").await?, (false, false), "a query that names neither");
+            assert_eq!(has("SELECT py(k), FL(k) FROM kv").await?, (true, true), "one that calls both, whatever their case");
+            assert_eq!(has("SELECT 'py(1)' AS s").await?, (false, false), "a name in a string calls nothing");
+            assert_eq!(has("SELECT f FROM v").await?, (false, true), "a view that calls one");
+            assert_eq!(has("SHOW FUNCTIONS").await?, (true, true), "a listing of the session's functions");
+            assert_eq!(has("SELECT routine_name FROM information_schema.routines").await?, (true, true));
+            assert_eq!(has("INSERT INTO kv SELECT 1, 'a'").await?, (true, true), "a write, which may plan what its text doesn't show");
+            // (a statement's are its own: the session the lake keeps has none of them)
+            assert!(lake.session().udf("py").is_err() && lake.session().udf("fl").is_err(), "nothing of a statement's is kept");
+            // (a Flight function with a built-in's name stands in for it, named or not: no reading of a text rules a call out)
+            let ctx = session_for(&lake, "SELECT 1", "", None, &scope).await?;
+            assert_eq!(ctx.udf("abs")?.signature().volatility, datafusion::logical_expr::Volatility::Volatile, "the Flight function, in a statement that names no abs");
+            lake.cat.close().await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// A session is planned for the scope it is given, whoever the task is (`session_for`): one for nobody reads no table
     /// and lists none, even in the node's own work. And a session made without a scope sees nothing: a provider never falls
     /// back to whole (M8 piece 3; `pg_catalog`'s test: its catalog in such a session).

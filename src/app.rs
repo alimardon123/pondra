@@ -345,6 +345,9 @@ impl App {
                 add(&m.spread, spread as u64);
                 crate::history::rows(handed.unwrap_or_else(|| batches.iter().map(|b| b.num_rows() as u64).sum()));
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
+                // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
+                // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
+                debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
                 let batches = match cap {
                     Some(n) => match crate::answer::cut(batches, n)? {
                         (batches, true) => {
@@ -510,17 +513,23 @@ impl App {
             self.lake.cat.tidy(8, Duration::from_secs(60), false).await?;
         }
         let rows = self.tier_all(0).await?;
-        let (mut purged, nodes) = (vec![], if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() });
+        let (mut purged, mut skipped, nodes) = (vec![], vec![], if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() });
         {
             let _guard = self.lock.lock().await;
             for (k, m) in self.lake.cat.scan::<TableMeta>("t/", "t0").await? {
                 // (changed rows out of the files; keyed tables that publish, compacted)
                 let done = match m.key.is_empty() {
-                    true => m.changed && crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await?,
-                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true).await?,
+                    true if !m.changed => Ok(false),
+                    true => crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await,
+                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true).await,
                 };
-                if done {
-                    purged.push(k[2..].to_string());
+                // (a table this build can't rewrite, one in a file format it wasn't built with, is named and left as it
+                // is: it stops no other table's round)
+                match done {
+                    Ok(true) => purged.push(k[2..].to_string()),
+                    Ok(false) => {}
+                    Err(e) if crate::codes::of(&e) == "0A000" => skipped.push(j!({"table": &k[2..], "error": format!("{e:#}")})),
+                    Err(e) => return Err(e),
                 }
             }
             if !purged.is_empty() {
@@ -531,7 +540,11 @@ impl App {
             true => self.lake.cat.tidy(8, Duration::from_secs(60), true).await?, // (and its old WAL and manifests cleared)
             false => self.lake.cat.checkpoint().await?,
         }
-        Ok(j!({"checkpoint": true, "rows_tiered": rows, "rewritten": purged}))
+        let mut out = j!({"checkpoint": true, "rows_tiered": rows, "rewritten": purged});
+        if !skipped.is_empty() {
+            out["skipped"] = Value::Array(skipped);
+        }
+        Ok(out)
     }
 
     /// A one-off writer's last steps (`Node::finish`: a guest that led the lake for its statement), what a node's loops
@@ -654,6 +667,7 @@ impl App {
             (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.parts", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
         };
         let volatile = asks(query) || crate::pg_catalog::asked(query) // (Postgres's catalog: another answer to the same text)
+            || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
             || crate::set::any() // (and its settings may change the answer)
             || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && asks(&t)) // (and so may a view it reads: `now()`, files)

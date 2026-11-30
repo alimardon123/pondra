@@ -206,8 +206,8 @@ fn request(
     if let Some(token) = bearer.or_else(|| node.token()) {
         req = req.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
     }
-    for (k, v) in crate::format::headers() {
-        req = req.header(k, if k == "x-pondra-version" { node.release.clone() } else { v }); // (the release it says: `Faults::say_release`)
+    for (k, v) in crate::format::headers(&node.release) { // (the release it says: `Faults::say_release`)
+        req = req.header(k, v);
     }
     if json {
         req = req.header(http::header::CONTENT_TYPE, "application/json");

@@ -1261,7 +1261,13 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
             continue;
         };
         let sealed = m.sealed.clone().unwrap_or_default();
+        // (a table a grant's filter on its rows reads in part: its count, size and files are its hidden rows' too, so none
+        // is told, as `pg_class` tells none: 11-30 audit M11)
         let (rows, bytes) = m.files.iter().fold((sealed.rows, sealed.bytes), |(r, b), f| (r + f.rows, b + f.bytes));
+        let (rows, bytes, files) = match o.filtered {
+            true => (None, None, None),
+            false => (Some(rows), Some(bytes), Some(m.files.len() as u64 + sealed.files)),
+        };
         // (of a table granted in part, only the facts of the columns granted, as MCP and Flight list it: no fact names a
         // column it may not read; a partition's expression is shown only to one that reads every column)
         let (key, reads) = (o.key(), |c: &str| o.reads(c));
@@ -1269,7 +1275,7 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
         let ttl = m.ttl.as_ref().filter(|(c, _)| reads(c));
         let merge: BTreeMap<&String, &String> = m.merge.iter().filter(|(c, _)| keyed && reads(c)).collect();
         all.push(serde_json::json!({"catalog": catalog, "schema": schema, "name": name, "kind": o.kind, "rows": rows, "bytes": bytes,
-            "files": m.files.len() as u64 + sealed.files, "key": key, "partition": m.partition.as_ref().filter(|_| o.shown.is_none()),
+            "files": files, "key": key, "partition": m.partition.as_ref().filter(|_| o.shown.is_none()),
             "cluster": m.cluster.iter().filter(|c| reads(c)).collect::<Vec<_>>(), "publish": m.publish,
             "not_null": not_null_columns(m).into_iter().filter(|c| reads(c)).collect::<Vec<_>>(),
             "defaults": column_defaults(m).into_iter().filter(|(c, _)| reads(c)).collect::<BTreeMap<_, _>>(),

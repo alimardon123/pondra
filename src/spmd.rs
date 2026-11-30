@@ -144,6 +144,12 @@ pub struct Shuffle {
     /// coordinator's node was given (`NodeState::pieces_in_store`), for every member of the job alike.
     #[serde(default)]
     pub in_store: bool,
+    /// Its steps run at once on every member, each step's takes waiting for the pieces of the step below (redesign step
+    /// 11, piece 11.4b), not one step after another as its coordinator steps them, but where a join may share out a hot
+    /// partition (11.4c: `at_once`): as its coordinator chose for the job (`spread_once`). A take of a step not yet put
+    /// waits for it (`pieces::kept_when`).
+    #[serde(default)]
+    pub streamed: bool,
 }
 
 /// The ways a shuffle is tried, cheapest first.
@@ -378,9 +384,10 @@ async fn finish(ctx: &SessionContext, plan: &Arc<dyn ExecutionPlan>, cut: Option
         false => vec![crate::spill::chain(parts, schema.clone())],
     };
     let input = Arc::new(StreamingTableExec::try_new(schema, parts, None, [], false, None)?) as Arc<dyn ExecutionPlan>;
-    let Some(cut) = cut else { return Ok(crate::query::collect(input, ctx.task_ctx()).await?) };
+    // (an answer with no rows still has its columns, typed as its plan runs them, as one run here has: `engine::kept`)
+    let Some(cut) = cut else { return Ok(crate::engine::kept(crate::query::collect(input.clone(), ctx.task_ctx()).await?, &input)) };
     let plan = plan.clone().transform_down(|p| Ok(if Arc::ptr_eq(&p, cut) { Transformed::yes(replace_children_if_necessary(p, vec![input.clone()])?) } else { Transformed::no(p) }))?.data;
-    Ok(crate::query::collect(plan, ctx.task_ctx()).await?)
+    Ok(crate::engine::kept(crate::query::collect(plan.clone(), ctx.task_ctx()).await?, &plan))
 }
 
 /// The tables of this lake a query reads that aren't sliced, as this node sees them now.
@@ -623,7 +630,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
         let purges = if p.purged > 0 { vec![(p.purged, 0)] } else { vec![] };
         // (a range's column is a stored name, as the files and the slice's scan know it: `ranges::named`)
         let meta = Arc::new({ let mut entry = (*base).clone(); entry.files = p.files.clone(); entry.tiered = after; entry.purges = purges; entry });
-        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None };
+        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None, splits: None };
         let table = crate::query::named(&ctx, Arc::new(pruned), &meta, deleted)?;
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
@@ -713,7 +720,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tabl
         let cut = |t: &String, meta: &TableMeta| how == How::Sliced || t == main || size(meta).1 >= broadcast_bytes() || scheme.as_ref().is_some_and(|s| s.columns.contains_key(t));
         let big: Vec<(String, TableMeta)> = appends.into_iter().filter(|(t, m)| cut(t, m)).collect();
         let id = uuid::Uuid::new_v4().to_string();
-        let shuffle = |me| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], again: false, in_store: lake.node.pieces_in_store });
+        let shuffle = |me| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false });
         let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone() }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
@@ -736,6 +743,30 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tabl
                 let over = job.exchanges.iter().map(|x| displayable(x.plan.as_ref()).one_line().to_string().trim().to_string()).collect::<Vec<_>>();
                 eprintln!("spread: shuffled {how:?}{}: {over:?}", scheme.map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default());
             }
+            // All steps at once, where the pieces can be taken while they are made (not from the store's objects), but
+            // at the joins that may share out a hot partition, which wait for the sizes of the steps below them (`at_once`).
+            if !lake.node.pieces_in_store && !lake.node.shuffles_stepped {
+                slices.iter_mut().for_each(|s| s.shuffle.as_mut().expect("a shuffle").streamed = true);
+                match run(lake, nodes, mine, &slices, job, scope).await {
+                    Ok(out) => return Ok(Some(out)),
+                    Err(e) if e.is::<Apart>() => return Err(e), // (planned the same way again, it would fail the same way)
+                    Err(e) => {
+                        // Given up whole (`run` abandoned it on every member), and run again one step after another,
+                        // under an id of its own, so nothing of the first run's mixes with it; out of room too, as
+                        // the stepped run holds less at once (until a lost partition alone runs again: 11.5).
+                        let room = out_of_room(&e);
+                        crate::metrics::add(if room { &lake.node.metrics.streamed_out_of_room } else { &lake.node.metrics.streamed_failed }, 1);
+                        eprintln!("shuffle: its steps at once failed ({e:#}); it runs again one step after another");
+                        let again = uuid::Uuid::new_v4().to_string();
+                        for s in slices.iter_mut() {
+                            let sh = s.shuffle.as_mut().expect("a shuffle");
+                            (s.id, sh.id, sh.streamed) = (again.clone(), again.clone(), false);
+                        }
+                        let Some(job) = Job::open(lake, &slices[mine], scope).await? else { bail!("shuffle: the stepped run's plan doesn't split") };
+                        return run(lake, nodes, mine, &slices, job, scope).await.map(Some);
+                    }
+                }
+            }
             return run(lake, nodes, mine, &slices, job, scope).await.map(Some); // (step 0 here uses this plan)
         }
     }
@@ -745,8 +776,13 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tabl
 /// Every step of a shuffle on every node, then the coordinator's finish.
 async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: Arc<Job>, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
     let id = slices[mine].shuffle.as_ref().expect("a shuffle").id.clone();
+    let streamed = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.streamed);
     let run = async {
         let (mut last, mut sizes): (Vec<Spill>, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
+        if streamed {
+            let last = at_once(lake, nodes, mine, slices, &job, scope).await?;
+            return timed("the finish", &nodes[mine], finish(&job.ctx, &job.plan, job.cut.as_ref(), last)).await;
+        }
         for step in 0..=job.exchanges.len() {
             let splits = crate::skew::splits(&job.joins, step, &sizes); // (hot partitions of what this step joins)
             crate::metrics::add(&lake.node.metrics.skew_splits, splits.len() as u64);
@@ -817,10 +853,75 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     out
 }
 
+/// Every step of a streamed job on every member at once (piece 11.4b), each step's takes waiting for the pieces of the
+/// step below, but at its adapt points (piece 11.4c): a step that joins two shuffled sides that may share out a hot
+/// partition (`skew::joins`) starts once the steps below it have answered, so that their sizes say which partitions it
+/// shares out (`skew::splits`), as the stepped run's do. The steps between two adapt points run at once. No step is
+/// tried again here: a failure anywhere fails the run (`spread_once` runs it again one step after another). The last
+/// step's parts, in member order, as the stepped run gives them.
+async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Vec<Spill>> {
+    let n = job.exchanges.len();
+    let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Vec<Spill>) = (HashMap::new(), vec![]);
+    for steps in segments(&job.joins, n) {
+        let splits: HashMap<usize, Vec<crate::skew::Split>> = steps.clone().map(|step| (step, crate::skew::splits(&job.joins, step, &sizes))).collect();
+        crate::metrics::add(&lake.node.metrics.skew_splits, splits.values().map(Vec::len).sum::<usize>() as u64);
+        let runs = steps.flat_map(|step| {
+            let splits = splits[&step].clone();
+            nodes.iter().enumerate().zip(slices).map(move |((i, node), s)| {
+                let mut s = s.clone();
+                let sh = s.shuffle.as_mut().expect("a shuffle");
+                (sh.step, sh.splits) = (step, splits.clone());
+                async move {
+                    let out = match i == mine {
+                        true => timed(format!("step {step}"), node, stage(lake, &s, scope)).await,
+                        false => timed(format!("step {step}"), node, remote(node, &s, &lake.node)).await,
+                    };
+                    out.map(|out| (step, out)).with_context(|| format!("node {i}'s step {step}"))
+                }
+            })
+        });
+        // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
+        for (step, (reply, parts)) in futures::future::try_join_all(runs).await? {
+            let (shape, sent) = reply.split_once('\n').unwrap_or((reply.as_str(), ""));
+            if shape != job.shape {
+                crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
+                refused::<()>(format!("plans differ:\n  here:  {}\n  there: {shape}", job.shape));
+                return Err(Apart.into());
+            }
+            match step == n {
+                true => last.extend(parts),
+                false => sizes.entry(step).or_default().push(serde_json::from_str(sent).unwrap_or_default()),
+            }
+        }
+    }
+    Ok(last)
+}
+
+/// A streamed job's steps `0..=n`, cut at its adapt points (`at_once`): each join's step (past step 0, which has no
+/// step below it) begins a run of steps, which runs at once once the runs before it have answered.
+fn segments(joins: &[crate::skew::Join], n: usize) -> Vec<std::ops::Range<usize>> {
+    let mut points: Vec<usize> = joins.iter().map(|j| j.step).filter(|&s| s > 0 && s <= n).collect();
+    points.sort_unstable();
+    points.dedup();
+    let ends = points.iter().copied().chain([n + 1]);
+    std::iter::once(0).chain(points.iter().copied()).zip(ends).map(|(from, until)| from..until).collect()
+}
+
 /// A step that ran out of disk or memory (SQLSTATE class 53): the query is not shuffled again.
 fn out_of_room(e: &anyhow::Error) -> bool {
     crate::codes::of(e).starts_with("53")
 }
+
+/// Members of one release that planned a streamed shuffle apart (`at_once`): it isn't run again one step after another,
+/// which plans it the same way.
+#[derive(Debug)]
+struct Apart;
+
+impl std::fmt::Display for Apart {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("nodes planned the query differently") }
+}
+
+impl std::error::Error for Apart {}
 
 /// A node that failed its step twice: the shuffle runs again without it.
 #[derive(Debug)]
@@ -844,12 +945,21 @@ struct Job {
     shape: String,
     id: String,
     buckets: Mutex<HashMap<(usize, usize), Vec<Spill>>>, // (exchange, node) -> its rows for that node, by partition (`pieces::Members`)
+    steps: tokio::sync::watch::Sender<Steps>, // which of its exchanges' steps put their pieces here, or failed: what a streamed take waits on
     pieces: Arc<dyn pieces::Pieces>, // where its pieces wait between steps, as its coordinator chose
     subqueries: Vec<Subquery>, // answered as soon as the exchanges they need are done
     joins: Vec<crate::skew::Join>, // shuffled joins that may share out a hot partition
     at: crate::clock::Instant,
     done: std::sync::atomic::AtomicBool, // its last step ran here (others may still fetch)
     node: Arc<NodeState>, // its lake's node: its folder (`spill::dir`), and the counters of what its steps spill, take in and wait for
+}
+
+/// Which of a job's exchange steps have put their pieces on this member (`Pieces::put`), or failed here, and whether
+/// the job was given up on here (`forget`): what a streamed take of a step not yet put waits on (`pieces::kept_when`).
+#[derive(Default)]
+pub(crate) struct Steps {
+    pub(crate) put: HashMap<usize, std::result::Result<(), (&'static str, String)>>, // (an error's SQLSTATE and words: every take waiting gets it)
+    pub(crate) forgotten: bool,
 }
 
 /// A scalar subquery a shuffle answers on the way (`hoist`): its plan, where its answer goes, and
@@ -859,32 +969,68 @@ struct Subquery {
     index: SubqueryIndex,
     results: ScalarSubqueryResults,
     from: usize,
+    answered: tokio::sync::OnceCell<()>, // (a streamed job's steps run at once, and the first of them that may answers it, once)
 }
 
 /// The shuffles a node takes part in, kept on its lake (`lake_state.rs`): each one's job here, by its id, and the ones
 /// given up on in the last ten minutes, which a step still on its way here must not open again (`forget`).
-#[derive(Default)]
-pub struct Shuffles(Mutex<Held>);
+pub struct Shuffles {
+    held: Mutex<Held>,
+    changed: tokio::sync::watch::Sender<u64>, // bumped as a job opens here or is forgotten: what a take waiting for one wakes on (`opened`)
+}
 
 #[derive(Default)]
 struct Held {
     jobs: HashMap<String, Arc<Job>>,
     dropped: HashMap<String, crate::clock::Instant>,
+    opening: HashMap<String, Arc<tokio::sync::Mutex<()>>>, // a streamed job's, held while one of its steps opens it, so its others find it open (`step`)
 }
 
 impl crate::lake_state::LakeState for Shuffles {
     const NAME: &'static str = "spmd";
     const ABOUT: &'static str = "the shuffles its node takes part in, and those given up on in the last ten minutes";
     fn make() -> Self {
-        Shuffles::default()
+        Shuffles { held: Default::default(), changed: tokio::sync::watch::Sender::new(0) }
     }
 }
 
 /// Lake `lake`'s shuffles, held while they are looked at or changed.
 fn held<T>(lake: &Lake, f: impl FnOnce(&mut Held) -> T) -> Result<T> {
     let shuffles = lake.state::<Shuffles>()?;
-    let mut held = shuffles.0.lock().unwrap();
+    let mut held = shuffles.held.lock().unwrap();
     Ok(f(&mut held))
+}
+
+/// A job opened here, or was forgotten: a take waiting for one looks again (`opened`).
+fn changed(lake: &Lake) {
+    if let Ok(shuffles) = lake.state::<Shuffles>() {
+        shuffles.changed.send_modify(|n| *n += 1);
+    }
+}
+
+/// Job `id` here once it has opened, waited for while its steps are still on their way (a streamed job's take can
+/// reach a sender before any step of it has): Err once the job is given up on here (`forget`). Its caller bounds the
+/// wait (`WAITED`).
+async fn opened(lake: &Lake, id: &str) -> Result<Arc<Job>> {
+    let mut changed = lake.state::<Shuffles>()?.changed.subscribe();
+    loop {
+        changed.borrow_and_update();
+        match held(lake, |held| (held.jobs.get(id).cloned(), held.dropped.contains_key(id)))? {
+            (Some(job), _) => return Ok(job),
+            (None, true) => bail!("shuffle abandoned"),
+            (None, false) => changed.changed().await?,
+        }
+    }
+}
+
+/// How long a streamed take waits for its sender's step (`bucket`, `pieces::later`): as long as a job not done is kept
+/// (`Job::stale`), past which nothing it waits for comes.
+pub(crate) const WAITED: Duration = Duration::from_secs(600);
+
+/// The lock a streamed job's steps open it under, one per job: the first of them to reach this node opens it, and the
+/// others, waiting, then find it open (`step`).
+fn opening(lake: &Lake, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
+    held(lake, |held| held.opening.entry(id.to_string()).or_default().clone())
 }
 
 impl Drop for Job {
@@ -901,15 +1047,22 @@ pub fn forget(lake: &Lake, id: &str) {
         // (marked and taken out at once: `Job::open` checks under the same hold)
         held.dropped.retain(|_, at| at.elapsed().as_secs() < 600);
         held.dropped.insert(id.to_string(), crate::clock::Instant::now());
-        held.jobs.remove(id);
+        if let Some(job) = held.jobs.remove(id) {
+            job.steps.send_modify(|s| s.forgotten = true); // (a take waiting for one of its steps ends: `pieces::kept_when`)
+        }
+        held.opening.remove(id);
     });
+    changed(lake);
     crate::spill::clear(id, &lake.node);
 }
 
 /// Forget lake `lake`'s finished shuffles (and delete what they spilled). Runs every half minute on every node, so a
 /// node that took part in a shuffle frees its scratch without being asked.
 pub fn gc(lake: &Lake) {
-    let _ = held(lake, |held| held.jobs.retain(|_, j| !j.stale()));
+    let _ = held(lake, |held| {
+        held.jobs.retain(|_, j| !j.stale());
+        held.opening.retain(|_, lock| Arc::strong_count(lock) > 1); // (an open that was dropped midway left its lock)
+    });
 }
 
 impl Job {
@@ -925,7 +1078,7 @@ impl Job {
             if spread(&plan, &mut exchanges) != Some(Spread::Whole) {
                 return Ok(refused("a subquery that can't be answered alike on every node"));
             }
-            subqueries.push(Subquery { plan, index, results, from: exchanges.len() });
+            subqueries.push(Subquery { plan, index, results, from: exchanges.len(), answered: Default::default() });
         }
         let mut cut = None;
         let mut p = plan.clone();
@@ -958,10 +1111,11 @@ impl Job {
             if let Some(open) = held.jobs.get(&id) {
                 return Ok(Some(open.clone()));
             }
-            let job = Arc::new(Job { id: id.clone(), ctx, plan, exchanges, cut, shape, buckets: Default::default(), pieces: pieces::of(lake, in_store), subqueries, joins, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let job = Arc::new(Job { id: id.clone(), ctx, plan, exchanges, cut, shape, buckets: Default::default(), steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
             held.jobs.insert(id, job.clone());
             Ok(Some(job))
-        })?
+        })
+        .inspect(|_| changed(lake))?
     }
 
     /// Does running it across `n` nodes pay (`guard.rs`), for a query reading `read` bytes? What
@@ -1355,21 +1509,58 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
         ensure!(!held.dropped.contains_key(&sh.id), "shuffle abandoned");
         Ok(held.jobs.get(&sh.id).cloned())
     })??;
-    let job = match (open, sh.step) {
-        (Some(job), _) => job,
+    let opens = async || match crate::env::is_set("PONDRA_DEBUG_OPEN_TWICE") {
         // (a test's race: two opens at once, as a retry beside a first try still planning makes them; the second's
         // answer, or its error, is not used)
-        (None, 0) if crate::env::is_set("PONDRA_DEBUG_OPEN_TWICE") => {
+        true => {
             let (first, _second) = futures::join!(Job::open(lake, s, scope), Job::open(lake, s, scope));
-            first?.context("can't shuffle this plan here")?
+            first?.context("can't shuffle this plan here")
         }
-        (None, 0) => Job::open(lake, s, scope).await?.context("can't shuffle this plan here")?,
+        false => Job::open(lake, s, scope).await?.context("can't shuffle this plan here"),
+    };
+    let job = match (open, sh.step) {
+        (Some(job), _) => job,
+        // A streamed job's steps come at once, and any of them may be the first here: it opens the job, under the job's
+        // own lock, and the others, waiting for it, find it open (or abandoned: `Job::open` checks under the same hold).
+        (None, _) if sh.streamed => {
+            let lock = opening(lake, &sh.id)?;
+            let _one = lock.lock().await;
+            let open = held(lake, |held| {
+                ensure!(!held.dropped.contains_key(&sh.id), "shuffle abandoned");
+                Ok(held.jobs.get(&sh.id).cloned())
+            })??;
+            let job = match open {
+                Some(job) => Ok(job),
+                None => opens().await,
+            };
+            held(lake, |held| held.opening.remove(&sh.id))?;
+            job?
+        }
+        (None, 0) => opens().await?,
         (None, _) => bail!("shuffle expired"),
     };
-    // The subqueries whose exchanges are done are answered first, here as on every node.
-    for q in job.subqueries.iter().filter(|q| sh.step >= q.from && q.results.get(q.index).is_none()) {
-        let plan = received(&job, sh, &q.plan).await?;
-        q.results.set(q.index, scalar(plan, job.ctx.task_ctx()).await?)?;
+    let out = exchange_step(&job, sh).await;
+    if let (Err(e), true) = (&out, sh.step < job.exchanges.len()) {
+        // (a take of this step's pieces waiting for them ends with its error: `pieces::kept_when`; pieces a try put
+        // stay put, since a step is the same work every time)
+        let failed = Err((crate::codes::of(e), format!("{e:#}")));
+        job.steps.send_modify(|s| _ = s.put.entry(sh.step).or_insert(failed));
+    }
+    out
+}
+
+/// What `step` runs once its job is open here: the subqueries its exchanges allow, then its stage.
+async fn exchange_step(job: &Arc<Job>, sh: &Shuffle) -> Result<(String, Vec<Spill>)> {
+    // The subqueries whose exchanges are done are answered first, here as on every node: each once, by the first step
+    // that may (a streamed job's run at once), the others waiting for its answer.
+    for q in job.subqueries.iter().filter(|q| sh.step >= q.from) {
+        q.answered.get_or_try_init(|| async {
+            if q.results.get(q.index).is_none() {
+                let plan = received(job, sh, &q.plan).await?;
+                q.results.set(q.index, scalar(plan, job.ctx.task_ctx()).await?)?;
+            }
+            anyhow::Ok(())
+        }).await?;
     }
     let last = sh.step == job.exchanges.len();
     let top = match last {
@@ -1379,7 +1570,7 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
             false => job.exchanges[sh.step].plan.children()[0].clone(),
         },
     };
-    let top = received(&job, sh, &top).await?;
+    let top = received(job, sh, &top).await?;
     // A second try's pieces take names of their own: a first try still finishing on this node must not
     // write over them (the step's number with an `r` after it).
     let tag = format!("{}{}", sh.step, if sh.again { "r" } else { "" });
@@ -1406,7 +1597,9 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
     };
     let sent: Vec<Vec<u64>> = made.iter().map(|to| to.iter().map(|s| s.bytes()).collect()).collect();
     fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
-    job.pieces.put(&job, sh, made).await?;
+    job.pieces.put(job, sh, made).await?;
+    job.steps.send_modify(|s| _ = s.put.insert(sh.step, Ok(()))); // (a streamed take waiting for them sends them now: `pieces::kept_when`)
+    maybe_crash("after_shuffle_put", &job.node); // (a member gone mid-job, its first pieces kept: the sim's kill test)
     fails_once(sh, "PONDRA_DEBUG_FAIL_STEP_AFTER")?;
     Ok((format!("{}\n{}", job.shape, serde_json::to_string(&sent)?), vec![]))
 }
@@ -1523,10 +1716,24 @@ fn collect_inputs(p: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange], out: &mut 
 }
 
 /// `GET /cluster/shuffle`: the buckets this node keeps for another, one per partition, sent a
-/// piece at a time (as `reply` sends a stage's).
-pub fn bucket(lake: &Lake, id: &str, exchange: usize, to: usize, part: Option<usize>) -> Result<Vec<Spill>> {
-    let job = held(lake, |held| held.jobs.get(id).cloned())?.context("shuffle expired")?;
-    Ok(pieces::one(pieces::kept(&job, exchange, to)?, part)) // (what `pieces::Members` keeps)
+/// piece at a time (as `reply` sends a stage's). A streamed job's take (`wait`) can come before the step that makes
+/// them has put them here, or before any step of the job has reached this node: it waits for them (`WAITED` at most),
+/// and ends with an error if the step fails here or the job is given up on (`forget`).
+pub async fn bucket(lake: &Lake, id: &str, exchange: usize, to: usize, part: Option<usize>, wait: bool) -> Result<Vec<Spill>> {
+    let kept = match wait {
+        true => {
+            let waited = async {
+                let job = opened(lake, id).await?;
+                pieces::kept_when(&job, exchange, to).await
+            };
+            tokio::time::timeout(WAITED, waited).await.map_err(|_| anyhow::anyhow!("shuffle {id}: step {exchange} didn't put its pieces here in {} s", WAITED.as_secs()))??
+        }
+        false => {
+            let job = held(lake, |held| held.jobs.get(id).cloned())?.context("shuffle expired")?;
+            pieces::kept(&job, exchange, to)?
+        }
+    };
+    Ok(pieces::one(kept, part)) // (what `pieces::Members` keeps)
 }
 
 /// What an exchange brought this node, standing where the exchange was: one partition for each
@@ -1722,6 +1929,15 @@ mod tests {
 
     /// A stage hands its rows on ungrouped only past DataFusion's 80% as many groups, a query on one node past 30%, and a
     /// share the user set stays theirs (11-03 audit M4).
+    #[test]
+    fn a_streamed_job_runs_its_steps_at_once_but_from_each_join_that_may_share_out() {
+        let join = |step| crate::skew::Join { sides: [0, 1], split: vec![0, 1], step };
+        assert_eq!(segments(&[], 2), vec![0..3], "no join: every step at once");
+        assert_eq!(segments(&[join(2)], 3), vec![0..2, 2..4], "a join in step 2 waits for steps 0 and 1, which run at once");
+        assert_eq!(segments(&[join(3), join(1), join(3)], 4), vec![0..1, 1..3, 3..5], "two joins in step 3 cut once; in order");
+        assert_eq!(segments(&[join(0)], 1), vec![0..2], "a join in step 0 has nothing below it to wait for");
+    }
+
     #[test]
     fn a_stage_groups_its_rows_before_it_hands_them_on() {
         let share = |t: &datafusion::execution::TaskContext| t.session_config().options().execution.skip_partial_aggregation_probe_ratio_threshold;
