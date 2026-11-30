@@ -297,12 +297,16 @@ const AUTHORIZATION_IS_SIGN_INS: &str = "a session is its sign-in's: sign in as 
 
 pub use crate::rules::txn::SERIALIZABLE; // (one definition: rules::txn)
 
-/// Why a session may not set `n` (as it named it) to `value`, with the SQLSTATE: a node's own setting, by its name or
+/// Why a session may not set `n` (as it named it) to `value`, with the SQLSTATE: a name a setting had (42704, naming the one
+/// it has now: kept as given, as a name no entry has is, its value would be set and read by nothing); a node's own setting, by its name or
 /// another engine's (`memory_limit`), whatever the value (55P02, saying how a node is given it); a value that isn't of the
 /// setting's kind (22023); one Pondra does another way (`Setting::only`). `DEFAULT` is always kept. `DateStyle` takes any
 /// order of days and months, but only ISO's output. None: kept.
 fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     let n = n.to_lowercase();
+    if let Some(why) = crate::settings::renamed(&n) {
+        return Some(("42704", why)); // (undefined_object, as Postgres refuses a name it has no parameter of)
+    }
     let s = crate::settings::named(&n).filter(|s| matches!(s.who, Who::Node | Who::Session));
     if let Some(s) = s.filter(|s| !s.session) {
         return Some(("55P02", format!("{n} is the node's, not a session's: {}", s.how()))); // (cant_change_runtime_param)
@@ -641,11 +645,13 @@ mod tests {
     #[test]
     fn a_set_is_checked_against_its_settings_entry() {
         let code = refused;
-        for (n, how) in [("memory_limit", "--memory-gb (PONDRA_MEMORY_GB)"), ("MAX_MEMORY", "--memory-gb"), ("temp_directory", "PONDRA_SPILL_DIR"), ("cache_mb", "PONDRA_CACHE_MB")] {
+        for (n, how) in [("memory_limit", "--memory-gb (PONDRA_MEMORY_GB)"), ("MAX_MEMORY", "--memory-gb"), ("temp_directory", "PONDRA_SPILL_DIR"), ("memory_cache_mb", "PONDRA_MEMORY_CACHE_MB")] {
             let (c, why) = code(n, "1GB").unwrap_or_else(|| panic!("{n} is the node's"));
             assert!(c == "55P02" && why.contains("is the node's, not a session's: start the node with") && why.contains(how), "{why}");
             assert_eq!(code(n, "default").map(|c| c.0), Some("55P02"), "whatever the value");
         }
+        let (c, why) = code("Cache_MB", "512").expect("a name a setting had");
+        assert!(c == "42704" && why == "cache_mb is now memory_cache_mb: a setting's old name is refused, not read", "{why}");
         for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
             let (c, why) = code(n, v).unwrap_or_else(|| panic!("{n} = {v} is refused"));
             assert!(c == "22023" && why.starts_with(&format!("invalid value for parameter \"{n}\": \"{v}\": it takes")) && why.contains(what), "{why}");

@@ -461,6 +461,7 @@ fn mistyped(word: &str, c: &str) -> bool {
 }
 
 async fn run() -> anyhow::Result<()> {
+    crate::env::refuse_renamed()?; // (a setting's old name in the environment: said before anything reads one)
     let matches = command().get_matches();
     let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command()).exit());
     let Some(cmd) = cli.cmd else {
