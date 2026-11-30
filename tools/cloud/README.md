@@ -49,7 +49,8 @@ it, and `gcp.sh … --dry-run` prints every command instead of running it.
 - A Linux or macOS shell with `gcloud`, `ssh` and this repository: Google Cloud Shell has all
   three (WSL on Windows works too).
 - The Linux binary: a release's (`curl -fsSL https://github.com/alimardon123/pondra/releases/latest/download/pondra-linux-x64.tar.gz | tar xz`,
-  then `export PONDRA_BIN=$PWD/pondra`), or `cargo build --profile dist` on Linux (`target/dist/pondra`).
+  then `export PONDRA_BIN=$PWD/pondra`), a pull request's CI build (its `pr-linux-x64` artifact: the VMs are
+  Ubuntu 24.04, whose glibc it needs), or `cargo build --profile dist` on Linux (`target/dist/pondra`).
 
 **The commands, in order**
 

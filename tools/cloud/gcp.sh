@@ -130,7 +130,9 @@ EOF
   # A VM that nobody deletes costs money: it deletes itself after --max-hours (0: never).
   life=; [ "$max_hours" != 0 ] && life="--max-run-duration=${max_hours}h --instance-termination-action=DELETE"
   # shellcheck disable=SC2086  # ($ssd and $life are flags, or nothing)
-  common="--zone $zone --image-family debian-12 --image-project debian-cloud
+  # Ubuntu 24.04 (glibc 2.39): runs a pull request's CI build (built on ubuntu-24.04) as well as a release's
+  # (glibc 2.17); Debian 12's glibc 2.36 runs only the second.
+  common="--zone $zone --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud
     --boot-disk-type pd-balanced --scopes storage-rw --tags $name --labels pondra-bench=$name $life
     ${vm_account:+--service-account $vm_account}
     --metadata enable-oslogin=FALSE --metadata-from-file startup-script=$tmp/startup.sh,ssh-keys=$tmp/ssh-keys"
