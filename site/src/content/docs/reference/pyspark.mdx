@@ -439,6 +439,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.lcase(col)`, `F.ucase(col)`, `F.startswith(col, text)`, `F.endswith(col, text)` | as `lower`, `upper`, and the text at the start or end. Binary raises in the node |
 | `F.locate(substr, col, pos)`, `F.regexp_substr(col, pattern)` | the place of the text from `pos` on (0 when not there); the first match, whole, or NULL. `F.rlike` and `F.regexp` are a regular expression test |
 | `F.try_mod(a, b)` | the remainder, NULL where `b` is 0. `F.isnotnull(col)`, `F.equal_null(a, b)` (`<=>`), `F.nullifzero(col)` take the NULLs as PySpark does |
+| `F.try_add(a, b)`, `F.try_subtract(a, b)`, `F.try_multiply(a, b)`, `F.try_divide(a, b)` | Spark's arithmetic, NULL where it overflows (and where `b` is 0 for `try_divide`, a DOUBLE for numbers); a date and days, a date and an interval. `F.try_avg(col)` is the average, a DOUBLE of numbers and a DECIMAL with 4 more places of a DECIMAL, NULL where it overflows |
 
 ```python
 o = spark.table("orders")

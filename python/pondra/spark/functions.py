@@ -841,6 +841,39 @@ def try_element_at(col, extraction):
     return Column(f"spark_try_element_at({x.sql}, {e.sql})", f"try_element_at({x._name}, {e._name})")
 
 
+def _try_arith(name, left, right):
+    """`try_add` and the other arithmetic of two values, as the node's `spark_<name>`. A string there is a column's name."""
+    cs = [_arg(left), _arg(right)]
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
+def try_add(left, right):
+    """Spark's `left + right`, NULL where it overflows (or a date and days, a date and an interval). `try_add('birth', 'age')`."""
+    return _try_arith("try_add", left, right)
+
+
+def try_subtract(left, right):
+    """Spark's `left - right`, NULL where it overflows (or a date less days, a date less an interval)."""
+    return _try_arith("try_subtract", left, right)
+
+
+def try_multiply(left, right):
+    """Spark's `left * right`, NULL where it overflows (or an interval times a number)."""
+    return _try_arith("try_multiply", left, right)
+
+
+def try_divide(left, right):
+    """Spark's `left / right` (a DOUBLE for numbers), NULL where `right` is 0."""
+    return _try_arith("try_divide", left, right)
+
+
+def try_avg(col):
+    """The average of a column's values: a DOUBLE of numbers, and of a DECIMAL(p, s) a DECIMAL(p + 4, s + 4), NULL where it
+    overflows (the node's `spark_try_avg`)."""
+    c = _col(col)
+    return Column(f"spark_try_avg({c.sql})", f"try_avg({c._name})")
+
+
 def current_catalog():
     raise NotImplementedError("current_catalog(): the lake has no catalog named as Spark's spark_catalog; current_database() is the lake's schema")
 

@@ -25786,6 +25786,28 @@ def sparksql():
         and mk["names"] == ["mask(data, X, x, n, NULL)", "mask(data, Y, x, n, NULL)", "to_binary(hx)", "try_to_binary(u, utf-8)"] \
         and mk["string_agg_distinct"] == ["a", "b"] and mk["string_agg_distinct name"] == ["string_agg(DISTINCT strings, , )"] \
         and "mask" in mk["Pondra's SQL"]
+    # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
+    # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
+    # none of the plain names)
+    tries = spark.createDataFrame([(1982, 15, 6000, 0), (1990, 2, 1990, 2)], "birth int, age int, a int, b int")
+    dated_days = spark.createDataFrame([("2015-09-30",)], "d date")
+    got["try arithmetic"] = tried(lambda: {
+        "F": [list(r) for r in tries.select(F.try_add("birth", "age"), F.try_subtract("birth", "age"), F.try_multiply("a", "age"),
+                                             F.try_divide("a", "b"), F.try_divide("a", F.lit(0))).collect()],
+        "avg": tries.select(F.try_avg("age")).collect()[0][0],
+        "date": [str(r[0]) for r in dated_days.select(F.try_add("d", F.lit(1))).collect()],
+        "overflow": [list(r) for r in spark.range(1).select(F.try_add(F.lit(9223372036854775807), F.lit(9223372036854775807)),
+                                                            F.try_multiply(F.lit(9223372036854775807), F.lit(9223372036854775807))).collect()],
+        "spark.sql": [list(r) for r in spark.sql("SELECT try_add(birth, age) AS s, try_divide(a, b) AS d "
+                                                 "FROM VALUES (1982, 15, 6000, 0) AS t(birth, age, a, b)").collect()],
+        "names": tries.select(F.try_add("birth", "age"), F.try_divide("a", "b")).columns,
+        "Pondra's SQL": _raises_text(lambda: q("SELECT try_add(1, 2) AS s")),
+    })
+    tr = got["try arithmetic"]
+    checks["Spark's try_add, try_subtract, try_multiply, try_divide and try_avg, as F and spark.sql read them, are Spark's (the docstring examples, NULL where they overflow or divide by 0); Pondra's SQL has none of the plain names"] = \
+        isinstance(tr, dict) and tr["F"] == [[1997, 1967, 90000, None, None], [1992, 1988, 3980, 995.0, None]] and tr["avg"] == 8.5 \
+        and tr["date"] == ["2015-10-01"] and tr["overflow"] == [[None, None]] and tr["spark.sql"] == [[1997, None]] \
+        and tr["names"] == ["try_add(birth, age)", "try_divide(a, b)"] and "try_add" in tr["Pondra's SQL"]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

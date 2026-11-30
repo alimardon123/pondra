@@ -46,7 +46,9 @@ and Spark's is the name with `spark_` in front: `spark_abs`, `spark_array_contai
 `spark_round`, `spark_substring` and `spark_trunc`. Spark's functions of a date's fields are there the same way, so
 Pondra's SQL keeps their names free: `spark_year`, `spark_quarter`, `spark_month`, `spark_day`, `spark_dayofmonth`,
 `spark_dayofyear`, `spark_weekofyear` (ISO's week), `spark_dayofweek` (Sunday is 1) and `spark_dayname` (`Wed`), of a
-date, a timestamp or text of one. A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
+date, a timestamp or text of one. Spark's `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_avg` are there too, as
+`spark_try_add`, `spark_try_subtract`, `spark_try_multiply`, `spark_try_divide` and `spark_try_avg`, so Pondra's SQL has none of
+the plain names. A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 
 ```sql
