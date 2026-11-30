@@ -19,7 +19,7 @@ import re
 import sys
 
 from .. import client as _client
-from ..frame import Frame, _literal, _quote, _cast_sql, sql_expr, trailing_order
+from ..frame import Frame, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
 from . import errors, types
 
 _ids = itertools.count(1)
@@ -1728,9 +1728,19 @@ class _Writer:
 
     def insertInto(self, name, overwrite=False):
         f = self.df._f
-        if overwrite:
-            self.df.spark.con._run(f"DELETE FROM {name}")
-        return f.write_table(name, "append")
+        if not overwrite:
+            return f.write_table(name, "append")
+        # (the table kept, its rows replaced in one commit, as PySpark's overwrite is: an insert that fails leaves the rows as
+        # they were, and no reader sees the table empty)
+        t, con = _table_name(name), self.df.spark.con
+        try:
+            return con._run(f"BEGIN; DELETE FROM {t}; INSERT INTO {t} {f.sql}; COMMIT", f._params, f._sent)
+        except Exception:
+            try:
+                con._run("ROLLBACK")  # (a session's transaction ends with the failure, not left open and aborted)
+            except Exception:
+                pass
+            raise
 
     def save(self, path=None, format=None, mode=None, partitionBy=None, **options):
         if format:
