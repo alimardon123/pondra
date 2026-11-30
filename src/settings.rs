@@ -319,6 +319,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_DEBUG_OPEN_TWICE", Switch, No),
     node("PONDRA_DEBUG_PG", Switch, No),
     node("PONDRA_DEBUG_SPREAD", Switch, No),
+    node("PONDRA_DEBUG_STEPPED", Switch, No),
     node("PONDRA_DEFAULT_FILE_FORMAT", Text, Is("parquet")).flag("default-table-format", "The file format a new table's files are \
         written in when its CREATE TABLE names none (also PONDRA_DEFAULT_FILE_FORMAT; default: parquet). A session's \
         `SET default_file_format` comes first.").shows("parquet").session(),
