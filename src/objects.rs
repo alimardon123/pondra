@@ -1271,9 +1271,7 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
         // (of a table granted in part, only the facts of the columns granted, as MCP and Flight list it: no fact names a
         // column it may not read; a partition's expression is shown only to one that reads every column)
         let (key, reads) = (o.key(), |c: &str| o.reads(c));
-        let keyed = key.len() == m.key.len();
-        let ttl = m.ttl.as_ref().filter(|(c, _)| reads(c));
-        let merge: BTreeMap<&String, &String> = m.merge.iter().filter(|(c, _)| keyed && reads(c)).collect();
+        let (ttl, merge) = (m.ttl.as_ref().filter(|(c, _)| reads(c)), o.merge()); // (merge rules: of a key read whole, `Listed::keyed`)
         all.push(serde_json::json!({"catalog": catalog, "schema": schema, "name": name, "kind": o.kind, "rows": rows, "bytes": bytes,
             "files": files, "key": key, "partition": m.partition.as_ref().filter(|_| o.shown.is_none()),
             "cluster": m.cluster.iter().filter(|c| reads(c)).collect::<Vec<_>>(), "publish": m.publish,

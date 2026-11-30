@@ -20,6 +20,7 @@
 //!   `pondra run` sends, a procedure's body (`split`, `prepare`, then `one` each in turn).
 use crate::auth::Role;
 use crate::rights::Scope;
+use crate::codes::Places;
 use crate::ddl::Ddl;
 use crate::app::App;
 use crate::answer::Answer;
@@ -468,6 +469,13 @@ pub async fn listed(lake: &Lake) -> Result<Arc<HashMap<String, Routine>>> {
 /// request's own `views` (a client's frames, by name) by theirs. Text that needs none of it is
 /// left as it is (and so is text sqlparser can't read).
 pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<String> {
+    Ok(prepare_sent(lake, sql, params, views, scope).await?.0)
+}
+
+/// `prepare`'s text, and where a place in its plan stands in `sql` (E1, `codes::Places`): nothing bound, the path and
+/// the front as they leave it (`path::door_placed`, `front::Expanded::sent`), and no `current_*` written in.
+pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, Places)> {
+    let sql = input;
     let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
     let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
     let sql = match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
@@ -477,9 +485,13 @@ pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, vi
             out => out?,
         },
     };
-    let sql = crate::path::door(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
+    let bound = Places::of(&sql, input);
+    let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
+    let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
     // (a macro's body brings its `current_*` in as its caller's session has them: `door` kept them in its body)
-    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::of(lake, scope), &sql, views).await?))
+    let text = crate::path::currents(lake, &front.text);
+    let sent = bound.and(door).and(front.sent).and(Places::of(&text, &front.text));
+    Ok((text, sent))
 }
 
 /// Is `sql` a `CREATE` of a task, procedure, function or macro? Its `$name`s are its own
@@ -627,11 +639,11 @@ pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { O
 
 /// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
 pub(crate) async fn expand_front(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
-    let sql = crate::path::door(lake, input, &std::collections::HashSet::new()).await?;
+    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new()).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
     let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
     let tree = front.tree.filter(|_| text == front.text);
-    let sent = front.sent && sql == input && text == front.text; // (and neither the path nor a `current_*` changed it)
+    let sent = door.and(front.sent).and(Places::of(&text, &front.text)); // (the path's places, then the front's, and no `current_*` written in)
     Ok(crate::front::Expanded { text, tree, sent })
 }
 
@@ -1413,6 +1425,47 @@ mod tests {
     use super::*;
     use crate::expander::named_apart;
     use crate::text::args;
+
+    /// A session's search path is written in by the door (`path::door`), and the door keeps its print's parse, so the
+    /// front and the engine read that tree and nothing parses the placed text again (11-30 audit M6): a query, a write,
+    /// `t AT (VERSION => 1)` (read by the door after its text pass) and a `current_schema()` (`path::currents`).
+    #[tokio::test]
+    async fn the_doors_placed_text_is_parsed_once() -> Result<()> {
+        let lake = Lake::open(&format!("memory://placed-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let scope = crate::auth::Principal::node().scope;
+        let session = format!("placed-{}", uuid::Uuid::new_v4().simple());
+        crate::temp::SESSION
+            .scope(crate::temp::named(&lake, Some(session.clone())), async {
+                crate::temp::with(&session, true, |x| Ok(x.settings.insert("search_path".into(), "crm".into())))?;
+                // (and the places its tree keeps are the text's as sent where it placed names on the text's own parse, E1)
+                for (sql, want, places) in [
+                    ("SELECT a FROM t", "SELECT a FROM crm.t", Places::Tree),
+                    ("INSERT INTO t VALUES (1)", "INSERT INTO crm.t VALUES (1)", Places::Tree),
+                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Lost),
+                    ("SELECT 1 AS a", "SELECT 1 AS a", Places::Sent),
+                ] {
+                    crate::context::scope(async {
+                        let (placed, said) = crate::path::door_placed(&lake, sql, &Default::default()).await?;
+                        assert_eq!((placed.as_str(), said), (want, places), "{sql}");
+                        assert!(placed == sql || crate::context::already(&placed).is_some(), "the door's print is kept as its parse: {sql}");
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
+                    // (the front reads the door's tree; `t AT (…)` comes out as its table's spec, `"at:…"`, which names it too)
+                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?;
+                    assert!(front.text.contains("crm.t") || front.text.contains("\"at:") || places == Places::Sent, "{sql}: {}", front.text);
+                    assert_eq!(front.sent, places, "{sql}: the door's places, then the front's");
+                }
+                crate::context::scope(async {
+                    let current = crate::path::currents(&lake, "SELECT current_schema() AS s");
+                    assert_eq!(current, "SELECT 'crm' AS s");
+                    assert!(crate::context::already(&current).is_some(), "currents keeps its print's parse too");
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+            })
+            .await
+    }
 
     /// A statement only the fallback dialect reads (a list comprehension) comes out of the front as its tree's text, which
     /// GenericDialect reads, even when nothing else of the front had work in it: nothing after the front reads the fallback's

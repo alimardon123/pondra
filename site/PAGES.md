@@ -122,6 +122,7 @@ Pages marked *(planned)* aren't written yet.
 | `javascript.mdx` | the JavaScript client | `js/index.js` |
 | `names.mdx` | the one vocabulary: `read_*`, `write_*` and their fallbacks everywhere | `docs/dataframe-api.md` |
 | `cli.mdx` | every `pondra` command and flag | `src/main.rs`, `src/project.rs`, `src/service.rs` |
+| `agent-guide.mdx` | **What an agent reads**: the guide served as `llms.txt` and the Agent Skill (`site/public/`); its tables of tools, statements, refusals and functions written by `docs_check.py --write-tables` | `src/mcp.rs` (`tools/list`), `pondra.statements`, `pondra.functions` |
 | `http.mdx` | every HTTP route: method, path, parameters, body, answer | `src/server.rs` (`router`) |
 | `postgres.mdx` | the Postgres port: connecting, types, `COPY`, parameters, drivers | `src/pg.rs` |
 | `flight.mdx` | Arrow Flight and Flight SQL | `src/flight.rs` |

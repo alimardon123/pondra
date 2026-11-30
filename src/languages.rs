@@ -2,7 +2,7 @@
 //! the planner, the rights and the tree passes see one language, and a language picks only the parser. Pondra's SQL is the
 //! core's (`pondra`, `engine::ENGINE`); Spark SQL is the `spark` extension's (`sparksql.rs`). A session picks one with
 //! `SET language = 'spark'` (`set.rs`); a query in another is that language's table function in a FROM (`spark_sql('…')`,
-//! `inline`), found here by its name.
+//! `inline`), and an expression in another its expression function (`spark_expr('a / 2')`), found here by their names.
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, SetExpr, Statement, TableFactor, VisitorMut};
 use std::ops::ControlFlow;
@@ -17,6 +17,10 @@ pub struct Language {
     pub parse: fn(&str) -> Result<Vec<Statement>>,
     /// The table function whose argument is a query in it, in lower case (`spark_sql`): None, it has none.
     pub inline: Option<&'static str>,
+    /// The function whose argument is an expression in it, in lower case (`spark_expr`): None, it has none. A host that
+    /// builds its queries in Pondra's SQL (pondra.spark) puts a user's expression text in this, so the language's own front
+    /// reads it, not a copy of its rules.
+    pub expr: Option<&'static str>,
     /// What it is, in a few words, for the languages listed where one is asked for by a name none has.
     pub about: &'static str,
 }
@@ -33,14 +37,14 @@ impl crate::registry::Section for Languages {
     fn check(&self, r: &crate::registry::Registry) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
         for l in &self.0 {
-            for n in std::iter::once(l.name).chain(l.names.iter().copied()).chain(l.inline) {
+            for n in std::iter::once(l.name).chain(l.names.iter().copied()).chain(l.inline).chain(l.expr) {
                 if n != n.to_ascii_lowercase() || !seen.insert(n) {
                     return Err(format!("{n}: a language's name or table function is lower case and no other language's"));
                 }
             }
-            if let Some(f) = l.inline {
+            for (f, kind) in l.inline.iter().map(|f| (f, "table function")).chain(l.expr.iter().map(|f| (f, "expression function"))) {
                 if !r.find::<crate::passes::Passes>().is_some_and(|p| p.marked(f)) {
-                    return Err(format!("{}'s table function {f} has no look that it triggers", l.name));
+                    return Err(format!("{}'s {kind} {f} has no look that it triggers", l.name));
                 }
             }
         }
@@ -73,6 +77,10 @@ impl Languages {
     fn of_function(&self, f: &str) -> Option<&'static Language> {
         self.0.iter().copied().find(|l| l.inline == Some(f))
     }
+
+    fn of_expr(&self, f: &str) -> Option<&'static Language> {
+        self.0.iter().copied().find(|l| l.expr == Some(f))
+    }
 }
 
 /// The section of this build's registry.
@@ -95,11 +103,11 @@ pub fn inline(sql: &str) -> Result<String> {
     })
 }
 
-/// Whether `sql` may call a language's table function (`spark_sql`): its name is in it.
-pub fn calls(sql: &str) -> bool { get().0.iter().filter_map(|l| l.inline).any(|f| crate::text::contains_ci(sql, f)) }
+/// Whether `sql` may call a language's table function (`spark_sql`) or expression function (`spark_expr`): its name is in it.
+pub fn calls(sql: &str) -> bool { get().0.iter().flat_map(|l| l.inline.into_iter().chain(l.expr)).any(|f| crate::text::contains_ci(sql, f)) }
 
-/// Each language's table function in a FROM of `stmts` replaced by its query, as `inline` does to a text: whether there
-/// was one. The front's tree pass (`sparksql::tree_pass`) runs it on the statement's tree.
+/// Each language's table function in a FROM of `stmts` replaced by its query, and each of its expression functions by its
+/// expression, as `inline` does to a text: whether there was one. The front's tree pass (`sparksql::tree_pass`) runs it on the statement's tree.
 pub fn inline_tree(stmts: &mut [Statement]) -> Result<bool> {
     let mut found = Found { languages: get(), any: false };
     for s in stmts.iter_mut() {
@@ -115,20 +123,42 @@ struct Found {
     any: bool,
 }
 
+/// The one string a language's function is given (`spark_sql('…')`, `spark_expr('…')`): None, anything else.
+fn the_text(args: &[FunctionArg]) -> Option<&String> {
+    match args {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] => match &v.value {
+            ast::Value::SingleQuotedString(s) | ast::Value::DollarQuotedString(ast::DollarQuotedString { value: s, .. }) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An expression in language `l` (the argument of its expression function `f`), as Pondra's: read as the one item of a
+/// `SELECT` and turned as the language turns a query's, an alias dropped (its caller names the column). Anything more than
+/// one expression (a FROM, a second item) is refused, so the text can't reach past the expression it stands for.
+fn expression(l: &Language, f: &str, text: &str) -> Result<Expr> {
+    let one = || anyhow::anyhow!("{f} takes one expression: {f}('a / 2')");
+    let mut stmts = (l.parse)(&format!("SELECT {text}"))?;
+    let (1, Statement::Query(q)) = (stmts.len(), stmts.remove(0)) else { return Err(one()) };
+    let SetExpr::Select(s) = q.body.as_ref() else { return Err(one()) };
+    let [item] = &s.projection[..] else { return Err(one()) };
+    if q.to_string() != format!("SELECT {item}") {
+        return Err(one());
+    }
+    match item {
+        ast::SelectItem::UnnamedExpr(x) | ast::SelectItem::ExprWithAlias { expr: x, .. } => Ok(x.clone()),
+        _ => Err(one()),
+    }
+}
+
 impl Found {
     /// The query of a language's table function in a FROM, as Pondra's (None: another table).
     fn query(&self, t: &TableFactor) -> Option<Result<ast::Query>> {
         let TableFactor::Table { name, args: Some(args), .. } = t else { return None };
         let f = crate::text::object(name);
         let l = self.languages.of_function(&f)?;
-        let text = match &args.args[..] {
-            [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] => match &v.value {
-                ast::Value::SingleQuotedString(s) | ast::Value::DollarQuotedString(ast::DollarQuotedString { value: s, .. }) => Some(s),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(text) = text else { return Some(Err(anyhow::anyhow!("{f} takes the query as a string: {f}('SELECT …')"))) };
+        let Some(text) = the_text(&args.args) else { return Some(Err(anyhow::anyhow!("{f} takes the query as a string: {f}('SELECT …')"))) };
         Some((l.parse)(text).and_then(|mut stmts| {
             anyhow::ensure!(stmts.len() == 1, "{f} takes one query, not {}", stmts.len());
             match stmts.remove(0) {
@@ -161,6 +191,27 @@ impl VisitorMut for Found {
         }
     }
 
+    /// A language's expression function (`spark_expr('a / 2')`) replaced by its expression as that language reads it, in
+    /// parentheses: the statement around it is Pondra's.
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        let Expr::Function(call) = e else { return ControlFlow::Continue(()) };
+        let f = crate::text::object(&call.name);
+        let Some(l) = self.languages.of_expr(&f) else { return ControlFlow::Continue(()) };
+        let text = match &call.args {
+            ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() && call.over.is_none() && call.filter.is_none() => the_text(&list.args),
+            _ => None,
+        };
+        let Some(text) = text else { return ControlFlow::Break(anyhow::anyhow!("{f} takes the expression as a string: {f}('a / 2')")) };
+        match expression(l, &f, text) {
+            Ok(x) => {
+                *e = Expr::Nested(Box::new(x));
+                self.any = true;
+                ControlFlow::Continue(())
+            }
+            Err(err) => ControlFlow::Break(err),
+        }
+    }
+
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
         match self.query(t) {
             Some(Ok(q)) => {
@@ -185,10 +236,10 @@ mod tests {
 
     #[test]
     fn a_name_is_one_languages() {
-        static A: Language = Language { name: "a", names: &["b"], parse: none, inline: None, about: "A" };
-        static B: Language = Language { name: "b", names: &[], parse: none, inline: None, about: "B" };
-        static UPPER: Language = Language { name: "c", names: &["Dee"], parse: none, inline: None, about: "C" };
-        static UNMARKED: Language = Language { name: "e", names: &[], parse: none, inline: Some("e_sql"), about: "E" };
+        static A: Language = Language { name: "a", names: &["b"], parse: none, inline: None, expr: None, about: "A" };
+        static B: Language = Language { name: "b", names: &[], parse: none, inline: None, expr: None, about: "B" };
+        static UPPER: Language = Language { name: "c", names: &["Dee"], parse: none, inline: None, expr: None, about: "C" };
+        static UNMARKED: Language = Language { name: "e", names: &[], parse: none, inline: Some("e_sql"), expr: None, about: "E" };
         for (two, said) in [([&A, &B], "b: a language's name"), ([&A, &UPPER], "Dee: a language's name"), ([&A, &UNMARKED], "e's table function e_sql has no look")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static Language>> = std::sync::Mutex::new(vec![]);
@@ -216,10 +267,15 @@ mod tests {
         assert_eq!(inline("SELECT a FROM spark_sql('SELECT a FROM t') s WHERE a > 1").unwrap(), "SELECT a FROM (SELECT a FROM t) s WHERE a > 1");
         assert_eq!(inline("SELECT a FROM SPARK_SQL('SELECT \"x\" AS a')").unwrap(), "SELECT a FROM (SELECT 'x' AS a) AS spark_sql");
         assert_eq!(inline("SELECT 'spark_sql' AS a").unwrap(), "SELECT 'spark_sql' AS a");
+        // (an expression in Spark SQL, where Pondra's statement has one: Spark's `/`, its double-quoted string, its alias dropped)
+        assert_eq!(inline(r#"SELECT spark_expr('a / 2 AS h') AS h FROM t WHERE spark_expr('b = "x"')"#).unwrap(), "SELECT (spark_divide(a, 2)) AS h FROM t WHERE (b = 'x')");
         for (sql, said) in [
             ("SELECT * FROM spark_sql('INSERT INTO t SELECT 1')", "spark_sql takes a query (SELECT, WITH, VALUES)"),
             ("SELECT * FROM spark_sql('SELECT 1; SELECT 2')", "spark_sql takes one query, not 2"),
             ("SELECT * FROM spark_sql(1)", "spark_sql takes the query as a string: spark_sql('SELECT …')"),
+            ("SELECT spark_expr(1)", "spark_expr takes the expression as a string"),
+            ("SELECT spark_expr('a FROM t')", "spark_expr takes one expression"),
+            ("SELECT spark_expr('a, b')", "spark_expr takes one expression"),
         ] {
             assert!(inline(sql).is_err_and(|e| e.to_string().contains(said)), "{sql}");
         }

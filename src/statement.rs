@@ -120,7 +120,8 @@ enum Ran<O> {
 /// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
 /// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
 /// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
-/// read changed it), so a plain statement's plan error may say where it stood (`spanned`, E1).
+/// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
+/// (`codes::placed`), E1.
 async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W, as_sent: bool) -> Result<Ran<W::Own>> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
@@ -131,9 +132,10 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
             if !crate::txn::open() {
                 crate::query::mark("request read and checked");
                 let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, wire)).await; // (the audit log and history keep it as it was sent)
-                // (a place in its plan is one in the caller's text when no language read and no front changed it: E1)
-                return answer.map(Ran::Plain).map_err(|e| match as_sent && one.sent {
-                    true => spanned(&req.sql, &one.text, e),
+                // (a place in its plan is one in the caller's text when no language read changed it, and the door and the
+                // front left the text as it came, or changed only its tree: E1)
+                return answer.map(Ran::Plain).map_err(|e| match as_sent {
+                    true => spanned(&req.sql, &sent, one.sent, e),
                     false => e,
                 });
             }
@@ -153,19 +155,36 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
             at.end(s);
         }
     });
+    // (a statement's plan's spot, counted in the script's text (`codes::lifted`), is one in the caller's where no
+    // language read changed it: E1)
+    let out = out.map_err(|e| match as_sent {
+        true => crate::codes::placed(e, &req.sql),
+        false => e,
+    });
     Ok(Ran::Script(out?.whole().await?))
 }
 
-/// `e` with the spot it stood at in `sql`, the text its caller sent, when its plan says one (DataFusion's span,
-/// `engine::spot`): `text`, the statement planned, is the caller's own (`Expanded::sent`) and stands once in `sql`, so a
-/// place in it is a place in `sql`. Else `e` as it is, and one placed already stays as it is. On an error's way out only.
-fn spanned(sql: &str, text: &str, e: anyhow::Error) -> anyhow::Error {
-    if crate::codes::at(&e).is_some() {
+/// `e` with the spot it stood at in `sql`, the text its caller sent, when its plan says one: `text`, the statement as the
+/// caller sent it, stands once in `sql`, and `places` says how its plan's places stand in `text` (`codes::Places`). As
+/// sent, any place does (DataFusion's span, `engine::spot`, or the spot the door that planned it said in `text`:
+/// `App::query_as`, `codes::At::within`); in a tree only changed as a tree, the planner's place where `text` names there
+/// what the error does (`codes::checked`). Else `e` as it is, and one placed already stays as it is. On an error's way
+/// out only.
+fn spanned(sql: &str, text: &str, places: crate::codes::Places, e: anyhow::Error) -> anyhow::Error {
+    if crate::codes::at(&e).is_some() || places == crate::codes::Places::Lost {
         return e;
     }
     let mut stands = sql.match_indices(text).map(|(at, _)| at);
     let (Some(start), None) = (stands.next(), stands.next()) else { return e }; // (once: a comment before it that repeats it would take the spot)
-    match crate::engine::spot(&e).and_then(|place| crate::codes::position(text, Some(place))) {
+    let position = match places {
+        crate::codes::Places::Tree => crate::codes::checked(&e, text),
+        _ if crate::codes::spotted(&e) => {
+            // (its door said it in `text` already, which hides the plan's span from `engine::spot`: lifted into `sql`, said there)
+            return crate::codes::placed(crate::codes::lifted(e, text, sql, start), sql);
+        }
+        _ => crate::engine::spot(&e).and_then(|place| crate::codes::position(text, Some(place))),
+    };
+    match position {
         Some(position) => crate::codes::At::on(e, sql[..start].chars().count() + position),
         None => e,
     }
@@ -330,7 +349,7 @@ pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope)
     crate::query::mark("one statement");
     let bound = crate::vars::bound(&sent)?;
     let mut one = routines::expand_front(&app.lake, &bound, scope).await?; // (`$name`: the session's variables)
-    one.sent &= *bound == *sent; // (a variable's value in its place: a place in the text is no longer the caller's)
+    one.sent = one.sent.and(crate::codes::Places::of(&bound, &sent)); // (a variable's value in its place: a place in the text is no longer the caller's)
     crate::query::mark("front");
     let plain = plain_statement(&one.text);
     crate::query::mark("classified");
@@ -646,6 +665,23 @@ fn big(batches: &[RecordBatch]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{in_its_language, in_language, spanned};
+    use crate::codes::Places::{Lost, Sent, Tree};
+
+    /// A plain statement's plan error says where it stood in the text sent, whether its spot comes as the plan's span or
+    /// as the spot its door said in the text planned (`App::query_as`'s `At::within`, which hides the span): the CLI draws
+    /// its caret from it (harness serverless g).
+    #[test]
+    fn a_spot_said_in_the_text_planned_stands_in_the_text_sent() {
+        let text = "SELECT * FROM no_such_table";
+        let within = || crate::codes::At::within(crate::codes::coded("42P01", "table 'no_such_table' not found"), text, 15);
+        assert_eq!(crate::codes::at(&spanned(text, text, Sent, within())), Some(15), "the text as sent");
+        let sql = format!("-- a note\n{text}");
+        assert_eq!(crate::codes::at(&spanned(&sql, text, Sent, within())), Some(25), "after a comment: counted from the text's start");
+        let placed = crate::codes::At::on(crate::codes::coded("42P01", "x"), 3);
+        assert_eq!(crate::codes::at(&spanned(text, text, Sent, placed)), Some(3), "one placed already stays");
+        let other = crate::codes::At::within(crate::codes::coded("42P01", "x"), "SELECT 1", 8);
+        assert_eq!(crate::codes::at(&spanned(text, text, Sent, other)), None, "a spot in another text says nothing here");
+    }
 
     /// Only `run` starts SQL from its start (step 8): a script's and a statement's way in (`routines::script`,
     /// `routines::one`) are run's own, a script's statements' (script.rs) and Postgres's until its door moves onto `run`
@@ -694,11 +730,34 @@ mod tests {
             anyhow::Error::from(ctx.sql(text).await.expect_err("no column nope"))
         };
         let sent = format!("-- é\n{text}");
-        assert_eq!(crate::codes::at(&spanned(&sent, text, planned(true).await)), Some(5 + 8), "nope, after the comment's 5 characters");
-        assert_eq!(crate::codes::at(&spanned(&sent, text, planned(false).await)), None, "no span: nowhere");
-        assert_eq!(crate::codes::at(&spanned(&format!("-- {text}\n{text}"), text, planned(true).await)), None, "a comment that repeats it: no spot rather than one in the comment");
-        let placed = spanned(&sent, text, crate::codes::At::on(planned(true).await, 2));
+        assert_eq!(crate::codes::at(&spanned(&sent, text, Sent, planned(true).await)), Some(5 + 8), "nope, after the comment's 5 characters");
+        assert_eq!(crate::codes::at(&spanned(&sent, text, Sent, planned(false).await)), None, "no span: nowhere");
+        assert_eq!(crate::codes::at(&spanned(&format!("-- {text}\n{text}"), text, Sent, planned(true).await)), None, "a comment that repeats it: no spot rather than one in the comment");
+        let placed = spanned(&sent, text, Sent, crate::codes::At::on(planned(true).await, 2));
         assert_eq!(crate::codes::at(&placed), Some(2), "a spot said already stays");
+    }
+
+    /// A statement whose tree the door or the front changed only as a tree (a name the path placed, a view put in) says
+    /// its plan's place where the text as sent names there what the error does; a place another text's node brought
+    /// (a view's query), which lands on no such name, says nothing, and nor does any place where a text pass changed the
+    /// text before it was read (E1).
+    #[tokio::test]
+    async fn a_tree_changed_as_a_tree_keeps_the_places_that_name_what_its_error_does() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        let planned = |text: &'static str| async move {
+            let ctx = SessionContext::new_with_config(SessionConfig::new().set_bool("datafusion.sql_parser.collect_spans", true));
+            anyhow::Error::from(ctx.sql(text).await.expect_err("no column nope"))
+        };
+        let text = "SELECT nope FROM (VALUES (1)) AS t(a)";
+        let sent = format!("-- é\n{text}");
+        assert_eq!(crate::codes::at(&spanned(&sent, text, Tree, planned(text).await)), Some(5 + 8), "nope, named there");
+        assert_eq!(crate::codes::at(&spanned(&sent, text, Lost, planned(text).await)), None, "a text pass changed it: nowhere");
+        // (the place a view's query gave, at its own `nope`: the caller's text has another word there)
+        let view = "SELECT a, b, nope FROM (VALUES (1, 2)) AS t(a, b)";
+        assert_eq!(crate::codes::at(&spanned(text, text, Tree, planned(view).await)), None, "another text's place: nowhere");
+        // (under a spot the door said in the text it planned, `App::query_as`: the plan's place is still read)
+        let within = crate::codes::At::within(planned(text).await, "SELECT nope FROM crm.t", 8);
+        assert_eq!(crate::codes::at(&spanned(text, text, Tree, within)), Some(8), "read under the door's spot");
     }
 
     #[test]
