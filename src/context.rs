@@ -48,7 +48,13 @@ pub(crate) struct Context {
     parses: Ring<Parsed>,
     /// Each text it was tokenized as, with its tokens.
     tokens: Ring<Tokened>,
+    /// What its front made for its plan to find by an id (`hand`): `pondra.diff_steps`'s planned sides, which its plan's
+    /// `StepsExec` counts when it runs.
+    handed: Mutex<Vec<(String, Handed)>>,
 }
+
+/// A thing the front hands the plan (`hand`).
+pub(crate) type Handed = Arc<dyn std::any::Any + Send + Sync>;
 
 impl Context {
     /// A context for a statement about to run, on its own (a prepared statement's).
@@ -108,6 +114,22 @@ type Ring<T> = Mutex<VecDeque<(String, T)>>;
 /// What `sql` was made into among the last texts of `context` (`ring` of it) or of a statement it runs inside.
 fn found<T: Clone>(context: &Context, ring: impl Fn(&Context) -> &Ring<T>, sql: &str) -> Option<T> {
     context.chain().find_map(|c| ring(c).lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(text, _)| text == sql).map(|(_, made)| made.clone()))
+}
+
+/// `thing` kept in the running statement's context under a new id, for its plan to find (`handed`): None where no statement
+/// runs, as nothing would keep it.
+pub(crate) fn hand(thing: Handed) -> Option<String> {
+    let c = current()?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    c.handed.lock().unwrap_or_else(|e| e.into_inner()).push((id.clone(), thing));
+    Some(id)
+}
+
+/// What the front handed under `id` in the running statement or one it runs inside (`hand`).
+pub(crate) fn handed(id: &str) -> Option<Handed> {
+    let c = current()?;
+    let found = c.chain().find_map(|c| c.handed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(i, _)| i == id).map(|(_, t)| t.clone()));
+    found
 }
 
 /// `make(sql)`, or what it made for `sql` before (`found`), kept among the last `KEPT` texts of `context`'s `ring`.
