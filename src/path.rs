@@ -7,7 +7,7 @@
 //! Names already full, and this lake's own `public`, come out as they went in.
 use crate::ddl::{self, lake_name};
 use crate::text::{contains_ci, join, PUBLIC};
-use crate::codes::coded;
+use crate::codes::{coded, Places};
 use crate::store::{table_key, Lake};
 use anyhow::{Context, Result};
 use datafusion::sql::sqlparser::ast::{self, CommentObject, CopySource, CreateTableLikeKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GrantObjects, ObjectName, ObjectNamePart, ObjectType, Query, Statement, TableFactor, TableObject, Value, VisitorMut};
@@ -158,14 +158,23 @@ pub fn set_schema(sql: &str) -> Option<String> {
 /// as their values. `skip` names what is not a table (a client's frames). Text with nothing to
 /// change comes back as it came.
 pub async fn door(lake: &Lake, sql: &str, skip: &HashSet<String>) -> Result<String> {
-    crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`: the path prints the text back without it, 11-07 audit M2)
-    let sql = &crate::grouping::text(sql); // (`doc ->> 'a' = 'x'`, `doc ? 'a'`, `a IS DISTINCT FROM b OR c`: grouped and read as Postgres does)
+    Ok(door_placed(lake, sql, skip).await?.0)
+}
+
+/// `door`'s text, and where a place in its parse stands in `sql` (E1, `codes::Places`): `Sent` for `sql` as it came;
+/// `Tree` where each change was made on the tree of `sql`'s own parse and the text printed is kept as that tree's
+/// (`text::text_kept`), so the front and the engine read the tree, with its places, not a parse of the print; `Lost`
+/// where a change was made to the text itself.
+pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>) -> Result<(String, Places)> {
+    crate::dialect_stmts::hint_refused(input)?; // (MySQL's `/*! … */`: the path prints the text back without it, 11-07 audit M2)
+    let sql = &crate::grouping::text(input); // (`doc ->> 'a' = 'x'`, `doc ? 'a'`, `a IS DISTINCT FROM b OR c`: grouped and read as Postgres does)
+    let places = printed(sql, input, Places::Sent);
     if crate::temp::current().is_none() && (is_use(sql) || set_schema(sql).is_some()) {
         return Err(coded("0A000", crate::set::NO_SESSION)); // (Flight SQL and MCP hold no session: refused by name, at once)
     }
     let path = match current(lake) {
         Some(p) => p,
-        None if !mentions_current(sql) => return Ok(sql.to_string()),
+        None if !mentions_current(sql) => return Ok((sql.to_string(), places)),
         None => Path::plain(&lake_name(lake)),
     };
     if path.database() != path.here {
@@ -176,25 +185,45 @@ pub async fn door(lake: &Lake, sql: &str, skip: &HashSet<String>) -> Result<Stri
     if let Some((grant, rows)) = crate::users::rows_of(sql) {
         // (`GRANT … WHERE condition`: the grant's names placed, its filter on rows kept as written, its `current_user`
         // whoever reads, not whoever grants)
-        return Ok(format!("{} WHERE {rows}", Box::pin(door(lake, grant, skip)).await?));
+        return Ok((format!("{} WHERE {rows}", Box::pin(door(lake, grant, skip)).await?), Places::Lost));
     }
     let inlined = crate::languages::inline(sql)?; // (`spark_sql('…')` first: its text is placed like any SQL's)
+    let places = printed(&inlined, sql, places);
     let sql = inlined.as_str();
     if let Some(out) = head(lake, &path, sql, &HEADS).await? {
-        return Ok(out);
+        return Ok((out, Places::Lost));
     }
     if let Some(out) = create_task(lake, &path, skip, sql).await? {
-        return Ok(out);
+        return Ok((out, Places::Lost));
     }
-    let Some(mut stmts) = parse_text(sql) else {
-        return Ok(head(lake, &path, sql, &LATE).await?.unwrap_or_else(|| sql.to_string())); // (text sqlparser can't read)
+    let Some((mut stmts, read)) = parse_text(sql) else {
+        // (text sqlparser can't read)
+        return Ok(match head(lake, &path, sql, &LATE).await? {
+            Some(out) => (out, Places::Lost),
+            None => (sql.to_string(), places),
+        });
     };
     let wanted = collect(&path, skip, &mut stmts);
     let w = world(lake, &path, &wanted).await?;
     if !apply(&path, skip, &w, &mut stmts) {
-        return Ok(sql.to_string());
+        return Ok((sql.to_string(), places));
     }
-    Ok(stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n"))
+    let text = crate::text::text_kept(stmts); // (kept as its print's parse: the front and the engine read this tree, not a second parse)
+    let places = match crate::context::already(&text) {
+        Some(_) => places.and(read).and(Places::Tree),
+        None => Places::Lost,
+    };
+    Ok((text, places))
+}
+
+/// The places of `text`, printed from the tree of `was` (whose places were `places`), in `was`'s caller's text: the
+/// same where it is `was`, still the tree's where it is kept as that tree (`context::already`), else lost.
+fn printed(text: &str, was: &str, places: Places) -> Places {
+    match text == was {
+        true => places,
+        false if crate::context::already(text).is_some() => places.and(Places::Tree),
+        false => Places::Lost,
+    }
 }
 
 /// Stored SQL (a view's query) with its `current_*` as the reader's session has them: its path, else
@@ -211,13 +240,13 @@ pub fn currents(lake: &Lake, sql: &str) -> String {
 /// `currents` for a path given: `current_*` written as `path`'s names. Text that doesn't parse, or
 /// has none, comes back as it came.
 fn currents_of(path: &Path, sql: &str) -> String {
-    let Some(mut stmts) = parse_text(sql) else { return sql.to_string() };
+    let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
     let mut walk = Currents { path, changed: false, kept: false };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
     match walk.changed {
-        true => stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n"),
+        true => crate::text::text_kept(stmts), // (kept, as `door` keeps its own)
         false => sql.to_string(),
     }
 }
@@ -388,10 +417,13 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
 }
 
 /// `sql` read as statements, with the past's and DuckDB's forms first (as `front::expand` reads them).
-fn parse_text(sql: &str) -> Option<Vec<Statement>> {
-    let sql = crate::past_names::syntax(sql);
-    let sql = crate::friendly::text(&sql).ok()?;
-    crate::parsed::read(&sql).ok()
+/// `sql` parsed as the path reads it, after the text passes that write a form sqlparser can't read (`t AT (…)`, DuckDB's):
+/// with `Sent` where those left it as it came, so the tree's places are `sql`'s, else `Lost`.
+fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
+    let passed = crate::past_names::syntax(sql);
+    let passed = crate::friendly::text(&passed).ok()?.into_owned();
+    let places = Places::of(&passed, sql);
+    crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
 }
 
 /// A name's parts, one place for one name: the family's own, when the name is one part.
@@ -962,7 +994,7 @@ mod tests {
     }
 
     fn rewrite(path: &Path, w: &World, sql: &str) -> String {
-        let mut stmts = parse_text(sql).expect("the statement parses");
+        let mut stmts = parse_text(sql).expect("the statement parses").0;
         apply(path, &HashSet::new(), w, &mut stmts);
         stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")
     }

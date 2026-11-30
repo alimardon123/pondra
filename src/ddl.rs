@@ -100,7 +100,8 @@ pub struct Listed {
     pub sql: Option<String>,     // (a view's definition; a materialized view's query: for a caller who may see code, `views::code_for_caller`)
     /// The columns the asker may read: None for every one, or those a grant in part names (`Scope::columns`, S27).
     pub shown: Option<std::collections::HashSet<String>>,
-    /// May the asker read every column and every row of it (what streaming a whole table asks: `Action::SelectAll`)?
+    /// May the asker read every column and every row of it (what streaming a whole table asks: `Action::SelectAll`,
+    /// `Scope::reads_all`)?
     pub whole: bool,
     /// Does a grant's filter on its rows let the asker read only some of them? Then its count, size and files are its
     /// hidden rows' too, so no listing tells them (`pg_class` neither).
@@ -124,6 +125,20 @@ impl Listed {
         match &self.meta {
             Some(m) if m.key.iter().all(|c| self.reads(c)) => &m.key,
             _ => &[],
+        }
+    }
+
+    /// Does the asker read its whole key (a table with none, too)? Only then may it be told the table's kind (upsert,
+    /// merge) and its merge rules: of a key read in part, they would say there is one (`key`). MCP's list_tables and
+    /// `/objects` tell them so.
+    pub fn keyed(&self) -> bool { self.meta.as_ref().is_some_and(|m| self.key().len() == m.key.len()) }
+
+    /// Its merge rules (`column → how`) of the columns the asker reads, when it reads the whole key (`keyed`); none
+    /// otherwise.
+    pub fn merge(&self) -> std::collections::BTreeMap<&String, &String> {
+        match (&self.meta, self.keyed()) {
+            (Some(m), true) => m.merge.iter().filter(|(c, _)| self.reads(c)).collect(),
+            _ => Default::default(),
         }
     }
 
@@ -178,11 +193,11 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
         let select = crate::rights::Privilege::Select;
         for o in &mut all {
             let named = o.named(&here);
-            let (columns, rows) = match o.lake == here {
-                true => (scope.columns(&named), scope.rows(&select, &named)),
-                false => (scope.columns_named(&named), scope.rows_named(&select, &named)),
+            let (columns, filtered, whole) = match o.lake == here {
+                true => (scope.columns(&named), scope.rows(&select, &named).is_some(), scope.reads_all(&named)),
+                false => (scope.columns_named(&named), scope.rows_named(&select, &named).is_some(), scope.reads_all_named(&named)),
             };
-            (o.whole, o.filtered) = (columns == Some(None) && rows.is_none(), rows.is_some());
+            (o.whole, o.filtered) = (whole, filtered);
             o.shown = columns.flatten();
         }
     }

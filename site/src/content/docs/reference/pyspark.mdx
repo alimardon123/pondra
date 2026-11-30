@@ -64,7 +64,7 @@ True
 | Name | Does |
 |---|---|
 | `F.col(name)`, `F.column(name)` | a column. `"t.x"` names column `x` of table `t` in a join. A name finds its column whatever its case: `F.col("a")` is the column `A`, and it is named `A` |
-| `F.lit(value)`, `F.expr(sql)` | a constant, and a SQL expression |
+| `F.lit(value)`, `F.expr(sql)` | a constant, and an expression in Spark SQL, as PySpark reads it: Spark's `/` (`7 / 2` is 3.5), its strings in double quotes, its functions |
 | `column.alias(name)`, `column.name_(name)` | the column under a new name. `name_` is the same: the name `name` is the column's own |
 | `column.cast(type)`, `column.astype(type)` | the type, as a name (`"double"`) or a type (`types.DoubleType()`) |
 | `isNull()`, `isNotNull()` | a test for null |
@@ -152,7 +152,7 @@ ann
 
 | Name | Does |
 |---|---|
-| `select(*cols)`, `selectExpr(*sql)` | the columns, as names, columns or SQL: `selectExpr("qty * price AS total")`. Two columns of one name raise `NotImplementedError`: alias one of them |
+| `select(*cols)`, `selectExpr(*sql)` | the columns, as names, columns or Spark SQL: `selectExpr("qty * price AS total")`. Two columns of one name raise `NotImplementedError`: alias one of them |
 | `withColumn(name, col)`, `withColumns({name: col})` | adds a column, or several |
 | `withColumnRenamed(old, new)`, `withColumnsRenamed({old: new})` | renames a column, or several |
 | `toDF(*names)` | every column's new name, in order |
@@ -193,7 +193,7 @@ root
 
 | Name | Does |
 |---|---|
-| `filter(cond)`, `where(cond)` | keeps the rows where the condition holds. A condition is a column, or SQL text such as `"qty > 1"` |
+| `filter(cond)`, `where(cond)` | keeps the rows where the condition holds. A condition is a column, or Spark SQL text such as `"qty > 1"` or `'item = "tea"'` |
 | `orderBy(*cols, ascending=True)`, `sort(...)` | sorts. `ascending=False` reverses it. Columns or sort keys |
 | `limit(n)` | the first `n` rows, in the order they have |
 | `offset(n)` | the rows after the first `n` |
@@ -212,6 +212,7 @@ print(o.select("user").distinct().orderBy("user").collect())
 print(o.dropDuplicates(["user"]).count(), o.drop_duplicates(["item"]).count())
 print(o.orderBy(F.desc("qty"), "id").limit(2).collect())
 print(o.sort("qty", ascending=False).limit(1).collect())
+print(o.orderBy("price", "id").select("user").limit(3).collect())
 print(o.sample(fraction=1.0).count())
 ```
 
@@ -221,6 +222,7 @@ print(o.sample(fraction=1.0).count())
 3 3
 [Row(id=4, user='cy', item='coffee', qty=3, price=3.0), Row(id=1, user='ann', item='tea', qty=2, price=3.5)]
 [Row(id=4, user='cy', item='coffee', qty=3, price=3.0)]
+[Row(user='cy'), Row(user='ann'), Row(user='ann')]
 4
 ```
 
@@ -378,6 +380,7 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `F.first_value(col)`, `F.last_value(col)`, `F.any_value(col)` | the first, last or any value of the group, nulls included as PySpark counts them; `True` as the second argument skips the nulls |
 | `F.count_if(cond)`, `F.sum_distinct(col)`, `F.every(col)`, `F.some(col)`, `F.std(col)` | the rows where `cond` holds; the sum of the distinct values; true when every (some) value is true; the sample standard deviation |
 | `F.listagg(col, sep)` | as `F.string_agg`. Bytes as `sep` raise `NotImplementedError` |
+| `F.string_agg_distinct(col, sep)`, `F.listagg_distinct(col, sep)` | as `F.string_agg` and `F.listagg`, of the distinct values |
 
 ```python
 o = spark.table("orders")
@@ -434,9 +437,11 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.regexp_extract(col, pattern, group)` | the text of a group of the first match; group 0 is the whole match, and an empty text when there is no match or the group took no part |
 | `F.split(col, sep)` | the text cut at each `sep`, as a list (see the caution) |
 | `F.e()`, `F.log1p(col)`, `F.sign(col)`, `F.positive(col)`, `F.ceiling(col)` | Euler's number; the natural log of 1 + x, NULL at -1 and below; the sign as a double; the value; the whole number at or above (`ceiling(col, scale)` is `ceil` at a scale) |
-| `F.lcase(col)`, `F.ucase(col)`, `F.startswith(col, text)`, `F.endswith(col, text)` | as `lower`, `upper`, and the text at the start or end. Binary raises in the node |
+| `F.lcase(col)`, `F.ucase(col)`, `F.startswith(col, text)`, `F.endswith(col, text)`, `F.contains(col, text)` | as `lower`, `upper`, and whether the text is at the start, at the end or anywhere; of binary, the bytes |
 | `F.locate(substr, col, pos)`, `F.regexp_substr(col, pattern)` | the place of the text from `pos` on (0 when not there); the first match, whole, or NULL. `F.rlike` and `F.regexp` are a regular expression test |
 | `F.try_mod(a, b)` | the remainder, NULL where `b` is 0. `F.isnotnull(col)`, `F.equal_null(a, b)` (`<=>`), `F.nullifzero(col)` take the NULLs as PySpark does |
+| `F.mask(col, upper, lower, digit, other)` | each capital letter as `upper` (`X` without one), each small one as `lower` (`x`), each digit as `digit` (`n`) and each other character as `other` (kept without one, or where it is NULL) |
+| `F.to_binary(col, fmt)`, `F.try_to_binary(col, fmt)` | the bytes of the text read as `fmt`: `hex` (without one), `utf-8` or `base64`; text that isn't that raises, or is NULL from `try_to_binary` |
 
 ```python
 o = spark.table("orders")
@@ -481,9 +486,9 @@ print(spark.range(1).select(
 | Name | Does |
 |---|---|
 | `F.to_date(col)`, `F.to_timestamp(col)` | text as a date, and as a timestamp |
-| `F.year`, `F.month`, `F.dayofmonth` | the part of a date |
+| `F.year`, `F.quarter`, `F.month`, `F.dayofmonth` (`F.day`), `F.dayofyear`, `F.weekofyear` | the part of a date (or a timestamp, or text of one): the week is ISO's. `year(d)` and the rest in `spark.sql` are the same functions |
 | `F.hour`, `F.minute`, `F.second` | the part of a timestamp |
-| `F.dayofweek(col)` | the day of the week, Sunday is 1 |
+| `F.dayofweek(col)`, `F.dayname(col)` | the day of the week, Sunday is 1; its short name, `Mon` to `Sun` |
 | `F.date_trunc(unit, col)` | the start of the `unit` (`"month"`, `"day"`, and so on) |
 | `F.trunc(col, format)` | the date at the start of its `"year"`, `"month"`, `"quarter"` or `"week"` (the formats `yyyy`, `yy`, `mon` and `mm` are here too) |
 | `F.next_day(col, day)` | the first date after `col` that is `day`: `"Mon"` to `"Sun"`, or the full name, in any case |
@@ -503,6 +508,8 @@ d = spark.createDataFrame([("2026-09-27 10:20:30",)], ["ts"]).select(
 print(d.select(F.year("day").alias("y"), F.month("day").alias("m"), F.dayofmonth("day").alias("dom"),
       F.dayofweek("day").alias("dow"), F.hour("at").alias("h"), F.minute("at").alias("mi"), F.second("at").alias("s"),
       F.date_trunc("month", "at").cast("date").alias("month_start")).collect())
+print(d.select(F.quarter("day").alias("q"), F.dayofyear("day").alias("doy"), F.weekofyear("day").alias("week"), F.dayname("day").alias("name")).collect())
+print(spark.sql("SELECT quarter('2026-09-27') AS q, dayname('2026-09-27') AS name").collect())
 print(d.select(F.date_add("day", 3).alias("plus_3"), F.date_sub("day", 3).alias("minus_3"),
       F.datediff(F.lit("2026-10-01"), "day").alias("days_to_oct")).collect())
 print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp().alias("now")).count())
@@ -510,6 +517,8 @@ print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp
 
 ```text
 [Row(y=2026, m=9, dom=27, dow=1, h=10, mi=20, s=30, month_start=datetime.date(2026, 9, 1))]
+[Row(q=3, doy=270, week=39, name='Sun')]
+[Row(q=3, name='Sun')]
 [Row(plus_3=datetime.date(2026, 9, 30), minus_3=datetime.date(2026, 9, 24), days_to_oct=4)]
 1
 ```
@@ -763,7 +772,10 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   names for the plain types (`bigint`, `string`, `double`, `timestamp`, `decimal(10,2)`) and Arrow's for the rest.
 - A UDF runs in Python on the nodes with the imports, helpers and constants it uses. Anything
   else from your notebook (a DataFrame, a connection) is refused with the fix in the message.
-- Put `orderBy` last. A `select`, `withColumn` or `withColumns` after it drops the sort.
+- A sort holds through a `filter`, `withColumn` or `select` after it, as PySpark's does. After a `select` or `drop` that
+  leaves out a column it sorts by, the rows still come in its order to `collect`, `show`, `limit`, `offset`, `first`,
+  `take` and `tail`, but a `filter`, `withColumn` or second `select` after that reads them in no order: sort after it.
+  A step that replaces a column the sort is by is refused: sort after the replacement.
 - Some names don't do all that PySpark's do yet. `sample` ignores its `seed`, so each run picks
   other rows. `unionByName` takes `allowMissingColumns` but doesn't check it. `approxQuantile` answers exactly, so
   its `relativeError` isn't used. `first` and `last` without a sort

@@ -1099,6 +1099,7 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, scope: &
         Stmt::Insert(t, q) => (t.clone(), Some(q.clone())),
         Stmt::InsertInto(t, names, q) => (t.clone(), Some(crate::write::whole_rows(lake, t, names, q, scope).await?)),
         Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => (stmt.table(), None),
+        Stmt::Refused(code, why) => return Err(crate::codes::coded(*code, why.clone())), // (in its own words, in a transaction or out of one: 11-30 audit L11)
         _ => return Err(crate::codes::coded("0A000", format!("{}: not in a transaction (yet): run it outside one", stmt.table()))),
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
