@@ -962,44 +962,11 @@ async fn a_killed_member_makes_no_bucket_call_after_its_kill() {
     }
 }
 
-/// A REVOKE on the leader ends a stream its follower serves, with the commit that revokes (step 6 piece 4): the follower's
-/// rights version moves as it applies the leader's frame, which wakes the stream (`rights::follow_until`). On the sim's
-/// clock no poll's second passes; before, the stream asked once a second.
-#[tokio::test(start_paused = true)]
-async fn a_revoke_on_the_leader_ends_a_followers_stream_with_its_commit() {
-    use base64::{engine::general_purpose::STANDARD as B64, Engine};
-    let signed = |user: &str| vec![("authorization".to_string(), format!("Basic {}", B64.encode(format!("{user}:{user}-password-1"))))];
-    let (boss, ann) = (signed("boss"), signed("ann"));
-    for seed in seeds() {
-        let c = Cluster::new(seed, 2);
-        c.start(0).await.unwrap();
-        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
-        c.sql(0, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER").await.unwrap(); // (the lake signs its users in from now on)
-        let run = |m: usize, sql: &str| c.ask_with(m, "POST", "/sql", &boss, sql.as_bytes().to_vec());
-        for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON t TO ann"] {
-            assert_eq!(run(0, sql).await.unwrap().0, 200, "seed {seed}: {sql}");
-        }
-        c.start(1).await.unwrap();
-        let reads = || async { c.ask_with(1, "POST", "/sql", &ann, b"SELECT count(*) AS n FROM t".to_vec()).await.is_ok_and(|(s, ..)| s == 200) };
-        c.until("the follower signs ann in, with her grant", Duration::from_secs(30), reads).await.unwrap();
-        let watch = c.ask_with(1, "GET", "/watch/t", &ann, vec![]);
-        let revoke = async {
-            tokio::time::sleep(Duration::from_secs(2)).await; // (the stream is open)
-            assert_eq!(run(0, "REVOKE SELECT ON t FROM ann").await.unwrap().0, 200, "seed {seed}");
-            crate::clock::now()
-        };
-        let (watched, revoked) = futures::join!(watch, revoke);
-        let after = crate::clock::now() - revoked;
-        assert_eq!(watched.map(|(s, ..)| s).ok(), Some(200), "seed {seed}: the stream was served, then ended");
-        assert!(after < Duration::from_millis(500), "seed {seed}: the follower's stream ended {after:?} after the REVOKE on the leader");
-    }
-}
-
 /// A takeover under a steady load replays little of the catalog's log, and reads each of its files in one call. The
 /// leader checkpoints its catalog a second after the last once 32 commits wait (`Catalog::checkpoint_due`), not only
 /// every five seconds, so a new leader replays a second or two of commits' WAL files, not up to five; and it reads each
 /// file whole (`kv::slate::WholeWal`), where SlateDB read it in five calls one after another. On the sim with the
-/// bucket 50 ms away and about 20 commits a second, a takeover took 7.7 to 9.8 s (11-30), now 6.3 to 7.0 s.
+/// bucket 50 ms away and about 20 commits a second, a takeover took 7.7 to 9.8 s (11-30), now 6.0 to 7.2 s.
 #[tokio::test(start_paused = true)]
 async fn a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log() {
     for seed in seeds() {
@@ -1033,5 +1000,38 @@ async fn a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log() {
         assert!(flushes as f64 >= (secs / 3.5).floor(), "seed {seed}: the leader flushed its catalog {flushes} times in {secs:.1} s of {n} commits: a flush a few seconds at most under a load\n{}", met());
         assert!(most <= 2, "seed {seed}: a WAL file the new leader read {most} times: once in looking for the log's end, once in its replay, at most\n{}", met());
         println!("seed {seed}: {n} commits in {secs:.1} s, {flushes} catalog flushes; killed, the follower led {:.1} s on, reading {} WAL files in {} calls", led.unwrap().as_secs_f64(), reads.len(), reads.values().sum::<usize>());
+    }
+}
+
+/// A REVOKE on the leader ends a stream its follower serves, with the commit that revokes (step 6 piece 4): the follower's
+/// rights version moves as it applies the leader's frame, which wakes the stream (`rights::follow_until`). On the sim's
+/// clock no poll's second passes; before, the stream asked once a second.
+#[tokio::test(start_paused = true)]
+async fn a_revoke_on_the_leader_ends_a_followers_stream_with_its_commit() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let signed = |user: &str| vec![("authorization".to_string(), format!("Basic {}", B64.encode(format!("{user}:{user}-password-1"))))];
+    let (boss, ann) = (signed("boss"), signed("ann"));
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER").await.unwrap(); // (the lake signs its users in from now on)
+        let run = |m: usize, sql: &str| c.ask_with(m, "POST", "/sql", &boss, sql.as_bytes().to_vec());
+        for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON t TO ann"] {
+            assert_eq!(run(0, sql).await.unwrap().0, 200, "seed {seed}: {sql}");
+        }
+        c.start(1).await.unwrap();
+        let reads = || async { c.ask_with(1, "POST", "/sql", &ann, b"SELECT count(*) AS n FROM t".to_vec()).await.is_ok_and(|(s, ..)| s == 200) };
+        c.until("the follower signs ann in, with her grant", Duration::from_secs(30), reads).await.unwrap();
+        let watch = c.ask_with(1, "GET", "/watch/t", &ann, vec![]);
+        let revoke = async {
+            tokio::time::sleep(Duration::from_secs(2)).await; // (the stream is open)
+            assert_eq!(run(0, "REVOKE SELECT ON t FROM ann").await.unwrap().0, 200, "seed {seed}");
+            crate::clock::now()
+        };
+        let (watched, revoked) = futures::join!(watch, revoke);
+        let after = crate::clock::now() - revoked;
+        assert_eq!(watched.map(|(s, ..)| s).ok(), Some(200), "seed {seed}: the stream was served, then ended");
+        assert!(after < Duration::from_millis(500), "seed {seed}: the follower's stream ended {after:?} after the REVOKE on the leader");
     }
 }
