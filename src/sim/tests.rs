@@ -1099,9 +1099,9 @@ async fn a_spread_join_answers_alike_with_its_pieces_on_the_members_or_in_the_st
 /// piece 11.4b: `spmd::Shuffle::streamed`), or one after another (`Faults::step_shuffles`). Over three members, a query
 /// of two exchanges and one with a scalar subquery answer as on one either way, and the coordinator's trace of their
 /// steps says they overlapped only when they ran at once (member 2's calls are slow, so its step 0 ends late). Then a
-/// member killed as its first step has kept its pieces: the query still answers as on one, over the two left; run at
-/// once, it was given up whole and run again one step after another first (`pondra_shuffle_reruns_total`), where a
-/// live member stood in for it (`spmd::stand_in`, step 11.5).
+/// member killed as its first step has kept its pieces: the query still answers as on one. At once or one after
+/// another, a live member stood in for it (`spmd::stand_in`, step 11.5), and the run was never given up whole
+/// (`pondra_shuffle_reruns_total`).
 #[tokio::test(start_paused = true)]
 async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_another_and_through_a_kill() {
     use super::faults::Op;
@@ -1175,8 +1175,8 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}, {way}: the answer through the kill");
             assert!(!c.up(2), "seed {seed}, {way}: member 2 was killed at its point, and the query answered over the two left");
             let (failed, room) = reruns().await;
-            assert_eq!((failed, room), (Some(if stepped { 0.0 } else { 1.0 }), Some(0.0)), "seed {seed}, {way}: run at once, it was given up whole once and run again one step after another");
-            assert_eq!(steps_rerun().await.0, Some(1.0), "seed {seed}, {way}: the gone member's step 0 ran again, once, on the member standing in for it");
+            assert_eq!((failed, room), (Some(0.0), Some(0.0)), "seed {seed}, {way}: never given up whole: a live member stood in for the one gone");
+            assert_eq!(steps_rerun().await.0, Some(if stepped { 1.0 } else { 3.0 }), "seed {seed}, {way}: the gone member's steps that ran again on the member standing in for it: one after another, the step it died in; at once, all three, as they all ran when it died");
             println!("seed {seed}, {way}: a member killed mid-query, the query answered as on one node over the two left");
         }
     }
@@ -1243,21 +1243,21 @@ async fn a_member_gone_mid_shuffle_is_stood_in_for_and_only_its_part_runs_again(
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}, {way}: the answer through the gone member");
             assert!(!c.up(2), "seed {seed}, {way}: member 2 was stopped at its point, and the query answered over the two left");
             // Stepped with pieces on the members, member 2's steps 0 and 1 run again; stepped with pieces in the store, only step 1;
-            // all steps at once, the run is given up whole and rerun stepped, where member 2 is gone from step 0, so only step 0.
+            // all steps at once, all three of its steps, which all ran when it died, and its step-0 pieces went with it.
             let expected = match (stepped, in_store) {
                 (true, false) => 2.0,
                 (true, true) => 1.0,
-                (false, _) => 1.0,
+                (false, _) => 3.0,
             };
             assert_eq!(steps_rerun().await.0, Some(expected), "seed {seed}, {way}: the steps of the gone member that ran again on its stand-in");
-            assert_eq!(reruns().await.0, Some(if stepped { 0.0 } else { 1.0 }), "seed {seed}, {way}: the query was run again whole only when its steps ran at once");
+            assert_eq!(reruns().await.0, Some(0.0), "seed {seed}, {way}: the run was never given up whole");
             c.until("the spread query's history", Duration::from_secs(30), || async { history("gone".to_string(), "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
             let trace = history("gone".to_string(), "trace").await.unwrap();
             let spans: Vec<serde_json::Value> = serde_json::from_str(trace.as_str().unwrap()).unwrap();
             let mut reran: Vec<u64> = spans.iter().filter(|s| s["what"] == "rerun" && s["role"] == 2).filter_map(|s| s["rerun"]["step"].as_u64()).collect();
             reran.sort();
             reran.dedup();
-            assert_eq!(reran, match (stepped, in_store) { (true, false) => vec![0, 1], (true, true) => vec![1], (false, _) => vec![0] }, "seed {seed}, {way}: the steps of member 2's part that ran again: {trace}");
+            assert_eq!(reran, match (stepped, in_store) { (true, false) => vec![0, 1], (true, true) => vec![1], (false, _) => vec![0, 1, 2] }, "seed {seed}, {way}: the steps of member 2's part that ran again: {trace}");
             println!("seed {seed}, {way}: member 2 gone mid-shuffle and stood in for by a live member; steps {reran:?} of its part ran again");
         }
     }

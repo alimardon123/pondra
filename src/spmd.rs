@@ -796,7 +796,8 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tabl
                     Err(e) => {
                         // Given up whole (`run` abandoned it on every member), and run again one step after another,
                         // under an id of its own, so nothing of the first run's mixes with it; out of room too, as
-                        // the stepped run holds less at once (until a lost partition alone runs again: 11.5).
+                        // the stepped run holds less at once. (A member gone was stood in for inside the run, `at_once`:
+                        // what reaches here is what that couldn't rescue.)
                         let room = out_of_room(&e);
                         crate::metrics::add(if room { &lake.node.metrics.streamed_out_of_room } else { &lake.node.metrics.streamed_failed }, 1);
                         eprintln!("shuffle: its steps at once failed ({e:#}); it runs again one step after another");
@@ -838,7 +839,8 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
             let mut outs = futures::future::join_all(runs).await;
             if outs.iter().any(Result::is_err) {
                 let failed: Vec<usize> = (0..nodes.len()).filter(|&i| outs[i].is_err()).collect();
-                let lost = lost(lake, nodes, mine, &hosts, &failed, &outs).await;
+                let room = outs.iter().any(|o| o.as_ref().err().is_some_and(out_of_room));
+                let lost = lost(lake, nodes, mine, &hosts, &failed, room).await;
                 let Some(lost) = lost else {
                     // (out of room, or nobody gone to stand in for: given up, as the step's first error says)
                     return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
@@ -963,8 +965,8 @@ async fn rerun(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], i: 
 /// Of the parts whose step failed (`failed`), those whose members are gone: their hosts don't answer at all. None where
 /// the step can't go on with stand-ins: a part out of room (not run again), nobody gone (the step's own failure), this
 /// node gone (it can't be), a stand-in gone too, or fewer than two members left (the query runs here: `shuffle`).
-async fn lost(lake: &Lake, nodes: &[String], mine: usize, hosts: &[String], failed: &[usize], outs: &[Result<(String, Vec<Spill>)>]) -> Option<Vec<usize>> {
-    if failed.iter().any(|&i| outs[i].as_ref().err().is_some_and(out_of_room)) {
+async fn lost(lake: &Lake, nodes: &[String], mine: usize, hosts: &[String], failed: &[usize], room: bool) -> Option<Vec<usize>> {
+    if room {
         return None;
     }
     let probes = failed.iter().map(|&i| answers(lake, &hosts[i], &nodes[mine]));
@@ -988,32 +990,61 @@ fn stand_in(nodes: &[String], hosts: &[String], gone: &[usize], d: usize) -> usi
 /// Every step of a streamed job on every member at once (piece 11.4b), each step's takes waiting for the pieces of the
 /// step below, but at its adapt points (piece 11.4c): a step that joins two shuffled sides that may share out a hot
 /// partition (`skew::joins`) starts once the steps below it have answered, so that their sizes say which partitions it
-/// shares out (`skew::splits`), as the stepped run's do. The steps between two adapt points run at once. No step is
-/// tried again here: a failure anywhere fails the run (`spread_once` runs it again one step after another). The last
-/// step's parts, in member order, as the stepped run gives them.
+/// shares out (`skew::splits`), as the stepped run's do. The steps between two adapt points run at once. A member gone
+/// is stood in for, and what failed runs again (piece 11.5b); any other failure fails the run, and `spread_once` runs it
+/// again one step after another. The last step's parts, in member order, as the stepped run gives them.
 async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Vec<Spill>> {
-    let n = job.exchanges.len();
+    let (n, in_store) = (job.exchanges.len(), slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
     let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Vec<Spill>) = (HashMap::new(), vec![]);
+    let (mut hosts, mut splits_at): (Vec<String>, HashMap<usize, Vec<crate::skew::Split>>) = (nodes.to_vec(), HashMap::new());
     for steps in segments(&job.joins, n) {
-        let splits: HashMap<usize, Vec<crate::skew::Split>> = steps.clone().map(|step| (step, crate::skew::splits(&job.joins, step, &sizes))).collect();
-        crate::metrics::add(&lake.node.metrics.skew_splits, splits.values().map(Vec::len).sum::<usize>() as u64);
-        let runs = steps.flat_map(|step| {
-            let splits = splits[&step].clone();
-            nodes.iter().enumerate().zip(slices).map(move |((i, node), s)| {
-                let mut s = s.clone();
-                let sh = s.shuffle.as_mut().expect("a shuffle");
-                (sh.step, sh.splits) = (step, splits.clone());
-                async move {
-                    let out = match i == mine {
-                        true => timed(format!("step {step}"), node, stage(lake, &s, scope)).await,
-                        false => timed(format!("step {step}"), node, remote(node, &s, &lake.node)).await,
-                    };
-                    out.map(|out| (step, out)).with_context(|| format!("node {i}'s step {step}"))
-                }
-            })
-        });
+        for step in steps.clone() {
+            splits_at.insert(step, crate::skew::splits(&job.joins, step, &sizes));
+        }
+        crate::metrics::add(&lake.node.metrics.skew_splits, steps.clone().map(|step| splits_at[&step].len()).sum::<usize>() as u64);
         // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
-        for (step, (reply, parts)) in futures::future::try_join_all(runs).await? {
+        let cells: Vec<(usize, usize)> = steps.clone().flat_map(|step| (0..nodes.len()).map(move |i| (step, i))).collect();
+        let shuffles: Vec<Slice> = cells.iter().map(|&(step, i)| part(nodes, slices, i, step, &hosts, &splits_at[&step], false)).collect();
+        let runs = cells.iter().zip(&shuffles).map(|(&(_, i), s)| once(lake, nodes, mine, i, &hosts, s, scope));
+        let mut outs = futures::future::join_all(runs).await;
+        if outs.iter().any(Result::is_err) {
+            // A member gone (step 11.5b): a live one stands in for it, as in the stepped run, and what failed runs again,
+            // here one step after another (each step's takes then find the step below them put, not its first try's
+            // failure). What can't be rescued gives the run up whole, and it runs again stepped (`spread_once`).
+            let failed: Vec<(usize, usize)> = cells.iter().zip(&outs).filter(|(_, o)| o.is_err()).map(|(c, _)| *c).collect();
+            let mut parts: Vec<usize> = failed.iter().map(|&(_, i)| i).collect();
+            (parts.sort_unstable(), parts.dedup());
+            let room = outs.iter().any(|o| o.as_ref().err().is_some_and(out_of_room));
+            let Some(gone) = lost(lake, nodes, mine, &hosts, &parts, room).await else {
+                return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
+            };
+            for &d in &gone {
+                hosts[d] = nodes[stand_in(nodes, &hosts, &gone, d)].clone();
+                eprintln!("shuffle: node {d} is gone; {} stands in for it, its steps at once", hosts[d]);
+            }
+            let given_up = |e: anyhow::Error| anyhow::Error::from(Dead { node: gone[0], why: format!("stood in for, then {e:#}") });
+            // What runs again: every step that failed; and with pieces on the members, every step of a part gone up to
+            // this run's end, earlier runs' too (its pieces went with it), but a last step it answered.
+            let answered = |c: (usize, usize)| cells.iter().zip(&outs).any(|(&at, o)| at == c && o.is_ok());
+            let mut again = failed.clone();
+            for &d in gone.iter().filter(|_| !in_store) {
+                again.extend((0..steps.end).filter(|&step| step < n || !answered((n, d))).map(|step| (step, d)));
+            }
+            (again.sort_unstable(), again.dedup());
+            for step in 0..steps.end {
+                let wave: Vec<usize> = again.iter().filter(|&&(at, _)| at == step).map(|&(_, i)| i).collect();
+                let why = |i: usize| if gone.contains(&i) { "gone" } else { "read from one gone" };
+                let runs = wave.iter().map(|&i| rerun(lake, nodes, mine, slices, i, step, &hosts, &splits_at[&step], !gone.contains(&i), why(i), scope));
+                for (i, out) in wave.iter().zip(futures::future::join_all(runs).await) {
+                    let out = out.map_err(given_up)?;
+                    if let Some(at) = cells.iter().position(|&c| c == (step, *i)).filter(|&at| outs[at].is_err()) {
+                        outs[at] = Ok(out); // (a step of an earlier run, or one that had answered, keeps what it answered)
+                    }
+                }
+            }
+        }
+        for (&(step, _), out) in cells.iter().zip(outs) {
+            let (reply, parts) = out?;
             let (shape, sent) = reply.split_once('\n').unwrap_or((reply.as_str(), ""));
             if shape != job.shape {
                 crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
