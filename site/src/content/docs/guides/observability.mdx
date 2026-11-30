@@ -230,6 +230,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |
 | `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
+| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live, by `reason`: `release` (members running another release left out, as in a rolling upgrade) or `planned` (a shuffle whose members planned it apart, run here instead) |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
 | `pondra_visible_segment` | gauge | newest log segment readable here |
 | `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |

@@ -46,6 +46,32 @@ fn broadcast_bytes() -> u64 { mb("PONDRA_BROADCAST_MB") }
 
 fn mb(var: &str) -> u64 { crate::env::value::<u64>(var) << 20 }
 
+/// The members a statement may spread over: the live ones that make this member's plans (`Members::alike`: they run its
+/// release), and how many are live. A statement worth spreading that leaves some out says so (`fewer`).
+pub struct Over {
+    pub nodes: Vec<String>,
+    pub live: usize,
+}
+
+impl Over {
+    pub fn of(members: &dyn crate::members::Members) -> Over { Over { nodes: members.alike(), live: members.nodes().len() } }
+
+    /// Here alone: a statement that isn't spread.
+    pub fn here() -> Over { Over { nodes: vec![], live: 0 } }
+
+    /// Does it leave out a live member, for its release? Counted then (`pondra_spread_fewer_total{reason="release"}`), and
+    /// said in the statement's trace: a rolling upgrade's big queries run on the members that make the same plans, not
+    /// quietly on one node.
+    fn fewer(&self, lake: &Lake) -> bool {
+        let out = self.live.saturating_sub(self.nodes.len());
+        if out > 0 {
+            crate::metrics::add(&lake.node.metrics.fewer_release, 1);
+            crate::history::span(format!("{out} of {} live members left out: they run another release", self.live), "", crate::clock::Instant::now());
+        }
+        out > 0
+    }
+}
+
 /// One table's share on one node: manifests and files, and maybe the log tail (after..=upto).
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Part {
@@ -121,11 +147,15 @@ pub enum How {
 }
 
 /// Run `sql` across `nodes` (this node is `me`), or None if it should just run here.
-pub async fn query(lake: &Lake, nodes: &[String], me: &str, sql: &str, force: bool, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
-    if nodes.len() < 2 {
+pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+    if over.live < 2 {
         return Ok(None);
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, nodes.len(), sql, force, scope).await? else { return Ok(None) };
+    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, force, scope).await? else { return Ok(None) };
+    let nodes = &over.nodes[..];
+    if over.fewer(lake) && nodes.len() < 2 {
+        return Ok(refused("every other member runs another release"));
+    }
     // Whether it pays (`guard.rs`), unless it is to spread anyway: the slowest link, what it reads.
     let guard = match force {
         true => None,
@@ -226,11 +256,15 @@ async fn sliced(lake: &Lake, nodes: usize, sql: &str, force: bool, scope: &crate
 /// nothing to combine or order: each node writes its own share, this one its share and the log
 /// tail. Every node writing pays however slow the links are: only counts and files' entries cross
 /// them. None: it is written from here.
-async fn writers<'a>(lake: &Lake, nodes: &'a [String], me: &str, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Vec<(&'a str, Slice)>>> {
-    if nodes.len() < 2 {
+async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Vec<(&'a str, Slice)>>> {
+    if over.live < 2 {
         return Ok(refused("one node"));
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, nodes.len(), sql, false, scope).await? else { return Ok(None) };
+    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, false, scope).await? else { return Ok(None) };
+    let nodes = &over.nodes[..];
+    if over.fewer(lake) && nodes.len() < 2 {
+        return Ok(refused("every other member runs another release"));
+    }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let id = uuid::Uuid::new_v4().to_string();
     let learned = crate::learned::of(&tables); // (the facts this plan uses, sent to every node: `learned.rs`)
@@ -258,8 +292,8 @@ async fn ask<A: Serialize, R: serde::de::DeserializeOwned>(from: &NodeState, nod
 /// `COPY … TO` a folder across the nodes (`copy.rs`): each writes its share's files. Every share
 /// runs to its end, whatever happens to the others: a failed COPY's files are then all written,
 /// and can be taken away. None: it is written from here.
-pub async fn copy(lake: &Lake, nodes: &[String], me: &str, sql: &str, target: &crate::copy::Target, scope: &crate::rights::Scope) -> Result<Option<u64>> {
-    let Some(shares) = writers(lake, nodes, me, sql, scope).await? else { return Ok(None) };
+pub async fn copy(lake: &Lake, over: &Over, me: &str, sql: &str, target: &crate::copy::Target, scope: &crate::rights::Scope) -> Result<Option<u64>> {
+    let Some(shares) = writers(lake, over, me, sql, scope).await? else { return Ok(None) };
     let runs = shares.iter().map(|(node, s)| async move {
         match *node == me {
             true => copy_share(lake, s, target, scope).await,
@@ -283,8 +317,8 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
 /// writes its share's Parquet files into the table's folder, under the one commit `stamp` reserved
 /// and a block of row ids of its own, and the leader records them all in one commit. None: it is
 /// written from here.
-pub async fn insert(lake: &Lake, nodes: &[String], me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, scope: &crate::rights::Scope) -> Result<Option<(Columns, Vec<DataFile>)>> {
-    let Some(shares) = writers(lake, nodes, me, sql, scope).await? else { return Ok(None) };
+pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, scope: &crate::rights::Scope) -> Result<Option<(Columns, Vec<DataFile>)>> {
+    let Some(shares) = writers(lake, over, me, sql, scope).await? else { return Ok(None) };
     let mut stamps = vec![];
     for i in 0..shares.len() {
         stamps.push(match stamp {
@@ -745,6 +779,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 (shape, sent, parts.clone())
             }).collect();
             if let Some((other, ..)) = outs.iter().find(|(shape, ..)| *shape != job.shape) {
+                crate::metrics::add(&lake.node.metrics.fewer_planned, 1); // (members alike that planned it apart: `pondra_spread_fewer_total{reason="planned"}`)
                 refused::<()>(format!("plans differ:\n  here:  {}\n  there: {other}", job.shape));
                 bail!("nodes planned the query differently");
             }

@@ -122,6 +122,7 @@ impl Cluster {
             })),
             one_runtime: true,
             clock_off_ms: member.faults.clock_off_ms(),
+            release: member.faults.release(),
         };
         let mut options = crate::node::Options::member(&self.dir(m), &member.name, given);
         options.start = lock(&self.start).clone();
@@ -278,6 +279,7 @@ impl Cluster {
                 })),
                 one_runtime: true,
                 clock_off_ms: faults.clock_off_ms(),
+                release: faults.release(),
             };
             // (its host's end is kept while it runs: a node whose host is gone stops the process on a failure, and a guest
             // stopped at a point fails its own work)
