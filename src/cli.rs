@@ -164,6 +164,10 @@ pub(crate) enum Cmd {
         /// Other lakes to read as `name.table` (`name=dir`, repeatable).
         #[arg(long)]
         attach: Vec<String>,
+        /// How the answer is printed: `table` for people; for a program `agent` (columns once, rows as arrays, within 32 KB),
+        /// `json`, `csv` or another format of `POST /sql?format=`, alone on stdout (what the statement printed goes to stderr).
+        #[arg(long, default_value = "table", value_parser = clap::builder::PossibleValuesParser::new(crate::answer::format_names()))]
+        format: String,
         query: String,
     },
     /// Back a lake up into a lake of its own: `pondra backup s3://b/prod s3://b/backups/prod`. Run
@@ -659,12 +663,12 @@ async fn run() -> anyhow::Result<()> {
             }
         }
         Cmd::Lead { dir, .. } => write::lead_only(&dir, &node::native(false)).await?,
-        Cmd::Backup { lake, to, retention_days } => sql_on_guest(&lake, &backup_sql(&to, retention_days), &[]).await?,
+        Cmd::Backup { lake, to, retention_days } => sql_on_guest(&lake, &backup_sql(&to, retention_days), &[], "table").await?,
         Cmd::Restore { from, to, at } => {
             let at = at.as_deref().map(backup::instant).transpose()?;
             println!("{}", serde_json::to_string_pretty(&backup::restore(&from, &to, at, &node::native(false)).await?)?);
         }
-        Cmd::Sql { dir, query, attach: attached } if write::checkpoint(&query) => {
+        Cmd::Sql { dir, query, attach: attached, format } if write::checkpoint(&query) => {
             // (the leader's work: a node that runs the lake is asked; with nobody leading, this process leads for the
             // moment, as a one-off write does, tiers the log, writes the catalog down, and ends, so a lake no node
             // serves can be kept tidy by a scheduled `pondra sql --dir … CHECKPOINT`)
@@ -674,10 +678,10 @@ async fn run() -> anyhow::Result<()> {
                 terms::Holder::Led(t) => {
                     println!("{}", crate::net::process().client(crate::net::Policy::Cluster).post(crate::tls::url(&format!("{}/sql", t.addr))).body("CHECKPOINT").send().await?.error_for_status()?.text().await?)
                 }
-                _ => sql_on_guest(&dir, &query, &attached).await?,
+                _ => sql_on_guest(&dir, &query, &attached, &format).await?,
             }
         }
-        Cmd::Sql { dir, query, attach: attached } => sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached).await?, // (`:memory:`: in this process's memory, as `serve`'s)
+        Cmd::Sql { dir, query, attach: attached, format } => sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached, &format).await?, // (`:memory:`: in this process's memory, as `serve`'s)
         Cmd::Token { dir, user, name } => {
             let here = node::native(false); // (a command of its own, not a guest: as `pondra lead`)
             let Ok(lake) = store::Lake::open(&dir, false, false, here.clone()).await else { anyhow::bail!("no lake at {dir} (pondra token takes a lake's folder, or its s3:// prefix)") };
@@ -703,8 +707,8 @@ async fn run() -> anyhow::Result<()> {
 /// (`node::Options::guest`), which answers it as `POST /sql` does, and ends. A plain query or an export (`COPY … TO`) reads;
 /// anything else may write, and leads the lake for the moment if nobody does; a write to a lake whose leader is alive but
 /// doesn't answer from here goes through the bucket's inbox (`write::by_inbox`). The output is what the node gives: the
-/// notices its procedures printed, then the answer.
-async fn sql_on_guest(dir: &str, query: &str, attached: &[String]) -> anyhow::Result<()> {
+/// notices its procedures printed, then the answer in `format` (`answer::format`; for any but `table`, the notices on stderr).
+async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str) -> anyhow::Result<()> {
     // `USE` sets a session's path, and this command has no session (`path.rs`).
     anyhow::ensure!(!path::is_use(query) && path::set_schema(query).is_none(), "{}", set::NO_SESSION);
     // DuckDB's INSTALL and LOAD answer a row naming what happened, as a page answers them (`extension.rs`).
@@ -720,16 +724,17 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String]) -> anyhow::Re
     // (the answer is read, and the node finished, on every path: a leader's term is given back whatever the answer)
     let job = url::form_urlencoded::byte_serialize(write::job().as_bytes()).collect::<String>();
     let answer = async {
-        let res = node.ask("POST", &format!("/sql?format=table&job={job}"), query.clone().into_bytes()).await?;
+        let res = node.ask("POST", &format!("/sql?format={format}&job={job}"), query.clone().into_bytes()).await?;
         let (ok, heard, sqlstate) = (res.status().is_success(), shell::notices(res.headers()), res.headers().get("x-pondra-sqlstate").cloned());
         let position = res.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-        anyhow::Ok((ok, heard, sqlstate, position, String::from_utf8_lossy(&body).into_owned()))
+        anyhow::Ok((ok, heard, sqlstate, position, body))
     }
     .await;
     let finished = node.finish().await; // (before anything prints: a guest that led waits for what it wrote to be durable)
-    let (ok, heard, sqlstate, position, mut body) = answer?;
+    let (ok, heard, sqlstate, position, body) = answer?;
     if !ok {
+        let mut body = String::from_utf8_lossy(&body).into_owned();
         // (where it stood in the text sent, as psql draws it: the line, and a `^` under the spot)
         if let Some(caret) = position.and_then(|p| crate::codes::caret(&query, p)) {
             body.push_str(&format!("\n{caret}"));
@@ -749,8 +754,18 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String]) -> anyhow::Re
         write::start_over("fenced while finishing", write::job(), &*life);
     }
     finished?;
-    print!("{heard}");
-    println!("{body}");
+    // (a table is read with what was printed before it; a program's format is the answer alone, its bytes as sent: a
+    // Parquet file's last bytes are its footer, so nothing follows a binary one, and a text one ends in one newline)
+    match format {
+        "table" => print!("{heard}"),
+        _ => eprint!("{heard}"),
+    }
+    let mut out = std::io::stdout().lock();
+    out.write_all(&body)?;
+    if !crate::answer::content_type(Some(format)).starts_with("application/vnd") && !body.ends_with(b"\n") {
+        out.write_all(b"\n")?;
+    }
+    out.flush()?; // (a binary answer ends with no newline, so nothing else flushes its last bytes)
     Ok(())
 }
 

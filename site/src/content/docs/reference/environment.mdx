@@ -153,7 +153,7 @@ A query is spread over the nodes of a cluster when that is cheaper than running 
 | `PONDRA_BUCKET_REQUESTS` | `256` | how many requests a node sends a bucket at once to start with. It halves when the bucket answers 503 or 429, and grows back, up to four times this |
 | `PONDRA_FILE_VERSIONS` | `50` | how many versions of each of the lake's files are kept ([versions](/pondra/reference/http/#files)) |
 | `PONDRA_FILE_VERSIONS_DAYS` | `90` | how many days a file's versions are kept (its newest always is) |
-| `PONDRA_KEYED_PAST` | off | `1`: a keyed table nobody else reads keeps, for its retention, the versions of its rows that its merges replace, in history files of its own. Nothing reads them yet: their cost is measured first, before `AT` on a keyed table reads them |
+| `PONDRA_KEYED_PAST` | off | `1`: a keyed table nobody else reads keeps, for its retention, the versions of its rows that its merges replace, in history files of its own, from the first tier round after every node of the lake reads them (lake format 11). Nothing reads them yet: their cost is measured first, before `AT` on a keyed table reads them |
 | `PONDRA_PURGE_ROWS` | `100000` | after `UPDATE`, `DELETE` and `MERGE` on an append table, its files are rewritten without the old rows once this many, or a tenth of the table, are waiting. A table that publishes a format is rewritten every round |
 | `PONDRA_LOCK_LEASE_SECS` | `60` | how long a row lock lasts on the leader without word from the transaction or write that holds it. A write whose answer was lost keeps its rows locked this long, since it may still land; another writer of those rows waits, or reaches its `lock_timeout` |
 | `PONDRA_INLINE_KB` | `64`, or `1024` with `--ack replicated` and `--replicas` above 1 | a write smaller than this is carried inside the commit. A bigger one is written as its own object first |
@@ -264,6 +264,7 @@ These print what a node does, on its standard error. Leave them off except when 
 | `PONDRA_DEBUG_FAIL_STEP` | unset | a step's number: that step of every spread query fails once on each node, so its second try runs. It prints nothing; tests use it to check that a retried step answers as one node does |
 | `PONDRA_DEBUG_FAIL_STEP_AFTER` | unset | a step's number: as `PONDRA_DEBUG_FAIL_STEP`, but the step fails once after its shuffle's buckets are kept, so its second try reads buckets a first try left. Tests use it |
 | `PONDRA_DEBUG_OPEN_TWICE` | unset | `1`: a node opens each shuffle's job twice at once on its first step, as a retry beside a first try still planning it does; both opens share one job. Tests use it |
+| `PONDRA_DEBUG_STEPPED` | unset | `1`: a shuffle this node coordinates runs its steps one after another, each once every member answered the one before, never all at once. For comparing the two ways (the speed gate); every answer is the same |
 | `PONDRA_TRACE_COMMIT` | unset | `1`: where the leader's commits spend their time, each stage's p50 and p95 once a minute on stderr |
 | `PONDRA_TRACE_PG` | unset | `1`: where each Postgres statement's time goes |
 | `PONDRA_TRACE_QUERY` | unset | `1`: where each HTTP `/sql` statement's time goes, stage by stage, as one line on stderr |

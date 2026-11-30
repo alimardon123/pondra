@@ -249,7 +249,7 @@ def sorts(con):
 def writes(con):
     """Frames and PySpark's names write as SQL does: CREATE TABLE … AS, INSERT, UPDATE, DELETE, and
     MERGE built with Delta Lake's names (delta-rs's and Delta on Spark's), against a model."""
-    from pondra.spark import DeltaTable, SparkSession, functions as F
+    from pondra.spark import DataFrame as SparkDataFrame, DeltaTable, SparkSession, functions as F
     o = con.table("orders").filter(col("id") < 100).select("id", "user", "qty")
     model = {r["id"]: dict(r) for r in o.rows()}
     o.write_table("w")
@@ -273,6 +273,23 @@ def writes(con):
     checks["merge (Delta on Spark's names)"] = after[30]["user"] == "yy" and after[6000]["user"] == "brand" and len(after) == 82
     spark.table("w").where(F.col("id") > 5000).write.mode("append").saveAsTable("w")
     checks["saveAsTable append"] = w.filter(col("id") > 5000).select(pondra.len()).item() == 2
+    # An overwrite is one commit (11-30 audit H3): one that fails leaves the rows, or the table, as they were
+    w.write_table("w_over")
+    n = con.table("w_over").select(pondra.len()).item()
+    def fails(write):
+        try:
+            write()
+            return False
+        except Exception:
+            return True
+    breaks = "SELECT CAST(user AS BIGINT) AS id, user, qty FROM w"  # (fails as it runs: a user's name isn't a number)
+    into = fails(lambda: SparkDataFrame(spark, con.sql(breaks)).write.insertInto("w_over", overwrite=True))
+    kept = con.table("w_over").select(pondra.len()).item() == n
+    made = fails(lambda: con.sql(breaks).write_table("w_over", mode="overwrite"))
+    kept = kept and con.table("w_over").select(pondra.len()).item() == n
+    spark.createDataFrame([(7, "seven", 7)], "id bigint, user string, qty bigint").write.insertInto("W_Over", overwrite=True)
+    checks["an overwrite is one commit: insertInto's and write_table's refused leave the rows; done, only the new ones"] = \
+        n > 0 and into and made and kept and con.table("w_over").rows() == [{"id": 7, "user": "seven", "qty": 7}]
     return checks
 
 
