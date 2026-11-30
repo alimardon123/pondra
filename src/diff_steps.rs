@@ -11,21 +11,29 @@
 //!   read where its database has them, as `data =>` reads another's (`redirect.rs`); `data => 'db'` reads `db`'s on
 //!   both, so the counts move with the code alone. A table has no steps: `0A000`.
 //!
-//! The call is answered as `pondra.diff` is, on the parsed tree: it becomes a query in its place (`diff::rewrite`),
-//! here of the counts, worked out as the front reads the call. Each side's steps run once, in order, from one plan of
-//! the side (`counted`): a step that a later one, or the query, reads is held as it runs, in the query's memory and
+//! The call is answered as `pondra.diff` is, on the parsed tree: it becomes a query in its place (`diff::rewrite`).
+//! The front works out the steps and their marks and plans each side's counts, and runs none of them: the query reads
+//! `pondra_diff_steps_counted('<id>')`, whose scan (`StepsExec`) counts them when the plan runs, so EXPLAIN, PREPARE and
+//! a Describe run no step (11-29 audit M3). Each side's steps run once, in order, from one plan of the side (`counted`): a step that a later one, or the query, reads is held as it runs, in the query's memory and
 //! `HOLD` bytes at most a side, and those read its rows there, until the last of them has run. A step nothing reads is
 //! counted alone, as is one past the line, whose readers then run it again. Counting each step with the steps before it ran a chain of N steps about
 //! N²/2 times (11-14 audit L7).
 use crate::diff::{Call, Side};
 use crate::front::{Host, Relation};
 use anyhow::Result;
-use datafusion::arrow::array::{AsArray, RecordBatch};
-use datafusion::arrow::datatypes::Int64Type;
+use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
+use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
+use datafusion::common::{plan_err, ScalarValue};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::datasource::{provider_as_source, MemTable};
+use datafusion::datasource::{provider_as_source, MemTable, TableType};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties};
 use datafusion::prelude::DataFrame;
 use datafusion::sql::sqlparser::ast;
 use futures::StreamExt;
@@ -70,18 +78,152 @@ struct Step {
     mark: Mark,
 }
 
-/// The query that answers `pondra.diff_steps(a, b)`.
+/// The query that answers `pondra.diff_steps(a, b)`: the steps marked, and each side's counts planned, kept in the
+/// statement's context for its plan to count (`Counted`). Where no statement runs, nothing would keep them: counted now,
+/// and answered as a list of values.
 pub(crate) async fn answer_of<H: Host + ?Sized>(host: &H, call: &Call) -> Result<String> {
     let (a, ran_a) = definition(host, &call.a, call.data.as_deref()).await?;
     let (b, ran_b) = definition(host, &call.b, call.data.as_deref()).await?;
     let parse = crate::expander::parse_query;
     let steps = steps(&parse(&a)?, &parse(&b)?);
-    let side = |ran: ast::Query| async move {
-        let frame = host.ask(&counting(&ran)).await?;
-        counted(frame, &ran, HOLD, |f| host.collect(f)).await
-    };
-    let (rows_a, rows_b) = (side(parse(&ran_a)?).await?, side(parse(&ran_b)?).await?);
-    Ok(answer(&steps, &rows_a, &rows_b))
+    let side = |ran: ast::Query| async move { anyhow::Ok(Counts { frame: host.ask(&counting(&ran)).await?, ran }) };
+    let planned = Arc::new(Planned { a: side(parse(&ran_a)?).await?, b: side(parse(&ran_b)?).await?, steps });
+    let n = planned.steps.len();
+    // (the LIMIT keeps the order where the call stands, a FROM's subquery, whose ORDER BY alone may be dropped)
+    if let Some(id) = crate::context::hand(planned.clone()) {
+        return Ok(format!("SELECT step, rows_a, rows_b, mark FROM {COUNTED}('{id}') ORDER BY ord LIMIT {n}"));
+    }
+    let (rows_a, rows_b) = planned.count(|f| host.collect(f)).await?;
+    Ok(answer(&planned.steps, &rows_a, &rows_b))
+}
+
+/// A call's steps, marked, and each side's counts planned (`counting`), not run.
+struct Planned {
+    steps: Vec<Step>,
+    a: Counts,
+    b: Counts,
+}
+
+/// One side's plan of its counts, and the query it was planned from.
+struct Counts {
+    frame: DataFrame,
+    ran: ast::Query,
+}
+
+impl Planned {
+    /// Each side's steps' rows (`counted`), `collect` running a count.
+    async fn count<F, Fut>(&self, collect: F) -> Result<(HashMap<String, i64>, HashMap<String, i64>)>
+    where
+        F: Fn(DataFrame) -> Fut,
+        Fut: Future<Output = Result<Vec<RecordBatch>>>,
+    {
+        let rows_a = counted(self.a.frame.clone(), &self.a.ran, HOLD, &collect).await?;
+        Ok((rows_a, counted(self.b.frame.clone(), &self.b.ran, HOLD, &collect).await?))
+    }
+
+    /// The answer's one batch, in step order (`answer`'s rows).
+    fn batch(&self, rows_a: &HashMap<String, i64>, rows_b: &HashMap<String, i64>) -> datafusion::error::Result<RecordBatch> {
+        let rows = |of: &HashMap<String, i64>, has: fn(&Step) -> bool| Int64Array::from(self.steps.iter().map(|s| of.get(&s.name).copied().filter(|_| has(s))).collect::<Vec<_>>());
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(0..self.steps.len() as i64)),
+            Arc::new(StringArray::from_iter_values(self.steps.iter().map(|s| s.name.as_str()))),
+            Arc::new(rows(rows_a, |s| s.in_a)),
+            Arc::new(rows(rows_b, |s| s.in_b)),
+            Arc::new(StringArray::from_iter_values(self.steps.iter().map(|s| s.mark.word()))),
+        ];
+        Ok(RecordBatch::try_new(answer_schema(), columns)?)
+    }
+}
+
+/// The table function a call's query reads: `pondra_diff_steps_counted('<id>')`, the counts the front planned under `id`
+/// in this statement (`context::hand`), counted as its plan runs.
+const COUNTED: &str = "pondra_diff_steps_counted";
+
+/// `pondra_diff_steps_counted` in every session (`engine::own`).
+pub(crate) fn register(ctx: &datafusion::prelude::SessionContext) { ctx.register_udtf(COUNTED, Arc::new(Counted)); }
+
+#[derive(Debug)]
+struct Counted;
+
+impl TableFunctionImpl for Counted {
+    fn call(&self, args: &[Expr]) -> datafusion::error::Result<Arc<dyn TableProvider>> {
+        let [Expr::Literal(ScalarValue::Utf8(Some(id)) | ScalarValue::Utf8View(Some(id)), _)] = args else { return plan_err!("{COUNTED}('<id>')") };
+        match crate::context::handed(id).and_then(|t| t.downcast::<Planned>().ok()) {
+            Some(planned) => Ok(Arc::new(Steps(planned))),
+            None => plan_err!("{COUNTED}('{id}'): no pondra.diff_steps call of this statement has that id"),
+        }
+    }
+}
+
+/// The answer's columns, with its order first (`ord`, which the call's query sorts by and leaves out).
+fn answer_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("ord", DataType::Int64, false),
+        Field::new("step", DataType::Utf8, false),
+        Field::new("rows_a", DataType::Int64, true),
+        Field::new("rows_b", DataType::Int64, true),
+        Field::new("mark", DataType::Utf8, false),
+    ]))
+}
+
+/// A call's counts as a table: its scan is a `StepsExec`.
+struct Steps(Arc<Planned>);
+
+impl std::fmt::Debug for Steps {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Steps({} steps)", self.0.steps.len()) }
+}
+
+#[async_trait::async_trait]
+impl TableProvider for Steps {
+    fn schema(&self) -> SchemaRef { answer_schema() }
+    fn table_type(&self) -> TableType { TableType::Temporary }
+    async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let schema = answer_schema();
+        let projected = Arc::new(schema.project(&projection.cloned().unwrap_or_else(|| (0..schema.fields().len()).collect()))?);
+        let props = PlanProperties::new(EquivalenceProperties::new(projected), Partitioning::UnknownPartitioning(1), EmissionType::Final, Boundedness::Bounded);
+        Ok(Arc::new(StepsExec { planned: self.0.clone(), projection: projection.cloned(), props: Arc::new(props) }))
+    }
+}
+
+/// Counts each side's steps when it runs (`counted`, the plan's own `collect` running a count), and gives one batch of
+/// the answer, in step order. EXPLAIN shows each side's steps.
+#[derive(Clone)]
+struct StepsExec {
+    planned: Arc<Planned>,
+    projection: Option<Vec<usize>>,
+    props: Arc<PlanProperties>,
+}
+
+impl std::fmt::Debug for StepsExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "StepsExec") }
+}
+
+impl DisplayAs for StepsExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let names = |side: &Counts| ctes(&side.ran).into_iter().map(|(n, _)| n).chain([FINAL.to_string()]).collect::<Vec<_>>().join(", ");
+        write!(f, "StepsExec: a=[{}], b=[{}]", names(&self.planned.a), names(&self.planned.b))
+    }
+}
+
+impl ExecutionPlan for StepsExec {
+    fn name(&self) -> &str { "StepsExec" }
+    fn properties(&self) -> &Arc<PlanProperties> { &self.props }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> { vec![] }
+    fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> { Ok(TreeNodeRecursion::Continue) }
+    fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { Ok(self) }
+    fn execute(&self, _: usize, _: Arc<TaskContext>) -> datafusion::error::Result<SendableRecordBatchStream> {
+        let (planned, projection) = (self.planned.clone(), self.projection.clone());
+        let out = futures::stream::once(async move {
+            let collect = |f: DataFrame| async move { anyhow::Ok(f.collect().await?) };
+            let (rows_a, rows_b) = planned.count(collect).await.map_err(crate::codes::for_datafusion)?;
+            let batch = planned.batch(&rows_a, &rows_b)?;
+            datafusion::error::Result::Ok(match &projection {
+                Some(p) => batch.project(p)?,
+                None => batch,
+            })
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), out)))
+    }
 }
 
 /// A side's definition as written (its steps' marks compare these), and as it runs: its names read where its database
@@ -152,7 +294,8 @@ fn body(q: &ast::Query) -> ast::Query {
     q
 }
 
-/// The query that answers the call: one row for each step, in order, with its rows on each side.
+/// The query that answers the call where no statement runs (`answer_of`): one row for each step, in order, with its rows
+/// on each side, as values.
 fn answer(steps: &[Step], rows_a: &HashMap<String, i64>, rows_b: &HashMap<String, i64>) -> String {
     let rows = |of: &HashMap<String, i64>, has: bool, name: &str| match of.get(name).filter(|_| has) {
         Some(n) => format!("CAST({n} AS BIGINT)"),
@@ -372,6 +515,42 @@ mod tests {
             };
             assert_eq!(got, want, "{sql}");
         }
+    }
+
+    /// A call's query plans its counts and runs none (11-29 audit M3): EXPLAIN shows a `StepsExec` with each side's steps
+    /// and runs no step, and the plan counts them as it runs, once each, in step order where the call stands. Another
+    /// statement finds none of them.
+    #[tokio::test]
+    async fn a_call_is_counted_when_its_plan_runs() {
+        let (ctx, ticks) = ticking();
+        register(&ctx);
+        let a = q("WITH s1 AS (SELECT tick(value) AS n FROM generate_series(1, 5)), s2 AS (SELECT n FROM s1 WHERE n > 2) SELECT n FROM s2");
+        let b = q("WITH s1 AS (SELECT tick(value) AS n FROM generate_series(1, 5)) SELECT n FROM s1");
+        let side = |q: &ast::Query| {
+            let (ctx, q) = (ctx.clone(), q.clone());
+            async move { Counts { frame: ctx.sql(&counting(&q)).await.unwrap(), ran: q } }
+        };
+        let planned = Arc::new(Planned { steps: steps(&a, &b), a: side(&a).await, b: side(&b).await });
+        let ticked = || ticks.load(std::sync::atomic::Ordering::Relaxed);
+        let lines = |batches: Vec<RecordBatch>| -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| if c.is_null(i) { "NULL".into() } else { array_value_to_string(c, i).unwrap() }).collect::<Vec<_>>().join(" | "))).collect()
+        };
+        crate::context::scope(async {
+            let id = crate::context::hand(planned).expect("a statement runs");
+            let sql = format!("SELECT step, rows_a, rows_b, mark FROM {COUNTED}('{id}') ORDER BY ord LIMIT 3");
+            let explained = ctx.sql(&format!("EXPLAIN {sql}")).await.unwrap().collect().await.unwrap();
+            let text = datafusion::arrow::util::pretty::pretty_format_batches(&explained).unwrap().to_string();
+            assert!(text.contains("StepsExec: a=[s1, s2, (final)], b=[s1, (final)]"), "{text}");
+            assert_eq!(ticked(), 0, "EXPLAIN runs no step");
+            let all = lines(ctx.sql(&sql).await.unwrap().collect().await.unwrap());
+            assert_eq!(all, ["s1 | 5 | 5 | same", "s2 | 3 | NULL | removed", "(final) | 3 | 5 | changed"]);
+            assert_eq!(ticked(), 10, "each side's s1 ran once");
+            let moved = lines(ctx.sql(&format!("SELECT step, mark FROM ({sql}) AS d WHERE mark <> 'same'")).await.unwrap().collect().await.unwrap());
+            assert_eq!(moved, ["s2 | removed", "(final) | changed"]);
+        })
+        .await;
+        let gone = ctx.sql(&format!("SELECT * FROM {COUNTED}('x')")).await.err().map(|e| e.to_string());
+        assert!(gone.as_deref().is_some_and(|e| e.contains("no pondra.diff_steps call of this statement")), "{gone:?}");
     }
 
     /// Each step runs once, and the later steps read its rows: a chain of four steps whose first ticks once a row ticks

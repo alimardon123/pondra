@@ -430,9 +430,10 @@ async fn finish(ctx: &SessionContext, plan: &Arc<dyn ExecutionPlan>, cut: Option
         false => vec![crate::spill::chain(parts, schema.clone())],
     };
     let input = Arc::new(StreamingTableExec::try_new(schema, parts, None, [], false, None)?) as Arc<dyn ExecutionPlan>;
-    let Some(cut) = cut else { return Ok(crate::query::collect(input, ctx.task_ctx()).await?) };
+    // (an answer with no rows still has its columns, typed as its plan runs them, as one run here has: `engine::kept`)
+    let Some(cut) = cut else { return Ok(crate::engine::kept(crate::query::collect(input.clone(), ctx.task_ctx()).await?, &input)) };
     let plan = plan.clone().transform_down(|p| Ok(if Arc::ptr_eq(&p, cut) { Transformed::yes(replace_children_if_necessary(p, vec![input.clone()])?) } else { Transformed::no(p) }))?.data;
-    Ok(crate::query::collect(plan, ctx.task_ctx()).await?)
+    Ok(crate::engine::kept(crate::query::collect(plan.clone(), ctx.task_ctx()).await?, &plan))
 }
 
 /// The tables of this lake a query reads that aren't sliced, as this node sees them now.
@@ -680,7 +681,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
         let purges = if p.purged > 0 { vec![(p.purged, 0)] } else { vec![] };
         // (a range's column is a stored name, as the files and the slice's scan know it: `ranges::named`)
         let meta = Arc::new({ let mut entry = (*base).clone(); entry.files = p.files.clone(); entry.tiered = after; entry.purges = purges; entry });
-        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None };
+        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None, splits: None };
         let table = crate::query::named(&ctx, Arc::new(pruned), &meta, deleted)?;
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;

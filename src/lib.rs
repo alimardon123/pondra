@@ -332,7 +332,9 @@ mod table_record;
 /// floors below never name one. The node's own settings come first, so an extension's may build on them. A session gets
 /// their function sets in this order, each seeing the ones before it, and
 /// where two name one function the later one's stays: Spark's first, so Pondra's own and Postgres's stay where Spark
-/// has the name too; MATCH_RECOGNIZE's after the ones its DEFINEs may call. The semantic layer's adds `AS MEASURE`.
+/// has the name too; MATCH_RECOGNIZE's after the ones its DEFINEs may call; the installed extensions' after the lake's own
+/// (Flight's, Python's), so a function of theirs keeps its name in a statement that names it. The semantic layer's adds
+/// `AS MEASURE`.
 
 pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
     static BUILT_IN: &[&dyn registry::Extension] = &[
@@ -357,8 +359,6 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &sso::SSO,
         &sparksql::SPARK,
         &engine::ENGINE,
-        #[cfg(feature = "lake")]
-        &extension::EXT_HOST,
         &pg_functions::POSTGRES,
         &matcher::MATCH_RECOGNIZE,
         &measures::SEMANTIC,
@@ -370,6 +370,8 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &udf::UDF,
         #[cfg(feature = "lake")]
         &pyfn::PYTHON,
+        #[cfg(feature = "lake")]
+        &extension::EXT_HOST,
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
         #[cfg(feature = "doors")]

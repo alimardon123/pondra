@@ -28,8 +28,8 @@ pub struct Languages(Vec<&'static Language>);
 impl crate::registry::Section for Languages {
     const NAME: &'static str = "languages";
 
-    /// Two languages can't answer to one name, nor share a table function, and each table function has a text pass
-    /// whose trigger is its name (`inline` runs only where one is written).
+    /// Two languages can't answer to one name, nor share a table function, and each table function has a look whose
+    /// trigger is its name, for the front's tree pass that inlines it (`inline_tree` runs only where one is written).
     fn check(&self, r: &crate::registry::Registry) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
         for l in &self.0 {
@@ -40,7 +40,7 @@ impl crate::registry::Section for Languages {
             }
             if let Some(f) = l.inline {
                 if !r.find::<crate::passes::Passes>().is_some_and(|p| p.marked(f)) {
-                    return Err(format!("{}'s table function {f} has no text pass that it triggers", l.name));
+                    return Err(format!("{}'s table function {f} has no look that it triggers", l.name));
                 }
             }
         }
@@ -85,19 +85,29 @@ pub fn get() -> &'static Languages {
 /// names (`path::door`), a routine's call binds its parameters (`routines::bind`), and the front expands it (`front.rs`, a
 /// text pass of the language's extension that runs this).
 pub fn inline(sql: &str) -> Result<String> {
-    let languages = get();
-    if !languages.0.iter().filter_map(|l| l.inline).any(|f| crate::text::contains_ci(sql, f)) {
+    if !calls(sql) {
         return Ok(sql.to_string());
     }
     let Ok(mut stmts) = crate::parsed::generic(sql) else { return Ok(sql.to_string()) }; // (its own error later, as written)
-    let mut found = Found { languages, any: false };
-    if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut found) {
-        return Err(e);
-    }
-    Ok(match found.any {
-        true => crate::text::text_kept(stmts), // (kept as its print's parse: the door, the binder and the front read the tree)
+    Ok(match inline_tree(&mut stmts)? {
+        true => crate::text::text_kept(stmts), // (kept as its print's parse: the door and the binder read the tree)
         false => sql.to_string(),
     })
+}
+
+/// Whether `sql` may call a language's table function (`spark_sql`): its name is in it.
+pub fn calls(sql: &str) -> bool { get().0.iter().filter_map(|l| l.inline).any(|f| crate::text::contains_ci(sql, f)) }
+
+/// Each language's table function in a FROM of `stmts` replaced by its query, as `inline` does to a text: whether there
+/// was one. The front's tree pass (`sparksql::tree_pass`) runs it on the statement's tree.
+pub fn inline_tree(stmts: &mut [Statement]) -> Result<bool> {
+    let mut found = Found { languages: get(), any: false };
+    for s in stmts.iter_mut() {
+        if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut found) {
+            return Err(e);
+        }
+    }
+    Ok(found.any)
 }
 
 struct Found {
@@ -179,7 +189,7 @@ mod tests {
         static B: Language = Language { name: "b", names: &[], parse: none, inline: None, about: "B" };
         static UPPER: Language = Language { name: "c", names: &["Dee"], parse: none, inline: None, about: "C" };
         static UNMARKED: Language = Language { name: "e", names: &[], parse: none, inline: Some("e_sql"), about: "E" };
-        for (two, said) in [([&A, &B], "b: a language's name"), ([&A, &UPPER], "Dee: a language's name"), ([&A, &UNMARKED], "e's table function e_sql has no text pass")] {
+        for (two, said) in [([&A, &B], "b: a language's name"), ([&A, &UPPER], "Dee: a language's name"), ([&A, &UNMARKED], "e's table function e_sql has no look")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static Language>> = std::sync::Mutex::new(vec![]);
                 *TWO.lock().unwrap() = two.to_vec();
