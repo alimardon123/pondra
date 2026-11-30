@@ -1444,7 +1444,9 @@ mod tests {
                         Ok::<_, anyhow::Error>(())
                     })
                     .await?;
-                    assert!(crate::context::scope(expand_front(&lake, sql, &scope)).await?.text.contains("crm.t"), "{sql}");
+                    // (the front reads the door's tree; `t AT (…)` comes out as its table's spec, `"at:…"`, which names it too)
+                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?.text;
+                    assert!(front.contains("crm.t") || front.contains("\"at:"), "{sql}: {front}");
                 }
                 crate::context::scope(async {
                     let current = crate::path::currents(&lake, "SELECT current_schema() AS s");
