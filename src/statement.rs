@@ -83,7 +83,8 @@ async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wi
 /// session's language reads it (phase 1 is a door's: a procedure a Spark session calls runs as written). Nothing it
 /// asks is answered from a door's results cache or kept in one (`Rows`).
 pub async fn run_rows(app: &App, req: Request, how: How<'_>, who: Who) -> Result<crate::answer::Whole> {
-    match crate::context::scope(ran(app, req, how, who, &Rows)).await? {
+    let sent = req.sql.clone(); // (an error that stood at a spot in the text as sent says where, as `run` says it: `parsed::located`)
+    match crate::context::scope(ran(app, req, how, who, &Rows)).await.map_err(|e| crate::parsed::located(&sent, e))? {
         Ran::Plain(answer) => answer.whole(),
         Ran::Script(whole) => Ok(whole),
     }
@@ -328,8 +329,10 @@ pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Res
     if routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
         return Ok(Described::Runs);
     }
-    if crate::write::parse(&read).is_some() {
-        return Ok(Described::Count);
+    match crate::write::parse(&read) {
+        Some(crate::write::Stmt::Refused(code, why)) => return Err(crate::codes::coded(code, why)), // (refused in its own words, as its run is: 11-30 audit L11)
+        Some(_) => return Ok(Described::Count),
+        None => {}
     }
     Ok(match plain_of(app, &read, scope).await? {
         Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
@@ -344,6 +347,16 @@ pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Res
 /// is called a read.)
 pub(crate) fn is_write(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some()))
+}
+
+/// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
+/// `Refused`, as `routines::one_of` raises it: its code and its words). A read-only door asks it of a text `is_write`
+/// says writes, so EXPORT DATABASE or ALTER TOKEN answers why it is refused, not "use the write tool" (25006).
+pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
+    routines::split(sql).iter().find_map(|one| match crate::write::parse(one) {
+        Some(crate::write::Stmt::Refused(code, why)) => Some(crate::codes::coded(code, why)),
+        _ => None,
+    })
 }
 
 /// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`): the key lookup, the
@@ -694,5 +707,19 @@ mod tests {
         let refused = in_language("spark", "FROM t SELECT a").unwrap_err();
         assert_eq!(crate::codes::of(&refused), "42601", "{refused:#}");
         assert!(format!("{refused:#}").starts_with("Spark SQL: "), "{refused:#}");
+    }
+
+    /// A statement refused by its words is that refusal at a read-only door (0A000, in the entry's words), not 25006; a
+    /// write that is taken has none to give.
+    #[test]
+    fn a_refused_statement_is_its_refusal_before_a_write() {
+        let export = super::refused("EXPORT DATABASE 'x'").expect("refused");
+        assert_eq!(crate::codes::of(&export), "0A000");
+        assert!(crate::codes::words(&export).starts_with("EXPORT DATABASE and IMPORT DATABASE are not supported yet"), "{export:#}");
+        let alter = super::refused("ALTER TOKEN t RENAME TO u").expect("refused");
+        assert_eq!(crate::codes::of(&alter), "0A000");
+        assert!(crate::codes::words(&alter).contains("a token is never changed"), "{alter:#}");
+        assert!(super::refused("INSERT INTO t VALUES (1)").is_none());
+        assert!(super::is_write("INSERT INTO t VALUES (1)"));
     }
 }

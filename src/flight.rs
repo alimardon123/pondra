@@ -333,7 +333,10 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 /// it comes back as its bytes (`Flown::Ipc`), which carry their own schema.
 async fn query(app: &App, sql: &str, who: crate::routines::Who) -> Result<Flown, Status> {
     if statement::is_write(sql) {
-        return Err(refused("25006", "this changes data or a transaction: a query's ticket reads only (CommandStatementUpdate writes)"));
+        return Err(match statement::refused(sql) {
+            Some(refusal) => Worded::of(&who.scope).status(refusal), // (one the door refuses by name: its own refusal, not 25006)
+            None => refused("25006", "this changes data or a transaction: a query's ticket reads only (CommandStatementUpdate writes)"),
+        });
     }
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None };

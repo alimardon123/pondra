@@ -267,7 +267,8 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
 /// the session's variables; several statements run as a script.
 async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<String> {
     if crate::statement::is_write(sql) {
-        return Err(crate::codes::coded("25006", "this changes data or a transaction: use the write tool")); // (a read-only tool: Postgres's read_only_sql_transaction)
+        // (a read-only tool: Postgres's read_only_sql_transaction; one the door refuses by name gets its own refusal)
+        return Err(crate::statement::refused(sql).unwrap_or_else(|| crate::codes::coded("25006", "this changes data or a transaction: use the write tool")));
     }
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None };

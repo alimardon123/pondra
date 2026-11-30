@@ -2722,6 +2722,14 @@ def clients():
     checks["a lone BEGIN through write with no session: 0A000, named (send initialize and keep the Mcp-Session-Id); through query: 25006"] = \
         lone_write[0] == 200 and lone_write[2]["result"]["isError"] and "SQLSTATE 0A000: a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives" in lone_write[2]["result"]["content"][0]["text"] \
         and lone_query[2]["result"]["isError"] and "SQLSTATE 25006" in lone_query[2]["result"]["content"][0]["text"] and "use the write tool" in lone_query[2]["result"]["content"][0]["text"]
+    # A statement the registry refuses by its words is refused by them through the query tool (0A000), before the write check says 25006;
+    # an INSERT is still a write (25006, use the write tool) (11-30 audit L11)
+    refused_query = {s: mcp_raw("w-tok", "tools/call", {"name": "query", "arguments": {"sql": s}}) for s in ("EXPORT DATABASE 'x'", "ALTER TOKEN t RENAME TO u", "INSERT INTO t VALUES (1)")}
+    said_query = {s: refused_query[s][2]["result"]["content"][0]["text"] for s in refused_query}
+    checks["MCP's query tool: EXPORT DATABASE and ALTER TOKEN answer 0A000 in their words; an INSERT is still 25006, use the write tool (11-30 audit L11)"] = \
+        said_query["EXPORT DATABASE 'x'"].startswith("SQLSTATE 0A000: EXPORT DATABASE and IMPORT DATABASE are not supported yet") \
+        and said_query["ALTER TOKEN t RENAME TO u"].startswith("SQLSTATE 0A000: ALTER TOKEN isn't supported: a token is never changed") \
+        and said_query["INSERT INTO t VALUES (1)"].startswith("SQLSTATE 25006") and "use the write tool" in said_query["INSERT INTO t VALUES (1)"]
     # Sessions: initialize gives an Mcp-Session-Id that holds until DELETE; after DELETE, or for an id this node never made, a call is
     # 404 (-32001) so the client initializes again, and DELETE of such an id is 404; a call with no session header is stateless
     sid = mcp_raw("r-tok", "initialize", {"protocolVersion": "2025-06-18"})[1]["mcp-session-id"]
@@ -24759,6 +24767,10 @@ def listings():
         and isinstance(keyed["boss"], dict) and keyed["boss"]["kind"] == "upsert" and keyed["boss"]["key"] == ["k"]
     checks["a query that calls nextval or setval is a write: MCP's query tool and a Flight ticket refuse it, 25006 (11-08 audit L9)"] = \
         all("25006" in moved[k] or "changes data" in moved[k] for k in moved)
+    # (11-30 audit L11: a Flight ticket refuses a statement the registry refuses by its words in those words, not 25006 as a write)
+    flight_refused = flight_says("EXPORT DATABASE 'x'")
+    checks["a Flight ticket answers EXPORT DATABASE in its own words (EXPORT DATABASE and IMPORT DATABASE are not supported yet), not 25006 (11-30 audit L11)"] = \
+        "EXPORT DATABASE and IMPORT DATABASE are not supported yet" in flight_refused and "25006" not in flight_refused
     checks["a procedure's MCP tool is described by its COMMENT ON; its body's first line only to one who may see its code (11-08 audit L9)"] = \
         all(isinstance(d, dict) for d in described.values()) and "Says hello" in described["ann"]["told"] and "Says hello" in described["boss"]["told"] \
         and "the body's own line" not in described["ann"]["noted"] and "the body's own line" in described["boss"]["noted"]
