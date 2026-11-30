@@ -1700,8 +1700,6 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let ctx = crate::set::apply(session).await?; // (the session's `SET datafusion.…`)
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
-    crate::udf::register(lake, &ctx).await?; // the lake's own functions (`POST /functions/…`)
-    crate::pyfn::register(lake, &ctx).await?; // …and its Python functions (`CREATE FUNCTION … LANGUAGE python`)
     let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
     for (_, v) in temps.iter_mut() {
@@ -1734,7 +1732,16 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(m) => m.functions.contains(&f.to_lowercase()),
         None => mentions(&text, f),
     };
-    crate::extension::functions(lake, &ctx, &calls).await?; // the installed extensions' functions it names (`INSTALL … FROM`, ADR-075; a page refuses them)
+    // (the functions the lake's users made that it names, `engine::Tier::Mentioned`: Flight's (`POST /functions/…`), Python's
+    // (`CREATE FUNCTION … LANGUAGE python`), the installed extensions' (`INSTALL … FROM`, ADR-075; a page refuses them). Every
+    // one but the extensions' where it may list the session's functions or call one its text and its views' don't show: a
+    // listing, SHOW FUNCTIONS, a text the parser doesn't take, anything but a query (a write's rows, a procedure, EXECUTE),
+    // and a lake with others attached (their views are planned here, below))
+    let every = listing || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(|t| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema"))));
+    let wanted = crate::engine::Calls { named: &calls, every };
+    for add in crate::registry::get().section::<crate::engine::Functions>().of_mentioned() {
+        add(lake, &ctx, &wanted).await?;
+    }
     if crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open") {
         crate::matcher::register(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
     }
@@ -2453,20 +2460,74 @@ mod tests {
                         puts.push((crate::udf::key(&format!("fl{i}")), serde_json::to_vec(&f)?));
                     }
                     lake.cat.commit(puts, &[]).await?;
+                    crate::udf::forget(&lake); // (its list is kept a second)
                 }
                 let ctx = lake.session();
                 let session = took!({ let _ = lake.session(); });
                 let state = took!({ let _ = lake.sessions.lock().unwrap().get(&lake.partitions()).cloned(); });
-                let flight = took!({ crate::udf::register(&lake, &ctx).await? });
-                let python = took!({ crate::pyfn::register(&lake, &ctx).await? });
+                let (none, every) = (crate::engine::Calls { named: &|_| false, every: false }, crate::engine::Calls { named: &|_| false, every: true });
+                let flight = took!({ crate::udf::register(&lake, &ctx, &every).await? });
+                let python = took!({ crate::pyfn::register(&lake, &ctx, &every).await? });
+                let unnamed = took!({ crate::udf::register(&lake, &ctx, &none).await?; crate::pyfn::register(&lake, &ctx, &none).await? });
                 let one = took!({ let _ = session_for(&lake, "SELECT 1", "", None, &scope).await?; });
+                // (the rest of `session_reading`'s own work for SELECT 1, part by part)
+                let caught = took!({ let _r = lake.state::<crate::readings::Readings>()?.begin(); lake.caught_up().await? });
+                let set = took!({ let _ = crate::set::apply(ctx.clone()).await?; });
+                let records = took!({ let _ = named_records(&lake, &ctx, &["SELECT 1"], &scope).await?; });
+                let schemas = took!({ let _ = crate::ddl::schemas(&lake).await?; lake.cat.settle().await? });
+                let installed = took!({ crate::extension::functions(&lake, &ctx, &|_| false).await? });
                 let point = "SELECT v FROM kv WHERE k = 1";
                 let read = took!({ let _ = session_for(&lake, point, "", None, &scope).await?; });
                 let planned = took!({ let ctx = session_for(&lake, point, "", None, &scope).await?; crate::engine::sql(&ctx, point).await?.create_physical_plan().await?; });
-                println!("{round}, µs per statement:\n  lake.session() {session:.1} (its state's copy {state:.1}; its catalog and the lake's functions {:.1})\n  Flight functions {flight:.1}, Python functions {python:.1}\n  session_for: SELECT 1 {one:.1}, a point read {read:.1}; planned {planned:.1}", session - state);
+                println!("{round}, µs per statement:\n  lake.session() {session:.1} (its state's copy {state:.1}; its catalog and the lake's functions {:.1})\n  every Flight function {flight:.1}, every Python function {python:.1}; none of them named {unnamed:.1}\n  session_for: SELECT 1 {one:.1}, a point read {read:.1}; planned {planned:.1}\n  in SELECT 1's: readings and caught up {caught:.1}, SET {set:.1}, its names' records {records:.1}, schemas and settle {schemas:.1}, extensions {installed:.1}", session - state);
             }
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        })
+        .await
+    }
+
+    /// A statement's session has the functions the lake's users made only where it may call them (`engine::Tier::Mentioned`):
+    /// a Python function and a Flight one are in the session of a query that calls them, or reads a view that does, of one
+    /// that lists the session's functions, and of anything but a query; and in no other, nor in the session the lake keeps.
+    /// One with a built-in's name is in every statement's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_has_the_lakes_own_functions_it_names() -> anyhow::Result<()> {
+        crate::auth::as_node(async move {
+            use super::*;
+            use datafusion::execution::FunctionRegistry;
+            let url = format!("memory://named-functions-{}", uuid::Uuid::new_v4().simple());
+            let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+            crate::write::create_table(&lake, "kv", r#"{"columns": [["k", "Int64"], ["v", "Utf8"]]}"#).await?;
+            let python = serde_json::json!({"kind": "macro", "params": [{"name": "x", "type": "BIGINT"}], "language": "python", "body": "return x", "returns": "BIGINT"});
+            let flight = crate::udf::Udf { flight: "http://127.0.0.1:1".into(), args: vec!["Int64".into()], returns: "Int64".into(), rows: None };
+            let view = serde_json::json!({"sql": "SELECT fl(k) AS f FROM kv"});
+            lake.cat.commit(vec![(crate::routines::key("py"), serde_json::to_vec(&python)?), (crate::udf::key("fl"), serde_json::to_vec(&flight)?), ("q/v".into(), serde_json::to_vec(&view)?)], &[]).await?;
+            let scope = crate::auth::Principal::node().scope;
+            let has = |sql: &'static str| {
+                let (lake, scope) = (lake.clone(), scope.clone());
+                async move {
+                    let ctx = session_for(&lake, sql, "", None, &scope).await?;
+                    anyhow::Ok((ctx.udf("py").is_ok(), ctx.udf("fl").is_ok()))
+                }
+            };
+            assert_eq!(has("SELECT v FROM kv WHERE k = 1").await?, (false, false), "a query that names neither");
+            assert_eq!(has("SELECT py(k), FL(k) FROM kv").await?, (true, true), "one that calls both, whatever their case");
+            assert_eq!(has("SELECT 'py(1)' AS s").await?, (false, false), "a name in a string calls nothing");
+            assert_eq!(has("SELECT f FROM v").await?, (false, true), "a view that calls one");
+            assert_eq!(has("SHOW FUNCTIONS").await?, (true, true), "a listing of the session's functions");
+            assert_eq!(has("SELECT routine_name FROM information_schema.routines").await?, (true, true));
+            assert_eq!(has("INSERT INTO kv SELECT 1, 'a'").await?, (true, true), "a write, which may plan what its text doesn't show");
+            // (a statement's are its own: the session the lake keeps has none of them)
+            assert!(lake.session().udf("py").is_err() && lake.session().udf("fl").is_err(), "nothing of a statement's is kept");
+            // (a Flight function with a built-in's name stands in for it, named or not: no reading of a text rules a call out)
+            let abs = crate::udf::Udf { flight: "http://127.0.0.1:1".into(), args: vec!["Int64".into()], returns: "Int64".into(), rows: None };
+            lake.cat.commit(vec![(crate::udf::key("abs"), serde_json::to_vec(&abs)?)], &[]).await?;
+            crate::udf::forget(&lake);
+            let ctx = session_for(&lake, "SELECT 1", "", None, &scope).await?;
+            assert_eq!(ctx.udf("abs")?.signature().volatility, datafusion::logical_expr::Volatility::Volatile, "the Flight function, in a statement that names no abs");
+            lake.cat.close().await?;
             Ok(())
         })
         .await

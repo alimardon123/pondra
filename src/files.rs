@@ -33,7 +33,7 @@ use std::sync::Arc;
 const FETCHES: usize = 8; // objects read at once by file_read
 const BIGGEST: usize = 256 << 20; // the largest object file_read will return
 
-pub fn register(ctx: &SessionContext, lake: Arc<Lake>) {
+pub fn register(ctx: &SessionContext, lake: std::sync::Weak<Lake>) {
     ctx.register_udtf("files", Arc::new(Listing(lake.clone())));
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(FileRead { lake, signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
 }
@@ -49,7 +49,7 @@ fn refusal(e: anyhow::Error) -> datafusion::error::DataFusionError {
 
 /// The objects under a prefix: `files('photos/')`, or `files()` for everything under `files/`.
 #[derive(Debug)]
-struct Listing(Arc<Lake>);
+struct Listing(std::sync::Weak<Lake>); // (in the session the lake keeps: `engine::Tier::Lake`)
 
 impl TableFunctionImpl for Listing {
     fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
@@ -58,7 +58,7 @@ impl TableFunctionImpl for Listing {
             [Expr::Literal(ScalarValue::Utf8(Some(p)) | ScalarValue::Utf8View(Some(p)), _)] => under_files(p).map_err(refusal)?,
             _ => return plan_err!("files('<prefix>')"),
         };
-        Ok(Arc::new(Files { lake: self.0.clone(), prefix, schema: files_schema() }))
+        Ok(Arc::new(Files { lake: crate::engine::lake_of(&self.0)?, prefix, schema: files_schema() }))
     }
 }
 
@@ -110,12 +110,12 @@ impl TableProvider for Files {
 /// `file_read(path)`: an object's bytes (null if it isn't there).
 #[derive(Debug)]
 struct FileRead {
-    lake: Arc<Lake>,
+    lake: std::sync::Weak<Lake>, // (as `Listing`)
     signature: Signature,
 }
 
 impl PartialEq for FileRead {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.lake, &other.lake) }
+    fn eq(&self, other: &Self) -> bool { self.lake.ptr_eq(&other.lake) }
 }
 impl Eq for FileRead {}
 impl std::hash::Hash for FileRead {
@@ -138,12 +138,13 @@ impl AsyncScalarUDFImpl for FileRead {
             None => return exec_err!("file_read(path)"),
         };
         let paths = paths.as_string::<i32>();
+        let lake = &crate::engine::lake_of(&self.lake)?;
         let read = |i: usize| async move {
             if !paths.is_valid(i) {
                 return anyhow::Ok(None);
             }
             let path = under_files(paths.value(i))?; // (a path the workspace keeps is refused, not read as a missing file)
-            let bytes = self.lake.object(&path).await.ok();
+            let bytes = lake.object(&path).await.ok();
             anyhow::Ok(bytes.filter(|b| b.len() <= BIGGEST))
         };
         let bytes: Vec<_> = futures::stream::iter((0..paths.len()).map(read)).buffered(FETCHES).try_collect().await.map_err(refusal)?;
