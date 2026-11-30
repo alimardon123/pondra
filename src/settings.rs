@@ -675,7 +675,12 @@ pub fn renamed(given: &str) -> Option<String> {
         _ if given.to_ascii_uppercase().starts_with("PONDRA_") => now.var.to_string(),
         _ => now.name(),
     };
-    Some(format!("{given} is now {named}: a setting's old name is refused, not read"))
+    // (a time's old name took seconds, where its new one reads a bare number as ms: say so, so no value is read in the wrong unit)
+    let unit = match now.kind == Kind::Time {
+        true => " (under it a bare number is ms: write 30s for seconds)",
+        false => "",
+    };
+    Some(format!("{given} is now {named}: a setting's old name is refused, not read{unit}"))
 }
 
 /// The node's or session's setting a session names (`SET memory_gb`, `SET search_path`), by its short name or another
@@ -762,6 +767,8 @@ mod tests {
         assert_eq!(said("PONDRA_CACHE_MB").as_deref(), Some("PONDRA_CACHE_MB is now PONDRA_MEMORY_CACHE_MB"));
         assert_eq!(said("Spill_MB").as_deref(), Some("Spill_MB is now shuffle_memory_mb"));
         assert_eq!(said("--user-timeout").as_deref(), Some("--user-timeout is now PONDRA_USER_STATEMENT_TIMEOUT"));
+        assert!(renamed("PONDRA_USER_TIMEOUT").is_some_and(|w| w.contains("a bare number is ms")), "a time's old name says its unit");
+        assert!(renamed("PONDRA_CACHE_MB").is_some_and(|w| !w.contains("a bare number is ms")), "a size's old name doesn't");
         assert!(["PONDRA_MEMORY_CACHE_MB", "memory_gb", "statement_timeout", "PONDRA_NOTHING", ""].iter().all(|n| renamed(n).is_none()));
         for s in all() {
             assert!(s.was.iter().all(|w| find(w).is_none() && w.starts_with("PONDRA_")), "{}: an old name is no setting's now", s.var);

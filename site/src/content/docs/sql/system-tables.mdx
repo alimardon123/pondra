@@ -514,8 +514,11 @@ Postgres, Flight or MCP client, and a node in a program's process, in memory or 
 only a served node has (its role, the cluster, its leader's commits, jemalloc's count, the tables' totals) is in
 `/metrics` alone.
 
-The whole process's metrics, every database it serves (the queries' turns, `bucket_turns`, `ai_requests_total`), are
-read by a reader whose grants cover everything: a user with narrower grants gets each as a metric with no sample now.
+The whole process's metrics, every database it serves (the queries' turns, `bucket_turns`, `ai_requests_total`,
+`resident_bytes`), are read by whoever runs the nodes (their tokens, the program that started them) and by anyone at a
+node with no tokens and no users. A user who signs in, a database's superuser too, gets each as one row with a null
+`value`, labelled `withheld=process`: under `pondra serve <folder>` the other databases' buckets and work are not theirs
+to see. `GET /metrics` leaves the same metrics out for that reader.
 
 | Column | Meaning |
 |---|---|
