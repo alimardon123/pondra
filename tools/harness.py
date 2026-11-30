@@ -2304,16 +2304,18 @@ def serverless_guest(port):
     checks["f on a lake nobody leads, a CALL that writes and two statements in one argument both write and answer"] = \
         rc8 == 0 and rc9 == 0 and shown(out9, 12) and count() == 12
 
-    # g. A bad statement prints Error: with the words a node's POST /sql gives it, and exits 1
+    # g. A bad statement prints Error: with the words a node's POST /sql gives it, and where it stood as psql draws it (the
+    # node's x-pondra-position: the table's name, E1), and exits 1
     node = Node(lake, port).start()
     ready_at(port)
     conn = http_client.HTTPConnection("127.0.0.1", port, timeout=30)
     conn.request("POST", "/sql", b"SELECT * FROM no_such_table")
     reply = conn.getresponse()
-    words = reply.read().decode().strip()
+    words, stood = reply.read().decode().strip(), reply.getheader("x-pondra-position")
     rc10, _, err10 = run("SELECT * FROM no_such_table")
+    caret = "LINE 1: SELECT * FROM no_such_table\n" + " " * len("LINE 1: SELECT * FROM ") + "^"
     checks["g a bad statement prints Error: with a node's words for it, and exits 1"] = \
-        reply.status != 200 and rc10 == 1 and err10 == f"Error: {words}"
+        reply.status != 200 and rc10 == 1 and stood == "15" and err10 == f"Error: {words}\n{caret}"
     node.kill()
 
     # i. On a lake nobody leads, CREATE MATERIALIZED VIEW answers once its view is filled, with the rows already there (the
