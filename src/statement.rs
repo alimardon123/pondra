@@ -322,8 +322,14 @@ pub enum Described {
 
 /// What `sql`'s answer will be, without running it, as `scope` would be answered: Flight's GetFlightInfo asks it (and a
 /// prepared statement's Describe may). Phase 1 (the session's language), then for one plain statement the front and its
-/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited.
+/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited. It is read as a
+/// statement of its own (`context::scope`), as `run` reads one: what the front makes for its plan is kept there, so a
+/// `pondra.diff_steps` call is planned, not counted (11-30 audit M5).
 pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
+    crate::context::scope(describe_in(app, sql, scope)).await
+}
+
+async fn describe_in(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
     let read = as_pondra(sql)?;
     if routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
         return Ok(Described::Runs);
