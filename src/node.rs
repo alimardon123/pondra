@@ -1283,15 +1283,30 @@ mod tests {
                     crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap()
                 }
             };
+            // (a lake held in memory loads a file's columns on its first read, `hot`: once the last query's loads are done,
+            // they are let go of, so the next reads the table's files from the store, the path this is about)
+            let cold = || async {
+                let hot = app.lake.hot();
+                for _ in 0..2000 {
+                    if hot.usage().2 == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert_eq!(hot.usage().2, 0, "the last query's loads are done");
+                hot.trim(usize::MAX);
+                assert_eq!(hot.usage().0, 0, "no column is held");
+            };
             let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
             for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
                 let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
+                cold().await;
                 let b = run(sql.clone()).await;
                 assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order}");
+                cold().await;
                 let told = datafusion::arrow::util::pretty::pretty_format_batches(&run(format!("EXPLAIN ANALYZE {sql}")).await).unwrap().to_string();
-                // (of the files read from the store: the newest may be read from memory, once its columns are kept there)
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
-                assert!(opened.is_some_and(|(all, read)| all >= 5 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
+                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
             }
         })
         .await
