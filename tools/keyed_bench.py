@@ -129,7 +129,7 @@ def run_shape(lake, shape):
 
 def main():
     lake = harness.new_lake()
-    node = Node(lake, A.port, env={"PONDRA_KEYED_PAST": "1"} if A.past else None, tier_secs=0, retain_secs=10 ** 6).start()
+    node = Node(lake, A.port, env={"PONDRA_KEYED_PAST": "1" if A.past else "off"}, tier_secs=0, retain_secs=10 ** 6).start()
     shapes = {s: run_shape(lake, s) for s in A.shapes}  # one after another: each tier call moves only its table
     print(json.dumps({"keys": A.keys, "rounds": A.rounds, "updates_per_round": A.updates, "shapes": shapes}, indent=1))
     node.kill()

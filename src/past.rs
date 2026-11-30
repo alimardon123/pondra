@@ -67,12 +67,13 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     let Was { meta, deleted: kept, name: local, upto } = was(lake, t, meta, local, &at, upto, scope).await?;
     let kept: Option<Option<Arc<TableMeta>>> = kept.map(|d| d.map(Arc::new)); // (Some: a table set aside, and its `$deleted` kept with it)
     readable(t, &meta)?; // (the table it replaced, when the asked time is before that)
-    if let Some((v, ms)) = kept_since(&meta) {
-        ensure!(!before(&at, v, ms), "{t} AT (…): its past is kept from version {v} ({}) on (its retention: ALTER TABLE {t} SET (retention = '7 days') keeps more from now on)", stamp(ms));
+    // (a moment the table has no past for is a value out of its range: 22023, as a bad argument is)
+    if let Some((v, ms)) = kept_since(&meta).filter(|(v, ms)| before(&at, *v, *ms)) {
+        return Err(crate::codes::coded("22023", format!("{t} AT (…): its past is kept from version {v} ({}) on (its retention: ALTER TABLE {t} SET (retention = '7 days') keeps more from now on)", stamp(ms))));
     }
-    if let Some((v, ms)) = meta.made {
+    if let Some((v, ms)) = meta.made.filter(|(v, ms)| before(&at, *v, *ms)) {
         // (strictly before `v`: at `v` itself the table may already be there, as after CREATE TABLE)
-        ensure!(!before(&at, v, ms), "{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms));
+        return Err(crate::codes::coded("22023", format!("{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms))));
     }
     if !meta.key.is_empty() {
         let rows = keyed(lake, ctx, &local, &meta, &at, upto, sys, scope).await?;
