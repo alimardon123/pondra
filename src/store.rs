@@ -854,9 +854,9 @@ pub struct TableMeta {
     /// replaced names them, and its change is carried over by their rows' ids (`adopt::carry`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced: Vec<DataFile>,
-    /// A keyed table's past (`tier::keeps_past`): the versions its folds and merges let go, each with the time its next
-    /// one came (`_dead_at`), kept until that is older than the table's retention. Only `AT` reads them; its own files
-    /// keep one row per key.
+    /// A keyed table's past (`tier::keeps_past`): the versions its folds and merges let go, each with the time and the
+    /// version its next one came (`_dead_at`, `_dead_in`), kept until that is older than the table's retention. Only `AT`
+    /// reads them; its own files keep one row per key. Once some have gone, `past_from` says from where it is whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<DataFile>,
     #[serde(default)]
