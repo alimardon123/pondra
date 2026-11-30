@@ -645,15 +645,23 @@ pub fn changing(replaces: bool, deletes: bool) -> impl Iterator<Item = Action> {
 /// until the lake signs its users in, its first CREATE USER. The nodes' own (`operator`, a token's) never end. `who` is
 /// the caller its door signed in, given now: the stream is polled after the request's scope has ended.
 pub fn follow_until(app: crate::app::App, who: Option<Principal>, operator: bool, header: Option<String>, still: impl Fn(&Principal) -> bool + Send + Sync + 'static) -> impl std::future::Future<Output = ()> + Send + 'static {
-    async move {
-        if operator || who.as_ref().is_some_and(|w| w.operator) {
+    followed(app, who, operator, header, still).0
+}
+
+/// `follow_until`, and whom it last signed in: a stream that answers as its caller asks it, never signing in again on its
+/// own (`/live`: 11-30 audit M4). The receiver closes as the stream ends; it never changes for the nodes' own.
+pub fn followed(app: crate::app::App, who: Option<Principal>, operator: bool, header: Option<String>, still: impl Fn(&Principal) -> bool + Send + Sync + 'static) -> (impl std::future::Future<Output = ()> + Send + 'static, tokio::sync::watch::Receiver<Principal>) {
+    let who = who.unwrap_or_else(|| Principal::of(Role::None)); // (nothing signed: asked once the rights move)
+    let (now, current) = tokio::sync::watch::channel(who.clone());
+    let follow = async move {
+        if operator || who.operator {
             return std::future::pending().await;
         }
         let mut moved = app.lake.cat.rights_changed();
-        let mut who = who.unwrap_or_else(|| Principal::of(Role::None)); // (nothing signed: asked once the rights move)
+        let mut who = who;
         loop {
             moved.borrow_and_update(); // (seen before it is asked: a move while it signs in wakes the wait below)
-            let now = who.again(&app, || async {
+            let signed = who.again(&app, || async {
                 match crate::signin::again(&app, &crate::auth::Credential::of_header(header.as_deref())).await {
                     Ok(p) if still(&p) => Ok(p),
                     _ if app.open().await => Ok(who.clone()), // (an open node's anyone, until it signs its users in)
@@ -661,11 +669,12 @@ pub fn follow_until(app: crate::app::App, who: Option<Principal>, operator: bool
                     Err(why) => Err(why),
                 }
             });
-            who = match now.await {
+            who = match signed.await {
                 None => who,
                 Some(Ok(p)) => p,
                 Some(Err(_)) => return,
             };
+            now.send_replace(who.clone());
             // (its end, on the core's clock, as `stale` reads it: a millisecond past, so `stale` sees it ended. An end
             // already past, as an open node's anyone may keep, waits for the rights alone)
             let at = crate::clock::wall_ms();
@@ -679,7 +688,8 @@ pub fn follow_until(app: crate::app::App, who: Option<Principal>, operator: bool
                 _ = async { match ends { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => {}
             }
         }
-    }
+    };
+    (follow, current)
 }
 
 #[cfg(test)]

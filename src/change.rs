@@ -568,6 +568,42 @@ pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rul
     Ok(crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Load, scope).await?.into_rows())
 }
 
+/// How many keys an upsert's target read is narrowed to at most (`narrowed`): past it, an IN list costs more to plan than
+/// the read it saves.
+const NARROWED: usize = 1024;
+
+/// An upsert's target narrowed to the keys it proposes (`rows`' values of its conflict columns `on`), for its join's ON:
+/// `"t"."id" IN ('a', 'b')` for each column. A target row that matches a proposed row holds one of those values in each, so
+/// the join keeps every match; and the condition reaches the table's reads below their newest-per-key step
+/// (`query::upsert_view`: the log tail's and the files'), so an upsert reads its keys' rows, not the whole tail and table
+/// (L6's P1: 100 keys' upsert cost grew with the unfolded log). None past `NARROWED` keys, for a column of another type than
+/// text or an integer, or with no key that isn't NULL (a NULL key never matches).
+fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
+    use datafusion::arrow::util::display::array_value_to_string;
+    let mut each = vec![];
+    for c in on {
+        let column = rows.column_by_name(c)?;
+        let text = match column.data_type() {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+            t if t.is_integer() => false,
+            _ => return None,
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        for i in (0..column.len()).filter(|i| column.is_valid(*i)) {
+            let v = array_value_to_string(column, i).ok()?;
+            keys.insert(if text { format!("'{}'", v.replace('\'', "''")) } else { v });
+            if keys.len() > NARROWED {
+                return None;
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        each.push(format!("{alias}.{} IN ({})", q(c), keys.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    Some(each.join(" AND "))
+}
+
 /// `rows` keeping each conflict key's first row, in the rows' order, and every row NULL in a conflict column (NULLs never
 /// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`).
 fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
@@ -770,7 +806,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     // (read from the statement before `m` is rebound to the MERGE it becomes below, whose `upsert` is None)
     let upsert = m.upsert.is_some();
     let merge_stmt = m.sql.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("MERGE")); // (an UPDATE … FROM keeps its message)
-    let built;
+    let mut built;
     let mut proposed = None;
     let mut conflict = None; // (an upsert's conflict columns: `unseen` below)
     let m = match &m.upsert {
@@ -789,11 +825,16 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 rows = first_of_each(&rows, &on)?;
             }
             built = u.merge(meta, m, &given)?;
+            // (its target read narrowed to the keys it proposes: `narrowed`)
+            if let Some(keys) = narrowed(&rows, &on, &q(&m.alias)) {
+                built.on = format!("{} AND {keys}", built.on);
+            }
             proposed = Some(rows);
             &built
         }
         None => m,
     };
+    steady(lake, m, what, upto, scope).await?;
     let (t, a, s, on) = (format!("{} AS {}", crate::write::sql_name(table), q(&m.alias)), q(&m.alias), &m.source, &m.on);
     // Each target row takes at most one source row (else which one's values?). A DELETE … USING deletes a row once
     // however many match it, as Postgres does. An upsert's keys are unique by now (`first_of_each`, or refused above).
@@ -813,10 +854,12 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         if let Some(done) = one_pass(lake, table, meta, m, what, twice, upto, scope).await? {
             return done.ok_or_else(&matched_twice);
         }
-        // (a target row a WHEN MATCHED takes for two source rows: one no clause takes changes nothing, as in `one_pass`)
+        // (a target row a WHEN MATCHED takes for two source rows: one no clause takes changes nothing, as in `one_pass`. The CASE
+        // is compared with `>`: one compared with `=` DataFusion turns into ANDs, which work out every WHEN on every row; and it
+        // reads ON first, so a WHEN of the source's columns alone isn't pushed under the join onto rows it leaves out)
         let takes: Vec<String> = m.clauses.iter().filter(|c| c.kind == Kind::Matched).map(|c| format!("WHEN coalesce(({}), false) THEN 1", c.when.as_deref().unwrap_or("true"))).collect();
         if twice && !takes.is_empty() {
-            let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE {} END = 1 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
+            let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE WHEN NOT coalesce(({on}), false) THEN 0 {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
             let ctx = session(lake, &twice, upto, scope).await?;
             if ctx.sql(&twice).await?.count().await? > 0 {
                 return Err(matched_twice());
@@ -824,16 +867,34 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         }
         let (mut old, mut new) = (vec![], vec![]);
         for (i, c) in m.clauses.iter().enumerate() {
-            // A row takes the first clause of its kind whose condition holds.
-            let earlier: Vec<String> = m.clauses[..i].iter().filter(|e| e.kind == c.kind).map(|e| format!(" AND NOT coalesce(({}), false)", e.when.as_deref().unwrap_or("true"))).collect();
-            let when = format!("coalesce(({}), false){}", c.when.as_deref().unwrap_or("true"), earlier.concat());
+            // A row takes the first clause of its kind whose condition holds, and a clause's condition is worked out only on
+            // the rows no earlier one took: a CASE, whose WHENs are tried in turn. (Of whole numbers, compared with `>`:
+            // DataFusion turns a CASE of booleans, or one compared with `=`, into ANDs, which work out every side on every
+            // row: 11-30 audit M1.)
+            let earlier: Vec<String> = m.clauses[..i].iter().filter(|e| e.kind == c.kind).map(|e| format!("WHEN ({}) THEN 0 ", e.when.as_deref().unwrap_or("true"))).collect();
+            let this = c.when.as_deref().unwrap_or("true");
+            // And only on rows of its kind. DataFusion pushes a condition of one side's columns under the join, onto rows the
+            // join leaves out (a WHEN NOT MATCHED's `10 / s.d` on a matched row's 0): a MATCHED clause's CASE reads ON first, so
+            // it stays where both sides are; a NOT MATCHED or BY SOURCE clause's is worked out after its anti join, which a LIMIT
+            // keeps it above (11-30 audit M1).
+            let plain = c.when.is_none() && earlier.is_empty();
+            let when = match (c.kind, earlier.is_empty()) {
+                _ if plain => "true".to_string(),
+                (Kind::Matched, _) if !m.semi => format!("CASE WHEN NOT coalesce(({on}), false) THEN 0 {}WHEN ({this}) THEN 1 ELSE 0 END > 0", earlier.concat()),
+                (_, true) => format!("coalesce(({this}), false)"),
+                (_, false) => format!("CASE {}WHEN ({this}) THEN 1 ELSE 0 END > 0", earlier.concat()),
+            };
+            const AFTER: &str = "LIMIT 9223372036854775807"; // (no rule moves a filter under a LIMIT, nor drops one that takes rows)
+            let target_columns = || meta.columns().map(|(c, _)| c).chain([ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(|c| format!("{a}.{}", q(c))).collect::<Vec<_>>().join(", ");
             // (joins, never a subquery's WHERE: there `s.id` would be a field of a column `s` of the target, which Postgres
             // reads as the source's column; in a join both are in scope, and the alias wins)
-            let rest = match c.kind {
-                Kind::Matched if m.semi => format!("FROM {t} LEFT SEMI JOIN {s} ON {on} WHERE {when}"),
-                Kind::Matched => format!("FROM {t} JOIN {s} ON {on} WHERE {when}"),
-                Kind::NotMatched => format!("FROM {s} LEFT ANTI JOIN {t} ON {on} WHERE {when}"),
-                Kind::NotMatchedBySource => format!("FROM {t} LEFT ANTI JOIN {s} ON {on} WHERE {when}"),
+            let rest = match (c.kind, plain, source_name(s).filter(|_| c.kind == Kind::NotMatched)) {
+                (Kind::Matched, _, _) if m.semi => format!("FROM {t} LEFT SEMI JOIN {s} ON {on} WHERE {when}"),
+                (Kind::Matched, _, _) => format!("FROM {t} JOIN {s} ON {on} WHERE {when}"),
+                (Kind::NotMatched, false, Some(n)) => format!("FROM (SELECT * FROM {s} LEFT ANTI JOIN {t} ON {on} {AFTER}) AS {n} WHERE {when}"),
+                (Kind::NotMatched, _, _) => format!("FROM {s} LEFT ANTI JOIN {t} ON {on} WHERE {when}"),
+                (Kind::NotMatchedBySource, false, _) => format!("FROM (SELECT {} FROM {t} LEFT ANTI JOIN {s} ON {on} {AFTER}) AS {a} WHERE {when}", target_columns()),
+                (Kind::NotMatchedBySource, true, _) => format!("FROM {t} LEFT ANTI JOIN {s} ON {on} WHERE {when}"),
             };
             let (o, n) = match writes(meta, what, table, c)? {
                 Writes::Set(set) => select_as(lake, meta, Some(set), None, &rest, upto, &a, &scope.writing(&Privilege::Update, table)).await?,
@@ -855,6 +916,44 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Some(rows) => PROPOSED.scope(Arc::new(rows), clauses).await,
         None => clauses.await,
     }
+}
+
+/// The name a MERGE's source is read by where the statement gives it one (`USING (VALUES …) AS s(id, x)`, `USING src AS s`);
+/// None for a table read by its own name, whose columns may be written with its schema (`db.src.id`).
+fn source_name(source: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let ast::Statement::Query(query) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
+    let ast::SetExpr::Select(select) = *query.body else { return None };
+    match &select.from.first()?.relation {
+        ast::TableFactor::Table { alias, .. } | ast::TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.to_string()),
+        _ => None,
+    }
+}
+
+/// A MERGE's ON and WHENs, refused when one may answer differently each time it is worked out (`random() < 0.5`): each
+/// column's CASE and each clause's query work a condition out again, so a row could take two clauses, or one clause with
+/// another's values, or none (11-29 and 11-30 audit M1). A function is known by its name, as the session registers it.
+async fn steady(lake: &Lake, m: &Merge, what: &str, upto: u64, scope: &crate::rights::Scope) -> Result<()> {
+    use std::ops::ControlFlow;
+    let ctx = session(lake, "", upto, scope).await?;
+    let state = ctx.state();
+    let volatile = |name: &str| state.scalar_functions().get(name).is_some_and(|f| f.signature().volatility == datafusion::logical_expr::Volatility::Volatile);
+    let conditions = std::iter::once(("ON", m.on.as_str())).chain(m.clauses.iter().filter_map(|c| Some(("a WHEN", c.when.as_deref()?))));
+    for (part, text) in conditions {
+        let Some(e) = expr(text) else { continue }; // (what doesn't parse is refused as its plan is)
+        let found = crate::walk::visit_expressions(&e, |x| match x {
+            ast::Expr::Function(f) if volatile(crate::text::object(&f.name).rsplit('.').next().unwrap_or_default()) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        if found.is_break() {
+            return Err(unsteady(what, part));
+        }
+    }
+    Ok(())
+}
+
+fn unsteady(what: &str, part: &str) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("{what}: {part} with a volatile function (random()) isn't taken: a condition is worked out more than once, so a row could take two clauses or none. Work it out into a table first (CREATE TEMPORARY TABLE … AS SELECT …, random() AS r) and compare its column"))
 }
 
 /// What a MERGE clause writes, checked against the table: an UPDATE's SET, an INSERT's value for each of the table's
@@ -921,11 +1020,16 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     // CASE's WHEN is evaluated on the rows no earlier WHEN held for, and its THEN on those its WHEN holds for, where an AND
     // works out both of its sides on every row (a WHEN NOT MATCHED's `10 / s.d > 1` on a matched row whose d is 0: 11-29 audit M1).
     let when = |c: &Clause| format!("coalesce(({}), false)", c.when.as_deref().unwrap_or("true"));
-    let taken = |i: usize, then: &str| {
+    let taken = |i: usize, column: &str, then: &str| {
         let c = &m.clauses[i];
         let other = if c.kind == Kind::Matched { format!("NOT ({matched})") } else { matched.clone() };
         let earlier: String = m.clauses[..i].iter().filter(|e| e.kind == c.kind).map(|e| format!(" WHEN {} THEN NULL", when(e))).collect();
-        format!("CASE WHEN {other} THEN NULL{earlier} WHEN {} THEN ({then}) END", when(c))
+        // (a boolean's CASE goes through a whole number: DataFusion turns a CASE of booleans with fewer than three WHENs into
+        // ANDs, which work out its value on every row: 11-30 audit M1)
+        match meta.columns().find(|(n, _)| *n == column).is_some_and(|(_, t)| t.eq_ignore_ascii_case("Boolean")) {
+            true => format!("CAST(CASE WHEN {other} THEN NULL{earlier} WHEN {} THEN CAST(CAST(({then}) AS BOOLEAN) AS TINYINT) END AS BOOLEAN)", when(c)),
+            false => format!("CASE WHEN {other} THEN NULL{earlier} WHEN {} THEN ({then}) END", when(c)),
+        }
     };
     let new = |i: usize, c: &str| q(&format!("__n{i:03}_{c}")); // (fixed width: clause 1's `1_x` is never clause 11's `_x`)
     let mut items = vec![];
@@ -937,8 +1041,8 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     }
     for (i, w) in writes.iter().enumerate() {
         match w {
-            Writes::Set(set) => items.extend(cols.iter().filter_map(|c| set.iter().find(|(n, _)| n == c).map(|(_, e)| format!("{} AS {}", taken(i, &crate::rules::rows::value(meta, c, e)), new(i, c))))),
-            Writes::Row(values) => items.extend(cols.iter().zip(values).map(|(c, v)| format!("{} AS {}", taken(i, &crate::rules::rows::value(meta, c, v)), new(i, c)))),
+            Writes::Set(set) => items.extend(cols.iter().filter_map(|c| set.iter().find(|(n, _)| n == c).map(|(_, e)| format!("{} AS {}", taken(i, c, &crate::rules::rows::value(meta, c, e)), new(i, c))))),
+            Writes::Row(values) => items.extend(cols.iter().zip(values).map(|(c, v)| format!("{} AS {}", taken(i, c, &crate::rules::rows::value(meta, c, v)), new(i, c)))),
             Writes::Delete => {}
         }
     }
@@ -960,14 +1064,13 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         ctx.sql(&crate::asof::as_of(&alone)?).await?;
     }
     let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
-    // A WHEN that may answer differently each time it is worked out (`random() < 0.5`) would be drawn again for each column's
-    // CASE, and a row could take one clause with another's values: it goes the per-clause way, drawn once (11-29 audit M1).
+    // (a volatile WHEN `steady` didn't know by its name: refused as it is there, never drawn again for each column's CASE)
     let drawn_again = match planned.logical_plan() {
         datafusion::logical_expr::LogicalPlan::Projection(p) => p.expr.iter().any(|e| e.is_volatile() && !matches!(e, datafusion::logical_expr::Expr::Alias(a) if a.name.starts_with("__n"))),
         _ => true,
     };
     if drawn_again {
-        return Ok(None);
+        return Err(unsteady(what, "a WHEN"));
     }
     let mut answer = planned.execute_stream().await?;
     let (mut old, mut new_rows) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
@@ -1435,6 +1538,29 @@ mod tests {
     }
 
     const SOURCE: &str = "USING (SELECT 1 AS id, 'a' AS v) s";
+
+    /// An upsert's target read is narrowed to the keys it proposes (`narrowed`): each conflict column's values once, text
+    /// quoted, NULLs left out; none for another type, for keys all NULL, or past `NARROWED` keys.
+    #[test]
+    fn an_upserts_target_is_narrowed_to_its_keys() {
+        use datafusion::arrow::array::{Float64Array, Int64Array, StringArray, StringViewArray};
+        let batch = |columns: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter(columns).unwrap();
+        let rows = batch(vec![
+            ("id", Arc::new(StringViewArray::from(vec![Some("b"), Some("o'k"), None, Some("b")])) as ArrayRef),
+            ("n", Arc::new(Int64Array::from(vec![Some(2), Some(-1), Some(2), None])) as ArrayRef),
+            ("x", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])) as ArrayRef),
+            ("gone", Arc::new(StringArray::from(vec![None::<&str>; 4])) as ArrayRef),
+        ]);
+        let on = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(narrowed(&rows, &on(&["id"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k')"#));
+        assert_eq!(narrowed(&rows, &on(&["id", "n"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k') AND "t"."n" IN (-1, 2)"#));
+        assert_eq!(narrowed(&rows, &on(&["x"]), "\"t\""), None, "a float key: not narrowed");
+        assert_eq!(narrowed(&rows, &on(&["gone"]), "\"t\""), None, "every key NULL: not narrowed");
+        let many = batch(vec![("id", Arc::new(Int64Array::from_iter_values(0..=NARROWED as i64)) as ArrayRef)]);
+        assert_eq!(narrowed(&many, &on(&["id"]), "\"t\""), None, "past NARROWED keys: not narrowed");
+        let enough = batch(vec![("id", Arc::new(Int64Array::from_iter_values(0..NARROWED as i64)) as ArrayRef)]);
+        assert!(narrowed(&enough, &on(&["id"]), "\"t\"").is_some());
+    }
 
     #[test]
     fn a_merge_matching_on_the_key_alone_is_found_so() {

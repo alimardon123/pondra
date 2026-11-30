@@ -1443,7 +1443,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let tree = |sql: &str| Some(std::sync::Arc::new(crate::parsed::generic(sql)));
             let one = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b[0].column(0).as_primitive::<Int64Type>().value(0);
-            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: false };
+            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: crate::codes::Places::Lost };
             match (app.query_front(&front, &[], Some("0"), &node.scope).await, crate::parsed::checked()) {
                 (Err(e), true) => assert!(format!("{e:#}").contains("one parse"), "{e:#}"),
                 (r, checked) => assert_eq!((one(r.unwrap()), checked), (2, false), "planned from the tree"),
@@ -1452,7 +1452,7 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
             crate::write::on_node(&app, crate::write::parse("INSERT INTO t VALUES (7)").unwrap(), None, &node).await.unwrap();
             let sql = "SELECT *, _row_id FROM t";
-            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: false }, &[], Some("0"), &node.scope).await.unwrap();
+            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: crate::codes::Places::Lost }, &[], Some("0"), &node.scope).await.unwrap();
             let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
         })
@@ -1696,7 +1696,7 @@ mod tests {
                 }
             };
             let rows = |t: &str| {
-                let (app, node, sql) = (app.clone(), node.clone(), format!("SELECT CAST(id AS TEXT) || ':' || coalesce(CAST(v AS TEXT), '-') || ':' || coalesce(s, '-') AS r FROM {t} ORDER BY id"));
+                let (app, node, sql) = (app.clone(), node.clone(), format!("SELECT CAST(id AS TEXT) || ':' || coalesce(CAST(v AS TEXT), '-') || ':' || coalesce(CAST(s AS TEXT), '-') AS r FROM {t} ORDER BY id"));
                 async move {
                     let b = app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     b.iter().flat_map(|b| { let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap(); (0..c.len()).map(move |i| c.as_string::<i32>().value(i).to_string()).collect::<Vec<_>>() }).collect::<Vec<_>>()
@@ -1731,9 +1731,10 @@ mod tests {
             assert_eq!(rows("k").await, ["2:4:b", "3:4:c", "4:2:u", "5:-:none", "6:60:new", "7:7:n", "9:90:nine"]);
             // As lazy as Postgres (11-29 audit M1): a clause's WHEN is worked out only for the rows of its kind no earlier clause
             // took, so a NOT MATCHED's `10 / s.d` never meets a matched row's 0, nor a second MATCHED's `100 / (v - 4)` a row the
-            // first took. A volatile WHEN goes the per-clause way, drawn once. (L1) A target row two source rows match is
-            // refused only when a WHEN MATCHED takes it twice: one only NOT MATCHED clauses look at, or a second match no clause
-            // takes, changes nothing.
+            // first took; nor where the clauses run one by one (a NOT MATCHED BY SOURCE), nor in a boolean's value (11-30 audit
+            // M1). A WHEN or ON with a volatile function is refused (0A000): each column and each clause works a condition out
+            // again. (L1) A target row two source rows match is refused only when a WHEN MATCHED takes it twice: one only NOT
+            // MATCHED clauses look at, or a second match no clause takes, changes nothing.
             for (t, key) in [("mk", " PRIMARY KEY"), ("ma", "")] {
                 run(format!("CREATE TABLE {t} (id BIGINT{key}, v BIGINT, s TEXT DEFAULT 'none')")).await.unwrap();
                 run(format!("INSERT INTO {t} VALUES (1, 4, 'a'), (2, 4, 'b'), (3, 40, 'c')")).await.unwrap();
@@ -1742,11 +1743,34 @@ mod tests {
                     format!("MERGE INTO {t} USING (VALUES (2), (3)) AS s(id) ON {t}.id = s.id WHEN MATCHED AND {t}.v = 4 THEN UPDATE SET s = 'four' WHEN MATCHED AND 100 / ({t}.v - 4) > 0 THEN UPDATE SET v = 41"),
                     format!("MERGE INTO {t} USING (VALUES (1, 5), (1, 6)) AS s(id, x) ON {t}.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'z')"),
                     format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 2)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 5"),
-                    format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND random() < 2 THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'r')"),
+                    format!("MERGE INTO {t} USING (VALUES (2), (3)) AS s(id) ON {t}.id = s.id WHEN MATCHED AND {t}.v = 5 THEN UPDATE SET s = 'five' WHEN MATCHED AND 100 / ({t}.v - 5) > 0 THEN UPDATE SET s = 'big' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
                 ] {
                     run(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
                 }
-                assert_eq!(rows(t).await, ["1:4:m", "2:5:four", "3:41:c", "11:3:n"], "{t}");
+                assert_eq!(rows(t).await, ["1:4:m", "2:5:five", "3:41:big", "11:2:n"], "{t}");
+                for sql in [
+                    format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND random() < 2 THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'r')"),
+                    format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id AND random() < 2 WHEN MATCHED THEN UPDATE SET v = s.x"),
+                    format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND (SELECT random()) < 2 THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DELETE"),
+                ] {
+                    let (got, why) = run(sql.clone()).await.expect_err("volatile");
+                    assert!(got == "0A000" && why.contains("volatile function"), "{sql}: {got} {why}");
+                }
+                assert_eq!(rows(t).await, ["1:4:m", "2:5:five", "3:41:big", "11:2:n"], "{t}: refused, nothing written");
+                // (where the clauses run one by one, a WHEN of one side's columns is still worked out only on rows of its kind:
+                // never under the join, on a matched row's 0 or an unmatched one's)
+                for sql in [
+                    format!("MERGE INTO {t} USING (VALUES (1, 0), (12, 2)) AS s(id, d) ON {t}.id = s.id WHEN NOT MATCHED AND 10 / s.d > 1 THEN INSERT VALUES (s.id, s.d, 'p') WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    format!("MERGE INTO {t} USING (VALUES (1, 5), (13, 0)) AS s(id, d) ON {t}.id = s.id WHEN MATCHED AND 10 / s.d > 1 THEN UPDATE SET s = 'q' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    format!("MERGE INTO {t} USING (VALUES (2)) AS s(id) ON {t}.id = s.id WHEN NOT MATCHED BY SOURCE AND 100 / ({t}.v - 5) < -50 THEN DELETE"),
+                ] {
+                    run(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                }
+                assert_eq!(rows(t).await, ["2:5:five", "3:41:big", "11:2:n", "12:2:p"], "{t}: one by one");
+                run(format!("CREATE TABLE {t}b (id BIGINT{key}, v BIGINT, s BOOLEAN)")).await.unwrap();
+                run(format!("INSERT INTO {t}b VALUES (1, 4, NULL), (2, 6, NULL)")).await.unwrap();
+                run(format!("MERGE INTO {t}b USING (VALUES (1), (2), (7)) AS s(id) ON {t}b.id = s.id WHEN MATCHED AND {t}b.v <> 4 THEN UPDATE SET s = (100 / ({t}b.v - 4) > 0) WHEN NOT MATCHED THEN INSERT VALUES (s.id, 0, false)")).await.unwrap_or_else(|e| panic!("{t}b: {e:?}"));
+                assert_eq!(rows(&format!("{t}b")).await, ["1:4:-", "2:6:true", "7:0:false"], "{t}b");
                 let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
                 assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
             }
