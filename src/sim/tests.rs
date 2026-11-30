@@ -1325,6 +1325,59 @@ async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
     }
 }
 
+/// An `INSERT … SELECT … GROUP BY` spread over three members (`/sql?spread=1`) is shuffled, and each member writes its
+/// last step's rows into the table's folder itself (`spmd::shuffled_insert`, B1c): the leader records every member's files
+/// in one commit, each row with an id of its own. A member stopped once its files are written, before it answers, is
+/// stood in for: its files are never recorded, and the stand-in's are, so every group lands once. The table equals the
+/// same INSERT on one node.
+#[tokio::test(start_paused = true)]
+async fn a_spread_insert_of_a_group_by_is_written_by_every_member_and_each_group_lands_once() {
+    for seed in seeds() {
+        for stopped in [false, true] {
+            let c = Cluster::new(seed, 3);
+            for m in 0..3 {
+                c.start(m).await.unwrap();
+            }
+            c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+            for i in 0..4 {
+                c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+            }
+            for m in 1..3 {
+                c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            }
+            let q = "SELECT k % 500 AS g, count(*) AS n, sum(v) AS s FROM t GROUP BY 1";
+            c.sql(0, "CREATE TABLE spread (g BIGINT, n BIGINT, s BIGINT)").await.unwrap();
+            let (_, here) = c.ask(0, "POST", "/sql?spread=0", format!("SELECT * FROM ({q}) ORDER BY g").into_bytes()).await.unwrap();
+            let here: serde_json::Value = serde_json::from_slice(&here).unwrap();
+            let shuffled = |metrics: &str| metrics.lines().filter(|l| l.starts_with("pondra_shuffled_queries_total")).filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).sum::<f64>();
+            let before = shuffled(&String::from_utf8_lossy(&c.ask(0, "GET", "/metrics", vec![]).await.unwrap().1));
+            if stopped {
+                c.faults(2).stop_at("after_shuffle_write", 1.0);
+            }
+            let (status, said) = c.ask(0, "POST", "/sql?spread=1", format!("INSERT INTO spread {q}").into_bytes()).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(status, 200, "seed {seed}, stopped {stopped}: {}", String::from_utf8_lossy(&said));
+            let after = shuffled(&String::from_utf8_lossy(&c.ask(0, "GET", "/metrics", vec![]).await.unwrap().1));
+            assert!(after > before, "seed {seed}, stopped {stopped}: the INSERT was shuffled ({before} then {after}), not written on the leader alone\n{}", c.met());
+            assert_eq!(c.up(2), !stopped, "seed {seed}: member 2 stopped once its files were written: {stopped}");
+            let spread = c.sql(0, "SELECT g, n, s FROM spread ORDER BY g").await.unwrap();
+            assert_eq!(spread, here, "seed {seed}, stopped {stopped}: every group once, as on one node");
+            let ids = c.sql(0, "SELECT count(*) AS n, count(DISTINCT _row_id) AS ids FROM spread").await.unwrap();
+            assert_eq!(ids, serde_json::json!([{"n": 500, "ids": 500}]), "seed {seed}, stopped {stopped}: each row an id of its own");
+            if !stopped {
+                // (a LIMIT brings the rows together on the coordinator: written from there, `spmd::writable`)
+                c.sql(0, "CREATE TABLE top (g BIGINT, n BIGINT, s BIGINT)").await.unwrap();
+                let (status, said) = c.ask(0, "POST", "/sql?spread=1", format!("INSERT INTO top SELECT * FROM ({q}) ORDER BY g LIMIT 10").into_bytes()).await.unwrap();
+                assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&said));
+                let top = c.sql(0, "SELECT g, n, s FROM top ORDER BY g").await.unwrap();
+                assert_eq!(top, serde_json::Value::Array(here.as_array().unwrap()[..10].to_vec()), "seed {seed}: a LIMIT's ten rows");
+            }
+            println!("seed {seed}: a spread INSERT of 500 groups, written by every member{}", if stopped { ", member 2 stood in for after it wrote" } else { "" });
+        }
+    }
+}
+
 /// A member gone mid-shuffle is stood in for by a live member, which plays its part from its slice of the tables and the
 /// live members' kept pieces (`spmd::stand_in`, step 11.5). Only that part's steps run again, counted in
 /// `pondra_shuffle_steps_rerun_total` and in the query's trace. With pieces in the store, the pieces of its earlier steps
