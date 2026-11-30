@@ -1561,6 +1561,16 @@ mod tests {
                     assert!(got == "0A000" && why.contains("volatile function"), "{sql}: {got} {why}");
                 }
                 assert_eq!(rows(t).await, ["1:4:m", "2:5:five", "3:41:big", "11:2:n"], "{t}: refused, nothing written");
+                // (where the clauses run one by one, a WHEN of one side's columns is still worked out only on rows of its kind:
+                // never under the join, on a matched row's 0 or an unmatched one's)
+                for sql in [
+                    format!("MERGE INTO {t} USING (VALUES (1, 0), (12, 2)) AS s(id, d) ON {t}.id = s.id WHEN NOT MATCHED AND 10 / s.d > 1 THEN INSERT VALUES (s.id, s.d, 'p') WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    format!("MERGE INTO {t} USING (VALUES (1, 5), (13, 0)) AS s(id, d) ON {t}.id = s.id WHEN MATCHED AND 10 / s.d > 1 THEN UPDATE SET s = 'q' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    format!("MERGE INTO {t} USING (VALUES (2)) AS s(id) ON {t}.id = s.id WHEN NOT MATCHED BY SOURCE AND 100 / ({t}.v - 5) < -50 THEN DELETE"),
+                ] {
+                    run(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                }
+                assert_eq!(rows(t).await, ["2:5:five", "3:41:big", "11:2:n", "12:2:p"], "{t}: one by one");
                 run(format!("CREATE TABLE {t}b (id BIGINT{key}, v BIGINT, s BOOLEAN)")).await.unwrap();
                 run(format!("INSERT INTO {t}b VALUES (1, 4, NULL), (2, 6, NULL)")).await.unwrap();
                 run(format!("MERGE INTO {t}b USING (VALUES (1), (2), (7)) AS s(id) ON {t}b.id = s.id WHEN MATCHED AND {t}b.v <> 4 THEN UPDATE SET s = (100 / ({t}b.v - 4) > 0) WHEN NOT MATCHED THEN INSERT VALUES (s.id, 0, false)")).await.unwrap_or_else(|e| panic!("{t}b: {e:?}"));

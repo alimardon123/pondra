@@ -815,10 +815,11 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             return done.ok_or_else(&matched_twice);
         }
         // (a target row a WHEN MATCHED takes for two source rows: one no clause takes changes nothing, as in `one_pass`. The CASE
-        // is compared with `>`: one compared with `=` DataFusion turns into ANDs, which work out every WHEN on every row)
+        // is compared with `>`: one compared with `=` DataFusion turns into ANDs, which work out every WHEN on every row; and it
+        // reads ON first, so a WHEN of the source's columns alone isn't pushed under the join onto rows it leaves out)
         let takes: Vec<String> = m.clauses.iter().filter(|c| c.kind == Kind::Matched).map(|c| format!("WHEN coalesce(({}), false) THEN 1", c.when.as_deref().unwrap_or("true"))).collect();
         if twice && !takes.is_empty() {
-            let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
+            let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE WHEN NOT coalesce(({on}), false) THEN 0 {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
             let ctx = session(lake, &twice, upto, scope).await?;
             if ctx.sql(&twice).await?.count().await? > 0 {
                 return Err(matched_twice());
@@ -831,17 +832,29 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             // DataFusion turns a CASE of booleans, or one compared with `=`, into ANDs, which work out every side on every
             // row: 11-30 audit M1.)
             let earlier: Vec<String> = m.clauses[..i].iter().filter(|e| e.kind == c.kind).map(|e| format!("WHEN ({}) THEN 0 ", e.when.as_deref().unwrap_or("true"))).collect();
-            let when = match earlier.is_empty() {
-                true => format!("coalesce(({}), false)", c.when.as_deref().unwrap_or("true")),
-                false => format!("CASE {}WHEN ({}) THEN 1 ELSE 0 END > 0", earlier.concat(), c.when.as_deref().unwrap_or("true")),
+            let this = c.when.as_deref().unwrap_or("true");
+            // And only on rows of its kind. DataFusion pushes a condition of one side's columns under the join, onto rows the
+            // join leaves out (a WHEN NOT MATCHED's `10 / s.d` on a matched row's 0): a MATCHED clause's CASE reads ON first, so
+            // it stays where both sides are; a NOT MATCHED or BY SOURCE clause's is worked out after its anti join, which a LIMIT
+            // keeps it above (11-30 audit M1).
+            let plain = c.when.is_none() && earlier.is_empty();
+            let when = match (c.kind, earlier.is_empty()) {
+                _ if plain => "true".to_string(),
+                (Kind::Matched, _) if !m.semi => format!("CASE WHEN NOT coalesce(({on}), false) THEN 0 {}WHEN ({this}) THEN 1 ELSE 0 END > 0", earlier.concat()),
+                (_, true) => format!("coalesce(({this}), false)"),
+                (_, false) => format!("CASE {}WHEN ({this}) THEN 1 ELSE 0 END > 0", earlier.concat()),
             };
+            const AFTER: &str = "LIMIT 9223372036854775807"; // (no rule moves a filter under a LIMIT, nor drops one that takes rows)
+            let target_columns = || meta.columns().map(|(c, _)| c).chain([ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(|c| format!("{a}.{}", q(c))).collect::<Vec<_>>().join(", ");
             // (joins, never a subquery's WHERE: there `s.id` would be a field of a column `s` of the target, which Postgres
             // reads as the source's column; in a join both are in scope, and the alias wins)
-            let rest = match c.kind {
-                Kind::Matched if m.semi => format!("FROM {t} LEFT SEMI JOIN {s} ON {on} WHERE {when}"),
-                Kind::Matched => format!("FROM {t} JOIN {s} ON {on} WHERE {when}"),
-                Kind::NotMatched => format!("FROM {s} LEFT ANTI JOIN {t} ON {on} WHERE {when}"),
-                Kind::NotMatchedBySource => format!("FROM {t} LEFT ANTI JOIN {s} ON {on} WHERE {when}"),
+            let rest = match (c.kind, plain, source_name(s).filter(|_| c.kind == Kind::NotMatched)) {
+                (Kind::Matched, _, _) if m.semi => format!("FROM {t} LEFT SEMI JOIN {s} ON {on} WHERE {when}"),
+                (Kind::Matched, _, _) => format!("FROM {t} JOIN {s} ON {on} WHERE {when}"),
+                (Kind::NotMatched, false, Some(n)) => format!("FROM (SELECT * FROM {s} LEFT ANTI JOIN {t} ON {on} {AFTER}) AS {n} WHERE {when}"),
+                (Kind::NotMatched, _, _) => format!("FROM {s} LEFT ANTI JOIN {t} ON {on} WHERE {when}"),
+                (Kind::NotMatchedBySource, false, _) => format!("FROM (SELECT {} FROM {t} LEFT ANTI JOIN {s} ON {on} {AFTER}) AS {a} WHERE {when}", target_columns()),
+                (Kind::NotMatchedBySource, true, _) => format!("FROM {t} LEFT ANTI JOIN {s} ON {on} WHERE {when}"),
             };
             let (o, n) = match writes(meta, what, table, c)? {
                 Writes::Set(set) => select_as(lake, meta, Some(set), None, &rest, upto, &a, &scope.writing(&Privilege::Update, table)).await?,
@@ -862,6 +875,18 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     match proposed {
         Some(rows) => PROPOSED.scope(Arc::new(rows), clauses).await,
         None => clauses.await,
+    }
+}
+
+/// The name a MERGE's source is read by where the statement gives it one (`USING (VALUES …) AS s(id, x)`, `USING src AS s`);
+/// None for a table read by its own name, whose columns may be written with its schema (`db.src.id`).
+fn source_name(source: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let ast::Statement::Query(query) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
+    let ast::SetExpr::Select(select) = *query.body else { return None };
+    match &select.from.first()?.relation {
+        ast::TableFactor::Table { alias, .. } | ast::TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.to_string()),
+        _ => None,
     }
 }
 
