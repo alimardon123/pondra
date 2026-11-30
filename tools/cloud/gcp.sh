@@ -19,6 +19,9 @@
 # through Google's IAP tunnel, the firewall lets in only the tunnel's addresses, the host lists name
 # the VMs, and `up` writes ssh_config, which gcp.sh's own ssh and scp then use (yours: ssh -F ssh_config).
 set -euo pipefail
+# (a cloud session's environment sets a placeholder token for its proxy, which nothing fills for
+# Google: it would stand in for the account `login` signed in as, and every call would be refused)
+unset CLOUDSDK_AUTH_ACCESS_TOKEN
 
 zone=us-central1-a machine=n2-standard-8 client_machine=e2-standard-4 name=pondra-bench
 network=default ssh_from=0.0.0.0/0 pubkey= project= max_hours=12 disk_gb=200
@@ -146,7 +149,7 @@ EOF
   vms=$(gcloud compute instances list --project "$project" --filter "labels.pondra-bench=$name" \
     --format 'value(name,networkInterfaces[0].accessConfigs[0].natIP,networkInterfaces[0].networkIP)')
   if [ $iap = 1 ]; then
-    printf 'Host %s-*\n  User %s\n  ProxyCommand gcloud compute start-iap-tunnel %%h 22 --listen-on-stdin --zone %s --project %s --verbosity warning\n' \
+    printf 'Host %s-*\n  User %s\n  ProxyCommand env -u CLOUDSDK_AUTH_ACCESS_TOKEN gcloud compute start-iap-tunnel %%h 22 --listen-on-stdin --zone %s --project %s --verbosity warning\n' \
       "$name" "$user" "$zone" "$project" > ssh_config
   else
     rm -f ssh_config

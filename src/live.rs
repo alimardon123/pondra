@@ -51,8 +51,9 @@ struct Watch {
     next: Instant,         // not queried again before this
     every: Duration,
     session: Option<String>, // its temporary tables' session (`temp.rs`)
-    who: crate::auth::Principal, // whose it is: each answer as its sign-in and grants are then
-    header: Option<String>,      // (its `Authorization`, to sign it in again for each answer)
+    who: crate::auth::Principal, // whose it is, as its door signed it in
+    current: tokio::sync::watch::Receiver<crate::auth::Principal>, // and as `follow_until` last signed it in (`rights::followed`)
+    follows: bool,               // (false for the nodes' own, which `follow_until` never signs in again)
     temps: u64,              // their changes when it last looked
     tag: String,             // what its lines start with: `"id":…,` when it shares a connection
     _open: Open,             // (counted in /stats while its client listens)
@@ -80,7 +81,9 @@ impl Drop for Open {
 pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap, body: bytes::Bytes) -> Response {
     let every = Duration::from_millis(p.every_ms.unwrap_or(100).max(10));
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0); // (its door's sign-in: the guard puts one on every request)
-    let revoked = crate::rights::follow_until(app.clone(), Some(who.clone()), crate::auth::operator(), header(&headers), |p| p.role >= crate::auth::Role::Read);
+    let follows = !(crate::auth::operator() || who.operator);
+    let (revoked, current) = crate::rights::followed(app.clone(), Some(who.clone()), !follows, header(&headers), |p| p.role >= crate::auth::Role::Read);
+    let signed = (&current, follows);
     let kind = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
     if let Ok(Many { queries }) = serde_json::from_slice::<Many>(&body) {
         let mut all = Vec::with_capacity(queries.len());
@@ -92,21 +95,21 @@ pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<a
             };
             let one = serde_json::to_vec(&serde_json::json!({"sql": q.sql, "params": q.params})).unwrap_or_default();
             let (tag, shows) = (format!("\"id\":{},", serde_json::Value::from(q.id)), who.scope.shows_code());
-            all.push(match watch(&app, &who, &h, None, "application/json", &one, every, tag.clone()).await {
+            all.push(match watch(&app, &who, signed, &h, None, "application/json", &one, every, tag.clone()).await {
                 Ok(w) => lines(w).boxed(),
                 Err(e) => futures::stream::once(async move { Ok(error(e, &tag, shows)) }).boxed(),
             });
         }
         return ([("content-type", "application/x-ndjson")], Body::from_stream(app.lake.node.drain.endless(futures::stream::select_all(all).take_until(revoked)))).into_response();
     }
-    match watch(&app, &who, &headers, p.sql.as_deref(), &kind, &body, every, String::new()).await {
+    match watch(&app, &who, signed, &headers, p.sql.as_deref(), &kind, &body, every, String::new()).await {
         Ok(w) => ([("content-type", "application/x-ndjson")], Body::from_stream(app.lake.node.drain.endless(lines(w).take_until(revoked)))).into_response(),
         Err(e) => (axum::http::StatusCode::BAD_REQUEST, crate::codes::told(&e, who.scope.shows_code())).into_response(),
     }
 }
 
 /// A live query made ready: its SQL prepared, the tables it reads found, as its session and caller.
-async fn watch(app: &App, who: &crate::auth::Principal, headers: &axum::http::HeaderMap, sql: Option<&str>, kind: &str, body: &[u8], every: Duration, tag: String) -> anyhow::Result<Watch> {
+async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&tokio::sync::watch::Receiver<crate::auth::Principal>, bool), headers: &axum::http::HeaderMap, sql: Option<&str>, kind: &str, body: &[u8], every: Duration, tag: String) -> anyhow::Result<Watch> {
     let session = crate::temp::of(&app.lake, headers, &who.name)?;
     let context = crate::context::Context::new();
     crate::temp::SESSION.scope(crate::temp::named(&app.lake, session.clone()), crate::context::carried(context.clone(), async {
@@ -120,7 +123,7 @@ async fn watch(app: &App, who: &crate::auth::Principal, headers: &axum::http::He
         let sql = crate::routines::prepare(&app.lake, &req.sql, &req.params, &req.views, &who.scope).await?;
         anyhow::ensure!(crate::routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), "a live query is one query");
         let (tables, others) = reads(app, &sql, &who.scope).await?;
-        anyhow::Ok(Watch { seen: app.lake.visible(), app: app.clone(), sql, context, tables, others, print: None, answer: None, next: Instant::now(), every, session, who, header: header(headers), temps: 0, tag, _open: Open::new() })
+        anyhow::Ok(Watch { seen: app.lake.visible(), app: app.clone(), sql, context, tables, others, print: None, answer: None, next: Instant::now(), every, session, who, current: current.clone(), follows, temps: 0, tag, _open: Open::new() })
     }))
     .await
 }
@@ -151,11 +154,15 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::
             }
             (w.print, w.next) = (Some(print), Instant::now() + w.every);
             // (its sign-in and grants as they are now, a superuser's too: dropped, made no superuser, a grant taken back, a
-            // password changed, and the answer is refused, which ends them: 11-02 audit H3. The nodes' own and an open
-            // node's caller, signed in by nothing, stay as they came)
-            let who = match (&w.header, w.who.operator) {
-                (Some(h), false) => crate::users::who(&w.app.lake, &w.app.auth, &crate::auth::Credential::of_header(Some(h))).await.map(|p| p.at(w.who.door, w.who.from)).unwrap_or_else(|| crate::auth::Principal { name: w.who.name.clone(), role: crate::auth::Role::None, scope: crate::rights::Scope::granted(Default::default()), door: w.who.door, from: w.who.from, operator: false, epoch: 0, until: None, reads: false }), // (gone: nothing)
-                _ => w.who.clone(),
+            // password changed, and its stream ends: 11-02 audit H3. As `follow_until` signs it in again, the door's way, as
+            // whom it was, and audited (`signin::again`, `Principal::again`): once the rights move, an answer waits for that,
+            // and one signed out gets none (11-30 audit M4). The nodes' own stay as they came)
+            let who = match w.follows {
+                true => match w.current.wait_for(|p| !p.stale(&w.app.lake)).await {
+                    Ok(p) => p.clone(),
+                    Err(_) => return None, // (signed out: `follow_until` ended, and with it the stream)
+                },
+                false => w.who.clone(),
             };
             let scope = who.scope.clone();
             // (its rows are the answer this door sends, which MAX_ROWS cuts as every door's: 11-22 audit M1; the line says where)

@@ -36,7 +36,8 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "diff.diffs", order: 40, words: vec![], marks: vec![&["pondra", ".", "diff"]], run: crate::passes::Run::Wants(mentioned) }
 }
 
-fn mentioned(sql: &str) -> bool {
+/// Whether `sql` calls `pondra.diff` or `pondra.diff_steps` (by its words: a mention in a string counts too).
+pub(crate) fn mentioned(sql: &str) -> bool {
     static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*diff(_steps)?\b").expect("a regex"));
     CALL.is_match(sql)
 }
@@ -120,13 +121,15 @@ enum Match {
 }
 
 /// Each `pondra.diff(a, b)` and `pondra.diff_steps(a, b)` in `stmts` as the query that answers it, innermost first (a
-/// side's query may diff too).
+/// side's query may diff too). A PREPARE's calls are left as they are, for each EXECUTE of it to answer where it runs
+/// (`set::statement`): what a call reads and counts is the run's, and a later request has nothing this one planned
+/// (11-30 audit M5).
 /// Whether there was one.
 pub async fn rewrite<H: Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> {
     let mut any = false;
     loop {
         let mut first = First { found: None };
-        for s in stmts.iter_mut() {
+        for s in stmts.iter_mut().filter(|s| !matches!(**s, Statement::Prepare { .. })) {
             if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut first) {
                 return Err(e);
             }
@@ -138,7 +141,7 @@ pub async fn rewrite<H: Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Res
         };
         let answer = crate::expander::parse_query(&text)?;
         let mut put = Put { answer: Some(answer) };
-        for s in stmts.iter_mut() {
+        for s in stmts.iter_mut().filter(|s| !matches!(**s, Statement::Prepare { .. })) {
             if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut put) {
                 return Err(e);
             }

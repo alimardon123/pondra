@@ -1198,7 +1198,10 @@ impl DataSource for HotSource {
 
 /// A top-N reads its hot scan in its first key's order through the filters, projections and
 /// exchanges between them (DataFusion's own sort pushdown stops at a filter), so its bound is
-/// tight after the first batches and the rest are skipped. Only the batches' order changes.
+/// tight after the first batches and the rest are skipped. Only the batches' order changes. A scan
+/// of files is ordered as DataFusion orders one below a top-N with nothing between: each
+/// partition's files by their statistics' ranges of the key, newest first for `DESC` (SmithDB
+/// review K1), so the first files read set the bound and the rest are pruned as they open.
 #[derive(Debug)]
 pub struct TopFirst;
 
@@ -1218,12 +1221,12 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for TopFirst {
     fn schema_check(&self) -> bool { true }
 }
 
-/// `p` with the hot scan under it ordered for `order`, when only operators that keep every row
-/// as it is lie between (a filter drops rows, never changes them).
+/// `p` with the hot scan or the scan of files under it ordered for `order`, when only operators
+/// that keep every row as it is lie between (a filter drops rows, never changes them).
 fn top_first(p: &Arc<dyn ExecutionPlan>, order: &[datafusion::physical_expr::PhysicalSortExpr]) -> datafusion::error::Result<Option<Arc<dyn ExecutionPlan>>> {
     use datafusion::physical_plan::{filter::FilterExec, projection::ProjectionExec, repartition::RepartitionExec, SortOrderPushdownResult};
     if let Some(scan) = p.downcast_ref::<DataSourceExec>() {
-        if !scan.data_source().is::<HotSource>() {
+        if !scan.data_source().is::<HotSource>() && !scan.data_source().is::<datafusion::datasource::physical_plan::FileScanConfig>() {
             return Ok(None);
         }
         return Ok(match scan.try_pushdown_sort(order)? {
@@ -1231,11 +1234,32 @@ fn top_first(p: &Arc<dyn ExecutionPlan>, order: &[datafusion::physical_expr::Phy
             SortOrderPushdownResult::Unsupported => None,
         });
     }
-    let keeps = p.downcast_ref::<FilterExec>().is_some() || p.downcast_ref::<ProjectionExec>().is_some() || p.downcast_ref::<RepartitionExec>().is_some();
-    match p.children()[..] {
-        [c] if keeps => top_first(c, order)?.map(|c| replace_children_if_necessary(p.clone(), vec![c])).transpose(),
-        _ => Ok(None),
+    // (the order's columns by their places in the operator's input: a filter's kept ones, a projection's plain ones)
+    let at = |o: &datafusion::physical_expr::PhysicalSortExpr| o.expr.downcast_ref::<datafusion::physical_expr::expressions::Column>().map(|c| c.index());
+    let places: Vec<(usize, datafusion::arrow::compute::SortOptions)> = if let Some(f) = p.downcast_ref::<FilterExec>() {
+        order.iter().map_while(|o| Some((f.projection().as_ref().map_or(at(o), |kept| kept.get(at(o)?).copied())?, o.options))).collect()
+    } else if let Some(x) = p.downcast_ref::<ProjectionExec>() {
+        order.iter().map_while(|o| Some((x.expr().get(at(o)?)?.expr.downcast_ref::<datafusion::physical_expr::expressions::Column>()?.index(), o.options))).collect()
+    } else if p.downcast_ref::<RepartitionExec>().is_some() || p.downcast_ref::<UnionExec>().is_some() {
+        order.iter().map_while(|o| Some((at(o)?, o.options))).collect()
+    } else {
+        vec![]
+    };
+    if places.is_empty() {
+        return Ok(None); // (an operator that may change rows, or a first key that isn't one of its input's columns)
     }
+    // (each input by its own names: a union's inputs may name a column apart; every scan under it that can be ordered is)
+    let children: Vec<Arc<dyn ExecutionPlan>> = p.children().into_iter().cloned().collect();
+    let mut ordered = false;
+    let mut inputs = Vec::with_capacity(children.len());
+    for c in &children {
+        let schema = c.schema();
+        let below: Vec<_> = places.iter().map(|&(i, options)| datafusion::physical_expr::PhysicalSortExpr { expr: Arc::new(datafusion::physical_expr::expressions::Column::new(schema.field(i).name(), i)), options }).collect();
+        let o = top_first(c, &below)?;
+        ordered |= o.is_some();
+        inputs.push(o.unwrap_or_else(|| c.clone()));
+    }
+    ordered.then(|| replace_children_if_necessary(p.clone(), inputs)).transpose()
 }
 
 /// Which of a partition's batches its scan's predicate may match, worked out again when a dynamic
@@ -1320,6 +1344,46 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{AsArray, StringViewArray};
     use datafusion::arrow::datatypes::Int64Type;
+
+    /// SmithDB review K1: a top-N reads a table's files newest first through a filter and a projection (DataFusion's own
+    /// sort pushdown stops at the filter), each partition's files by their statistics' ranges of the key, so the first
+    /// files read set its bound and the rest are pruned as they open. The balance of files over partitions stays.
+    #[test]
+    fn a_top_n_reads_a_tables_files_newest_first() {
+        use datafusion::physical_expr::{expressions::{col, lit, BinaryExpr, Column}, LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::{filter::FilterExec, projection::{ProjectionExec, ProjectionExpr}, sorts::sort::SortExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true), Field::new("t", DataType::Int64, true)]));
+        let file = |name: &str, lo: i64| {
+            let range = |lo: i64, hi: i64| ColumnStatistics { min_value: Precision::Exact(ScalarValue::Int64(Some(lo))), max_value: Precision::Exact(ScalarValue::Int64(Some(hi))), null_count: Precision::Exact(0), ..ColumnStatistics::new_unknown() };
+            let stats = Statistics { num_rows: Precision::Exact(10), total_byte_size: Precision::Absent, column_statistics: vec![range(0, 9), range(lo, lo + 9)] };
+            datafusion::datasource::listing::PartitionedFile::new(name, 100).with_statistics(Arc::new(stats))
+        };
+        // (two partitions, as `scan::Files::plan` deals them: each one's files oldest first)
+        let groups = vec![FileGroup::new(vec![file("a", 0), file("c", 20), file("e", 40)]), FileGroup::new(vec![file("b", 10), file("d", 30)])];
+        let source = Arc::new(datafusion::datasource::physical_plan::ParquetSource::new(schema.clone()));
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(FileScanConfigBuilder::new(datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), source).with_file_groups(groups).build());
+        let positive = Arc::new(BinaryExpr::new(col("v", &schema).unwrap(), datafusion::logical_expr::Operator::Gt, lit(0i64)));
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(positive, scan).unwrap());
+        // (a projection that moves the key: the order is the scan's column by its place there)
+        let moved: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(vec![ProjectionExpr::new(Arc::new(Column::new("t", 1)), "at".to_string()), ProjectionExpr::new(Arc::new(Column::new("v", 0)), "v".to_string())], filter).unwrap());
+        let order = |desc: bool| LexOrdering::new(vec![PhysicalSortExpr { expr: Arc::new(Column::new("at", 0)), options: datafusion::arrow::compute::SortOptions { descending: desc, nulls_first: desc } }]).unwrap();
+        let files = |plan: &Arc<dyn ExecutionPlan>| -> Vec<Vec<String>> {
+            let mut p = plan.clone();
+            while p.downcast_ref::<DataSourceExec>().is_none() {
+                p = p.children()[0].clone();
+            }
+            let config = p.downcast_ref::<DataSourceExec>().unwrap().data_source().downcast_ref::<FileScanConfig>().unwrap().clone();
+            config.file_groups.iter().map(|g| g.files().iter().map(|f| f.object_meta.location.to_string()).collect()).collect()
+        };
+        for (desc, want) in [(true, [vec!["e", "c", "a"], vec!["d", "b"]]), (false, [vec!["a", "c", "e"], vec!["b", "d"]])] {
+            let top: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(order(desc), moved.clone()).with_fetch(Some(3)));
+            let got = datafusion::physical_optimizer::PhysicalOptimizerRule::optimize(&TopFirst, top, &Default::default()).unwrap();
+            assert_eq!(files(&got), want, "descending {desc}: each partition's files by the key's range, the partitions as they were");
+        }
+        let unordered: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(order(true), moved.clone()));
+        let kept = datafusion::physical_optimizer::PhysicalOptimizerRule::optimize(&TopFirst, unordered, &Default::default()).unwrap();
+        assert_eq!(files(&kept)[0], ["a", "c", "e"], "a sort of every row: its files as they were");
+    }
 
     fn names_and_types(fields: Vec<FieldRef>) -> Vec<(String, DataType)> {
         fields.iter().map(|f| (f.name().to_string(), f.data_type().clone())).collect()

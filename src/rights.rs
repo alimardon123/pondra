@@ -285,8 +285,9 @@ fn may_in(who: &Principal, action: Action, object: Object, sql: bool) -> Result<
         Action::SelectAll => a.columns(&privilege, &table) == Some(None),
         _ => a.may(&privilege, &table),
     };
-    // (every column and every row: a table some of whose rows its grants hide is read with SELECT, which filters them)
-    if granted && action == Action::SelectAll && a.rows(&privilege, &table, false).is_some() {
+    // (every column and every row, `Scope::reads_all`: a table some of whose rows its grants hide is read with SELECT, which
+    // filters them)
+    if granted && action == Action::SelectAll && !who.scope.reads_all(&table) {
         return Err(Refusal::new(format!("permission denied: {table} shows {} some of its rows only (a filter on its rows in a grant): read it with SELECT", who.name)));
     }
     // (a load's rows replace their keys' rows or delete them, unread: a writer some of whose rows its grants hide changes them
@@ -564,6 +565,14 @@ impl Scope {
     /// SELECT's columns of `table`, a table of another lake attached here (`named`): as `columns`, of the grants naming it.
     pub fn columns_named(&self, table: &str) -> Option<Option<std::collections::HashSet<String>>> { self.named(&Privilege::Select, table) }
 
+    /// Does it read all of `table` (as the catalog names it): every column, and every row (no grant's filter on its rows)?
+    /// Whole: always. `may`'s SelectAll asks it (a whole read: a load, COPY TO, a stream), and a listing tells it of each
+    /// table it lists (`ddl::Listed::whole`), so the two never differ.
+    pub fn reads_all(&self, table: &str) -> bool { self.columns(table) == Some(None) && self.rows(&Privilege::Select, table).is_none() }
+
+    /// The same, for a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count (`named`).
+    pub fn reads_all_named(&self, table: &str) -> bool { self.columns_named(table) == Some(None) && self.rows_named(&Privilege::Select, table).is_none() }
+
     /// `privilege`'s columns of `table`, a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count;
     /// ON ALL TABLES and ON SCHEMA are this lake's.
     pub fn named(&self, privilege: &Privilege, table: &str) -> Option<Option<std::collections::HashSet<String>>> { self.access.as_ref().map_or(Some(None), |a| a.named(privilege, table)) }
@@ -636,15 +645,23 @@ pub fn changing(replaces: bool, deletes: bool) -> impl Iterator<Item = Action> {
 /// until the lake signs its users in, its first CREATE USER. The nodes' own (`operator`, a token's) never end. `who` is
 /// the caller its door signed in, given now: the stream is polled after the request's scope has ended.
 pub fn follow_until(app: crate::app::App, who: Option<Principal>, operator: bool, header: Option<String>, still: impl Fn(&Principal) -> bool + Send + Sync + 'static) -> impl std::future::Future<Output = ()> + Send + 'static {
-    async move {
-        if operator || who.as_ref().is_some_and(|w| w.operator) {
+    followed(app, who, operator, header, still).0
+}
+
+/// `follow_until`, and whom it last signed in: a stream that answers as its caller asks it, never signing in again on its
+/// own (`/live`: 11-30 audit M4). The receiver closes as the stream ends; it never changes for the nodes' own.
+pub fn followed(app: crate::app::App, who: Option<Principal>, operator: bool, header: Option<String>, still: impl Fn(&Principal) -> bool + Send + Sync + 'static) -> (impl std::future::Future<Output = ()> + Send + 'static, tokio::sync::watch::Receiver<Principal>) {
+    let who = who.unwrap_or_else(|| Principal::of(Role::None)); // (nothing signed: asked once the rights move)
+    let (now, current) = tokio::sync::watch::channel(who.clone());
+    let follow = async move {
+        if operator || who.operator {
             return std::future::pending().await;
         }
         let mut moved = app.lake.cat.rights_changed();
-        let mut who = who.unwrap_or_else(|| Principal::of(Role::None)); // (nothing signed: asked once the rights move)
+        let mut who = who;
         loop {
             moved.borrow_and_update(); // (seen before it is asked: a move while it signs in wakes the wait below)
-            let now = who.again(&app, || async {
+            let signed = who.again(&app, || async {
                 match crate::signin::again(&app, &crate::auth::Credential::of_header(header.as_deref())).await {
                     Ok(p) if still(&p) => Ok(p),
                     _ if app.open().await => Ok(who.clone()), // (an open node's anyone, until it signs its users in)
@@ -652,11 +669,12 @@ pub fn follow_until(app: crate::app::App, who: Option<Principal>, operator: bool
                     Err(why) => Err(why),
                 }
             });
-            who = match now.await {
+            who = match signed.await {
                 None => who,
                 Some(Ok(p)) => p,
                 Some(Err(_)) => return,
             };
+            now.send_replace(who.clone());
             // (its end, on the core's clock, as `stale` reads it: a millisecond past, so `stale` sees it ended. An end
             // already past, as an open node's anyone may keep, waits for the rights alone)
             let at = crate::clock::wall_ms();
@@ -670,7 +688,8 @@ pub fn follow_until(app: crate::app::App, who: Option<Principal>, operator: bool
                 _ = async { match ends { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => {}
             }
         }
-    }
+    };
+    (follow, current)
 }
 
 #[cfg(test)]
@@ -906,6 +925,12 @@ mod tests {
         assert_eq!(said(may(&ann, Action::Select, Object::Table("t"))), "ok");
         assert_eq!(said(may(&ann, Action::SelectAll, Object::Table("t"))), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): read it with SELECT");
         assert_eq!(said(may(&as_("ann", &every), Action::SelectAll, Object::Table("t"))), "ok");
+        // (what a listing calls whole, `Scope::reads_all`, is what `may`'s SelectAll lets: every column and every row)
+        let part = as_("ann", &access(vec![Grant { privilege: "select".into(), on: t(), columns: vec!["a".into()], rows: None }]));
+        for (who, table) in [(&ann, "t"), (&as_("ann", &every), "t"), (&as_("ann", &plain), "t"), (&as_("ann", &plain), "u"), (&part, "t")] {
+            assert_eq!(who.scope.reads_all(table), may(who, Action::SelectAll, Object::Table(table)).is_ok(), "{table}");
+        }
+        assert!(!part.scope.reads_all("t") && as_("ann", &plain).scope.reads_all("t") && Principal::node().scope.reads_all("t"));
         let writer = as_("ann", &access(vec![grant("select", t(), Some("owner = current_user")), grant("insert", t(), None), grant("update", t(), None), grant("delete", t(), None)]));
         for action in [Action::Update, Action::Delete] {
             assert_eq!(said(may(&writer, action, Object::Table("t"))), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace or delete rows by their key, unread");
