@@ -111,8 +111,19 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     // The log's rows as new files, one range of segments per node. Keyed tables keep one row per
     // key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
-    if upsert(&meta) && meta.publish.is_empty() && meta.past_from.is_none() && lake.node.settings.flag("PONDRA_KEYED_PAST") {
-        meta.past_from = Some((meta.tiered, crate::log::now_ms())); // (its past from here on: this round's folds keep it)
+    // A keyed table's past (I2): kept while `PONDRA_KEYED_PAST` is on and nobody else reads the table, in a lake at
+    // `format::HISTORY`, which it moves to here, or stays below while a node of a release before runs (that node's leader
+    // would take the history files for the table's own: 11-30 audit H1). Otherwise it keeps none, and says so.
+    if upsert(&meta) {
+        let was_at = crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
+        let keep = meta.publish.is_empty() && lake.node.settings.flag("PONDRA_KEYED_PAST") && crate::format::require(lake, crate::format::HISTORY, "a keyed table's past").await.is_ok();
+        meta.past_from = match keep {
+            false => None,
+            true if was_at && meta.past_from.is_some() => meta.past_from,
+            // (from here on, this round's folds keeping it; one set before the lake was at the format starts again here:
+            // its merges then may have let versions go unkept)
+            true => Some((meta.tiered, crate::log::now_ms())),
+        };
     }
     let (mut jobs, mut from, mut acc, mut done) = (vec![], meta.tiered, 0, 0);
     for &(seg, r) in &segs {
@@ -354,11 +365,12 @@ async fn shadow(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[String], 
 fn shadowing(meta: &TableMeta) -> bool { upsert(meta) && !meta.publish.is_empty() }
 
 /// Newest wins: a keyed table without merge functions or `order_by`.
-fn upsert(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.merge.is_empty() && meta.order.is_none() }
+pub(crate) fn upsert(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.merge.is_empty() && meta.order.is_none() }
 
 /// I2 (step 5), while `PONDRA_KEYED_PAST` measures it: an upsert table nobody else reads keeps its past from `past_from`
-/// on. Its folds and merges keep one row per key in its files, as always, and the versions they let go in its history
-/// (`TableMeta::versions`), each with its `_ord`, until their next version is older than its retention.
+/// on, which only a tier round sets (it checks the setting and the lake's format: `tier_table`). Its folds and merges keep
+/// one row per key in its files, as always, and the versions they let go in its history (`TableMeta::versions`), each
+/// with its `_ord`, until their next version is older than its retention.
 pub(crate) fn keeps_past(meta: &TableMeta) -> bool { upsert(meta) && meta.publish.is_empty() && meta.past_from.is_some() }
 
 /// A keyed table's history files whose last version left its retention go, after the grace as replaced files do.
@@ -706,7 +718,8 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
     // the round's first job writes it: the others' older rows are in that file (invariant 93).
     let first = !meta.key.is_empty() && meta.files.is_empty() && matches!(kind, Kind::Fold { after, .. } if after == meta.tiered);
     let (keys, whole) = (if meta.key.is_empty() { meta.cluster.clone() } else { meta.key.clone() }, first || matches!(kind, Kind::Compact { .. }));
-    let past = keeps_past(&meta);
+    // (and only in a lake at the format a node from before refuses: the round that set `past_from` moved it there)
+    let past = keeps_past(&meta) && crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
     let mut gone = vec![]; // (the versions a keyed table's fold or merge lets go, while its past is kept: its history)
     let (batches, ord) = match kind {
         Kind::Fold { after, upto, rows } if meta.key.is_empty() => {
