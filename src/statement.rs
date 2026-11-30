@@ -83,7 +83,8 @@ async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wi
 /// session's language reads it (phase 1 is a door's: a procedure a Spark session calls runs as written). Nothing it
 /// asks is answered from a door's results cache or kept in one (`Rows`).
 pub async fn run_rows(app: &App, req: Request, how: How<'_>, who: Who) -> Result<crate::answer::Whole> {
-    match crate::context::scope(ran(app, req, how, who, &Rows, true)).await? {
+    let sent = req.sql.clone(); // (an error that stood at a spot in the text as sent says where, as `run` says it: `parsed::located`)
+    match crate::context::scope(ran(app, req, how, who, &Rows, true)).await.map_err(|e| crate::parsed::located(&sent, e))? {
         Ran::Plain(answer) => answer.whole(),
         Ran::Script(whole) => Ok(whole),
     }
@@ -119,7 +120,8 @@ enum Ran<O> {
 /// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
 /// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
 /// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
-/// read changed it), so a plain statement's plan error may say where it stood (`spanned`, E1).
+/// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
+/// (`codes::placed`), E1.
 async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W, as_sent: bool) -> Result<Ran<W::Own>> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
@@ -152,18 +154,29 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
             at.end(s);
         }
     });
+    // (a statement's plan's spot, counted in the script's text (`codes::lifted`), is one in the caller's where no
+    // language read changed it: E1)
+    let out = out.map_err(|e| match as_sent {
+        true => crate::codes::placed(e, &req.sql),
+        false => e,
+    });
     Ok(Ran::Script(out?.whole().await?))
 }
 
 /// `e` with the spot it stood at in `sql`, the text its caller sent, when its plan says one (DataFusion's span,
-/// `engine::spot`): `text`, the statement planned, is the caller's own (`Expanded::sent`) and stands once in `sql`, so a
-/// place in it is a place in `sql`. Else `e` as it is, and one placed already stays as it is. On an error's way out only.
+/// `engine::spot`, or the spot the door that planned it said in `text`: `App::query_as`, `codes::At::within`): `text`, the
+/// statement planned, is the caller's own (`Expanded::sent`) and stands once in `sql`, so a place in it is a place in
+/// `sql`. Else `e` as it is, and one placed already stays as it is. On an error's way out only.
 fn spanned(sql: &str, text: &str, e: anyhow::Error) -> anyhow::Error {
     if crate::codes::at(&e).is_some() {
         return e;
     }
     let mut stands = sql.match_indices(text).map(|(at, _)| at);
     let (Some(start), None) = (stands.next(), stands.next()) else { return e }; // (once: a comment before it that repeats it would take the spot)
+    if crate::codes::spotted(&e) {
+        // (its door said it in `text` already, which hides the plan's span from `engine::spot`: lifted into `sql`, said there)
+        return crate::codes::placed(crate::codes::lifted(e, text, sql, start), sql);
+    }
     match crate::engine::spot(&e).and_then(|place| crate::codes::position(text, Some(place))) {
         Some(position) => crate::codes::At::on(e, sql[..start].chars().count() + position),
         None => e,
@@ -348,14 +361,22 @@ pub enum Described {
 
 /// What `sql`'s answer will be, without running it, as `scope` would be answered: Flight's GetFlightInfo asks it (and a
 /// prepared statement's Describe may). Phase 1 (the session's language), then for one plain statement the front and its
-/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited.
+/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited. It is read as a
+/// statement of its own (`context::scope`), as `run` reads one: what the front makes for its plan is kept there, so a
+/// `pondra.diff_steps` call is planned, not counted (11-30 audit M5).
 pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
+    crate::context::scope(describe_in(app, sql, scope)).await
+}
+
+async fn describe_in(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
     let read = as_pondra(sql)?;
     if routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
         return Ok(Described::Runs);
     }
-    if crate::write::parse(&read).is_some() {
-        return Ok(Described::Count);
+    match crate::write::parse(&read) {
+        Some(crate::write::Stmt::Refused(code, why)) => return Err(crate::codes::coded(code, why)), // (refused in its own words, as its run is: 11-30 audit L11)
+        Some(_) => return Ok(Described::Count),
+        None => {}
     }
     Ok(match plain_of(app, &read, scope).await? {
         Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
@@ -370,6 +391,16 @@ pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Res
 /// is called a read.)
 pub(crate) fn is_write(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some()))
+}
+
+/// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
+/// `Refused`, as `routines::one_of` raises it: its code and its words). A read-only door asks it of a text `is_write`
+/// says writes, so EXPORT DATABASE or ALTER TOKEN answers why it is refused, not "use the write tool" (25006).
+pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
+    routines::split(sql).iter().find_map(|one| match crate::write::parse(one) {
+        Some(crate::write::Stmt::Refused(code, why)) => Some(crate::codes::coded(code, why)),
+        _ => None,
+    })
 }
 
 /// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`): the key lookup, the
@@ -628,6 +659,22 @@ fn big(batches: &[RecordBatch]) -> bool {
 mod tests {
     use super::{in_its_language, in_language, spanned};
 
+    /// A plain statement's plan error says where it stood in the text sent, whether its spot comes as the plan's span or
+    /// as the spot its door said in the text planned (`App::query_as`'s `At::within`, which hides the span): the CLI draws
+    /// its caret from it (harness serverless g).
+    #[test]
+    fn a_spot_said_in_the_text_planned_stands_in_the_text_sent() {
+        let text = "SELECT * FROM no_such_table";
+        let within = || crate::codes::At::within(crate::codes::coded("42P01", "table 'no_such_table' not found"), text, 15);
+        assert_eq!(crate::codes::at(&spanned(text, text, within())), Some(15), "the text as sent");
+        let sql = format!("-- a note\n{text}");
+        assert_eq!(crate::codes::at(&spanned(&sql, text, within())), Some(25), "after a comment: counted from the text's start");
+        let placed = crate::codes::At::on(crate::codes::coded("42P01", "x"), 3);
+        assert_eq!(crate::codes::at(&spanned(text, text, placed)), Some(3), "one placed already stays");
+        let other = crate::codes::At::within(crate::codes::coded("42P01", "x"), "SELECT 1", 8);
+        assert_eq!(crate::codes::at(&spanned(text, text, other)), None, "a spot in another text says nothing here");
+    }
+
     /// Only `run` starts SQL from its start (step 8): a script's and a statement's way in (`routines::script`,
     /// `routines::one`) are run's own, a script's statements' (script.rs) and Postgres's until its door moves onto `run`
     /// (step 10). A new door or a runner inside the node calls `run`, or `run_rows`.
@@ -717,5 +764,19 @@ mod tests {
         let refused = in_language("spark", "FROM t SELECT a").unwrap_err();
         assert_eq!(crate::codes::of(&refused), "42601", "{refused:#}");
         assert!(format!("{refused:#}").starts_with("Spark SQL: "), "{refused:#}");
+    }
+
+    /// A statement refused by its words is that refusal at a read-only door (0A000, in the entry's words), not 25006; a
+    /// write that is taken has none to give.
+    #[test]
+    fn a_refused_statement_is_its_refusal_before_a_write() {
+        let export = super::refused("EXPORT DATABASE 'x'").expect("refused");
+        assert_eq!(crate::codes::of(&export), "0A000");
+        assert!(crate::codes::words(&export).starts_with("EXPORT DATABASE and IMPORT DATABASE are not supported yet"), "{export:#}");
+        let alter = super::refused("ALTER TOKEN t RENAME TO u").expect("refused");
+        assert_eq!(crate::codes::of(&alter), "0A000");
+        assert!(crate::codes::words(&alter).contains("a token is never changed"), "{alter:#}");
+        assert!(super::refused("INSERT INTO t VALUES (1)").is_none());
+        assert!(super::is_write("INSERT INTO t VALUES (1)"));
     }
 }

@@ -17,8 +17,9 @@ fn labelled(labels: &[(&str, String)]) -> String {
 }
 
 /// `GET /metrics`: the node's role and the cluster, every entry of the metrics section, then what a leader and the
-/// lake's tables add.
-pub async fn render(app: &App) -> anyhow::Result<String> {
+/// lake's tables add. `process`: whether its reader is given the whole process's samples (`node_metrics::sees_process`):
+/// a reader who isn't gets none of the process's metrics (`Metric::process`) and not jemalloc's count (11-30 audit M7).
+pub async fn render(app: &App, process: bool) -> anyhow::Result<String> {
     let mut out = String::new();
     let mut metric = |name: &str, kind: &str, help: &str, samples: &[(String, f64)]| {
         let _ = writeln!(out, "# HELP pondra_{name} {help}\n# TYPE pondra_{name} {kind}");
@@ -30,13 +31,13 @@ pub async fn render(app: &App) -> anyhow::Result<String> {
     let role = if app.members.reader() { "reader" } else if app.seq.is_some() { "leader" } else { "follower" };
     metric("role", "gauge", "1 for this node's role", &[(format!("{{role=\"{role}\"}}"), 1.0)]);
     metric("nodes", "gauge", "live nodes in the cluster", &one(app.members.nodes().len() as f64));
-    for m in crate::registry::get().section::<Entries>().all() {
+    for m in crate::registry::get().section::<Entries>().all().iter().filter(|m| process || !m.process) {
         let samples: Vec<(String, f64)> = (m.read)(&app.lake).iter().map(|(labels, v)| (labelled(labels), *v)).collect();
         if !samples.is_empty() {
             metric(m.name, m.kind.word(), m.help, &samples);
         }
     }
-    let held: Vec<(String, f64)> = allocator().into_iter().map(|(k, b)| (format!("{{kind=\"{k}\"}}"), b as f64)).collect();
+    let held: Vec<(String, f64)> = allocator().into_iter().filter(|_| process).map(|(k, b)| (format!("{{kind=\"{k}\"}}"), b as f64)).collect();
     if !held.is_empty() {
         metric("allocator_bytes", "gauge", "jemalloc's own count: allocated (what the node holds), active (its pages), resident (those, its free pages not yet given back and its metadata), metadata, retained (address space kept, not resident)", &held);
     }

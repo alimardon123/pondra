@@ -65,7 +65,7 @@ async fn current(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result
 /// What a statement kept here comes to.
 pub enum Done {
     Said(Kind), // (its command tag)
-    Run(String),        // an `EXECUTE`: this statement, run as if sent
+    Run(String),        // an `EXECUTE`: this statement, run as if sent (the front reads it: a diff call its PREPARE left is answered there)
 }
 
 /// Carry out a `SET`, `RESET`, `PREPARE`, `EXECUTE`, `DEALLOCATE` or `DISCARD` for the current session. `scope`: the asker's, whom a
@@ -146,12 +146,27 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             reset(&session()?, name.as_deref())?;
             Done::Said(Kind::new("RESET"))
         }
-        Statement::Prepare { name, statement, .. } => {
-            let name = name.value.to_lowercase();
+        Statement::Prepare { name, data_types, statement } => {
             if !matches!(*statement, Statement::Insert(_) | Statement::Update(..) | Statement::Delete(_) | Statement::Merge(..)) {
-                let ctx = crate::query::session_for(lake, &statement.to_string(), "", None, scope).await?;
-                ctx.execute_logical_plan(ctx.state().create_logical_plan(sql).await?).await?; // (its parameters and their types agree; its tables are there)
+                // (planned as a statement of its own, so nothing runs: a `pondra.diff_steps` call the front left for each
+                // EXECUTE (`diff::rewrite`) is checked here as the front answers it, and the text kept still calls it)
+                crate::context::scope(async {
+                    let (body, checked) = match crate::diff::mentioned(sql) {
+                        false => (statement.to_string(), sql.to_string()),
+                        true => {
+                            let body = crate::routines::expand(lake, &statement.to_string(), scope).await?;
+                            let Some(answered) = Parser::parse_sql(&GenericDialect {}, &body)?.pop() else { bail!("PREPARE {name}: its statement reads as none") };
+                            let checked = Statement::Prepare { name: name.clone(), data_types: data_types.clone(), statement: Box::new(answered) }.to_string();
+                            (body, checked)
+                        }
+                    };
+                    let ctx = crate::query::session_for(lake, &body, "", None, scope).await?;
+                    ctx.execute_logical_plan(ctx.state().create_logical_plan(&checked).await?).await?; // (its parameters and their types agree; its tables are there)
+                    anyhow::Ok(())
+                })
+                .await?;
             }
+            let name = name.value.to_lowercase();
             crate::temp::with(&session()?, false, |s| Ok(s.prepared.insert(name, sql.to_string())))?;
             Done::Said(Kind::new("PREPARE"))
         }

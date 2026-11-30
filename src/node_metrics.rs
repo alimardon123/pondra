@@ -36,7 +36,7 @@ pub struct Metric {
     /// Its samples now, from the lake's node.
     pub read: fn(&Lake) -> Vec<Sample>,
     /// Whether its samples are the whole process's, every lake it serves (a bucket's turns, the AI endpoint's requests,
-    /// the queries' turns), not the lake's: `pondra.metrics` gives them to a whole scope only (11-29 audit L4).
+    /// the queries' turns, its memory), not the lake's: both doors give them only to a reader `sees_process` names.
     pub process: bool,
 }
 
@@ -131,6 +131,10 @@ static CORE: &[Metric] = &[
         let m = &l.node.metrics;
         by("reason", [("failed", get(&m.streamed_failed)), ("out_of_room", get(&m.streamed_out_of_room))])
     }),
+    counter("shuffle_steps_rerun_total", "shuffle steps run again: `lost`, a member gone's part, on the member that stands in for it; `failed`, a live member's, after it failed (a second try, or it read from one gone)", |l| {
+        let m = &l.node.metrics;
+        by("reason", [("lost", get(&m.steps_rerun_lost)), ("failed", get(&m.steps_rerun_failed))])
+    }),
     counter("shuffle_received_bytes_total", "shuffle bytes this node's steps read", |l| one(get(&l.node.metrics.received))),
     counter("wire_bytes_total", "bytes other nodes sent this node, compressed as sent", |l| one(get(&l.node.metrics.wire))),
     counter("shuffle_wait_seconds_total", "time this node's steps waited for other nodes' buckets", |l| one(get(&l.node.metrics.wait_us) / 1e6)),
@@ -161,7 +165,7 @@ static CORE: &[Metric] = &[
         "what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index",
         |l| by("cache", l.cached_bytes().into_iter().map(|(c, b)| (c, b as f64))),
     ),
-    gauge("resident_bytes", "resident memory of the process", |l| one(l.node.machine.resident().unwrap_or(0) as f64)),
+    of_process(gauge("resident_bytes", "resident memory of the process", |l| one(l.node.machine.resident().unwrap_or(0) as f64))),
 ];
 
 /// Adds the core's metrics, and `pondra.metrics` over the section (the engine's register).
@@ -179,14 +183,32 @@ const COLUMNS: &[(&str, crate::lists::Cell)] = {
     &[("name", Text), ("kind", Text), ("labels", Text), ("value", Number), ("help", Text)]
 };
 
+/// Whether a reader (its `scope`) is given the whole process's samples (`Metric::process`): whoever runs the nodes (the
+/// program that started them, one of their tokens: `Scope::operator`), or anyone at a lake nothing locks (no tokens, no
+/// user who signs in: its caller is its admin and one of its nodes, as `users::across` reads it). A superuser of one
+/// database the process serves is neither: the other databases' buckets and work are not theirs to see (11-30 audit
+/// M7). The one test both doors ask: `GET /metrics` (`prometheus::render`) and `pondra.metrics` (`rows`).
+pub async fn sees_process(lake: &Lake, scope: &crate::rights::Scope) -> bool {
+    scope.operator() || !(crate::auth::tokens_on(&lake.node) || crate::users::any(lake).await)
+}
+
+/// The labels of a process's metric withheld from its reader (`sees_process`), in `pondra.metrics`: told apart from a
+/// metric with no sample now.
+const WITHHELD: &str = "withheld=process";
+
 /// Every metric's samples now on `lake`, one row each, and one with a null value for a metric with none now: every metric
-/// is listed. A reader whose scope isn't whole gets a process's metric (`Metric::process`) as one with none: another
-/// database's bucket or work is not its to see (11-29 audit L4).
-fn rows(lake: &dyn std::any::Any, whole: bool) -> Vec<Value> {
+/// is listed. A reader not given the process's samples (`process`: `sees_process`) gets each of the process's metrics as
+/// one row with a null value, labelled `withheld=process`: another database's bucket or work is not its to see (11-29
+/// audit L4, 11-30 M7).
+fn rows(lake: &dyn std::any::Any, process: bool) -> Vec<Value> {
     let Some(lake) = lake.downcast_ref::<Lake>() else { return vec![] };
     let mut out = vec![];
     for m in crate::registry::get().section::<Entries>().all() {
-        let samples = if m.process && !whole { vec![] } else { (m.read)(lake) };
+        if m.process && !process {
+            out.push(serde_json::json!({"name": m.name, "kind": m.kind.word(), "labels": WITHHELD, "value": null, "help": m.help}));
+            continue;
+        }
+        let samples = (m.read)(lake);
         if samples.is_empty() {
             // (a metric with no sample now, such as a bucket's turns on a lake in a folder: listed, its value null)
             out.push(serde_json::json!({"name": m.name, "kind": m.kind.word(), "labels": null, "value": null, "help": m.help}));
@@ -227,9 +249,9 @@ mod tests {
         assert!(crate::lists::rows(list).is_empty(), "a docs page has no node's lake to read");
     }
 
-    /// A reader whose scope isn't whole reads the lake's own counters, and each of the process's metrics (the queries'
-    /// turns, the AI endpoint's requests, every bucket's turns) as one with no sample now: listed, its value null (11-29
-    /// audit L4).
+    /// A reader not given the process's samples reads the lake's own counters, and each of the process's metrics (the
+    /// queries' turns, the AI endpoint's requests, every bucket's turns, its memory) as one row labelled
+    /// `withheld=process`, its value null (11-29 audit L4, 11-30 M7).
     #[tokio::test]
     async fn a_narrower_scope_reads_none_of_the_whole_process() {
         let lake = lake().await;
@@ -238,12 +260,14 @@ mod tests {
         let rows = crate::lists::rows_on(list, lake.as_ref(), false);
         let of = |name: &str| rows.iter().filter(|r| r["name"] == name).collect::<Vec<_>>();
         assert!(of("object_requests_total").iter().any(|r| r["labels"] == "op=write" && r["value"].as_f64().is_some_and(|v| v >= 7.0)), "the lake's own");
-        for name in ["queries_running", "queries_waiting", "ai_requests_total", "bucket_turns", "bucket_turns_most"] {
+        for name in ["queries_running", "queries_waiting", "ai_requests_total", "bucket_turns", "bucket_turns_most", "resident_bytes"] {
             let them = of(name);
-            assert!(them.len() == 1 && them[0]["value"].is_null() && them[0]["labels"].is_null(), "{name}: {them:?}");
+            assert!(them.len() == 1 && them[0]["value"].is_null() && them[0]["labels"] == WITHHELD, "{name}: {them:?}");
         }
         let whole = crate::lists::rows_on(list, lake.as_ref(), true);
-        assert!(whole.iter().any(|r| r["name"] == "queries_running" && r["value"].as_f64().is_some()), "a whole scope reads them");
+        assert!(whole.iter().any(|r| r["name"] == "queries_running" && r["value"].as_f64().is_some()), "a reader given them reads them");
+        assert!(!whole.iter().any(|r| r["labels"] == WITHHELD), "and none withheld");
+        assert!(crate::lists::now("SELECT * FROM pondra.metrics") && !crate::lists::now("SELECT * FROM pondra.settings"), "an answer of its rows is never remembered");
     }
 
     /// A metric's name is one metric's.
