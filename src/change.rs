@@ -699,10 +699,12 @@ pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &cra
 }
 
 /// A plain INSERT's rows into `table` (one with an enforced UNIQUE: `constraints.rs`), as of `upto`, shaped once
-/// (`write::rows`, `How::Insert`: no key twice among them).
+/// (`write::rows`, `How::Insert`: no key twice among them), and each held by its writer's INSERT filter (`write::held`).
 async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, query: &str, upto: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
     let rules = stored.rules()?;
-    Ok(crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert).await?.into_rows())
+    let rows = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert).await?.into_rows();
+    crate::write::held(lake, table, &rows, scope).await?;
+    Ok(rows)
 }
 
 /// What an UPDATE, DELETE or MERGE of `table` changes, as of commit `upto`: the old versions of
