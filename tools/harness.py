@@ -2750,6 +2750,14 @@ def clients():
     checks["a lone BEGIN through write with no session: 0A000, named (send initialize and keep the Mcp-Session-Id); through query: 25006"] = \
         lone_write[0] == 200 and lone_write[2]["result"]["isError"] and "SQLSTATE 0A000: a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives" in lone_write[2]["result"]["content"][0]["text"] \
         and lone_query[2]["result"]["isError"] and "SQLSTATE 25006" in lone_query[2]["result"]["content"][0]["text"] and "use the write tool" in lone_query[2]["result"]["content"][0]["text"]
+    # A statement the registry refuses by its words is refused by them through the query tool (0A000), before the write check says 25006;
+    # an INSERT is still a write (25006, use the write tool) (11-30 audit L11)
+    refused_query = {s: mcp_raw("w-tok", "tools/call", {"name": "query", "arguments": {"sql": s}}) for s in ("EXPORT DATABASE 'x'", "ALTER TOKEN t RENAME TO u", "INSERT INTO t VALUES (1)")}
+    said_query = {s: refused_query[s][2]["result"]["content"][0]["text"] for s in refused_query}
+    checks["MCP's query tool: EXPORT DATABASE and ALTER TOKEN answer 0A000 in their words; an INSERT is still 25006, use the write tool (11-30 audit L11)"] = \
+        said_query["EXPORT DATABASE 'x'"].startswith("SQLSTATE 0A000: EXPORT DATABASE and IMPORT DATABASE are not supported yet") \
+        and said_query["ALTER TOKEN t RENAME TO u"].startswith("SQLSTATE 0A000: ALTER TOKEN isn't supported: a token is never changed") \
+        and said_query["INSERT INTO t VALUES (1)"].startswith("SQLSTATE 25006") and "use the write tool" in said_query["INSERT INTO t VALUES (1)"]
     # Sessions: initialize gives an Mcp-Session-Id that holds until DELETE; after DELETE, or for an id this node never made, a call is
     # 404 (-32001) so the client initializes again, and DELETE of such an id is 404; a call with no session header is stateless
     sid = mcp_raw("r-tok", "initialize", {"protocolVersion": "2025-06-18"})[1]["mcp-session-id"]
@@ -10059,6 +10067,15 @@ def workspace():
     checks["a saved notebook by name runs its newest version"] = q("CALL run('notebooks/weekly', region => 'west')") == [{"r": "WEST", "top": 1}] \
         and until(lambda: [x["routine"].split("@")[0] for x in q("SELECT routine FROM pondra.runs WHERE routine LIKE 'files/notebooks/%'")], ["files/notebooks/weekly/2026-09-30T10-00-00-000Z.ipynb"], 10) \
         == ["files/notebooks/weekly/2026-09-30T10-00-00-000Z.ipynb"]
+    # (11-30 audit L8: a SQL cell runs in a session of its own, as a task's tick does: its BEGIN … ROLLBACK leaves nothing, and a SET
+    # in a cell that runs several statements ends with it, so the cell after reads the default search_path)
+    q("CREATE TABLE l8nb (v BIGINT)")
+    sql_cell = lambda code: {"cell_type": "code", "metadata": {}, "source": ["%%sql\n", code], "outputs": [], "execution_count": None}
+    put("l8/cells.ipynb", json.dumps({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+        sql_cell("BEGIN; INSERT INTO l8nb VALUES (1); ROLLBACK"), sql_cell("SET search_path = l8_cell; SELECT 2 AS two"), sql_cell("SHOW search_path")]}))
+    l8_run = q("CALL run('l8/cells.ipynb')")
+    checks["11-30 audit L8: a notebook's SQL cell is a session of its own: a cell's BEGIN … ROLLBACK leaves nothing, and a SET in one cell is not what a later cell reads"] = \
+        l8_run == [{"search_path": "public"}] and q("SELECT count(*) AS n FROM l8nb") == [{"n": 0}]
     put("etl/all.sql", "CALL run('etl/orders.sql', day => $day, region => 'east', amount => 1.0);\nCALL run('etl/score.py', region => 'east', model => $model, day => $day)")
     put("etl/chain.py", "import datetime\npondra.run('etl/orders.sql', day=datetime.date(2026, 9, 29), region='chain', amount=3.0)")
     checks["files run files: SQL runs Python, Python runs SQL (pondra.run)"] = q("CALL run('etl/all.sql', day => DATE '2026-09-29', model => 'v4')") == [{"region": "east", "n": 1, "model": "v4", "day": "2026-09-29"}] \
@@ -10722,7 +10739,7 @@ def diffs():
     for s_ in setup:
         duck.execute(s_)
     lake = new_lake()
-    node = Node(lake, A.port).start()
+    node = Node(lake, A.port, flight=f"127.0.0.1:{A.port + 30}").start()  # (Flight, for GetFlightInfo of a diff_steps call, below)
     for s_ in setup:
         sql(A.port, s_)
     key = lambda rows: sorted(rows, key=repr)
@@ -10860,6 +10877,58 @@ def diffs():
     explained, run = _sqlstate_of(A.port, f"EXPLAIN {failing}"), _sqlstate_of(A.port, failing)
     info["a failing step, explained and run"] = [explained[0], explained[2][-300:], run[0], run[2][:300]]
     checks["diff_steps: EXPLAIN shows StepsExec and runs no step; run, the failing step fails"] = explained[0] == 200 and "StepsExec" in explained[2] and run[0] >= 400
+    # (11-30 audit M5: a PREPARE keeps its diff_steps call, and each EXECUTE answers it in its own request, so each counts its own;
+    # a PREPARE'd failing call is planned and nothing runs, and its EXECUTE fails as the run does)
+    def in_session(text, session, rows=False):  # (status, SQLSTATE, the typed rows or the body) of one statement in a request of its own
+        c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=120)
+        c.request("POST", "/sql?format=typed" if rows else "/sql", text.encode(), {"x-pondra-session": session})
+        r = c.getresponse()
+        data = r.read()
+        if rows and r.status == 200:
+            return r.status, None, [list(x) for x in json.loads(data)["rows"]]
+        return r.status, r.getheader("x-pondra-sqlstate"), data.decode(errors="replace")
+    sess = "diffs-m5-1"
+    prepared = in_session("PREPARE steps_p AS SELECT * FROM pondra.diff_steps('sv', 'sv')", sess)
+    run_1 = in_session("EXECUTE steps_p", sess, rows=True)
+    run_2 = in_session("EXECUTE steps_p", sess, rows=True)
+    info["PREPARE steps_p, then EXECUTE it in two later requests"] = [prepared[0], run_1[0], run_1[2], run_2[0], run_2[2]]
+    checks["PREPARE steps_p AS pondra.diff_steps is 200 (11-30 audit M5)"] = prepared[0] == 200
+    checks["EXECUTE steps_p, in two later requests: each gives the rows of diff_steps('sv', 'sv') (11-30 audit M5)"] = \
+        run_1[0] == run_2[0] == 200 and run_1[2] == run_2[2] == stepped("'sv'", "'sv'")
+    bad_prepared = in_session(f"PREPARE bad_p AS {failing}", sess)
+    bad_run = in_session("EXECUTE bad_p", sess)
+    info["PREPARE bad_p, then EXECUTE it"] = [bad_prepared[0], bad_run[0], bad_run[2][:300]]
+    checks["PREPARE bad_p AS the failing SELECT is 200: planned, not run (11-30 audit M5)"] = bad_prepared[0] == 200
+    checks["EXECUTE bad_p: the failing step fails as it runs (11-30 audit M5)"] = bad_run[0] >= 400
+    # (11-30 audit M5: Flight SQL's GetFlightInfo plans a call and runs none of its steps; the ticket's DoGet runs them)
+    import pyarrow.flight as fl
+    def pb_ld(num, data):  # (a length-delimited protobuf field, its length a varint, as flight() packs a CommandStatementQuery)
+        out = bytearray()
+        for v in (num << 3 | 2, len(data)):
+            while v > 0x7F:
+                out.append((v & 0x7F) | 0x80)
+                v >>= 7
+            out.append(v)
+        return bytes(out) + data
+    flight_client = fl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}")
+    def flight_rows(text):  # (GetFlightInfo's schema names, then DoGet's rows as lists; or the error the call gave)
+        names = None
+        try:
+            got = flight_client.get_flight_info(fl.FlightDescriptor.for_command(pb_ld(1, b"type.googleapis.com/arrow.flight.protocol.sql.CommandStatementQuery") + pb_ld(2, pb_ld(1, text.encode()))))
+            names = got.schema.names
+            rows = flight_client.do_get(got.endpoints[0].ticket).read_all().to_pylist()
+            return names, [list(r.values()) for r in rows]
+        except Exception as e:
+            return names, str(e).splitlines()[0][:300]
+    names, failing_got = flight_rows(failing)
+    info["Flight: GetFlightInfo, then DoGet, of the failing diff_steps"] = [names, failing_got]
+    checks["Flight: GetFlightInfo of the failing diff_steps succeeds, with step, rows_a, rows_b, mark, and runs no step (11-30 audit M5)"] = \
+        names == ["step", "rows_a", "rows_b", "mark"]
+    checks["Flight: DoGet of that ticket fails, its failing step running there (11-30 audit M5)"] = isinstance(failing_got, str)
+    names, steps_got = flight_rows("SELECT * FROM pondra.diff_steps('sv', 'sv')")
+    info["Flight: GetFlightInfo, then DoGet, of diff_steps('sv', 'sv')"] = steps_got
+    checks["Flight: GetFlightInfo, then DoGet, of diff_steps('sv', 'sv') give the rows of diff_steps (11-30 audit M5)"] = \
+        steps_got == stepped("'sv'", "'sv'")
     for name, text, code, said in [
         ("a table, which has no steps", "SELECT * FROM pondra.diff_steps('t', 'sv')", "0A000", "t is a table, which has none"),
         ("a name that is nothing", "SELECT * FROM pondra.diff_steps('nope', 'sv')", "42P01", 'relation "nope" does not exist'),
@@ -11124,8 +11193,8 @@ def server():
     database's node runs in the server's own process (no child processes) and gets `pondra serve`'s options; a connection open (or a request in flight)
     keeps its database's node running; another node joins a database's cluster through
     the server; the server killed and started again serves the same databases; each database signs
-    in on its own (a grant in one covers none of the others, an open one opens nothing of another);
-    `--flight` is refused, and a folder that holds other things than lakes isn't made one."""
+    in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
+    go to whoever runs the nodes, not to a database's superuser; `--flight` is refused, and a folder that holds other things than lakes isn't made one."""
     import base64, psycopg
     folder = new_lake()  # (a folder of lakes, here)
     for name, q in [("sales", "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"),
@@ -11273,6 +11342,20 @@ def server():
     call(port + 3, "POST", "/sql", b"DROP TASK peek", headers=tk)
     checks["a task's tick is the node's own, not whoever runs the nodes: it reads nothing of a database that signs in on its own (11-10 audit H1)"] = \
         bool(peek) and "hr signs in on its own" in str(peek[0]["error"]) and call(port + 3, "POST", "/sql", b"SELECT count(*) AS n FROM copied", headers=tk) == [{"n": 0}]
+    # (11-30 audit M7: the whole process's samples (Metric::process) go to whoever runs the nodes, one of their tokens here, and to
+    # no other reader: a superuser of this database gets none of them, at /metrics or in pondra.metrics, where each is one row
+    # labelled withheld=process with a null value)
+    has = lambda m, name: any(k == name or k.startswith(name + "{") for k in m)
+    tk_metrics, top_metrics = metrics_of(port + 3, headers=tk), metrics_of(port + 3, headers=top)
+    tk_rows = call(port + 3, "POST", "/sql", b"SELECT labels, value FROM pondra.metrics WHERE name = 'queries_running'", headers=tk)
+    top_rows = call(port + 3, "POST", "/sql", b"SELECT labels, value FROM pondra.metrics WHERE name = 'queries_running'", headers=top)
+    # (the same text for both readers: an answer to pondra.metrics is never remembered, so neither is given the other's)
+    checks["11-30 audit M7: with a node's token, GET /metrics has pondra_queries_running and pondra_resident_bytes, and pondra.metrics gives queries_running a value, none withheld"] = \
+        has(tk_metrics, "pondra_queries_running") and has(tk_metrics, "pondra_resident_bytes") \
+        and any(r.get("value") is not None for r in tk_rows) and not any(r.get("labels") == "withheld=process" for r in tk_rows)  # (a JSON row leaves out its NULLs)
+    checks["11-30 audit M7: as a signed-in superuser, GET /metrics has no pondra_queries_running, pondra_resident_bytes, pondra_bucket_turns or pondra_allocator_bytes but a lake counter, and pondra.metrics gives queries_running one row, withheld=process, value null"] = \
+        not any(has(top_metrics, n) for n in ("pondra_queries_running", "pondra_resident_bytes", "pondra_bucket_turns", "pondra_allocator_bytes")) and has(top_metrics, "pondra_object_requests_total") \
+        and [(r.get("labels"), r.get("value")) for r in top_rows] == [("withheld=process", None)]
     tokened.kill()
     refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
     checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
@@ -24814,6 +24897,10 @@ def listings():
         and isinstance(keyed["boss"], dict) and keyed["boss"]["kind"] == "upsert" and keyed["boss"]["key"] == ["k"]
     checks["a query that calls nextval or setval is a write: MCP's query tool and a Flight ticket refuse it, 25006 (11-08 audit L9)"] = \
         all("25006" in moved[k] or "changes data" in moved[k] for k in moved)
+    # (11-30 audit L11: a Flight ticket refuses a statement the registry refuses by its words in those words, not 25006 as a write)
+    flight_refused = flight_says("EXPORT DATABASE 'x'")
+    checks["a Flight ticket answers EXPORT DATABASE in its own words (EXPORT DATABASE and IMPORT DATABASE are not supported yet), not 25006 (11-30 audit L11)"] = \
+        "EXPORT DATABASE and IMPORT DATABASE are not supported yet" in flight_refused and "25006" not in flight_refused
     checks["a procedure's MCP tool is described by its COMMENT ON; its body's first line only to one who may see its code (11-08 audit L9)"] = \
         all(isinstance(d, dict) for d in described.values()) and "Says hello" in described["ann"]["told"] and "Says hello" in described["boss"]["told"] \
         and "the body's own line" not in described["ann"]["noted"] and "the body's own line" in described["boss"]["noted"]
@@ -26705,6 +26792,27 @@ console.log("done"); await db.close();"""
         and "no task nothing" in refused["missing"] and "runs after load" in refused["followed"] and "no task nothing" in refused["no task"]
         and "retries, retry_delay" in refused["an option"] and "a hundred years" in refused["too long"] and "never comes" in refused["never"]
         and (time.sleep(1.5) or all(n.alive() for n in nodes)) and status("root") == "ok")
+    # (11-30 audit L8: a task's statement is one block, and its tick holds no session: each statement in it commits on its own,
+    # and a transaction or a SET in it is refused, saying a session holds one. The caller's session keeps its own settings)
+    q("CREATE TABLE l8x (v BIGINT)")
+    q("INSERT INTO l8x VALUES (5)")
+    q("CREATE TASK l8_txn SCHEDULE '1 hour' AS BEGIN BEGIN TRANSACTION; INSERT INTO l8x VALUES (1); COMMIT; END")
+    q("CREATE TASK l8_each SCHEDULE '1 hour' AS BEGIN INSERT INTO l8x VALUES (10); INSERT INTO l8x SELECT 1 / (v - v) FROM l8x; END")
+    q("CREATE TASK l8_set SCHEDULE '1 hour' AS BEGIN SET search_path = l8_tick; SELECT 1 AS one; END")
+    caller = lambda s: call(A.port, "POST", "/sql", s.encode(), headers={"x-pondra-session": "l8-caller-1"})  # (a session of the caller's own)
+    caller("SET search_path = l8_caller, public")  # (its tasks still found, in public)
+    said = {}
+    for name in ("l8_txn", "l8_each", "l8_set"):
+        caller(f"EXECUTE TASK {name}")
+        until(lambda: status(name), "failed", 30)
+        said[name] = (q(f"SELECT error FROM pondra.runs WHERE routine = '{name}' ORDER BY started DESC LIMIT 1") or [{}])[0].get("error") or ""
+    got["l8"] = {"said": said, "rows": q("SELECT v FROM l8x ORDER BY v"), "path": caller("SHOW search_path")}
+    checks["11-30 audit L8: a task's tick holds no session: a transaction in it is refused, saying so, and nothing of it lands"] = \
+        "a transaction is a session's" in said["l8_txn"] and 1 not in [r["v"] for r in got["l8"]["rows"]]
+    checks["11-30 audit L8: each statement of a tick commits on its own: a failing second insert leaves the first's row"] = \
+        "Divide by zero" in said["l8_each"] and [r["v"] for r in got["l8"]["rows"]] == [5, 10]
+    checks["11-30 audit L8: a SET in a tick is refused, saying a session holds one, and the caller's session keeps its own search_path"] = \
+        "a setting or a prepared statement is a session's" in said["l8_set"] and got["l8"]["path"] == [{"search_path": "l8_caller, public"}]
     # A graph through a leader failover: the task under way runs again on the new leader, with its job.
     q("CREATE TABLE flog (task VARCHAR, v BIGINT)")
     q("CREATE TASK froot SCHEDULE '1 hour' AS SELECT 1")
