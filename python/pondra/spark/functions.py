@@ -4,6 +4,8 @@ Each builds a `Column` — its SQL, and the name PySpark would give its column (
 `(a + 1)`) — where PySpark's meaning differs from SQL's, the SQL says PySpark's (a string
 concatenation with a null is null, `dayofweek` counts from Sunday = 1, …).
 """
+import inspect
+import itertools
 import re
 
 from . import Column, UserDefinedFunction, _col, _lit, _value_name
@@ -347,8 +349,32 @@ def _array_agg(name, c):
     return Column(f"array_agg({x.sql}) FILTER (WHERE {x.sql} IS NOT NULL)", f"{name}({x._name})")
 
 
+def _dedup_asked():
+    """Whether the session asked for a duplicate-key policy the node doesn't follow (LAST_WIN, refused by spark.conf.set): the node
+    raises on a duplicate key, where the policy keeps the last value, so the maps aren't answered here."""
+    from . import SparkSession
+    session = SparkSession._active
+    return session is not None and "spark.sql.mapKeyDedupPolicy" in getattr(session, "_refused_conf", ())
+
+
+def _dedup_refused(name):
+    if _dedup_asked():
+        raise NotImplementedError(f"{name}: the session asked for the LAST_WIN duplicate-key policy, which the node doesn't follow "
+                                  "(its duplicate keys are an error); leave spark.sql.mapKeyDedupPolicy as it is")
+
+
+def map_keys(col):
+    """The map's keys as an array; NULL for a NULL map."""
+    _dedup_refused("map_keys")
+    m = _col(col)
+    return Column(f"map_keys({m.sql})", f"map_keys({m._name})")
+
+
 def map_entries(col):
-    raise NotImplementedError("map_entries: its structs don't show as PySpark's {key, value} yet; use map_keys and map_values, or spark.sql")
+    """The map as an array of {key, value} structs (the node's own names for the fields, as PySpark's); NULL for a NULL map."""
+    _dedup_refused("map_entries")
+    m = _col(col)
+    return Column(f"map_entries({m.sql})", f"map_entries({m._name})")
 
 
 def abs(c):  # noqa: A001
@@ -1025,12 +1051,181 @@ def udtf(cls=None, returnType=None, *, useArrow=None):
     raise NotImplementedError("udtf: Python table functions aren't on the node; write a SQL table function, or a udf (F.udf) for each row")
 
 
-def exists(col, f):
-    raise NotImplementedError("exists(col, function): the node has no lambda functions; test the elements in spark.sql, or with explode")
+# The node's lambdas take one parameter (array_transform, array_filter, array_any_match), so a Python function of two is
+# walked over a zip: arrays_zip's fields '1' and '2' are the elements, and a map's entries are its {key, value} structs.
+_LAMBDA_IDS = itertools.count()
+
+
+def _lambda_names(f, *arities):
+    """f's parameters as PySpark names its lambda variables: the parameter's name and a number (x_0, i_1, …)."""
+    names = [f"{p}_{next(_LAMBDA_IDS)}" for p in inspect.signature(f).parameters]
+    if len(names) not in arities:
+        raise NotImplementedError(f"a function of {len(names)} parameters here: this one takes {' or '.join(str(a) for a in arities)}")
+    return names
+
+
+def _apply(f, args):
+    """f's answer for the Columns `args`: a Column, or the literal of a value it returns."""
+    out = f(*args)
+    return out if isinstance(out, Column) else _lit(out)
+
+
+def _unless_null(x, sql):
+    return f"(CASE WHEN {x.sql} IS NULL THEN NULL ELSE {sql} END)"
+
+
+def _lambda_label(name, x, body, names):
+    """The name PySpark gives a lambda call: `transform(values, lambdafunction((x_0 * 2), x_0))`."""
+    return f"{name}({x._name}, lambdafunction({body._name}, {', '.join(names)}))"
+
+
+def _over_elements(x, f):
+    """The elements of the array `x` for f, as the node's lambda: (what the lambda walks, `variable -> body`, the body, the
+    names). f takes an element, or an element and its 0-based index: then the array is x zipped with the indexes, and the
+    lambda reads the element and the index from the zip's fields '1' and '2'."""
+    names = _lambda_names(f, 1, 2)
+    if len(names) == 1:
+        body = _apply(f, [Column(names[0], names[0])])
+        return x.sql, f"{names[0]} -> {body.sql}", body, names
+    z = f"z_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{z}['1']", names[0]), Column(f"{z}['2']", names[1])])
+    return f"arrays_zip({x.sql}, range(0, cardinality({x.sql})))", f"{z} -> {body.sql}", body, names
+
+
+def transform(col, f):
+    """PySpark's transform: each element through f, or through f of the element and its 0-based index. NULL for a NULL array."""
+    x = _col(col)
+    source, lam, body, names = _over_elements(x, f)
+    return Column(_unless_null(x, f"array_transform({source}, {lam})"), _lambda_label("transform", x, body, names))
 
 
 def filter(col, f):  # noqa: A001 (PySpark's name)
-    raise NotImplementedError("filter(col, function): the node has no lambda functions; filter the elements in spark.sql, or with explode")
+    """PySpark's filter: the elements f is true for (a NULL answer drops the element), f of an element, or of an element and its
+    0-based index. NULL for a NULL array."""
+    x = _col(col)
+    source, lam, body, names = _over_elements(x, f)
+    if len(names) == 1:
+        kept = f"array_filter({source}, {lam})"
+    else:  # (the zip's elements, to take back their element field)
+        w = f"w_{next(_LAMBDA_IDS)}"
+        kept = f"array_transform(array_filter({source}, {lam}), {w} -> {w}['1'])"
+    return Column(_unless_null(x, kept), _lambda_label("filter", x, body, names))
+
+
+def exists(col, f):
+    """PySpark's exists: whether f is true for an element. Three-valued as PySpark's: NULL where no element is true and one's answer
+    is NULL, and NULL for a NULL array."""
+    x = _col(col)
+    names = _lambda_names(f, 1)
+    body = _apply(f, [Column(names[0], names[0])])
+    return Column(_unless_null(x, f"array_any_match({x.sql}, {names[0]} -> {body.sql})"), _lambda_label("exists", x, body, names))
+
+
+def forall(col, f):
+    """PySpark's forall: whether f is true for every element: false where one's answer is false, NULL where none is false and one's
+    is NULL, and NULL for a NULL array."""
+    x = _col(col)
+    names = _lambda_names(f, 1)
+    body = _apply(f, [Column(names[0], names[0])])
+    failing = f"array_any_match({x.sql}, {names[0]} -> (NOT {body.sql}))"
+    return Column(_unless_null(x, f"(NOT {failing})"), _lambda_label("forall", x, body, names))
+
+
+def zip_with(left, right, f):
+    """PySpark's zip_with: f of the elements at each position, as an array; the shorter array's missing elements are NULL.
+    NULL where either array is."""
+    a, b = _col(left), _col(right)
+    names = _lambda_names(f, 2)
+    z = f"z_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{z}['1']", names[0]), Column(f"{z}['2']", names[1])])
+    sql = (f"(CASE WHEN {a.sql} IS NULL OR {b.sql} IS NULL THEN NULL "
+           f"ELSE array_transform(arrays_zip({a.sql}, {b.sql}), {z} -> {body.sql}) END)")
+    return Column(sql, f"zip_with({a._name}, {b._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def arrays_zip(*cols):
+    """PySpark's arrays_zip: the elements at each position, as structs whose fields are named by their columns (a column's name, else
+    its place). The shorter array is padded with NULLs; NULL where any array is."""
+    xs = [_col(c) for c in cols]
+    names = [x._name if x._named else str(i) for i, x in enumerate(xs)]
+    z = f"z_{next(_LAMBDA_IDS)}"
+    fields = ", ".join(f"{_lit(n).sql}, {z}['{i + 1}']" for i, n in enumerate(names))
+    nulls = " OR ".join(f"{x.sql} IS NULL" for x in xs)
+    zipped = f"arrays_zip({', '.join(x.sql for x in xs)})"
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE array_transform({zipped}, {z} -> named_struct({fields})) END)",
+                  f"arrays_zip({', '.join(x._name for x in xs)})")
+
+
+def transform_keys(col, f):
+    """PySpark's transform_keys: each key through f(key, value), the values kept. NULL for a NULL map."""
+    m = _col(col)
+    names = _lambda_names(f, 2)
+    e = f"e_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{e}['key']", names[0]), Column(f"{e}['value']", names[1])])
+    entries = f"array_transform(map_entries({m.sql}), {e} -> named_struct('key', {body.sql}, 'value', {e}['value']))"
+    return Column(_unless_null(m, f"map_from_entries({entries})"),
+                  f"transform_keys({m._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def transform_values(col, f):
+    """PySpark's transform_values: each value through f(key, value), the keys kept. NULL for a NULL map."""
+    m = _col(col)
+    names = _lambda_names(f, 2)
+    e = f"e_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{e}['key']", names[0]), Column(f"{e}['value']", names[1])])
+    entries = f"array_transform(map_entries({m.sql}), {e} -> named_struct('key', {e}['key'], 'value', {body.sql}))"
+    return Column(_unless_null(m, f"map_from_entries({entries})"),
+                  f"transform_values({m._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def map_filter(col, f):
+    """PySpark's map_filter: the entries f(key, value) is true for (a NULL answer drops the entry). NULL for a NULL map."""
+    m = _col(col)
+    names = _lambda_names(f, 2)
+    e = f"e_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{e}['key']", names[0]), Column(f"{e}['value']", names[1])])
+    kept = f"array_filter(map_entries({m.sql}), {e} -> {body.sql})"
+    return Column(_unless_null(m, f"map_from_entries({kept})"), f"map_filter({m._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def map_zip_with(map1, map2, f):
+    """PySpark's map_zip_with: f(key, value1, value2) for each key of either map, the first map's keys in its order and then the
+    second's new ones; a value a map lacks is NULL. NULL where either map is."""
+    a, b = _col(map1), _col(map2)
+    names = _lambda_names(f, 3)
+    k = names[0]
+    v1 = Column(f"array_element(map_extract({a.sql}, {k}), 1)", names[1])
+    v2 = Column(f"array_element(map_extract({b.sql}, {k}), 1)", names[2])
+    body = _apply(f, [Column(k, k), v1, v2])
+    keys = f"array_distinct(array_concat(map_keys({a.sql}), map_keys({b.sql})))"
+    entries = f"array_transform({keys}, {k} -> named_struct('key', {k}, 'value', {body.sql}))"
+    return Column(f"(CASE WHEN {a.sql} IS NULL OR {b.sql} IS NULL THEN NULL ELSE map_from_entries({entries}) END)",
+                  f"map_zip_with({a._name}, {b._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def map_concat(*cols):
+    """PySpark's map_concat: the entries of the maps in one map. A key in two of them is a duplicate, which the node raises on as
+    Spark's default does (the LAST_WIN setting isn't the node's). NULL where any map is."""
+    _dedup_refused("map_concat")
+    if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
+        cols = tuple(cols[0])
+    ms = [_col(c) for c in cols]
+    if not ms:
+        raise NotImplementedError("map_concat(): at least one map")
+    nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
+    entries = ", ".join(f"map_entries({m.sql})" for m in ms)
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map_from_entries(array_concat({entries})) END)",
+                  f"map_concat({', '.join(m._name for m in ms)})")
+
+
+def aggregate(col, initialValue, merge, finish=None):
+    raise NotImplementedError("aggregate(col, zero, merge): the node has no fold, so no accumulator runs over the elements; "
+                              "write the fold in spark.sql, or explode the array and group it")
+
+
+def reduce(col, initialValue, merge, finish=None):
+    raise NotImplementedError("reduce(col, zero, merge): the node has no fold, so no accumulator runs over the elements; "
+                              "write the fold in spark.sql, or explode the array and group it")
 
 
 def struct(*cols):
@@ -1040,11 +1235,6 @@ def struct(*cols):
     names = [c._name if c._named else f"col{i + 1}" for i, c in enumerate(cs)]
     fields = ", ".join(f"{_lit(n).sql}, {c.sql}" for n, c in zip(names, cs))
     return Column(f"named_struct({fields})", f"struct({', '.join(c._name for c in cs)})")
-
-
-def arrays_zip(*cols):
-    raise NotImplementedError("arrays_zip: the node names the fields of its structs 1, 2, …, where PySpark names them by their columns; "
-                              "write the zip in spark.sql, or explode the arrays")
 
 
 def shuffle(col, seed=None):
