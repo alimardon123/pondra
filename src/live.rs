@@ -75,12 +75,12 @@ impl Drop for Open {
 }
 
 /// The answers end once the caller may no longer have them: its sign-in revoked, expired, or no longer a reader, asked again
-/// once the lake's rights move (`server::until_revoked`) whether or not they change; each answer is as its sign-in and grants
+/// as the commit that moves the lake's rights is applied (`rights::follow_until`), whether or not they change; each answer is as its sign-in and grants
 /// are then (`lines`).
 pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap, body: bytes::Bytes) -> Response {
     let every = Duration::from_millis(p.every_ms.unwrap_or(100).max(10));
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0); // (its door's sign-in: the guard puts one on every request)
-    let revoked = crate::server::until_revoked(app.clone(), Some(who.clone()), crate::auth::operator(), header(&headers), |p| p.role >= crate::auth::Role::Read);
+    let revoked = crate::rights::follow_until(app.clone(), Some(who.clone()), crate::auth::operator(), header(&headers), |p| p.role >= crate::auth::Role::Read);
     let kind = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
     if let Ok(Many { queries }) = serde_json::from_slice::<Many>(&body) {
         let mut all = Vec::with_capacity(queries.len());

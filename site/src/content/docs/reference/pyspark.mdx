@@ -31,8 +31,9 @@ orders.write.mode("overwrite").saveAsTable("orders")
 | `SparkSession.getActiveSession()` | the session in use, or `None` |
 | `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers |
 | `spark.table(name)` | a table or view as a DataFrame |
+| `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone must be UTC for the epoch conversions (see the caution). ANSI mode set to `true`, or a map key policy other than `EXCEPTION`, raises `NotImplementedError` |
 | `spark.range(n)`, `spark.range(start, end)` | a column `id` from `start` up to `end` minus 1 |
-| `spark.createDataFrame(rows, schema)` | a DataFrame of rows. The schema is column names, a string such as `"id int, item string"`, or a `StructType` |
+| `spark.createDataFrame(rows, schema)` | a DataFrame of rows. The schema is column names, a string such as `"id int, item string"`, or a `StructType` of simple types and lists of them (a struct or a map in a schema raises `NotImplementedError`) |
 | `spark.catalog.listTables()` | the tables and views, as rows with `name`, `database`, `tableType` and `isTemporary` |
 | `spark.catalog.tableExists(name)` | `True` or `False` |
 | `spark.catalog.dropTempView(name)` | forgets a temporary view. `True` if there was one |
@@ -255,7 +256,7 @@ print(o.join(F.broadcast(owners), "user").count())
 | `show(n)` | prints the first `n` rows as a table |
 | `count()`, `first()` | the number of rows; the first row |
 | `head(n)`, `take(n)` | the first `n` rows, as a list |
-| `collect()` | every row, as a list of `Row` |
+| `collect()` | every row, as a list of `Row`. A struct inside is a `Row` too, a map a `dict`, and binary a `bytearray` |
 | `toLocalIterator()` | the rows one at a time |
 | `toPandas()`, `toArrow()` | a pandas DataFrame; a pyarrow table |
 | `explain()` | prints the plan |
@@ -341,10 +342,12 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `GroupedData.pivot(col)` | raises `NotImplementedError`: write a `CASE WHEN` |
 | `F.sum`, `F.avg`, `F.mean`, `F.min`, `F.max` | the aggregate of a column |
 | `F.count(col)`, `F.countDistinct(col)`, `F.count_distinct(col)` | the rows, or the distinct values |
-| `F.approx_count_distinct(col)` | the distinct values, estimated |
-| `F.first(col)`, `F.last(col)` | the first and last value, in the order of the rows. Nulls count (see the caution) |
+| `F.approx_count_distinct(col)` | the distinct values, estimated by the node. An `rsd` raises `NotImplementedError`: the node's estimate takes no error to aim at |
+| `F.first(col)`, `F.last(col)` | the first and last value, in the order of the rows; after a sort (`orderBy`) in that order. Nulls count (see the caution) |
 | `F.stddev(col)`, `F.variance(col)` | the sample standard deviation and variance |
-| `F.collect_list(col)` | the values of the group, as a list |
+| `F.collect_list(col)`, `F.array_agg(col)` | the values of the group, as a list, the nulls left out |
+| `F.string_agg(col, sep)` | the values of the group joined by `sep` (by nothing, without one) |
+| `F.first_value(col)`, `F.last_value(col)`, `F.any_value(col)` | the first, last or any value of the group, nulls included as PySpark counts them; `True` as the second argument skips the nulls |
 
 ```python
 o = spark.table("orders")
@@ -390,11 +393,15 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.log(col)` | the natural logarithm of one column |
 | `F.greatest(*cols)`, `F.least(*cols)` | the largest and smallest of the columns in each row |
 | `F.upper`, `F.lower`, `F.length` | the text in capitals, in small letters, and its length |
-| `F.trim`, `F.ltrim`, `F.rtrim` | removes spaces from both ends, the start, or the end |
+| `F.trim`, `F.ltrim`, `F.rtrim` | removes spaces from both ends, the start, or the end. A second argument, a column or `F.lit`, names the characters to remove instead |
+| `F.replace(col, search, repl)` | each `search` replaced by `repl`, or taken out when `repl` is left out |
+| `F.levenshtein(a, b)`, `F.levenshtein(a, b, n)` | the edits from one text to the other; with `n`, -1 when they are more than `n` apart |
+| `F.like(col, pattern)`, `F.ilike(col, pattern)` | the `LIKE` test as a column; `ilike` ignores case |
+| `F.parse_json(col)`, `F.get_json_object(col, path)`, `F.variant_get(col, path, type)` | JSON is text here: `parse_json` keeps the text (and doesn't refuse text that isn't JSON), `get_json_object` gives the text at `path` (`$.a.b`), and `variant_get` the value there as an `int`, `string` or so |
 | `F.substring(col, pos, len)` | `len` characters from `pos`, counted from 1 |
-| `F.concat(*cols)`, `F.concat_ws(sep, *cols)` | joins text; the second puts `sep` between the parts |
+| `F.concat(*cols)`, `F.concat_ws(sep, *cols)` | joins text, or arrays; a null in any part of `concat` (an array too) gives null. The second puts `sep` between the parts |
 | `F.regexp_replace(col, pattern, repl)` | replaces every match of a regular expression |
-| `F.regexp_extract(col, pattern, group)` | the text of a group of the first match. Group 1 and up (see the caution) |
+| `F.regexp_extract(col, pattern, group)` | the text of a group of the first match; group 0 is the whole match, and an empty text when there is no match or the group took no part |
 | `F.split(col, sep)` | the text cut at each `sep`, as a list (see the caution) |
 
 ```python
@@ -443,7 +450,9 @@ print(spark.range(1).select(
 | `F.dayofweek(col)` | the day of the week, Sunday is 1 |
 | `F.date_trunc(unit, col)` | the start of the `unit` (`"month"`, `"day"`, and so on) |
 | `F.datediff(end, start)` | the days from `start` to `end` |
-| `F.date_add(col, days)`, `F.date_sub(col, days)` | a date `days` later, or earlier |
+| `F.date_add(col, days)`, `F.date_sub(col, days)` | a date `days` later, or earlier. `F.dateadd` is `date_add` |
+| `F.add_months(col, n)`, `F.last_day(col)` | the date `n` months later, and the last day of the month |
+| `F.timestamp_add(unit, n, ts)` | `ts` moved by `n` of the `unit`, from `"year"` to `"minute"` (`n` a column or a number) |
 | `F.current_date()`, `F.current_timestamp()` | the date and the time now |
 
 ```python
@@ -470,6 +479,8 @@ print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp
 | `F.row_number()`, `F.rank()`, `F.dense_rank()` | the position in the window; the rank with gaps after ties; the rank without gaps. Each takes `.over(window)` |
 | `F.lag(col, n)`, `F.lead(col, n)` | the value `n` rows before, or after. Each takes `.over(window)` |
 | `F.asc(col)`, `F.desc(col)` | a sort key for `orderBy`: nulls first ascending, last descending |
+| `F.sort_array(col, asc=True)` | the elements of a list in order: ascending with the nulls first, or `asc=False` descending with them last |
+| `F.array_prepend(arr, value)` | the list with `value` first; NULL for a NULL list |
 
 ```python
 o = spark.table("orders")
@@ -640,6 +651,7 @@ True
 | `types.StructField(name, type, nullable)` | one column of a schema |
 | `types.StringType()`, `IntegerType()`, `LongType()`, `ShortType()`, `ByteType()`, `FloatType()`, `DoubleType()`, `BooleanType()`, `DateType()`, `TimestampType()`, `BinaryType()` | the types, for a schema or a cast |
 | `types.DecimalType(precision, scale)` | a decimal number |
+| `types.ArrayType(elementType)` | a list column in a schema, of `IntegerType`, `LongType`, `DoubleType`, `StringType` or `BooleanType` elements |
 | `TYPES` | the SQL type of each PySpark type name, such as `TYPES["bigint"]` |
 
 ```python
@@ -685,7 +697,16 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
 
 - What isn't covered raises `NotImplementedError` naming the way round: RDDs (use DataFrame methods
   or `spark.sql`), `pivot` (write a `CASE WHEN`), `readStream` (a materialized view),
-  `DeltaTable.forPath` (a Pondra table goes by name).
+  `DeltaTable.forPath` (a Pondra table goes by name). So do global temporary views, `Observation`,
+  `Column.outer` (a correlated subquery), `udtf` and `spark.udtf`, the lambda functions (`exists`, `filter`), `rand(seed)`
+  and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `months_between` and
+  `percentile_approx` (their answers differ), `map_entries`, `try_to_number` with a format, `arrays_zip` (the node
+  names its struct fields 1, 2, …, not by their columns), `to_json` of a `parse_json` (the text is kept as written),
+  `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type.
+- The epoch functions (`from_unixtime`, `unix_timestamp`, `unix_seconds`, `unix_millis`, `unix_micros`) raise while the
+  session time zone (`spark.conf.set("spark.sql.session.timeZone", …)`) is another zone than UTC: a timestamp here is UTC.
+- `reverse` reverses the text of a column, an array included: its text, not its elements. Write `array_reverse` for an
+  array. `string_agg` of binary gives text, where PySpark gives binary.
 - A node's errors carry PySpark's names, from `pondra.spark.errors`: `AnalysisException` (a name
   that doesn't resolve, as `spark.table("missing")`), `ParseException` and `IllegalArgumentException`,
   picked by the SQLSTATE's class. `getSqlState()` gives the code, and `getErrorClass()` gives
@@ -697,8 +718,8 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   else from your notebook (a DataFrame, a connection) is refused with the fix in the message.
 - Put `orderBy` last. A `select`, `withColumn` or `withColumns` after it drops the sort.
 - Some names don't do all that PySpark's do yet. `sample` ignores its `seed`, so each run picks
-  other rows. `unionByName` takes `allowMissingColumns` but doesn't check it. `first` and `last` keep
-  nulls: `ignorenulls` is ignored. `regexp_extract` takes group 1 and up: group 0 gives an empty text.
+  other rows. `unionByName` takes `allowMissingColumns` but doesn't check it. `first` and `last` without a sort
+  take the rows in the order the node reads them, which PySpark doesn't promise either.
   `split` cuts at a plain text separator, not a regular expression. `F.log` takes one column (the
   natural log), not a base. `show(vertical=True)` prints the usual table. A function takes a number only as `F.lit(…)`: `F.sha2(col, 256)` raises an error, where PySpark takes the plain 256.
 - `alias` names a DataFrame in a join only. Outside one, `F.col("o.id")` and `df["id"]` in a

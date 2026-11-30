@@ -319,6 +319,59 @@ impl Whole {
     }
 }
 
+/// What a statement says besides its answer, in the order it says it: a procedure's printed line, a script's RAISE, a
+/// write's note, a cut answer's warning (`routines::heard`). Postgres's door sends each with its severity and code; HTTP,
+/// Flight, MCP and the run log show its line (`Display`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub severity: Severity,
+    pub code: &'static str,
+    pub text: String,
+}
+
+/// A notice's severity, as Postgres names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Notice,
+    Warning,
+}
+
+impl Notice {
+    /// A NOTICE (SQLSTATE 00000).
+    pub fn notice(text: impl Into<String>) -> Notice { Notice { severity: Severity::Notice, code: "00000", text: text.into() } }
+
+    /// A WARNING (SQLSTATE 01000).
+    pub fn warning(text: impl Into<String>) -> Notice { Notice { severity: Severity::Warning, code: "01000", text: text.into() } }
+
+    /// A line a procedure's code printed (Python has no RAISE): a WARNING when it begins "WARNING: ", as it is shown.
+    pub fn printed(line: String) -> Notice {
+        match line.strip_prefix("WARNING: ") {
+            Some(w) => Notice::warning(w),
+            None => Notice::notice(line),
+        }
+    }
+}
+
+impl Severity {
+    /// Its word in Postgres's NoticeResponse.
+    pub fn word(self) -> &'static str {
+        match self {
+            Severity::Notice => "NOTICE",
+            Severity::Warning => "WARNING",
+        }
+    }
+}
+
+/// Its line, as the doors that show notices as text show it: a warning's begins "WARNING: ".
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.severity {
+            Severity::Notice => f.write_str(&self.text),
+            Severity::Warning => write!(f, "WARNING: {}", self.text),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the kinds
 //
 // What a statement was, as its answer says it: a door makes Postgres's command tag from it, and a client sees that tag.
@@ -552,16 +605,16 @@ pub fn with_cut(schema: SchemaRef, batches: &[RecordBatch]) -> SchemaRef {
 /// The rows an answer was cut at, from its schema (`CUT`).
 pub fn cut_at(schema: &Schema) -> Option<u64> { schema.metadata().get(CUT).and_then(|n| n.parse().ok()) }
 
-const CUT_WORDS: &str = "WARNING: the answer is cut at ";
+const CUT_WORDS: &str = "the answer is cut at ";
 
-/// What a cut answer's notice says (`routines::heard`): a WARNING, which Postgres's door sends as one.
-pub fn cut_said(n: u64) -> String {
-    format!("{CUT_WORDS}{n} rows: MAX_ROWS {n} holds this user (an option of its own or of a role it holds). Ask for fewer rows: a filter, or a LIMIT")
+/// What a cut answer says (`routines::heard`): a WARNING.
+pub fn cut_said(n: u64) -> Notice {
+    Notice::warning(format!("{CUT_WORDS}{n} rows: MAX_ROWS {n} holds this user (an option of its own or of a role it holds). Ask for fewer rows: a filter, or a LIMIT"))
 }
 
 /// The rows an answer was cut at, from the notices its statement said (`cut_said`).
-pub fn cut_heard(heard: &[String]) -> Option<u64> {
-    heard.iter().find_map(|n| n.strip_prefix(CUT_WORDS)?.split(' ').next()?.parse().ok())
+pub fn cut_heard(heard: &[Notice]) -> Option<u64> {
+    heard.iter().filter(|n| n.severity == Severity::Warning).find_map(|n| n.text.strip_prefix(CUT_WORDS)?.split(' ').next()?.parse().ok())
 }
 
 /// The rows of an answer the console is sent at once, a page, unless it asks for another number
@@ -947,8 +1000,12 @@ mod tests {
         assert_eq!(read.schema().metadata().get(CUT).map(String::as_str), Some("4"), "an Arrow stream says it");
         let typed: Value = serde_json::from_slice(&typed(&some, SHOWN, &|_| None)?)?;
         assert_eq!((typed["cut"].as_u64(), typed["total"].as_u64()), (Some(4), Some(4)));
-        assert_eq!(cut_heard(&["a procedure's line".into(), cut_said(4)]), Some(4));
-        assert!(cut_said(4).starts_with("WARNING: "), "Postgres's door sends it as a WARNING");
+        assert_eq!(cut_heard(&[Notice::notice("a procedure's line"), cut_said(4)]), Some(4));
+        assert_eq!(cut_heard(&[Notice::notice(cut_said(4).text)]), None, "a procedure that prints the words cuts nothing");
+        assert_eq!(cut_said(4).severity, Severity::Warning, "Postgres's door sends it as a WARNING");
+        assert!(cut_said(4).to_string().starts_with("WARNING: the answer is cut at 4 rows"), "the line HTTP and MCP show");
+        assert_eq!(Notice::printed("WARNING: low on disk".into()), Notice::warning("low on disk"), "a printed line can warn");
+        assert_eq!(Notice::printed("said 1".into()).to_string(), "said 1");
         Ok(())
     }
 

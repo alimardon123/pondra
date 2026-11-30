@@ -200,8 +200,8 @@ pub struct Page {
 }
 
 /// What a request answers, as ADR-061's contract says: a status, its headers (the node's names, in lower case) and its
-/// body. Every answer has a `content-type`. An error has its `x-pondra-sqlstate`; a file refused (409, 412, 404) has
-/// none, as the node sends none for those.
+/// body. Every answer has a `content-type`. An error has its `x-pondra-sqlstate`, and `x-pondra-position` where it
+/// stood at a spot in the statement; a file refused (409, 412, 404) has none, as the node sends none for those.
 pub struct Answer {
     pub status: u16,
     pub headers: Vec<(&'static str, String)>,
@@ -232,11 +232,13 @@ pub fn past_room(room: usize) -> Answer {
     failed(crate::codes::coded("53200", format!("out of memory: the node's answer is more than the {} MB the page has room for, so the page didn't read it (memory_max_gb)", room >> 20)))
 }
 
-/// An error as an answer: its status, its SQLSTATE and its words, as every door gives them (`codes::answer`; a page's
-/// caller sees all the words, so no line is cut).
+/// An error as an answer: its status, its SQLSTATE, where it stood in the statement (`codes::at`) and its words, as
+/// every door gives them (`codes::answer`; a page's caller sees all the words, so no line is cut).
 fn failed(e: anyhow::Error) -> Answer {
     let (status, code, words) = crate::codes::answer(&e, true);
-    Answer { status, headers: vec![("content-type", TEXT.to_string()), ("x-pondra-sqlstate", code.to_string())], body: words.into() }
+    let mut headers = vec![("content-type", TEXT.to_string()), ("x-pondra-sqlstate", code.to_string())];
+    headers.extend(crate::codes::at(&e).map(|p| ("x-pondra-position", p.to_string())));
+    Answer { status, headers, body: words.into() }
 }
 
 /// A file refused (409, 412, 404): the node's status and words, with no SQLSTATE.

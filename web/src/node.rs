@@ -1,5 +1,5 @@
 //! The page's node (`pondra::page::Node`, B5): a page's request to its node's `/sql`, made with the browser's `fetch`. The
-//! node's answer is the page's, as it is: its status, its `content-type` and `x-pondra-sqlstate`, and its body. In a
+//! node's answer is the page's, as it is: its status, its `content-type`, `x-pondra-sqlstate` and `x-pondra-position`, and its body. In a
 //! browser the node must allow the page's origin (its `web_origins` setting): the browser refuses the request before the
 //! node answers, so the page sees a failed `fetch`, as it would see a node that is down.
 
@@ -42,7 +42,7 @@ async fn exchange(url: String, headers: Vec<(&'static str, String)>, body: Bytes
     let status = js::status(&response)?;
     let Some(body) = js::body_within(&response, room).await? else { return Ok(past_room(room.unwrap_or_default())) };
     let mut answer = Answer { status, headers: vec![], body: Bytes::from(body) };
-    for name in ["content-type", "x-pondra-sqlstate"] {
+    for name in ["content-type", "x-pondra-sqlstate", "x-pondra-position"] {
         if let Some(value) = js::header(&answered, name)? {
             answer.headers.push((name, value));
         }

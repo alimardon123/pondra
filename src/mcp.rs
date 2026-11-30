@@ -182,7 +182,12 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
             // (a tool error, which the agent sees and can act on: Postgres's code and the words every door gives, a
             // routine's code cut for a caller who may not see it)
             let (_, code, words) = crate::codes::answer(&e, who.scope.shows_code());
-            (format!("SQLSTATE {code}: {words}"), true)
+            // (a `query` or `write` that stood at a spot in its SQL shows the line, and a `^` under the spot, as psql does)
+            let spot = match params["name"].as_str() {
+                Some("query" | "write") => crate::codes::at(&e).and_then(|p| crate::codes::caret(arg("sql"), p)),
+                _ => None,
+            };
+            (format!("SQLSTATE {code}: {words}{}", spot.map(|c| format!("\n{c}")).unwrap_or_default()), true)
         }
     };
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": error}))
@@ -311,7 +316,7 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
         return Ok(text);
     }
     // (what it said, a cut answer's WARNING among them, `answer::cut_said`: put in as written, never parsed back, as `Rows` says)
-    let said = serde_json::to_string(&heard)?;
+    let said = serde_json::to_string(&heard.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     Ok(match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
         Some(inside) if inside.trim().is_empty() => format!("{{\"notices\":{said}}}"),
         Some(inside) => format!("{{{inside},\"notices\":{said}}}"),
@@ -395,7 +400,8 @@ async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<
 }
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-async fn answer(out: Result<crate::answer::Answer>, heard: Vec<String>) -> Result<String> {
+async fn answer(out: Result<crate::answer::Answer>, heard: Vec<crate::answer::Notice>) -> Result<String> {
+    let heard: Vec<String> = heard.iter().map(ToString::to_string).collect();
     let whole = match out {
         Ok(answer) => answer.whole().await,
         Err(e) => Err(e),

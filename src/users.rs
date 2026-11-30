@@ -928,14 +928,14 @@ pub struct SignIns {
     /// Read as signed (`signed`): kept for good, since a lake that was served with tokens stays so.
     signed: std::sync::atomic::AtomicBool,
     /// Read as unsigned, and when (as `any` remembers its answers).
-    unsigned: Mutex<Option<(Option<u64>, crate::clock::Instant)>>,
+    unsigned: Mutex<Option<(Stamp, crate::clock::Instant)>>,
     /// Passwords checked lately (by their hash with the user's name): a minute, so a client that sends
     /// its password with every request (HTTP Basic) pays for SCRAM's hashing once.
     verified: Mutex<HashMap<String, crate::clock::Instant>>,
     /// Users' access, by name, as of a catalog version (grants change seldom: a check is a lookup).
-    access: Mutex<HashMap<String, (Option<u64>, crate::clock::Instant, Arc<Access>, bool)>>,
+    access: Mutex<HashMap<String, (Stamp, crate::clock::Instant, Arc<Access>, bool)>>,
     /// Whether the lake has a user who signs in, or an identity provider, as of a catalog version (`any`).
-    any: Mutex<Option<(Option<u64>, crate::clock::Instant, bool)>>,
+    any: Mutex<Option<(Stamp, crate::clock::Instant, bool)>>,
 }
 
 impl crate::lake_state::LakeState for SignIns {
@@ -1087,7 +1087,7 @@ pub async fn signed(lake: &Lake) -> bool {
     if signs.as_ref().is_some_and(|s| s.signed.load(std::sync::atomic::Ordering::Relaxed)) {
         return true;
     }
-    let version = lake.cat.version();
+    let version = stamp(lake);
     if signs.as_ref().is_some_and(|s| s.unsigned.lock().unwrap().as_ref().is_some_and(|c| fresh(lake, version, c.0, c.1))) {
         return false;
     }
@@ -1406,7 +1406,7 @@ pub async fn claimed(lake: &Lake, c: &crate::sso::Claimed) -> Result<Principal> 
 /// a user not made here may be (it has public's grants and those roles').
 async fn principal_with(lake: &Lake, user: &str, claimed: &[String], unmade: bool) -> Result<Principal> {
     let epoch = lake.cat.rights_version(); // (before its records are read: a change after it moves the version past it)
-    let version = lake.cat.version();
+    let version = stamp(lake);
     let id = std::iter::once(user).chain(claimed.iter().map(String::as_str)).collect::<Vec<_>>().join("\0"); // (cached by the roles claimed too)
     let signs = sign_ins(lake);
     let cached = signs.as_ref().and_then(|s| s.access.lock().unwrap().get(&id).filter(|c| fresh(lake, version, c.0, c.1)).map(|c| (c.2.clone(), c.3)));
@@ -1548,11 +1548,23 @@ impl Quota {
     }
 }
 
-/// Is what was worked out at catalog version `then` (at `at`) still so? On the leader, until the
-/// catalog changes; elsewhere (a follower's version may not move with every commit it is sent), a
-/// second at most.
-pub(crate) fn fresh(lake: &Lake, now: Option<u64>, then: Option<u64>, at: crate::clock::Instant) -> bool {
-    (lake.cat.is_writer() && now.is_some() && now == then) || at.elapsed() < std::time::Duration::from_secs(1)
+/// When what a sign-in worked out was worked out (`fresh`): the catalog's version and its rights version, read before
+/// the records it read, so a change meanwhile makes it stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    version: Option<u64>,
+    rights: u64,
+}
+
+/// The lake's stamp now (`Stamp`).
+pub(crate) fn stamp(lake: &Lake) -> Stamp { Stamp { version: lake.cat.version(), rights: lake.cat.rights_version() } }
+
+/// Is what was worked out at `then` (at `at`) still so? Never once the lake's rights moved since: a stream asked again
+/// as the commit that moved them is applied (`rights::follow_until`), or a connection's next statement, must not be told
+/// what was so before it. Else, on the leader, until the catalog changes; elsewhere (a follower's version may not move
+/// with every commit it is sent), a second at most.
+pub(crate) fn fresh(lake: &Lake, now: Stamp, then: Stamp, at: crate::clock::Instant) -> bool {
+    now.rights == then.rights && ((lake.cat.is_writer() && now.version.is_some() && now.version == then.version) || at.elapsed() < std::time::Duration::from_secs(1))
 }
 
 /// May the request being served (its `scope`) read or write the tables of `other`, a lake attached here as `ns`?
@@ -1599,7 +1611,7 @@ pub async fn across_write(other: &Lake, ns: &str, table: &str, stmt: &crate::wri
 /// Does the lake have a user who signs in (a password or a token), or an identity provider? Then a
 /// request with nothing signed is refused, as with a token set.
 pub async fn any(lake: &Lake) -> bool {
-    let version = lake.cat.version();
+    let version = stamp(lake);
     let signs = sign_ins(lake);
     if let Some(c) = signs.as_ref().and_then(|s| s.any.lock().unwrap().clone()).filter(|c| fresh(lake, version, c.0, c.1)) {
         return c.2;
@@ -1833,6 +1845,25 @@ mod tests {
         let (session, _) = session(&lake, "ann").await?;
         assert_eq!(how("svc", &session).await, Some(("ann".into(), By::Token)), "a session is a token, whatever the name");
         assert_eq!(how("admin", "an-admin-token-1").await.map(|(_, by)| by), Some(By::Token));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// What a sign-in worked out is never kept past a move of the lake's rights, even within its second (`fresh`): a stream
+    /// woken by the commit that moved them asks again at once (`rights::follow_until`), and on a follower, which is sent
+    /// the commit, nothing forgets what it worked out. (Before: a stream asked again a second later, and was told the old.)
+    #[tokio::test]
+    async fn what_a_sign_in_worked_out_goes_once_the_rights_move() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-stamp-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let ann = |superuser: bool| (user_key("ann"), serde_json::to_vec(&User { login: true, superuser, verifier: Some(Verifier::of("ann-password-1")), ..Default::default() }).unwrap());
+        assert!(!any(&lake).await, "nobody signs in yet");
+        lake.cat.commit(vec![ann(false)], &[]).await?; // (written as a follower is sent it: nothing here forgets)
+        assert!(any(&lake).await, "ann signs in now, at once");
+        assert!(!principal(&lake, "ann").await?.superuser(), "ann as she was made");
+        lake.cat.commit(vec![ann(true)], &[]).await?;
+        assert!(principal(&lake, "ann").await?.superuser(), "ann a superuser at once, not a second on");
+        lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

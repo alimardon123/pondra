@@ -526,18 +526,25 @@ own writes, rolled back if the block raises ([Transactions](/pondra/guides/chang
 
 An error from the node raises `pondra.PondraError` (a `RuntimeError`), whose `sqlstate` is
 Postgres's code for it: `"23514"` a `CHECK`, `"42P01"` no such table, `"40001"` a transaction
-another commit got to first (run it again). `status` is the HTTP status.
+another commit got to first (run it again). `status` is the HTTP status. For a syntax error,
+`position` is where it stood in the text you sent, counting characters from 1, as Postgres does. It
+is `None` for an error that stood at no one spot.
 
 ```python
 db.sql("CREATE TABLE stock (sku VARCHAR, qty BIGINT CHECK (qty >= 0))")
 try:
     db.sql("INSERT INTO stock VALUES ('tea', -1)")
 except pondra.PondraError as e:
-    print(e.sqlstate)
+    print(e.sqlstate, e.position)
+try:
+    db.sql("SELECT sku FORM stock")
+except pondra.PondraError as e:
+    print(e.sqlstate, e.position)
 ```
 
 ```text
-23514
+23514 None
+42601 17
 ```
 
 ## Close

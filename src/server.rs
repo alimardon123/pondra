@@ -19,7 +19,6 @@ use serde::Deserialize;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 use crate::statement::Rendered;
 
 pub fn router(app: App) -> Router {
@@ -637,12 +636,12 @@ async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Pr
 /// frames as it relayed them (`members::follow`, `Catalog::relay`), so a page that joins a follower reads the leader's
 /// stream from its own node, and the leader serves one stream per follower, not per page. A caller that isn't one of
 /// the nodes (`nodes_own`) gets each change's readable keys only (`for_caller`). Its sign-in revoked or expired, the
-/// stream ends (`until_revoked`).
+/// stream ends with the commit that does it (`rights::follow_until`).
 async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap) -> Response {
     let operator = nodes_own(&app).await; // (read now: the stream is polled after this request's scope has ended)
     let header = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
     let need = crate::auth::Auth::needed("/cluster/log", "GET"); // (a superuser's own sign-in, as `guard` lets it follow the stream)
-    let revoked = until_revoked(app.clone(), who.map(|w| w.0), operator, header, move |p| p.role >= need && p.scope.whole());
+    let revoked = crate::rights::follow_until(app.clone(), who.map(|w| w.0), operator, header, move |p| p.role >= need && p.scope.whole());
     let cat = &app.lake.cat;
     let streamed = operator.then(|| crate::format::Streamed::to(&app.lake, crate::format::said(&headers).1)); // (held while the stream is open: `format::raise`; a page's tab doesn't count)
     // (a joined page's tab, which says no format as the nodes' own client does (`cluster::http`), is a use of the node while it
@@ -675,40 +674,7 @@ async fn records(State(app): State<App>, headers: axum::http::HeaderMap, who: Op
     StatusCode::OK.into_response()
 }
 
-/// Resolves once the caller of an answer that goes on (the commit stream, `/watch`, a live query, Flight's follow stream) may no longer have it: its
-/// sign-in revoked, expired, or changed so that `still` refuses it (a grant taken back, a superuser no more); a caller that
-/// came in with nothing signed, at an open node, once the node is open no more. Each second it asks `Principal::stale`, a
-/// version compare, and signs in again only once that moved (a REVOKE, a DROP USER, a token or session ended), as a Postgres
-/// connection does at its next statement and a Kafka client at its next request: so such an answer ends within a second of the
-/// change, and a stream whose rights don't move costs no catalog read or password check (11-08 audit M7; 11-01 H4, 11-02 H3
-/// and 11-03 H1 before). `who` is the caller its door signed in, given now, since the stream is polled after the request. A
-/// node, a token and the program that started this node never end.
-pub(crate) fn until_revoked(app: App, who: Option<crate::auth::Principal>, operator: bool, header: Option<String>, still: impl Fn(&crate::auth::Principal) -> bool + Send + Sync + 'static) -> impl std::future::Future<Output = ()> + Send + 'static {
-    async move {
-        if operator || who.as_ref().is_some_and(|w| w.operator) {
-            return futures::future::pending().await;
-        }
-        let mut who = who.unwrap_or_else(|| crate::auth::Principal::of(crate::auth::Role::None)); // (nothing signed: asked once the rights move)
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let now = who.again(&app, || async {
-                match crate::signin::again(&app, &crate::auth::Credential::of_header(header.as_deref())).await {
-                    Ok(p) if still(&p) => Ok(p),
-                    _ if app.open().await => Ok(who.clone()), // (an open node's anyone, until it signs its users in)
-                    Ok(_) => Err("it may no longer have this answer (a grant taken back, or a superuser no more)".to_string()),
-                    Err(why) => Err(why),
-                }
-            });
-            who = match now.await {
-                None => continue,
-                Some(Ok(p)) => p,
-                Some(Err(_)) => return,
-            };
-        }
-    }
-}
-
-/// The caller of a request, as `until_revoked` checks it again: whether it is one of the nodes' own (`auth::operator`, read
+/// The caller of a request, as `rights::follow_until` checks it again: whether it is one of the nodes' own (`auth::operator`, read
 /// while the request's scope holds), and its `Authorization`.
 fn caller(headers: &HeaderMap) -> (bool, Option<String>) {
     (crate::auth::operator(), headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from))
@@ -1295,10 +1261,10 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
         return (StatusCode::FORBIDDEN, crate::ext::said(&e)).into_response(); // (a user's: the whole rows)
     }
     // (the rows come after this request's scope has ended: its sign-in is checked again, and the table's whole rows with it, so
-    // a REVOKE, a DROP USER or a session's end stops them within a second: 11-02 audit H3, 11-08 M7)
+    // a REVOKE, a DROP USER or a session's end stops them with its commit: 11-02 audit H3, 11-08 M7, `rights::follow_until`)
     let (operator, header) = caller(&headers);
     let table = name.clone();
-    let revoked = until_revoked(app.clone(), who.map(|w| w.0), operator, header, move |p| {
+    let revoked = crate::rights::follow_until(app.clone(), who.map(|w| w.0), operator, header, move |p| {
         crate::rights::may(p, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table)).is_ok()
     });
     let hwm = app.lake.hwm.subscribe();
@@ -1427,8 +1393,9 @@ impl IntoResponse for E {
     }
 }
 
-/// An error as a response: its words are the body, its SQLSTATE the `x-pondra-sqlstate` header, and its status the one
-/// its code stands for, unless the caller gives its own (a database server answers its own errors this way too).
+/// An error as a response: its words are the body, its SQLSTATE the `x-pondra-sqlstate` header, where it stood in the
+/// statement `x-pondra-position` (`codes::at`), and its status the one its code stands for, unless the caller gives its
+/// own (a database server answers its own errors this way too).
 /// The words are told as to a caller not shown code (`codes::unquoted`), and the full ones ride along as `Told` for
 /// `guard`, which knows who asked: an answer made away from a request is never told more than that.
 pub fn error_response(status: Option<StatusCode>, e: &anyhow::Error) -> Response {
@@ -1436,6 +1403,9 @@ pub fn error_response(status: Option<StatusCode>, e: &anyhow::Error) -> Response
     let told = crate::codes::unquoted(&full);
     let status = status.unwrap_or_else(|| StatusCode::from_u16(mapped).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     let mut r = (status, [("x-pondra-sqlstate", code)], told.clone()).into_response();
+    if let Some(position) = crate::codes::at(e) {
+        r.headers_mut().insert("x-pondra-position", position.into()); // (where in the statement it stood, E1)
+    }
     if full != told {
         r.extensions_mut().insert(Told(full));
     }
@@ -1462,6 +1432,15 @@ fn told_to(shows_code: bool, mut r: Response) -> Response {
 #[cfg(test)]
 mod tests {
     async fn said(r: axum::response::Response) -> String { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() }
+
+    /// An error that stood at a spot in its statement says where, beside its SQLSTATE (E1); one that didn't, nothing.
+    #[test]
+    fn an_error_response_says_where_it_stood() {
+        let r = super::error_response(None, &crate::codes::At::on(crate::codes::coded("42601", "syntax error: x"), 15));
+        assert_eq!(r.headers()["x-pondra-sqlstate"], "42601");
+        assert_eq!(r.headers()["x-pondra-position"], "15");
+        assert!(super::error_response(None, &anyhow::anyhow!("no table t")).headers().get("x-pondra-position").is_none());
+    }
 
     /// An error's quoted lines (a procedure's traceback) are told only to a caller shown code, and cut for any other: the
     /// guard decides by the principal it signed in (`told_to`), and an answer made away from it is told as to no one.

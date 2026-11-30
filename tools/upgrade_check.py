@@ -860,11 +860,14 @@ class Load:
         return {"batches acknowledged": sum(self.acked.values()), "lost or twice": wrong, "torn reads": self.torn[:5], "reads": self.reads[0]}
 
     def longest(self, since, until_=None):
-        """The longest a batch waited for its acknowledgement, of those sent from `since` on (s). A batch still
-        waiting counts with its wait so far: a stall that outlasts the question is still a stall."""
+        """The longest a batch waited for its acknowledgement from `since` on (s): each batch sent by `until_` and
+        answered after `since`, its wait counted from `since` at the earliest. A batch still waiting counts with its
+        wait so far: a stall that outlasts the question is still a stall. (A batch sent before `since` counts too: a
+        producer sends its next batch only once its last is answered, so when each one's batch in flight was sent
+        before `since`, leaving those out read a stall of seconds as none, #923's 0.56 s.)"""
         now, sent = time.time(), list(self.sending.values())
-        w = [d for d, t0 in list(self.waits) if t0 >= since and (until_ is None or t0 <= until_)]
-        w += [now - t0 for t0 in sent if t0 >= since and (until_ is None or t0 <= until_)]
+        w = [t0 + d - max(t0, since) for d, t0 in list(self.waits) if t0 + d >= since and (until_ is None or t0 <= until_)]
+        w += [now - max(t0, since) for t0 in sent if until_ is None or t0 <= until_]
         return round(max(w, default=0), 2)
 
     def waiting(self, since, until_=None):

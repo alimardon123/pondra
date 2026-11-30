@@ -183,13 +183,18 @@ fn worded<T>(req: &Request<T>) -> Worded { Worded::of(&caller(req).scope) }
 impl Worded {
     fn of(scope: &crate::rights::Scope) -> Self { Worded(scope.shows_code()) }
 
-    /// An error as a gRPC status: the nearest code to its SQLSTATE, which rides along in `x-pondra-sqlstate`, and its words
-    /// as every door tells them (`codes::answer`).
+    /// An error as a gRPC status: the nearest code to its SQLSTATE, which rides along in `x-pondra-sqlstate`, where it stood in
+    /// its statement (`x-pondra-position`, if it says), and its words as every door tells them (`codes::answer`).
     fn status(self, e: impl Into<anyhow::Error>) -> Status {
         let e = e.into();
         let (_, code, words) = crate::codes::answer(&e, self.0); // (the code and words every door gives)
         let mut s = Status::new(grpc(code), words);
         s.metadata_mut().insert("x-pondra-sqlstate", tonic::metadata::MetadataValue::from_static(code));
+        if let Some(position) = crate::codes::at(&e) {
+            if let Ok(value) = tonic::metadata::MetadataValue::try_from(position.to_string()) {
+                s.metadata_mut().insert("x-pondra-position", value); // (where in the statement it stood, E1)
+            }
+        }
         s
     }
 
@@ -481,18 +486,21 @@ enum Sent {
 
 /// A statement's answer as Flight data. Its work (`f`, which runs in `query::PIECES`, so a query may hand its answer to the
 /// stream in pieces as its plan makes them) is `worked` as every statement is, and the answer is then its whole form
-/// (`whole`, or `sent_as_kept` for the bytes the results cache keeps) or its pieces (`piece_stream`).
-async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: F) -> Result<Out<FlightData>, Status>
+/// (`whole`, or `sent_as_kept` for the bytes the results cache keeps) or its pieces (`piece_stream`). What it said before
+/// its first row is in the response's `x-pondra-notices` header, as HTTP's (`statement::notices`).
+async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: F) -> Result<Response<Out<FlightData>>, Status>
 where
     F: std::future::Future<Output = Result<Flown, Status>> + Send + 'static,
 {
     let held = lake.node.clone(); // (the body's count, and the rest of the statement's, are this node's)
+    let ear = crate::routines::Ear::default(); // (what the statement says before its first row: the response's headers, as HTTP's)
+    let heard = ear.clone();
     let sent = worked(w, lake, session, async move {
         let (hand, mut handed) = tokio::sync::oneshot::channel();
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
         // over, the rest runs aside: then those two go on it, and only then, as an HTTP request's do)
         let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
-        let mut go = Box::pin(crate::query::PIECES.scope(crate::query::Pieces::new(hand), f));
+        let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(crate::query::Pieces::new(hand), f)));
         tokio::select! {
             biased;
             done = &mut go => match handed.try_recv() {
@@ -507,11 +515,15 @@ where
         }
     })
     .await?;
-    Ok(match sent {
+    let mut out = Response::new(match sent {
         Sent::Whole(Flown::Batches(schema, batches), busy) => whole(w, schema, batches, busy),
         Sent::Whole(Flown::Ipc(bytes), busy) => sent_as_kept(w, bytes, busy),
         Sent::Pieces(h, busy) => piece_stream(w, h, busy),
-    })
+    });
+    if let Some(n) = crate::statement::notices(&ear.take()).and_then(|t| t.parse().ok()) {
+        out.metadata_mut().insert("x-pondra-notices", n); // (later ones go to the run log of the procedure that said them)
+    }
+    Ok(out)
 }
 
 /// A statement's whole answer as Flight data, encoded as the client reads it: its pieces (`answer::pieces`) through one
@@ -808,7 +820,7 @@ impl Json {
 }
 
 /// A table's log as Flight data, from segment `after`: each commit's rows (just `columns`), then
-/// a message with `{"after": N}`. Once `revoked` resolves (`server::until_revoked`), the stream ends with 28000.
+/// a message with `{"after": N}`. Once `revoked` resolves (`rights::follow_until`), the stream ends with 28000.
 async fn log_stream(w: Worded, app: App, table: String, after: Option<u64>, columns: Option<Vec<String>>, follow: bool, revoked: impl std::future::Future<Output = ()> + Send + 'static) -> Result<Out<FlightData>, Status> {
     let meta = app.lake.cat.meta(&table_key(&table)).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
     let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
@@ -963,7 +975,7 @@ impl FlightSqlService for Sql {
         let who = crate::routines::Who::signed(caller(&req), role, false);
         let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), who.name(), txn)?;
         // (boxed: a statement's future is large, and each layer of `answered`'s and `worked`'s would copy it by value)
-        Ok(Response::new(answered(w, app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { answer(&app, &sql, who).await })).await?))
+        answered(w, app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { answer(&app, &sql, who).await })).await
     }
 
     async fn do_action_begin_transaction(&self, _: ActionBeginTransactionRequest, req: Request<Action>) -> Result<ActionBeginTransactionResult, Status> {
@@ -1246,15 +1258,15 @@ impl FlightService for Door {
                 (Some(sql), _) => {
                     let app = app.clone();
                     let who = crate::routines::Who::signed(signed, role, false);
-                    Ok(Response::new(answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, who).await })).await?))
+                    answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, who).await })).await
                 }
                 (None, Some(table)) => {
                     let name = crate::auth::catalog_name(&table);
                     crate::rights::may(&signed, crate::rights::Action::SelectAll, crate::rights::Object::Table(&name)).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
                     // (the rows come after this call's scope has ended: its sign-in is checked again, and the table's whole rows
-                    // with it, so a REVOKE, a DROP USER or a session's end stops them within a second, as at `/watch`: 11-03 audit H1)
+                    // with it, so a REVOKE, a DROP USER or a session's end stops them with its commit, as at `/watch`: 11-03 audit H1)
                     let header = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
-                    let revoked = crate::server::until_revoked(app.clone(), Some(signed), crate::auth::operator(), header, move |p| {
+                    let revoked = crate::rights::follow_until(app.clone(), Some(signed), crate::auth::operator(), header, move |p| {
                         crate::rights::may(p, crate::rights::Action::SelectAll, crate::rights::Object::Table(&name)).is_ok()
                     });
                     Ok(Response::new(log_stream(w, app.clone(), table, json.after, json.columns, json.follow, revoked).await?))
@@ -1386,6 +1398,13 @@ mod tests {
         let mut own = Status::unimplemented("no");
         own.metadata_mut().insert("x-pondra-sqlstate", tonic::metadata::MetadataValue::from_static("42P01"));
         assert_eq!(header(coded(own)), "42P01");
+    }
+
+    #[test]
+    fn a_syntax_error_carries_its_position_in_its_header() {
+        let position = |e: anyhow::Error| Worded(true).status(e).metadata().get("x-pondra-position").map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(position(crate::codes::At::on(crate::codes::coded("42601", "syntax error: x"), 15)).as_deref(), Some("15"));
+        assert_eq!(position(crate::codes::coded("42601", "syntax error: x")), None, "an error with no place carries none");
     }
 
     #[test]
