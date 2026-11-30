@@ -568,6 +568,42 @@ pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rul
     Ok(crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Load, scope).await?.into_rows())
 }
 
+/// How many keys an upsert's target read is narrowed to at most (`narrowed`): past it, an IN list costs more to plan than
+/// the read it saves.
+const NARROWED: usize = 1024;
+
+/// An upsert's target narrowed to the keys it proposes (`rows`' values of its conflict columns `on`), for its join's ON:
+/// `"t"."id" IN ('a', 'b')` for each column. A target row that matches a proposed row holds one of those values in each, so
+/// the join keeps every match; and the condition reaches the table's reads below their newest-per-key step
+/// (`query::upsert_view`: the log tail's and the files'), so an upsert reads its keys' rows, not the whole tail and table
+/// (L6's P1: 100 keys' upsert cost grew with the unfolded log). None past `NARROWED` keys, for a column of another type than
+/// text or an integer, or with no key that isn't NULL (a NULL key never matches).
+fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
+    use datafusion::arrow::util::display::array_value_to_string;
+    let mut each = vec![];
+    for c in on {
+        let column = rows.column_by_name(c)?;
+        let text = match column.data_type() {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+            t if t.is_integer() => false,
+            _ => return None,
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        for i in (0..column.len()).filter(|i| column.is_valid(*i)) {
+            let v = array_value_to_string(column, i).ok()?;
+            keys.insert(if text { format!("'{}'", v.replace('\'', "''")) } else { v });
+            if keys.len() > NARROWED {
+                return None;
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        each.push(format!("{alias}.{} IN ({})", q(c), keys.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    Some(each.join(" AND "))
+}
+
 /// `rows` keeping each conflict key's first row, in the rows' order, and every row NULL in a conflict column (NULLs never
 /// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`).
 fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
@@ -770,7 +806,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     // (read from the statement before `m` is rebound to the MERGE it becomes below, whose `upsert` is None)
     let upsert = m.upsert.is_some();
     let merge_stmt = m.sql.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("MERGE")); // (an UPDATE … FROM keeps its message)
-    let built;
+    let mut built;
     let mut proposed = None;
     let mut conflict = None; // (an upsert's conflict columns: `unseen` below)
     let m = match &m.upsert {
@@ -789,6 +825,10 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 rows = first_of_each(&rows, &on)?;
             }
             built = u.merge(meta, m, &given)?;
+            // (its target read narrowed to the keys it proposes: `narrowed`)
+            if let Some(keys) = narrowed(&rows, &on, &q(&m.alias)) {
+                built.on = format!("{} AND {keys}", built.on);
+            }
             proposed = Some(rows);
             &built
         }
@@ -1498,6 +1538,29 @@ mod tests {
     }
 
     const SOURCE: &str = "USING (SELECT 1 AS id, 'a' AS v) s";
+
+    /// An upsert's target read is narrowed to the keys it proposes (`narrowed`): each conflict column's values once, text
+    /// quoted, NULLs left out; none for another type, for keys all NULL, or past `NARROWED` keys.
+    #[test]
+    fn an_upserts_target_is_narrowed_to_its_keys() {
+        use datafusion::arrow::array::{Float64Array, Int64Array, StringArray, StringViewArray};
+        let batch = |columns: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter(columns).unwrap();
+        let rows = batch(vec![
+            ("id", Arc::new(StringViewArray::from(vec![Some("b"), Some("o'k"), None, Some("b")])) as ArrayRef),
+            ("n", Arc::new(Int64Array::from(vec![Some(2), Some(-1), Some(2), None])) as ArrayRef),
+            ("x", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])) as ArrayRef),
+            ("gone", Arc::new(StringArray::from(vec![None::<&str>; 4])) as ArrayRef),
+        ]);
+        let on = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(narrowed(&rows, &on(&["id"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k')"#));
+        assert_eq!(narrowed(&rows, &on(&["id", "n"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k') AND "t"."n" IN (-1, 2)"#));
+        assert_eq!(narrowed(&rows, &on(&["x"]), "\"t\""), None, "a float key: not narrowed");
+        assert_eq!(narrowed(&rows, &on(&["gone"]), "\"t\""), None, "every key NULL: not narrowed");
+        let many = batch(vec![("id", Arc::new(Int64Array::from_iter_values(0..=NARROWED as i64)) as ArrayRef)]);
+        assert_eq!(narrowed(&many, &on(&["id"]), "\"t\""), None, "past NARROWED keys: not narrowed");
+        let enough = batch(vec![("id", Arc::new(Int64Array::from_iter_values(0..NARROWED as i64)) as ArrayRef)]);
+        assert!(narrowed(&enough, &on(&["id"]), "\"t\"").is_some());
+    }
 
     #[test]
     fn a_merge_matching_on_the_key_alone_is_found_so() {
