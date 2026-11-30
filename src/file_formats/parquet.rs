@@ -94,7 +94,7 @@ impl BlockIndex for Footer {
     fn read_row<'a>(&'a self, file: &'a Stored, b: usize, row: usize) -> BoxFuture<'a, Result<RecordBatch>> {
         async move {
             let paged = self.1.get_or_try_init(|| async {
-                let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+                let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional); // (where its pages are)
                 ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await
             });
             let only = RowSelection::from(vec![RowSelector::skip(row), RowSelector::select(1)]);
@@ -143,9 +143,16 @@ impl AsyncFileReader for Reader {
         async move { self.0.get_range(&self.1, range).await.map_err(|e| datafusion::parquet::errors::ParquetError::External(Box::new(e))) }.boxed()
     }
 
-    fn get_metadata<'a>(&'a mut self, _: Option<&'a ArrowReaderOptions>) -> BoxFuture<'a, datafusion::parquet::errors::Result<Arc<ParquetMetaData>>> {
+    /// The footer as `options` ask for it, with the page index they name, as Parquet's own readers read it: without it a
+    /// row read by its place (`read_row`) reads its row group's every column whole.
+    fn get_metadata<'a>(&'a mut self, options: Option<&'a ArrowReaderOptions>) -> BoxFuture<'a, datafusion::parquet::errors::Result<Arc<ParquetMetaData>>> {
         let size = self.2;
-        async move { Ok(Arc::new(datafusion::parquet::file::metadata::ParquetMetaDataReader::new().load_and_finish(self, size).await?)) }.boxed()
+        let read = datafusion::parquet::file::metadata::ParquetMetaDataReader::new();
+        let read = match options {
+            Some(o) => read.with_metadata_options(Some(o.metadata_options().clone())).with_column_index_policy(o.column_index_policy()).with_offset_index_policy(o.offset_index_policy()),
+            None => read,
+        };
+        async move { Ok(Arc::new(read.load_and_finish(self, size).await?)) }.boxed()
     }
 }
 
@@ -343,5 +350,32 @@ mod tests {
         assert_eq!(picked(&[2, 5], Some((1, 8)), None), vec![1, 3, 4, 6, 7]);
         assert_eq!(picked(&[3, 12], None, None), vec![0, 1, 2, 4, 5, 6, 7, 8, 9]);
         assert_eq!(picked(&[], None, Some(&[0, 9, 12])), vec![0, 9], "a place past its rows is none of them");
+    }
+
+    /// A row read by its place reads the pages that hold it: its footer is read again with where its pages are (the
+    /// offset index), which the reader is asked for, and it is that row.
+    #[tokio::test]
+    async fn a_row_read_by_its_place_knows_where_its_pages_are() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{AsArray, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("body", DataType::Utf8, true)]));
+        let props = WriterProperties::builder().set_data_page_row_count_limit(64).set_write_batch_size(64).build();
+        let mut w = ArrowWriter::try_new(vec![], schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1_000)), Arc::new(StringArray::from_iter_values((0..1_000).map(|i| format!("{i:0500}"))))])?)?;
+        let bytes = w.into_inner()?;
+        let store: Arc<dyn datafusion::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("t/a.parquet");
+        store.put(&path, bytes.clone().into()).await?;
+        let file = Stored { store, path, bytes: bytes.len() as u64 };
+        let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
+        assert!(footer.0.metadata().offset_index().is_none(), "a lookup's index is the footer alone");
+        let row = footer.read_row(&file, 0, 637).await?;
+        assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
+        assert_eq!(row.column(1).as_string::<i32>().value(0), format!("{:0500}", 637));
+        let paged = footer.1.get().expect("read again for its pages");
+        let pages = &paged.metadata().offset_index().expect("its pages' places")[0][1];
+        assert!(pages.page_locations().len() > 10, "{} pages", pages.page_locations().len());
+        Ok(())
     }
 }
