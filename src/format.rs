@@ -89,15 +89,16 @@ pub fn known() -> u32 {
     static KNOWN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| crate::env::or("PONDRA_TEST_FORMAT", FORMAT));
     *KNOWN
 }
-/// This build's release.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// This build's release (`node_state::BUILD`).
+pub const VERSION: &str = crate::node_state::BUILD;
 /// The catalog key that holds it.
 const KEY: &str = "format";
 
 /// The format's record in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: KEY, owner: "format", holds: "the lake's format: what a node must read to open it" }];
-/// What a node says of itself on every call to another: its release, and the newest format it knows.
-pub fn headers() -> [(&'static str, String); 2] { [("x-pondra-version", VERSION.into()), ("x-pondra-format", known().to_string())] }
+/// What a node says of itself on every call to another: the release it says it runs (`NodeState::release`, which its plans
+/// follow: `VERSION` unless its host says another), and the newest format it knows.
+pub fn headers(release: &str) -> [(&'static str, String); 2] { [("x-pondra-version", release.into()), ("x-pondra-format", known().to_string())] }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Stamp {
@@ -179,13 +180,19 @@ async fn set(lake: &Lake, to: u32) -> Result<()> {
 /// format `n`, or refuse by name while a node that doesn't know `n` runs. A leader that only just
 /// took over looks first (`raise`, 10 s at most); a process that leads without `raise` (a `pondra
 /// sql` leading for a moment: nobody else is there) moves it as far as this build knows.
-pub async fn require(lake: &Lake, n: u32, what: &str) -> Result<()> {
+pub async fn require(lake: &Lake, n: u32, what: &str) -> Result<()> { ask(lake, n, what, Duration::from_secs(15)).await }
+
+/// `require`, without waiting for a leader that only just took over to look: refused then, for a caller that asks again
+/// later (a keyed table's making, which a statement waits for: its tier rounds ask again, `tier::past_from_making`).
+pub async fn require_now(lake: &Lake, n: u32, what: &str) -> Result<()> { ask(lake, n, what, Duration::ZERO).await }
+
+async fn ask(lake: &Lake, n: u32, what: &str, wait: Duration) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     if of(&lake.cat).await?.format >= n {
         return Ok(());
     }
     let started = crate::clock::Instant::now();
-    while lake.format.ready.load(Relaxed) == 1 && started.elapsed() < Duration::from_secs(15) {
+    while lake.format.ready.load(Relaxed) == 1 && started.elapsed() < wait {
         tokio::time::sleep(Duration::from_millis(100)).await; // (the first look: `raise`)
     }
     let ready = match lake.format.ready.load(Relaxed) {

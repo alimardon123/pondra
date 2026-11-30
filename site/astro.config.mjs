@@ -55,6 +55,7 @@ export default defineConfig({
           'reference',
           { label: 'Clients', items: ['reference/python', 'reference/frames', 'reference/pyspark', 'reference/javascript', 'reference/names'] },
           { label: 'Command line', items: ['reference/cli'] },
+          { label: 'For AI agents', items: ['reference/agent-guide'] },
           { label: 'Protocols', items: ['reference/http', 'reference/postgres', 'reference/flight', 'reference/kafka-protocol', 'reference/iceberg-rest', 'reference/mcp'] },
           { label: 'Configuration', items: ['reference/environment'] },
           { label: 'Compatibility', items: ['reference/stability'] },

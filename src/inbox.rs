@@ -101,10 +101,11 @@ pub fn serve(lake: Arc<Lake>, seq: Arc<Sequencer>, lock: Arc<Mutex<()>>, mut rin
 pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &Mutex<()>, first_runs: bool) -> Result<()> {
     let store = &lake.store;
     let items: Vec<_> = store.list(Some(&Path::from("inbox"))).try_collect().await?;
+    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64; // (the items' times are the bucket's, not this machine's clock's)
     for o in items {
         let name = o.location.filename().unwrap_or_default().to_string();
         let Some((id, kind)) = name.split_once('.') else { continue }; // (the bell)
-        let age = crate::log::now_ms() as i64 - o.last_modified.timestamp_millis();
+        let age = bucket_now - o.last_modified.timestamp_millis();
         if kind == "out" {
             if age > 3_600_000 {
                 let _ = store.delete(&o.location).await; // nobody came for it
