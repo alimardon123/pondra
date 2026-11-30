@@ -280,6 +280,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod pyfn;
 #[cfg(feature = "lake")] mod python;
 #[cfg(feature = "lake")] mod runs;
+#[cfg(feature = "lake")] mod join_filters;
 #[cfg(feature = "lake")] mod skew;
 #[cfg(feature = "lake")] mod replace;
 #[cfg(feature = "lake")] mod routines;
