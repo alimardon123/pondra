@@ -750,7 +750,7 @@ pub async fn aside_view(lake: &Lake, name: &str, meta: &Arc<TableMeta>, deleted:
         false => Arc::new({ let mut entry = (*meta).clone(); entry.changed = changed; entry }), // (set aside before any change made its `$deleted`)
     };
     let deleted = Some(deleted.unwrap_or_default()); // (none: no row of it is an old one)
-    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted }))
+    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted, splits: None }))
 }
 
 pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
@@ -771,7 +771,7 @@ async fn view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMet
         return upsert_view(lake, ctx, name, &meta, upto, scope).await; // (by event time: every source's rows grouped by key, below)
     }
     if let Some(facts) = facts {
-        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None }));
+        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None, splits: None }));
     }
     let (tail, files) = sources(lake, ctx, name, &meta, upto, scope).await?;
     let logged = tail.is_some(); // (rows in the log after its files: the mark of a table with none stays where it was, `tier::expire`)
@@ -936,6 +936,7 @@ pub struct Pruned {
     pub own: std::sync::OnceLock<(datafusion::common::Statistics, Arc<std::collections::HashMap<String, crate::hot::Known>>)>, // a slice's own, worked out once (`sized`)
     pub scope: crate::rights::Scope, // whom it is planned for: the external files a scan reads are theirs to read (`ext`)
     pub deleted: Option<Arc<TableMeta>>, // its `{t}$deleted`, when it isn't the catalog's under its name: a table set aside, kept with it (`past::was`)
+    pub splits: Option<Vec<crate::table_formats::Split>>, // a spread query's share of its files, by split (11.9); None: its files whole
 }
 
 impl std::fmt::Debug for Pruned {
@@ -960,6 +961,15 @@ impl Pruned {
     async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
+        // (a share of its files by range: given to the reader of another engine's files, `scan::Ranges`)
+        let ranges = self.splits.iter().flatten().filter_map(|s| s.range.map(|r| (s.file.path.clone(), r))).fold(std::collections::HashMap::<String, Vec<(u64, u64)>>::new(), |mut by, (path, r)| {
+            by.entry(path).or_default().push(r);
+            by
+        });
+        let ranges = (!ranges.is_empty()).then(|| Arc::new(crate::scan::Ranges { by: ranges, read: Default::default() }));
+        if let Some(r) = &ranges {
+            ctx.state_ref().write().config_mut().set_extension(r.clone());
+        }
         if meta.changed {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
             // refuses once a join has built its dynamic filter)
@@ -974,7 +984,12 @@ impl Pruned {
             None => df,
         };
         let df = df.select_columns(&projection.iter().map(|&i| self.facts.schema.field(i).name().as_str()).collect::<Vec<_>>())?;
-        df.create_physical_plan().await
+        let plan = df.create_physical_plan().await?;
+        if ranges.is_some_and(|r| !r.read.load(std::sync::atomic::Ordering::Relaxed)) {
+            // (its files were read by a reader that reads them whole: every member would read all of each)
+            return Err(datafusion::error::DataFusionError::Internal(format!("{}: a share of its files by range reached a scan that reads them whole", self.name)));
+        }
+        Ok(plan)
     }
 }
 

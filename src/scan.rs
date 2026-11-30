@@ -127,7 +127,7 @@ pub(crate) fn own(full: impl Fn(&str) -> String, files: &[&crate::data_file::Dat
         fn exact(v: &datafusion::common::stats::Precision<datafusion::common::ScalarValue>) -> datafusion::common::stats::Precision<datafusion::common::ScalarValue> {
             match v { Inexact(x) => Exact(x.clone()), v => v.clone() }
         }
-        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)? })
+        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, bytes: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)? })
     }).collect::<Result<Vec<_>>>()?;
     Ok(Files { store, file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None })
 }
@@ -155,6 +155,7 @@ pub async fn read(ctx: &datafusion::prelude::SessionContext, files: &[&crate::da
     }
     let lists: Vec<Vec<Delete>> = files.iter().map(|f| f.outside.as_ref().map(|o| o.deletes.clone()).unwrap_or_default()).collect();
     let gone = gone(ctx, &lists).await?;
+    let cuts = ctx.state_ref().read().config().get_extension::<Ranges>(); // (a spread query's member: its splits, `query::Pruned`)
     let mut out = vec![];
     for (f, gone) in files.iter().zip(gone) {
         let key = key_of(&f.path, &url)?;
@@ -169,7 +170,15 @@ pub async fn read(ctx: &datafusion::prelude::SessionContext, files: &[&crate::da
             (_, None) => (f.rows, !f.outside.as_ref().is_some_and(|o| o.guessed)),
         };
         let stats = Arc::new(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema));
-        out.push(File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, stats, modified: f.modified, format: crate::file_formats::parquet() });
+        let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet() };
+        match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
+            // (a split of it: its share of the rows, and no count of them a statistic could answer for the whole file)
+            Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(share(&whole.stats, to - from, f.bytes)), ..whole.clone() })),
+            None => out.push(whole),
+        }
+    }
+    if let Some(c) = &cuts {
+        c.read.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let adapter = (!ids.is_empty()).then(|| Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default() }) as _);
     let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row: None }))?;
@@ -178,6 +187,27 @@ pub async fn read(ctx: &datafusion::prelude::SessionContext, files: &[&crate::da
 }
 
 const SEQ: &str = "__pondra_seq";
+
+/// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
+/// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
+/// the plan when no `read` took them (`read`: another reader would read the files whole, each split on every member).
+pub struct Ranges {
+    pub by: std::collections::HashMap<String, Vec<(u64, u64)>>,
+    pub read: std::sync::atomic::AtomicBool,
+}
+
+/// A file's statistics for `part` of its `of` bytes (a split): its rows and bytes that share, inexact, and its columns'
+/// ranges as they are (a split's rows are among the file's).
+fn share(s: &datafusion::common::Statistics, part: u64, of: u64) -> datafusion::common::Statistics {
+    let scale = |n: &datafusion::common::stats::Precision<usize>| n.get_value().map_or(datafusion::common::stats::Precision::Absent, |n| datafusion::common::stats::Precision::Inexact((*n as u128 * part as u128 / of.max(1) as u128) as usize));
+    let mut s = s.clone();
+    (s.num_rows, s.total_byte_size) = (scale(&s.num_rows), scale(&s.total_byte_size));
+    for c in s.column_statistics.iter_mut() {
+        (c.null_count, c.byte_size) = (c.null_count.to_inexact(), c.byte_size.to_inexact());
+        (c.min_value, c.max_value, c.sum_value, c.distinct_count) = (c.min_value.clone().to_inexact(), c.max_value.clone().to_inexact(), datafusion::common::stats::Precision::Absent, c.distinct_count.to_inexact());
+    }
+    s
+}
 
 /// What the planner knows of a file before reading it (the join order rests on it): its rows
 /// and bytes and, for plain Parquet files, its columns' ranges from their footers, as the
@@ -450,6 +480,7 @@ pub struct File {
     pub deleted: Option<Arc<Vec<u64>>>, // the positions of its deleted rows, sorted
     pub range: Option<(u64, u64)>,      // only its rows from .0 to (not including) .1
     pub only: Option<Arc<Vec<u64>>>,    // only its rows at these positions, sorted
+    pub bytes: Option<(u64, u64)>,      // only its row groups whose middle is in these bytes: a split of it (`table_formats::Split`)
     pub stats: Arc<datafusion::common::Statistics>, // (its file columns': partition values add theirs)
     pub modified: Option<i64>, // its listing's time, nanoseconds (`DataFile::modified`); a lake file's none
     pub format: &'static dyn crate::file_formats::TableFileFormat, // what it is written in (`file_formats::of`)
@@ -525,8 +556,11 @@ impl Files {
                 let rows = crate::file_formats::Rows { count: f.rows, gone: f.deleted.as_deref().map_or(&[], |g| g.as_slice()), range: f.range, only: f.only.as_deref().map(|o| o.as_slice()) };
                 pf = entry.select(pf, &rows).ok_or_else(|| datafusion::common::DataFusionError::NotImplemented(format!("{}: its rows are read by their places (deleted rows, or a part of it), which this build's {} can't", f.key, entry.name())))?;
             }
+            if let Some((from, to)) = f.bytes {
+                pf.range = Some(datafusion::datasource::listing::FileRange { start: from as i64, end: to as i64 });
+            }
             let least = groups.iter_mut().min_by_key(|g| g.0).expect("a partition");
-            least.0 += f.size;
+            least.0 += f.bytes.map_or(f.size, |(from, to)| to - from);
             least.1.push(pf);
         }
         let known: Vec<_> = groups.iter().flat_map(|g| g.1.iter()).filter_map(|f| f.statistics.clone()).collect();
@@ -689,3 +723,55 @@ pub fn names(s: &Schema) -> String { s.fields().iter().map(|f| f.name().as_str()
 
 /// A field, nullable (a table read from files may hold a NULL anywhere).
 pub fn field(name: &str, t: datafusion::arrow::datatypes::DataType) -> FieldRef { Arc::new(Field::new(name, t, true)) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{AsArray, Int64Array};
+    use datafusion::arrow::datatypes::{DataType, Int64Type};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    /// A member's splits of one of another engine's files (step 11.9): one Parquet file of 10 row groups cut into 3 and
+    /// into 7 ranges at cuts that fall inside row groups, each range read alone, reads every row once across them; and a
+    /// count of one range is its own rows, not the whole file's from its statistics.
+    #[tokio::test]
+    async fn a_files_ranges_read_each_row_once() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-ranges-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
+        w.close()?;
+        let bytes = std::fs::metadata(&path)?.len();
+        let file = crate::data_file::DataFile { path: format!("file://{}", path.display()), bytes, rows: 10_000, ..Default::default() };
+        let read = |cut: Option<(u64, u64)>| {
+            let (file, schema) = (file.clone(), schema.clone());
+            async move {
+                let ctx = datafusion::prelude::SessionContext::new();
+                if let Some(r) = cut {
+                    let by = [(file.path.clone(), vec![r])].into_iter().collect();
+                    ctx.state_ref().write().config_mut().set_extension(Arc::new(Ranges { by, read: Default::default() }));
+                }
+                let df = read(&ctx, &[&file], &schema, None).await?;
+                let n = df.clone().count().await?;
+                let ids: Vec<i64> = df.collect().await?.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+                anyhow::Ok((n, ids))
+            }
+        };
+        assert_eq!(read(None).await?.0, 10_000);
+        for k in [3u64, 7] {
+            let mut all = vec![];
+            for i in 0..k {
+                let (n, ids) = read(Some((i * bytes / k, (i + 1) * bytes / k))).await?;
+                assert_eq!(n, ids.len(), "a range's count is its own rows (range {i} of {k})");
+                all.extend(ids);
+            }
+            all.sort_unstable();
+            assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "{k} ranges: every row once");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
