@@ -119,7 +119,8 @@ enum Ran<O> {
 /// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
 /// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
 /// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
-/// read changed it), so a plain statement's plan error may say where it stood (`spanned`, E1).
+/// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
+/// (`codes::placed`), E1.
 async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W, as_sent: bool) -> Result<Ran<W::Own>> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
@@ -151,6 +152,12 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
         if let Some(at) = temp::sessions(&app.lake) {
             at.end(s);
         }
+    });
+    // (a statement's plan's spot, counted in the script's text (`codes::lifted`), is one in the caller's where no
+    // language read changed it: E1)
+    let out = out.map_err(|e| match as_sent {
+        true => crate::codes::placed(e, &req.sql),
+        false => e,
     });
     Ok(Ran::Script(out?.whole().await?))
 }

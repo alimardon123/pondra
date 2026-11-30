@@ -468,6 +468,13 @@ pub async fn listed(lake: &Lake) -> Result<Arc<HashMap<String, Routine>>> {
 /// request's own `views` (a client's frames, by name) by theirs. Text that needs none of it is
 /// left as it is (and so is text sqlparser can't read).
 pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<String> {
+    Ok(prepared(lake, sql, params, views, scope).await?.0)
+}
+
+/// `prepare`'s text, and whether it is `sql` as it came: nothing was bound, no path or `current_*` changed it, and the
+/// front left it as written (`front::Expanded::sent`), so a place in its plan is a place in `sql` (E1).
+pub(crate) async fn prepared(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, bool)> {
+    let sql = input;
     let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
     let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
     let sql = match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
@@ -478,8 +485,11 @@ pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, vi
         },
     };
     let sql = crate::path::door(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
+    let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
     // (a macro's body brings its `current_*` in as its caller's session has them: `door` kept them in its body)
-    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::of(lake, scope), &sql, views).await?))
+    let text = crate::path::currents(lake, &front.text);
+    let sent = front.sent && sql == input && text == front.text;
+    Ok((text, sent))
 }
 
 /// Is `sql` a `CREATE` of a task, procedure, function or macro? Its `$name`s are its own

@@ -179,6 +179,19 @@ async fn each<'a, T>(jobs: Vec<impl std::future::Future<Output = (&'a String, an
     done
 }
 
+/// `e`, where its plan says it stood in `query`, the text planned (DataFusion's span, `engine::spot`), standing there:
+/// not yet in its caller's text, which a script's statement's is only where the script says so (`codes::lifted`,
+/// `codes::placed`). One that says a spot already keeps it. On an error's way out only.
+fn spot_within(e: anyhow::Error, query: &str) -> anyhow::Error {
+    if crate::codes::spotted(&e) {
+        return e;
+    }
+    match crate::engine::spot(&e).and_then(|place| crate::codes::position(query, Some(place))) {
+        Some(position) => crate::codes::At::within(e, query, position),
+        None => e,
+    }
+}
+
 /// Whether `error` is `sys::hide`'s EXCLUDE naming a column its table lacks: the query names a system column or `_deleted` as
 /// the session decides it (`mentioned::columns`), and the error's words name one too.
 fn excluded(query: &str, error: &str) -> bool {
@@ -226,7 +239,10 @@ impl App {
     /// procedures calling procedures 16 deep don't run out of stack.
     #[inline(never)]
     pub fn query_as<'a>(&'a self, query: &'a str, spread: Option<&'a str>, files: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<RecordBatch>>> {
-        Box::pin(crate::ext::listing(self.query_listed(query, None, spread, files, scope))) // (every door: files listed once a statement)
+        Box::pin(async move {
+            // (every door: files listed once a statement; a plan's spot is one in `query`, which a script's door may say: E1)
+            crate::ext::listing(self.query_listed(query, None, spread, files, scope)).await.map_err(|e| spot_within(e, query))
+        })
     }
 
     /// Whether `query` must run on this node alone: rows sent with the request are here only; so are
