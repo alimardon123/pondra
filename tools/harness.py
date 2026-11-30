@@ -24764,6 +24764,14 @@ def listings():
     unseen["M2"] = {**{q: [w for w in words if w in v] for q, v in named["ann"].items()}, "the superuser lacks": [w for w in words if not any(w in v for v in named["boss"].values())]}
     checks["of a table ann reads in part, pg_catalog and information_schema name no column ann may not read: no key, index, CHECK, foreign key or comment over one; the superuser sees them all (11-09 audit M2)"] = \
         not any(w in v for v in named["ann"].values() for w in words) and all(any(w in v for v in named["boss"].values()) for w in words)
+    # (and GET /objects, the console's catalog, from the catalog's one listing: of ledger, which ann reads v of, no key k for
+    # ann, as MCP's list_tables gives none; the superuser's has it)
+    def ledger_key(who):
+        got = ask(basic(who, f"{who}-password-1"), b"", method="GET", path="/objects")
+        return next((o.get("key") for o in got["objects"] if o["name"] == "ledger"), "not listed") if isinstance(got, dict) else got[:300]
+    keys = {who: ledger_key(who) for who in ("ann", "boss")}
+    unseen["/objects"] = keys
+    checks["GET /objects names no column of a table ann reads in part that ann may not read (ledger's key k); the superuser's names it"] = keys == {"ann": [], "boss": ["k"]}
     # (a probe that reads no rows, `LIMIT 0` or `WHERE 1=0` as JDBC and Spark send, was planned with no scan, where the
     # columns are checked: it named every column of ledger and its type, k too, at every door, 11-09 audit M1)
     probes = {"LIMIT 0": "SELECT * FROM ledger LIMIT 0", "WHERE 1=0": "SELECT * FROM ledger WHERE 1=0", "a join on FALSE": "SELECT * FROM ledger a JOIN ledger b ON FALSE"}
