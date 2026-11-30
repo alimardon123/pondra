@@ -70,6 +70,15 @@ def sql(port, q):
     return call(port, "POST", "/sql", q.encode())
 
 
+def mcp_dicts(answer):
+    """An MCP query or changes answer (`columns`, `rows` as arrays, `total`, `position`, `notices`) with each row as a dict, keyed
+    by its column names. Anything else (an outcome such as {"rows": 3}, a refusal) comes back as it is."""
+    if not isinstance(answer, dict) or "columns" not in answer:
+        return answer
+    names = [c["name"] for c in answer["columns"]]
+    return {**answer, "rows": [dict(zip(names, r)) for r in answer["rows"]]}
+
+
 def files_settled(lake, folder, quiet=20, cap=150):
     """Wait until a table's files stop changing, and say how many there are. A fresh bulk load's small files
     are merged by the leader's first tiering rounds, and a merge forgets the decoded columns of the files it
@@ -2666,7 +2675,7 @@ def clients():
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
         req = urllib.request.Request(f"http://127.0.0.1:{A.port}/mcp", data=body, headers={"content-type": "application/json", "authorization": f"Bearer {token}"})
         return json.loads(urllib.request.urlopen(req).read())["result"]
-    tool = lambda token, name, **args: (lambda r: (json.loads(r["content"][0]["text"]) if not r["isError"] else None))(mcp(token, "tools/call", {"name": name, "arguments": args}))
+    tool = lambda token, name, **args: (lambda r: (mcp_dicts(json.loads(r["content"][0]["text"])) if not r["isError"] else None))(mcp(token, "tools/call", {"name": name, "arguments": args}))
     init = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
     names = [t["name"] for t in mcp("r-tok", "tools/list")["tools"]]
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
@@ -2676,12 +2685,13 @@ def clients():
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
-    # MCP's rows are put in its answer as written, so a value reads as HTTP sends it (parsed back, a DECIMAL kept only a double's digits)
+    # MCP's answer is the agent format's bytes, as HTTP's ?format=agent writes them: a value is put in as written, so a DECIMAL keeps
+    # every digit (parsed back, it would keep only a double's)
     exact = "SELECT CAST('99999999999999.9999' AS DECIMAL(18,4)) AS d, CAST('0.10' AS DECIMAL(5,2)) AS small, 9007199254740993 AS big"
     as_mcp = mcp("r-tok", "tools/call", {"name": "query", "arguments": {"sql": exact}})["content"][0]["text"]
-    as_http = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", data=exact.encode(), headers={"authorization": "Bearer r-tok"})).read().decode()
-    checks["MCP's rows read as HTTP's, byte for byte: a DECIMAL's every digit (99999999999999.9999, 0.10), not a double's"] = \
-        as_mcp == '{"rows":' + as_http + ',"total_rows":1}' and '"d":99999999999999.9999' in as_mcp and '"small":0.10' in as_mcp
+    as_http = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql?format=agent", data=exact.encode(), headers={"authorization": "Bearer r-tok"})).read().decode()
+    checks["MCP's rows read as HTTP's ?format=agent, byte for byte: a DECIMAL's every digit (99999999999999.9999, 0.10), not a double's"] = \
+        as_mcp == as_http and '"rows":[[99999999999999.9999,0.10,9007199254740993]],"total":1' in as_mcp
     # What an agent writes its next SQL from (the agent benchmark's findings): a NULL said as null (not left out), columns
     # typed as SHOW CREATE types them (not Arrow's Int64, Utf8), the dialect named as Pondra's, a parse error said once
     with_null = tool("r-tok", "query", sql="SELECT 1 AS a, CAST(NULL AS INT) AS b")["rows"]
@@ -2733,6 +2743,16 @@ def clients():
     checks["MCP sessions: live until DELETE; after it, or an id never made here, 404 (-32001); a call with no session header still works"] = \
         live_call == 200 and ended == 204 and after[0] == 404 and after[2]["error"]["code"] == -32001 and never[0] == 404 and gone_delete == 404 \
         and "tools" in mcp("r-tok", "tools/list")
+    # MCP's answers in the agent format, cut at the session's budget: SET agent_answer_bytes in a session makes a query answer fewer
+    # rows than its total, with `next`; what a statement prints is its `notices`, a list field of the answer
+    budget_sid = mcp_raw("w-tok", "initialize", {"protocolVersion": "2025-06-18"})[1]["mcp-session-id"]
+    in_budget = lambda sql, tool="query": mcp_raw("w-tok", "tools/call", {"name": tool, "arguments": {"sql": sql}}, sid=budget_sid)[2]["result"]
+    in_budget("SET agent_answer_bytes = 600", "write")
+    cut = mcp_dicts(json.loads(in_budget("SELECT value AS n, repeat('x', 40) AS s FROM generate_series(1, 100) AS g(value) ORDER BY n")["content"][0]["text"]))
+    printed = mcp_dicts(json.loads(in_budget("PRINT 'hello'; SELECT 1 AS one", "write")["content"][0]["text"]))
+    checks["MCP's answer is cut at the session's agent_answer_bytes: fewer rows than its total, with next; what a statement prints is a notices list"] = \
+        0 < len(cut["rows"]) < cut["total"] == 100 and cut["next"] == len(cut["rows"]) and printed["notices"] == ["hello"] and printed["rows"] == [{"one": 1}]
+    mcp_raw("w-tok", "tools/list", sid=budget_sid, verb="DELETE")
     # An MCP session nobody ends goes idle (PONDRA_SESSION_IDLE_SECS, 2 here): its transaction is rolled back, and its next call is 404
     idle_node = Node(new_lake(), A.port + 6, env={"PONDRA_SESSION_IDLE_SECS": "2"}, **tokens).start()
     try:
@@ -2747,12 +2767,12 @@ def clients():
         read = mcp_raw("w-tok", "tools/call", {"name": "query", "arguments": {"sql": "SELECT qty FROM idle_t WHERE id = 1"}}, port=p6)
         checks["an MCP session nobody ends goes idle: its transaction rolled back (the row still 100), its next call 404"] = \
             made == [True, True] and ok_tool(begun) and ok_tool(changed) and idle_call[0] == 404 and idle_call[2]["error"]["code"] == -32001 \
-            and json.loads(read[2]["result"]["content"][0]["text"])["rows"] == [{"qty": 100}]
+            and mcp_dicts(json.loads(read[2]["result"]["content"][0]["text"]))["rows"] == [{"qty": 100}]
         # Several statements in one call, with no session, are a transaction of their own: BEGIN; …; COMMIT keeps its change and
         # BEGIN; …; ROLLBACK drops it
         def row_qty():
             r = mcp_raw("w-tok", "tools/call", {"name": "query", "arguments": {"sql": "SELECT qty FROM idle_t WHERE id = 1"}}, port=p6)
-            return json.loads(r[2]["result"]["content"][0]["text"])["rows"]
+            return mcp_dicts(json.loads(r[2]["result"]["content"][0]["text"]))["rows"]
         whole = mcp_raw("w-tok", "tools/call", {"name": "write", "arguments": {"sql": "BEGIN; UPDATE idle_t SET qty = 70 WHERE id = 1; COMMIT"}}, port=p6)
         kept = row_qty()
         undone = mcp_raw("w-tok", "tools/call", {"name": "write", "arguments": {"sql": "BEGIN; UPDATE idle_t SET qty = 5 WHERE id = 1; ROLLBACK"}}, port=p6)
@@ -5396,7 +5416,7 @@ def changes():
     def mcp_changes(after):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "acct", "after": after}}}).encode()
         r = call(A.port, "POST", "/mcp", body, headers={"content-type": "application/json"})
-        return json.loads(r["result"]["content"][0]["text"])
+        return mcp_dicts(json.loads(r["result"]["content"][0]["text"]))
     for _ in range(1000):
         got = mcp_changes(pos)
         for r in got["rows"]:
@@ -6570,7 +6590,7 @@ $$""")
     listed = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
     top = rpc("tools/call", {"name": "py_top", "arguments": {"k": 1}})
     checks["MCP: each procedure is a tool, its parameters the tool's"] = listed.get("py_top", {}).get("inputSchema", {}).get("properties", {}).get("k", {}).get("type") == "integer" and \
-        "k" not in listed["py_top"]["inputSchema"]["required"] and not top["isError"] and json.loads(top["content"][0]["text"])["rows"] == want[:1]
+        "k" not in listed["py_top"]["inputSchema"]["required"] and not top["isError"] and mcp_dicts(json.loads(top["content"][0]["text"]))["rows"] == want[:1]
     q("CREATE SCHEMA ops"); q("CREATE MACRO ops.twice_it(x) AS x * 2")
     checks["a schema's macros"] = q("SELECT ops.twice_it(21) AS v") == [{"v": 42}]
     q("DROP SCHEMA ops CASCADE")
@@ -7905,7 +7925,7 @@ def upserts():
     checks["an equality delete on the key (Flink's kind): a delete marker, the key gone"] = status == 200 and same(now) == (now,) * 4 or (status, said)
     def changes(after):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "kv", "after": after}}}).encode()
-        return json.loads(call(A.port, "POST", "/mcp", body, headers={"content-type": "application/json"}, timeout=120)["result"]["content"][0]["text"])
+        return mcp_dicts(json.loads(call(A.port, "POST", "/mcp", body, headers={"content-type": "application/json"}, timeout=120)["result"]["content"][0]["text"]))
     state, pos = {}, 0
     for _ in range(100):
         got = changes(pos)
@@ -8043,7 +8063,7 @@ def followers():
     state, pos = {}, 0
     def changes(after):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": after}}}).encode()
-        return json.loads(call(A.port, "POST", "/mcp", body, headers={"content-type": "application/json"}, timeout=120)["result"]["content"][0]["text"])
+        return mcp_dicts(json.loads(call(A.port, "POST", "/mcp", body, headers={"content-type": "application/json"}, timeout=120)["result"]["content"][0]["text"]))
     kinds = set()
     for _ in range(1000):
         got = changes(pos)
@@ -12063,7 +12083,7 @@ def row_filters():
     def mcp_ids(auth, q):
         r = as_(auth, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query", "arguments": {"sql": q}}}), path="/mcp")
         try:
-            return [x["id"] for x in json.loads(r["result"]["content"][0]["text"])["rows"]]
+            return [x["id"] for x in mcp_dicts(json.loads(r["result"]["content"][0]["text"]))["rows"]]
         except Exception:
             return str(r)[:400]
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
@@ -15091,7 +15111,7 @@ def sso():
         """The query tool's rows over MCP, or its error's text."""
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query", "arguments": {"sql": sql}}}).encode()
         r = json.loads(reply(P, "POST", "/mcp", body, headers={"content-type": "application/json", "authorization": f"Bearer {t}"})[2])["result"]
-        return r["content"][0]["text"] if r["isError"] else json.loads(r["content"][0]["text"])["rows"]
+        return r["content"][0]["text"] if r["isError"] else mcp_dicts(json.loads(r["content"][0]["text"]))["rows"]
 
     lake = new_lake()
     try:
@@ -24271,7 +24291,7 @@ def find():
                                       headers={"content-type": "application/json"})["result"]
     tool = next((t for t in rpc("tools/list", {})["tools"] if t["name"] == "find"), {})
     reply = rpc("tools/call", {"name": "find", "arguments": {"text": "revenue", "kind": "column"}})
-    body = json.loads(reply["content"][0]["text"]) if not reply["isError"] else {}
+    body = mcp_dicts(json.loads(reply["content"][0]["text"])) if not reply["isError"] else {}
     mcp_names = [r["name"] for r in body.get("rows", [])]
     info["mcp"] = [tool.get("inputSchema", {}).get("required"), reply["isError"], mcp_names]
     checks["MCP: find is a tool, answering as the SQL does"] = "text" in tool.get("inputSchema", {}).get("required", []) and not reply["isError"] \
@@ -28516,7 +28536,7 @@ def doors():
                 if r["isError"]:
                     code = next((c for c in re.findall(r"\b([0-9][0-9A-Z]{4})\b", text) if c in ("23514", "42P01", "40001", "25P02", "25006", "0A000", "42501")), None)
                     return code or "refused: " + text[:160]
-                got = json.loads(text)
+                got = mcp_dicts(json.loads(text))
                 out.append(rows_of(got["rows"]) if isinstance(got, dict) and "rows" in got else None)
         finally:
             urllib.request.urlopen(urllib.request.Request(mcp, method="DELETE", headers={"mcp-session-id": sid}), timeout=60).read()  # (the session ends, its transaction with it)

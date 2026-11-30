@@ -731,9 +731,25 @@ pub fn agent_budget() -> usize {
     budget.and_then(|budget| budget()).unwrap_or(AGENT_BYTES)
 }
 
+/// Rows as an agent reads them (`agent`), cut to the session's budget, and `with`'s fields after them: what a statement
+/// printed (`notices`), a follow's `position`. MCP's tools answer so (`mcp.rs`).
+pub fn agent_answer(batches: &[RecordBatch], with: &[(&str, Value)]) -> Result<String> {
+    agent_cut(batches, agent_budget(), with)
+}
+
+/// `agent_answer` within `budget` bytes, the fields of `with` reserved for in full.
+pub fn agent_cut(batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<String> {
+    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+    Ok(String::from_utf8(agent_with(&schema, batches, budget, with)?)?)
+}
+
 /// An answer as `agent` writes it: its columns, its rows as arrays while the whole answer stays within `budget` bytes (the
 /// first row is always sent, even alone over it), its total, and `next` when rows were left out.
 fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<Vec<u8>> {
+    agent_with(schema, batches, budget, &[])
+}
+
+fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], budget: usize, with: &[(&str, Value)]) -> Result<Vec<u8>> {
     let sql_type = crate::registry::get().find::<Agent>().and_then(|a| a.sql_type);
     let columns: Vec<Value> = schema
         .fields()
@@ -746,8 +762,12 @@ fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<V
         .collect();
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
     let mut out = format!("{{\"columns\":{},\"rows\":[", serde_json::to_string(&columns)?).into_bytes();
+    let mut tail = String::new(); // (`with`'s fields, after `total` and `next`)
+    for (k, v) in with {
+        tail.push_str(&format!(",{}:{}", serde_json::to_string(k)?, serde_json::to_string(v)?));
+    }
     // (what is written after the rows is reserved for in full, `next` included: a cut answer is never over the budget)
-    let after = format!("],\"total\":{total},\"next\":{total}}}").len();
+    let after = format!("],\"total\":{total},\"next\":{total}{tail}}}").len();
     let mut used = out.len() + after;
     let mut sent = 0;
     'cut: for b in batches {
@@ -774,6 +794,7 @@ fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<V
     if sent < total {
         out.extend_from_slice(format!(",\"next\":{sent}").as_bytes());
     }
+    out.extend_from_slice(tail.as_bytes());
     out.push(b'}');
     Ok(out)
 }
