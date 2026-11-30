@@ -371,7 +371,7 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `GroupedData.sum(col)`, `avg(col)`, `mean(col)`, `min(col)`, `max(col)` | the aggregate of a column, named `sum(qty)` and so on |
 | `GroupedData.pivot(col)` | raises `NotImplementedError`: write a `CASE WHEN` |
 | `F.sum`, `F.avg`, `F.mean`, `F.min`, `F.max` | the aggregate of a column |
-| `F.count(col)`, `F.countDistinct(col)`, `F.count_distinct(col)` | the rows, or the distinct values |
+| `F.count(col)`, `F.countDistinct(col)`, `F.count_distinct(col)` | the rows, or the distinct values; with several columns, the distinct combinations of the rows where none of them is NULL |
 | `F.approx_count_distinct(col)` | the distinct values, estimated by the node. An `rsd` raises `NotImplementedError`: the node's estimate takes no error to aim at |
 | `F.first(col)`, `F.last(col)` | the first and last value, in the order of the rows; after a sort (`orderBy`) in that order. Nulls count (see the caution) |
 | `F.stddev(col)`, `F.variance(col)` | the sample standard deviation and variance |
@@ -466,6 +466,9 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.schema_of_json(json, options)` | the DDL of a literal JSON text, `STRUCT<a: BIGINT>` (integers BIGINT, decimals DOUBLE, text STRING, `ARRAY<…>`, a struct's fields sorted by name, as Spark's inference sorts them). The option `allowUnquotedFieldNames` is here. A null, an empty array or object, and an array of mixed types are refused: their inference isn't here |
 | `F.json_tuple(col, *fields)` | the text of each field as columns `c0`, `c1`, … (`select` takes them, and `.alias` names them): a string unquoted, a number or `true` as its text, NULL where the field is missing or null. An object or array is its compact text, as `from_json`'s is |
 | `F.try_add(a, b)`, `F.try_subtract(a, b)`, `F.try_multiply(a, b)`, `F.try_divide(a, b)` | Spark's arithmetic, NULL where it overflows (and where `b` is 0 for `try_divide`, a DOUBLE for numbers); a date and days, a date and an interval. `F.try_avg(col)` is the average, a DOUBLE of numbers and a DECIMAL with 4 more places of a DECIMAL, NULL where it overflows. An interval from `F.make_interval` works; a column of Spark SQL's interval literal (`spark.sql("SELECT INTERVAL 1 YEAR AS i")`) is refused, since Spark shows it as `INTERVAL '1' YEAR` and the node's interval as `1 years` |
+| `F.try_make_interval(years, months, weeks, days, hours, mins, secs)` | the interval of the parts, NULL where it overflows (the parts left out are 0) |
+| `F.make_timestamp(years, months, days, hours, mins, secs)`, `F.try_make_timestamp(…)`, `F.make_timestamp_ltz(…)`, `F.try_make_timestamp_ltz(…)` | a timestamp of date and time parts; `secs` takes a fraction to microseconds, and exactly 60 is the next minute. The `try_` ones are NULL where the parts make none (a month 13, a second 60.5); the others raise. Raises for a session zone other than UTC, and for a `timezone` other than the literal `'UTC'` (a column's zone isn't known here). |
+| `F.make_timestamp_ntz(…)`, `F.try_make_timestamp_ntz(…)` | as `make_timestamp` and `try_make_timestamp`, a timestamp without a zone: the same in any session zone |
 
 ```python
 o = spark.table("orders")
@@ -783,7 +786,8 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   `select` of `struct.*` (a struct's fields as columns), `explode` of a map (two columns),
   `decode` (the node's cast of bytes to text stops at a byte that isn't UTF-8), and a `select` of two columns of one name.
 - The epoch functions (`from_unixtime`, `unix_timestamp`, `unix_seconds`, `unix_millis`, `unix_micros`) raise while the
-  session time zone (`spark.conf.set("spark.sql.session.timeZone", …)`) is another zone than UTC: a timestamp here is UTC.
+  session time zone (`spark.conf.set("spark.sql.session.timeZone", …)`) is another zone than UTC: a timestamp here is UTC. So do
+  `make_timestamp`, `try_make_timestamp`, `make_timestamp_ltz` and `try_make_timestamp_ltz`.
 - `reverse` reverses the text of a column, an array included: its text, not its elements. Write `array_reverse` for an
   array. `string_agg` of binary gives text, where PySpark gives binary.
 - A node's errors carry PySpark's names, from `pondra.spark.errors`: `AnalysisException` (a name

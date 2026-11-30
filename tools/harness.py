@@ -25919,6 +25919,22 @@ def sparksql():
         and gj["json_tuple"] == [["1", "value1", "value2"], ["2", "value12", None], ["3", None, None]] and gj["json_tuple names"] == ["key", "c0", "c1"] \
         and gj["map"].startswith("error: ") and "MAP" in gj["map"] \
         and gj["nested as text"] == ['{"k":"a b","l":[1,2]}'] and gj["sorted"] == "STRUCT<a: STRUCT<c: DOUBLE, d: STRING>, b: BIGINT>"
+    # (Spark's try_make_interval (NULL on overflow), make_timestamp (the fraction kept) and try_make_timestamp (NULL where the parts make
+    # no timestamp: a month 13, a second 60.5), try_make_timestamp_ntz as try_make_timestamp, and count_distinct over two columns (a row
+    # with a NULL left out))
+    tm = spark.createDataFrame([(2014, 12, 28, 6, 30, 45.887), (2014, 13, 28, 6, 30, 1.0), (2014, 12, 28, 6, 30, 60.5)], "y int, m int, d int, h int, mi int, s double")
+    cd = spark.createDataFrame([(1, 1), (1, 2), (None, 3), (1, None)], "a int, b int")
+    got["new functions"] = tried(lambda: {
+        "interval": [list(r) for r in spark.range(1).select(F.try_make_interval(F.lit(2147483647))).collect()],
+        "timestamp": [str(r[0]) for r in tm.where("m = 12 AND s < 60").select(F.make_timestamp("y", "m", "d", "h", "mi", "s")).collect()],
+        "try": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp("y", "m", "d", "h", "mi", "s")).collect()],
+        "count_distinct": [list(r) for r in cd.select(F.count_distinct("a", "b")).collect()],
+        "ntz": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp_ntz("y", "m", "d", "h", "mi", "s")).collect()],
+    })
+    nw = got["new functions"]
+    checks["try_make_interval is NULL on overflow; make_timestamp keeps a fraction of a second, and try_make_timestamp (and its _ntz) is NULL where the parts make no timestamp (a month 13, a second 60.5); count_distinct of two columns counts the rows with no NULL"] = \
+        isinstance(nw, dict) and nw["interval"] == [[None]] and nw["timestamp"] == ["2014-12-28 06:30:45.887000"] \
+        and nw["try"] == ["2014-12-28 06:30:45.887000", None, None] and nw["ntz"] == nw["try"] and nw["count_distinct"] == [[2]]
     # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
     # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
     # none of the plain names)
