@@ -167,8 +167,9 @@ async def main():
             print(json.loads(closed.content[0].text))
             ticket = await session.call_tool("query", {"sql": "SELECT id, status, note FROM tickets"})
             print(json.loads(ticket.content[0].text)["rows"])
-            feed = await session.call_tool("changes", {"table": "tickets", "after": 0})
-            print([(row["status"], row["_change_type"]) for row in json.loads(feed.content[0].text)["rows"]])
+            feed = json.loads((await session.call_tool("changes", {"table": "tickets", "after": 0})).content[0].text)
+            at = {column["name"]: i for i, column in enumerate(feed["columns"])}  # (each row is an array, in the columns' order)
+            print([(row[at["status"]], row[at["_change_type"]]) for row in feed["rows"]])
 
 asyncio.run(main())
 ```
@@ -176,6 +177,6 @@ asyncio.run(main())
 ```text
 ['list_tables', 'query', 'write', 'changes', 'find', 'close_ticket']
 {'rows': 1}
-[{'id': 1, 'status': 'closed', 'note': 'closed by an agent'}]
+[[1, 'closed', 'closed by an agent']]
 [('open', 'upsert'), ('closed', 'upsert')]
 ```

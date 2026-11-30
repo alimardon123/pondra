@@ -192,7 +192,7 @@ What already keeps the file count down, on local disk and object storage alike:
 | Append tables | Once 8 files are small, they are merged, 8 → 1, up to 4 M rows / 64 MB. So a table has at most ~8 small files plus big ones. |
 | Keyed tables (upsert, merge, views) | An LSM: each round writes a file of the newest version per key. At 8 files, a compaction folds them into one. |
 | Replaced files, consumed log objects | Deleted after `--retain-secs`; objects no commit ever referenced are deleted after a day. |
-| The catalog | SlateDB compacts its own SSTs; the leader flushes its memtable at most every 5 s. |
+| The catalog | SlateDB compacts its own SSTs; the leader flushes its memtable every 5 s when something changed, and a second after the last flush once 32 commits wait (never more than once a second). |
 
 What makes reads skip data:
 

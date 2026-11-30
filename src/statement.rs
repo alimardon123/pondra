@@ -535,8 +535,9 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
         Some(other) => return Said { reply: Err(crate::codes::coded("22023", format!("catalog={other}: the catalog a request may ask for is postgres (Postgres's, as the Postgres port answers it)"))), heard: vec![], session: None },
     };
     let vars = crate::auth::lent_vars(&app.lake, crate::auth::Credential::of_headers(&headers).token()); // (Python code a run lent a connection to: the run's variables)
-    let (hand, mut handed) = tokio::sync::oneshot::channel(); // (the door's end of an answer in pieces: `query::Pieces`)
+    let (hand, handed) = tokio::sync::oneshot::channel(); // (the door's end of an answer in pieces: `query::Pieces`)
     let pieces = crate::query::Pieces::new(hand);
+    let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
     let statement = crate::query::PIECES.scope(pieces.clone(), sql_as(app, p, role, by, headers, body));
     // (the answer's memory is counted here until its body is sent: `query::collect`, `answer`)
     let go = crate::query::HELD.scope(Default::default(), scoped(named, vars.clone(), crate::ext::scope(files, crate::pg_catalog::speaking(postgres, Box::pin(statement)))));
@@ -554,11 +555,15 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
             // Its answer goes in pieces as its plan makes them (`query::send_rest`): the rest of the request, the
             // pieces and the statement's end, is polled on the queries' runtime while its client reads; the plan's
             // partition tasks stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
-            // What it said before its first piece is in the header; what it says later, its procedures' run log has.
-            // Its answer's End goes once the whole statement has ended (`Pieces::end`).
+            // What it said before its first piece is in the header; what it says later goes with its answer's End
+            // (`answer::Status::notices`), which goes once the whole statement has ended (`Pieces::end`).
+            let (heard, late) = (ear.take(), ear.clone());
             let rest = crate::panics::work(&node, true, go);
-            node.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await)).await });
-            return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard: ear.take(), session };
+            node.tasks.aside(crate::auth::caller(), async move {
+                let how = ended(rest.await);
+                pieces.end(how, late.take()).await
+            });
+            return Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session };
         }
     };
     let heard = ear.take();
@@ -567,7 +572,7 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
             // (handed over as the request ended: its rows still come in pieces, then its End, which waits aside for room in
             // the answer's two parts: its door reads none until this returns)
             let how = ended(Ok(out));
-            node.tasks.aside(crate::auth::caller(), async move { pieces.end(how).await });
+            node.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await }); // (all it said is in `heard`)
             Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session }
         }
         Err(_) => Said { reply: out, heard, session },
@@ -576,11 +581,11 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
 
 /// How a statement whose answer was handed over ended, for its answer's `End` (`query::Pieces::end`): well, or with its
 /// error, or a panic's words.
-pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> Result<(), String> {
+pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> anyhow::Result<()> {
     match out {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(format!("{e:#}")),
-        Err(panicked) => Err(panicked),
+        Ok(Err(e)) => Err(e), // (its code with it: a door that can say one does)
+        Err(panicked) => Err(anyhow::anyhow!(panicked)),
     }
 }
 
@@ -609,10 +614,14 @@ struct HttpWire<'a>(&'a SqlParams, &'a crate::store::Lake);
 impl Wire for HttpWire<'_> {
     type Own = Rendered;
     fn kept_as(&self) -> Option<Cow<'_, str>> {
-        // (the key starts with the format, JSON when none is given, then a typed first page's rows)
-        let format = self.0.format.as_deref().unwrap_or("json");
+        // (the key starts with the format, JSON when none is given, then a typed first page's rows; an agent answer's
+        // budget is its session's, so one cut to another budget is never this one)
+        let format = match self.0.format.as_deref().unwrap_or("json") {
+            "agent" => Cow::Owned(format!("agent:{}", crate::answer::agent_budget())),
+            format => Cow::Borrowed(format),
+        };
         Some(match self.0.rows {
-            None => Cow::Borrowed(format),
+            None => format,
             Some(n) => Cow::Owned(format!("{format}:{n}")),
         })
     }

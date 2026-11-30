@@ -11,6 +11,7 @@ doubles, columns are named as PySpark names them (`sum(amount)`, `count(1)`). Wh
 raises `NotImplementedError` with the way round it (usually `spark.sql`), never a different answer:
 RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
 """
+import collections.abc
 import inspect
 import itertools
 import math
@@ -73,7 +74,7 @@ def _spark_type(t):
     if m := re.fullmatch(r"decimal128\((\d+), (\d+)\)", name):
         return f"decimal({m.group(1)},{m.group(2)})"
     if m := re.fullmatch(r"timestamp\[\w+(, tz=.+)?\]", name):
-        return "timestamp" if m.group(1) else "timestamp_ntz"
+        return "timestamp"  # (with a zone or without: Pondra's one TIMESTAMP is Spark's, read in the session's zone)
     return name
 
 
@@ -119,7 +120,7 @@ class Column:
         self.sql, self._name, self._sort = sql, name, sort
 
     def __repr__(self):
-        return f"Column<'{self._name}'>"
+        return f"Column<'{_bind_text(self._name, None, label=True)}'>"
 
     def __bool__(self):
         raise ValueError("Cannot convert column into bool: please use '&' for 'and', '|' for 'or', '~' for 'not'")
@@ -246,6 +247,62 @@ class Column:
         return Column(f"{self.sql}[{_literal(key if not isinstance(key, int) else key + 1)}]", f"{self._name}[{key}]")
 
 
+# A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
+# that name means, whatever its case (PySpark's names don't mind case; the node's do, for a name it finds unquoted).
+_MO, _MC = "\x1e", "\x1f"
+_MARKED = re.compile(r'''("(?:[^"]|"")*")|('(?:[^']|'')*')|\x1e([A-Za-z_][A-Za-z0-9_]*)\x1f''')
+
+
+def _mark(name):
+    return f"{_MO}{name}{_MC}"
+
+
+def _marked(text):
+    return text is not None and _MO in text
+
+
+def _match(name, names):
+    """The column of `names` that `name` means: the one it is exactly, else the only one that differs in case; else None."""
+    if name in names:
+        return name
+    hits = [n for n in names if n.lower() == name.lower()]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _ident(name):
+    """A column's name as SQL: plain when the node reads it as it is (lower case, a plain word), else quoted."""
+    return name if _SIMPLE.match(name) and name == name.lower() else _quote(name)
+
+
+def _bind_text(text, names, label=False):
+    """`text` with its marked names resolved to the frame's `names` (`None`: no frame, the marks just go). A label takes
+    the column's name as it is; SQL takes the column as SQL names it. A string literal's text is data: its marks just go."""
+    if not _marked(text):
+        return text
+
+    def resolve(m):
+        if m.group(1) is not None:  # (a quoted name is as it is)
+            return m.group(1)
+        if m.group(2) is not None:  # (a string literal's text is data: its marks just go)
+            return m.group(2).replace(_MO, "").replace(_MC, "")
+        name = m.group(3)
+        found = _match(name, names) if names is not None else None
+        if found is None:
+            return name
+        return found if label else _ident(found)
+
+    return _MARKED.sub(resolve, text)
+
+
+def _bind_col(c, names):
+    out = Column(_bind_text(c.sql, names), _bind_text(c._name, names, label=True), _bind_text(c._sort, names))
+    out._named = c._named
+    ordered = getattr(c, "_ordered", None)
+    if ordered is not None:
+        out._ordered = lambda order: _bind_text(ordered(order), names)
+    return out
+
+
 def _col(name):
     if isinstance(name, Column):
         return name
@@ -253,6 +310,10 @@ def _col(name):
         return _lit(name)
     if name == "*":
         return Column("*", "*")
+    if _SIMPLE.match(name):  # (its case is the frame's: see _bind_text)
+        c = Column(_mark(name), _mark(name))
+        c._named = True
+        return c
     c = Column(_name_sql(name), _label(name))
     c._named = True
     return c
@@ -460,6 +521,8 @@ class SparkSession:
         """From pandas, Polars or Arrow data, or rows (tuples, dicts, `Row`s) with a schema: column
         names, `"a int, b string"`, or a `StructType`."""
         names, types = _schema(schema)
+        if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
+            data = list(data)
         if isinstance(data, (list, tuple)):
             rows = [r.asDict() if isinstance(r, Row) and r.__fields__ else r for r in data]
             if rows and not isinstance(rows[0], dict):
@@ -736,6 +799,11 @@ class _Reader:
     def table(self, name):
         return self.spark.table(name)
 
+    def text(self, paths, lineSep=None, pathGlobFilter=None, recursiveFileLookup=None, wholetext=False):
+        """Refused: the node reads a file's lines as CSV rows, and its CSV reader drops the empty lines (Spark keeps them as rows)."""
+        raise NotImplementedError("spark.read.text: the node's CSV reader drops a file's empty lines, which Spark's text reader keeps as rows; "
+                                  "read the file with spark.read.csv(path, schema) when it has none, or write read_csv in spark.sql")
+
     def _read(self, paths):
         if self.fmt in ("delta", "iceberg"):
             return self._table(paths)
@@ -895,7 +963,12 @@ class DataFrame:
             return self.select(*name)
         if isinstance(name, int):  # (df[1] is the column at that position)
             name = self.columns[name]
-        c = Column(f"{self._alias}.{_name_sql(name)}", name[1:-1] if _ticked(name) else name)
+        inner = name[1:-1] if _ticked(name) else name
+        found = _match(inner, self._names()) if _ticked(name) or _SIMPLE.match(name) else None  # (the frame's own case)
+        if found is not None:
+            c = Column(f"{self._alias}.{_ident(found)}", found)
+        else:
+            c = Column(f"{self._alias}.{_name_sql(name)}", inner)
         c._named = True
         return c
 
@@ -914,12 +987,14 @@ class DataFrame:
         return self[name]
 
     def _new(self, frame):
-        """The next DataFrame over `frame`; a name `alias()` gave it goes on with it."""
-        return DataFrame(self.spark, frame, alias=self._alias if self._named else None)
+        """The next DataFrame over `frame`; a name `alias()` gave it goes on with it, and the names of the DataFrames
+        this one came from (`people.deptId` after `people.filter(…)`) still mean their columns in a join."""
+        return DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage)
 
     def _step(self, select, where="", tail="", order=None):
         """The next step: over the join's FROM if one was just made (its aliases in scope). Otherwise
         the columns are this frame's own, so the alias in their names goes (`_strip`)."""
+        select, where, tail = _bind_text(select, None), _bind_text(where, None), _bind_text(tail, None)  # (a step takes bound columns)
         if self._join and not select.startswith(("*", "DISTINCT")):
             src, conds, _ = self._join
             w = " AND ".join([*conds, *([where] if where else [])])
@@ -927,6 +1002,20 @@ class DataFrame:
             return self._new(self._f._with(f"SELECT {select} FROM {src}" + (f" WHERE {w}" if w else "") + by + tail, self._f._ctes, order=order))
         select, where = _strip(select, self._alias), _strip(where, self._alias)
         return self._new(self._f._step(lambda r: f"SELECT {select} FROM {r}" + (f" WHERE {where}" if where else ""), order, tail))
+
+    def _names(self):
+        """The frame's column names, or none when the frame doesn't plan: its error comes when it runs, as it did before."""
+        try:
+            return self.columns
+        except Exception:
+            return []
+
+    def _bound(self, cs, names=None):
+        """`cs` with the names they mark resolved to this frame's columns (`names`: the columns to resolve against)."""
+        if not any(_marked(c.sql) or _marked(c._name) or _marked(c._sort) or getattr(c, "_ordered", None) is not None for c in cs):
+            return list(cs)
+        names = self._names() if names is None else names
+        return [_bind_col(c, names) for c in cs]
 
     def _sort_after(self, outs):
         """The sort a step keeps. `outs` are the step's columns (`*`: every column as it is). A sorted
@@ -975,7 +1064,8 @@ class DataFrame:
 
     # columns
     def select(self, *cols):
-        cs = _cols(cols)
+        cs = self._bound(_cols(cols))
+        _distinct(cs, self._names())
         return self._step(", ".join(_named(c) for c in cs), order=self._sort_after(cs))
 
     def selectExpr(self, *exprs):
@@ -987,7 +1077,7 @@ class DataFrame:
 
     def withColumns(self, cols):
         have = {c.lower(): c for c in self.columns}
-        made = [(have.get(n.lower(), n), _as_val(c)) for n, c in cols.items()]  # (the column's name, its value)
+        made = [(have.get(n.lower(), n), v) for n, v in zip(cols, self._bound([_as_val(c) for c in cols.values()]))]  # (the column's name, its value)
         replace = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() in have]
         new = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() not in have]
         outs = [Column("*", "*"), *(Column(v.sql, n) for n, v in made)]
@@ -1005,7 +1095,15 @@ class DataFrame:
 
     def drop(self, *cols):
         have = {c.lower(): c for c in self.columns}
-        gone = [have[c.lower()] for c in (x._name if isinstance(x, Column) else x for x in cols) if c.lower() in have]  # (PySpark: unknown names are no error)
+        names = []
+        for x in cols:
+            if isinstance(x, Column):
+                x = self._bound([x])[0]
+                self._ambiguous(x)
+                names.append(x._name)
+            else:
+                names.append(x)
+        gone = [have[c.lower()] for c in names if c.lower() in have]  # (PySpark: unknown names are no error)
         gone += [c for c in self.columns if c not in gone and any(_is_copy(c, g) for g in gone)]  # (a join's second `name` is `name:1` here: drop takes both)
         if not gone:
             return self
@@ -1013,9 +1111,20 @@ class DataFrame:
             return self._new(self._f._step(lambda r: f"SELECT FROM {r}"))
         return self._new(self._f.drop(*gone))
 
+    def _ambiguous(self, c):
+        """A column of a join's two copies of one name (`name` and `name:1`): PySpark refuses a bare reference to it,
+        and takes a reference by its DataFrame; the node has no such reference here."""
+        if not (c._name in self.columns and any(_is_copy(n, c._name) for n in self.columns)):
+            return
+        if re.fullmatch(r'"?' + re.escape(c._name) + r'"?', c.sql, re.IGNORECASE):
+            raise errors.AnalysisException(f"[AMBIGUOUS_REFERENCE] Reference `{c._name}` is ambiguous: it is the name of two columns here", "42702")
+        raise NotImplementedError(f"drop({c._name}) by the DataFrame of one of a join's two `{c._name}` columns: pondra.spark can't tell them apart "
+                                  "here; select the columns you keep, or drop the name (both go)")
+
     # rows
     def filter(self, condition):
         c = condition if isinstance(condition, Column) else Column(f"({condition})", condition)
+        c = self._bound([c])[0]
         if self._join:
             src, conds, sel = self._join
             conds = [*conds, c.sql]
@@ -1029,7 +1138,7 @@ class DataFrame:
         return _col(self.columns[n - 1]) if n > 0 else _col(self.columns[-n - 1]).desc()
 
     def orderBy(self, *cols, ascending=True):
-        cs = _cols([self._ordinal(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in cols])
+        cs = self._bound(_cols([self._ordinal(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in cols]))
         asc = ascending if isinstance(ascending, (list, tuple)) else [ascending] * len(cs)
         order = [(c._sort or (c.asc() if a else c.desc())._sort, c._name) for c, a in zip(cs, asc)]
         have = {c.lower() for c in self.columns}
@@ -1050,7 +1159,7 @@ class DataFrame:
     def dropDuplicates(self, subset=None):
         if not subset:
             return self.distinct()
-        return self._step(f"DISTINCT ON ({', '.join(_name_sql(c) for c in subset)}) *")
+        return self._step(f"DISTINCT ON ({', '.join(_key_sql(c, self._names()) for c in subset)}) *")
 
     drop_duplicates = dropDuplicates
 
@@ -1108,9 +1217,10 @@ class DataFrame:
         ctes, kw = self._f._joined(other._f)
         lr, rr = self._f._as_rel(ctes), other._f._as_rel(ctes)
         l, r = self._alias, other._alias
+        both = self._names() + other._names()  # (the names a join's condition may use, from either side)
         kind = {"inner": "JOIN", "left": "LEFT JOIN", "right": "RIGHT JOIN", "full": "FULL JOIN", "cross": "CROSS JOIN", "leftsemi": "LEFT SEMI JOIN", "leftanti": "LEFT ANTI JOIN"}[how]
         if on is None or isinstance(on, Column) or (isinstance(on, list) and on and isinstance(on[0], Column)):
-            cond = " AND ".join(c.sql for c in _cols([on])) if on is not None else "TRUE"
+            cond = " AND ".join(c.sql for c in self._bound(_cols([on]), both)) if on is not None else "TRUE"
             # (a column of a DataFrame joined in earlier is the column of the side that holds it now)
             for names, to in ((self._lineage, l), (other._lineage, r)):
                 for n in names - {to}:
@@ -1119,12 +1229,13 @@ class DataFrame:
             sel = f"{l}.*" if how in ("leftsemi", "leftanti") else f"{l}.*, {r}.*"
         else:
             keys = [on] if isinstance(on, str) else list(on)
-            src = f"{lr} AS {l} {kind} {rr} AS {r} ON " + " AND ".join(f"{l}.{_name_sql(k)} = {r}.{_name_sql(k)}" for k in keys)
+            src = f"{lr} AS {l} {kind} {rr} AS {r} ON " + " AND ".join(f"{l}.{_key_sql(k, self._names())} = {r}.{_key_sql(k, other._names())}" for k in keys)
             if how in ("leftsemi", "leftanti"):
                 sel = f"{l}.*"
             else:
                 side = {"right": r, "full": None}.get(how, l)
-                key_cols = [f"{side}.{_name_sql(k)}" if side else f"coalesce({l}.{_name_sql(k)}, {r}.{_name_sql(k)}) AS {_quote(k)}" for k in keys]
+                key_cols = [f"{side}.{_key_sql(k, self._names() if side == l else other._names())}" if side
+                            else f"coalesce({l}.{_key_sql(k, self._names())}, {r}.{_key_sql(k, other._names())}) AS {_quote(k)}" for k in keys]
                 low = {k.lower() for k in keys}
                 rest = [f"{l}.{_quote(c)}" for c in self.columns if c.lower() not in low] + [f"{r}.{_quote(c)}" for c in other.columns if c.lower() not in low]
                 sel = ", ".join(key_cols + rest)
@@ -1139,7 +1250,7 @@ class DataFrame:
 
     # aggregations
     def groupBy(self, *cols):
-        return GroupedData(self, _cols(cols))
+        return GroupedData(self, self._bound(_cols(cols)))
 
     groupby = groupBy
 
@@ -1256,12 +1367,36 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
+def _distinct(cs, columns):
+    """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
+    for `*`). Whether two names are the same is found in the text; a `t.*` whose names aren't known isn't checked."""
+    out = []
+    for c in cs:
+        if c.sql == "*":
+            out += columns
+        elif c.sql.endswith(".*"):
+            return
+        else:
+            out.append(c._name)
+    dup = sorted({n for n in out if out.count(n) > 1})
+    if dup:
+        raise NotImplementedError(f"two columns named {', '.join(dup)}: the node keeps one column of each name, and PySpark keeps both; "
+                                  "alias one of them so the names differ")
+
+
+def _key_sql(name, names):
+    """A join or drop key given as a name, as SQL: the frame's column it means (whatever its case)."""
+    found = _match(name, names) if _SIMPLE.match(name) else None
+    return _ident(found) if found is not None else _name_sql(name)
+
+
 class _Na:
     def __init__(self, df):
         self.df = df
 
     def fill(self, value, subset=None):
         cols = [subset] if isinstance(subset, str) else [c for c in (subset or self.df.columns)]
+        cols = [_match(c, self.df._names()) or c for c in cols]  # (a name is the frame's column, whatever its case)
         if isinstance(value, dict):
             fills = value
         else:
@@ -1280,6 +1415,7 @@ class _Na:
     def drop(self, how="any", thresh=None, subset=None):
         import pyarrow.types as t
         cols = [subset] if isinstance(subset, str) else subset or self.df.columns
+        cols = [_match(c, self.df._names()) or c for c in cols]  # (a name is the frame's column, whatever its case)
         kinds = {f.name: f.type for f in self.df._f.schema}
         # (a NaN in a float column is a missing value too, as PySpark counts it)
         nn = [f"{_quote(c)} IS NOT NULL AND NOT isnan({_quote(c)})" if c in kinds and t.is_floating(kinds[c]) else f"{_quote(c)} IS NOT NULL"
@@ -1298,7 +1434,8 @@ class GroupedData:
         if len(exprs) == 1 and isinstance(exprs[0], dict):  # ({"amount": "sum"})
             from . import functions as F
             exprs = [getattr(F, {"mean": "avg"}.get(fn, fn))(c) for c, fn in exprs[0].items()]
-        cols = [*self.keys, *_cols(exprs)]
+        cols = [*self.keys, *self.df._bound(_cols(exprs))]
+        _distinct(cols, self.df._names())
         order = None if self.df._join else self.df._f._kept()  # (after a sort, first and last are in its order)
         if order:
             by = ", ".join(sql for sql, _ in order)
@@ -1460,7 +1597,7 @@ class DeltaTable:
 
 
 def _as_sql(v):
-    return _strip(v.sql) if isinstance(v, Column) else str(v)
+    return _strip(_bind_text(v.sql, None)) if isinstance(v, Column) else str(v)
 
 
 class _MergeBuilder:

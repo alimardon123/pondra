@@ -18,7 +18,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const ROWS: usize = 1000; // at most this many rows per answer: an agent reads them all
+const ROWS: usize = 1000; // about this many rows in a `changes` answer (a query's is cut by bytes: `answer::agent_answer`)
 
 pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::auth::Principal>, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(req) = serde_json::from_slice::<Value>(&body) else {
@@ -130,9 +130,11 @@ fn tools() -> Value {
              or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner \
              wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row."},
         {"name": "query", "annotations": {"readOnlyHint": true}, "inputSchema": args(sql.clone(), &["sql"]),
-         "description": format!("Run one SQL query and get its rows as JSON (the first {ROWS}, and the total). \
+         "description": format!("Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' \
+             order, `total`, and `next`, the first row left out, when the answer was cut at agent_answer_bytes ({} bytes; SET \
+             agent_answer_bytes in a session for more): ask with LIMIT/OFFSET or an aggregate for the rest. \
              `WHERE key = …` on an upsert table is a fast point lookup. Vector search: ORDER BY cosine_distance(embedding, [0.1, …]) LIMIT k. \
-             In a session (see write) it reads the transaction's snapshot and its own writes, and the session's variables.")},
+             In a session (see write) it reads the transaction's snapshot and its own writes, and the session's variables.", crate::answer::AGENT_BYTES)},
         {"name": "write", "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true},
          "inputSchema": args(json!({"sql": {"type": "string"}, "job": {"type": "string", "description": "an id for this write: retried with the same id, it is applied once"}}), &["sql"]),
          "description": "Runs any script: one statement or several, a SELECT or a CALL among them, and BEGIN … COMMIT or ROLLBACK (see below). \
@@ -145,7 +147,7 @@ fn tools() -> Value {
          "inputSchema": args(json!({"table": {"type": "string"}, "after": {"type": "integer", "description": "a position from an earlier call; 0 for as far back as kept; none for from now"}}), &["table"]),
          "description": format!("What was committed to a table after a position — every insert, update and delete, each row with its \
              `_change_type` (insert, update_preimage, update_postimage, delete; upsert on a keyed table), `_row_id` and `_version` — \
-             about {ROWS} rows at a time, and the position to ask from next.")},
+             about {ROWS} rows at a time, written as query's answer is (columns once, rows as arrays), and `position`, to ask from next.")},
     ])
 }
 
@@ -273,56 +275,38 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::routines::with_notices(crate::auth::reading(crate::statement::run(app, req, how, who, &McpWire))).await; // (nothing it runs moves a sequence: a view's nextval neither)
-    let text = match out? {
-        crate::statement::Answer::Own(text) => text,
-        crate::statement::Answer::Done(v) => v.to_string(),
-        crate::statement::Answer::Rows(batches) => rows_json(&batches)?,
+    let with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
+    match out? {
+        crate::statement::Answer::Own(batches) | crate::statement::Answer::Rows(batches) => crate::answer::agent_answer(&batches, &with),
+        crate::statement::Answer::Done(v) => Ok(done(v, with).to_string()),
         _ => anyhow::bail!("an answer no tool asks for"), // (MCP keeps no answer and streams none)
-    };
-    if heard.is_empty() {
-        return Ok(text);
     }
-    // (what it said, a cut answer's WARNING among them, `answer::cut_said`: put in as written, never parsed back, as `Rows` says)
-    let said = serde_json::to_string(&heard.iter().map(ToString::to_string).collect::<Vec<_>>())?;
-    Ok(match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
-        Some(inside) if inside.trim().is_empty() => format!("{{\"notices\":{said}}}"),
-        Some(inside) => format!("{{{inside},\"notices\":{said}}}"),
-        None => text,
-    })
 }
 
-/// MCP's wire: a query's rows as JSON, kept nowhere (`kept_as` None: no results cache for a tool's answer).
+/// What a statement printed, as a field of its answer (`notices`): none when it printed nothing.
+fn said(heard: &[crate::answer::Notice]) -> Vec<(&'static str, Value)> {
+    match heard.is_empty() {
+        true => vec![],
+        false => vec![("notices", json!(heard.iter().map(ToString::to_string).collect::<Vec<_>>()))],
+    }
+}
+
+/// A statement's outcome (`{"rows": 3}`) with `with`'s fields in it.
+fn done(mut v: Value, with: Vec<(&str, Value)>) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        o.extend(with.into_iter().map(|(k, x)| (k.to_string(), x)));
+    }
+    v
+}
+
+/// MCP's wire: a query's rows, written as an agent reads them once what it printed is known (`query`), and kept nowhere
+/// (`kept_as` None: no results cache for a tool's answer).
 struct McpWire;
 
 impl crate::statement::Wire for McpWire {
-    type Own = String;
+    type Own = Vec<RecordBatch>;
     fn kept_as(&self) -> Option<std::borrow::Cow<'_, str>> { None }
-    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, String)> { Ok((None, rows_json(&rows)?)) }
-}
-
-/// A query's answer as a tool's JSON: its first rows, and the total.
-fn rows_json(batches: &[RecordBatch]) -> Result<String> { Rows { total_rows: Some(total(batches)), ..Rows::of(batches, ROWS)? }.text() }
-
-/// A tool's answer that carries rows: the rows as every door writes them (`answer::json_first`, put in as written:
-/// parsed back, a DECIMAL would keep only what a double holds), and what goes with them.
-#[derive(serde::Serialize)]
-struct Rows {
-    rows: Box<serde_json::value::RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    total_rows: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    position: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    notices: Vec<String>,
-}
-
-impl Rows {
-    /// The first `n` rows, and nothing with them yet.
-    fn of(batches: &[RecordBatch], n: usize) -> Result<Rows> {
-        Ok(Rows { rows: crate::answer::json_first(batches, n, true)?, total_rows: None, position: None, notices: vec![] })
-    }
-
-    fn text(&self) -> Result<String> { Ok(serde_json::to_string(self)?) }
+    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, Vec<RecordBatch>)> { Ok((None, rows)) }
 }
 
 /// The write tool's SQL, run as POST /sql runs it (`run`): one statement or several, a
@@ -359,21 +343,13 @@ async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
 fn answer(whole: Result<crate::answer::Whole>, heard: Vec<crate::answer::Notice>) -> Result<String> {
-    let heard: Vec<String> = heard.iter().map(ToString::to_string).collect();
     match whole.map(|w| (w.status.said, w.rows)) {
-        Ok((None, batches)) => Rows { notices: heard, ..Rows::of(&batches, ROWS)? }.text(),
-        Ok((Some(mut v), _)) => {
-            if !heard.is_empty() {
-                v["notices"] = json!(heard);
-            }
-            Ok(v.to_string())
-        }
-        Err(e) if !heard.is_empty() => Err(e.context(format!("it printed:\n{}", heard.join("\n")))),
+        Ok((None, batches)) => crate::answer::agent_answer(&batches, &said(&heard)),
+        Ok((Some(v), _)) => Ok(done(v, said(&heard)).to_string()),
+        Err(e) if !heard.is_empty() => Err(e.context(format!("it printed:\n{}", heard.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")))),
         Err(e) => Err(e),
     }
 }
-
-fn total(batches: &[RecordBatch]) -> usize { batches.iter().map(RecordBatch::num_rows).sum() }
 
 /// Rows committed after `after`, in steps of doubling size until about `ROWS` are in hand.
 async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Option<u64>) -> Result<String> {
@@ -393,5 +369,5 @@ async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Op
         got.extend(crate::change::feed(&lake, &name, at, Some(upto)).await?);
         (at, step) = (upto, step * 2);
     }
-    Rows { position: Some(at), ..Rows::of(&got, usize::MAX)? }.text() // (all of them: `position` is past every one)
+    crate::answer::agent_cut(&got, usize::MAX, &[("position", json!(at))]) // (all of them, no budget: `position` is past every one)
 }
