@@ -142,7 +142,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str) -> Result<Val
     let (at, now) = (lake.visible(), crate::log::now_ms());
     let kept = old.as_ref().is_some_and(|m| keeps(name, m, false));
     let (mut puts, shares, aside) = match &old {
-        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); entry.publish = vec![]; entry }, kept).await?,
+        // (a keyed table published since it began to keep its past let versions go unkept (`tier::keeps_past`): set aside
+        // unpublished, its past isn't whole, so AT before the replace refuses it)
+        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry }, kept).await?,
         None => (vec![], vec![], None),
     };
     let stamp = |m: &mut TableMeta| {

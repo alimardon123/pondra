@@ -368,7 +368,10 @@ fn upsert(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.merge.is_empt
 
 /// I2 (step 5), while `PONDRA_KEYED_PAST` measures it: an upsert table nobody else reads keeps its past from `past_from`
 /// on. Its folds and merges keep one row per key in its files, as always, and the versions they let go in its history
-/// (`TableMeta::versions`), each with its `_ord`, until their next version is older than its retention.
+/// (`TableMeta::versions`), each with its `_ord`, until their next version is older than its retention. Published (a
+/// share publishes it), it keeps none and is read only as it is: a table's publish only grows, and the two that take it
+/// away say where their past is whole again (a clone's from the clone, `ddl::clone`; a replaced one's, set aside, from
+/// nowhere, `replace.rs`).
 pub(crate) fn keeps_past(meta: &TableMeta) -> bool { upsert(meta) && meta.publish.is_empty() && meta.past_from.is_some() }
 
 /// How long a table keeps its past (ms): its retention, or the lake's.
