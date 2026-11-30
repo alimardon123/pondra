@@ -1087,15 +1087,16 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
     let (n, in_store) = (job.exchanges.len(), slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
     let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Vec<Spill>) = (HashMap::new(), vec![]);
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
+    let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (a join's build keys, for its probe step in a later run of steps)
     for steps in segments(&job.joins, n) {
         for step in steps.clone() {
-            adapts.insert(step, adapted(lake, job, step, &sizes, in_store, &HashMap::new())); // (join filters at once: 11.8b)
+            adapts.insert(step, adapted(lake, job, step, &sizes, in_store, &keyed));
         }
         // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
         let cells: Vec<(usize, usize)> = steps.clone().flat_map(|step| (0..nodes.len()).map(move |i| (step, i))).collect();
         let shuffles: Vec<Slice> = cells.iter().map(|&(step, i)| part(nodes, slices, i, step, &hosts, &adapts[&step], false)).collect();
         let runs = cells.iter().zip(&shuffles).map(|(&(_, i), s)| once(lake, nodes, mine, i, &hosts, s, scope));
-        let mut outs = futures::future::join_all(runs).await;
+        let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, &steps, runs).await;
         if outs.iter().any(Result::is_err) {
             // A member gone (step 11.5b): a live one stands in for it, as in the stepped run, and what failed runs again,
             // here one step after another (each step's takes then find the step below them put, not its first try's
@@ -1132,6 +1133,13 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
                 }
             }
         }
+        // (a join's build keys for its probe step in a later run of steps: given with that step, as the stepped run gives them)
+        for f in job.filters.iter().filter(|f| steps.contains(&f.build) && f.probe >= steps.end) {
+            let keys: Option<Vec<&str>> = cells.iter().zip(&outs).filter(|((step, _), _)| *step == f.build).map(|(_, o)| o.as_ref().ok().map(|(reply, _)| answered(reply).2)).collect();
+            if let Some(merged) = keys.map(|keys| merged_keys(job, f, keys.into_iter())).transpose()?.flatten() {
+                keyed.insert(f.probe, merged);
+            }
+        }
         for (&(step, _), out) in cells.iter().zip(outs) {
             let (reply, parts) = out?;
             let (shape, sent, _) = answered(&reply);
@@ -1147,6 +1155,41 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
         }
     }
     Ok(last)
+}
+
+/// A run of steps' cells (`cells`, each a step and a member), all at once (`runs`), answered in cell order. As the last
+/// member's part of a join's build step answers, the members' keys merged are told to every member running the join's
+/// probe step in the same run (`tell`, step 11.8b): its scans prune what they have not read yet by them, and its rows not
+/// yet sent are dropped. No step waits for them; a build step that failed tells nothing.
+async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &std::ops::Range<usize>, runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
+    use futures::StreamExt;
+    let mut outs: Vec<Option<Result<(String, Vec<Spill>)>>> = (0..cells.len()).map(|_| None).collect();
+    let mut running: futures::stream::FuturesUnordered<_> = runs.enumerate().map(|(at, run)| async move { (at, run.await) }).collect();
+    let mut telling = futures::stream::FuturesUnordered::new();
+    let mut open: Vec<&crate::join_filters::Join> = job.filters.iter().filter(|f| steps.contains(&f.build) && steps.contains(&f.probe)).collect();
+    loop {
+        tokio::select! {
+            Some((at, out)) = running.next() => {
+                outs[at] = Some(out);
+                open.retain(|f| {
+                    let mut built = cells.iter().zip(&outs).filter(|((step, _), _)| *step == f.build).map(|(_, o)| o.as_ref().map(|o| o.as_ref().ok().map(|(reply, _)| answered(reply).2)));
+                    if built.clone().any(|o| o.is_none()) {
+                        return true; // (a member's part still running)
+                    }
+                    let Some(keys) = built.by_ref().map(Option::flatten).collect::<Option<Vec<&str>>>() else { return false }; // (one failed)
+                    if let Ok(Some(merged)) = merged_keys(job, f, keys.into_iter()) {
+                        crate::metrics::add(&lake.node.metrics.join_filters, 1);
+                        let probe = f.probe;
+                        telling.push(async move { tell(lake, job, here, hosts, probe, &merged).await });
+                    }
+                    false
+                });
+            }
+            Some(()) = telling.next() => {}
+            else => break,
+        }
+    }
+    outs.into_iter().map(|o| o.expect("every cell answered")).collect()
 }
 
 /// A streamed job's steps `0..=n`, cut at its adapt points (`at_once`): each join's step (past step 0, which has no
@@ -1290,7 +1333,10 @@ fn opening(lake: &Lake, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
 impl Drop for Job {
     /// What the job spilled goes with it (the coordinator clears its own as soon as the last step
     /// is in; the others' go when their job is forgotten, a minute later).
-    fn drop(&mut self) { crate::spill::clear(&self.id, &self.node) }
+    fn drop(&mut self) {
+        crate::spill::clear(&self.id, &self.node);
+        self.probes.values().for_each(|f| f.mark_complete()); // (none waits on one past its job: `join_filters`)
+    }
 }
 
 /// Forget one shuffle here and delete what it spilled (`GET /cluster/shuffle?drop=true`: the
@@ -1820,20 +1866,60 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 }
 
 /// `top`, a step's plan, with its join's filter across nodes offered to its scans where it is a join's probe side
-/// (`join_filters`, step 11.8): the merged build keys it was given, or, where it runs before them (all steps at once,
-/// or a probe side's step below its build side's), every row passing. Either way the filter is complete here, so
-/// nothing waits on it.
+/// (`join_filters`, step 11.8): the merged build keys it was given. One after another, a step that runs before them (a
+/// probe side's step below its build side's) lets every row pass, its filter complete. At once (11.8b), the keys may
+/// come while it runs (`told`): what its scans have not read yet is pruned by them, and its rows not yet sent dropped.
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let Some(filter) = job.probes.get(&sh.step) else { return Ok(top) };
-    if let (Some((_, sent)), Partitioning::Hash(probe, _)) = (sh.filters.iter().find(|(k, _)| *k == sh.step), job.exchanges[sh.step].plan.output_partitioning()) {
-        let (schema, options) = (top.schema(), job.ctx.state().config_options().clone());
+    match sh.filters.iter().find(|(k, _)| *k == sh.step) {
+        Some((_, sent)) => give(job, sh.step, Some(sent))?,
+        None if !sh.streamed => filter.mark_complete(),
+        None => {}
+    }
+    crate::join_filters::offered(top, filter.clone(), job.ctx.state().config_options())
+}
+
+/// Probe step `step`'s filter made the merged build keys `keys`, and complete (None: every row passes).
+fn give(job: &Job, step: usize, keys: Option<&crate::join_filters::Sent>) -> Result<()> {
+    let Some(filter) = job.probes.get(&step) else { return Ok(()) };
+    if let (Some(sent), Partitioning::Hash(probe, _)) = (keys, job.exchanges[step].plan.output_partitioning()) {
+        let (schema, options) = (job.exchanges[step].plan.schema(), job.ctx.state().config_options().clone());
         let types = probe.iter().map(|e| e.data_type(&schema)).collect::<datafusion::error::Result<Vec<_>>>()?;
         if let Some(mut keys) = crate::join_filters::Keys::from_sent(sent, &types, options.optimizer.hash_join_inlist_pushdown_max_size)? {
             filter.update(keys.filter(probe, &schema, options.optimizer.hash_join_inlist_pushdown_max_distinct_values)?)?;
         }
     }
     filter.mark_complete();
-    crate::join_filters::offered(top, filter.clone(), job.ctx.state().config_options())
+    Ok(())
+}
+
+/// `POST /cluster/shuffle/filter`: a join's build keys, merged over every member (`keys`), for probe step `step` of shuffle
+/// `id`, whose steps run at once (step 11.8b): given to this node's jobs of it, its own and any it stands in for (`give`).
+/// A job not open here yet gets none: its probe step then lets every row pass, as one that ran before them.
+pub fn told(lake: &Lake, id: &str, step: usize, keys: Option<&crate::join_filters::Sent>) -> Result<()> {
+    let jobs: Vec<Arc<Job>> = held(lake, |held| held.jobs.iter().filter(|(key, _)| shuffle_of(key) == id).map(|(_, j)| j.clone()).collect())?;
+    jobs.iter().try_for_each(|job| give(job, step, keys))
+}
+
+/// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`), each host once: the
+/// coordinator's own job here directly. A member that can't be told runs its step unfiltered, which is still right.
+async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: &crate::join_filters::Sent) {
+    let id = shuffle_of(&job.id).to_string();
+    let mut to: Vec<&String> = hosts.iter().collect();
+    (to.sort(), to.dedup());
+    let calls = to.into_iter().map(|host| {
+        let id = id.clone();
+        async move {
+            let out = match host == here {
+                true => told(lake, &id, step, Some(keys)),
+                false => ask::<_, ()>(&lake.node, host, &format!("shuffle/filter?id={id}&step={step}"), keys).await,
+            };
+            if let Err(e) = out {
+                eprintln!("shuffle: {host} was not told step {step}'s join filter: {e:#}");
+            }
+        }
+    });
+    futures::future::join_all(calls).await;
 }
 
 /// What `step` runs once its job is open here: the subqueries its exchanges allow, then its stage.
@@ -1875,8 +1961,8 @@ async fn exchange_step(job: &Arc<Job>, sh: &Shuffle) -> Result<(String, Vec<Spil
     let made = match x.plan.output_partitioning().clone() {
         _ if x.whole => vec![drain(&top, stage_ctx(&job.ctx), &job.id, &format!("{tag}-all"), &job.node).await?; sh.nodes.len()], // (every node, every partition)
         Partitioning::Hash(exprs, parts) => {
-            // (a join's build side, one after another: what it hashes is summed up for its probe side's filter, step 11.8)
-            let summed = (!sh.streamed && job.filters.iter().any(|f| f.build == sh.step)).then(|| {
+            // (a join's build side: what it hashes is summed up for its probe side's filter, step 11.8)
+            let summed = job.filters.iter().any(|f| f.build == sh.step).then(|| {
                 let types = exprs.iter().map(|e| e.data_type(&top.schema())).collect::<datafusion::error::Result<Vec<_>>>();
                 types.map(|t| (t, job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size))
             }).transpose()?;
