@@ -215,9 +215,9 @@ def array_insert(arr, pos, value):
 
 
 def regexp_extract_all(str, regexp, idx=1):  # noqa: A002 (PySpark's names)
-    """Refused: the node's regexp_match gives the first match's groups only, and it has no all-matches function."""
-    raise NotImplementedError("regexp_extract_all(str, regexp, idx): the node has no all-matches regex function (regexp_match "
-                              "gives the first match only); write the matches in spark.sql or with a UDF")
+    """Group `idx` of each match of `regexp` (a column's name, or a Column such as `F.lit(r"(\\d+)")`) in the text, as an
+    array; a group that took no part is an empty text there, as Spark's. Group 0 is the whole match. `spark_regexp_extract_all` on the node."""
+    return _f("regexp_extract_all", str, regexp, idx, sql="spark_regexp_extract_all", lits=(2,))
 
 
 def to_unix_timestamp(timestamp, format=None):  # noqa: A002 (PySpark's names)
@@ -881,10 +881,24 @@ def randn(seed=None):
     return Column("randn()", "randn()")
 
 
+def _hashed(name, sql, cols):
+    """A hash of the columns: `'*'` is every column of the frame, as the frame names them when the column is bound."""
+    from . import _EVERY
+    cs = [Column(_EVERY, _EVERY) if isinstance(c, str) and c == "*" else _col(c) for c in cols]
+    if not cs:
+        raise NotImplementedError(f"{name}(): Spark's {name} takes at least one column")
+    return Column(f"{sql}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
 def xxhash64(*cols):
-    if any(isinstance(c, str) and c == "*" for c in cols):
-        raise NotImplementedError("xxhash64('*'): the node can't hash every column at once; name them, as xxhash64(c1, c2)")
-    return _f("xxhash64", *cols)
+    """Spark's xxHash64 of the columns (seed 42), a BIGINT; `'*'` is every column of the frame."""
+    return _hashed("xxhash64", "xxhash64", cols)
+
+
+def hash(*cols):  # noqa: A001 (PySpark's name)
+    """Spark's Murmur3 hash of the columns (seed 42), an INT, as Spark's `hash` gives it: a NULL is passed over, so a row of
+    NULLs is 42. `'*'` is every column of the frame. `spark_hash` on the node."""
+    return _hashed("hash", "spark_hash", cols)
 
 
 def percentile_approx(col, percentage, accuracy=10000):
@@ -1156,7 +1170,8 @@ def _json_value(kind, parent, key):
     raw = f"json_get_json({parent}, {key})"
     if kind == "string":  # (a string is its text unquoted; a number, true or false is its raw text, an object or an array its
         # text without the spaces outside its strings, as Spark's reader writes it back)
-        return (f"(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = {_lit('\"').sql} "
+        quote = _lit('"').sql  # (Python before 3.12 takes no backslash in an f-string's braces)
+        return (f"(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = {quote} "
                 f"THEN json_get_str({parent}, {key}) WHEN left({raw}, 1) IN ('{{', '[') "
                 f"THEN regexp_replace({raw}, {_lit(_JSON_SPACES).sql}, '${{1}}', 'g') ELSE {raw} END)")
     if isinstance(kind, tuple) and kind[0] == "struct":

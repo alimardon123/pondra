@@ -435,6 +435,8 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.concat(*cols)`, `F.concat_ws(sep, *cols)` | joins text, or arrays; a null in any part of `concat` (an array too) gives null. The second puts `sep` between the parts |
 | `F.regexp_replace(col, pattern, repl)` | replaces every match of a regular expression |
 | `F.regexp_extract(col, pattern, group)` | the text of a group of the first match; group 0 is the whole match, and an empty text when there is no match or the group took no part |
+| `F.regexp_extract_all(col, pattern, group)` | the text of a group (1 without one) of each match, as an array; an empty text for a group that took no part, and group 0 is the whole match. `pattern` is a column's name, or `F.lit` of the pattern |
+| `F.hash(*cols)`, `F.xxhash64(*cols)` | Spark's Murmur3 hash of the columns as an INT, and its xxHash64 as a BIGINT, both with seed 42: the same numbers as Spark's, so a key hashes here as it does there. A NULL is passed over. `'*'` is every column of the frame. A whole-number literal is a BIGINT here, where Spark's is an INT when it fits, so `hash(1)` and `F.hash(F.lit(1))` hash a BIGINT: write `CAST(1 AS INT)` for Spark's number |
 | `F.split(col, sep)` | the text cut at each `sep`, as a list (see the caution) |
 | `F.e()`, `F.log1p(col)`, `F.sign(col)`, `F.positive(col)`, `F.ceiling(col)` | Euler's number; the natural log of 1 + x, NULL at -1 and below; the sign as a double; the value; the whole number at or above (`ceiling(col, scale)` is `ceil` at a scale) |
 | `F.lcase(col)`, `F.ucase(col)`, `F.startswith(col, text)`, `F.endswith(col, text)`, `F.contains(col, text)` | as `lower`, `upper`, and whether the text is at the start, at the end or anywhere; of binary, the bytes |
@@ -779,7 +781,7 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   `Column.outer` (a correlated subquery), `udtf` and `spark.udtf`, `aggregate` and `reduce` (the node has no fold), `rand(seed)`
   and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `percentile_approx` (its answers differ), `to_csv` of a column (its fields aren't known until its frame is: build the struct with `F.struct`), `schema_of_csv` and `schema_of_json` of a column, `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
-  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), `inline`/`inline_outer` (one column for each field), `regexp_extract_all` (the node has no all-matches regex),
+  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), `inline`/`inline_outer` (one column for each field),
   `select` of `struct.*` (a struct's fields as columns), `explode` of a map (two columns),
   `decode` (the node's cast of bytes to text stops at a byte that isn't UTF-8), and a `select` of two columns of one name.
 - The epoch functions (`from_unixtime`, `unix_timestamp`, `unix_seconds`, `unix_millis`, `unix_micros`) raise while the

@@ -40,6 +40,8 @@ fn add(ctx: SessionContext) -> SessionContext {
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     ctx.register_udaf(TryAvg::udaf());
+    ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx
 }
 
@@ -68,6 +70,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
     names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
+    names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
@@ -941,7 +944,7 @@ impl datafusion::logical_expr::Accumulator for DecimalMean {
 
 /// A type's name as Spark writes it (`DataType.simpleString`), as `pondra.spark`'s `_spark_type` writes a column's: a
 /// timestamp is Spark's `timestamp`, with a zone or without. A type Spark has no name for is Arrow's.
-fn spark_type(t: &DataType) -> String {
+pub(super) fn spark_type(t: &DataType) -> String {
     use DataType::*;
     match t {
         Null => "void".into(),

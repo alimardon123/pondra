@@ -25941,6 +25941,31 @@ def sparksql():
         isinstance(tr, dict) and tr["F"] == [[1997, 1967, 90000, None, None], [1992, 1988, 3980, 995.0, None]] and tr["avg"] == 8.5 \
         and tr["date"] == ["2015-10-01"] and tr["overflow"] == [[None, None]] and tr["spark.sql"] == [[1997, None]] \
         and tr["names"] == ["try_add(birth, age)", "try_divide(a, b)"] and "try_add" in tr["Pondra's SQL"]
+    # (Spark's hash, Murmur3 from seed 42: the numbers Spark gives, a NULL passed over, '*' every column; and regexp_extract_all,
+    # each match's group, '' for a group that took no part; Pondra's own SQL has spark_hash and spark_regexp_extract_all)
+    hashed = spark.createDataFrame([("ABC", "DEF", None)], "c1 string, c2 string, n string")
+    found = spark.createDataFrame([("100-200, 300-400", r"(\d+)-(\d+)"), ("x", r"(\d+)"), (None, r"(\d)")], "str string, regexp string")
+    got["hash and regexp_extract_all"] = tried(lambda: {
+        "hash": [list(r) for r in hashed.select(F.hash("c1"), F.hash("c1", hashed.c2), F.hash("n"), F.hash("c1", "n")).collect()],
+        "every": [list(r) for r in hashed.select("c1", "c2").select(F.hash("*")).collect()],
+        "names": hashed.select(F.hash("c1", "c2"), F.hash("*"), F.xxhash64("*")).columns,
+        "numbers": [list(r) for r in spark.sql("SELECT hash(CAST(1 AS INT)) AS i, hash(CAST(1 AS BIGINT)) AS l, hash(true) AS b, "
+                                               "hash(DATE'1970-01-02') AS d").collect()],
+        "all": [r[0] for r in found.select(F.regexp_extract_all("str", "regexp")).collect()],
+        "group 2": [r[0] for r in found.select(F.regexp_extract_all("str", F.lit(r"(\d+)-(\d+)"), 2)).collect()],
+        "whole and optional": [list(r) for r in spark.sql("SELECT regexp_extract_all('a1 b c3', '([a-z])([0-9])?', 0) AS w, "
+                                                          "regexp_extract_all('a1 b c3', '([a-z])([0-9])?', 2) AS o").collect()],
+        "past the groups": _raises_text(lambda: found.select(F.regexp_extract_all("str", F.lit(r"(\d+)"), 2)).collect()),
+        "Pondra's SQL": q("SELECT spark_hash('ABC') AS h, spark_regexp_extract_all('a1 b2', '[a-z]([0-9])') AS r"),
+    })
+    hx = got["hash and regexp_extract_all"]
+    checks["Spark's hash is its Murmur3 from seed 42 (hash('ABC') -757602832, an INT 1 -559580957, a BIGINT 1 -1712319331; a boolean and a date as an int; a NULL passed over; '*' every column); regexp_extract_all gives each match's group, '' for one that took no part, and an error past the groups; Pondra's SQL has them as spark_hash and spark_regexp_extract_all"] = \
+        isinstance(hx, dict) and hx["hash"] == [[-757602832, 599895104, 42, -757602832]] and hx["every"] == [[599895104]] \
+        and hx["names"] == ["hash(c1, c2)", "hash(c1, c2, n)", "xxhash64(c1, c2, n)"] \
+        and hx["numbers"] == [[-559580957, -1712319331, -559580957, -559580957]] \
+        and hx["all"] == [["100", "300"], [], None] and hx["group 2"] == [["200", "400"], [], None] \
+        and hx["whole and optional"] == [[["a1", "b", "c3"], ["1", "", "3"]]] and "group" in hx["past the groups"] \
+        and hx["Pondra's SQL"] == [{"h": -757602832, "r": ["1", "2"]}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
