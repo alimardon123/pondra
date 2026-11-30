@@ -535,6 +535,10 @@ pub(crate) async fn objects(lake: &Lake, spec: &Spec, scope: &crate::rights::Sco
     Ok(found.into_iter().map(|f| (f.full(), f.object)).collect())
 }
 
+/// Whether `read` reads a spec's files with `scan::read`, which reads a member's splits of them by byte ranges
+/// (`scan::Ranges`, step 11.9): another engine's table, a share, a Parquet file table. Other readers read files whole.
+pub fn ranged(spec: &Spec) -> bool { crate::table_formats::is(&spec.format) || matches!(spec.format.as_str(), "share" | "parquet") }
+
 /// The rows of `files` of an `ext:` table, as `schema`: DataFusion's own readers, without the hot
 /// columns (outside the lake, a file may change under the same name). Parquet and the other files
 /// are read by `ext_names::read`, the reader a page shares.
