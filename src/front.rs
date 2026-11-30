@@ -261,7 +261,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     if let Some(q) = crate::friendly::summarize(host, sql).await? {
         return Ok(Expanded::of_text(q));
     }
-    // (then the text's passes, in order: `spark_sql('…')` as Pondra's SQL; `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
+    // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
     // measure, a subquery before MATCH_RECOGNIZE: each as SQL that parses)
     let sql: &str = &passes.text(sql)?.into_owned();
     let routines = Host::routines(host).await?;
@@ -292,7 +292,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     // page, FROM first and every door group alike, 11-10 audit H3; a node's door grouped text generic reads already)
     let grouped = crate::grouping::wanted(sql) && crate::grouping::regroup(&mut stmts);
     let facts = Facts { name: Host::name(host), sql, views, routines, outside, measure_views, measured, read_apart, expands: AtomicBool::new(expands) };
-    // (the registry's tree passes, in order (`Trees`): `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
+    // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)
     let mut changed = facts.read_apart || grouped; // (a tree the fallback read, or one regrouped, is printed whatever the passes do)
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["diff.calls", "measures.rewrite", "expander.expand", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite"]);
+        assert_eq!(names, ["sparksql.inline", "diff.calls", "measures.rewrite", "expander.expand", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });
