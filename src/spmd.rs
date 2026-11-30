@@ -1000,13 +1000,16 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
     Ok(None)
 }
 
+/// A shuffle's last step as its members answered it: each one's reply (its shape, and a write's files) and its parts.
+type Last = Vec<(String, Vec<Spill>)>;
+
 /// Every step of a shuffle on every node, then the coordinator's finish: a query's rows, or a write's files.
 async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: Arc<Job>, scope: &crate::rights::Scope) -> Result<Out> {
     let id = slices[mine].shuffle.as_ref().expect("a shuffle").id.clone();
     let streamed = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.streamed);
     let write = slices[mine].shuffle.as_ref().and_then(|sh| sh.write.as_ref()).map(|w| w.table.clone());
     // (the last step's replies and parts: a query's finish runs over the parts, a write's files are in the replies)
-    let end = async |last: Vec<(String, Vec<Spill>)>| match &write {
+    let end = async |last: Last| match &write {
         Some(table) => written(last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
         None => {
             let parts = last.into_iter().flat_map(|(_, parts)| parts).collect();
@@ -1015,7 +1018,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
         }
     };
     let run = async {
-        let (mut last, mut sizes): (Vec<(String, Vec<Spill>)>, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
+        let (mut last, mut sizes): (Last, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
         if streamed {
             let last = at_once(lake, nodes, mine, slices, &job, scope).await?;
             return end(last).await;
@@ -1106,7 +1109,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 
 /// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
 /// member's columns alike, as a split INSERT's (`insert`).
-fn written(last: Vec<(String, Vec<Spill>)>, table: &str) -> Result<(Columns, Vec<DataFile>)> {
+fn written(last: Last, table: &str) -> Result<(Columns, Vec<DataFile>)> {
     let wrote = last.iter().map(|(reply, _)| Ok(serde_json::from_str::<(Columns, Vec<DataFile>)>(answered(reply).1)?)).collect::<Result<Vec<_>>>()?;
     ensure!(wrote.windows(2).all(|w| w[0].0 == w[1].0), "nodes wrote {table} with different columns");
     let columns = wrote.first().map(|w| w.0.clone()).unwrap_or_default();
@@ -1294,9 +1297,9 @@ fn stand_in(nodes: &[String], hosts: &[String], gone: &[usize], d: usize) -> usi
 /// shares out, or whether it goes broadcast after all (`skew::adapt`), as the stepped run's do. The steps between two adapt points run at once. A member gone
 /// is stood in for, and what failed runs again (piece 11.5b); any other failure fails the run, and `spread_once` runs it
 /// again one step after another. The last step's replies and parts, in member order, as the stepped run gives them.
-async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Vec<(String, Vec<Spill>)>> {
+async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Last> {
     let (n, in_store) = (job.exchanges.len(), slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
-    let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Vec<(String, Vec<Spill>)>) = (HashMap::new(), vec![]);
+    let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Last) = (HashMap::new(), vec![]);
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
     let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (a join's build keys, for its probe step in a later run of steps)
     for steps in segments(&job.joins, n) {
