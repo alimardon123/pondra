@@ -34,8 +34,10 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(crate::divide::spark().as_ref().clone()); // (Spark SQL's `/`, as the turn writes it)
     ctx.register_udf(ScalarUDF::new_from_impl(TypeOf { signature: Signature::any(1, Volatility::Immutable) }));
     FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
-    [Mask::new(), ToBinary::new(false), ToBinary::new(true)].into_iter().for_each(|f| { ctx.register_udf(ScalarUDF::new_from_impl(f)); });
+    ctx.register_udf(ScalarUDF::new_from_impl(Mask::new()));
+    [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
     ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new()));
+    AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     ctx
 }
 
@@ -62,7 +64,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     let mut names: std::collections::HashMap<String, String> = shared.iter().flat_map(|f| std::iter::once(f.name().to_string()).chain(f.aliases().iter().cloned()).map(|n| (n, format!("spark_{}", f.name())))).collect();
     names.insert("typeof".into(), TYPEOF.into()); // (Spark SQL's typeof is Spark's own: `TypeOf`)
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
-    names.extend(["mask", "to_binary", "try_to_binary", "try_element_at"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`)
+    names.extend(["mask", "to_binary", "try_to_binary", "try_element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
@@ -444,6 +446,83 @@ impl ScalarUDFImpl for TryElementAt {
     }
 }
 
+/// Spark's `startswith`, `endswith` and `contains` as `spark_startswith`, `spark_endswith` and `spark_contains`: whether the
+/// first text starts with, ends with or holds the second, or, where either is binary, the first's bytes the second's (the
+/// node's `starts_with`, `ends_with` and `contains` take text only). Text is simplified to those; NULL in either is NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Affix {
+    name: &'static str,
+    signature: Signature,
+}
+
+/// Spark's names for `Affix`, each with the node's function for text.
+const AFFIXES: [&str; 3] = ["startswith", "endswith", "contains"];
+
+impl Affix {
+    fn new(name: &'static str) -> Affix {
+        Affix { name, signature: Signature::user_defined(Volatility::Immutable) }
+    }
+    /// Whether `hay` starts with, ends with or holds `needle`, as Spark's function of that name answers.
+    fn holds(&self, hay: &[u8], needle: &[u8]) -> bool {
+        match self.name {
+            "startswith" => hay.starts_with(needle),
+            "endswith" => hay.ends_with(needle),
+            _ => needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle),
+        }
+    }
+}
+
+fn binary(t: &DataType) -> bool {
+    matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_))
+}
+
+impl ScalarUDFImpl for Affix {
+    fn name(&self) -> &str {
+        match self.name {
+            "startswith" => "spark_startswith",
+            "endswith" => "spark_endswith",
+            _ => "spark_contains",
+        }
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        if types.len() != 2 {
+            return datafusion::common::plan_err!("{0} takes two arguments: {0}(left, right), not {1}", self.name, types.len());
+        }
+        Ok(vec![if types.iter().any(binary) { DataType::Binary } else { DataType::Utf8 }; 2]) // (Spark casts the rest to text)
+    }
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        use datafusion::arrow::array::{Array, AsArray, BooleanArray};
+        let n = args.number_rows;
+        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<datafusion::common::Result<Vec<_>>>()?;
+        let bytes = |a: &dyn Array, r: usize| -> Option<Vec<u8>> {
+            match a.data_type() {
+                DataType::Binary => (!a.is_null(r)).then(|| a.as_binary::<i32>().value(r).to_vec()),
+                _ => (!a.is_null(r)).then(|| a.as_string::<i32>().value(r).as_bytes().to_vec()),
+            }
+        };
+        let out: BooleanArray = (0..n).map(|r| Some(self.holds(&bytes(arrays[0].as_ref(), r)?, &bytes(arrays[1].as_ref(), r)?))).collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> datafusion::common::Result<ExprSimplifyResult> {
+        use datafusion::logical_expr::expr::ScalarFunction;
+        if args.iter().map(|a| info.get_data_type(a)).collect::<datafusion::common::Result<Vec<_>>>()?.iter().any(binary) {
+            return Ok(ExprSimplifyResult::Original(args)); // (bytes: `invoke_with_args`)
+        }
+        let text = match self.name {
+            "startswith" => datafusion::functions::string::starts_with(),
+            "endswith" => datafusion::functions::string::ends_with(),
+            _ => datafusion::functions::string::contains(),
+        };
+        Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(ScalarFunction::new_udf(text, args))))
+    }
+}
+
 /// A type's name as Spark writes it (`DataType.simpleString`), as `pondra.spark`'s `_spark_type` writes a column's: a
 /// timestamp is Spark's `timestamp`, with a zone or without. A type Spark has no name for is Arrow's.
 fn spark_type(t: &DataType) -> String {
@@ -575,7 +654,18 @@ mod tests {
         assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({map}, 'a')")).await.unwrap(), "1.0");
         assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({map}, 'c')")).await.unwrap(), "NULL");
         let not_a_collection = text_of(&ctx, "SELECT spark_try_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(not_a_collection.contains("try_element_at(collection, extraction) takes an array or a map, not int"), "{not_a_collection}");
+        assert!(not_a_collection.contains("try_element_at(collection, extraction) takes an array or a map, not bigint"), "{not_a_collection}");
+        let affixes = [("spark_startswith(spark_to_binary('414243'), spark_to_binary('4142'))", "true"),
+                       ("spark_endswith(spark_to_binary('414243'), spark_to_binary('4243'))", "true"),
+                       ("spark_endswith(spark_to_binary('4243'), spark_to_binary('414243'))", "false"),
+                       ("spark_contains(spark_to_binary('414243'), spark_to_binary('42'))", "true"),
+                       ("spark_contains(spark_to_binary('1234'), spark_to_binary('23'))", "false"), // (bytes, not their hex)
+                       ("spark_contains(spark_to_binary('42'), spark_to_binary(''))", "true"),
+                       ("spark_startswith('Spark SQL', 'Spark')", "true"), ("spark_endswith('Spark SQL', 'Spark')", "false"),
+                       ("spark_contains('Spark SQL', NULL)", "NULL")];
+        for (sql, want) in affixes {
+            assert_eq!(text_of(&ctx, &format!("SELECT {sql}")).await.unwrap(), want, "{sql}");
+        }
         let refused = ctx.sql("SELECT mask('a')").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused.contains("mask"), "Pondra's own SQL has no plain mask: {refused}");
     }

@@ -834,13 +834,6 @@ def try_to_binary(col, format=None):  # noqa: A002 (PySpark's name)
     return _binary("try_to_binary", col, format)
 
 
-def try_element_at(col, extraction):
-    """The element of an array at a 1-based index (a negative one counts from the end), or the value of a map at a key; NULL
-    where there is none. A string there is a column's name, as PySpark reads it (`try_element_at(data, 'b')`)."""
-    x, e = _col(col), _arg(extraction)
-    return Column(f"spark_try_element_at({x.sql}, {e.sql})", f"try_element_at({x._name}, {e._name})")
-
-
 def current_catalog():
     raise NotImplementedError("current_catalog(): the lake has no catalog named as Spark's spark_catalog; current_database() is the lake's schema")
 
@@ -853,10 +846,19 @@ def string_agg(col, delimiter=None):
 
 
 def string_agg_distinct(col, delimiter=None):
-    """As string_agg, of the distinct values."""
+    """As string_agg, of the distinct values, in their order (PySpark's examples give `abc`)."""
+    return _distinct_agg("string_agg", col, delimiter)
+
+
+def _distinct_agg(label, col, delimiter):
+    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order. Bytes are
+    refused, as listagg refuses them: the node joins text."""
+    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
+        raise NotImplementedError(f"{label}_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
-    return Column(f"string_agg(DISTINCT {x.sql}, {d.sql})", f"string_agg(DISTINCT {x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
+    return Column(f"string_agg(DISTINCT {x.sql}, {d.sql} ORDER BY {x.sql})",
+                  f"{label}(DISTINCT {x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 def levenshtein(left, right, threshold=None):
@@ -1092,14 +1094,22 @@ def ceiling(c, scale=None):
     return out
 
 
-def startswith(str, prefix):  # (PySpark's names for the arguments; text, as the node's starts_with takes it)
+def startswith(str, prefix):  # (PySpark's names for the arguments)
+    """Whether the text starts with `prefix`, or the bytes with its bytes (the node's `spark_startswith`)."""
     s, p = _col(str), _col(prefix)
-    return Column(f"starts_with({s.sql}, {p.sql})", f"startswith({s._name}, {p._name})")
+    return Column(f"spark_startswith({s.sql}, {p.sql})", f"startswith({s._name}, {p._name})")
 
 
 def endswith(str, suffix):
+    """Whether the text ends with `suffix`, or the bytes with its bytes (the node's `spark_endswith`)."""
     s, p = _col(str), _col(suffix)
-    return Column(f"ends_with({s.sql}, {p.sql})", f"endswith({s._name}, {p._name})")
+    return Column(f"spark_endswith({s.sql}, {p.sql})", f"endswith({s._name}, {p._name})")
+
+
+def contains(left, right):
+    """Whether the text holds `right`, or the bytes its bytes (the node's `spark_contains`)."""
+    a, b = _col(left), _col(right)
+    return Column(f"spark_contains({a.sql}, {b.sql})", f"contains({a._name}, {b._name})")
 
 
 def rlike(str, regexp):  # (PySpark's names for the arguments)
@@ -1236,12 +1246,8 @@ def listagg(col, delimiter=None):
 
 
 def listagg_distinct(col, delimiter=None):
-    """As listagg, of the distinct values. Bytes are refused, as listagg refuses them."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError("listagg_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
-    x = _col(col)
-    d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
-    return Column(f"string_agg(DISTINCT {x.sql}, {d.sql})", f"listagg(DISTINCT {x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
+    """As listagg, of the distinct values, in their order. Bytes are refused, as listagg refuses them."""
+    return _distinct_agg("listagg", col, delimiter)
 
 
 # Functions of the node whose answer is the UTC one: refused while the session's time zone is set to another.
