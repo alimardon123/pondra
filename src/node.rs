@@ -1055,7 +1055,7 @@ mod tests {
         crate::auth::as_node(async {
             let url = format!("memory://keyed-past-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
-            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), &node).await.unwrap();
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
             let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
             let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
             let node = crate::auth::Principal::node();
