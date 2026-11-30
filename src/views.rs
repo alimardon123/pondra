@@ -1795,7 +1795,7 @@ pub async fn fill_all(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log
         // (a filling that fails is tried again after its backoff, and its error is the view's in `pondra.flows`, and
         // `ddl::settle`'s: CREATE says so instead of waiting for it; the views after it are filled meanwhile)
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
-        let out = fill_one(lake, log, name, &v, upto, producer).await;
+        let out = fill_one(lake, seq, log, name, &v, upto, producer).await;
         turn.ended(&out);
     }
     Ok(())
@@ -1803,7 +1803,7 @@ pub async fn fill_all(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log
 
 /// Fills view `name` (`v`) from its source's rows up to `upto`, once: its rows appended under `producer` (`fill:{name}`),
 /// seq 1, the counts of the rows its expectations refused under `{producer}:expect`, and those rows under `{producer}:rejects`.
-async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto: u64, producer: String) -> Result<()> {
+async fn fill_one(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Log, name: &str, v: &View, upto: u64, producer: String) -> Result<()> {
     // The source as it was at `upto`: its rows (and changes) from then, none from after.
     // (with each row's `_version`: a row-by-row view's row keeps its source row's, so a change
     // of that row later takes this one back — `{view}$deleted` names the source's version)
@@ -1815,8 +1815,11 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
         bail!("{} was tiered past where {name}'s filling ends while the filling failed: its rows from before that end are folded with later ones now, so DROP {name} and make it again", v.source);
     }
     let sql = format!("SELECT *, \"{}\", \"{}\", \"{v2}\" FROM {} WHERE \"{v2}\" <= {upto}", crate::text::ROW_ID, crate::text::CREATED, crate::write::sql_name(&v.source), v2 = crate::text::VERSION);
-    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &crate::auth::Principal::node().scope).await?, &crate::sys::planned(&sql)?).await?.collect().await?;
     let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
+    if streams(lake, name, v, &meta).await? {
+        return fill_streamed(lake, seq, log, name, v, &meta, &sql, upto, producer).await;
+    }
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &crate::auth::Principal::node().scope).await?, &crate::sys::planned(&sql)?).await?.collect().await?;
     let out = match rows.iter().any(|b| b.num_rows() > 0) {
         true => view_rows(lake, v, &meta, &rows, false).await?,
         false => RecordBatch::new_empty(meta.schema()?),
@@ -1832,6 +1835,81 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
         }
     }
     log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None }, out).await?;
+    Ok(())
+}
+
+/// Whether view `name` (its table `meta`) is filled by streaming its query into files (`fill_streamed`) rather than
+/// through the log in one batch: a GROUP BY view's table (keyed, its rows combined as read: each file may hold any of its
+/// groups) or one without a key (row by row), with nothing following it (whatever follows a table derives from the rows
+/// a file commit gives it, read whole: `adopt::file`), no history (its versions are kept by key as they come) and no
+/// windows emitted once (`emit_all`; they keep the log until `harness.py windows` and `finals` run them this way too).
+async fn streams(lake: &Lake, name: &str, v: &View, meta: &TableMeta) -> Result<bool> {
+    let kind = meta.key.is_empty() || !meta.merge.is_empty();
+    Ok(kind && meta.history.is_none() && v.emit.is_none() && !crate::write::follows(lake, name).await?)
+}
+
+/// Fills view `name` from `sql` (its source's rows to `upto`, as `fill_one` reads them) as a stream: the view's query runs
+/// over the source read where it is (not collected), its rows are checked by the view's expectations a batch at a time
+/// and written into the view's files by each partition as they come (`tier::write_stream`), and the files are recorded
+/// in one commit under `producer` (`fill:{name}`, seq 1), which says the view is filled. A filling that fails leaves files
+/// no commit names (the sweep takes them) and is tried again. Memory: the query's (it spills) and a file being written
+/// per partition; the rows the expectations drop are held until the end (`{producer}:rejects`, once).
+#[allow(clippy::too_many_arguments)]
+async fn fill_streamed(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Log, name: &str, v: &View, meta: &TableMeta, sql: &str, upto: u64, producer: String) -> Result<()> {
+    use futures::StreamExt;
+    // (the source as `fill_one` reads it, at `upto`; a view that isn't row by row reads it without its system columns, as
+    // `over` gives them. The view's query itself is planned as `fresh::run` plans it: the other tables it reads as they are)
+    let node = crate::auth::Principal::node().scope;
+    let sql = match v.ids {
+        true => sql.to_string(),
+        false => format!("SELECT * FROM {} WHERE \"{}\" <= {upto}", crate::write::sql_name(&v.source), crate::text::VERSION),
+    };
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &node).await?, &crate::sys::planned(&sql)?).await?;
+    let ctx = session_for(lake, &v.sql, &v.source, None, &node).await?;
+    ctx.register_table(crate::query::table_ref(&v.source), rows.into_view())?;
+    let df = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?;
+    let (df, target) = match v.ids {
+        false => (df, meta.schema()?),
+        true => {
+            let ids = vec![(crate::text::ROW_ID.to_string(), "Int64".to_string()), crate::sys::columns()[2].clone(), (crate::text::VERSION.into(), "Int64".into())];
+            let names: Vec<&str> = ids.iter().map(|(c, _)| c.as_str()).collect();
+            let (state, plan) = df.into_parts();
+            let df = datafusion::prelude::DataFrame::new(state, carry(plan, &names)?);
+            let target = crate::answer::schema(&[meta.to_columns(), ids.clone()].concat())?;
+            (df.select_columns(&target.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>())?, target)
+        }
+    };
+    let run = v.fill.as_ref().map_or(String::new(), |f| format!("fill:{}", f.id));
+    let (failed, rejected) = (Arc::new(std::sync::Mutex::new(vec![])), Arc::new(std::sync::Mutex::new(vec![])));
+    let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| {
+        let (v, name, run, target, out) = (v.clone(), name.to_string(), run.clone(), target.clone(), target.clone());
+        let (failed, rejected) = (failed.clone(), rejected.clone());
+        let kept = rows.map(move |b| -> datafusion::error::Result<RecordBatch> {
+            let to = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
+            let b = crate::query::cast_as(&b?, &target).map_err(to)?;
+            let (b, f, r) = expected(&name, &v, b, true, &run).map_err(to)?;
+            failed.lock().unwrap().extend(f);
+            rejected.lock().unwrap().extend(r.filter(|r| r.num_rows() > 0));
+            Ok(b)
+        });
+        Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(out, kept)) as datafusion::execution::SendableRecordBatchStream
+    });
+    let writes = streams.map(|rows| crate::tier::write_stream(lake, name, rows, 4_000_000, &meta.key, meta.partition.as_deref()));
+    let mut files = futures::future::try_join_all(writes).await?.concat();
+    files.iter_mut().for_each(|f| f.spec = meta.spec);
+    let failed = std::mem::take(&mut *failed.lock().unwrap());
+    if let Some(first) = failed.first() {
+        let all = datafusion::arrow::compute::concat_batches(&first.schema(), &failed)?; // (a row per expectation that failed, a batch: summed as read)
+        log.append(EXPECTED.into(), crate::log::Src { producer: format!("{producer}:expect"), seq: 1, prev: None }, all).await?;
+    }
+    let rejected = std::mem::take(&mut *rejected.lock().unwrap());
+    if let (Some(first), Some(with_id)) = (rejected.first(), crate::rejects::takes(lake).await?) {
+        let all = datafusion::arrow::compute::concat_batches(&first.schema(), &rejected)?;
+        log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None }, crate::rejects::as_taken(all, with_id)?).await?;
+    }
+    let job = v.fill.as_ref().map_or_else(|| name.to_string(), |f| format!("fill-{}", f.id));
+    let commit = crate::adopt::FileCommit { table: name.to_string(), job, added: files, producer: Some(producer), ..Default::default() };
+    crate::adopt::file(lake, seq, &[commit]).await?;
     Ok(())
 }
 

@@ -165,6 +165,13 @@ pub struct FileCommit {
     pub removed: Vec<String>,
     pub deleted: Vec<(String, crate::scan::Delete, u64)>,
     pub new: Option<TableMeta>,
+    /// The producer its commit is recorded under, once: `job:{job}` if None (a view's filling names its own, `fill:{view}`,
+    /// which says the view is filled: `views::fill_streamed`).
+    pub producer: Option<String>,
+}
+
+impl FileCommit {
+    fn producer(&self) -> String { self.producer.clone().unwrap_or_else(|| format!("job:{}", self.job)) }
 }
 
 /// Leader, under the lake's lock: files into tables, files out of them and rows of their files
@@ -200,7 +207,7 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
             crate::sketch::add(&mut meta, &mut files);
             if inline.by_source.contains_key(&c.table) {
                 followed.insert(c.table.clone(), rows(lake, &meta, &files, false).await?);
-                followed_by.insert(c.table.clone(), format!("job:{}", c.job)); // (the run its views' dropped rows name)
+                followed_by.insert(c.table.clone(), c.producer()); // (the run its views' dropped rows name)
                 let mut old = rows(lake, &meta, &gone, true).await?;
                 for (f, deletes) in &hit {
                     for b in rows_deleted(lake, &meta, f, deletes, &sys_schema(&meta, true)?).await? {
@@ -214,7 +221,7 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
                     }
                 }
             }
-            let src = Src { producer: format!("job:{}", c.job), seq: 1, prev: None }; // (the job, once)
+            let src = Src { producer: c.producer(), seq: 1, prev: None }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
             marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
