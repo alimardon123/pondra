@@ -160,16 +160,20 @@ impl Encoding {
     /// The bytes of one piece.
     fn piece(&mut self, b: &RecordBatch) -> anyhow::Result<Vec<u8>> {
         match self.shape {
+            Shape::Json if b.num_rows() == 0 => Ok(self.open()),
             Shape::Json => {
-                let mut out = self.open();
-                for row in lines(b)?.split(|c| *c == b'\n').filter(|r| !r.is_empty()) {
-                    if self.rows > 0 {
-                        out.push(b',');
-                    }
-                    out.extend_from_slice(row);
-                    self.rows += 1;
+                // (the piece's rows as `render` writes them, `[r1,…,rn]`: its "[" is the answer's, or the comma after
+                // the rows before, and its "]" goes. Each row cut out of JSON lines and copied on its own, a byte at a
+                // time, cost a 3 MB answer in pieces a third more instructions than written whole.)
+                let mut rows = json([b])?;
+                rows.pop();
+                match (self.rows, std::mem::replace(&mut self.begun, true)) {
+                    (0, false) => {}
+                    (0, true) => drop(rows.drain(..1)), // (an empty piece wrote the "[")
+                    _ => rows[0] = b',',
                 }
-                Ok(out)
+                self.rows += b.num_rows();
+                Ok(rows)
             }
             Shape::Lines => lines(b),
             Shape::Csv(delimiter) => {

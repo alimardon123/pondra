@@ -406,9 +406,10 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, file
 }
 
 /// Rows as their door takes them, by one rule for every door that asks for a format (HTTP's `?format=`, the console's
-/// typed page, Flight's Arrow): a typed answer's first page as many rows as `?rows=` says; from `PONDRA_STREAM_MB` of
-/// Arrow up, in pieces for a format that streams (`query::hand_out`); else written whole (`render`), with the bytes the
-/// results cache keeps. A door that takes rows (`Takes::Rows`) gets them as they are.
+/// typed page, Flight's Arrow): a typed answer's first page as many rows as `?rows=` says; past what the results cache
+/// keeps (`big`), in pieces for a format that streams (`query::hand_out`), each written as its
+/// client reads it, so its first bytes go before the last are written; else written whole (`render`), with the bytes
+/// the results cache keeps. A door that takes rows (`Takes::Rows`) gets them as they are.
 fn written(batches: Vec<RecordBatch>, takes: Takes<'_>, lake: &crate::store::Lake) -> Result<(Option<Bytes>, crate::answer::Answer)> {
     let Takes::Format { format, rows } = takes else { return Ok((None, crate::answer::Answer::rows(batches))) };
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(empty);
@@ -551,10 +552,12 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
     crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows }).await
 }
 
-/// Is an answer big enough to send in pieces (`query::stream_bytes`: `PONDRA_STREAM_MB` of Arrow)?
+/// Is an answer too big for the results cache to keep (`Results::BIGGEST` of Arrow), or past `PONDRA_STREAM_MB` when that
+/// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
+/// over Flight took 17% longer.)
 fn big(batches: &[RecordBatch]) -> bool {
     let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new(); // (as `query::collect` counts it)
-    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() >= crate::query::stream_bytes()
+    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
 }
 
 #[cfg(test)]
