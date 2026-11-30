@@ -37,6 +37,8 @@ SHOW TASKS;
   time zone: `'cron 0 2 * * * Europe/Berlin'`.
 - **Missed ticks.** Ticks missed while no node led run once, as the latest of them.
 - **Who runs it.** A scheduled task's statement runs as an admin.
+- **A tick holds no session.** Each statement of its block commits on its own, and a transaction or a `SET` in it is
+  refused, saying so: a session's, such as a Postgres connection's, holds those.
 - **Look at them** with `SHOW TASKS` or the table `pondra.tasks`, which has each task's schedule or
   what it follows, its state, and its last run's status and result.
 - **Stop one** with `DROP TASK name`.

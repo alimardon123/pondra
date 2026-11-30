@@ -3006,7 +3006,7 @@ mod tests {
             // (a file's rows deleted by place, and a scan of each row's place, refused: through the table's own scan)
             let f = &meta.files[1];
             let path = std::path::Path::new(lake.full(&f.path).trim_start_matches("file://")).to_path_buf();
-            let file = |deleted: Option<Vec<u64>>| crate::scan::File { key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: f.bytes, rows: f.rows, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &VORTEX };
+            let file = |deleted: Option<Vec<u64>>| crate::scan::File { key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: f.bytes, rows: f.rows, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &VORTEX };
             let files = |row, deleted| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: vec![file(deleted)], adapter: None, row };
             assert_eq!(count(ctx.read_table(Arc::new(files(None, Some(vec![0, 7, 999]))))?).await?, 997, "its rows but the three deleted");
             let placed = ctx.read_table(Arc::new(files(Some(crate::file_formats::place("__row")), None)))?.collect().await.err().expect("refused").to_string();

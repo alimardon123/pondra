@@ -116,8 +116,8 @@ impl Seen {
 }
 
 /// Whether a file keeps column `i`'s range: the first 32 columns that have an order, and the
-/// system columns.
-fn ranged(i: usize, f: &datafusion::arrow::datatypes::Field) -> bool { (i < 32 || crate::text::NAMES.contains(&f.name().as_str())) && orderable(f.data_type()) }
+/// system columns (every file format's writer asks this: `file_formats::vortex`).
+pub(crate) fn ranged(i: usize, f: &datafusion::arrow::datatypes::Field) -> bool { (i < 32 || crate::text::NAMES.contains(&f.name().as_str())) && orderable(f.data_type()) }
 
 /// Column `name`'s min and max from a file's footer: over its row groups' own, when every row
 /// group that holds a value has them, exact (not cut short).

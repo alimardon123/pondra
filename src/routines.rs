@@ -946,7 +946,10 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
         // SET, RESET, PREPARE, EXECUTE, DEALLOCATE: the session's (round 31)
         return match Box::pin(crate::set::statement(&app.lake, sql, &who.scope)).await? {
             crate::set::Done::Said(kind) => Ok(Answer::done(j!({"command": kind.words()}))),
-            crate::set::Done::Run(sql) => Box::pin(one_of(app, &sql, who, job)).await,
+            crate::set::Done::Run(sql) => {
+                let sql = expand(&app.lake, &sql, &who.scope).await?; // (as if sent: a `pondra.diff_steps` call its PREPARE left is answered in this statement, `diff::rewrite`)
+                Box::pin(one_of(app, &sql, who, job)).await
+            }
         };
     }
     if let Some(steps) = Box::pin(steps(app, sql, who.clone())).await? {
