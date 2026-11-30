@@ -229,6 +229,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_shuffle_reruns_total` | counter | shuffles whose steps ran at once on every member, given up whole and run again one step after another: `out_of_room`, a step ran out of disk or memory (53xxx); `failed`, any other failure |
 | `pondra_shuffle_skew` | gauge | worst bucket vs the average one in a shuffle here (1 = even) |
 | `pondra_shuffle_spilled_bytes_total` | counter | shuffle rows written to this node's disk |
+| `pondra_shuffle_steps_rerun_total` | counter | shuffle steps run again: `lost`, a member gone's part, on the member that stands in for it; `failed`, a live member's, after it failed (a second try, or it read from one gone) |
 | `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |
 | `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |

@@ -79,6 +79,23 @@ struct Span {
     node: String,
     at: f64,
     ms: f64,
+    /// The member whose part it played, when not `node`'s own: a stand-in for a member gone (`spmd::run`, step 11.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<usize>,
+    /// What was run again, and why (`what` is "rerun"): written as each rerun answers, so a query that fails half way
+    /// still shows them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rerun: Option<Rerun>,
+}
+
+/// A step of a shuffle run again (`rerun`): which, for which member's part (`Span::role`), and why.
+#[derive(serde::Serialize)]
+struct Rerun {
+    step: usize,
+    /// The plan's partitions run again; None: all of the part's (a stand-in plays a whole part).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partitions: Option<Vec<usize>>,
+    why: String,
 }
 
 tokio::task_local! {
@@ -108,10 +125,22 @@ pub fn spread(n: usize) { with(|_, note| note.nodes = Some(n as u64)); }
 pub fn parsed(stmt: &crate::write::Stmt) { with(|_, note| note.wrote = Some(Wrote::of(Some(stmt)))); }
 
 /// A part of its work on `node`, which began at `began`, has ended.
-pub fn span(what: impl Into<String>, node: &str, began: Instant) {
+pub fn span(what: impl Into<String>, node: &str, began: Instant) { span_as(what, node, None, began) }
+
+/// A part of its work on `node`, played for member `role` (a stand-in's: `Span::role`), which began at `began`, has ended.
+pub fn span_as(what: impl Into<String>, node: &str, role: Option<usize>, began: Instant) {
     with(|start, note| {
         let (at, ms) = (began.duration_since(start), began.elapsed());
-        note.trace.push(Span { what: what.into(), node: node.to_string(), at: at.as_secs_f64() * 1e3, ms: ms.as_secs_f64() * 1e3 });
+        note.trace.push(Span { what: what.into(), node: node.to_string(), at: at.as_secs_f64() * 1e3, ms: ms.as_secs_f64() * 1e3, role, rerun: None });
+    });
+}
+
+/// A shuffle's step `step` of member `role`'s part ran again on `node`, for `why`, beginning at `began`.
+pub fn rerun(node: &str, role: usize, step: usize, why: impl Into<String>, began: Instant) {
+    with(|start, note| {
+        let (at, ms) = (began.duration_since(start), began.elapsed());
+        let rerun = Some(Rerun { step, partitions: None, why: why.into() });
+        note.trace.push(Span { what: "rerun".into(), node: node.to_string(), at: at.as_secs_f64() * 1e3, ms: ms.as_secs_f64() * 1e3, role: Some(role), rerun });
     });
 }
 

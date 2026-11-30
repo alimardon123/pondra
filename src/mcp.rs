@@ -132,9 +132,15 @@ fn tools() -> Value {
         {"name": "query", "annotations": {"readOnlyHint": true}, "inputSchema": args(sql.clone(), &["sql"]),
          "description": format!("Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' \
              order, `total`, and `next`, the first row left out, when the answer was cut at agent_answer_bytes ({} bytes; SET \
-             agent_answer_bytes in a session for more): ask with LIMIT/OFFSET or an aggregate for the rest. \
+             agent_answer_bytes in a session for more), and `pages`, the id the whole answer is kept under: the page tool gives its \
+             rows from `next` on, the same rows in the same order. \
              `WHERE key = …` on an upsert table is a fast point lookup. Vector search: ORDER BY cosine_distance(embedding, [0.1, …]) LIMIT k. \
              In a session (see write) it reads the transaction's snapshot and its own writes, and the session's variables.", crate::answer::AGENT_BYTES)},
+        {"name": "page", "annotations": {"readOnlyHint": true},
+         "inputSchema": args(json!({"pages": {"type": "string", "description": "the `pages` of a cut answer"}, "from": {"type": "integer", "description": "its `next`"}}), &["pages", "from"]),
+         "description": format!("More rows of an answer query or write cut: its rows from `from` on, cut at agent_answer_bytes ({} bytes) as \
+             query's are, with `total`, and `next` while more are left. They are the rows of the answer as it was sent, kept for 20 \
+             minutes after it was last read; past that, or for another user's, it is an error (SQLSTATE 55000): run the query again.", crate::answer::AGENT_BYTES)},
         {"name": "write", "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true},
          "inputSchema": args(json!({"sql": {"type": "string"}, "job": {"type": "string", "description": "an id for this write: retried with the same id, it is applied once"}}), &["sql"]),
          "description": "Runs any script: one statement or several, a SELECT or a CALL among them, and BEGIN … COMMIT or ROLLBACK (see below). \
@@ -160,6 +166,7 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
         "list_tables" => list(app, &who.scope).await.map(|v| v.to_string()),
         "query" => query(app, who, arg("sql")).await,
         "write" => write(app, who, arg("sql"), params["arguments"]["job"].as_str()).await,
+        "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
         name if crate::find::is_tool(name) => match crate::find::mcp_sql(name, &params["arguments"]) {
             Ok(sql) => query(app, who, &sql).await,
@@ -255,11 +262,8 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
         };
         let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
         let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| json!({"name": c, "type": sql_type(m, c, t)})).collect();
-        // (a key it may not read all of: no kind, key or merge either, which would say there is one)
-        let key = o.key();
-        let keyed = key.len() == m.key.len();
-        let merge: std::collections::BTreeMap<&String, &String> = m.merge.iter().filter(|(c, _)| keyed && o.reads(c)).collect();
-        tables.push(json!({"table": table, "kind": keyed.then_some(kind), "key": key, "merge": merge, "columns": columns, "view": o.sql, "about": o.about}));
+        // (a key it may not read all of: no kind, key or merge either, which would say there is one: `Listed::keyed`)
+        tables.push(json!({"table": table, "kind": o.keyed().then_some(kind), "key": o.key(), "merge": o.merge(), "columns": columns, "view": o.sql, "about": o.about}));
     }
     Ok(json!({"tables": tables}))
 }
@@ -278,9 +282,18 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
     let (out, heard) = crate::routines::with_notices(crate::auth::reading(crate::statement::run(app, req, how, who, &McpWire))).await; // (nothing it runs moves a sequence: a view's nextval neither)
     let with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
     match out? {
-        crate::statement::Answer::Own(batches) | crate::statement::Answer::Rows(batches) => crate::answer::agent_answer(&batches, &with),
+        crate::statement::Answer::Own(batches) | crate::statement::Answer::Rows(batches) => crate::answer::agent_answer(&batches, &|b| crate::pages::keep(&app.lake, b), &with),
         crate::statement::Answer::Done(v) => Ok(done(v, with).to_string()),
         _ => anyhow::bail!("an answer no tool asks for"), // (MCP keeps no answer and streams none)
+    }
+}
+
+/// More rows of a cut answer, from what was kept of it (`answer::agent_page`); none once it is no longer kept, or for an
+/// answer another asked for (`pages::page`).
+fn page(app: &App, id: &str, from: usize) -> Result<String> {
+    match crate::pages::page(&app.lake, id, 0, usize::MAX) {
+        Some(batches) => Ok(String::from_utf8(crate::answer::agent_page(&batches, from, id, crate::answer::agent_budget())?)?),
+        None => Err(crate::codes::coded("55000", format!("no answer is kept under {id:?}: it went 20 minutes after it was last read, or it was another's; run the query again"))),
     }
 }
 
@@ -314,7 +327,7 @@ impl crate::statement::Wire for McpWire {
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let (out, heard) = crate::routines::with_notices(run(app, who, sql, job.map(String::from))).await;
-    answer(out, heard)
+    answer(app, out, heard)
 }
 
 /// `sql` as POST /sql runs it (`statement::run`), as `role`: each statement audited once, by the
@@ -339,13 +352,13 @@ async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<
     let how = crate::statement::How { job, spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::routines::with_notices(crate::statement::run_rows(app, req, how, who)).await;
-    answer(out, heard)
+    answer(app, out, heard)
 }
 
 /// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-fn answer(whole: Result<crate::answer::Whole>, heard: Vec<crate::answer::Notice>) -> Result<String> {
+fn answer(app: &App, whole: Result<crate::answer::Whole>, heard: Vec<crate::answer::Notice>) -> Result<String> {
     match whole.map(|w| (w.status.said, w.rows)) {
-        Ok((None, batches)) => crate::answer::agent_answer(&batches, &said(&heard)),
+        Ok((None, batches)) => crate::answer::agent_answer(&batches, &|b| crate::pages::keep(&app.lake, b), &said(&heard)),
         Ok((Some(v), _)) => Ok(done(v, said(&heard)).to_string()),
         Err(e) if !heard.is_empty() => Err(e.context(format!("it printed:\n{}", heard.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")))),
         Err(e) => Err(e),

@@ -33,6 +33,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     more.aggregate.iter().for_each(|f| { ctx.register_udaf(f.clone()); });
     ctx.register_udf(crate::divide::spark().as_ref().clone()); // (Spark SQL's `/`, as the turn writes it)
     ctx.register_udf(ScalarUDF::new_from_impl(TypeOf { signature: Signature::any(1, Volatility::Immutable) }));
+    FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
     ctx
 }
 
@@ -58,6 +59,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     let aggregate = datafusion_spark::all_default_aggregate_functions().into_iter().filter(|f| new(f.name(), f.aliases()));
     let mut names: std::collections::HashMap<String, String> = shared.iter().flat_map(|f| std::iter::once(f.name().to_string()).chain(f.aliases().iter().cloned()).map(|n| (n, format!("spark_{}", f.name())))).collect();
     names.insert("typeof".into(), TYPEOF.into()); // (Spark SQL's typeof is Spark's own: `TypeOf`)
+    names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
@@ -144,6 +146,64 @@ impl ScalarUDFImpl for TypeOf {
     }
 }
 
+/// Spark's functions of a date's fields, each by Spark's name (`year(d)`, `quarter(d)`), and the field of Spark's
+/// `date_part` it is; `dayname` is the day's short name (`Wed`).
+const FIELDS: &[(&str, &str)] = &[
+    ("year", "year"), ("quarter", "quarter"), ("month", "month"), ("day", "day"), ("dayofmonth", "day"), ("dayofyear", "doy"),
+    ("weekofyear", "week"), ("dayofweek", "dayofweek"), ("dayname", "dayname"),
+];
+
+/// Spark's function of a date's field (`FIELDS`), as `spark_<name>` (Pondra's own SQL keeps the names free): of a date,
+/// a timestamp or text of one, as Spark reads text as a date, Spark's `date_part` of its field (an `int`; Sunday is
+/// day 1 of a week, and a week is ISO's), and `dayname` the day's short name. Spark SQL's `year` is this
+/// (`Spark::names`), and so is `pondra.spark`'s `F.year`: one definition, Spark's `date_part`'s.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DateField {
+    name: String,
+    field: &'static str,
+    signature: Signature,
+}
+
+impl DateField {
+    fn new(name: &str, field: &'static str) -> DateField {
+        DateField { name: format!("spark_{name}"), field, signature: Signature::user_defined(Volatility::Immutable) }
+    }
+}
+
+impl ScalarUDFImpl for DateField {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        use DataType::*;
+        let name = &self.name["spark_".len()..];
+        match types {
+            [Date32 | Date64 | Timestamp(..)] => Ok(types.to_vec()),
+            [Utf8 | LargeUtf8 | Utf8View | Null] => Ok(vec![Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)]), // (text: Spark reads it as a date or a timestamp)
+            [t] => datafusion::common::plan_err!("{name}({}): Spark's {name} takes a date, a timestamp or text of one", spark_type(t)),
+            _ => datafusion::common::plan_err!("{name} takes one argument, a date: {name}(d)"),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(if self.field == "dayname" { DataType::Utf8 } else { DataType::Int32 })
+    }
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        datafusion::common::internal_err!("{} runs as Spark's date_part, which it is simplified to", self.name)
+    }
+    fn simplify(&self, args: Vec<Expr>, _: &SimplifyContext) -> datafusion::common::Result<ExprSimplifyResult> {
+        use datafusion::logical_expr::{cast, expr::ScalarFunction, lit};
+        let [d] = <[Expr; 1]>::try_from(args).map_err(|_| datafusion::common::DataFusionError::Plan(format!("{} takes one argument", self.name)))?;
+        let call = |f: Arc<ScalarUDF>, args: Vec<Expr>| Expr::ScalarFunction(ScalarFunction::new_udf(f, args));
+        Ok(ExprSimplifyResult::Simplified(match self.field {
+            "dayname" => cast(call(datafusion::functions::datetime::to_char(), vec![d, lit("%a")]), DataType::Utf8),
+            field => cast(call(datafusion_spark::function::datetime::date_part(), vec![lit(field), d]), DataType::Int32),
+        }))
+    }
+}
+
 /// A type's name as Spark writes it (`DataType.simpleString`), as `pondra.spark`'s `_spark_type` writes a column's: a
 /// timestamp is Spark's `timestamp`, with a zone or without. A type Spark has no name for is Arrow's.
 fn spark_type(t: &DataType) -> String {
@@ -189,5 +249,24 @@ mod tests {
         let named = [DataType::Null, DataType::Int32, DataType::Utf8View, DataType::Decimal128(10, 2), DataType::Timestamp(TimeUnit::Microsecond, None),
                      DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), list, row, map].map(|t| super::spark_type(&t));
         assert_eq!(named, ["void", "int", "string", "decimal(10,2)", "timestamp", "timestamp", "array<bigint>", "struct<a:int,b:string>", "map<string,double>"]);
+    }
+
+    /// Spark's date fields, of a date, a timestamp or text of one, as Spark answers them: 2015-04-08 was a Wednesday, day 4
+    /// of Spark's week (Sunday is 1), in ISO's week 15. Anything else is refused by name.
+    #[tokio::test]
+    async fn a_date_field_is_spark_s() {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::datatypes::Int32Type;
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let got = ctx.sql("SELECT spark_year('2015-04-08'), spark_quarter(DATE '2015-04-08'), spark_month(TIMESTAMP '2015-04-08 13:08:15'), spark_day('2015-04-08'), \
+                           spark_dayofmonth('2015-04-08 13:08:15'), spark_dayofyear('2015-04-08'), spark_weekofyear('2015-04-08'), spark_dayofweek('2015-04-08'), \
+                           spark_dayname('2015-04-08'), spark_year(NULL)").await.unwrap().collect().await.unwrap();
+        let b = &got[0];
+        let ints: Vec<i32> = (0..8).map(|i| b.column(i).as_primitive::<Int32Type>().value(0)).collect();
+        assert_eq!(ints, [2015, 2, 4, 8, 8, 98, 15, 4]);
+        assert_eq!(datafusion::arrow::compute::cast(b.column(8), &DataType::Utf8).unwrap().as_string::<i32>().value(0), "Wed");
+        assert!(b.column(9).is_null(0));
+        let refused = ctx.sql("SELECT spark_year(1)").await.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refused.contains("year(bigint): Spark's year takes a date, a timestamp or text of one"), "{refused}");
     }
 }
