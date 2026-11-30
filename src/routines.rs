@@ -1424,6 +1424,44 @@ mod tests {
     use crate::expander::named_apart;
     use crate::text::args;
 
+    /// A session's search path is written in by the door (`path::door`), and the door keeps its print's parse, so the
+    /// front and the engine read that tree and nothing parses the placed text again (11-30 audit M6): a query, a write,
+    /// `t AT (VERSION => 1)` (read by the door after its text pass) and a `current_schema()` (`path::currents`).
+    #[tokio::test]
+    async fn the_doors_placed_text_is_parsed_once() -> Result<()> {
+        let lake = Lake::open(&format!("memory://placed-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let scope = crate::auth::Principal::node().scope;
+        let session = format!("placed-{}", uuid::Uuid::new_v4().simple());
+        crate::temp::SESSION
+            .scope(crate::temp::named(&lake, Some(session.clone())), async {
+                crate::temp::with(&session, true, |x| Ok(x.settings.insert("search_path".into(), "crm".into())))?;
+                for (sql, want) in [
+                    ("SELECT a FROM t", "SELECT a FROM crm.t"),
+                    ("INSERT INTO t VALUES (1)", "INSERT INTO crm.t VALUES (1)"),
+                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t"),
+                ] {
+                    crate::context::scope(async {
+                        let placed = crate::path::door(&lake, sql, &Default::default()).await?;
+                        assert_eq!(placed, want, "{sql}");
+                        assert!(crate::context::already(&placed).is_some(), "the door's print is kept as its parse: {sql}");
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
+                    // (the front reads the door's tree; `t AT (…)` comes out as its table's spec, `"at:…"`, which names it too)
+                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?.text;
+                    assert!(front.contains("crm.t") || front.contains("\"at:"), "{sql}: {front}");
+                }
+                crate::context::scope(async {
+                    let current = crate::path::currents(&lake, "SELECT current_schema() AS s");
+                    assert_eq!(current, "SELECT 'crm' AS s");
+                    assert!(crate::context::already(&current).is_some(), "currents keeps its print's parse too");
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+            })
+            .await
+    }
+
     /// A statement only the fallback dialect reads (a list comprehension) comes out of the front as its tree's text, which
     /// GenericDialect reads, even when nothing else of the front had work in it: nothing after the front reads the fallback's
     /// forms (`front::expand`).

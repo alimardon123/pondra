@@ -194,7 +194,7 @@ pub async fn door(lake: &Lake, sql: &str, skip: &HashSet<String>) -> Result<Stri
     if !apply(&path, skip, &w, &mut stmts) {
         return Ok(sql.to_string());
     }
-    Ok(stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n"))
+    Ok(crate::text::text_kept(stmts)) // (kept as its print's parse: the front and the engine read this tree, not a second parse)
 }
 
 /// Stored SQL (a view's query) with its `current_*` as the reader's session has them: its path, else
@@ -217,7 +217,7 @@ fn currents_of(path: &Path, sql: &str) -> String {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
     match walk.changed {
-        true => stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n"),
+        true => crate::text::text_kept(stmts), // (kept, as `door` keeps its own)
         false => sql.to_string(),
     }
 }
