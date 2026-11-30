@@ -318,6 +318,20 @@ fn may_in(who: &Principal, action: Action, object: Object, sql: bool) -> Result<
 /// and a door still writes no row of Pondra's own tables for it. Work with neither is refused (`nobody`).
 pub fn may_here(action: Action, object: Object) -> anyhow::Result<()> { Ok(may(&served(action)?, action, object)?) }
 
+/// May `who` (None: the request being served) do `action` to `table` as SQL's own write does (`may_run`'s ask, for a
+/// writer SQL opens: `writer::Ask::Sql`)?
+pub fn may_sql(who: Option<&Principal>, action: Action, table: &str) -> anyhow::Result<()> {
+    let served;
+    let who = match who {
+        Some(who) => who,
+        None => {
+            served = self::served(action)?;
+            &served
+        }
+    };
+    Ok(may_in(who, action, Object::Table(table), true)?)
+}
+
 /// The principal of the request being served: the node's own work's is an admin token.
 fn served(action: Action) -> Result<Principal, Refusal> {
     match crate::auth::current() {
