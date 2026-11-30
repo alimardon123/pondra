@@ -30,6 +30,18 @@ QUERIES = {
 }
 
 
+def caught_up(port, wait=90):
+    """A node's metrics once it answers them: a follower just started answers 503 until it has caught up with its leader."""
+    deadline = time.time() + wait
+    while True:
+        try:
+            return metrics(port)
+        except RuntimeError as e:
+            if not str(e).startswith("503") or time.time() > deadline:
+                raise
+            time.sleep(0.5)
+
+
 def run(lake, skew_mb, first):
     scratch = os.path.join(harness.tempfile.gettempdir(), f"pondra-skew-{os.getpid()}")
     env = lambda i: {"PONDRA_SKEW_MB": str(skew_mb), "PONDRA_BROADCAST_MB": "0", "PONDRA_CACHE_DIR": f"{scratch}/{i}",
@@ -47,7 +59,7 @@ def run(lake, skew_mb, first):
         call(port, "POST", "/sql", b"INSERT INTO d SELECT value, value % 97 FROM generate_series(0, 100000)")
         call(port, "POST", "/sql", b"INSERT INTO d VALUES (0, 1), (0, 2)")
         call(port, "POST", "/tier", timeout=3600)
-    before = [metrics(A.port + i) for i in range(A.nodes)]
+    before = [caught_up(A.port + i) for i in range(A.nodes)]
     out = {}
     for name, sql in QUERIES.items():
         once = lambda: (sql + f" -- {next(RUNS)}").encode()

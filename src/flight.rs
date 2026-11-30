@@ -485,11 +485,11 @@ enum Sent {
 }
 
 /// How a statement whose answer was handed over ended, for its answer's `End` (`query::Pieces::end`).
-fn ended<T>(out: Result<Result<T, Status>, String>) -> Result<(), String> {
+fn ended<T>(out: Result<Result<T, Status>, String>) -> anyhow::Result<()> {
     match out {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(status)) => Err(status.message().to_string()),
-        Err(panicked) => Err(panicked),
+        Ok(Err(status)) => Err(anyhow::anyhow!(status.message().to_string())),
+        Err(panicked) => Err(anyhow::anyhow!(panicked)),
     }
 }
 
@@ -505,11 +505,12 @@ where
     let ear = crate::routines::Ear::default(); // (what the statement says before its first row: the response's headers, as HTTP's)
     let heard = ear.clone();
     let sent = worked(w, lake, session, async move {
-        let (hand, mut handed) = tokio::sync::oneshot::channel();
+        let (hand, handed) = tokio::sync::oneshot::channel();
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
         // over, the rest runs aside: then those two go on it, and only then, as an HTTP request's do)
         let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
         let pieces = crate::query::Pieces::new(hand);
+        let mut handed = handed; // (after `pieces`, so dropped before it: the hand's sender, dropped with no receiver, then wakes no one; dropped after, it woke this task for nothing, a context switch a statement)
         let mut go = Box::pin(heard.scope(crate::query::PIECES.scope(pieces.clone(), f)));
         tokio::select! {
             biased;
@@ -518,7 +519,7 @@ where
                     // (handed as the statement ended: its rows still come in pieces, then its End, which waits aside for room
                     // in the answer's two parts: the client reads none until this returns)
                     let how = ended(Ok(done));
-                    held.tasks.aside(crate::auth::caller(), async move { pieces.end(how).await });
+                    held.tasks.aside(crate::auth::caller(), async move { pieces.end(how, vec![]).await }); // (all it said: the headers)
                     Ok(Sent::Pieces(h, held.drain.carried()))
                 }
                 Err(_) => done.map(|flown| Sent::Whole(flown, held.drain.carried())), // (its messages are written as the client reads them, as the pieces' are)
@@ -527,7 +528,8 @@ where
                 // (the rest of the statement runs on the queries' runtime while the client reads its pieces, as the request that
                 // asked; the answer's End goes once it has ended: `Pieces::end`)
                 let rest = crate::panics::work(&held, true, in_session(session, go));
-                held.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await)).await });
+                // (what it says after its first row is the run log's until Flight's final metadata carries it)
+                held.tasks.aside(crate::auth::caller(), async move { pieces.end(ended(rest.await), vec![]).await });
                 Ok(Sent::Pieces(h, held.drain.carried()))
             }
         }

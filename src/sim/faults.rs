@@ -72,6 +72,8 @@ pub struct Faults {
     clock_off_ms: std::sync::atomic::AtomicI64,
     /// The release it says it runs, when not the build's (`say_release`).
     release: Mutex<Option<String>>,
+    /// A shuffle it coordinates keeps its pieces in the store (`keep_pieces_in_store`).
+    pieces_in_store: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Faults {
@@ -92,6 +94,7 @@ impl Faults {
             trips: Default::default(),
             clock_off_ms: Default::default(),
             release: Default::default(),
+            pieces_in_store: Default::default(),
         })
     }
 
@@ -115,6 +118,13 @@ impl Faults {
     /// It says it runs release `r`, from its next start on: a member of a rolling upgrade, which makes another release's
     /// plans (`NodeState::release`).
     pub fn say_release(&self, r: &str) { *lock(&self.release) = Some(r.into()); }
+
+    /// From its next start, a shuffle this member coordinates keeps its pieces in the lake's store, not with the members
+    /// that made them (`spmd::pieces::InStore`), so a test runs its shuffles both ways.
+    pub fn keep_pieces_in_store(&self) { self.pieces_in_store.store(true, std::sync::atomic::Ordering::Relaxed); }
+
+    /// Does a shuffle it coordinates keep its pieces in the store (`keep_pieces_in_store`)?
+    pub fn pieces_in_store(&self) -> bool { self.pieces_in_store.load(std::sync::atomic::Ordering::Relaxed) }
 
     /// The release it says it runs, when set (`say_release`).
     pub fn release(&self) -> Option<String> { lock(&self.release).clone() }
