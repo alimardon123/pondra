@@ -22,4 +22,9 @@ linux-x64 163500000 58700000
 # of ddl.rs (each 10-20% larger, most of them unchanged) and sqlparser's derived Eq and Hash, where the 16 codegen units
 # now inline differently; nothing is added that main lacks. The shipped program (one codegen unit) stays held by linux-x64.
 # Again about 2% for growth.
-linux-x64-release 332900000 96500000
+# 11-30, #988 (step 11.7: a shuffled join whose one side came out small goes broadcast after all): main with it, the train's
+# run 46473109556, is 332,603,280 bytes, its download 96,528,282, 28 KB past the line. The same branch on an older main
+# with 11.8a and 11.8b on top (run 46473052934) was 96,424,348, so main itself grew at least 104 KB since then: most of the
+# bytes over are main's own growth since 11-09. 11.7's own are its rule in skew.rs and the two sides' takes in spmd.rs.
+# Again about 2% for growth.
+linux-x64-release 339300000 98500000
