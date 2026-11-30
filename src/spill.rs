@@ -4,9 +4,9 @@
 //! node's scratch disk beyond that — Arrow IPC, one file per piece (`PONDRA_SHUFFLE_MEMORY_MB`). The next
 //! step reads it back a piece at a time, here or over HTTP, so what a shuffle can move is bounded
 //! by disk, not by memory. A piece is the unit everywhere: it is what is written and what crosses
-//! the wire (length-prefixed, `Frames`); a partition of the next step reads a `chain` of them, in
-//! node order, so the same query adds up the same rows the same way every time. Everything a job
-//! wrote goes when the job does.
+//! the wire (length-prefixed, `Frames`); a partition of the next step reads a chain of them, in
+//! node order, so the same query adds up the same rows the same way every time, each piece as soon
+//! as it is in (`Fill`, `streamed`). Everything a job wrote goes when the job does.
 use crate::node_state::NodeState;
 use anyhow::{Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -255,6 +255,191 @@ impl PartitionStream for Chain {
     }
 }
 
+/// A bucket that fills while it is read (redesign step 11, piece 11.4a): the pieces a take has brought in so far, in the
+/// order they came, then its end, or why it has none. A take fills it as the pieces arrive (`spmd::pieces`), and the
+/// partition above reads each piece as soon as it is in (`streamed`), so a step's operators start on a bucket's first
+/// piece, not after every sender's last. A clone is the same bucket.
+#[derive(Clone)]
+pub struct Fill(tokio::sync::watch::Receiver<Filled>);
+
+/// What a `Fill` holds so far.
+#[derive(Default)]
+struct Filled {
+    pieces: Vec<Piece>,
+    end: Option<std::result::Result<(), (&'static str, String)>>, // (its error's SQLSTATE and words: an error isn't Clone, and every reader of the bucket gets it)
+}
+
+impl Fill {
+    /// A bucket already whole (this node's own, kept by the step that made it).
+    pub fn whole(bucket: Spill) -> Fill {
+        let (_, rx) = tokio::sync::watch::channel(Filled { pieces: bucket.parts(), end: Some(Ok(())) });
+        Fill(rx)
+    }
+
+    /// Its pieces as they come in, in order; Err where its take failed, or ended without saying its bucket was whole.
+    fn pieces(self, waits: Arc<Waits>) -> impl futures::Stream<Item = Result<Piece>> {
+        futures::stream::try_unfold((self.0, 0), move |(mut rx, i)| {
+            let waits = waits.clone();
+            async move {
+                loop {
+                    let next = {
+                        let held = rx.borrow_and_update();
+                        match (held.pieces.get(i), &held.end) {
+                            (Some(p), _) => Some(Some(p.clone())),
+                            (None, Some(Ok(()))) => Some(None),
+                            (None, Some(Err((code, said)))) => return Err(crate::codes::coded(code, said.clone())),
+                            (None, None) => None,
+                        }
+                    };
+                    match next {
+                        Some(Some(p)) => return Ok(Some((p, (rx, i + 1)))),
+                        Some(None) => return Ok(None),
+                        None => {
+                            waits.start();
+                            let changed = rx.changed().await;
+                            waits.stop();
+                            // (its filler gone: what it sent last is still read, and a bucket it never ended is an error, never a short one)
+                            if changed.is_err() && rx.borrow().pieces.len() <= i && rx.borrow().end.is_none() {
+                                anyhow::bail!("a take ended before its bucket did");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// What fills a `Fill`: a take's, which keeps each piece as it comes (on this node's disk, or in memory while it is
+/// small) and says when the bucket is whole, or why it isn't.
+pub struct Filler {
+    tx: tokio::sync::watch::Sender<Filled>,
+    dir: PathBuf,
+    name: String,
+    made: usize, // files written so far
+    held: usize, // bytes it keeps in memory
+    metrics: Arc<crate::metrics::Metrics>,
+}
+
+impl Filler {
+    /// An empty bucket and what fills it, writing its pieces into `dir` as `{name}-{n}.arrow`, counted into `metrics`
+    /// (its job's node's).
+    pub fn new(dir: PathBuf, name: String, metrics: &Arc<crate::metrics::Metrics>) -> (Filler, Fill) {
+        let (tx, rx) = tokio::sync::watch::channel(Filled::default());
+        (Filler { tx, dir, name, made: 0, held: 0, metrics: metrics.clone() }, Fill(rx))
+    }
+
+    /// Keep one piece, as it came: in memory while what the bucket keeps there stays small (an eighth of a piece, as a
+    /// bucket read whole keeps its one small piece: `Spill::keep`), else written to disk.
+    pub fn keep(&mut self, piece: &[u8]) -> Result<()> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        crate::metrics::add(&self.metrics.wire, piece.len() as u64);
+        crate::metrics::add(&self.metrics.received, piece.len() as u64);
+        let kept = match self.held + piece.len() < self::piece() / 8 {
+            true => {
+                self.held += piece.len();
+                Piece::Rows(crate::log::decode(piece)?)
+            }
+            false => {
+                // (into its job's folder, which its take made: one cleared since, its job over, fails the write)
+                let path = self.dir.join(format!("{}-{}.arrow", self.name, self.made));
+                std::fs::write(&path, piece)?;
+                self.made += 1;
+                Piece::File(path)
+            }
+        };
+        self.tx.send_modify(|f| f.pieces.push(kept));
+        Ok(())
+    }
+
+    /// The bucket is whole.
+    pub fn end(self) { self.tx.send_modify(|f| f.end = Some(Ok(()))); }
+
+    /// The bucket is `bucket`, whole: one this node made (a streamed job's own, once its step has kept it).
+    pub fn adopt(self, bucket: Spill) {
+        self.tx.send_modify(|f| {
+            f.pieces.extend(bucket.parts());
+            f.end = Some(Ok(()));
+        });
+    }
+
+    /// The bucket won't be whole: `e` is what its readers get, its SQLSTATE kept.
+    pub fn fail(self, e: &anyhow::Error) { self.tx.send_modify(|f| f.end = Some(Err((crate::codes::of(e), format!("{e:#}"))))); }
+
+    /// Nobody reads the bucket any more (the step that took it ended, or was given up on).
+    pub fn unread(&self) -> bool { self.tx.is_closed() }
+}
+
+/// How long a step's partitions waited for pieces still on their way: the time at least one of them waited, added to
+/// its node's `wait_us` (`pondra_shuffle_wait_seconds_total`) as each wait ends.
+pub struct Waits {
+    waiting: std::sync::Mutex<(usize, Option<crate::clock::Instant>)>,
+    metrics: Arc<crate::metrics::Metrics>,
+}
+
+impl Waits {
+    pub fn new(metrics: &Arc<crate::metrics::Metrics>) -> Arc<Waits> { Arc::new(Waits { waiting: Default::default(), metrics: metrics.clone() }) }
+
+    fn start(&self) {
+        let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        w.0 += 1;
+        w.1.get_or_insert_with(crate::clock::Instant::now);
+    }
+
+    fn stop(&self) {
+        let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        w.0 -= 1;
+        if w.0 == 0 {
+            if let Some(since) = w.1.take() {
+                crate::metrics::add(&self.metrics.wait_us, since.elapsed().as_micros() as u64);
+            }
+        }
+    }
+}
+
+/// Buckets read one after another as one partition, each as it fills, in the order given (node order, as `chain`'s),
+/// every batch checked against `schema`: a member that planned the query apart is an error, never rows of another shape.
+pub fn streamed(buckets: Vec<Fill>, schema: SchemaRef, waits: Arc<Waits>) -> Arc<dyn PartitionStream> {
+    Arc::new(Streamed { buckets, schema, waits })
+}
+
+struct Streamed {
+    buckets: Vec<Fill>,
+    schema: SchemaRef,
+    waits: Arc<Waits>,
+}
+
+impl std::fmt::Debug for Streamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Streamed({} buckets)", self.buckets.len()) }
+}
+
+impl PartitionStream for Streamed {
+    fn schema(&self) -> &SchemaRef { &self.schema }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let schema = self.schema.clone();
+        let read = move |piece: Piece| {
+            let schema = schema.clone();
+            async move {
+                let rows = match piece {
+                    Piece::File(path) => crate::log::decode(&tokio::fs::read(path).await?)?,
+                    Piece::Rows(rows) => rows,
+                };
+                if let Some(other) = rows.iter().map(|b| b.schema()).find(|s| s.fields() != schema.fields()) {
+                    anyhow::bail!("nodes planned the query differently: {schema:?} / {other:?}");
+                }
+                Ok::<_, anyhow::Error>(futures::stream::iter(rows.into_iter().map(Ok)))
+            }
+        };
+        let waits = self.waits.clone();
+        let pieces = futures::stream::iter(self.buckets.clone()).flat_map(move |b| b.pieces(waits.clone()).boxed());
+        let stream = pieces.and_then(read).try_flatten().map_err(crate::codes::for_datafusion);
+        Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream))
+    }
+}
+
 /// Held while a job's spilled results are being sent: what it wrote goes when it is dropped,
 /// whether the stream finished or the reader walked away.
 pub struct Gone(pub String, pub Arc<NodeState>);
@@ -328,6 +513,46 @@ mod tests {
         assert_eq!(other.metrics.wire.load(Relaxed), 0, "not the sender's");
         clear(&job, &one);
         clear(&job, &other);
+    }
+
+    /// A filling bucket is read as it fills (redesign step 11, piece 11.4a): its first piece before its last is in. A take
+    /// that ended without saying its bucket was whole is an error, never a short bucket, and a failed take's SQLSTATE
+    /// reaches every reader.
+    #[tokio::test]
+    async fn a_filling_bucket_is_read_as_it_fills_and_a_cut_one_is_an_error() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let node = NodeState::unhosted();
+        let job = format!("filling-{}", uuid::Uuid::new_v4().simple());
+        let batch = |v: i64| RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![v])) as ArrayRef)]).unwrap();
+        let (schema, piece) = (batch(0).schema(), |v| crate::log::encode_ipc(&[batch(v)]).unwrap());
+        let (ctx, waits) = (Arc::new(TaskContext::default()), Waits::new(&node.metrics));
+        let read = |fill: Fill| streamed(vec![fill], schema.clone(), waits.clone()).execute(ctx.clone());
+        let five = std::time::Duration::from_secs(5);
+        let v = |b: &RecordBatch| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+
+        let (mut filler, fill) = Filler::new(dir(&job, &node).unwrap(), "whole".into(), &node.metrics);
+        let mut rows = read(fill);
+        filler.keep(&piece(1)).unwrap();
+        let first = tokio::time::timeout(five, rows.next()).await.expect("the first piece, before the bucket is whole").unwrap().unwrap();
+        assert_eq!(v(&first), 1);
+        filler.keep(&piece(2)).unwrap();
+        filler.end();
+        let rest: Vec<RecordBatch> = tokio::time::timeout(five, rows.try_collect()).await.unwrap().unwrap();
+        assert_eq!(rest.iter().map(v).collect::<Vec<_>>(), [2]);
+
+        let (mut filler, fill) = Filler::new(dir(&job, &node).unwrap(), "cut".into(), &node.metrics);
+        filler.keep(&piece(3)).unwrap();
+        drop(filler); // (its take gone, the bucket never said whole)
+        let cut = tokio::time::timeout(five, read(fill).try_collect::<Vec<_>>()).await.unwrap().expect_err("a cut bucket is an error, never a short one");
+        assert!(cut.to_string().contains("a take ended before its bucket did"), "{cut}");
+
+        let (filler, fill) = Filler::new(dir(&job, &node).unwrap(), "failed".into(), &node.metrics);
+        filler.fail(&crate::codes::coded("53100", "the disk is full"));
+        for _ in 0..2 {
+            let e = tokio::time::timeout(five, read(fill.clone()).try_collect::<Vec<_>>()).await.unwrap().expect_err("every reader gets the take's error");
+            assert_eq!(crate::codes::of(&anyhow::Error::from(e)), "53100");
+        }
+        clear(&job, &node);
     }
 
     /// Two nodes in one process run one job (a cluster's, in a test): each spills into a folder of its own, its disk

@@ -54,6 +54,10 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// Whether a scan of its files gives each row's place in its file (`place`: what a lake's own row ids are read by,
     /// `lake_scan.rs`). false: such a scan of its files is refused, naming it.
     fn numbers(&self) -> bool { false }
+    /// Whether a part of one of its files is read by a range of its bytes (`PartitionedFile::range`: Parquet's reader takes
+    /// the row groups whose middle falls in it), so one big file is shared out among members by ranges
+    /// (`table_formats::splits`). false: its files are read whole.
+    fn ranges(&self) -> bool { false }
 }
 
 /// A file's bytes where they are, read by range: a lookup reads only a file's index and the blocks it needs.
@@ -337,7 +341,7 @@ mod tests {
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
             let key = path.to_str().unwrap().trim_start_matches('/').to_string();
             let stats = Arc::new(datafusion::common::Statistics::new_unknown(&schema));
-            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, stats, modified: None, format }
+            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format }
         };
         let files_of = |files| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None };
         let ctx = datafusion::prelude::SessionContext::new();

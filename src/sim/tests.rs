@@ -1135,3 +1135,83 @@ async fn a_spread_join_answers_alike_with_its_pieces_on_the_members_or_in_the_st
         }
     }
 }
+
+/// A shuffle's steps run at once on every member, each step's takes waiting for the pieces of the step below (step 11,
+/// piece 11.4b: `spmd::Shuffle::streamed`), or one after another (`Faults::step_shuffles`). Over three members, a query
+/// of two exchanges and one with a scalar subquery answer as on one either way, and the coordinator's trace of their
+/// steps says they overlapped only when they ran at once (member 2's calls are slow, so its step 0 ends late). Then a
+/// member killed as its first step has kept its pieces: the query still answers as on one, over the two left; run at
+/// once, it was given up whole and run again one step after another first (`pondra_shuffle_reruns_total`), which then
+/// left the dead member out (`spmd::Dead`).
+#[tokio::test(start_paused = true)]
+async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_another_and_through_a_kill() {
+    use super::faults::Op;
+    for seed in seeds() {
+        for stepped in [false, true] {
+            let way = if stepped { "one step after another" } else { "all steps at once" };
+            let c = Cluster::new(seed, 3);
+            for m in 0..3 {
+                if stepped {
+                    c.faults(m).step_shuffles();
+                }
+                c.start(m).await.unwrap();
+            }
+            c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+            for i in 0..4 {
+                c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+            }
+            for m in 1..3 {
+                c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            }
+            let reruns = || async {
+                let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+                let metrics = String::from_utf8_lossy(&metrics).to_string();
+                let of = |r: &str| metrics.lines().find(|l| l.starts_with("pondra_shuffle_reruns_total") && l.contains(&format!("reason=\"{r}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
+                (of("failed"), of("out_of_room"))
+            };
+            let history = |mark: String, column: &'static str| {
+                let c = &c;
+                async move {
+                    let sql = format!("SELECT {column} FROM pondra.history WHERE statement LIKE '%-- {mark}' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL");
+                    let a = c.sql(0, &sql).await.ok()?;
+                    rows(&a).first().map(|r| r[column].clone())
+                }
+            };
+            let queries = [
+                "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1",
+                "SELECT v, count(*) AS n, sum(k) AS s FROM t WHERE k > (SELECT avg(k) FROM t) GROUP BY v ORDER BY v",
+            ];
+            c.faults(2).set(Op::Call, Odds { fail: 0.0, lost: 0.0, slow: Duration::from_millis(200) }); // (its step 0 ends late)
+            for (i, q) in queries.iter().enumerate() {
+                let here = c.sql(0, q).await.unwrap();
+                let (status, spread) = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- q{i}").into_bytes()).await.unwrap();
+                assert_eq!(status, 200, "seed {seed}, {way}: {}", String::from_utf8_lossy(&spread));
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}, {way}: query {i}'s spread answer");
+                c.until("the spread query's history", Duration::from_secs(30), || async { history(format!("q{i}"), "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+                let trace = history(format!("q{i}"), "trace").await.unwrap();
+                let spans: Vec<serde_json::Value> = serde_json::from_str(trace.as_str().unwrap()).unwrap();
+                let of = |what: &str| spans.iter().filter(|s| s["what"] == what).map(|s| (s["at"].as_f64().unwrap(), s["at"].as_f64().unwrap() + s["ms"].as_f64().unwrap())).collect::<Vec<_>>();
+                let (first, second) = (of("step 0"), of("step 1"));
+                assert!(first.len() == 3 && second.len() == 3, "seed {seed}, {way}: query {i} shuffled over three members: {trace}");
+                let began = second.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+                let ended = first.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+                assert_eq!(began + 0.001 < ended, !stepped, "seed {seed}, {way}: query {i}'s step 1 began at {began} ms, its step 0 ended at {ended} ms: {trace}");
+                println!("seed {seed}, {way}: query {i} answered as on one node; step 1 began at {began:.1} ms, step 0 ended at {ended:.1} ms");
+            }
+            assert_eq!(reruns().await, (Some(0.0), Some(0.0)), "seed {seed}, {way}: no shuffle was run again");
+            // Member 2 killed as its first step has kept its pieces: the others may be taking them, or waiting for them.
+            c.faults(2).stop_at("after_shuffle_put", 1.0);
+            let q = queries[0];
+            let here = c.sql(0, q).await.unwrap();
+            let (status, spread) = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- killed").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}, {way}: {}", String::from_utf8_lossy(&spread));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}, {way}: the answer through the kill");
+            assert!(!c.up(2), "seed {seed}, {way}: member 2 was killed at its point, and the query answered over the two left");
+            let (failed, room) = reruns().await;
+            assert_eq!((failed, room), (Some(if stepped { 0.0 } else { 1.0 }), Some(0.0)), "seed {seed}, {way}: run at once, it was given up whole once and run again one step after another");
+            println!("seed {seed}, {way}: a member killed mid-query, the query answered as on one node over the two left");
+        }
+    }
+}
