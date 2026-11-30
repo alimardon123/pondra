@@ -70,6 +70,8 @@ pub struct Faults {
     trips: Mutex<Vec<(crate::clock::Instant, String)>>,
     /// How far its machine's clock reads from the sim's, in ms (`clock_off`).
     clock_off_ms: std::sync::atomic::AtomicI64,
+    /// The release it says it runs, when not the build's (`say_release`).
+    release: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Faults {
@@ -89,6 +91,7 @@ impl Faults {
             far: Default::default(),
             trips: Default::default(),
             clock_off_ms: Default::default(),
+            release: Default::default(),
         })
     }
 
@@ -108,6 +111,13 @@ impl Faults {
 
     /// How far its machine's clock reads off the sim's, in ms (`clock_off`).
     pub fn clock_off_ms(&self) -> i64 { self.clock_off_ms.load(SeqCst) }
+
+    /// It says it runs release `r`, from its next start on: a member of a rolling upgrade, which makes another release's
+    /// plans (`NodeState::release`).
+    pub fn say_release(&self, r: &str) { *lock(&self.release) = Some(r.into()); }
+
+    /// The release it says it runs, when set (`say_release`).
+    pub fn release(&self) -> Option<String> { lock(&self.release).clone() }
 
     /// No call meets any fault from now on: no odds, nothing frozen or cut, no point to stop at, the bucket near.
     pub fn calm(&self) {

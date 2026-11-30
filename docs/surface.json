@@ -429,6 +429,7 @@
   "pondra_shuffle_wait_seconds_total",
   "pondra_shuffled_queries_total",
   "pondra_skew_splits_total",
+  "pondra_spread_fewer_total",
   "pondra_spread_queries_total",
   "pondra_table_bytes",
   "pondra_table_entry_bytes",

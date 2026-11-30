@@ -267,16 +267,16 @@ impl App {
         // first byte. Only a door's answer (`answering`): never a query inside another one, nor one a write or a script reads)
         let cap = scope.max_rows().filter(|_| top && ANSWERING.try_with(|_| ()).is_ok());
         let run = async {
-            let nodes = if spread == Some("0") || self.here_only_for(query, scope).await { vec![] } else { self.members.nodes() };
+            let over = if spread == Some("0") || self.here_only_for(query, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
             // (boxed, and only with nodes to spread over: its future is 300 KB, which every query on one node carried)
-            let spread_out = match nodes.len() > 1 {
-                true => Box::pin(crate::spmd::query(&self.lake, &nodes, self.members.me(), query, spread == Some("1"), scope)).await,
+            let spread_out = match over.live > 1 {
+                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), query, spread == Some("1"), scope)).await,
                 false => Ok(None),
             };
             match spread_out {
                 Ok(Some(batches)) => {
                     crate::guard::ran_spread(&self.lake, query, start.elapsed());
-                    crate::history::spread(nodes.len());
+                    crate::history::spread(over.nodes.len());
                     return Ok((batches, true));
                 }
                 Ok(None) => {}

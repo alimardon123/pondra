@@ -194,6 +194,10 @@ pub async fn require(lake: &Lake, n: u32, what: &str) -> Result<()> {
     set(lake, n).await
 }
 
+/// A heartbeat's answer: each live member's release, as JSON (`Cluster::releases`), which a follower spreads its queries by
+/// (`Members::alike`). A header, so a follower of an older release reads the answer's body as it always did.
+pub const RELEASES_HEADER: &str = "x-pondra-releases";
+
 /// The newest format a node knows, from what it said (`headers`; a node that says nothing is from
 /// before formats: 0).
 pub fn said(headers: &http::HeaderMap) -> (String, u32) {

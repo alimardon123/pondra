@@ -994,3 +994,52 @@ async fn a_revoke_on_the_leader_ends_a_followers_stream_with_its_commit() {
         assert!(after < Duration::from_millis(500), "seed {seed}: the follower's stream ended {after:?} after the REVOKE on the leader");
     }
 }
+
+/// A rolling upgrade (step 11, plan versions): one member of three says another release. A query worth spreading
+/// spreads over the two that say the same one, never the third, which would plan it apart; it is counted
+/// (`pondra_spread_fewer_total{reason="release"}`), and answers as it does here alone.
+#[tokio::test(start_paused = true)]
+async fn a_query_spreads_only_over_the_members_that_run_its_release() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.faults(2).say_release("0.0.1-older");
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT v, count(*) AS n, sum(k) AS s FROM t GROUP BY v ORDER BY v";
+        let here = c.sql(0, q).await.unwrap();
+        let (status, spread) = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the spread answer");
+        let on = || async {
+            let a = c.sql(0, "SELECT nodes FROM pondra.history WHERE statement LIKE '%GROUP BY v%' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL").await.ok()?;
+            rows(&a).first()?["nodes"].as_i64()
+        };
+        c.until("the spread query's history", Duration::from_secs(30), || async { on().await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(on().await, Some(2), "seed {seed}: it spread over the two members of its release");
+        let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+        let metrics = String::from_utf8_lossy(&metrics).to_string();
+        let fewer = metrics.lines().find(|l| l.starts_with("pondra_spread_fewer_total") && l.contains("reason=\"release\"")).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
+        assert_eq!(fewer, Some(1.0), "seed {seed}: the member left out is counted\n{metrics}");
+        // (a follower knows the others' releases from its leader's answer: it spreads over the same two)
+        let (status, spread) = c.ask(1, "POST", "/sql?spread=1", format!("{q} -- from a follower").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the follower's spread answer");
+        let from = || async {
+            let a = c.sql(0, "SELECT nodes FROM pondra.history WHERE statement LIKE '%from a follower%' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL").await.ok()?;
+            rows(&a).first()?["nodes"].as_i64()
+        };
+        c.until("the follower's query's history", Duration::from_secs(30), || async { from().await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(from().await, Some(2), "seed {seed}: the follower spread it over the two members of its release");
+        println!("seed {seed}: spread over the 2 members of its release from the leader and a follower, the third left out and counted");
+    }
+}
