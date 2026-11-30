@@ -373,6 +373,7 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `F.sum`, `F.avg`, `F.mean`, `F.min`, `F.max` | the aggregate of a column |
 | `F.count(col)`, `F.countDistinct(col)`, `F.count_distinct(col)` | the rows, or the distinct values |
 | `F.approx_count_distinct(col)` | the distinct values, estimated by the node. An `rsd` raises `NotImplementedError`: the node's estimate takes no error to aim at |
+| `F.mode(col, deterministic)` | the most frequent value of the group, NULLs passed over; a tie goes to the smallest of the tied values, which is PySpark's answer with `deterministic=True` and one it may give without |
 | `F.first(col)`, `F.last(col)` | the first and last value, in the order of the rows; after a sort (`orderBy`) in that order. Nulls count (see the caution) |
 | `F.stddev(col)`, `F.variance(col)` | the sample standard deviation and variance |
 | `F.collect_list(col)`, `F.array_agg(col)` | the values of the group, as a list, the nulls left out |
@@ -422,6 +423,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 |---|---|
 | `F.abs`, `F.sqrt`, `F.exp`, `F.floor`, `F.ceil` | the absolute value, square root, e to the power, and the whole number below or above |
 | `F.round(col, scale)` | rounds half up to `scale` decimals |
+| `F.bround(col, scale)` | rounds half even (2.5 is 2, 3.5 is 4, -2.5 is -2) to `scale` decimals, a negative one to tens, hundreds, …; a whole number and a float keep their type, and a float rounds on its shortest decimal, as Spark's (2.675 is 2.68 to 2 places). A DECIMAL(p, s) gives DECIMAL(p - s + 1 + min(s, scale), min(s, scale)), Spark's type |
 | `F.pow(a, b)` | `a` to the power `b` |
 | `F.log(col)` | the natural logarithm of one column |
 | `F.greatest(*cols)`, `F.least(*cols)` | the largest and smallest of the columns in each row |

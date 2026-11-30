@@ -314,6 +314,15 @@ def countDistinct(c, *more):
 count_distinct = countDistinct
 
 
+def mode(col, deterministic=False):
+    """The most frequent value of the group, NULLs passed over (NULL where there is none). A tie goes to the smallest of the
+    tied values: PySpark's answer with `deterministic=True`, and one of the answers it may give without (it may pick any).
+    `spark_mode` on the node."""
+    x = _col(col)
+    label = f"mode() WITHIN GROUP (ORDER BY {x._name} DESC)" if deterministic else f"mode({x._name})"
+    return Column(f"spark_mode({x.sql})", label)
+
+
 def approx_count_distinct(c, rsd=None):
     """The node's estimate. PySpark aims its estimate at an rsd, which the node's doesn't take: so an rsd is refused."""
     if rsd is not None:
@@ -411,6 +420,16 @@ def map_entries(col):
     _dedup_refused("map_entries")
     m = _col(col)
     return Column(f"map_entries({m.sql})", f"map_entries({m._name})")
+
+
+def bround(c, scale=None):
+    """Rounds half even (2.5 is 2, 3.5 is 4, -2.5 is -2) to `scale` places (0 without one; a negative one to tens,
+    hundreds, …), as Spark's: a whole number and a float keep their type, a float rounds on its shortest decimal (2.675 is
+    2.68 to 2 places). `spark_bround` on the node; the scale is a number, or `F.lit` of one."""
+    x = _col(c)
+    scale = 0 if scale is None else scale
+    s = _lit(int(scale)) if isinstance(scale, (int, float)) and not isinstance(scale, bool) else _arg(scale)
+    return Column(f"spark_bround({x.sql}, {s.sql})", f"bround({x._name}, {_name_of(scale)})")
 
 
 def abs(c):  # noqa: A001
