@@ -236,7 +236,7 @@ pub struct Expanded {
     pub text: String,
     pub tree: Option<crate::context::Parsed>,
     /// Whether `text` is the front's input as it came: no text pass, host statement or tree pass changed it, so a place
-    /// in its plan (a DataFusion span, E1) is a place in the caller's text (`statement::ran`, `parsed::spanned`).
+    /// in its plan (a DataFusion span, E1) is a place in the caller's text (`statement::ran`, `statement::spanned`).
     pub sent: bool,
 }
 

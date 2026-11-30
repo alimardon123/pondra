@@ -119,7 +119,7 @@ enum Ran<O> {
 /// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
 /// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
 /// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
-/// read changed it), so a plain statement's plan error may say where it stood (`parsed::spanned`, E1).
+/// read changed it), so a plain statement's plan error may say where it stood (`spanned`, E1).
 async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W, as_sent: bool) -> Result<Ran<W::Own>> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
@@ -129,12 +129,11 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
         if let Some((sent, one)) = plain_of(app, &req.sql, &who.scope).await? {
             if !crate::txn::open() {
                 crate::query::mark("request read and checked");
-                // (a place in its plan is one in the caller's text when no language read and no front changed it: E1)
-                let start = (as_sent && one.sent).then(|| req.sql.find(one.text.as_str())).flatten();
                 let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, wire)).await; // (the audit log and history keep it as it was sent)
-                return answer.map(Ran::Plain).map_err(|e| match start {
-                    Some(at) => crate::parsed::spanned(&req.sql, at, &one.text, e),
-                    None => e,
+                // (a place in its plan is one in the caller's text when no language read and no front changed it: E1)
+                return answer.map(Ran::Plain).map_err(|e| match as_sent && one.sent {
+                    true => spanned(&req.sql, &one.text, e),
+                    false => e,
                 });
             }
         }
@@ -154,6 +153,21 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
         }
     });
     Ok(Ran::Script(out?.whole().await?))
+}
+
+/// `e` with the spot it stood at in `sql`, the text its caller sent, when its plan says one (DataFusion's span,
+/// `engine::spot`): `text`, the statement planned, is the caller's own (`Expanded::sent`) and stands once in `sql`, so a
+/// place in it is a place in `sql`. Else `e` as it is, and one placed already stays as it is. On an error's way out only.
+fn spanned(sql: &str, text: &str, e: anyhow::Error) -> anyhow::Error {
+    if crate::codes::at(&e).is_some() {
+        return e;
+    }
+    let mut stands = sql.match_indices(text).map(|(at, _)| at);
+    let (Some(start), None) = (stands.next(), stands.next()) else { return e }; // (once: a comment before it that repeats it would take the spot)
+    match crate::engine::spot(&e).and_then(|place| crate::codes::position(text, Some(place))) {
+        Some(position) => crate::codes::At::on(e, sql[..start].chars().count() + position),
+        None => e,
+    }
 }
 
 /// A request as Pondra's SQL: its text and each of its frames read in `language` (the session's as it arrives:
@@ -630,7 +644,7 @@ fn big(batches: &[RecordBatch]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_its_language, in_language};
+    use super::{in_its_language, in_language, spanned};
 
     /// Only `run` starts SQL from its start (step 8): a script's and a statement's way in (`routines::script`,
     /// `routines::one`) are run's own, a script's statements' (script.rs) and Postgres's until its door moves onto `run`
@@ -667,6 +681,25 @@ mod tests {
 
     /// A Spark session's request is Pondra's SQL once read: each statement by Spark's grammar and turned, Pondra's own
     /// as written, a text Spark's grammar refuses in its words (42601), and Pondra's SQL as it is.
+    /// A plan's error says where it stood in the text as sent when the plan has a span (DataFusion collects them with
+    /// `sql_parser.collect_spans`): the statement's start in the request added, in characters; nowhere without a span,
+    /// or where the statement stands twice in the request.
+    #[tokio::test]
+    async fn a_plan_error_says_where_it_stood_in_the_text_as_sent() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        let text = "SELECT nope FROM (VALUES (1)) AS t(a)";
+        let planned = |spans: bool| async move {
+            let ctx = SessionContext::new_with_config(SessionConfig::new().set_bool("datafusion.sql_parser.collect_spans", spans));
+            anyhow::Error::from(ctx.sql(text).await.expect_err("no column nope"))
+        };
+        let sent = format!("-- é\n{text}");
+        assert_eq!(crate::codes::at(&spanned(&sent, text, planned(true).await)), Some(5 + 8), "nope, after the comment's 5 characters");
+        assert_eq!(crate::codes::at(&spanned(&sent, text, planned(false).await)), None, "no span: nowhere");
+        assert_eq!(crate::codes::at(&spanned(&format!("-- {text}\n{text}"), text, planned(true).await)), None, "a comment that repeats it: no spot rather than one in the comment");
+        let placed = spanned(&sent, text, crate::codes::At::on(planned(true).await, 2));
+        assert_eq!(crate::codes::at(&placed), Some(2), "a spot said already stays");
+    }
+
     #[test]
     fn a_request_is_read_in_its_language() {
         let read = |sql: &str| in_language("spark", sql).unwrap();
