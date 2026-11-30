@@ -493,9 +493,14 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
         let (since, mut said) = (tokio::time::Instant::now(), 0);
         // (its last commit; a leader older than this one tells only its log's end, which a table's commit doesn't move)
         let ask = |path: &'static str| {
-            let (node, leader) = (lake.node.clone(), leader.addr.clone());
+            let (node, leader, lake) = (lake.node.clone(), leader.addr.clone(), lake.clone());
             async move {
                 let r = crate::dial::call(&node, &leader, Call::get(path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
+                if let status @ (401 | 403) = r.status {
+                    refused(&lake, &leader, status, r.text().await.unwrap_or_default());
+                    return Err(Some(status));
+                }
+                lake.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(); // (it answers us now)
                 match r.ok() {
                     true => r.json::<u64>().await.map_err(|_| None),
                     false => Err(Some(r.status)),
@@ -555,6 +560,20 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
         }
         lake.caught.send_replace(true);
     });
+}
+
+/// The leader refuses this node's calls (`catch_up`): its statements are told why at once, not "still catching up" after
+/// a wait (`Lake::caught_up`), which no wait would cure. Said once on this node's stderr too. A `pondra sql` on a cluster
+/// whose nodes were started with a token, run without it, waited, and every statement failed 57P03 (11-30, Google Cloud).
+fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
+    let why = format!("the leader at {leader} refused this node ({status}: {}): a node of a cluster started with a token needs that token too (PONDRA_ADMIN_TOKEN or --admin-token, the one its nodes have); without it, or with a wrong token, it can't catch up", words.trim());
+    let mut held = lake.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.is_none() {
+        eprintln!("{why}");
+    }
+    *held = Some(why);
+    drop(held);
+    lake.caught.send_modify(|_| {}); // (its statements waiting to catch up hear it now)
 }
 
 /// Follower or read-only node: follow the leader's commit stream (see `store.rs`). If it breaks,

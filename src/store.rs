@@ -1970,6 +1970,7 @@ pub struct Lake {
     cached: Option<Arc<crate::cache::CachedStore>>, // what DataFusion reads the bucket through
     pub ids: Ids, // the row ids this process stamps rows with (a block reserved from the leader)
     pub caught: watch::Sender<bool>, // false while a node that just started catches up with its leader (`caught_up`)
+    pub refused: std::sync::Mutex<Option<String>>, // why its leader refuses it while it catches up (`cluster::catch_up`): waiting won't help
     pub to: std::sync::OnceLock<crate::log::To>, // where this process's flushes and sequences' values go: its sequencer, or the leader's
     pub owner_key: std::sync::OnceLock<String>, // the key of the program that started this process's node on the lake (`Auth::owner_key`): what its owner's tasks are signed with (`runs::signed`)
     bases: std::sync::RwLock<BTreeMap<String, (String, Option<Store>)>>, // a branch's bases (ADR-047): id -> place, and its store once read
@@ -2481,7 +2482,7 @@ impl Lake {
         let format = crate::format::check(&cat, &url, writer).await?; // (a lake a newer Pondra wrote: refused before its tables are read, ADR-039)
         let hwm = watch::Sender::new(cat.get::<u64>("n").await?.unwrap_or(1) - 1);
         cat.frozen.store(cat.get::<serde_json::Value>(crate::frozen::KEY).await?.is_some(), Relaxed); // (a backup: ADR-070)
-        let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
+        let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, refused: Default::default(), to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
         lake.states.open(crate::registry::get(), &crate::lake_state::Opening { memory, ram: lake.node.machine.ram(), queries: node_memory(&lake.node) }); // (the caches every query reads, charged next among the lake's own)
         for (name, cache) in lake.caches() {
             ledger.charge(name, Arc::downgrade(&cache)); // (they give memory back when the node needs it: the one watch takes it, `oom.rs`)
@@ -2651,10 +2652,15 @@ impl Lake {
     /// (`cluster::catch_up`), and refuse (57P03) if it doesn't yet. A node restarted after a
     /// failover would otherwise answer from an older catalog than it did before: its view reads no
     /// WAL, and the new leader flushes what it took over a moment after it leads (a table just
-    /// made was "not found").
+    /// made was "not found"). A node its leader refuses (a `pondra sql` without the cluster's token) is told why at once:
+    /// waiting wouldn't help (`cluster::catch_up`).
     pub async fn caught_up(&self) -> Result<()> {
+        let refused = || self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if !*self.caught.borrow() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), self.caught.subscribe().wait_for(|c| *c)).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), self.caught.subscribe().wait_for(|c| *c || refused().is_some())).await;
+        }
+        if let Some(why) = refused().filter(|_| !*self.caught.borrow()) {
+            anyhow::bail!("{why}");
         }
         anyhow::ensure!(*self.caught.borrow(), "{CATCHING_UP}");
         Ok(())

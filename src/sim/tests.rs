@@ -123,6 +123,27 @@ async fn writers_whose_clocks_are_ahead_never_take_a_live_leaders_lake() {
     }
 }
 
+/// `pondra sql` without the token its cluster's nodes were started with is refused by its leader: its statement says so
+/// at once (28P01, naming the token), not "still catching up" (57P03) after a wait no wait cures. (A TPC-H load on Google
+/// Cloud failed so, every statement, for 10 minutes, its cluster healthy: the benchmark thread, 11-30.)
+#[tokio::test(start_paused = true)]
+async fn a_guest_its_leader_refuses_says_why_at_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.set_start(|s| s.auth = std::sync::Arc::new(crate::auth::Auth::new(None, None, Some("sim-admin".into()))));
+        c.start(0).await.unwrap();
+        let admin = [("authorization".to_string(), "Bearer sim-admin".to_string())];
+        let (status, _, said) = c.ask_with(0, "POST", "/sql", &admin, b"CREATE TABLE t (k BIGINT)".to_vec()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: the admin's CREATE: {}", String::from_utf8_lossy(&said));
+        let began = crate::clock::Instant::now();
+        let e = c.guest(0, "INSERT INTO t VALUES (1)", "no-token").await.expect_err("a guest without the token is refused");
+        let (took, e) = (began.elapsed(), format!("{e:#}"));
+        assert!(e.contains("refused this node") && e.contains("PONDRA_ADMIN_TOKEN"), "seed {seed}: it says why: {e}");
+        assert_eq!(crate::codes::of(&anyhow::anyhow!("{e}")), "28P01", "seed {seed}: {e}");
+        assert!(took < Duration::from_secs(10), "seed {seed}: sooner than a statement's wait for its catalog (10 s): {took:?}");
+    }
+}
+
 /// A delete made by a process with no node of its own (`pondra serve <folder>`'s DROP DATABASE … PURGE, and its sweep of
 /// dropped databases), on a machine whose clock is a minute ahead of the bucket's, never deletes a lake a live leader
 /// holds. On its own clock the leader's alive mark looked a minute old, past its 30 s lease, and every object of the led
