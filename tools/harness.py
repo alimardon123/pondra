@@ -20604,6 +20604,15 @@ def remembered():
         and all("permission denied" in str(h) for h in hidden[2:]) and "hidden" in str(hidden[2]) and "hidden" in str(hidden[4]) and "hidden" not in str(hidden[3])
     cat.close(); ann.close(); boss.close()
 
+    # An agent answer is cut to its session's budget (`agent_answer_bytes`): one remembered under another budget is never it.
+    agent = lambda s=None: call(A.port, "POST", "/sql?format=agent", b"SELECT id, amount FROM r_t ORDER BY id", headers={**boss_h, **({"x-pondra-session": s} if s else {})})
+    whole = agent()
+    call(A.port, "POST", "/sql", b"SET agent_answer_bytes = 600", headers={**boss_h, "x-pondra-session": "agent-small"})
+    small = agent("agent-small")
+    info["agent answers: rows, next"] = [(len(x["rows"]), x.get("next")) for x in (whole, small)]
+    checks["an agent answer remembered under the default budget isn't one a session cut to 600 bytes is sent"] = \
+        whole["total"] == small["total"] == len(whole["rows"]) > len(small["rows"]) == small["next"] > 0
+
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"remembered": checks, "ok": ok, "info": info}, indent=1, default=str))
