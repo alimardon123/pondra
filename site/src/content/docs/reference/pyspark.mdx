@@ -348,6 +348,8 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `F.collect_list(col)`, `F.array_agg(col)` | the values of the group, as a list, the nulls left out |
 | `F.string_agg(col, sep)` | the values of the group joined by `sep` (by nothing, without one) |
 | `F.first_value(col)`, `F.last_value(col)`, `F.any_value(col)` | the first, last or any value of the group, nulls included as PySpark counts them; `True` as the second argument skips the nulls |
+| `F.count_if(cond)`, `F.sum_distinct(col)`, `F.every(col)`, `F.some(col)`, `F.std(col)` | the rows where `cond` holds; the sum of the distinct values; true when every (some) value is true; the sample standard deviation |
+| `F.listagg(col, sep)` | as `F.string_agg`. Bytes as `sep` raise `NotImplementedError` |
 
 ```python
 o = spark.table("orders")
@@ -403,6 +405,10 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.regexp_replace(col, pattern, repl)` | replaces every match of a regular expression |
 | `F.regexp_extract(col, pattern, group)` | the text of a group of the first match; group 0 is the whole match, and an empty text when there is no match or the group took no part |
 | `F.split(col, sep)` | the text cut at each `sep`, as a list (see the caution) |
+| `F.e()`, `F.log1p(col)`, `F.sign(col)`, `F.positive(col)`, `F.ceiling(col)` | Euler's number; the natural log of 1 + x, NULL at -1 and below; the sign as a double; the value; the whole number at or above (`ceiling(col, scale)` is `ceil` at a scale) |
+| `F.lcase(col)`, `F.ucase(col)`, `F.startswith(col, text)`, `F.endswith(col, text)` | as `lower`, `upper`, and the text at the start or end. Binary raises in the node |
+| `F.locate(substr, col, pos)`, `F.regexp_substr(col, pattern)` | the place of the text from `pos` on (0 when not there); the first match, whole, or NULL. `F.rlike` and `F.regexp` are a regular expression test |
+| `F.try_mod(a, b)` | the remainder, NULL where `b` is 0. `F.isnotnull(col)`, `F.equal_null(a, b)` (`<=>`), `F.nullifzero(col)` take the NULLs as PySpark does |
 
 ```python
 o = spark.table("orders")
@@ -456,6 +462,8 @@ print(spark.range(1).select(
 | `F.from_utc_timestamp(col, zone)`, `F.to_utc_timestamp(col, zone)` | a timestamp moved to or from UTC by the zone. The zone is a zone id such as `"America/Los_Angeles"`, an offset such as `"+09:00"`, or a short name Java reads, as Spark does (`"PST"` is `America/Los_Angeles`) |
 | `F.datediff(end, start)` | the days from `start` to `end` |
 | `F.date_add(col, days)`, `F.date_sub(col, days)` | a date `days` later, or earlier. `F.dateadd` is `date_add` |
+| `F.date_from_unix_date(days)`, `F.timestamp_millis(ms)`, `F.timestamp_diff(unit, start, end)` | the date `days` after 1970-01-01; the timestamp of the milliseconds; the whole units from `start` to `end` |
+| `F.to_timestamp_ntz(col)`, `F.to_timestamp_ltz(col)`, `F.current_timezone()` | ISO text as a timestamp (`ltz` in a UTC session only); the session's zone, set first. A format raises |
 | `F.add_months(col, n)`, `F.last_day(col)` | the date `n` months later, and the last day of the month |
 | `F.timestamp_add(unit, n, ts)` | `ts` moved by `n` of the `unit`, from `"year"` to `"minute"` (`n` a column or a number) |
 | `F.current_date()`, `F.current_timestamp()` | the date and the time now |
@@ -486,6 +494,9 @@ print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp
 | `F.asc(col)`, `F.desc(col)` | a sort key for `orderBy`: nulls first ascending, last descending |
 | `F.sort_array(col, asc=True)` | the elements of a list in order: ascending with the nulls first, or `asc=False` descending with them last |
 | `F.array_prepend(arr, value)` | the list with `value` first; NULL for a NULL list |
+| `F.asc_nulls_first(col)`, `F.asc_nulls_last(col)`, `F.desc_nulls_first(col)`, `F.desc_nulls_last(col)` | a sort key with the nulls where the name says |
+| `F.get(arr, index)` | the element at a 0-based index; NULL past the end, or below 0 |
+| `F.create_map(k1, v1, …)`, `F.map_contains_key(map, key)` | a map from keys and values in pairs; whether a map holds the key |
 
 ```python
 o = spark.table("orders")

@@ -265,10 +265,21 @@ def ln(c):
 
 def position(substr, s, pos=1):
     """PySpark's position: the 1-based place of `substr` in `s`, searched from `pos` on; 0 when it isn't there."""
+    return _locate("position", substr, s, pos)
+
+
+def locate(substr, str, pos=1):  # (PySpark's names for the arguments)
+    """PySpark's locate, as position, but its substring is a text, not a column's name; a `pos` below 1 finds nothing (0)."""
+    return _locate("locate", _lit(substr) if not isinstance(substr, Column) else substr, str, pos)
+
+
+def _locate(name, substr, s, pos):
     a, b = _col(substr), _col(s)
     p = _arg(pos)
     found = f"strpos(substr({b.sql}, {p.sql}), {a.sql})"
-    return Column(f"CASE WHEN {found} > 0 THEN {found} + {p.sql} - 1 ELSE 0 END", f"position({a._name}, {b._name}, {_name_of(pos)})")
+    return Column(f"(CASE WHEN {a.sql} IS NULL OR {b.sql} IS NULL OR {p.sql} IS NULL THEN NULL WHEN {p.sql} < 1 THEN 0 "
+                  f"WHEN {found} > 0 THEN {found} + {p.sql} - 1 ELSE 0 END)",
+                  f"{name}({a._name}, {b._name}, {_name_of(pos)})")
 
 
 def log2(c):
@@ -906,6 +917,247 @@ def current_schema():
 def current_database():
     """PySpark's name for the current schema (`current_schema`): `default`, as Spark's default database."""
     return current_schema()
+
+
+def count_if(c):
+    x = _col(c)
+    return Column(f"count(*) FILTER (WHERE {x.sql})", f"count_if({x._name})")
+
+
+def sum_distinct(c):
+    x = _col(c)
+    return Column(f"sum(DISTINCT {x.sql})", f"sum(DISTINCT {x._name})")
+
+
+def every(c):
+    x = _col(c)
+    return Column(f"bool_and({x.sql})", f"every({x._name})")
+
+
+def some(c):
+    x = _col(c)
+    return Column(f"bool_or({x.sql})", f"some({x._name})")
+
+
+def std(c):
+    x = _col(c)
+    return Column(f"stddev_samp({x.sql})", f"std({x._name})")
+
+
+def e():
+    return Column("exp(1.0)", "E()")
+
+
+def positive(c):
+    x = _col(c)
+    return Column(x.sql, f"(+ {x._name})")
+
+
+def sign(c):
+    x = _col(c)
+    return Column(f"signum(CAST({x.sql} AS DOUBLE))", f"sign({x._name})")  # (a DOUBLE whatever it takes, as Spark's)
+
+
+def nullifzero(c):
+    x = _col(c)
+    return Column(f"nullif({x.sql}, 0)", f"nullifzero({x._name})")
+
+
+def equal_null(col1, col2):
+    a, b = _col(col1), _col(col2)
+    return Column(f"({a.sql} IS NOT DISTINCT FROM {b.sql})", f"({a._name} <=> {b._name})")
+
+
+def isnotnull(c):
+    return _col(c).isNotNull()
+
+
+def lcase(s):
+    x = _col(s)
+    return Column(f"lower(CAST({x.sql} AS VARCHAR))", f"lcase({x._name})")
+
+
+def ucase(s):
+    x = _col(s)
+    return Column(f"upper(CAST({x.sql} AS VARCHAR))", f"ucase({x._name})")
+
+
+def asc_nulls_first(c):
+    return _col(c).asc_nulls_first()
+
+
+def asc_nulls_last(c):
+    return _col(c).asc_nulls_last()
+
+
+def desc_nulls_first(c):
+    return _col(c).desc_nulls_first()
+
+
+def desc_nulls_last(c):
+    return _col(c).desc_nulls_last()
+
+
+def log1p(c):
+    """ln(1 + x), NULL at -1 and below. The node has no log1p: ln of (1 + x) alone loses the digits of a small x, so
+    the log is scaled by x over the part of 1 + x that was kept."""
+    d = f"CAST({_col(c).sql} AS DOUBLE)"
+    u = f"(1 + {d})"
+    return Column(f"(CASE WHEN {d} > -1 THEN (CASE WHEN {u} = 1 THEN {d} ELSE ln({u}) * {d} / ({u} - 1) END) END)",
+                  f"LOG1P({_col(c)._name})")
+
+
+def ceiling(c, scale=None):
+    """A whole number (BIGINT) at no scale, as Spark's; with a scale, the ceiling at that many decimal places."""
+    if scale is None:
+        x = _col(c)
+        return Column(f"CAST(ceil({x.sql}) AS BIGINT)", f"ceiling({x._name})")
+    out = _at_scale("ceil", c, scale)
+    out._name = f"ceiling({_col(c)._name}, {_name_of(scale)})"
+    return out
+
+
+def startswith(str, prefix):  # (PySpark's names for the arguments; text, as the node's starts_with takes it)
+    s, p = _col(str), _col(prefix)
+    return Column(f"starts_with({s.sql}, {p.sql})", f"startswith({s._name}, {p._name})")
+
+
+def endswith(str, suffix):
+    s, p = _col(str), _col(suffix)
+    return Column(f"ends_with({s.sql}, {p.sql})", f"endswith({s._name}, {p._name})")
+
+
+def rlike(str, regexp):  # (PySpark's names for the arguments)
+    s, p = _col(str), _col(regexp)
+    return Column(f"regexp_like({s.sql}, {p.sql})", f"RLIKE({s._name}, {p._name})")
+
+
+def regexp(str, regexp):  # noqa: F811 (PySpark's names for the arguments)
+    s, p = _col(str), _col(regexp)
+    return Column(f"regexp_like({s.sql}, {p.sql})", f"REGEXP({s._name}, {p._name})")
+
+
+def regexp_substr(str, regexp):  # noqa: F811
+    """The first match of the pattern, whole, or NULL where there is none: the node's first group, with the pattern in one more."""
+    s, p = _col(str), _col(regexp)
+    return Column(f"(CASE WHEN {s.sql} IS NULL OR {p.sql} IS NULL THEN NULL "
+                  f"ELSE regexp_match({s.sql}, '(' || {p.sql} || ')')[1] END)", f"regexp_substr({s._name}, {p._name})")
+
+
+def try_mod(dividend, divisor):
+    """The remainder, NULL where the divisor is 0 (as Spark's try_mod)."""
+    a, b = _col(dividend), _col(divisor)
+    return Column(f"(CASE WHEN {b.sql} = 0 THEN NULL ELSE {a.sql} % {b.sql} END)", f"try_mod({a._name}, {b._name})")
+
+
+def get(array, index):
+    """The element at a 0-based index, NULL past the end or below 0 (the node's element counts from 1, and takes a negative
+    index from the end)."""
+    x, i = _col(array), _arg(index)
+    return Column(f"(CASE WHEN {i.sql} < 0 THEN NULL ELSE array_element({x.sql}, CAST({i.sql} AS BIGINT) + 1) END)",
+                  f"get({x._name}, {_name_of(index)})")
+
+
+def create_map(*cols):
+    """PySpark's create_map: keys and values alternate (`create_map(k1, v1, k2, v2)`), or one list of them."""
+    if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
+        cols = tuple(cols[0])
+    cs = [_arg(c) for c in cols]
+    if not cs or len(cs) % 2:
+        raise NotImplementedError("create_map: its arguments are keys and values in pairs, and at least one pair")
+    keys = ", ".join(c.sql for c in cs[0::2])
+    values = ", ".join(c.sql for c in cs[1::2])
+    return Column(f"map(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")
+
+
+def map_contains_key(map, key):  # (PySpark's name for the argument)
+    m, k = _col(map), _arg(key)
+    return Column(f"(CASE WHEN {m.sql} IS NULL OR {k.sql} IS NULL THEN NULL ELSE array_has(map_keys({m.sql}), {k.sql}) END)",
+                  f"map_contains_key({m._name}, {_name_of(key)})")
+
+
+# timestamp_diff's units: seconds in one, or months in one (a month's length differs, so those count months).
+_DIFF_UNITS = {"microsecond": (1e-6, None), "millisecond": (1e-3, None), "second": (1, None), "minute": (60, None), "hour": (3600, None),
+               "day": (86400, None), "week": (604800, None), "month": (None, 1), "quarter": (None, 3), "year": (None, 12)}
+
+
+def timestamp_diff(unit, start, end):
+    """Whole units from `start` to `end` (negative when `end` is first), as Spark's timestampdiff counts them (Java's
+    `ChronoUnit.between`): a unit only once it has all passed. The node's date_diff counts the boundaries crossed instead
+    (2024-01-31 to 2024-02-01 is a month there, none in Spark), so it isn't used."""
+    u = _DIFF_UNITS.get(unit.lower()) if isinstance(unit, str) else None
+    if u is None:
+        raise NotImplementedError(f"timestamp_diff('{unit}'): the units are {', '.join(_DIFF_UNITS)}")
+    a, b = _col(start), _col(end)
+    ta, tb = f"CAST({a.sql} AS TIMESTAMP)", f"CAST({b.sql} AS TIMESTAMP)"
+    seconds, months = u
+    if seconds is not None:
+        n = f"CAST(trunc((date_part('epoch', {tb}) - date_part('epoch', {ta})) / {seconds}) AS BIGINT)"
+    else:
+        # (the months between their months, less one where the later one's day and time in its month is still before
+        # the earlier one's: Jan 31 to Feb 29 is no month yet)
+        rest = lambda t: f"(date_part('epoch', {t}) - date_part('epoch', date_trunc('month', {t})))"
+        m = f"((date_part('year', {tb}) - date_part('year', {ta})) * 12 + date_part('month', {tb}) - date_part('month', {ta}))"
+        whole = (f"CAST({m} - CASE WHEN {m} > 0 AND {rest(tb)} < {rest(ta)} THEN 1 WHEN {m} < 0 AND {rest(tb)} > {rest(ta)} THEN -1 "
+                 f"ELSE 0 END AS BIGINT)")
+        n = whole if months == 1 else f"({whole} / {months})"  # (toward zero, as Java's division)
+    return Column(n, f"timestampdiff({unit}, {a._name}, {b._name})")
+
+
+def _as_timestamp(name, c, fmt, zoned):
+    """A timestamp from ISO text, as to_timestamp. `zoned` ones read it in the session's zone, which pondra's UTC is only for UTC.
+    A format is refused: the node reads a date-only text under one as year 0000."""
+    x = _col(c)
+    if zoned:
+        _utc_session(name)
+    if fmt is not None:
+        raise NotImplementedError(f"{name}(col, format): a format isn't here (the node reads a date-only text under one as year 0000); "
+                                  f"write {name}(col) for ISO text, or to_timestamp in spark.sql")
+    return Column(f"to_timestamp({x.sql})", f"{name}({x._name})")
+
+
+def to_timestamp_ntz(col, format=None):  # noqa: A002
+    return _as_timestamp("to_timestamp_ntz", col, format, zoned=False)
+
+
+def to_timestamp_ltz(col, format=None):  # noqa: A002
+    return _as_timestamp("to_timestamp_ltz", col, format, zoned=True)
+
+
+def current_timezone():
+    """The session's zone: set with spark.sql.session.timeZone. Unset, it is the machine's, which pondra doesn't read."""
+    from . import SparkSession
+    session = SparkSession._active
+    zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
+    if zone is None:
+        raise NotImplementedError("current_timezone(): the session's zone is the machine's, which pondra doesn't read; "
+                                  "set spark.sql.session.timeZone")
+    return Column(_lit(zone).sql, "current_timezone()")
+
+
+def date_from_unix_date(days):
+    x = _col(days)
+    return Column(f"date_add(CAST('1970-01-01' AS DATE), CAST({x.sql} AS INT))", f"date_from_unix_date({x._name})")
+
+
+def timestamp_millis(col):
+    x = _col(col)
+    return Column(f"to_timestamp_millis({x.sql})", f"timestamp_millis({x._name})")
+
+
+def timestamp_micros(col):
+    raise NotImplementedError("timestamp_micros: the node shows a timestamp's sub-second digits as six, where Spark trims them; "
+                              "write to_timestamp_micros in spark.sql")
+
+
+def listagg(col, delimiter=None):
+    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg. Bytes are refused: the
+    node joins text only."""
+    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
+        raise NotImplementedError("listagg(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    x = _col(col)
+    d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
+    return Column(f"string_agg({x.sql}, {d.sql})", f"listagg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 # Functions of the node whose answer is the UTC one: refused while the session's time zone is set to another.
