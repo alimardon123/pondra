@@ -62,13 +62,14 @@ pub(super) fn one(bucket: Vec<Spill>, part: Option<usize>) -> Vec<Spill> {
 }
 
 /// This node's own buckets, whole already, as `take` gives them: `part`'s one, or `parts` of them, the missing ones
-/// empty.
-fn whole(job: &Job, bucket: Vec<Spill>, part: Option<usize>, parts: usize) -> Vec<Fill> {
+/// empty. More than `parts` is an error, as a member's reply with more is (`read_into`).
+fn whole(job: &Job, bucket: Vec<Spill>, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+    let n = if part.is_some() { 1 } else { parts };
+    ensure!(bucket.len() <= n, "this member made {} partitions where the exchange has {n}: the members planned the query apart", bucket.len());
     crate::metrics::add(&job.node.metrics.received, bucket.iter().map(|s| s.bytes()).sum());
-    let n = if part.is_some() { 1 } else { parts.max(bucket.len()) };
     let mut out: Vec<Fill> = bucket.into_iter().map(Fill::whole).collect();
     out.resize_with(n, || Fill::whole(Spill::default()));
-    out
+    Ok(out)
 }
 
 /// The buckets of a take from `from` (a member's address, or its number): `parts` of them, or `part`'s one, filled on a
@@ -79,9 +80,10 @@ fn whole(job: &Job, bucket: Vec<Spill>, part: Option<usize>, parts: usize) -> Ve
 #[allow(clippy::too_many_arguments)]
 fn filled(job: &Job, sh: &Shuffle, k: usize, to: usize, from: &str, part: Option<usize>, parts: usize, pick: Option<usize>, body: impl std::future::Future<Output = Result<futures::stream::BoxStream<'static, Result<bytes::Bytes>>>> + Send + 'static) -> Result<Vec<Fill>> {
     let (dir, name) = (crate::spill::dir(&sh.id, &job.node)?, named(sh, k, to, from, part));
+    std::fs::create_dir_all(&dir)?; // (once, here: a piece written after the job's folder was cleared fails, and never brings it back)
     let n = if part.is_some() { 1 } else { parts };
     let (fillers, fills): (std::collections::VecDeque<Filler>, Vec<Fill>) = (0..n).map(|p| Filler::new(dir.clone(), format!("{name}-{p}"), &job.node.metrics)).unzip();
-    let _ = job.node.tasks.aside(crate::spawns::Node, async move {
+    let _ = job.node.tasks.aside(crate::auth::caller(), async move { // (as the step that starts it: it reads no table, only the sender's pieces)
         let mut fillers = fillers;
         let read = async {
             let body = body.await?;
@@ -101,7 +103,7 @@ async fn read_into(body: futures::stream::BoxStream<'static, Result<bytes::Bytes
     let mut frames = crate::spill::Frames::new(body);
     frames.next().await?.context("an empty reply")?; // (a shuffle's shape: none)
     let sent = frames.count().await?;
-    ensure!(only.is_some() || sent <= into.len(), "a member sent {sent} partitions where this one has {}", into.len());
+    ensure!(only.is_some() || sent <= into.len(), "a member sent {sent} partitions where the exchange has {}: the members planned the query apart", into.len());
     for p in 0..sent {
         let (pieces, mine) = (frames.count().await?, only.is_none_or(|q| q == p));
         for _ in 0..pieces {
@@ -147,7 +149,7 @@ impl Pieces for Members {
     // (another member's is streamed onto this node's disk piece by piece, never held whole in memory)
     fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
         if from == sh.me {
-            return Ok(whole(job, one(kept(job, k, to)?, part), part, parts));
+            return whole(job, one(kept(job, k, to)?, part), part, parts);
         }
         let (here, node) = (job.node.clone(), sh.nodes[from].clone());
         let only = part.map(|q| format!("&part={q}")).unwrap_or_default();

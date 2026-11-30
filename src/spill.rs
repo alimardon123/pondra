@@ -343,7 +343,7 @@ impl Filler {
                 Piece::Rows(crate::log::decode(piece)?)
             }
             false => {
-                std::fs::create_dir_all(&self.dir)?;
+                // (into its job's folder, which its take made: one cleared since, its job over, fails the write)
                 let path = self.dir.join(format!("{}-{}.arrow", self.name, self.made));
                 std::fs::write(&path, piece)?;
                 self.made += 1;
