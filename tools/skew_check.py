@@ -13,7 +13,7 @@ without (a threshold nothing reaches). What this proves:
 - every answer equals one node's, both ways: an inner join, a LEFT JOIN keeping the fact rows, a
   semi join (IN) and an aggregation by the join key (whose partitions must not be shared out);
 - with sharing, hot partitions were shared out (`pondra_skew_splits_total`), and the busiest node
-  read much less than without (`pondra_shuffle_received_bytes_total`: busiest over average).
+  read much less than without (`pondra_shuffle_received_bytes_total`: busiest over average, over the queries above).
 
 Then once more with `PONDRA_BROADCAST_MB=1` (redesign step 11, piece 11.7): a join the plan shuffles
 both sides of (the options never collect a side), but whose filtered side comes out a few
@@ -34,7 +34,7 @@ QUERIES = {
     "LEFT JOIN": "SELECT count(*) AS n, count(d.w) AS m FROM f LEFT JOIN d ON f.k = d.k AND d.w < 50",
     "IN": "SELECT count(*) AS n FROM f WHERE k IN (SELECT k FROM d WHERE w % 2 = 0)",
     "grouped by the key": "SELECT f.k, count(*) AS n FROM f JOIN d ON f.k = d.k GROUP BY f.k ORDER BY n DESC, f.k LIMIT 5",
-    # (one side planned big, a slice of f, that comes out small: what step 11.7 sends whole after all)
+    # (one side planned big, a slice of f, that comes out small: what step 11.7 sends whole after all; the last one)
     # (by k, which no slicing by ranges serves, and not the hot key 0, so the shuffled run isn't slow for that)
     PLANTED: "SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN (SELECT k FROM f WHERE (id * 7919) % 1000 = 3) g ON f.k = g.k WHERE f.k <> 0",
 }
@@ -72,6 +72,8 @@ def run(lake, skew_mb, first, broadcast_mb=0):
     before = [caught_up(A.port + i) for i in range(A.nodes)]
     out, secs = {}, {}
     for name, sql in QUERIES.items():
+        if name == PLANTED:  # (last, and its bytes apart: it has no hot key, so they would even out the busiest node's share)
+            hot = [metrics(A.port + i) for i in range(A.nodes)]
         once = lambda: (sql + f" -- {next(RUNS)}").encode()
         one = call(port, "POST", "/sql?spread=0", once(), timeout=3600)
         began = time.time()
@@ -80,7 +82,7 @@ def run(lake, skew_mb, first, broadcast_mb=0):
         out[name] = one == many if "ORDER BY" in sql else sorted(map(json.dumps, one)) == sorted(map(json.dumps, many))
     after = [metrics(A.port + i) for i in range(A.nodes)]
     got = lambda m: [a.get(f"pondra_{m}", 0) - b.get(f"pondra_{m}", 0) for a, b in zip(after, before)]
-    read = got("shuffle_received_bytes_total")
+    read = [h.get("pondra_shuffle_received_bytes_total", 0) - b.get("pondra_shuffle_received_bytes_total", 0) for h, b in zip(hot, before)]
     # (a shuffle whose steps ran at once and was given up whole, run again one step after another: `spmd::at_once`)
     reruns = sum(v - before[0].get(k, 0) for k, v in after[0].items() if k.startswith("pondra_shuffle_reruns_total"))
     for n in nodes:
