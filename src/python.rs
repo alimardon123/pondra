@@ -304,7 +304,7 @@ impl std::fmt::Debug for Workers {
 /// A lake's Python workers (made at its first use, which tells the lake's sessions it keeps theirs).
 pub fn at(lake: &crate::store::Lake) -> Result<Arc<Workers>> {
     let w = lake.state::<Workers>()?;
-    if !w.joined.load(Ordering::Relaxed) && !w.joined.swap(true, Ordering::SeqCst) { // (read first: every query's session asks, `pyfn::register`)
+    if !w.joined.load(Ordering::Relaxed) && !w.joined.swap(true, Ordering::SeqCst) { // (read first: every statement's session asks, `pyfn::register`)
         if let Some(s) = crate::temp::sessions(lake) {
             let weak: std::sync::Weak<dyn crate::temp::Keeps> = Arc::downgrade(&w) as std::sync::Weak<dyn crate::temp::Keeps>;
             s.keep(weak);
