@@ -145,8 +145,9 @@ pub struct Shuffle {
     #[serde(default)]
     pub in_store: bool,
     /// Its steps run at once on every member, each step's takes waiting for the pieces of the step below (redesign step
-    /// 11, piece 11.4b), not one step after another as its coordinator steps them: as its coordinator chose for the job
-    /// (`spread_once`). A take of a step not yet put waits for it (`pieces::kept_when`).
+    /// 11, piece 11.4b), not one step after another as its coordinator steps them, but where a join may share out a hot
+    /// partition (11.4c: `at_once`): as its coordinator chose for the job (`spread_once`). A take of a step not yet put
+    /// waits for it (`pieces::kept_when`).
     #[serde(default)]
     pub streamed: bool,
 }
@@ -741,9 +742,9 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tabl
                 let over = job.exchanges.iter().map(|x| displayable(x.plan.as_ref()).one_line().to_string().trim().to_string()).collect::<Vec<_>>();
                 eprintln!("spread: shuffled {how:?}{}: {over:?}", scheme.map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default());
             }
-            // All steps at once, where nothing needs the step before's sizes (a shuffled join that may share out a hot
-            // partition: `skew.rs`) and the pieces can be taken while they are made (not from the store's objects).
-            if job.joins.is_empty() && !lake.node.pieces_in_store && !lake.node.shuffles_stepped {
+            // All steps at once, where the pieces can be taken while they are made (not from the store's objects), but
+            // at the joins that may share out a hot partition, which wait for the sizes of the steps below them (`at_once`).
+            if !lake.node.pieces_in_store && !lake.node.shuffles_stepped {
                 slices.iter_mut().for_each(|s| s.shuffle.as_mut().expect("a shuffle").streamed = true);
                 match run(lake, nodes, mine, &slices, job, scope).await {
                     Ok(out) => return Ok(Some(out)),
@@ -852,35 +853,57 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 }
 
 /// Every step of a streamed job on every member at once (piece 11.4b), each step's takes waiting for the pieces of the
-/// step below: no step is tried again here, since a failure anywhere fails the run (`spread_once` runs it again one
-/// step after another). The last step's parts, in member order, as the stepped run gives them.
+/// step below, but at its adapt points (piece 11.4c): a step that joins two shuffled sides that may share out a hot
+/// partition (`skew::joins`) starts once the steps below it have answered, so that their sizes say which partitions it
+/// shares out (`skew::splits`), as the stepped run's do. The steps between two adapt points run at once. No step is
+/// tried again here: a failure anywhere fails the run (`spread_once` runs it again one step after another). The last
+/// step's parts, in member order, as the stepped run gives them.
 async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Vec<Spill>> {
-    let runs = (0..=job.exchanges.len()).flat_map(|step| {
-        nodes.iter().enumerate().zip(slices).map(move |((i, node), s)| {
-            let mut s = s.clone();
-            s.shuffle.as_mut().expect("a shuffle").step = step;
-            async move {
-                let out = match i == mine {
-                    true => timed(format!("step {step}"), node, stage(lake, &s, scope)).await,
-                    false => timed(format!("step {step}"), node, remote(node, &s, &lake.node)).await,
-                };
-                out.map(|out| (step, out)).with_context(|| format!("node {i}'s step {step}"))
+    let n = job.exchanges.len();
+    let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Vec<Spill>) = (HashMap::new(), vec![]);
+    for steps in segments(&job.joins, n) {
+        let splits: HashMap<usize, Vec<crate::skew::Split>> = steps.clone().map(|step| (step, crate::skew::splits(&job.joins, step, &sizes))).collect();
+        crate::metrics::add(&lake.node.metrics.skew_splits, splits.values().map(Vec::len).sum::<usize>() as u64);
+        let runs = steps.flat_map(|step| {
+            let splits = splits[&step].clone();
+            nodes.iter().enumerate().zip(slices).map(move |((i, node), s)| {
+                let mut s = s.clone();
+                let sh = s.shuffle.as_mut().expect("a shuffle");
+                (sh.step, sh.splits) = (step, splits.clone());
+                async move {
+                    let out = match i == mine {
+                        true => timed(format!("step {step}"), node, stage(lake, &s, scope)).await,
+                        false => timed(format!("step {step}"), node, remote(node, &s, &lake.node)).await,
+                    };
+                    out.map(|out| (step, out)).with_context(|| format!("node {i}'s step {step}"))
+                }
+            })
+        });
+        // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
+        for (step, (reply, parts)) in futures::future::try_join_all(runs).await? {
+            let (shape, sent) = reply.split_once('\n').unwrap_or((reply.as_str(), ""));
+            if shape != job.shape {
+                crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
+                refused::<()>(format!("plans differ:\n  here:  {}\n  there: {shape}", job.shape));
+                return Err(Apart.into());
             }
-        })
-    });
-    let mut last = vec![];
-    for (step, (reply, parts)) in futures::future::try_join_all(runs).await? {
-        let shape = reply.split_once('\n').map_or(reply.as_str(), |(shape, _)| shape);
-        if shape != job.shape {
-            crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
-            refused::<()>(format!("plans differ:\n  here:  {}\n  there: {shape}", job.shape));
-            return Err(Apart.into());
-        }
-        if step == job.exchanges.len() {
-            last.extend(parts);
+            match step == n {
+                true => last.extend(parts),
+                false => sizes.entry(step).or_default().push(serde_json::from_str(sent).unwrap_or_default()),
+            }
         }
     }
     Ok(last)
+}
+
+/// A streamed job's steps `0..=n`, cut at its adapt points (`at_once`): each join's step (past step 0, which has no
+/// step below it) begins a run of steps, which runs at once once the runs before it have answered.
+fn segments(joins: &[crate::skew::Join], n: usize) -> Vec<std::ops::Range<usize>> {
+    let mut points: Vec<usize> = joins.iter().map(|j| j.step).filter(|&s| s > 0 && s <= n).collect();
+    points.sort_unstable();
+    points.dedup();
+    let ends = points.iter().copied().chain([n + 1]);
+    std::iter::once(0).chain(points.iter().copied()).zip(ends).map(|(from, until)| from..until).collect()
 }
 
 /// A step that ran out of disk or memory (SQLSTATE class 53): the query is not shuffled again.
@@ -1905,6 +1928,15 @@ mod tests {
 
     /// A stage hands its rows on ungrouped only past DataFusion's 80% as many groups, a query on one node past 30%, and a
     /// share the user set stays theirs (11-03 audit M4).
+    #[test]
+    fn a_streamed_job_runs_its_steps_at_once_but_from_each_join_that_may_share_out() {
+        let join = |step| crate::skew::Join { sides: [0, 1], split: vec![0, 1], step };
+        assert_eq!(segments(&[], 2), vec![0..3], "no join: every step at once");
+        assert_eq!(segments(&[join(2)], 3), vec![0..2, 2..4], "a join in step 2 waits for steps 0 and 1, which run at once");
+        assert_eq!(segments(&[join(3), join(1), join(3)], 4), vec![0..1, 1..3, 3..5], "two joins in step 3 cut once; in order");
+        assert_eq!(segments(&[join(0)], 1), vec![0..2], "a join in step 0 has nothing below it to wait for");
+    }
+
     #[test]
     fn a_stage_groups_its_rows_before_it_hands_them_on() {
         let share = |t: &datafusion::execution::TaskContext| t.session_config().options().execution.skip_partial_aggregation_probe_ratio_threshold;
