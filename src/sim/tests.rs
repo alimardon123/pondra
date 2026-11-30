@@ -1137,6 +1137,61 @@ async fn a_query_spreads_only_over_the_members_that_run_its_release() {
     }
 }
 
+/// EXPLAIN ANALYZE of a spread join (step 11.2): it runs spread, as the join alone does, and answers the coordinator's
+/// finish ("Plan with Metrics"), then what each member's part of each step ran, steps in order, members in order, each
+/// exchange with its rows, bytes and wait per sender. The bytes every step read, summed over its senders and members,
+/// are what the members counted in (`pondra_shuffle_received_bytes_total`), to its display's rounding.
+#[tokio::test(start_paused = true)]
+async fn explain_analyze_of_a_spread_join_shows_what_each_members_steps_ran() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let received = || async {
+            let mut sum = 0.0;
+            for m in 0..3 {
+                let (_, metrics) = c.ask(m, "GET", "/metrics", vec![]).await.unwrap();
+                sum += String::from_utf8_lossy(&metrics).lines().find(|l| l.starts_with("pondra_shuffle_received_bytes_total")).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0);
+            }
+            sum
+        };
+        let before = received().await;
+        let q = "SELECT a.v, count(*) AS n, sum(b.k) AS s FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v";
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let read = received().await - before;
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let shown: Vec<(String, String)> = rows(&answer).iter().map(|r| (r["plan_type"].as_str().unwrap().to_string(), r["plan"].as_str().unwrap().to_string())).collect();
+        assert_eq!(shown[0].0, "Plan with Metrics", "seed {seed}: the coordinator's finish first: {shown:#?}");
+        let parts: Vec<(usize, usize)> = shown[1..].iter().map(|(t, _)| {
+            let (step, member) = t.strip_prefix("step ").and_then(|t| t.split_once(", member ")).unwrap_or_else(|| panic!("seed {seed}: {t}"));
+            (step.parse().unwrap(), member.parse().unwrap())
+        }).collect();
+        let steps = parts.iter().map(|(s, _)| s + 1).max().unwrap_or(0);
+        assert!(steps >= 2, "seed {seed}: a join shuffles, then its finish: {parts:?}");
+        assert_eq!(parts, (0..steps).flat_map(|s| (0..3).map(move |m| (s, m))).collect::<Vec<_>>(), "seed {seed}: every step of every member, in order");
+        assert!(shown[1..].iter().any(|(_, plan)| plan.contains("ExchangeExec: exchange=0, hash, from=[0, 1, 2]")), "seed {seed}: {shown:#?}");
+        // (a count as EXPLAIN ANALYZE shows it: `1234` or `12.34 K`)
+        let counted = |v: &str| -> f64 {
+            let v = v.trim();
+            [(" K", 1e3), (" M", 1e6), (" B", 1e9)].iter().find_map(|(unit, by)| v.strip_suffix(unit).map(|n| n.parse::<f64>().unwrap() * by)).unwrap_or_else(|| v.parse().unwrap())
+        };
+        let bytes: f64 = shown[1..].iter().flat_map(|(_, plan)| plan.split("bytes_from_").skip(1).map(|m| counted(m.split_once('=').unwrap().1.split([',', ']']).next().unwrap()))).sum();
+        assert!(read > 0.0 && (bytes - read).abs() <= read * 0.005, "seed {seed}: the steps read {bytes} bytes by their plans, the members counted {read}");
+        println!("seed {seed}: EXPLAIN ANALYZE spread over 3 members, {steps} steps, {bytes} bytes read by their exchanges (the members counted {read})");
+    }
+}
+
 /// A shuffle's pieces wait between its steps with the members that made them, which the others call for them, or in the
 /// lake's store, where each member reads its own (step 11, piece 11.3: `spmd::pieces`). A spread join over three
 /// members answers as it does on one either way; in the store every member wrote its pieces there, and each one is gone
@@ -1272,6 +1327,53 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
             assert_eq!(steps_rerun().await.0, Some(if stepped { 1.0 } else { 3.0 }), "seed {seed}, {way}: the gone member's steps that ran again on the member standing in for it: one after another, the step it died in; at once, all three, as they all ran when it died");
             println!("seed {seed}, {way}: a member killed mid-query, the query answered as on one node over the two left");
         }
+    }
+}
+
+/// A member frozen mid-shuffle (SIGSTOP, a long pause, a network that drops without a reset) fails no call: a shuffle
+/// over it waited as long as it was frozen (Google Cloud, 11-30). Now a member that answers no `/healthz` twice in a row
+/// is given up for its steps and its pieces (`spmd::while_answers`, step 11.5d) and stood in for (11.5a/b): frozen as its
+/// first step has put its pieces, the query answers as on one node long before it thaws, its part run again by a live one.
+#[tokio::test(start_paused = true)]
+async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
+    const FROZEN: Duration = Duration::from_secs(120);
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+        let here = c.sql(0, q).await.unwrap();
+        c.faults(2).freeze_at("after_shuffle_put");
+        let thaw = async {
+            let _ = c.until("member 2 freezes", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+            tokio::time::sleep(FROZEN).await;
+            c.faults(2).thaw();
+        };
+        let ask = async {
+            let began = crate::clock::Instant::now();
+            let asked = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- through a freeze").into_bytes()).await;
+            (asked, began.elapsed(), c.faults(2).is_frozen())
+        };
+        let ((), (asked, took, still)) = tokio::join!(thaw, ask);
+        let (status, spread) = asked.unwrap_or_else(|e| panic!("seed {seed}: no answer after {took:?}: {e}"));
+        assert_eq!(status, 200, "seed {seed}: after {took:?}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the freeze");
+        assert!(still, "seed {seed}: answered while member 2 was still frozen ({took:?} in)");
+        let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+        let metrics = String::from_utf8_lossy(&metrics).to_string();
+        let rerun: f64 = metrics.lines().filter(|l| l.starts_with("pondra_shuffle_steps_rerun_total")).filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).sum();
+        assert!(rerun > 0.0, "seed {seed}: the frozen member's part ran again on a live one: {}", metrics.lines().filter(|l| l.contains("shuffle")).collect::<Vec<_>>().join("\n"));
+        println!("seed {seed}: member 2 frozen mid-shuffle, the query answered as on one node after {took:?} ({rerun} steps run again)");
     }
 }
 

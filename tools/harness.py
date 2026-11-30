@@ -2694,7 +2694,13 @@ def clients():
         req = urllib.request.Request(f"http://127.0.0.1:{A.port}/mcp", data=body, headers={"content-type": "application/json", "authorization": f"Bearer {token}"})
         return json.loads(urllib.request.urlopen(req).read())["result"]
     tool = lambda token, name, **args: (lambda r: (mcp_dicts(json.loads(r["content"][0]["text"])) if not r["isError"] else None))(mcp(token, "tools/call", {"name": name, "arguments": args}))
+    bare = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    # (the database's own COMMENT, its owners' words on the domain, ends what initialize tells an agent first: A2)
+    here = admin.sql("SELECT current_database() AS d").rows()[0]["d"]
+    admin.sql(f"COMMENT ON DATABASE {here} IS 'a shop: users and their events; score is points, not money'")
     init = mcp("r-tok", "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "harness", "version": "1"}})
+    checks["MCP's opening words end with the database's own COMMENT, none before it is written"] = "Start with list_tables." in bare["instructions"] \
+        and "About this database" not in bare["instructions"] and init["instructions"].endswith("About this database, from its owners: a shop: users and their events; score is points, not money")
     names = [t["name"] for t in mcp("r-tok", "tools/list")["tools"]]
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
@@ -12514,11 +12520,17 @@ def row_filters():
                 "begun": [pg_said(d, "BEGIN"), pg_said(d, "INSERT INTO w VALUES (30, 'us', 0)"), pg_said(d, "ROLLBACK")],
                 "load": copied("w", "40\tus\t0\n", "dee"), "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
+    # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
+    for q in ["CREATE TABLE wu (id BIGINT UNIQUE, region VARCHAR)", "GRANT INSERT ON wu TO dee WHERE region = 'eu'"]:
+        assert "ERROR" not in str(as_(boss, q)), q
+    unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
+              "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
     checks["a writer's INSERT writes rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
         and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and "with SQL's INSERT" in inserted["load"] \
-        and inserted["after"] == [1, 3, 5, 10, 11, 12]
+        and inserted["after"] == [1, 3, 5, 10, 11, 12] \
+        and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
     refused = {
@@ -25831,6 +25843,73 @@ def sparksql():
         and dr["element_at"] == [[1.0, 2.0, None, "a", "c"]] and dr["try_element_at"] == [[1.0, None, "a", "c", None]] \
         and dr["names"] == ["element_at(data, b)", "try_element_at(data, b)", "try_element_at(xs, -1)"] and dr["spark.sql"] == [["b"]] \
         and dr["a Row is a struct"][0][1].startswith("struct<")
+    # (explode, posexplode, sequence and array_insert as PySpark's docstrings: a NULL or empty array drops its row, the _outer keeps
+    # it; a map and inline are refused by name)
+    arrs = spark.sql("SELECT * FROM VALUES (1, make_array(1, 2, 3, NULL)), (2, make_array()), (3, NULL) AS t(i, a)")
+    got["generators"] = tried(lambda: {
+        "explode": [list(r) for r in arrs.select("i", F.explode("a")).collect()],
+        "posexplode alias": [list(r) for r in arrs.where("i = 1").select(F.posexplode("a").alias("p", "v")).collect()],
+        "explode_outer": [r[0] for r in arrs.select("i", F.explode_outer("a")).collect()],
+        "posexplode": arrs.select("*", F.posexplode("a")).columns,
+        "posexplode_outer": [r[0] for r in arrs.select("i", F.posexplode_outer("a")).collect()],
+        "sequence": [list(r[0]) for r in spark.createDataFrame([(-2, 2), (5, 1)], ["start", "stop"]).select(F.sequence("start", "stop")).collect()],
+        "array_insert": [list(r[0]) for r in spark.createDataFrame([(["a", "b", "c"],)], ["data"]).select(F.array_insert("data", 2, "d")).collect()],
+        "map": tried(lambda: spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()),
+        "inline": tried(lambda: arrs.select(F.inline("a")).collect()),
+    })
+    gn = got["generators"]
+    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop, array_insert places the value at a 1-based or negative position, as PySpark's docstrings; a map and inline are refused"] = \
+        isinstance(gn, dict) and gn["explode"] == [[1, 1], [1, 2], [1, 3], [1, None]] and gn["explode_outer"] == [1, 1, 1, 1, 2, 3] \
+        and gn["posexplode alias"] == [[0, 1], [1, 2], [2, 3], [3, None]] \
+        and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
+        and gn["sequence"] == [[-2, -1, 0, 1, 2], [5, 4, 3, 2, 1]] and gn["array_insert"] == [["a", "d", "b", "c"]] \
+        and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
+    # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
+    # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
+    lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
+    # lists don't take a lambda over a column, so the frame is built from rows)
+    got["lambdas"] = tried(lambda: {
+        "transform with index": [r[0] for r in lam.select(F.transform("a", lambda x, i: F.when(i % 2 == 0, x).otherwise(-x))).collect()],
+        "exists with NULL": [r[0] for r in lam.select(F.exists("n", lambda x: x > 5)).collect()],
+        "forall with NULL": [r[0] for r in lam.select(F.forall("n", lambda x: x > 0)).collect()],
+        "map_filter": [dict(r[0]) for r in lam.select(F.map_filter("m", lambda k, v: v > 5)).collect()],
+        "zip_with": [r[0] for r in lam.select(F.zip_with("a", "n", lambda x, y: x * y)).collect()],
+        "aggregate": tried(lambda: F.aggregate("a", F.lit(0), lambda acc, x: acc + x)),
+    })
+    gl = got["lambdas"]
+    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs; aggregate is refused by name"] = \
+        isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
+        and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
+        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
+    # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
+    # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
+    # built with F.struct as PySpark does (NULL empty, a comma quoted), from_csv reads it back by a DDL string; a to_csv of a column is refused)
+    mb = spark.createDataFrame([("1997-02-28 10:30:00", "1996-10-30", "2024-03-15", "2024-01-15", "2024-02-29", "2023-01-31")],
+                               ["d1", "d2", "e1", "e2", "f1", "f2"])
+    st = spark.createDataFrame([(1, 2, 3)], ["a", "b", "c"])
+    rt = spark.createDataFrame([(1, "x", None), (2, None, "z")], ["a", "b", "c"])
+    rq = spark.createDataFrame([(1, "x,y", 'q"t')], ["a", "b", "c"])
+    got["csv"] = tried(lambda: {
+        "months_between": [list(r) for r in mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", False),
+                                                      F.months_between("e1", "e2"), F.months_between("f1", "f2")).collect()],
+        "names": mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", roundOff=False)).columns,
+        "stack": [list(r) for r in st.select("a", F.stack(2, "a", "b", "c").alias("x", "y")).collect()],
+        "stack names": st.select("*", F.stack(2, "a", "b", "c")).columns,
+        "to_csv": [r[0] for r in rt.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "to_csv quoted": [r[0] for r in rq.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "from_csv round trip": [list(r[0]) for r in rt.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "from_csv quoted": [list(r[0]) for r in rq.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "to_csv of a column": tried(lambda: rt.select(F.to_csv("b")).collect()),
+    })
+    gc = got["csv"]
+    checks["months_between is whole months on the same day or the last day of the months, else the days and seconds over 31 days, rounded to 8 digits unless roundOff is False; stack spreads values over rows and .alias names its columns; to_csv and from_csv round trip as PySpark's docstrings (a quoted field's separators and quotes too), and to_csv of a column is refused by name"] = \
+        isinstance(gc, dict) and abs(gc["months_between"][0][0] - 3.94959677) < 1e-9 and abs(gc["months_between"][0][1] - 3.9495967741935) < 1e-9 \
+        and gc["months_between"][0][2] == 2.0 and gc["months_between"][0][3] == 13.0 \
+        and gc["names"] == ["months_between(d1, d2, true)", "months_between(d1, d2, false)"] \
+        and gc["stack"] == [[1, 1, 2], [1, 3, None]] and gc["stack names"] == ["a", "b", "c", "col0", "col1"] \
+        and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q""t"'] \
+        and gc["from_csv round trip"] == [[1, "x", None], [2, None, "z"]] and gc["from_csv quoted"] == [[1, "x,y", 'q"t']] \
+        and gc["to_csv of a column"].startswith("error: ") and "struct" in gc["to_csv of a column"]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
@@ -31876,8 +31955,8 @@ def answers_big():
     the whole answer's: a node with PONDRA_STREAM_MB=0 (every answer in pieces) answers what the
     default node does, in JSON, CSV, TSV, NDJSON and Arrow (Arrow as tables). An answer counts in
     the node's query memory (`query::collect`): 3M rows of json over a 0.25 GB node come back whole,
-    at a peak at least half their JSON under the same answer's rendered whole (442 MB against 715
-    when written); an answer bigger than that memory is refused
+    at a peak at least half their JSON under the same answer's held whole before its first piece
+    (259 MB against 439 when written); an answer bigger than that memory is refused
     with 53200 and the node answers after. Queries take one of PONDRA_QUERIES' turns: with two turns
     and a second's queue, four slow queries at once answer two at once and refuse the rest with
     53300 (or answer after), and a query run inside a query (PIVOT asks the data) takes no turn of its
@@ -31957,13 +32036,13 @@ def answers_big():
         checks["…and the node answers after: SELECT 1 is 1"] = json.loads(raw_sql(A.port + 2, "SELECT 1 AS one")[3]) == [{"one": 1}]
     finally:
         node.kill()
-    # (the same answer rendered whole, as before pieces: its JSON held in memory at once)
+    # (the same answer held whole before its first piece: PONDRA_STREAM_MB past it, so its plan's rows are all collected)
     node = Node(lake, A.port + 2, memory_gb=0.25, env={"PONDRA_STREAM_MB": "100000"}).start()
     try:
         status, _, _, body = raw_sql(A.port + 2, "SELECT * FROM big")
         peak_whole = vm_hwm(node.p.pid)
         del body
-        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's rendered whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
+        checks[f"…in pieces its peak ({peak_json >> 20} MB) is at least half its JSON ({json_size >> 20} MB) under the same answer's held whole ({peak_whole >> 20} MB)"] = status == 200 and peak_json + json_size // 2 < peak_whole
     finally:
         node.kill()
 
@@ -31998,7 +32077,7 @@ def answers_big():
             outcome = f"{resp.status} ({resp.getheader('x-pondra-sqlstate')}), refused: {'the answer is bigger than this node' in text}"
         conn.close()
         peak_csv = vm_hwm(node.p.pid)
-        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer rendered whole ({peak_whole >> 20} MB)"] = (
+        checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer held whole ({peak_whole >> 20} MB)"] = (
             resp.status == 200 and not pending and lines_read == streamed_rows and sums_ok and peak_csv < peak_whole)
     finally:
         node.kill()
