@@ -967,11 +967,15 @@ mod tests {
             run("INSERT INTO x VALUES (1)").await.unwrap();
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             assert!(!waiting.is_finished(), "commits that move no rights leave it waiting");
-            let t = crate::clock::now();
+            // (on paused time a wait that didn't end would run to the next timer: the 100 ms, not the fetch's 30 s)
+            let soon = std::time::Duration::from_millis(100);
             run("REVOKE SELECT ON t FROM ann").await.unwrap();
+            let ended = tokio::time::timeout(soon, waiting).await.expect("ended with the commit, not at its wait's end");
+            assert!(none(&ended.unwrap()), "answered with nothing");
+            // (and one let in before the revoke, asked after it: answered at once, its next request signing in again)
+            let late = fetch(end());
             run("INSERT INTO t VALUES (2)").await.unwrap();
-            assert!(none(&waiting.await.unwrap()), "no row written after the revoke");
-            assert!(t.elapsed() < std::time::Duration::from_secs(1), "ended with the commit, not at its wait's end: {:?}", t.elapsed());
+            assert!(none(&tokio::time::timeout(soon, late).await.expect("answered at once").unwrap()), "no row written after the revoke");
             marks.abort();
         })
         .await;

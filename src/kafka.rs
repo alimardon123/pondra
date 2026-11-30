@@ -1101,11 +1101,12 @@ pub(crate) async fn fetch_one(app: &App, who: &crate::auth::Principal, topic: &s
 async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal) -> Result<Vec<u8>> {
     let (mut hwm, mut moved) = (app.lake.hwm.subscribe(), app.lake.cat.rights_changed());
     if who.stale(&app.lake) {
-        moved.mark_changed(); // (moved since its request was let in: answered after this read, waiting for nothing)
+        moved.mark_changed(); // (moved since its request was let in, `conn`'s `again`: answered with nothing)
     }
     let deadline = tokio::time::Instant::now() + req.max_wait;
     let answers = loop {
         hwm.borrow_and_update();
+        let moved_now = moved.has_changed().unwrap_or(true); // (moved since it was let in: no rows read, answered now)
         let (visible, first) = (app.lake.visible(), first_segment(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
         for (name, parts) in &req.topics {
@@ -1119,6 +1120,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
                 let (error, records) = match &meta {
                     Some(_) if !who.scope.knows(&crate::auth::catalog_name(name)) => (UNKNOWN_TOPIC, vec![]), // (as one that isn't there: `metadata`)
                     Some(_) if crate::rights::may(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).is_err() => (TOPIC_AUTHORIZATION_FAILED, vec![]),
+                    Some(_) if index == 0 && offset <= end && moved_now => (0, vec![]),
                     Some(meta) if index == 0 && offset <= end => (0, read(app, name, meta, offset, visible, limit.min(budget)).await?),
                     Some(_) if index == 0 => (OFFSET_OUT_OF_RANGE, vec![]),
                     _ => (UNKNOWN_TOPIC, vec![]),
@@ -1129,16 +1131,13 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
             }
             answers.push((name.clone(), out));
         }
-        if any {
+        if any || moved_now {
             break answers;
         }
         tokio::select! {
             biased; // (the rights first: a revoke and a new row at once answer nothing)
             _ = crate::rights::moved_or_ended(&mut moved, who) => break answers,
             more = tokio::time::timeout_at(deadline, hwm.changed()) => if more.is_err() { break answers },
-        }
-        if moved.has_changed().unwrap_or(true) {
-            break answers; // (moved as the rows came: not read as it was let in)
         }
     };
     let mut w = vec![];
