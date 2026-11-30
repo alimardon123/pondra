@@ -25366,6 +25366,37 @@ def measures():
     checks["a dimension written e.user (a qualified column, its word a function's too) is named user"] = \
         made_user[0] == 200 and by_user == [{"user": "a", "t": 3}, {"user": "b", "t": 5}]
 
+    # 15b. what a column means (semantic layer S1): set on a view's measure and on a table's column, at the HTTP and the Postgres
+    # doors; written back by SHOW CREATE; kept by CREATE OR REPLACE for the columns still there, and through a column's rename;
+    # RESET takes a key off; a key no one knows, one for later, the wrong kind and a column not there refused by name
+    show = lambda kind, n: q(f"SHOW CREATE {kind} {n}")[0]["definition"]
+    q("CREATE VIEW meant AS SELECT c.region, o.status, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q("ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER VIEW meant ALTER status SET (instructions = 'paid, open or void')")
+    with_status = show("VIEW", "meant")
+    q("CREATE OR REPLACE VIEW meant AS SELECT c.region, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q("CREATE TABLE meant_t (id BIGINT, region VARCHAR)")
+    q("ALTER TABLE meant_t ALTER COLUMN region SET (synonyms = ['area'], label = 'Region')")
+    q("ALTER TABLE meant_t RENAME COLUMN region TO territory")
+    q("ALTER TABLE meant_t ALTER territory RESET (label)")
+    view_def, table_def = show("VIEW", "meant"), show("TABLE", "meant_t")
+    info["meaning"] = [with_status, view_def, table_def]
+    checks["a column's meaning is set at every door, written back by SHOW CREATE, kept by CREATE OR REPLACE and a rename, and RESET takes a key off"] = \
+        "ALTER VIEW meant ALTER COLUMN status SET (instructions = 'paid, open or void')" in with_status \
+        and "ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')" in view_def and "instructions" not in view_def \
+        and "ALTER TABLE meant_t ALTER COLUMN territory SET (synonyms = ['area'])" in table_def and "label" not in table_def
+    meaning_refusals = [
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (over_time = 'last')", "S3"),
+        ("ALTER TABLE meant ALTER COLUMN revenue SET (label = 'x')", "is a view: ALTER VIEW"),
+        ("ALTER VIEW meant ALTER COLUMN nothing SET (label = 'x')", "has no column nothing"),
+    ]
+    meaning_refused = [http(s) for s, _ in meaning_refusals]
+    info["meaning_refused"] = meaning_refused
+    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name"] = \
+        all(st_code >= 400 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")

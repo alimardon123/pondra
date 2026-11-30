@@ -180,7 +180,7 @@ pub struct Col {
 /// What a column means, beside what it is, by key: the semantic layer plan's *about* (a label, synonyms, a format, a
 /// unit, instructions, tags; designs/semantic-layer-plan.md §5), each key's value as JSON. It is kept on the column
 /// record, so a rename, a drop, a clone, a `logical()` copy and a description keep it, and no side map by name can lose
-/// it. Nothing sets it yet: its keys come with the plan's phase S1. Format 6's list writes it with the column's facts.
+/// it. `ALTER TABLE t ALTER COLUMN c SET (…)` sets it (`about.rs`, S1). Format 6's list writes it with the column's facts.
 /// Format 5's fields have no place for it, so a lake below format 6 never holds one (S1 refuses to set it there), and an
 /// entry written in that shape (a new one, a `logical()` copy) leaves it out.
 pub type About = BTreeMap<String, serde_json::Value>;
@@ -1237,6 +1237,15 @@ impl TableMeta {
 
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
+
+    /// A column's *about* (`About`; `about.rs`), none where it is empty.
+    pub fn set_about(&mut self, stored: &str, about: About) {
+        self.edit(|l| {
+            if let Some(c) = l.at(stored) {
+                c.about = (!about.is_empty()).then(|| Box::new(about));
+            }
+        })
+    }
 
     /// An enum type changed (ALTER TYPE … ADD VALUE or RENAME, `types.rs`): every column of this table of that type
     /// takes it, in the same commit.

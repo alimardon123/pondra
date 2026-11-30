@@ -106,6 +106,7 @@ mod lateral;
 mod lateral_join;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod measures;
+mod about;
 // Postgres's JSON and text functions: every session has them (the `postgres` extension: `pg_functions::POSTGRES`), a page's too.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 mod pg_formats;
