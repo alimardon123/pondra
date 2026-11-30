@@ -22,6 +22,9 @@ on:
       runner:
         description: "Runner label for the nodes"
         default: "ubuntu-24.04"
+      stepped_at:
+        description: "A node that runs its shuffles' steps one after another (PONDRA_DEBUG_STEPPED=1), timed beside node 0's at-once runs: its index, or empty for none"
+        default: ""
 
 env:
   AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -96,7 +99,11 @@ jobs:
           authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: pondra-${{ github.run_id }}-${{ matrix.i }}
       - name: Serve until the driver is done
+        env:
+          STEPPED_AT: ${{ inputs.stepped_at }}
         run: |
+          # (the node the driver times one step after another, beside node 0's at-once runs: `driver.py --stepped-at`)
+          if [ -n "$STEPPED_AT" ] && [ "$STEPPED_AT" = "${{ matrix.i }}" ]; then export PONDRA_DEBUG_STEPPED=1; fi
           chmod +x pondra
           ip=$(tailscale ip -4)
           # (256 MB for the driver to download: what the network between the machines carries)
@@ -142,12 +149,14 @@ jobs:
           pip install tpchgen-cli==3.0.0 # (pinned: 3.0 took --format away, and every night from 10-19 failed here)
           tpchgen-cli parquet -s ${{ needs.plan.outputs.sf }} --output-dir tpch
       - name: Wait for the nodes, run the benchmark
+        env:
+          STEPPED_AT: ${{ inputs.stepped_at }}
         run: |
           prefix="s3://$BUCKET/bench-results/${{ github.run_id }}"
           until [ "$(aws s3 ls "$prefix/nodes/" | wc -l)" -ge "${{ needs.plan.outputs.count }}" ]; do sleep 10; done
           nodes=$(for i in $(seq 0 $(( ${{ needs.plan.outputs.count }} - 1 ))); do aws s3 cp "$prefix/nodes/$i" -; done | paste -sd, -)
           python3 tools/cloud/actions/driver.py --nodes "$nodes" --lake "s3://$BUCKET/bench-${{ github.run_id }}" \
-            --data tpch --queries tools/bench/tpch-queries --bin ./pondra --out results.json
+            --data tpch --queries tools/bench/tpch-queries --bin ./pondra --out results.json ${STEPPED_AT:+--stepped-at "$STEPPED_AT"}
           aws s3 cp results.json "$prefix/results.json"
       - name: Against the last run of as many nodes
         # (the run's own ratio is what counts: runners differ from run to run, so one node and the
@@ -160,10 +169,10 @@ jobs:
           r, l = json.load(open("results.json")), json.load(open("last.json"))
           r = {k: v for k, v in r.items() if k not in ("queries", "metrics")} | {"commit": "${{ github.sha }}"}
           json.dump(r, open("summary.json", "w"))
-          row = lambda x, note="": f"| {x.get('commit', '?')[:7]}{note} | {x.get('load_s')} | {x.get('one_node_s')} | {x.get('cluster_s')} | {x.get('spread')} | {x.get('forced_s')} | {x.get('all_same')} |"
+          row = lambda x, note="": f"| {x.get('commit', '?')[:7]}{note} | {x.get('load_s')} | {x.get('one_node_s')} | {x.get('cluster_s')} | {x.get('spread')} | {x.get('forced_s')} | {x.get('stepped_s')} | {x.get('all_same')} |"
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print("### TPC-H SF${{ needs.plan.outputs.sf }} on ${{ needs.plan.outputs.count }} nodes\n", file=out)
-              print("| commit | load s | one node s | cluster s | spread | spread anyway s | same answers |\n|---|---|---|---|---|---|---|", file=out)
+              print("| commit | load s | one node s | cluster s | spread | spread anyway s | one after another s | same answers |\n|---|---|---|---|---|---|---|---|", file=out)
               print(row(r), file=out)
               if l: print(row(l, " (last run)"), file=out)
           if r["cluster_s"] > 1.1 * r["one_node_s"]:
@@ -172,7 +181,7 @@ jobs:
               print("::error::the cluster's answers differ from one node's")
               sys.exit(1)
           PY
-          aws s3 cp summary.json "$last" > /dev/null
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then aws s3 cp summary.json "$last" > /dev/null; fi
           exit ${wrong:-0}
       - uses: actions/upload-artifact@v6
         if: always()

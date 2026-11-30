@@ -12,8 +12,9 @@ node (`?spread=0`), as the cluster decides (the default: spread only when it pay
 and spread anyway (`?spread=1`), best of `--runs`, and checks that the answers agree.
 results.json has, per query, the three times, how each ran (shuffled, gathered, one node), what
 the nodes sent each other and how long their steps waited for it; plus the network, the load
-time and every node's /metrics. Standalone on purpose: a bench repo needs only this file,
-the queries and the workflow.
+time and every node's /metrics. With `--stepped-at`, each query is also spread from that node,
+whose shuffles run their steps one after another, so the two ways are timed on the same machines.
+Standalone on purpose: a bench repo needs only this file, the queries and the workflow.
 
 The nodes are on the network, so they answer only a token: PONDRA_ADMIN_TOKEN (the workflow gives
 the same one to every node and to this driver, and to the `pondra sql` loads it runs).
@@ -155,16 +156,29 @@ def main():
             ran = lambda m: after.get(f"pondra_{m}_queries_total", 0) > before.get(f"pondra_{m}_queries_total", 0)
             runs[name] = {"s": took, "how": "shuffled" if ran("shuffled") else "gathered" if ran("spread") else "one node", "same": same(one, rows),
                           "wire_mb": round((wire1 - wire0) / 1e6 / A.runs, 1), "wait_s": round((wait1 - wait0) / A.runs, 3)}  # (per run; wait summed over the nodes)
-        c, f = runs["cluster"], runs["forced"]
-        r = results[f"q{i}"] = {"one_node_s": one_s, "cluster_s": c["s"], "how": c["how"], "forced_s": f["s"], "forced_how": f["how"], "same": c["same"] and f["same"],
+        if A.stepped_at is not None:  # (spread anyway from the node that runs its steps one after another, timed beside the at-once runs)
+            at = nodes[A.stepped_at]
+            before, (wire0, wait0) = metrics(at), moved(nodes)
+            took, rows = best(at, sql, 1, A.runs)
+            after, (wire1, wait1) = metrics(at), moved(nodes)
+            ran = lambda m: after.get(f"pondra_{m}_queries_total", 0) > before.get(f"pondra_{m}_queries_total", 0)
+            runs["stepped"] = {"s": took, "how": "shuffled" if ran("shuffled") else "gathered" if ran("spread") else "one node", "same": same(one, rows),
+                               "wire_mb": round((wire1 - wire0) / 1e6 / A.runs, 1), "wait_s": round((wait1 - wait0) / A.runs, 3)}
+        c, f, st = runs["cluster"], runs["forced"], runs.get("stepped")
+        r = results[f"q{i}"] = {"one_node_s": one_s, "cluster_s": c["s"], "how": c["how"], "forced_s": f["s"], "forced_how": f["how"], "same": c["same"] and f["same"] and (st is None or st["same"]),
                                 "wire_mb": c["wire_mb"], "wait_s": c["wait_s"], "forced_wire_mb": f["wire_mb"], "forced_wait_s": f["wait_s"]}
-        print(f"q{i:<3} one node {one_s:>7.2f}s  {len(nodes)} nodes {c['s']:>7.2f}s {c['how']:<9} (spread anyway {f['s']:>7.2f}s {f['how']:<9})  same={r['same']}  "
+        if st:  # (one after another, from the stepped node, beside the at-once runs)
+            r |= {"stepped_s": st["s"], "stepped_how": st["how"], "stepped_wire_mb": st["wire_mb"], "stepped_wait_s": st["wait_s"], "at_once_over_stepped": round(f["s"] / max(st["s"], 0.001), 2)}
+        note = f" (one after another {st['s']:>7.2f}s {st['how']:<9})" if st else ""
+        print(f"q{i:<3} one node {one_s:>7.2f}s  {len(nodes)} nodes {c['s']:>7.2f}s {c['how']:<9} (spread anyway {f['s']:>7.2f}s {f['how']:<9}){note}  same={r['same']}  "
               f"sent {c['wire_mb']} MB ({f['wire_mb']} MB), waited {c['wait_s']} s ({f['wait_s']} s)", flush=True)
     total = lambda k: round(sum(r[k] for r in results.values()), 2)
     out = {"nodes": len(nodes), "lake": A.lake, "data": A.data, "network": net, "load_s": load_s, "settle_s": settle_s, "one_node_s": total("one_node_s"), "cluster_s": total("cluster_s"),
            "forced_s": total("forced_s"), "spread": sum(r["how"] != "one node" for r in results.values()), "forced_spread": sum(r["forced_how"] != "one node" for r in results.values()),
            "all_same": all(r["same"] for r in results.values()), "cpus": os.cpu_count(), "queries": results, "metrics": {n: metrics(n) for n in nodes}}
     out["wire_mb"], out["wait_s"] = round(sum(r["wire_mb"] for r in results.values()), 1), round(sum(r["wait_s"] for r in results.values()), 2)
+    if A.stepped_at is not None:
+        out |= {"stepped_s": total("stepped_s"), "slower_at_once": [q for q, r in results.items() if r["forced_s"] > 1.1 * r["stepped_s"]]}
     json.dump(out, open(A.out, "w"), indent=1)
     print(json.dumps({k: v for k, v in out.items() if k not in ("queries", "metrics")}, indent=1))
 
@@ -178,5 +192,6 @@ if __name__ == "__main__":
     ap.add_argument("--bin", default="./pondra")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--out", default="results.json")
+    ap.add_argument("--stepped-at", type=int, default=None, help="a node (its index in --nodes) whose shuffles run their steps one after another (PONDRA_DEBUG_STEPPED=1): each query is also spread from it, timed beside node 0's")
     A = ap.parse_args()
     main()
