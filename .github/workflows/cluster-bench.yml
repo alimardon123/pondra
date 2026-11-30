@@ -23,7 +23,7 @@ on:
         description: "Runner label for the nodes"
         default: "ubuntu-24.04"
       stepped_at:
-        description: "A node that runs its shuffles' steps one after another (PONDRA_DEBUG_STEPPED=1), timed beside node 0's at-once runs: its index, or empty for none"
+        description: "A node that runs its shuffles' steps one after another (PONDRA_DEBUG_STEPPED=1), timed beside node 0's at-once runs: its index, or empty for none (the nightly 3-node run: 1)"
         default: ""
 
 env:
@@ -100,7 +100,7 @@ jobs:
           hostname: pondra-${{ github.run_id }}-${{ matrix.i }}
       - name: Serve until the driver is done
         env:
-          STEPPED_AT: ${{ inputs.stepped_at }}
+          STEPPED_AT: ${{ inputs.stepped_at || (github.event.schedule == '23 3 * * *' && '1') || '' }} # (the nightly 3 nodes: node 1 steps)
         run: |
           # (the node the driver times one step after another, beside node 0's at-once runs: `driver.py --stepped-at`)
           if [ -n "$STEPPED_AT" ] && [ "$STEPPED_AT" = "${{ matrix.i }}" ]; then export PONDRA_DEBUG_STEPPED=1; fi
@@ -150,7 +150,7 @@ jobs:
           tpchgen-cli parquet -s ${{ needs.plan.outputs.sf }} --output-dir tpch
       - name: Wait for the nodes, run the benchmark
         env:
-          STEPPED_AT: ${{ inputs.stepped_at }}
+          STEPPED_AT: ${{ inputs.stepped_at || (github.event.schedule == '23 3 * * *' && '1') || '' }} # (the nightly 3 nodes: node 1 steps)
         run: |
           prefix="s3://$BUCKET/bench-results/${{ github.run_id }}"
           until [ "$(aws s3 ls "$prefix/nodes/" | wc -l)" -ge "${{ needs.plan.outputs.count }}" ]; do sleep 10; done
