@@ -300,7 +300,7 @@ part of that table, and not its definition.
 | `type` | a column's or parameter's type, or null |
 | `comment` | a column's comment, or null |
 | `definition` | a key's, link's, check's or expectation's SQL, or a parameter's `DEFAULT`; else null |
-| `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-a-column-means)): one column for each option `pondra.about_options` lists, `synonyms` joined with `, `; null where none is said |
+| `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when
 every word is in one of its fields: its name, a column's label and synonyms, its comment, its definition, or for a concept the names

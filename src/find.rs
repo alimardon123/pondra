@@ -422,7 +422,7 @@ pub fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBa
     .into_iter()
     .map(|(n, a)| (n.to_string(), a))
     // (then a column for each key of what a part means that the registry has now, `about.rs`: label, synonyms, …)
-    .chain(crate::registry::get().find::<crate::about::Keys>().into_iter().flat_map(|k| k.all()).filter(|k| k.later.is_none()).map(|k| (k.name.to_string(), p(&|p| about_text(p, k.name)))))
+    .chain(crate::registry::get().find::<crate::about::Keys>().into_iter().flat_map(|k| k.all()).filter(|k| k.later.is_none() && k.on.contains(&crate::about::Part::Column)).map(|k| (k.name.to_string(), p(&|p| about_text(p, k.name)))))
     .collect::<Vec<_>>())?)
 }
 

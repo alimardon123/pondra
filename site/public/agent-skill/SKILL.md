@@ -198,14 +198,19 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET (`, `ALTER MATERIALIZED VIEW … ALTER … SET (` | what a materialized view's column means: its label, synonyms, format, unit and instructions (semantic layer) |
 | `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name |
 | `ALTER MATERIALIZED VIEW … RENAME` | a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one) |
+| `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off |
+| `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means: its label, synonyms, instructions and hierarchy (semantic layer) |
 | `ALTER RECIPIENT` | a recipient's token, rotated |
 | `ALTER ROLE` | a role's superuser, sign-in and limits |
+| `ALTER SCHEMA … RESET (` | takes keys of what a schema means off |
+| `ALTER SCHEMA … SET (` | what a schema means: its label, synonyms and instructions (semantic layer) |
 | `ALTER SEQUENCE` | a sequence's options, its next value (RESTART) or its name |
 | `ALTER SHARE` | a share's tables: ADD TABLE, REMOVE TABLE |
 | `ALTER TABLE … ALTER COLUMN … AFTER`, `ALTER TABLE … ALTER … AFTER` | puts a column after another in SQL's order |
 | `ALTER TABLE … ALTER COLUMN … FIRST`, `ALTER TABLE … ALTER … FIRST` | puts a column first in SQL's order |
 | `ALTER TABLE … ALTER COLUMN … RESET (`, `ALTER TABLE … ALTER … RESET (` | takes keys of what a table's column means off |
 | `ALTER TABLE … ALTER COLUMN … SET (`, `ALTER TABLE … ALTER … SET (` | what a table's column means: its label, synonyms, format, unit and instructions (semantic layer) |
+| `ALTER TABLE … RESET (` | takes keys of what a table means off (its SET (label = …) is read with its options) |
 | `ALTER TASK` | suspends or resumes a task |
 | `ALTER TYPE` | an enum's new label (ADD VALUE) or its name |
 | `ALTER USER` | a user's password, superuser, sign-in and limits |
@@ -213,6 +218,8 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER VIEW … ALTER COLUMN … RESET (`, `ALTER VIEW … ALTER … RESET (` | takes keys of what a view's column means off |
 | `ALTER VIEW … ALTER COLUMN … SET (`, `ALTER VIEW … ALTER … SET (` | what a view's column means: its label, synonyms, format, unit and instructions (semantic layer) |
 | `ALTER VIEW … RENAME` | renames a view (dbt's ALTER VIEW v RENAME TO w) |
+| `ALTER VIEW … RESET (` | takes keys of what a view means off |
+| `ALTER VIEW … SET (` | what a view means: its label, synonyms, instructions and hierarchy (semantic layer) |
 | `ATTACH` | another lake's tables, or a Delta, Iceberg or shared table's, or a connection's, by name |
 | `BACKUP DATABASE` | a database's backup, a lake of its own (ADR-070) |
 | `COMMENT IF EXISTS ON` | a comment on an object, where it is there |
