@@ -269,6 +269,14 @@ struct Writer(ArrowWriter<Vec<u8>>);
 impl TableWriter for Writer {
     fn write(&mut self, b: &RecordBatch) -> Result<()> { Ok(self.0.write(b)?) }
     fn bytes(&self) -> usize { self.0.bytes_written() + self.0.in_progress_size() }
+    // (the writer only appends, and counts what it wrote itself: what reached its sink is final; what its own buffer
+    // still holds reaches the emptied sink after it)
+    fn written(&mut self, at_least: usize) -> Vec<u8> {
+        match self.0.inner().len() >= at_least.max(1) {
+            true => std::mem::take(self.0.inner_mut()),
+            false => vec![],
+        }
+    }
     fn finish(mut self: Box<Self>) -> Result<Finished> {
         let footer = self.0.finish()?; // (its statistics: the file's min and max, without a second pass)
         Ok(Finished { bytes: std::mem::take(self.0.inner_mut()), stats: Box::new(footer) })
@@ -344,6 +352,31 @@ pub(crate) fn codec() -> Compression {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file whose bytes are taken out as it is written (`written`, a streamed put) is the same file, byte for byte, as one
+    /// put whole: the bytes taken, then `finish`'s. Nothing comes out until a row group is written (keyed: 256k rows).
+    #[test]
+    fn a_file_taken_out_as_it_is_written_is_the_same_file() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let keys = ["id".to_string()];
+        let (mut whole, mut taken) = (Box::new(Writer(writer(schema.clone(), &keys).unwrap())), Box::new(Writer(writer(schema.clone(), &keys).unwrap())));
+        let (mut out, mut early) = (vec![], 0);
+        for k in 0..60i64 {
+            let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(k * 10_000..(k + 1) * 10_000)) as ArrayRef]).unwrap();
+            whole.write(&b).unwrap();
+            taken.write(&b).unwrap();
+            let got = taken.written(1);
+            early += usize::from(!got.is_empty());
+            out.extend(got);
+        }
+        assert!(early >= 2, "two row groups of 256k rows were written before the end: {early}");
+        assert!(taken.written(usize::MAX).is_empty(), "none while it holds fewer than asked");
+        let (whole, rest) = (whole.finish().unwrap().bytes, taken.finish().unwrap().bytes);
+        out.extend(rest);
+        assert_eq!(out, whole);
+    }
 
     /// A file's rows by their places, as Parquet's row selection: those its deletes leave in its range, or those at places.
     #[test]
