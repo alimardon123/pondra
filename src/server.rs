@@ -38,6 +38,7 @@ pub fn router(app: App) -> Router {
             let (table, src, batch) = crate::constraints::decode(body)?;
             Ok::<_, E>(Json(crate::constraints::leader(app.lake.clone(), seq, table, src, batch).await?))
         }))
+        .route("/cluster/durable", post(|State(app): State<App>| async move { Ok::<_, E>(Json(app.durable().await?)) })) // (a follower's session that asked for durable acks: `App::durable`)
         .route("/cluster/lock", post(|State(app): State<App>, Json(r): Json<crate::locks::Req>| async move {
             Ok::<_, E>(Json(crate::locks::serve(&app.lake, r).await?))
         }))

@@ -218,7 +218,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
   replicated once the lake has 3+ nodes, and as durable until then. `--ack durable` commits a
   write once it's in the bucket. With `--ack replicated` (or `auto` in 3+ nodes) it commits once
   `--replicas` nodes hold it: the leader in memory, followers in local replica files
-  (`replica.rs`). The bucket gets it a moment later either way.
+  (`replica.rs`). The bucket gets it a moment later either way. A session's
+  `SET ack = 'durable'` answers its writes once the bucket has them (`statement::run`, `App::durable`).
 - **Exactly-once:** producers send `(producer, seq)` in order, one request in flight, retrying on
   any node. Retries of committed batches come back `"duplicate": true`. Streaming tasks use the
   same mechanism with a compare-and-swap (`prev`), so output and progress commit together.

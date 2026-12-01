@@ -381,6 +381,20 @@ impl App {
         crate::write::record(&self.lake, f, seq).await
     }
 
+    /// Every write acknowledged so far in the bucket: what a session that asks for durable acks (`SET ack = 'durable'`,
+    /// `set::durable`) waits for after each write, whatever the node's `--ack` (`replica::Ack`). The leader waits for its
+    /// last commit to reach the bucket, at once when acks wait for it anyway; a follower asks its leader to
+    /// (`/cluster/durable`), whose commits its own writes are.
+    pub async fn durable(&self) -> anyhow::Result<()> {
+        if self.seq.is_none() {
+            let r = crate::dial::call(&self.lake.node, &self.members.leader().addr, crate::dial::Call::post("/cluster/durable", bytes::Bytes::new())).await?;
+            anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
+            return Ok(());
+        }
+        self.lake.cat.wait_durable(self.lake.cat.committed()).await;
+        Ok(())
+    }
+
     /// Another engine's append (`iceberg_rest::update`), recorded by the leader under the lake's lock.
     pub async fn record_iceberg(&self, c: Vec<crate::iceberg::Commit>) -> anyhow::Result<Value> {
         let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Iceberg(c)).await };
