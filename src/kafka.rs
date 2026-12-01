@@ -502,7 +502,7 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
     };
     // (a keyed topic's records replace their keys', a tombstone deletes: S11; asked again for each batch, `Writer::put`)
     let denied = |e: anyhow::Error| ready((TOPIC_AUTHORIZATION_FAILED, -1, Some(crate::ext::said(&e))));
-    let writer = match crate::writer::Writer::with(app, Some(who.clone()), table, meta.clone(), rules.clone(), crate::rules::How::Load, false) {
+    let writer = match crate::writer::Writer::with(app, Some(who.clone()), table, meta.clone(), rules.clone(), crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }) {
         Ok(w) => w,
         Err(crate::writer::Refused::Rights(e)) => return denied(e),
         Err(e) => return invalid(e.into()),

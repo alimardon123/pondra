@@ -6419,6 +6419,75 @@ def columns():
     return f"RENAME/DROP/ADD again/widen under streaming ({len(model):,} rows), 3 nodes, bulk INSERT, UPDATE, a keyed table, {len(theirs)} outside readers: all {len(checks)} checks pass"
 
 
+def fills_big():
+    """A view's first fill streams (B1): views over a table several times the node's query memory fill, their queries run
+    over the table where it is and their rows written into the views' files as they come (`views::Streamed`), the
+    node's peak resident memory well under the table's size; and each view is its query's answer, every row once. A fill
+    that collected the table into the leader's memory first (as before) held all of it."""
+    lake = new_lake()
+    node = Node(lake, A.port, env={"PONDRA_MEMORY_GB": "0.25"}).start()
+    q = lambda s: sql(A.port, s)
+    q("CREATE TABLE big (id BIGINT, k BIGINT, body VARCHAR)")
+    parts, n = 16, 500_000  # (8M rows of 200 characters: about 1.8 GB as rows)
+    for i in range(parts):
+        q(f"INSERT INTO big SELECT value + {i * n}, value % 1000, repeat('x', 190) || CAST(value AS VARCHAR) FROM range({n})")
+    try:  # (the peak from here on is the fills' own: VmHWM back to the resident memory now, as `answers_big` does)
+        open(f"/proc/{node.p.pid}/clear_refs", "w").write("5")
+    except OSError:
+        pass
+    base = vm_hwm(node.p.pid)
+    t0 = time.time()
+    q("CREATE MATERIALIZED VIEW halves AS SELECT id, k, body FROM big WHERE id % 2 = 0")
+    q("CREATE MATERIALIZED VIEW per_k AS SELECT k, count(*) AS n, sum(id) AS s FROM big GROUP BY k")
+    filled_s = round(time.time() - t0, 1)
+    peak = vm_hwm(node.p.pid)
+    got = lambda s: json.dumps(q(s), sort_keys=True)
+    halves = got("SELECT count(*) AS c, sum(id) AS s, sum(length(body)) AS b FROM halves")
+    halves_want = got("SELECT count(*) AS c, sum(id) AS s, sum(length(body)) AS b FROM big WHERE id % 2 = 0")
+    per_k = got("SELECT count(*) AS c, sum(n) AS n, sum(s) AS s, min(n) AS lo, max(n) AS hi FROM per_k")
+    per_k_want = got("SELECT count(*) AS c, sum(n) AS n, sum(s) AS s, min(n) AS lo, max(n) AS hi FROM (SELECT k, count(*) AS n, sum(id) AS s FROM big GROUP BY k)")
+    # (a filling runs off the leader's loop and outside the lake's lock, which it takes only to record its files: DDL, which
+    # takes the lock, sent every 0.1 s while a view fills, each ends in a moment. One that waited for the lock would wait for
+    # the filling's end. Not CHECKPOINTs back to back: their catalog writes fill its level 0, and a write waits ~10 s then)
+    made = {}
+    def make():
+        s = time.time()
+        q("CREATE MATERIALIZED VIEW thirds AS SELECT id, k, body FROM big WHERE id % 3 = 0")
+        made["s"] = time.time() - s
+    maker = threading.Thread(target=make)
+    maker.start()
+    waits = []
+    while maker.is_alive():
+        s = time.time()
+        q(f"CREATE TABLE side_{len(waits)} (x BIGINT)")
+        waits.append(time.time() - s)
+        time.sleep(0.1)
+    maker.join()
+    thirds = got("SELECT count(*) AS c, sum(id) AS s FROM thirds")
+    thirds_want = got("SELECT count(*) AS c, sum(id) AS s FROM big WHERE id % 3 = 0")
+    # (each filling is a run in pondra.runs: the view its routine, `fill` its caller, what it wrote its notice)
+    want_rows = json.loads(thirds_want)[0]["c"]
+    run, deadline = [], time.time() + 10
+    while not run and time.time() < deadline:  # (the run log is written a moment after the run)
+        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND status <> 'running'")
+        time.sleep(0 if run else 0.3)
+    node.kill()
+    grown = peak - base
+    checks = {
+        "the row-by-row view is its query's rows, each once": halves == halves_want,
+        "the GROUP BY view is its query's groups": per_k == per_k_want,
+        "filling held well under the table: peak resident memory grew less than 1 GB for 1.8 GB of rows": grown < 1 << 30,
+        "a view filled while DDL ran is its query's rows": thirds == thirds_want,
+        "no DDL waited for the filling: the longest took under half of it": len(waits) > 1 and max(waits) < made.get("s", 0) / 2,
+        "the filling is a run in pondra.runs, ok, saying the rows and files it wrote": len(run) == 1 and run[0]["caller"] == "fill" and run[0]["status"] == "ok"
+            and run[0]["job"] == "fill:thirds" and str(run[0]["notices"] or "").startswith(f"{want_rows} rows, ") and " files, " in str(run[0]["notices"]),
+    }
+    ok = all(checks.values())
+    print(json.dumps({"fills_big": checks, "grown_mb": grown >> 20, "base_mb": base >> 20, "filled_s": filled_s, "halves": halves, "per_k": per_k,
+                      "thirds_s": round(made.get("s", 0), 2), "ddl": len(waits), "longest_ddl_s": round(max(waits, default=0), 2), "run": run, "ok": ok}, indent=1))
+    return ok
+
+
 def fills():
     """Materialized views filled from the rows already there (ADR-022): made while two producers
     stream into two nodes (and a bulk INSERT writes files), dropped and made again, one made as the
@@ -12547,7 +12616,8 @@ def row_filters():
         out["kept"] == 1 and all(out[k].startswith("ERROR 403") and "new row violates the filter on ws's rows of your SELECT grant" in out[k] for k in ("update", "merge", "upsert")) \
         and out["after"] == [{"id": 1, "region": "eu", "v": 5}, {"id": 2, "region": "us", "v": 0}]
     # A writer's filter on INSERT's rows (piece 5c-2): each row it inserts must meet it, or the INSERT is refused and writes
-    # nothing (VALUES, a SELECT, a MERGE's insert, in a transaction too); a load's rows aren't checked, so it is refused
+    # nothing (VALUES, a SELECT, a MERGE's insert, in a transaction too); a row door's load too, each batch checked by its
+    # writer (step 9 piece 2a): COPY and /append take rows inside it and refuse a batch with one outside
     assert "ERROR" not in str(as_(boss, "GRANT INSERT ON w TO dee WHERE region = 'eu'"))
     d = pg("dee", "dee-password-1")
     inserted = {"values": n_of(as_(dee, "INSERT INTO w VALUES (5, 'eu', 1)")), "outside": as_(dee, "INSERT INTO w VALUES (6, 'us', 1)"),
@@ -12555,7 +12625,10 @@ def row_filters():
                 "select": n_of(as_(dee, "INSERT INTO w SELECT value + 10, 'eu', 0 FROM range(3)")),
                 "merge": as_(dee, "MERGE INTO w USING (SELECT 20 AS id) AS s ON w.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'us', 0)"),
                 "begun": [pg_said(d, "BEGIN"), pg_said(d, "INSERT INTO w VALUES (30, 'us', 0)"), pg_said(d, "ROLLBACK")],
-                "load": copied("w", "40\tus\t0\n", "dee"), "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
+                "load": copied("w", "40\tus\t0\n", "dee"), "load in": copied("w", "41\teu\t0\n", "dee"),
+                "append": as_(dee, '{"id": 42, "region": "us", "v": 0}\n', path="/append/w?producer=dee-out&seq=1"),
+                "append in": as_(dee, '{"id": 43, "region": "eu", "v": 0}\n', path="/append/w?producer=dee-in&seq=1"),
+                "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
     # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
     for q in ["CREATE TABLE wu (id BIGINT UNIQUE, region VARCHAR)", "GRANT INSERT ON wu TO dee WHERE region = 'eu'"]:
@@ -12563,10 +12636,11 @@ def row_filters():
     unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
               "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
-    checks["a writer's INSERT writes rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
+    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
-        and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and "with SQL's INSERT" in inserted["load"] \
-        and inserted["after"] == [1, 3, 5, 10, 11, 12] \
+        and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and refusal in inserted["load"] \
+        and inserted["load in"] == "copied" and str(inserted["append"]).startswith("ERROR 403") and refusal in str(inserted["append"]) \
+        and "ERROR" not in str(inserted["append in"]) and inserted["after"] == [1, 3, 5, 10, 11, 12, 41, 43] \
         and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
@@ -14771,6 +14845,8 @@ def served():
         all(v["s"] < 5 and "--attach" in str(v["said"]) for v in l4.values())
     for n in (A_node, B_node, C_node, M, E, D, X, BK):
         n.kill()
+    sim.kill()  # (its port is the next mode's to take: `guesses` serves on P + 20 too)
+    sim.wait()
     ok = all(checks.values())
     print(json.dumps({"served": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
@@ -25440,6 +25516,21 @@ def measures():
         "ALTER VIEW meant ALTER COLUMN status SET (instructions = 'paid, open or void')" in with_status \
         and "ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')" in view_def and "instructions" not in view_def \
         and "ALTER TABLE meant_t ALTER COLUMN territory SET (synonyms = ['area'])" in table_def and "label" not in table_def
+    # agents read it (S1-2): find matches a label and synonyms, pondra.parts has a column for each key, and MCP's list_tables
+    # puts the keys beside a column's name (a view lists the columns that say what they mean)
+    by_synonym = q("SELECT kind, object, name, matched FROM pondra.find('turnover')")
+    by_label = q("SELECT object, name, matched FROM pondra.find('net revenue', kind => 'measure') WHERE object = 'meant'")
+    in_parts = q("SELECT object, name, label, synonyms, unit FROM pondra.parts WHERE object IN ('meant', 'meant_t') AND (label IS NOT NULL OR synonyms IS NOT NULL) ORDER BY object, name")
+    listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
+                  headers={"content-type": "application/json"})
+    listed = {t["table"]: t for t in json.loads(listed["result"]["content"][0]["text"])["tables"]}
+    info["meaning_read"] = [by_synonym, by_label, in_parts, listed.get("meant"), listed.get("meant_t")]
+    checks["agents read a column's meaning: find matches its label and synonyms, pondra.parts and MCP's list_tables show it"] = \
+        by_synonym == [{"kind": "measure", "object": "meant", "name": "revenue", "matched": "synonyms"}] \
+        and by_label == [{"object": "meant", "name": "revenue", "matched": "label"}] \
+        and in_parts == [{"object": "meant", "name": "revenue", "label": "Net revenue", "synonyms": "sales, turnover", "unit": "USD"}, {"object": "meant_t", "name": "territory", "synonyms": "area"}] \
+        and listed["meant"].get("columns") == [{"name": "revenue", "label": "Net revenue", "synonyms": ["sales", "turnover"], "unit": "USD"}] \
+        and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
         ("ALTER VIEW meant ALTER COLUMN revenue SET (over_time = 'last')", "S3"),
@@ -25448,8 +25539,43 @@ def measures():
     ]
     meaning_refused = [http(s) for s, _ in meaning_refusals]
     info["meaning_refused"] = meaning_refused
-    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name"] = \
-        all(st_code >= 400 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
+    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name, each with its own code (never a server error)"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
+
+    # 15c. what a table, a view, a materialized view and a schema mean (S1-3): set without ALTER COLUMN at both doors, written
+    # back by SHOW CREATE; CREATE OR REPLACE keeps it, a materialized view's columns' too, and drops a hierarchy whose column
+    # went; a hierarchy's column not there, a table's options and meaning in one list, a key not said of the part refused
+    q("ALTER VIEW meant SET (label = 'Sales by region', hierarchy = 'region')")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER TABLE meant_t SET (synonyms = ['territories'], instructions = 'one row per territory')")
+        c.execute("ALTER TABLE meant_t RESET (instructions)")
+    q("CREATE SCHEMA meant_s")
+    q("ALTER SCHEMA meant_s SET (instructions = 'The fiscal year starts on 1 April.')")
+    q("CREATE MATERIALIZED VIEW meant_mv AS SELECT status, count(*) AS n FROM orders GROUP BY status")
+    q("ALTER MATERIALIZED VIEW meant_mv SET (label = 'Orders by status', hierarchy = 'status')")
+    q("ALTER MATERIALIZED VIEW meant_mv ALTER COLUMN n SET (label = 'Orders')")
+    q("CREATE OR REPLACE MATERIALIZED VIEW meant_mv AS SELECT status, count(*) AS n, sum(amount) AS amount FROM orders GROUP BY status")
+    q("CREATE OR REPLACE VIEW meant AS SELECT c.region AS area, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    object_defs = [show("VIEW", "meant"), show("TABLE", "meant_t"), show("SCHEMA", "meant_s"), show("MATERIALIZED VIEW", "meant_mv")]
+    info["object_meaning"] = object_defs
+    checks["a table's, a view's, a materialized view's and a schema's meaning is set at every door, written back by SHOW CREATE and kept by CREATE OR REPLACE"] = \
+        "ALTER VIEW meant SET (label = 'Sales by region')" in object_defs[0] and "hierarchy" not in object_defs[0] \
+        and "ALTER TABLE meant_t SET (synonyms = ['territories'])" in object_defs[1] \
+        and "ALTER SCHEMA meant_s SET (instructions = 'The fiscal year starts on 1 April.')" in object_defs[2] \
+        and "ALTER MATERIALIZED VIEW meant_mv SET (hierarchy = 'status', label = 'Orders by status')" in object_defs[3] \
+        and "ALTER MATERIALIZED VIEW meant_mv ALTER COLUMN n SET (label = 'Orders')" in object_defs[3]
+    object_refusals = [
+        ("ALTER VIEW meant SET (hierarchy = 'area > nothing')", "has no column nothing"),
+        ("ALTER TABLE meant_t SET (label = 'x', retention = '7 days')", "set them in two statements"),
+        ("ALTER TABLE meant_t SET (labl = 'x')", "and what it means: label"),
+        ("ALTER TABLE meant_t RESET (retention)", "is one of meant_t's options"),
+        ("ALTER SCHEMA meant_s SET (unit = 'USD')", "a schema's meaning takes"),
+        ("ALTER SCHEMA public SET (label = 'x')", "COMMENT ON DATABASE"),
+    ]
+    object_refused = [http(s) for s, _ in object_refusals]
+    info["object_meaning_refused"] = object_refused
+    checks["an object's meaning: a hierarchy's column not there, options and meaning in one list, a key not said of the part refused by name, never a server error"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(object_refused, object_refusals))
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
@@ -26010,6 +26136,22 @@ def sparksql():
         and gj["json_tuple"] == [["1", "value1", "value2"], ["2", "value12", None], ["3", None, None]] and gj["json_tuple names"] == ["key", "c0", "c1"] \
         and gj["map"].startswith("error: ") and "MAP" in gj["map"] \
         and gj["nested as text"] == ['{"k":"a b","l":[1,2]}'] and gj["sorted"] == "STRUCT<a: STRUCT<c: DOUBLE, d: STRING>, b: BIGINT>"
+    # (Spark's try_make_interval (NULL on overflow), make_timestamp (the fraction kept) and try_make_timestamp (NULL where the parts make
+    # no timestamp: a month 13, a second 60.5), try_make_timestamp_ntz as try_make_timestamp, and count_distinct over two columns (a row
+    # with a NULL left out))
+    tm = spark.createDataFrame([(2014, 12, 28, 6, 30, 45.887), (2014, 13, 28, 6, 30, 1.0), (2014, 12, 28, 6, 30, 60.5)], "y int, m int, d int, h int, mi int, s double")
+    cd = spark.createDataFrame([(1, 1), (1, 2), (None, 3), (1, None)], "a int, b int")
+    got["new functions"] = tried(lambda: {
+        "interval": [list(r) for r in spark.range(1).select(F.try_make_interval(F.lit(2147483647))).collect()],
+        "timestamp": [str(r[0]) for r in tm.where("m = 12 AND s < 60").select(F.make_timestamp("y", "m", "d", "h", "mi", "s")).collect()],
+        "try": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp("y", "m", "d", "h", "mi", "s")).collect()],
+        "count_distinct": [list(r) for r in cd.select(F.count_distinct("a", "b")).collect()],
+        "ntz": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp_ntz("y", "m", "d", "h", "mi", "s")).collect()],
+    })
+    nw = got["new functions"]
+    checks["try_make_interval is NULL on overflow; make_timestamp keeps a fraction of a second, and try_make_timestamp (and its _ntz) is NULL where the parts make no timestamp (a month 13, a second 60.5); count_distinct of two columns counts the rows with no NULL"] = \
+        isinstance(nw, dict) and nw["interval"] == [[None]] and nw["timestamp"] == ["2014-12-28 06:30:45.887000"] \
+        and nw["try"] == ["2014-12-28 06:30:45.887000", None, None] and nw["ntz"] == nw["try"] and nw["count_distinct"] == [[2]]
     # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
     # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
     # none of the plain names)
@@ -33281,7 +33423,7 @@ def memorylake():
 # by side that end together. A section not listed counts as 5 s. (Dealt by the first run's table, the second's five
 # parts took 271 to 469 s, the last of them the run's last job; by this one, 402 to 421 s.)
 SECS = {"memory": 240, "patterns": 170, "matches": 120, "serverless": 175, "scale": 120, "waits": 95, "sso": 90, "hot": 88,
-        "stopped": 82, "guesses": 45, "doors": 40, "crash": 38, "functions": 37, "backpressure": 35, "served": 33,
+        "stopped": 82, "fills_big": 45, "guesses": 45, "doors": 40, "crash": 38, "functions": 37, "backpressure": 35, "served": 33,
         "server": 30, "kafkas": 29, "finals": 28, "kafka": 28, "pace": 25, "found": 24, "tails": 20, "load": 20,
         "objects": 18, "live": 17, "refreshed": 15, "clouds": 15, "answers_big": 14, "users": 14, "workspace": 14,
         "sso_flow": 14, "reader": 14, "lateral": 13, "catalogs": 12, "sealed": 12, "procedures": 12, "history": 12,
@@ -33293,7 +33435,7 @@ SECS = {"memory": 240, "patterns": 170, "matches": 120, "serverless": 175, "scal
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -33494,7 +33636,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -33507,7 +33649,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

@@ -128,20 +128,23 @@ nodes. It is written as the call starts (`running`) and again as it ends, in bat
 never waits for its log. The row is written a moment after the call, within about a second, so a
 query right after the call may not see it yet: wait for it, as the example does. A row stays for 30
 days (`PONDRA_RUNS_DAYS`, see [environment](/pondra/reference/environment/)). A procedure that
-does not exist is refused before it starts, and has no row.
+does not exist is refused before it starts, and has no row. The leader's own work has rows too: each
+time a materialized view is filled from the rows already there, a row with the view as its `routine`
+and `fill` as its `caller`, which says what it wrote, or why it failed (a filling that fails is tried
+again, a row each time).
 
 | Column | Type | Meaning |
 |---|---|---|
 | `id` | `VARCHAR` | the run's id. `db.start(…)` answers it |
-| `routine` | `VARCHAR` | the procedure's name |
-| `caller` | `VARCHAR` | who called: the token's role (`admin`, `write`, `read`), or `task:NAME` for a scheduled task |
+| `routine` | `VARCHAR` | the procedure's name, or the view a filling filled |
+| `caller` | `VARCHAR` | who called: the token's role (`admin`, `write`, `read`), `task:NAME` for a scheduled task, or `fill` for a view's filling |
 | `node` | `VARCHAR` | the address of the node that ran it |
-| `job` | `VARCHAR` | the job id the call was given, or null |
-| `args` | `VARCHAR` | the arguments as JSON, `{"day": "2026-09-27"}` |
+| `job` | `VARCHAR` | the job id the call was given, or null; a filling's is `fill:VIEW` |
+| `args` | `VARCHAR` | the arguments as JSON, `{"day": "2026-09-27"}`; a filling's, the commit it filled to: `{"upto": 412}` |
 | `started` | `TIMESTAMP` (UTC) | when it started |
 | `ended` | `TIMESTAMP` (UTC) | when it ended. Null while it runs |
 | `status` | `VARCHAR` | `running`, `ok`, `failed`, or `stopped`: its node stopped while it ran (killed, restarted, or gone from the cluster a minute), and `error` says which |
-| `notices` | `VARCHAR` | what it printed, up to 64 KB |
+| `notices` | `VARCHAR` | what it printed, up to 64 KB; a filling's, what it wrote: `8000000 rows, 4 files, 812345678 bytes` |
 | `error` | `VARCHAR` | why it failed, up to 64 KB |
 
 ```sql
@@ -300,22 +303,23 @@ part of that table, and not its definition.
 | `type` | a column's or parameter's type, or null |
 | `comment` | a column's comment, or null |
 | `definition` | a key's, link's, check's or expectation's SQL, or a parameter's `DEFAULT`; else null |
+| `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when
-every word is in one of its fields: its name, its comment, its definition, or for a concept the names
+every word is in one of its fields: its name, a column's label and synonyms, its comment, its definition, or for a concept the names
 other products use for it, so `pondra.find('foreign key')` finds the `link` part and
 `pondra.find('pipeline')` the `flow` pattern. `kind => 'column'` searches one kind only, and then no
 concepts.
 
 | Column | Meaning |
 |---|---|
-| `rank` | its place in the answer: a name that is the whole text first, then by the field that matched (name before comment before definition), then shorter names first |
+| `rank` | its place in the answer: a name that is the whole text first, then by the field that matched (name before label, synonyms, comment and definition), then shorter names first |
 | `is` | `object`, `part` or `pattern` (a concept is listed under what it is) |
 | `kind` | its kind |
 | `lake`, `schema`, `object` | where it is (the object itself, or the one a part is inside); null for a concept |
 | `name` | its name |
 | `about` | its comment, or a concept's line from [`pondra.kinds`](#every-object) |
-| `matched` | the field that held the words: `name`, `comment`, `definition`, `also` or `about` |
+| `matched` | the field that held the words: `name`, `label`, `synonyms`, `comment`, `definition`, `also` or `about` |
 
 ```sql
 CREATE TABLE sales (id BIGINT, net DOUBLE, region VARCHAR);
@@ -345,6 +349,21 @@ SELECT rank, is, kind, object, name, matched FROM pondra.find('revenue');
 +------+------+--------+--------+------+---------+
 | 1    | part | column | sales  | net  | comment |
 +------+------+--------+--------+------+---------+
+```
+
+A column's own words for itself find it too:
+
+```sql
+ALTER TABLE sales ALTER COLUMN net SET (label = 'Net revenue', synonyms = ['turnover', 'takings']);
+SELECT kind, object, name, matched FROM pondra.find('turnover');
+```
+
+```text
++--------+--------+------+----------+
+| kind   | object | name | matched  |
++--------+--------+------+----------+
+| column | sales  | net  | synonyms |
++--------+--------+------+----------+
 ```
 
 Other products' words find Pondra's concepts:

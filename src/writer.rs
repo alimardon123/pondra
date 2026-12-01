@@ -3,7 +3,8 @@
 //! doors: the caller's rights first, then the columns a batch leaves out, the casts and the checks (`rules::shape`),
 //! then the log. A door reads its own wire (COPY's text, Kafka's records, Flight's and HTTP's batches) and nothing else.
 //! COPY, Kafka, Flight's DoPut and HTTP's `/append` write through it, and each load leaves its line in the audit log
-//! ([`Load`]). SQL's writes come with step 8.
+//! ([`Load`]). So does SQL's INSERT of rows worked out on this node (step 9 piece 2a, `write::run_listed`); its other
+//! writes follow (l3/step9-piece2-plan.md).
 
 use crate::app::App;
 use crate::auth::Principal;
@@ -38,16 +39,13 @@ impl From<Refused> for anyhow::Error {
 
 /// May `who` write rows into `table` (as the catalog names it)? What a row door asks: before it reads a row against the
 /// table's columns, and again for each batch, so a grant taken back stops a load at its next batch. INSERT
-/// (`rights::may`: a token that writes, or a user with the grant, and never a system table) and, with the table's
-/// entry, what its rows change (`rights::changing`): UPDATE for a keyed table (its rows replace their keys'), and
-/// DELETE when `deletes` (rows marked `_deleted`, or a COPY that names that column). `who` None is the request being
-/// served's (`rights::may_here`).
+/// (`rights::may`: a token that writes, or a user with the grant, and never a system table; under a filter on the rows it
+/// may insert, each batch's rows meet it, `Writer::shape`) and, with the table's entry, what its rows change
+/// (`rights::changing`): UPDATE for a keyed table (its rows replace their keys'), and DELETE when `deletes` (rows marked
+/// `_deleted`, or a COPY that names that column). `who` None is the request being served's.
 pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, deletes: bool) -> Result<()> {
-    use crate::rights::{Action, Object};
-    let ask = |action| match who {
-        Some(who) => Ok(crate::rights::may(who, action, Object::Table(table))?),
-        None => crate::rights::may_here(action, Object::Table(table)),
-    };
+    use crate::rights::{Action, Object, Via};
+    let ask = |action| crate::rights::may_via(who, action, Object::Table(table), Via::Writer);
     ask(Action::Insert)?;
     let Some(meta) = meta else { return Ok(()) };
     crate::rights::changing(!meta.key.is_empty(), deletes).try_for_each(ask)
@@ -97,6 +95,28 @@ pub struct Queued {
     pub rows: Shaped,
 }
 
+/// What a writer asks of its caller's rights on its table.
+pub enum Ask {
+    /// A row door's load (COPY, Kafka's produce, Flight's DoPut, `/append`): what `may` asks, before the first batch and
+    /// again for each (so a grant taken back stops a load at its next batch), with `deletes` or a batch's rows marked
+    /// `_deleted` asking DELETE.
+    Load { deletes: bool },
+    /// SQL's own write: its statement's actions (`rights::asks`), as `rights::may_run` asks them: it reads the rows it
+    /// changes through its writer's filters on them (`change.rs`), so those filters don't refuse it.
+    Sql(Vec<crate::rights::Action>),
+}
+
+impl Ask {
+    /// Asked of `who` (None: the request being served's) for `table` (as the catalog names it), with its entry once read;
+    /// `marked`: the batch marks a row `_deleted`.
+    fn asked(&self, who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, marked: bool) -> Result<()> {
+        match self {
+            Ask::Load { deletes } => may(who, table, meta, *deletes || marked),
+            Ask::Sql(actions) => actions.iter().try_for_each(|a| crate::rights::may_via(who, *a, crate::rights::Object::Table(table), crate::rights::Via::Sql)),
+        }
+    }
+}
+
 /// A write into one table, opened by one caller.
 pub struct Writer {
     app: App,
@@ -105,24 +125,24 @@ pub struct Writer {
     meta: Arc<TableMeta>,
     rules: Arc<crate::rules::Table>,
     how: How,
-    deletes: bool,
+    ask: Ask,
 }
 
 impl Writer {
     /// `table` for `who`, written as `how` says. The caller's rights come first, so a caller without them learns
     /// nothing of the table, not even whether it is there. Then its entry (a follower catches up first: `table_meta`),
     /// then the rights the entry asks for (UPDATE, for a keyed table).
-    pub async fn open(app: &App, who: Option<Principal>, table: &str, how: How, deletes: bool) -> Result<Writer, Refused> {
-        may(who.as_ref(), &crate::auth::catalog_name(table), None, deletes).map_err(Refused::Rights)?;
+    pub async fn open(app: &App, who: Option<Principal>, table: &str, how: How, ask: Ask) -> Result<Writer, Refused> {
+        ask.asked(who.as_ref(), &crate::auth::catalog_name(table), None, false).map_err(Refused::Rights)?;
         let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
         let rules = meta.rules().map_err(Refused::Table)?;
-        Self::with(app, who, table, meta, rules, how, deletes)
+        Self::with(app, who, table, meta, rules, how, ask)
     }
 
-    /// The same, for a door that has read the table's entry itself (Kafka reads it once for a topic's partitions).
-    pub fn with(app: &App, who: Option<Principal>, table: &str, meta: Arc<TableMeta>, rules: Arc<crate::rules::Table>, how: How, deletes: bool) -> Result<Writer, Refused> {
-        may(who.as_ref(), &crate::auth::catalog_name(table), Some(&meta), deletes).map_err(Refused::Rights)?;
-        Ok(Writer { app: app.clone(), who, table: table.to_string(), meta, rules, how, deletes })
+    /// The same, for a caller that has read the table's entry itself (Kafka once for a topic's partitions, SQL's statement).
+    pub fn with(app: &App, who: Option<Principal>, table: &str, meta: Arc<TableMeta>, rules: Arc<crate::rules::Table>, how: How, ask: Ask) -> Result<Writer, Refused> {
+        ask.asked(who.as_ref(), &crate::auth::catalog_name(table), Some(&meta), false).map_err(Refused::Rights)?;
+        Ok(Writer { app: app.clone(), who, table: table.to_string(), meta, rules, how, ask })
     }
 
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
@@ -131,10 +151,17 @@ impl Writer {
     /// The table's rules: its columns under SQL's names (ADR-022), for a door's decoding.
     pub fn rules(&self) -> &Arc<crate::rules::Table> { &self.rules }
 
-    /// One batch. First `rules::shape`: the columns it leaves out take their DEFAULT, the rest are cast to the
-    /// table's types, and its checks run. Then the caller's rights again, now that it is known whether any row is
-    /// marked `_deleted`. Then the log's queue.
+    /// One batch: `shape`, then `queue`.
     pub async fn put(&self, rows: Rows, src: Src) -> Result<Queued, Refused> {
+        let shaped = self.shape(rows).await?;
+        self.queue(shaped, src).await
+    }
+
+    /// One batch shaped for the table. First `rules::shape`: the columns it leaves out take their DEFAULT, the rest are
+    /// cast to the table's types, and its checks run. Then a load's rights again, now that it is known whether any row is
+    /// marked `_deleted`, and each row against the caller's filter on the rows it may insert (`write::held`). A caller that
+    /// sees the rows before they go (RETURNING) or checks them against others' (a key's lock) has them here.
+    pub async fn shape(&self, rows: Rows) -> Result<Shaped, Refused> {
         // (its DEFAULTs run as its caller, so an identity's or a default's `nextval` moves its sequence for whoever may move
         // it, `seq::may_move`: a door that holds its caller in hand, not in scope, as Postgres's COPY between its messages
         // does, has it here)
@@ -145,8 +172,28 @@ impl Writer {
             None => shape.await,
         }
         .map_err(Refused::Rows)?;
-        let marked = shaped.rows().column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>()).is_some_and(|d| d.true_count() > 0);
-        may(self.who.as_ref(), &crate::auth::catalog_name(&self.table), Some(&self.meta), self.deletes || marked).map_err(Refused::Rights)?;
+        let name = crate::auth::catalog_name(&self.table);
+        if let Ask::Load { .. } = self.ask {
+            let marked = shaped.rows().column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>()).is_some_and(|d| d.true_count() > 0);
+            self.ask.asked(self.who.as_ref(), &name, Some(&self.meta), marked).map_err(Refused::Rights)?;
+        }
+        // (the caller's, or the request's being served: a door's COPY between its messages holds its caller in hand)
+        let current;
+        let who = match &self.who {
+            Some(who) => Some(who),
+            None => {
+                current = crate::auth::current();
+                current.as_ref()
+            }
+        };
+        if let Some(who) = who {
+            crate::write::held(&self.app.lake, &name, shaped.rows(), &who.scope).await.map_err(Refused::Rights)?;
+        }
+        Ok(shaped)
+    }
+
+    /// Rows `shape` made, into the log's queue.
+    pub async fn queue(&self, shaped: Shaped, src: Src) -> Result<Queued, Refused> {
         let log = self.app.log().map_err(Refused::Log)?;
         let ack = log.queue_shaped(self.table.clone(), src.clone(), shaped.clone()).await.map_err(Refused::Log)?;
         Ok(Queued { ack: Box::pin(ack), src, rows: shaped })

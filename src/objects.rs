@@ -1189,6 +1189,16 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
     if let Some(c) = &o.comment {
         script.push(format!("COMMENT ON {word} {named} IS {}", literal(c)));
     }
+    if o.family() == "schema" && o.lake == here && o.name != PUBLIC {
+        let entry = match kind("schema") {
+            Some(k) => lake.cat.get::<Value>(&format!("{}{}", k.prefix, o.name)).await?, // (its entry, under its kind's prefix)
+            None => None,
+        };
+        let own: About = entry.and_then(|e| serde_json::from_value(e["about"].clone()).ok()).unwrap_or_default();
+        if !own.is_empty() {
+            script.push(format!("ALTER SCHEMA {} SET ({})", ident(&o.name), about_sql(&own))); // (what it means: `about.rs`)
+        }
+    }
     if o.family() == "relation" && o.lake == here {
         let meta = lake.cat.meta(&table_key(&o.local())).await?;
         let view = match meta {
@@ -1204,13 +1214,24 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
             };
             script.push(format!("COMMENT ON COLUMN {named}.{} IS {}", ident(column), literal(&text)));
         }
-        // (what its columns mean: a table's on its column records, a view's in its entry; `about.rs`)
+        // (what it and its columns mean: a table's on its entry and its column records, a view's in its entry; `about.rs`)
+        let entry = match &meta {
+            Some(_) => None,
+            None => lake.cat.get::<Value>(&crate::ddl::query_key(&o.local())).await?, // (a view's: what it and its columns mean)
+        };
+        let own: About = match (&meta, &entry) {
+            (Some(m), _) => m.about.clone(),
+            (None, e) => e.as_ref().and_then(|v| serde_json::from_value(v["own"].clone()).ok()).unwrap_or_default(),
+        };
+        if !own.is_empty() {
+            script.push(format!("ALTER {word} {named} SET ({})", about_sql(&own)));
+        }
         let about: Vec<(String, About)> = match &meta {
             Some(m) => {
                 let d = m.described();
                 d.live().filter_map(|(s, n, _)| Some((n.to_string(), d.col(s)?.about.as_deref()?.clone()))).collect()
             }
-            None => lake.cat.get::<Value>(&crate::ddl::query_key(&o.local())).await?.and_then(|v| serde_json::from_value(v["about"].clone()).ok()).map(|m: BTreeMap<String, About>| m.into_iter().collect()).unwrap_or_default(),
+            None => entry.and_then(|v| serde_json::from_value(v["about"].clone()).ok()).map(|m: BTreeMap<String, About>| m.into_iter().collect()).unwrap_or_default(),
         };
         for (column, about) in about {
             script.push(format!("ALTER {word} {named} ALTER COLUMN {} SET ({})", ident(&column), about_sql(&about)));
@@ -1219,13 +1240,16 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
     Ok(Some(format!("SELECT {} AS definition", literal(&format!("{};", script.join(";\n"))))))
 }
 
-/// A column's *about* as `SET (…)`'s options, written back: `label = 'Net revenue', synonyms = ['sales', 'turnover']`.
+/// What a column or an object means as `SET (…)`'s options, written back: `label = 'Net revenue', synonyms = ['sales', 'turnover']`.
 pub fn about_sql(about: &About) -> String {
-    let value = |v: &Value| match v {
-        Value::String(s) => literal(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(|s| literal(s.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", ")),
-        v => literal(&v.to_string()),
-    };
+    fn value(v: &Value) -> String {
+        match v {
+            Value::String(s) => literal(s),
+            Value::Array(a) => format!("[{}]", a.iter().map(value).collect::<Vec<_>>().join(", ")),
+            Value::Null => "NULL".into(),
+            v => v.to_string(), // (a number or a boolean, bare, so it reads back as itself)
+        }
+    }
     about.iter().map(|(k, v)| format!("{k} = {}", value(v))).collect::<Vec<_>>().join(", ")
 }
 

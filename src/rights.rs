@@ -252,11 +252,36 @@ fn reads_only(who: &Principal, action: Action) -> Result<(), Refusal> {
 }
 
 /// May `who` do `action` to `object`?
-pub fn may(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> { may_in(who, action, object, false) }
+pub fn may(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> { may_in(who, action, object, Via::Door) }
 
-/// `may`, and `sql`: asked for SQL's own write (`may_run`), which reads the rows it changes through the writer's filters on
-/// them (`change.rs`). Every other door's UPDATE or DELETE replaces or deletes rows by their key, unread (`writer::may`).
-fn may_in(who: &Principal, action: Action, object: Object, sql: bool) -> Result<(), Refusal> {
+/// The way a write comes, and so what a filter on the rows of a grant lets it do (`may_in`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Via {
+    /// A door that takes a table whole (`/insert`'s files, an Iceberg engine's commit, a read of every row): its rows go in
+    /// unchecked, so a filter on the rows it may insert or change refuses it.
+    Door,
+    /// A row door's `writer::Writer` (COPY, Kafka's produce, Flight's DoPut, `/append`): each row it inserts meets its writer's
+    /// INSERT filter (`Writer::shape`, `write::held`), but its UPDATE and DELETE replace or delete rows by their key, unread.
+    Writer,
+    /// SQL's own write (`may_run`): it reads the rows it changes through its writer's filters on them (`change.rs`), and each
+    /// row it inserts meets its INSERT filter (`write::held`).
+    Sql,
+}
+
+/// `may`, for `who` (None: the request being served's) and a write that comes `via` one way.
+pub fn may_via(who: Option<&Principal>, action: Action, object: Object, via: Via) -> anyhow::Result<()> {
+    let served;
+    let who = match who {
+        Some(who) => who,
+        None => {
+            served = self::served(action)?;
+            &served
+        }
+    };
+    Ok(may_in(who, action, object, via)?)
+}
+
+fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
     let superuser = who.superuser();
     reads_only(who, action)?;
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
@@ -292,11 +317,12 @@ fn may_in(who: &Principal, action: Action, object: Object, sql: bool) -> Result<
     }
     // (a load's rows replace their keys' rows or delete them, unread: a writer some of whose rows its grants hide changes them
     // with SQL, which reads them through the filter, so it never replaces or deletes a row it can't read)
-    // (and a load's new rows aren't checked against a filter on the rows its writer may insert: SQL's INSERT checks them)
-    if granted && !sql && action == Action::Insert && a.rows(&Privilege::Insert, &table, false).is_some() {
-        return Err(Refusal::new(format!("permission denied: {table} lets {} insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, which checks each", who.name)));
+    // (and a door that takes a table whole doesn't check its new rows against a filter on the rows its writer may insert:
+    // SQL's INSERT and the row doors' writer check each)
+    if granted && via == Via::Door && action == Action::Insert && a.rows(&Privilege::Insert, &table, false).is_some() {
+        return Err(Refusal::new(format!("permission denied: {table} lets {} insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, COPY, Kafka, Flight's DoPut or /append, which check each", who.name)));
     }
-    if granted && !sql && matches!(action, Action::Update | Action::Delete) && [&privilege, &Privilege::Select].iter().any(|p| a.rows(p, &table, false).is_some()) {
+    if granted && via != Via::Sql && matches!(action, Action::Update | Action::Delete) && [&privilege, &Privilege::Select].iter().any(|p| a.rows(p, &table, false).is_some()) {
         let held = match a.rows(&Privilege::Select, &table, false) {
             Some(_) => format!("shows {} some of its rows only", who.name),
             None => format!("lets {} {} some of its rows only", who.name, privilege.word()),
@@ -316,7 +342,7 @@ fn may_in(who: &Principal, action: Action, object: Object, sql: bool) -> Result<
 
 /// The same, for the request being served. The node's own work (`auth::as_node`) may do anything an admin token may,
 /// and a door still writes no row of Pondra's own tables for it. Work with neither is refused (`nobody`).
-pub fn may_here(action: Action, object: Object) -> anyhow::Result<()> { Ok(may(&served(action)?, action, object)?) }
+pub fn may_here(action: Action, object: Object) -> anyhow::Result<()> { may_via(None, action, object, Via::Door) }
 
 /// The principal of the request being served: the node's own work's is an admin token.
 fn served(action: Action) -> Result<Principal, Refusal> {
@@ -362,7 +388,7 @@ pub fn may_run(role: Role, stmt: &Stmt) -> anyhow::Result<()> {
     }
     let object = if table.is_empty() { Object::Lake } else { Object::Table(&table) };
     for action in actions {
-        may_in(&who, action, object, true)?;
+        may_in(&who, action, object, Via::Sql)?;
     }
     Ok(())
 }
@@ -943,7 +969,7 @@ mod tests {
         let writer = as_("ann", &access(vec![grant("select", t(), Some("owner = current_user")), grant("insert", t(), None), grant("update", t(), None), grant("delete", t(), None)]));
         for action in [Action::Update, Action::Delete] {
             assert_eq!(said(may(&writer, action, Object::Table("t"))), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace or delete rows by their key, unread");
-            assert_eq!(said(may_in(&writer, action, Object::Table("t"), true)), "ok", "SQL's change reads them through the filter");
+            assert_eq!(said(may_in(&writer, action, Object::Table("t"), Via::Sql)), "ok", "SQL's change reads them through the filter");
         }
         assert_eq!(said(may(&writer, Action::Insert, Object::Table("t"))), "ok", "a load's new rows change no row");
 
@@ -959,11 +985,14 @@ mod tests {
         assert_eq!(updater.scope.writing(&Privilege::Update, "t").rows(&Privilege::Select, "t").as_deref(), Some("owner = 'ann'"));
         assert!(editor.scope.filtered("t") && updater.scope.filtered("t") && !updater.scope.filtered("u") && !Principal::node().scope.filtered("t"));
         assert_eq!(said(may(&updater, Action::Update, Object::Table("t"))), "permission denied: t lets ann update some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT");
-        assert_eq!(said(may_in(&updater, Action::Update, Object::Table("t"), true)), "ok");
-        // (INSERT's, piece 5c-2: a load's new rows are refused, SQL's INSERT checks each)
+        assert_eq!(said(may_in(&updater, Action::Update, Object::Table("t"), Via::Sql)), "ok");
+        // (INSERT's, piece 5c-2 and step 9 2a: a door that takes a table whole is refused; SQL's INSERT and a row door's
+        // writer check each row, `Writer::shape`)
         let inserter = as_("ann", &access(vec![grant("select", t(), None), grant("insert", t(), Some("owner = current_user"))]));
-        assert_eq!(said(may(&inserter, Action::Insert, Object::Table("t"))), "permission denied: t lets ann insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, which checks each");
-        assert_eq!(said(may_in(&inserter, Action::Insert, Object::Table("t"), true)), "ok");
+        assert_eq!(said(may(&inserter, Action::Insert, Object::Table("t"))), "permission denied: t lets ann insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, COPY, Kafka, Flight's DoPut or /append, which check each");
+        assert_eq!(said(may_in(&inserter, Action::Insert, Object::Table("t"), Via::Sql)), "ok");
+        assert_eq!(said(may_in(&inserter, Action::Insert, Object::Table("t"), Via::Writer)), "ok", "a row door's writer checks each batch");
+        assert_eq!(said(may_in(&writer, Action::Update, Object::Table("t"), Via::Writer)), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace rows unread, through a writer too");
         assert!(inserter.scope.filtered("t"));
         assert!(!ann.scope.reads("t", ["owner"].into_iter()), "a key lookup: SQL answers it, through its filter");
         assert!(as_("ann", &plain).scope.reads("t", ["owner"].into_iter()));
