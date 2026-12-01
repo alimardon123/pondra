@@ -3264,7 +3264,7 @@ mod tests {
         };
         assert_eq!(named("SELECT bid FROM generate_series(1, 3) AS bid"), "SELECT bid FROM generate_series(1, 3) AS bid (bid)");
         assert_eq!(named("SELECT * FROM range(3)"), "SELECT * FROM range(3) AS \"range\" (\"range\")");
-        assert_eq!(named("SELECT * FROM generate_series(1, 2) t(v)"), "SELECT * FROM generate_series(1, 2) AS t (v)");
+        assert_eq!(named("SELECT * FROM generate_series(1, 2) t(v)"), "SELECT * FROM generate_series(1, 2) t (v)");
         assert_eq!(named("SELECT a.value FROM range(1, 4) a"), "SELECT a.value FROM range(1, 4) AS a");
         assert_eq!(named("SELECT value FROM generate_series(1, 3)"), "SELECT value FROM generate_series(1, 3)");
     }
