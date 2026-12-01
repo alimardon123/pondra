@@ -1966,8 +1966,10 @@ def create_map(*cols):
     if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
         cols = tuple(cols[0])
     cs = [_arg(c) for c in cols]
-    if not cs or len(cs) % 2:
-        raise NotImplementedError("create_map: its arguments are keys and values in pairs, and at least one pair")
+    if not cs:  # (no entries: an empty map, as Spark's)
+        return Column("map(make_array(), make_array())", "map()")
+    if len(cs) % 2:
+        raise NotImplementedError("create_map: its arguments are keys and values in pairs")
     keys = ", ".join(c.sql for c in cs[0::2])
     values = ", ".join(c.sql for c in cs[1::2])
     return Column(f"map(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")

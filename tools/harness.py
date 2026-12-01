@@ -26306,17 +26306,21 @@ def sparksql():
             "SELECT posexplode(array(10, 20))", "SELECT stack(2, 1, 2, 3)",
             "SELECT i, p, x FROM VALUES (1, array(7, 8)), (2, array()) AS t(i, a) LATERAL VIEW OUTER posexplode(a) v AS p, x ORDER BY i, p")]),
         "map": tried(lambda: spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()),
+        "empty map": tried(lambda: [[r[0], list(r[1])] for r in spark.sql("SELECT map() AS m, map_values(map()) AS v").collect()]
+            + [[r[0], r[1]] for r in spark.sql("SELECT i, m FROM VALUES (1, MAP(1, 2)), (2, MAP()) AS t(i, m) ORDER BY i").collect()]
+            + [[r[0]] for r in spark.range(1).select(F.create_map()).collect()]),
         "inline": tried(lambda: arrs.select(F.inline("a")).collect()),
     })
     gn = got["generators"]
-    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop, array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; a map and inline are refused"] = \
+    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop, array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; map() and F.create_map() are an empty map; explode of a map and inline are refused"] = \
         isinstance(gn, dict) and gn["explode"] == [[1, 1], [1, 2], [1, 3], [1, None]] and gn["explode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["posexplode alias"] == [[0, 1], [1, 2], [2, 3], [3, None]] \
         and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["sequence"] == [[-2, -1, 0, 1, 2], [5, 4, 3, 2, 1]] and gn["array_insert"] == [["a", "d", "b", "c"]] \
         and gn["array_insert past the ends"] == [[9, None, 5, 3, 2, 1], [5, 3, 2, 1, None, 9]] \
         and gn["generators in spark.sql"] == [[[0, 10], [1, 20]], [[1, 2], [3, None]], [[1, 0, 7], [1, 1, 8], [2, None, None]]] \
-        and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
+        and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ") \
+        and gn["empty map"] == [[{}, []], [1, {1: 2}], [2, {}], [{}]]
     # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
     # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
     lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES

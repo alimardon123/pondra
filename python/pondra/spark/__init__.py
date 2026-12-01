@@ -519,9 +519,6 @@ class SparkSession:
         `substring`…), through the node's `spark_sql('…')`; DataFrames by keyword as `{name}`,
         `args` as `:name` or `$name` parameters. Other statements run now, as PySpark's do, in
         Pondra's SQL."""
-        if re.search(r"(?i)\bmap\s*\(\s*\)", query):  # (the node's map takes at least one key and value)
-            raise NotImplementedError("map(): a map with no entries isn't on the node, which takes at least one key and value; "
-                                      "leave the empty map out, or make it from a column that has none")
         names = {k: (v._f if isinstance(v, DataFrame) else v) for k, v in kwargs.items()}
         params = dict(args or {})
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
