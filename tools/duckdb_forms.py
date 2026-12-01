@@ -125,6 +125,11 @@ FORMS = {
     "a sign before a power is its base's, powers from the left": "SELECT -2 ^ 2 AS a, -(2 ** 2) AS b, 2 ** 3 ** 2 AS c, 2 * 3 ** 2 + 1 AS d, 7.5 // 2 AS e, -7 // 2 AS f",
     "FILTER clause": "SELECT count(*) FILTER (WHERE k = 1) AS a, sum(x) FILTER (k = 2) AS b FROM t",
     "WITH … AS MATERIALIZED": "WITH m AS MATERIALIZED (SELECT id FROM u) SELECT * FROM m",
+    "lateral column alias": "SELECT id + 1 AS a, a * 10 AS b FROM u",
+    "SEMI JOIN": "SELECT * FROM u SEMI JOIN t ON u.id = t.id",
+    "ANTI JOIN": "SELECT * FROM u ANTI JOIN w ON u.id = w.id",
+    "a column wins over a lateral alias of its name": "SELECT id + 10 AS y, y || '!' AS b FROM u",
+    "SEMI JOIN … USING, ANTI JOIN with a NULL key": "SELECT * FROM u SEMI JOIN (SELECT 2 AS id) v USING (id) UNION ALL SELECT * FROM u ANTI JOIN (SELECT NULL::INTEGER AS id) v ON u.id = v.id",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -132,12 +137,9 @@ FORMS = {
 # the rest, 2027-03-01 what the duckdb2 review put after 1.0, 2027-06-01 where Postgres's meaning is kept on purpose.
 GAPS = {
     "POSITIONAL JOIN": ("SELECT * FROM u POSITIONAL JOIN w", "2027-01-15", "refused", "refused by name with the row_number() form to write: a table's rows have no order of their own here (it was read as `u AS positional JOIN w`, every row with every row, until D1)"),
-    "lateral column alias": ("SELECT id + 1 AS a, a * 10 AS b FROM u", "2026-12-15", "refused", "a select's alias read by a later item of the same SELECT list"),
     "prefix alias x: expr": ("SELECT d: id * 2 FROM u", "2026-12-15", "refused", "DuckDB 1.2's `name: expr` in a SELECT list"),
     "prefix alias in FROM": ("SELECT v.id FROM v: u", "2026-12-15", "refused", "DuckDB 1.2's `name: table` in a FROM"),
     "positional column #1": ("SELECT #1, #2 FROM u", "2027-01-15", "refused", "`#n` for the n-th column"),
-    "SEMI JOIN": ("SELECT * FROM u SEMI JOIN t ON u.id = t.id", "2026-12-15", "refused", "SEMI JOIN … ON: the parser has it, the planner is not given it"),
-    "ANTI JOIN": ("SELECT * FROM u ANTI JOIN w ON u.id = w.id", "2026-12-15", "refused", "ANTI JOIN … ON: the parser has it, the planner is not given it"),
     "struct star s.*": ("SELECT s.* FROM t", "2026-12-15", "refused", "a struct column's fields as columns"),
     "list slice": ("SELECT l[1:1] AS a, [1,2,3,4][2:3] AS b, [1,2,3,4][:2] AS c, [1,2,3,4][-1] AS d FROM t", "2026-12-15", "refused", "a slice with a bound left out, and a negative index"),
     "string slice": ("SELECT 'hello'[2:3] AS a, 'hello'[1] AS b", "2026-12-15", "refused", "a string's [from:to] and [n]"),

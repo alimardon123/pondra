@@ -59,7 +59,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
         "timestamp_ntz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
-        "regexp_full_match", "make_timestamp",
+        "regexp_full_match", "make_timestamp", "semi", "anti",
     ];
     forms.extend(tables);
     vec![
@@ -77,7 +77,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 &["["], &["->", "'$"], &["->>", "'$"], &["n'"]],
             run: Run::Wants(wants_marked),
         },
-        Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update"], marks: vec![], run: Run::Wants(wants_aliases) },
+        Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update", "as"], marks: vec![], run: Run::Wants(wants_aliases) },
         Pass {
             name: "friendly.comprehension",
             order: 10,
@@ -137,7 +137,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -172,7 +172,19 @@ fn wants_marked(sql: &str) -> bool {
 
 /// A select's alias read in its WHERE, or a DELETE's or UPDATE's table with one.
 fn wants_aliases(sql: &str) -> bool {
-    alias_in_where(sql) || alias_after_table(sql)
+    alias_in_where(sql) || alias_after_table(sql) || alias_later_in_list(sql)
+}
+
+/// Whether a name given with AS is a word again after it, before the next FROM: a select's alias read by a later item.
+fn alias_later_in_list(sql: &str) -> bool {
+    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bas\s+([a-z_][a-z0-9_]*)").expect("a regex"));
+    static FROM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bfrom\b").expect("a regex"));
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("a regex"));
+    AS.captures_iter(sql).any(|c| {
+        let (name, end) = (c.get(1).map_or("", |m| m.as_str()), c.get(0).map_or(0, |m| m.end()));
+        let until = FROM.find(&sql[end..]).map_or(sql.len(), |f| end + f.start());
+        WORD.find_iter(&sql[end..until]).any(|w| w.as_str().eq_ignore_ascii_case(name))
+    })
 }
 
 /// Whether a name given with `AS` comes up again after a WHERE (a select's alias it may use).
@@ -1063,11 +1075,20 @@ impl VisitorMut for Friendly {
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
+        // (DuckDB's `SEMI JOIN` and `ANTI JOIN`: Spark's `LEFT SEMI` and `LEFT ANTI`, which the planner has: the left side's
+        // rows with a match, or with none (a NULL key matching nothing, as NOT EXISTS has it))
+        for j in s.from.iter_mut().flat_map(|t| t.joins.iter_mut()) {
+            match &j.join_operator {
+                JoinOperator::Semi(c) => j.join_operator = JoinOperator::LeftSemi(c.clone()),
+                JoinOperator::Anti(c) => j.join_operator = JoinOperator::LeftAnti(c.clone()),
+                _ => {}
+            }
+        }
         self.names.push(s.projection.iter().map(|i| match i {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty();
+        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s);
         let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
         let cols = match wanted && !from.is_empty() {
             true => {
@@ -1095,6 +1116,7 @@ impl VisitorMut for Friendly {
         }
         or_break((|| {
             if let Some(cols) = cols {
+                lateral(s, &cols);
                 with_aliases(s, &cols)?;
                 expand_columns(s, &cols)?;
                 rename(s, &cols)?;
@@ -2512,6 +2534,92 @@ fn aliases(s: &Select) -> HashMap<String, Expr> {
 
 /// A WHERE naming the select's aliases: each name the FROM has no column of becomes its
 /// expression (a column of that name wins, as in DuckDB). Subqueries in it keep their own names.
+/// Whether an item of a SELECT list reads the alias of an item before it (DuckDB's `SELECT x + 1 AS a, a * 2 AS b`).
+fn later_aliases(s: &Select) -> bool {
+    let mut named: Vec<String> = Vec::new();
+    for item in &s.projection {
+        let e = match item {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => expr,
+            _ => continue,
+        };
+        if !named.is_empty() && !shallow_names(e).iter().all(|n| !named.contains(n)) {
+            return true;
+        }
+        if let SelectItem::ExprWithAlias { alias, .. } = item {
+            named.push(alias.value.to_lowercase());
+        }
+    }
+    false
+}
+
+/// The plain names an expression reads outside its subqueries, in lower case.
+fn shallow_names(e: &Expr) -> Vec<String> {
+    struct Names(Vec<String>, usize);
+    impl Visitor for Names {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.1 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.1 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let (0, Expr::Identifier(i)) = (self.1, e) {
+                if i.quote_style.is_none() {
+                    self.0.push(i.value.to_lowercase());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut n = Names(vec![], 0);
+    let _ = e.visit(&mut n);
+    n.0
+}
+
+/// DuckDB's alias read by a later item of the same SELECT list: the earlier item's expression in its place (`SELECT x + 1
+/// AS a, a * 2 AS b` is `SELECT x + 1 AS a, (x + 1) * 2 AS b`), unless a column of the FROM has that name: it wins, as in
+/// DuckDB, as in a WHERE (`with_aliases`).
+fn lateral(s: &mut Select, cols: &[Column]) {
+    let mut named: HashMap<String, Expr> = HashMap::new();
+    for item in s.projection.iter_mut() {
+        let e = match item {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => expr,
+            _ => continue,
+        };
+        if !named.is_empty() {
+            struct Put<'a>(&'a HashMap<String, Expr>, usize);
+            impl VisitorMut for Put<'_> {
+                type Break = ();
+                fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+                    self.1 += 1;
+                    ControlFlow::Continue(())
+                }
+                fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+                    self.1 -= 1;
+                    ControlFlow::Continue(())
+                }
+                fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+                    if let (0, Expr::Identifier(i)) = (self.1, &*e) {
+                        if let Some(x) = self.0.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
+                            *e = Expr::Nested(Box::new(x.clone()));
+                        }
+                    }
+                    ControlFlow::Continue(())
+                }
+            }
+            let _ = crate::walk::visit_mut(e, &mut Put(&named, 0));
+        }
+        if let SelectItem::ExprWithAlias { expr, alias } = item {
+            if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&alias.value)) {
+                named.insert(alias.value.to_lowercase(), expr.clone());
+            }
+        }
+    }
+}
+
 fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
     let mut used = aliases(s);
     used.retain(|a, _| !cols.iter().any(|c| c.name.eq_ignore_ascii_case(a)));
@@ -2860,6 +2968,25 @@ mod tests {
         assert_eq!(call("7 // 2").unwrap(), "7 / 2");
         assert_eq!(text("WITH m AS MATERIALIZED (SELECT 1), n AS NOT MATERIALIZED (SELECT 2) SELECT 1").unwrap(), "WITH m AS (SELECT 1), n AS (SELECT 2) SELECT 1");
         assert_eq!(text("SELECT count(*) FILTER (k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t").unwrap(), "SELECT count(*) FILTER (WHERE k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t");
+    }
+
+    #[test]
+    fn a_select_reads_an_alias_of_its_own_list_unless_a_column_has_the_name() {
+        // (DuckDB's lateral column alias, scales1201/D1)
+        let col = |name: &str| Column { table: None, name: name.into(), numeric: true, sql_type: "INTEGER".into() };
+        let select = |sql: &str| match *query(sql).unwrap().body {
+            SetExpr::Select(s) => *s,
+            _ => unreachable!(),
+        };
+        let mut s = select("SELECT id + 1 AS a, a * 10 AS b, b - a AS c, (SELECT a FROM w) AS d, \"a\" AS e FROM u");
+        assert!(later_aliases(&s));
+        lateral(&mut s, &[col("id"), col("y")]);
+        assert_eq!(s.to_string(), "SELECT id + 1 AS a, (id + 1) * 10 AS b, ((id + 1) * 10) - (id + 1) AS c, (SELECT a FROM w) AS d, \"a\" AS e FROM u");
+        let mut s = select("SELECT id + 1 AS y, y * 2 AS z FROM u");
+        lateral(&mut s, &[col("id"), col("y")]);
+        assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
+        assert!(!later_aliases(&select("SELECT id AS a, y FROM u ORDER BY a")));
+        assert!(wants_aliases("SELECT id + 1 AS a, a * 10 AS b FROM u") && !wants_aliases("SELECT id AS a FROM u ORDER BY a"));
     }
 
     #[test]
