@@ -1981,66 +1981,47 @@ def try_make_interval(years=None, months=None, weeks=None, days=None, hours=None
                   f"try_make_interval({', '.join([c._name for c in cs] + zeros)})")
 
 
-def _make_timestamp(name, years, months, days, hours, mins, secs, timezone, strict, zoned=True):
-    """A timestamp of date and time parts: a date (make_date) plus the time's interval. `strict` raises where the parts don't make
-    one (an error from make_date, or a time out of range); else NULL. A time is 00:00:00 to 23:59:60, where 60 is the next minute
-    (only exactly 60). The timestamp is UTC's: a session zone that isn't UTC is refused, and so is a time zone argument, unless it
-    is the literal 'UTC'."""
+def _make_timestamp(name, years, months, days, hours, mins, secs, timezone=None, zoned=True):
+    """Spark's (`spark_<name>`, which Spark SQL's `<name>` is too): a timestamp of date and time parts, seconds to the
+    microsecond, 60 being the next minute. It raises where the parts make none, and the `try_` forms give NULL. A time zone column reads the
+    parts as its local time; without one they are UTC's, and a session zone that isn't UTC is refused (pondra's timestamps
+    are UTC)."""
     cs = [_col(v) for v in (years, months, days, hours, mins, secs)]
-    labels = [c._name for c in cs]
     if zoned:  # (a timestamp without a zone is the same in every session zone: `_ntz`)
         _utc_session(name)
     if timezone is not None:
-        if not (isinstance(timezone, Column) and timezone.sql == "'UTC'"):
-            raise NotImplementedError(f"{name}(…, timezone): a time zone other than UTC isn't here (pondra's timestamps are UTC, and a "
-                                      "column's zone isn't known); leave it out, or make the timestamp in spark.sql")
-        labels.append(timezone._name)
-    y, mo, d, h, mi = (f"CAST({c.sql} AS INT)" for c in cs[:5])
-    if strict:
-        s = f"CAST({cs[5].sql} AS DECIMAL(8,6))"
-        nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
-        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
-        ts = f"CAST(make_date({y}, {mo}, {d}) AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s})"
-        # (the error is a cast of text that only the out-of-range branch makes, as the node raises at that row)
-        sql = (f"(CASE WHEN {nulls} THEN NULL WHEN {ok} THEN {ts} "
-               f"ELSE CAST(CASE WHEN {ok} THEN '2000-01-01' ELSE 'time out of range' END AS TIMESTAMP) END)")
-    else:
-        s = f"TRY_CAST({cs[5].sql} AS DECIMAL(8,6))"
-        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
-        day = (f"TRY_CAST(LPAD(CAST({y} AS VARCHAR), 4, '0') || '-' || LPAD(CAST({mo} AS VARCHAR), 2, '0') || '-' "
-               f"|| LPAD(CAST({d} AS VARCHAR), 2, '0') AS DATE)")
-        sql = f"(CASE WHEN {ok} THEN CAST({day} AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s}) ELSE NULL END)"
-    return Column(sql, f"{name}({', '.join(labels)})")
+        cs.append(_col(timezone))
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
 
 
 def make_timestamp(years, months, days, hours, mins, secs, timezone=None):
     """A timestamp of the parts (seconds to microseconds, a DECIMAL(8, 6)); raises where they make none."""
-    return _make_timestamp("make_timestamp", years, months, days, hours, mins, secs, timezone, strict=True)
+    return _make_timestamp("make_timestamp", years, months, days, hours, mins, secs, timezone)
 
 
 def try_make_timestamp(years, months, days, hours, mins, secs, timezone=None):
     """As make_timestamp, NULL where the parts don't make a timestamp (a month 13, a second 60.5)."""
-    return _make_timestamp("try_make_timestamp", years, months, days, hours, mins, secs, timezone, strict=False)
+    return _make_timestamp("try_make_timestamp", years, months, days, hours, mins, secs, timezone)
 
 
 def make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
     """As make_timestamp: pondra's timestamps are UTC, so the session zone must be UTC too."""
-    return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=True)
+    return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
 def try_make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
     """As try_make_timestamp, with the session zone UTC as make_timestamp_ltz."""
-    return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=False)
+    return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
 def make_timestamp_ntz(years, months, days, hours, mins, secs):
     """As make_timestamp, a timestamp without a zone: the same in any session zone."""
-    return _make_timestamp("make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=True, zoned=False)
+    return _make_timestamp("make_timestamp_ntz", years, months, days, hours, mins, secs, zoned=False)
 
 
 def try_make_timestamp_ntz(years, months, days, hours, mins, secs):
     """As try_make_timestamp, a timestamp without a zone: the same in any session zone."""
-    return _make_timestamp("try_make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=False, zoned=False)
+    return _make_timestamp("try_make_timestamp_ntz", years, months, days, hours, mins, secs, zoned=False)
 
 
 def current_timezone():

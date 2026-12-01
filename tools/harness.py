@@ -26151,11 +26151,17 @@ def sparksql():
         "try": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp("y", "m", "d", "h", "mi", "s")).collect()],
         "count_distinct": [list(r) for r in cd.select(F.count_distinct("a", "b")).collect()],
         "ntz": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp_ntz("y", "m", "d", "h", "mi", "s")).collect()],
+        "zoned": [str(r[0]) for r in tm.where("m = 12 AND s < 60").select(F.make_timestamp("y", "m", "d", "h", "mi", "s", F.lit("CET"))).collect()],
+        "spark.sql": [[None if v is None else str(v) for v in r] for r in spark.sql(
+            "SELECT make_timestamp(2014, 12, 28, 6, 30, 45.887, 'CET'), try_make_timestamp(2014, 13, 28, 6, 30, 1), make_timestamp_ntz(2019, 6, 30, 23, 59, 60)").collect()],
+        "raises": tried(lambda: tm.select(F.make_timestamp("y", "m", "d", "h", "mi", "s")).collect()),
     })
     nw = got["new functions"]
-    checks["try_make_interval is NULL on overflow; make_timestamp keeps a fraction of a second, and try_make_timestamp (and its _ntz) is NULL where the parts make no timestamp (a month 13, a second 60.5); count_distinct of two columns counts the rows with no NULL"] = \
+    checks["try_make_interval is NULL on overflow; make_timestamp keeps a fraction of a second, reads the parts in a time zone given, and raises where they make no timestamp, and try_make_timestamp (and its _ntz) is NULL there (a month 13, a second 60.5); spark.sql's are the same; count_distinct of two columns counts the rows with no NULL"] = \
         isinstance(nw, dict) and nw["interval"] == [[None]] and nw["timestamp"] == ["2014-12-28 06:30:45.887000"] \
-        and nw["try"] == ["2014-12-28 06:30:45.887000", None, None] and nw["ntz"] == nw["try"] and nw["count_distinct"] == [[2]]
+        and nw["try"] == ["2014-12-28 06:30:45.887000", None, None] and nw["ntz"] == nw["try"] and nw["count_distinct"] == [[2]] \
+        and nw["zoned"] == ["2014-12-28 05:30:45.887000"] and nw["spark.sql"] == [["2014-12-28 05:30:45.887000", None, "2019-07-01 00:00:00"]] \
+        and isinstance(nw["raises"], str) and "DATETIME_FIELD_OUT_OF_BOUNDS" in nw["raises"]
     # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
     # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
     # none of the plain names)
