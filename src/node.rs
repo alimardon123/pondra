@@ -1218,6 +1218,43 @@ mod tests {
         .await
     }
 
+    /// 12-01 audit M8: a table's, a view's or a schema's own meaning is kept on its catalog entry, which a node from before
+    /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
+    #[tokio::test]
+    async fn an_objects_meaning_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://meaning-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE t (id BIGINT)").await.unwrap();
+            run("CREATE VIEW v AS SELECT id FROM t").await.unwrap();
+            run("CREATE SCHEMA s").await.unwrap();
+            crate::format::require(&lake, crate::format::LISTS, "a table's columns").await.unwrap(); // (a table's meaning needs format 6 first)
+            let own = ["ALTER TABLE t SET (label = 'Orders')", "ALTER VIEW v SET (label = 'V')", "ALTER SCHEMA s SET (label = 'S')"];
+            crate::format::as_if_a_node_knew(&lake, crate::format::MEANING - 1);
+            for sql in own {
+                let (code, msg) = run(sql).await.unwrap_err();
+                assert_eq!(code, "0A000", "{sql}: {msg}");
+                assert!(msg.contains("format 12"), "{sql}: {msg}");
+            }
+            run("ALTER TABLE t ALTER COLUMN id SET (label = 'Id')").await.unwrap_or_else(|e| panic!("a column's meaning: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::MEANING, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::MEANING);
+            for sql in own {
+                run(sql).await.unwrap_or_else(|(code, msg)| panic!("{sql}: {code} {msg}"));
+            }
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MEANING, "every node knows the format: the meaning is kept");
+        })
+        .await
+    }
+
     /// I2's keyed past, PR B: a keyed table's history files merge among themselves, 8 of about one size at a time, every
     /// version kept; and once its retention has passed they go, the table written to or not.
     #[tokio::test]
