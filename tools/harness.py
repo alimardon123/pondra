@@ -26477,11 +26477,21 @@ def sparksql():
         "generators in spark.sql": tried(lambda: [[list(r) for r in spark.sql(q).collect()] for q in (
             "SELECT posexplode(array(10, 20))", "SELECT stack(2, 1, 2, 3)",
             "SELECT i, p, x FROM VALUES (1, array(7, 8)), (2, array()) AS t(i, a) LATERAL VIEW OUTER posexplode(a) v AS p, x ORDER BY i, p")]),
-        "map": tried(lambda: spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()),
+        "map": tried(lambda: [[r["i"], r["key"], r["value"]] for r in spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()]),
+        "map outer, posexplode, alias": tried(lambda: [list(r) for r in spark.sql("SELECT * FROM VALUES (1, MAP(1, 2)), (2, MAP()), (3, NULL) AS t(i, m)")
+            .select("i", F.posexplode_outer("m").alias("p", "k", "v")).orderBy("i").collect()]),
+        "map in spark.sql": tried(lambda: [list(r) for r in spark.sql("SELECT i, p, k, v FROM VALUES (1, MAP(1, 2, 3, 4)), (2, MAP()) AS t(i, m) "
+                                                                     "LATERAL VIEW OUTER posexplode(m) e AS p, k, v ORDER BY i, p").collect()]),
+        "inline of structs": tried(lambda: (lambda d: [d.columns] + [list(r) for r in d.collect()])(
+            spark.sql("SELECT * FROM VALUES (1, array(named_struct('a', 1, 'b', 'x'), NULL)), (2, NULL) AS t(i, s)").select("i", F.inline_outer("s")).orderBy("i"))),
+        "struct star": tried(lambda: (lambda d: [d.columns] + [list(r) for r in d.collect()])(spark.sql("SELECT named_struct('a', 1, 'b', 'x') AS s").select("s.*"))),
+        "empty map": tried(lambda: [[r[0], list(r[1])] for r in spark.sql("SELECT map() AS m, map_values(map()) AS v").collect()]
+            + [[r[0], r[1]] for r in spark.sql("SELECT i, m FROM VALUES (1, MAP(1, 2)), (2, MAP()) AS t(i, m) ORDER BY i").collect()]
+            + [[r[0]] for r in spark.range(1).select(F.create_map()).collect()]),
         "inline": tried(lambda: arrs.select(F.inline("a")).collect()),
     })
     gn = got["generators"]
-    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop (spark.sql's too, and a step away from stop raises), array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; a map and inline are refused"] = \
+    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop (spark.sql's too, and a step away from stop raises), array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; map() and F.create_map() are an empty map; explode and posexplode of a map give key and value (alias and LATERAL VIEW name them), inline gives a struct's fields, s.* too; inline of an array of numbers is refused"] = \
         isinstance(gn, dict) and gn["explode"] == [[1, 1], [1, 2], [1, 3], [1, None]] and gn["explode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["posexplode alias"] == [[0, 1], [1, 2], [2, 3], [3, None]] \
         and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
@@ -26490,7 +26500,10 @@ def sparksql():
         and sorted(gn["sequence in spark.sql"]) == [[1, 5, 9], [5, 4, 3, 2, 1]] \
         and isinstance(gn["sequence the wrong way"], str) and "Illegal sequence boundaries" in gn["sequence the wrong way"] \
         and gn["generators in spark.sql"] == [[[0, 10], [1, 20]], [[1, 2], [3, None]], [[1, 0, 7], [1, 1, 8], [2, None, None]]] \
-        and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
+        and gn["map"] == [[1, 1, 2], [1, 3, 4]] and gn["map outer, posexplode, alias"] == [[1, 0, 1, 2], [2, None, None, None], [3, None, None, None]] \
+        and gn["map in spark.sql"] == [[1, 0, 1, 2], [1, 1, 3, 4], [2, None, None, None]] and gn["inline"].startswith("error: ") and "struct" in gn["inline"] \
+        and gn["inline of structs"] == [["i", "a", "b"], [1, 1, "x"], [1, None, None], [2, None, None]] and gn["struct star"] == [["a", "b"], [1, "x"]] \
+        and gn["empty map"] == [[{}, []], [1, {1: 2}], [2, {}], [{}]]
     # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
     # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
     lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
