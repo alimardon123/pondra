@@ -269,6 +269,8 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     if let Some(q) = crate::friendly::describe(host, sql).await? {
         return Ok(Expanded::of_text(q)); // (DuckDB's DESCRIBE, its columns and SQL's type names, the same way)
     }
+    let by_name = crate::friendly::by_name(host, sql).await?; // (DuckDB's INSERT … BY NAME, the query's columns named)
+    let sql: &str = by_name.as_deref().unwrap_or(sql);
     // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
     // measure, a subquery before MATCH_RECOGNIZE: each as SQL that parses)
     let sql: &str = &passes.text(sql)?.into_owned();

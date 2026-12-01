@@ -143,6 +143,45 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             "(CAST(make_date({}, {}, {}) AS TIMESTAMP) + CAST({} AS BIGINT) * INTERVAL '1 hour' + CAST({} AS BIGINT) * INTERVAL '1 minute' + CAST(round(CAST({} AS DOUBLE) * 1000000) AS BIGINT) * INTERVAL '1 microsecond')",
             a[0], a[1], a[2], a[3], a[4], a[5]
         ),
+        // (DuckDB's time_bucket(width, ts [, origin or offset]): date_bin from DuckDB's origin, a Monday (2000-01-03) for a
+        // width of days or less, 2000-01-01 for one of months or years; a DATE's bucket a DATE. A third value that is text
+        // is DuckDB's time zone, which date_bin hasn't: the name is left to say it isn't one of Pondra's)
+        ("time_bucket", 2 | 3) => {
+            let width = a[0].to_string().to_lowercase();
+            let origin = match ["mon", "year", "quarter", "decade", "centur", "millen"].iter().any(|m| width.contains(m)) {
+                true => "TIMESTAMP '2000-01-01 00:00:00'",
+                false => "TIMESTAMP '2000-01-03 00:00:00'",
+            };
+            let origin = match a.get(2) {
+                None => origin.to_string(),
+                Some(Expr::Interval(_)) => format!("({origin} + {})", a[2]),
+                Some(o) if texts(o) => return Ok(None),
+                Some(o) => o.to_string(),
+            };
+            match dated(a[1]) {
+                true => format!("CAST(date_bin({}, CAST({} AS TIMESTAMP), {origin}) AS DATE)", a[0], a[1]),
+                false => format!("date_bin({}, {}, {origin})", a[0], a[1]),
+            }
+        }
+        // (DuckDB's list_aggregate(list, 'name' [, value]): the list function of that aggregate's)
+        ("list_aggregate" | "list_aggr" | "array_aggregate" | "array_aggr", 2 | 3) => {
+            let Some(agg) = string(a[1]) else { return Err(crate::codes::coded("0A000", format!("{name}(list, name): the aggregate's name is a literal, such as 'sum'"))) };
+            let l = a[0];
+            match (agg.to_lowercase().as_str(), a.len()) {
+                ("sum", 2) => format!("array_sum({l})"),
+                ("min", 2) => format!("array_min({l})"),
+                ("max", 2) => format!("array_max({l})"),
+                ("avg" | "mean", 2) => format!("array_avg({l})"),
+                ("product", 2) => format!("array_product({l})"),
+                ("count", 2) => count_of(l),
+                ("first", 2) => format!("array_element({l}, 1)"),
+                ("last", 2) => format!("array_element({l}, -1)"),
+                ("string_agg" | "group_concat", 2) => format!("array_to_string({l}, ',')"),
+                ("string_agg" | "group_concat", 3) => format!("array_to_string({l}, {})", a[2]),
+                (other, _) => return Err(crate::codes::coded("42883", format!("{name}(list, '{other}'): the aggregates a list takes by name are sum, min, max, avg, product, count, first, last and string_agg; unnest(list) in a subquery takes any"))),
+            }
+        }
+        ("list_count", 1) => count_of(a[0]),
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
         // (BigQuery's order, the part a word after the value; `date_trunc('month', d)` is Pondra's own)
@@ -184,6 +223,20 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
 }
 
 fn list(a: &[&Expr]) -> String { a.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ") }
+
+/// A list's values that aren't NULL, counted, as DuckDB's list_count counts them.
+fn count_of(l: &Expr) -> String { format!("cardinality(array_filter({l}, __v -> __v IS NOT NULL))") }
+
+/// Is `e` written as a DATE: a DATE literal, or a cast to DATE?
+fn dated(e: &Expr) -> bool {
+    use datafusion::sql::sqlparser::ast::DataType;
+    match e {
+        Expr::TypedString(t) => matches!(t.data_type, DataType::Date),
+        Expr::Cast { data_type, .. } => matches!(data_type, DataType::Date),
+        Expr::Nested(e) => dated(e),
+        _ => false,
+    }
+}
 
 
 /// A bare word's text, in lower case (`weekday`, `MONTH`).
@@ -372,6 +425,145 @@ fn java_field(c: char, n: usize) -> Result<&'static str> {
 /// and every expression planned alone (a CHECK, a DEFAULT).
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(divide::safe_divide());
+    ctx.register_udf(duck::epoch_ms());
+    ctx.register_udf(duck::split_regex());
+    ctx.register_udaf(duck::product());
+}
+
+/// DuckDB's functions that its arguments' types decide (`epoch_ms`, both ways), or that DataFusion hasn't:
+/// `string_split_regex` (Postgres's `regexp_split_to_array`) and the aggregate `product`.
+mod duck {
+    use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListBuilder, StringBuilder};
+    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, TimeUnit};
+    use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
+    use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+    use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+    use std::sync::Arc;
+
+    pub(super) fn epoch_ms() -> ScalarUDF { ScalarUDF::new_from_impl(EpochMs(Signature::any(1, Volatility::Immutable))) }
+
+    pub(super) fn split_regex() -> ScalarUDF {
+        ScalarUDF::new_from_impl(SplitRegex(Signature::string(2, Volatility::Immutable), vec!["regexp_split_to_array".into(), "str_split_regex".into()]))
+    }
+
+    pub(super) fn product() -> AggregateUDF { AggregateUDF::from(Product(Signature::numeric(1, Volatility::Immutable))) }
+
+    /// `epoch_ms(moment)`, its milliseconds since 1970 (a BIGINT), and `epoch_ms(n)`, the moment n milliseconds after
+    /// (a TIMESTAMP), as DuckDB has both.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct EpochMs(Signature);
+
+    fn moment(t: &DataType) -> bool { matches!(t, DataType::Timestamp(..) | DataType::Date32 | DataType::Date64) }
+
+    impl ScalarUDFImpl for EpochMs {
+        fn name(&self) -> &str { "epoch_ms" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+            match args {
+                [t] if moment(t) => Ok(DataType::Int64),
+                [t] if t.is_integer() || t.is_null() => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
+                [t] => plan_err!("epoch_ms takes a moment (its milliseconds since 1970) or a whole number of milliseconds (the moment they make), not {t}"),
+                _ => plan_err!("epoch_ms takes one value"),
+            }
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let [x] = &args.args[..] else { return exec_err!("epoch_ms takes one value") };
+            let ms = |zone| DataType::Timestamp(TimeUnit::Millisecond, zone);
+            match x.data_type() {
+                DataType::Timestamp(_, zone) => x.cast_to(&ms(zone), None)?.cast_to(&DataType::Int64, None),
+                t if moment(&t) => x.cast_to(&ms(None), None)?.cast_to(&DataType::Int64, None),
+                _ => x.cast_to(&DataType::Int64, None)?.cast_to(&ms(None), None)?.cast_to(args.return_field.data_type(), None),
+            }
+        }
+    }
+
+    /// `string_split_regex(s, pattern)`: `s` cut at each match of the pattern, a list of the pieces.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct SplitRegex(Signature, Vec<String>);
+
+    impl ScalarUDFImpl for SplitRegex {
+        fn name(&self) -> &str { "string_split_regex" }
+        fn aliases(&self) -> &[String] { &self.1 }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))) }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+            let [s, p] = &args.args[..] else { return exec_err!("string_split_regex takes a string and a pattern") };
+            let (s, p) = (s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?, p.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?);
+            let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
+            let mut out = ListBuilder::new(StringBuilder::new());
+            let mut compiled: Option<(String, regex::Regex)> = None; // (the last row's pattern, compiled once for rows that share it)
+            for i in 0..s.len() {
+                if s.is_null(i) || p.is_null(i) {
+                    out.append(false);
+                    continue;
+                }
+                let pattern = p.value(i);
+                let re = match compiled.take() {
+                    Some((q, re)) if q == pattern => re,
+                    _ => regex::Regex::new(pattern).map_err(|e| DataFusionError::Execution(format!("string_split_regex: the pattern {pattern:?}: {e}")))?,
+                };
+                for piece in pieces(&re, s.value(i)) {
+                    out.values().append_value(piece);
+                }
+                out.append(true);
+                compiled = Some((pattern.to_string(), re));
+            }
+            let array: ArrayRef = Arc::new(out.finish());
+            Ok(match one_row {
+                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&array, 0)?),
+                false => ColumnarValue::Array(array),
+            })
+        }
+    }
+
+    /// `s` cut at each match of `re`, as Postgres's regexp_split_to_array cuts it: a match of nothing at the start or the
+    /// end, or right after another match, cuts nothing.
+    pub(super) fn pieces<'a>(re: &regex::Regex, s: &'a str) -> Vec<&'a str> {
+        let (mut out, mut from, mut after) = (Vec::new(), 0, None);
+        for m in re.find_iter(s) {
+            if m.is_empty() && (m.start() == 0 || m.start() == s.len() || after == Some(m.start())) {
+                continue;
+            }
+            out.push(&s[from..m.start()]);
+            (from, after) = (m.end(), Some(m.end()));
+        }
+        out.push(&s[from..]);
+        out
+    }
+
+    /// DuckDB's `product(x)`: the values multiplied, a DOUBLE; NULL over none.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Product(Signature);
+
+    impl AggregateUDFImpl for Product {
+        fn name(&self) -> &str { "product" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
+        fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> { Ok(Box::new(Multiplied(None))) }
+        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(vec![Arc::new(Field::new(format!("{}[product]", args.name), DataType::Float64, true))]) }
+    }
+
+    #[derive(Debug)]
+    struct Multiplied(Option<f64>);
+
+    impl Multiplied {
+        fn take(&mut self, values: &ArrayRef) -> Result<()> {
+            let values = datafusion::arrow::compute::cast(values, &DataType::Float64)?;
+            for v in values.as_primitive::<Float64Type>().iter().flatten() {
+                self.0 = Some(self.0.unwrap_or(1.0) * v);
+            }
+            Ok(())
+        }
+    }
+
+    impl Accumulator for Multiplied {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.take(&values[0]) }
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> { self.take(&states[0]) }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> { Ok(vec![ScalarValue::Float64(self.0)]) }
+        fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.0)) }
+        fn size(&self) -> usize { size_of::<Self>() }
+    }
 }
 
 mod divide {
@@ -472,6 +664,16 @@ mod tests {
             _ => vec![],
         };
         call(&name, &args)
+    }
+
+    #[test]
+    fn a_regex_cuts_a_string_as_postgres_cuts_it() {
+        let cut = |s: &str, p: &str| super::duck::pieces(&regex::Regex::new(p).unwrap(), s).join("|");
+        assert_eq!(cut("a1b2c", "[0-9]"), "a|b|c");
+        assert_eq!(cut("abc", ""), "a|b|c"); // (a match of nothing at either end cuts nothing)
+        assert_eq!(cut("a, b,c", r",\s*"), "a|b|c");
+        assert_eq!(cut("", ","), "");
+        assert_eq!(cut(",a,", ","), "|a|");
     }
 
     #[test]

@@ -59,11 +59,12 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
         "timestamp_ntz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
-        "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode",
+        "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "array_aggregate",
+        "array_aggr", "list_count", "list_min", "list_avg", "list_product", "fsum", "sumkahan", "kahan_sum", "favg",
     ];
     forms.extend(tables);
     vec![
-        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top", "positional", "materialized", "filter"], marks: vec![&["@@"], &["^"]], run: Run::Text(text) },
+        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top", "positional", "materialized", "filter", "struct"], marks: vec![&["@@"], &["^"]], run: Run::Text(text) },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
         Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"]], run: Run::Wants(wants_forms) },
         Pass {
@@ -137,7 +138,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -209,14 +210,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\^|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b").expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b"#).expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [positional_join, carets, materialized, filter_where, asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
+    let passes = [positional_join, carets, struct_types, materialized, filter_where, asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -694,6 +695,36 @@ fn materialized(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         }
         if plain(j, "materialized") && matches!(t.toks.get(t.next(j)), Some(Token::LParen)) {
             edits.push((t.end(i), t.start[t.next(j)], " ".to_string()));
+        }
+    }
+    Ok(edits)
+}
+
+/// DuckDB's `STRUCT(a INTEGER, b VARCHAR)` as a type: `STRUCT<a INTEGER, b VARCHAR>`, the spelling GenericDialect reads. A
+/// STRUCT whose parenthesis opens on a name and then a word (a type's) is a type; the function `struct(a, b)` has a comma,
+/// an operator or AS after its first value.
+fn struct_types(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
+    for i in 0..t.toks.len() {
+        let Token::Word(w) = &t.toks[i] else { continue };
+        let open = t.next(i);
+        if w.quote_style.is_some() || !w.value.eq_ignore_ascii_case("struct") || !matches!(t.toks.get(open), Some(Token::LParen)) {
+            continue;
+        }
+        let name = t.next(open);
+        let typed = matches!(t.toks.get(name), Some(Token::Word(_))) && matches!(t.toks.get(t.next(name)), Some(Token::Word(x)) if x.quote_style.is_none() && x.keyword != Keyword::AS);
+        let mut depth = 0usize;
+        let close = (open..t.toks.len()).find(|&j| {
+            match t.toks[j] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        if let (true, Some(close)) = (typed, close) {
+            edits.push((t.start[open], t.end(open), "<".to_string()));
+            edits.push((t.start[close], t.end(close), ">".to_string()));
         }
     }
     Ok(edits)
@@ -1976,6 +2007,19 @@ fn expression(e: &mut Expr) -> Result<()> {
         *e = grouped(expr(&text)?);
         return Ok(());
     }
+    // (a slice with a bound left out, `l[:2]`, `l[2:]`, as DuckDB and Postgres read it: from the first, to the last)
+    if let Expr::CompoundFieldAccess { access_chain, .. } = e {
+        for a in access_chain.iter_mut() {
+            if let AccessExpr::Subscript(Subscript::Slice { lower_bound, upper_bound, .. }) = a {
+                if lower_bound.is_none() {
+                    *lower_bound = Some(expr("1")?);
+                }
+                if upper_bound.is_none() {
+                    *upper_bound = Some(expr("-1")?);
+                }
+            }
+        }
+    }
     match e {
         // (Postgres's `N'…'`, the standard's national character string: a string, as Postgres reads it)
         Expr::Value(ValueWithSpan { value: v @ Value::NationalStringLiteral(_), .. }) => {
@@ -2077,6 +2121,17 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("approx_count_distinct", 1) => f.name = ObjectName::from(vec![Ident::new("approx_distinct")]),
                 ("mode", 1) => f.name = ObjectName::from(vec![Ident::new("spark_mode")]), // (the most frequent value, the least of a tie)
                 ("list_value" | "list_pack", _) => f.name = ObjectName::from(vec![Ident::new("make_array")]),
+                ("list_min" | "list_avg" | "list_product", 1) => f.name = ObjectName::from(vec![Ident::new(n.replacen("list_", "array_", 1))]),
+                // (DuckDB's sum and mean in floating point, a DOUBLE answer: its FILTER, OVER and DISTINCT kept)
+                ("fsum" | "sumkahan" | "kahan_sum" | "favg", 1) => {
+                    let x = format!("CAST({} AS DOUBLE)", a[0]);
+                    f.name = ObjectName::from(vec![Ident::new(if n == "favg" { "avg" } else { "sum" })]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(v))) = l.args.first_mut() {
+                            *v = expr(&x)?;
+                        }
+                    }
+                }
                 // (DuckDB's `struct_pack(a := 1, b := 'x')`, each field a named argument: named_struct('a', 1, 'b', 'x'))
                 ("struct_pack", _) => {
                     let FunctionArguments::List(l) = &f.args else { bail!("struct_pack(name := value, …): each field is a named argument") };
@@ -2393,6 +2448,8 @@ enum Pattern {
     All,
     Like(Regex),
     Names(Vec<String>),
+    /// `COLUMNS(* EXCLUDE (a, b))`: every column but these.
+    AllBut(Vec<String>),
 }
 
 fn columns_call(e: &Expr) -> Option<Pattern> {
@@ -2403,6 +2460,17 @@ fn columns_call(e: &Expr) -> Option<Pattern> {
     let FunctionArguments::List(l) = &f.args else { return None };
     match l.args.as_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Some(Pattern::All),
+        [FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(o))] if o.opt_ilike.is_none() && o.opt_replace.is_none() && o.opt_rename.is_none() && o.opt_alias.is_none() => {
+            let mut but: Vec<String> = match &o.opt_exclude {
+                Some(ExcludeSelectItem::Single(n)) => vec![n.to_string()],
+                Some(ExcludeSelectItem::Multiple(ns)) => ns.iter().map(|n| n.to_string()).collect(),
+                None => vec![],
+            };
+            if let Some(e) = &o.opt_except {
+                but.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.clone()));
+            }
+            Some(Pattern::AllBut(but.into_iter().map(|n| n.trim_matches('"').to_string()).collect()))
+        }
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(re), .. })))] => Regex::new(re).ok().map(Pattern::Like),
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Array(Array { elem, .. })))] => Some(Pattern::Names(elem.iter().map(|e| match e {
             Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => s.clone(),
@@ -2417,6 +2485,7 @@ fn matching<'c>(p: &Pattern, cols: &'c [Column]) -> Result<Vec<&'c Column>> {
         Pattern::All => true,
         Pattern::Like(re) => re.is_match(&c.name),
         Pattern::Names(n) => n.iter().any(|n| n.eq_ignore_ascii_case(&c.name)),
+        Pattern::AllBut(n) => !n.iter().any(|n| n.eq_ignore_ascii_case(&c.name)),
     }).collect();
     ensure!(!picked.is_empty(), "COLUMNS(…) matches no column");
     Ok(picked)
@@ -2739,6 +2808,19 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
     )))
 }
 
+/// DuckDB's `INSERT INTO t BY NAME SELECT …` (or `FROM …`): each of the query's columns into the table's column of its
+/// name, as `INSERT INTO t (y, id) SELECT …` names them. None for any other text.
+pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
+    static BY_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#).expect("a regex")
+    });
+    let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
+    let (into, rows) = (&m[1], &m[2]);
+    let cols = Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM ({rows}) AS __by_name LIMIT 0")))).await?;
+    ensure!(!cols.is_empty(), "INSERT … BY NAME: the query has no columns to match by name");
+    Ok(Some(format!("{into} ({}) {rows}", cols.iter().map(|c| name(&c.name)).collect::<Vec<_>>().join(", "))))
+}
+
 // ---------------------------------------------------------------- SUMMARIZE
 
 /// DuckDB's `SUMMARIZE t` (or `SUMMARIZE SELECT …`): a row per column (its type, least and
@@ -3034,6 +3116,30 @@ mod tests {
         assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('^(?:', '[pq]', ')$'))");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         assert!(wanted("SELECT max(x, 2) FROM t") && wanted("SELECT first(x) FROM t") && !wanted("SELECT max(x), min(y) FROM t") && !wanted("SELECT x FROM t ORDER BY x NULLS FIRST"));
+    }
+
+    #[test]
+    fn duckdbs_struct_types_slices_buckets_and_float_sums() {
+        // (scales1201/D1, tier 1: each against DuckDB in `harness.py duckdb_forms`)
+        let t = |s: &str| text(s).unwrap().into_owned();
+        assert_eq!(t("CREATE TABLE st (s STRUCT(a INTEGER, b VARCHAR(3)), n STRUCT(\"in\" STRUCT(c INT)))"), "CREATE TABLE st (s STRUCT<a INTEGER, b VARCHAR(3)>, n STRUCT<\"in\" STRUCT<c INT>>)");
+        assert_eq!(t("SELECT struct(a, b), CAST(x AS STRUCT(a INT)) FROM t"), "SELECT struct(a, b), CAST(x AS STRUCT<a INT>) FROM t");
+        assert_eq!(t("SELECT struct(a AS x) FROM t"), "SELECT struct(a AS x) FROM t");
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| e.to_string())
+        };
+        assert_eq!(call("l[:2]").unwrap(), "l[1:2]");
+        assert_eq!(call("l[2:]").unwrap(), "l[2:-1]");
+        assert_eq!(call("l[2:3]").unwrap(), "l[2:3]");
+        assert_eq!(call("fsum(x) FILTER (WHERE k > 1)").unwrap(), "sum(CAST(x AS DOUBLE)) FILTER (WHERE k > 1)");
+        assert_eq!(call("favg(x)").unwrap(), "avg(CAST(x AS DOUBLE))");
+        assert_eq!(call("list_min(l)").unwrap(), "array_min(l)");
+        assert_eq!(call("time_bucket(INTERVAL '1 week', ts)").unwrap(), "(date_bin(INTERVAL '1 week', ts, TIMESTAMP '2000-01-03 00:00:00'))");
+        assert_eq!(call("time_bucket(INTERVAL '1 month', DATE '2026-03-17')").unwrap(), "(CAST(date_bin(INTERVAL '1 month', CAST(DATE '2026-03-17' AS TIMESTAMP), TIMESTAMP '2000-01-01 00:00:00') AS DATE))");
+        assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "(array_max(l))");
+        assert_eq!(crate::codes::of(&call("list_aggregate(l, 'median')").unwrap_err()), "42883");
+        assert!(wanted("SELECT l[:2] FROM t") && wanted("SELECT l[2:] FROM t") && wanted("SELECT time_bucket(i, ts) FROM t") && wanted("SELECT fsum(x) FROM t"));
     }
 
     #[test]
