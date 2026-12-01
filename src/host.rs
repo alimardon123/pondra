@@ -117,8 +117,14 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         }
     }
     let mut out = HashMap::new();
-    for (key, view) in lake.cat.scan::<ddl::StoredView>("q/", "q0").await? {
+    for (key, raw) in lake.cat.scan_raw("q/", "q0").await? {
         let Some(local) = key.strip_prefix("q/") else { continue };
+        // (a view whose entry has no measure's mark has no measure, as `Definition::parse` finds: only those with one are
+        // read. Every statement after a commit read them all, a DDL's 7% of its CPU among 300 views: 12-01 dbt bench)
+        if !Definition::marked(&raw) {
+            continue;
+        }
+        let view: ddl::StoredView = serde_json::from_slice(&raw)?;
         // A stored view that won't parse can't be read either way: it is skipped, not a failure of every query.
         if let Ok(Some(d)) = Definition::parse(&view.sql) {
             out.insert(local.to_string(), Arc::new(d));
