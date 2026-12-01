@@ -1027,7 +1027,11 @@ fn calls_tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut
         // (the tables the views asked for rows behind read, with their columns: which is a table, which holds a column)
         let mut tables = std::collections::BTreeSet::new();
         for ask in behind_calls(stmts) {
-            if let Some(d) = view(&ask.view) {
+            let d = match &ask.query {
+                Some(q) => crate::behind::definition_of(q).ok().map(Arc::new),
+                None => view(&ask.view),
+            };
+            if let Some(d) = d {
                 tables.extend(d.select.from.iter().flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation))).filter_map(|r| match r {
                     TableFactor::Table { name, args: None, .. } => Some(text::object(name)),
                     _ => None,
@@ -1096,9 +1100,12 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
             let called = text::object(name).to_lowercase();
             let written = match called.as_str() {
                 "pondra.measures" => crate::measure_query::Ask::of_call(&args.args).and_then(|a| crate::measure_query::sql(&a)),
-                "pondra.rows_behind" => crate::measure_query::Behind::of_call(&args.args).and_then(|a| match (self.view)(&a.view) {
-                    Some(d) => crate::behind::sql(&d, &a, self.columns),
-                    None => Err(crate::codes::coded("42P01", format!("pondra.rows_behind: no view with measures named {} that you may see (pondra.find('…') looks for one)", a.view))),
+                "pondra.rows_behind" => crate::measure_query::Behind::of_call(&args.args).and_then(|a| {
+                    let d = match &a.query {
+                        Some(q) => Arc::new(crate::behind::definition_of(q)?),
+                        None => (self.view)(&a.view).ok_or_else(|| crate::codes::coded("42P01", format!("pondra.rows_behind: no view with measures named {} that you may see (pondra.find('…') looks for one)", a.view)))?,
+                    };
+                    crate::behind::sql(&d, &a, self.columns)
                 }),
                 _ => return ControlFlow::Continue(()),
             };

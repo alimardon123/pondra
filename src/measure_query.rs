@@ -151,11 +151,14 @@ impl Ask {
 // The rows behind a number (S1-9): what `pondra.rows_behind(…)` asks. The semantic extension writes its query from the
 // view's definition (`behind.rs`); here is only what is asked, from SQL's call or a tool's JSON.
 
-/// What a call for the rows behind a number asks: the view, one of its measures, the cell (each dimension's value, by
+/// What a call for the rows behind a number asks: the view and one of its measures, or a query that selects, filters,
+/// joins and groups and (when it has more than one) one of its aggregate columns; the cell (each dimension's value, by
 /// the dimension's name; None is NULL, else the value as SQL), a condition on the view's columns as SQL, and a limit.
 #[derive(Debug, Default, PartialEq)]
 pub struct Behind {
     pub view: String,
+    pub query: Option<String>,
+    /// Empty with a query: each of its aggregate columns.
     pub measure: String,
     pub cell: Vec<(String, Option<String>)>,
     pub filter: Option<String>,
@@ -163,7 +166,7 @@ pub struct Behind {
 }
 
 /// How a call for the rows behind is written, for refusals.
-pub const BEHIND: &str = "pondra.rows_behind('view', 'measure' [, cell => {'column': value, …}] [, where => 'condition'] [, limit => n])";
+pub const BEHIND: &str = "pondra.rows_behind('view', 'measure' [, cell => {'column': value, …}] [, where => 'condition'] [, limit => n]), or pondra.rows_behind(query => 'SELECT … GROUP BY …' [, measure => 'column'] [, cell => …] [, where => …] [, limit => n])";
 
 impl Behind {
     /// An ask from a tool's JSON arguments (MCP): `view`, `measure`, `cell` (an object of each dimension's value),
@@ -185,9 +188,15 @@ impl Behind {
             Value::Null => None,
             v => Some(v.as_i64().ok_or_else(|| coded("22023", format!("rows_behind: limit is a whole number, not {v}")))?),
         };
-        let view = text("view")?.ok_or_else(|| coded("22023", "rows_behind takes view: the view with measures, as SQL names it (sales, crm.sales)"))?;
-        let measure = text("measure")?.ok_or_else(|| coded("22023", "rows_behind takes measure: the measure whose rows are asked, by its name"))?;
-        Ok(Behind { view, measure, cell, filter: text("where")?, limit })
+        let query = text("query")?;
+        let (view, measure) = match (text("view")?, text("measure")?, &query) {
+            (Some(_), _, Some(_)) => return Err(coded("22023", "rows_behind takes view or query, not both")),
+            (Some(v), Some(m), None) => (v, m),
+            (None, m, Some(_)) => (String::new(), m.unwrap_or_default()),
+            (Some(_), None, None) => return Err(coded("22023", "rows_behind takes measure: the measure whose rows are asked, by its name")),
+            (None, _, None) => return Err(coded("22023", "rows_behind takes view and measure (the view with measures, as SQL names it, and one of its measures), or query (a query that selects, filters, joins and groups)")),
+        };
+        Ok(Behind { view, query, measure, cell, filter: text("where")?, limit })
     }
 
     /// An ask from SQL's call: the view and the measure by position (the cell may be third), then `cell =>`, `where =>`
@@ -208,13 +217,17 @@ impl Behind {
         };
         let a = crate::text::args("pondra.rows_behind", args).map_err(|e| coded("42601", format!("{e:#}: {BEHIND}")))?;
         let mut ask = Behind::default();
+        let asked = a.named.iter().any(|(n, _)| n == "query");
         match a.given[..] {
-            [v, m] => (ask.view, ask.measure) = (text("the view is its name in quotes", v)?, text("the measure is its name in quotes", m)?),
-            [v, m, c] => (ask.view, ask.measure, ask.cell) = (text("the view is its name in quotes", v)?, text("the measure is its name in quotes", m)?, cell(c)?),
-            _ => return Err(coded("42601", format!("pondra.rows_behind takes a view and one of its measures, then the rest by name: {BEHIND}"))),
+            [] if asked => {}
+            [v, m] if !asked => (ask.view, ask.measure) = (text("the view is its name in quotes", v)?, text("the measure is its name in quotes", m)?),
+            [v, m, c] if !asked => (ask.view, ask.measure, ask.cell) = (text("the view is its name in quotes", v)?, text("the measure is its name in quotes", m)?, cell(c)?),
+            _ => return Err(coded("42601", format!("pondra.rows_behind takes a view and one of its measures, then the rest by name; or a query, by name: {BEHIND}"))),
         }
         for (n, e) in &a.named {
             match n.as_str() {
+                "query" => ask.query = Some(text("query => is a query, as text", e)?),
+                "measure" if asked => ask.measure = text("measure => is one of the query's columns, by its name", e)?,
                 "cell" if ask.cell.is_empty() => ask.cell = cell(e)?,
                 "where" => ask.filter = Some(text("where => is a condition, as text", e)?),
                 "limit" => ask.limit = Some(whole(e).ok_or_else(|| bad("limit => is a whole number", e))?),
@@ -230,7 +243,11 @@ impl Behind {
     /// cell => {'column': value, …}, where => '…', limit => n)`.
     pub fn call(&self) -> String {
         let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-        let mut out = format!("SELECT * FROM pondra.rows_behind({}, {}", quote(&self.view), quote(&self.measure));
+        let mut out = match &self.query {
+            None => format!("SELECT * FROM pondra.rows_behind({}, {}", quote(&self.view), quote(&self.measure)),
+            Some(q) if self.measure.is_empty() => format!("SELECT * FROM pondra.rows_behind(query => {}", quote(q)),
+            Some(q) => format!("SELECT * FROM pondra.rows_behind(query => {}, measure => {}", quote(q), quote(&self.measure)),
+        };
         if !self.cell.is_empty() {
             let fields = self.cell.iter().map(|(k, v)| format!("{}: {}", quote(k), v.as_deref().unwrap_or("NULL"))).collect::<Vec<_>>();
             out.push_str(&format!(", cell => {{{}}}", fields.join(", ")));
@@ -305,7 +322,7 @@ mod tests {
     /// The rows behind: JSON's arguments, SQL's call and the call written back ask the same.
     #[test]
     fn behind_from_json_and_sql() {
-        let want = Behind { view: "sales".into(), measure: "revenue".into(), cell: vec![("region".into(), Some("'north'".into())), ("day".into(), None), ("n".into(), Some("3".into()))], filter: Some("status = 'paid'".into()), limit: Some(5) };
+        let want = Behind { view: "sales".into(), measure: "revenue".into(), cell: vec![("region".into(), Some("'north'".into())), ("day".into(), None), ("n".into(), Some("3".into()))], filter: Some("status = 'paid'".into()), limit: Some(5), query: None };
         let json = serde_json::json!({"view": "sales", "measure": "revenue", "cell": {"region": "north", "day": null, "n": 3}, "where": "status = 'paid'", "limit": 5});
         assert_eq!(Behind::of_json(&json).unwrap(), want);
         let call = want.call();
@@ -316,6 +333,16 @@ mod tests {
         assert_eq!(Behind::of_call(&args.args).unwrap(), want);
         assert!(Behind::of_json(&serde_json::json!({"view": "sales", "measure": "revenue", "cell": ["north"]})).unwrap_err().to_string().contains("cell is an object"));
         assert!(Behind::of_call(&args.args[..1]).unwrap_err().to_string().contains("takes a view and one of its measures"));
+        // a query instead of a view: by name, with its column when it has more than one
+        let asked = Behind { query: Some("SELECT region, sum(amount) AS revenue FROM orders GROUP BY region".into()), cell: vec![("region".into(), Some("'north'".into()))], ..Behind::default() };
+        let json = serde_json::json!({"query": "SELECT region, sum(amount) AS revenue FROM orders GROUP BY region", "cell": {"region": "north"}});
+        assert_eq!(Behind::of_json(&json).unwrap(), asked);
+        assert_eq!(asked.call(), "SELECT * FROM pondra.rows_behind(query => 'SELECT region, sum(amount) AS revenue FROM orders GROUP BY region', cell => {'region': 'north'})");
+        let parsed = crate::expander::parse_query(&asked.call()).unwrap();
+        let datafusion::sql::sqlparser::ast::SetExpr::Select(s) = &*parsed.body else { panic!("a select") };
+        let datafusion::sql::sqlparser::ast::TableFactor::Table { args: Some(args), .. } = &s.from[0].relation else { panic!("a call") };
+        assert_eq!(Behind::of_call(&args.args).unwrap(), asked);
+        assert!(Behind::of_json(&serde_json::json!({"view": "sales", "query": "SELECT 1"})).unwrap_err().to_string().contains("view or query, not both"));
     }
 
     /// JSON's arguments and SQL's call ask the same.

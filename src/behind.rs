@@ -13,13 +13,17 @@
 //!
 //! What a query can't take apart is refused by name: a measure of more than one table's rows, or of a FROM item that is
 //! not a table (a view, a subquery), has no one `_version` to carry.
+//!
+//! Any query that only selects, filters, joins and groups is taken apart the same way (`query => 'SELECT region,
+//! sum(o.amount) AS revenue FROM … GROUP BY region'`): the columns it groups by are its dimensions, each column holding
+//! an aggregate a measure (`definition_of`). Anything else is refused by name, saying what it holds.
 
 use crate::codes::coded;
 use crate::measure_query::{ident, Behind};
 use crate::measures::Definition;
 use crate::text;
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{self, Expr, TableFactor};
+use datafusion::sql::sqlparser::ast::{self, Expr, SelectItem, SetExpr, TableFactor};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::HashMap;
@@ -31,15 +35,28 @@ const OWN: [&str; 4] = ["_measure", "_table", "_row_id", "_version"];
 /// The query for the rows behind `a`'s cell of a measure of `d`. `columns` holds each table the view reads, by its name
 /// (`text::object`), with its columns: a FROM item not in it is no table of this lake.
 pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -> Result<String> {
-    let measure = d.measures.iter().map(|(n, _)| n).find(|n| **n == a.measure).or_else(|| d.measures.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(&a.measure)));
-    let Some(measure) = measure else {
-        let names = d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-        return Err(coded("42703", format!("pondra.rows_behind: {} has no measure {} (its measures: {names})", a.view, a.measure)));
+    let (what, of) = match a.query {
+        Some(_) => ("the query".to_string(), "columns with an aggregate"),
+        None => (a.view.clone(), "measures"),
     };
+    let asked: Vec<&String> = match a.measure.as_str() {
+        "" if a.query.is_some() => d.measures.iter().map(|(n, _)| n).collect(),
+        m => {
+            let found = d.measures.iter().map(|(n, _)| n).find(|n| *n == m).or_else(|| d.measures.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(m)));
+            let Some(found) = found else {
+                let names = d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+                return Err(coded("42703", format!("pondra.rows_behind: {what} has no measure {m} (its {of}: {names})")));
+            };
+            vec![found]
+        }
+    };
+    let measure = asked.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ");
     let mut parts = vec![];
-    aggregates(d, measure, &mut vec![], &mut parts)?;
+    for m in &asked {
+        aggregates(d, m, &mut vec![], &mut parts)?;
+    }
     let items = items(&d.select);
-    let item = &items[table_of(measure, &parts, &items, columns)?];
+    let item = &items[table_of(&measure, &parts, &items, columns)?];
     if !item.table || !columns.contains_key(&item.name) {
         return Err(coded("0A000", format!("pondra.rows_behind: measure {measure} reads {}, which is not a table of this lake: rows behind are a table's rows, each with its _version", item.written)));
     }
@@ -95,7 +112,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
         let dimension = d.dimensions.iter().map(|(n, _)| n).find(|n| *n == key).or_else(|| d.dimensions.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(key)));
         let Some(dimension) = dimension else {
             let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-            return Err(coded("42703", format!("pondra.rows_behind: a cell names the view's columns, and {} has no column {key} (its columns: {names})", a.view)));
+            return Err(coded("42703", format!("pondra.rows_behind: a cell names the columns it is grouped by, and {what} has no column {key} to group by (its columns: {names})")));
         };
         conditions.push(match value {
             Some(v) => format!("{} = {v}", ident(dimension)),
@@ -114,6 +131,107 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
         None => {}
     }
     Ok(out)
+}
+
+/// A query that selects, filters, joins and groups, as a definition: each column it groups by a dimension, each column
+/// holding an aggregate a measure. What else it holds is refused by name (0A000).
+pub fn definition_of(sql: &str) -> Result<Definition> {
+    let refused = |what: &str| coded("0A000", format!("pondra.rows_behind: the query has {what}: rows behind are given for a query that selects, filters, joins and groups"));
+    let query = crate::expander::parse_query(sql).map_err(|e| coded("42601", format!("pondra.rows_behind: query => is one query, as SQL ({e:#})")))?;
+    if query.with.is_some() {
+        return Err(refused("a WITH"));
+    }
+    let SetExpr::Select(s) = &*query.body else { return Err(refused("no SELECT of its own (a UNION, INTERSECT, EXCEPT or VALUES)")) };
+    if s.distinct.is_some() {
+        return Err(refused("a DISTINCT"));
+    }
+    if s.qualify.is_some() {
+        return Err(refused("a QUALIFY"));
+    }
+    let [from] = &s.from[..] else { return Err(refused(if s.from.is_empty() { "no FROM" } else { "a FROM list (write its tables as JOIN … ON)" })) };
+    for relation in std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation)) {
+        if !matches!(relation, TableFactor::Table { args: None, .. }) {
+            return Err(refused(&format!("{relation} in its FROM, which is not a table")));
+        }
+    }
+    for join in &from.joins {
+        let on = match &join.join_operator {
+            ast::JoinOperator::Join(c) | ast::JoinOperator::Inner(c) | ast::JoinOperator::Left(c) | ast::JoinOperator::LeftOuter(c) => Some(c),
+            _ => None,
+        };
+        if !matches!(on, Some(ast::JoinConstraint::On(_) | ast::JoinConstraint::Using(_))) {
+            return Err(refused("a join other than JOIN or LEFT JOIN … ON (or USING)"));
+        }
+    }
+    let mut held = None;
+    let _ = crate::walk::visit_expressions(&**s, |x: &Expr| {
+        held = match x {
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => Some("a subquery"),
+            Expr::Function(f) if f.over.is_some() => Some("a window function"),
+            Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_) => Some("ROLLUP, CUBE or GROUPING SETS"),
+            _ => None,
+        };
+        if held.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    if let Some(what) = held {
+        return Err(refused(what));
+    }
+    // its columns: each a dimension, or a measure when it holds an aggregate
+    let (mut dimensions, mut measures, mut at) = (vec![], vec![], vec![]); // (`at`: each column's dimension, if it is one)
+    for item in &s.projection {
+        let (expr, name) = match item {
+            SelectItem::ExprWithAlias { expr, alias } => (expr, text::ident(alias)),
+            SelectItem::UnnamedExpr(expr) => (expr, match expr {
+                Expr::Identifier(i) => text::ident(i),
+                Expr::CompoundIdentifier(p) => p.last().map(text::ident).unwrap_or_else(|| expr.to_string()),
+                _ => expr.to_string(),
+            }),
+            _ => return Err(refused("a * (name each column it shows)")),
+        };
+        let aggregate = crate::walk::visit_expressions(expr, |x: &Expr| match x {
+            Expr::Function(f) if crate::measures::aggregate(&f.name) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        match aggregate.is_break() {
+            true => {
+                at.push(None);
+                measures.push((name, expr.clone()));
+            }
+            false => {
+                at.push(Some(dimensions.len()));
+                dimensions.push((name, expr.clone()));
+            }
+        }
+    }
+    if measures.is_empty() {
+        return Err(refused("no aggregate: its rows are its answer"));
+    }
+    match &s.group_by {
+        ast::GroupByExpr::All(_) => {}
+        ast::GroupByExpr::Expressions(_, modifiers) if !modifiers.is_empty() => return Err(refused("ROLLUP, CUBE or GROUPING SETS")),
+        ast::GroupByExpr::Expressions(by, _) => {
+            // (each value it groups by is a column it shows, so a cell can name it; and it groups by each it shows)
+            let shown = |g: &Expr| match g {
+                Expr::Value(v) => match &v.value {
+                    ast::Value::Number(n, _) => n.parse::<usize>().ok().and_then(|n| at.get(n.wrapping_sub(1)).copied().flatten()),
+                    _ => None,
+                },
+                Expr::Identifier(i) => dimensions.iter().position(|(n, e)| *n == text::ident(i) || e.to_string() == g.to_string()),
+                _ => dimensions.iter().position(|(_, e)| e.to_string() == g.to_string()),
+            };
+            let mut grouped = vec![];
+            for g in by {
+                match shown(g) {
+                    Some(at) => grouped.push(at),
+                    None => return Err(refused(&format!("GROUP BY {g}, which is not one of the columns it shows: a cell names each value it is grouped by"))),
+                }
+            }
+            if let Some((name, _)) = dimensions.iter().enumerate().find(|(at, _)| !grouped.contains(at)).map(|(_, d)| d) {
+                return Err(refused(&format!("the column {name}, which it doesn't group by")));
+            }
+        }
+    }
+    Ok(Definition { select: (**s).clone(), dimensions, measures })
 }
 
 /// A condition, read whole: one expression, nothing after it.
@@ -325,13 +443,53 @@ mod tests {
         assert!(odd.contains("SELECT 'void' AS _measure") && odd.contains(" UNION ALL SELECT 'paid' AS _measure") && odd.contains("WHERE (status = 'void')"), "{odd}");
     }
 
+    /// A query that selects, filters, joins and groups gives the rows behind its cells as a view would; with no column
+    /// named, the rows behind each of its aggregates.
+    #[test]
+    fn a_query_taken_apart() {
+        let q = "SELECT c.region, sum(o.amount) AS revenue, count(*) AS n FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void' GROUP BY 1";
+        let d = definition_of(q).unwrap();
+        assert_eq!((d.dimensions.len(), d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()), (1, vec!["revenue", "n"]));
+        let a = Behind { query: Some(q.into()), cell: vec![("region".into(), Some("'north'".into()))], ..Behind::default() };
+        let all = sql(&d, &a, &tables()).unwrap();
+        assert!(all.starts_with("SELECT * FROM (SELECT 'revenue, n' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table, o._row_id") && all.ends_with("AS behind WHERE region = 'north'"), "{all}");
+        let one = sql(&d, &Behind { measure: "n".into(), ..a }, &tables()).unwrap();
+        assert!(one.starts_with("SELECT * FROM (SELECT 'n' AS _measure, c.region AS region, 'orders' AS _table, o._row_id"), "{one}");
+        let by_name = definition_of("SELECT region AS r, sum(amount) AS revenue FROM orders GROUP BY r").unwrap();
+        assert_eq!(by_name.dimensions[0].0, "r");
+        assert!(definition_of("SELECT region, sum(amount) FROM orders GROUP BY ALL").is_ok());
+    }
+
+    /// Anything but select, filter, join and group is refused by name, saying what the query holds.
+    #[test]
+    fn a_query_that_is_more_is_refused() {
+        let refused = |q: &str| definition_of(q).unwrap_err().to_string();
+        for (q, holds) in [
+            ("WITH t AS (SELECT 1) SELECT sum(amount) FROM orders", "a WITH"),
+            ("SELECT region, sum(amount) FROM orders GROUP BY 1 UNION ALL SELECT region, sum(amount) FROM orders GROUP BY 1", "no SELECT of its own"),
+            ("SELECT DISTINCT region, sum(amount) FROM orders GROUP BY 1", "a DISTINCT"),
+            ("SELECT region, sum(amount) OVER () FROM orders", "a window function"),
+            ("SELECT region, sum(amount) FROM orders WHERE id IN (SELECT id FROM customers) GROUP BY 1", "a subquery"),
+            ("SELECT region, sum(amount) FROM orders, customers GROUP BY 1", "a FROM list"),
+            ("SELECT region, sum(amount) FROM (SELECT * FROM orders) o GROUP BY 1", "which is not a table"),
+            ("SELECT region, sum(amount) FROM orders GROUP BY region, status", "GROUP BY status, which is not one of the columns it shows"),
+            ("SELECT region, sum(amount) FROM orders GROUP BY ROLLUP (region)", "ROLLUP, CUBE or GROUPING SETS"),
+            ("SELECT region, amount FROM orders", "no aggregate"),
+            ("SELECT *, sum(amount) FROM orders", "a *"),
+            ("SELECT region, sum(amount) FROM orders o RIGHT JOIN customers c ON o.customer_id = c.id GROUP BY 1", "a join other than"),
+        ] {
+            let err = refused(q);
+            assert!(err.contains(holds) && err.contains("selects, filters, joins and groups"), "{q}: {err}");
+        }
+    }
+
     /// Refused by name: no such measure or column, two tables' rows, a FROM item that is no table, a bad condition.
     #[test]
     fn refused_by_name() {
         let d = view("SELECT c.region, sum(o.amount * c.id) AS MEASURE odd@, count(*) AS MEASURE n@, sum(o.amount) AS MEASURE revenue@ FROM orders o JOIN customers c ON o.customer_id = c.id");
         let err = |a: Behind| sql(&d, &a, &tables()).unwrap_err().to_string();
         assert!(err(ask("nope", &[])).contains("sales has no measure nope (its measures: odd, n, revenue)"));
-        assert!(err(ask("revenue", &[("nope", Some("1"))])).contains("has no column nope (its columns: region)"));
+        assert!(err(ask("revenue", &[("nope", Some("1"))])).contains("has no column nope to group by (its columns: region)"));
         assert!(err(ask("odd", &[])).contains("reads the rows of orders and customers"));
         assert!(err(Behind { filter: Some("region = 'x' UNION SELECT 1".into()), ..ask("revenue", &[]) }).contains("where => is one condition"));
         assert!(err(Behind { limit: Some(0), ..ask("revenue", &[]) }).contains("limit is 1 or more"));

@@ -320,10 +320,19 @@ export class Pondra {
   }
 
   /** The rows one cell of a measure is made of, each with its table, _row_id and _version, as Python's
-   * `db.rows_behind` gives them: `await db.rowsBehind("sales", "revenue", { cell: { region: "north" }, limit: 100 })`. */
-  async rowsBehind(view, measure, { cell, where, limit } = {}) {
+   * `db.rows_behind` gives them: `await db.rowsBehind("sales", "revenue", { cell: { region: "north" }, limit: 100 })`, or
+   * `await db.rowsBehind(null, null, { query: "SELECT …", measure: "revenue", cell })` for a query (`measure` optional there). */
+  async rowsBehind(view, measure, { cell, where, limit, query } = {}) {
     const quote = (s) => `'${String(s).replace(/'/g, "''")}'`;
-    const args = [quote(view), quote(measure)];
+    let args;
+    if (query !== undefined) {
+      if (view != null) throw new Error("rowsBehind takes a view and a measure, or a query, not both");
+      args = [`query => ${quote(query)}`];
+      if (measure != null) args.push(`measure => ${quote(measure)}`);
+    } else {
+      if (view == null || measure == null) throw new Error("rowsBehind takes a view and a measure, or a query");
+      args = [quote(view), quote(measure)];
+    }
     const keys = Object.entries(cell ?? {});
     if (keys.length) args.push(`cell => {${keys.map(([k, v]) => `${quote(k)}: ${literal(v)}`).join(", ")}}`);
     if (where !== undefined) args.push(`where => ${quote(where)}`);

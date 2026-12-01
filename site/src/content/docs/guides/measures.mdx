@@ -175,6 +175,23 @@ then has no one `_version`; a measure whose table is not a table of the lake; a 
 view doesn't have; a name that is not a view with measures; a `where` with more than its condition in it (a
 `UNION`, say); a `limit` under 1; and an argument Pondra doesn't have.
 
+The same rows come from a query that selects, filters, joins and groups, with no view: `query =>` takes its text
+in place of the view and the measure. Its non-aggregate columns are its dimensions, named by their alias or by
+the last part of the column (`c.region` is `region`); each column holding an aggregate is a measure, named by its
+alias. `measure =>` picks one of them. Without it, the rows behind every aggregate come out together, and
+`_measure` names them all (`total, orders_n`).
+
+```sql
+SELECT * FROM pondra.rows_behind(
+  query => 'SELECT c.region, sum(o.amount) AS revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> ''void'' GROUP BY c.region',
+  measure => 'revenue', cell => {'region': 'north'});
+```
+
+Such a query is refused by name, with a message that says what it holds: a `WITH`, a `UNION`, `INTERSECT` or
+`EXCEPT` (no `SELECT` of its own), a `DISTINCT`, a window function, a subquery, a `FROM` list, a join other than
+`JOIN` or `LEFT JOIN` (a `RIGHT`, `FULL` or `CROSS` join), `ROLLUP`, `CUBE` or `GROUPING SETS`, no aggregate, a `*`,
+or a `GROUP BY` naming a column it doesn't show. The refusal's code is 0A000 (feature not supported).
+
 ## Say what it means
 
 A measure's name says what it adds up. Its label, the other words people use for it, how to show it and

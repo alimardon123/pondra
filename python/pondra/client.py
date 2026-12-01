@@ -521,9 +521,18 @@ class Pondra:
             args.append(f"limit => {int(limit)}")
         return self._run(f"SELECT * FROM pondra.measures({', '.join(args)})").rows()
 
-    def rows_behind(self, view, measure, cell=None, where=None, limit=None):
-        """The rows one cell of a measure is made of, each with its table, `_row_id` and `_version`: `db.rows_behind("sales", "revenue", cell={"region": "north"})`, as SQL's `pondra.rows_behind(…)` gives them."""
-        args = [_literal(str(view)), _literal(str(measure))]
+    def rows_behind(self, view=None, measure=None, cell=None, where=None, limit=None, query=None):
+        """The rows one cell of a measure is made of, each with its table, `_row_id` and `_version`: `db.rows_behind("sales", "revenue", cell={"region": "north"})`, or `db.rows_behind(query="SELECT …", cell=…)` for a query that selects, filters, joins and groups, as SQL's `pondra.rows_behind(…)` gives them."""
+        if query is not None and view is not None:
+            raise ValueError("rows_behind takes a view and a measure, or a query, not both")
+        if query is not None:
+            args = [f"query => {_literal(str(query))}"]
+            if measure is not None:
+                args.append(f"measure => {_literal(str(measure))}")
+        elif view is None or measure is None:
+            raise ValueError("rows_behind takes a view and a measure, or a query")
+        else:
+            args = [_literal(str(view)), _literal(str(measure))]
         if cell:
             args.append("cell => {" + ", ".join(f"{_literal(str(k))}: {_literal(v)}" for k, v in cell.items()) + "}")
         if where is not None:
