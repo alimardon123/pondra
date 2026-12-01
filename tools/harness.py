@@ -18584,6 +18584,11 @@ def objects():
     http("CREATE OR REPLACE TABLE rq (k BIGINT UNIQUE, v BIGINT) AS SELECT value AS k, value * 3 AS v FROM range(0, 2000)")
     uq = read("SELECT count(*) AS n, sum(v) AS s FROM rq")
     uq_dup = http("INSERT INTO rq VALUES (5, 0)")
+    # a replace by VALUES: its rows go through the log into the table it stages (a keyed table's too)
+    q("CREATE TABLE rbv (a INT)")
+    q("CREATE TABLE rbk (id BIGINT PRIMARY KEY, v BIGINT)")
+    by_values = [http("CREATE OR REPLACE TABLE rbv AS VALUES (1), (2)")[0], http("CREATE OR REPLACE TABLE rbk (id BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 2), (2, 4)")[0]]
+    by_values += [read("SELECT count(*) AS n FROM rbv"), read("SELECT sum(v) AS s FROM rbk")]
     # an identity column: the replaced table counts from 1 again
     q("CREATE TABLE ri (id BIGINT GENERATED ALWAYS AS IDENTITY, v VARCHAR)")
     q("INSERT INTO ri (v) VALUES ('a'), ('b')")
@@ -18595,7 +18600,7 @@ def objects():
     again = sent("CREATE OR REPLACE TABLE rj AS SELECT value AS a FROM range(0, 3)", "rep-job-1")
     job_rows = read("SELECT count(*) AS n FROM rj")
     info["replace"] = {"self": self_read, "failed": [failed[0], str(failed[2])[:200]], "cli": [cli_failed.returncode, (cli_failed.stdout + cli_failed.stderr)[-200:]],
-                       "followed": [followed[0], str(followed[2])[:200]], "undrop": undrop[:2], "undone": undone, "renamed": renamed, "pk": [pk, pk_dup[:2]], "uq": [uq, uq_dup[:2]],
+                       "followed": [followed[0], str(followed[2])[:200]], "undrop": undrop[:2], "undone": undone, "renamed": renamed, "pk": [pk, pk_dup[:2]], "uq": [uq, uq_dup[:2]], "by_values": by_values,
                        "ids": ids, "job": [first[0], again[0], job_rows]}
     checks["CREATE OR REPLACE TABLE t AS SELECT … FROM t reads the old t"] = self_read == [{"a": 10}, {"a": 20}, {"a": 30}]
     checks["a CREATE OR REPLACE TABLE that fails leaves the old table as it was: a cast failing as it runs, and a replace a materialized view follows (refused by name)"] = \
@@ -18604,6 +18609,7 @@ def objects():
         cli_failed.returncode != 0 and cli_after.returncode == 0 and "| 10 |" in cli_after.stdout and "| 30 |" in cli_after.stdout
     checks["a PRIMARY KEY table of 2,000 rows and a UNIQUE one replaced: both read back, and their keys still hold in the new ones"] = \
         pk == [{"n": 2000, "s": 5997000}] and pk_dup[1] == "23505" and uq == [{"n": 2000, "s": 5997000}] and uq_dup[1] == "23505"
+    checks["CREATE OR REPLACE TABLE … AS VALUES replaces a table and a keyed one"] = by_values == [200, 200, [{"n": 2}], [{"s": 6}]]
     checks["a replaced table with an identity column takes values again from 1"] = ids == [{"id": 1, "v": "c"}]
     checks["a view over t reads the new t after a replace"] = view_made and through_view == [{"a": 5}]
     checks["the table a replace took the place of is kept: UNDROP brings it back once t is renamed, and the new t is under the renamed name"] = \

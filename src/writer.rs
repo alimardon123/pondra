@@ -113,6 +113,9 @@ impl Ask {
     fn asked(&self, who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, marked: bool) -> Result<()> {
         match self {
             Ask::Load { deletes } => may(who, table, meta, *deletes || marked),
+            // (a replace's rows go into the table it stages, which no statement names (`sys::hidden`): its statement was asked
+            // at its door, as CREATE OR REPLACE TABLE, and its rows are asked for nothing more, as before the Writer)
+            Ask::Sql(_) if crate::sys::staged_for(table).is_some() => Ok(()),
             Ask::Sql(actions) => actions.iter().try_for_each(|a| crate::rights::may_via(who, *a, crate::rights::Object::Table(table), crate::rights::Via::Sql)),
         }
     }
