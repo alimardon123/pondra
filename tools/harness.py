@@ -6620,7 +6620,7 @@ def fill_spread():
     left out of it (they reach the view through the log). The view == its query over every row, once."""
     lake = new_lake()
     ports = [A.port + 1 + i for i in range(3)]
-    env0 = {"PONDRA_TEST_FILL_SPREAD": "1", "PONDRA_TEST_FILL_PAUSE_MS": "1500"}
+    env0 = {"PONDRA_TEST_FILL_SPREAD": "1", "PONDRA_TEST_FILL_PAUSE_MS": "1500", "PONDRA_DEBUG_SPREAD": "1"}  # (its refusals in the log: what a failed check shows)
     nodes = [Node(lake, p, tier_secs=0.2, env=env0 if i == 0 else {}).start() for i, p in enumerate(ports)]
     while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
         time.sleep(0.1)
@@ -6640,7 +6640,9 @@ def fill_spread():
     t = threading.Thread(target=produce, daemon=True)
     t.start()
     time.sleep(1)
-    shuffled = lambda: metrics_of(ports[0]).get("pondra_shuffled_queries_total", 0)
+    # (spread either way: shuffled, or sliced by ranges of its key, which needs no exchange when the files are cut by k
+    # (`spmd::spread_once`'s How::Ranged: one file holding most rows makes that as cheap as any cut, so it is chosen then)
+    shuffled = lambda: (lambda m: m.get("pondra_shuffled_queries_total", 0) + m.get("pondra_ranged_queries_total", 0))(metrics_of(ports[0]))
     before, started = shuffled(), time.time()
     q("CREATE MATERIALIZED VIEW by_k AS SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k")
     made_s = round(time.time() - started, 2)
@@ -6652,15 +6654,17 @@ def fill_spread():
     deadline = time.time() + 10
     while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
         time.sleep(0.3)
-    log = open(nodes[0].log).read()
+    log, after = open(nodes[0].log).read(), shuffled()
     checks = {
         "a GROUP BY view filled by every node of three, rows tiered past its end meanwhile: by_k == its query, every row once": got == want and len(want) == 50,
-        "… its filling was shuffled over the nodes, and nothing fell back to one node": shuffled() > before and "across the nodes failed" not in log,
+        "… its filling was spread over the nodes (shuffled, or sliced by ranges of k), and nothing fell back to one node": after > before and "across the nodes failed" not in log,
         "… its run in pondra.runs, ok, saying the files it wrote": len(ran or []) >= 1 and ran[-1]["status"] == "ok" and " files, " in (ran[-1]["notices"] or ""),
     }
     for n in nodes:
         n.kill()
-    return {"checks": checks, "made_s": made_s, "streamed": sent[0], "run": ran}
+    # (the leader's shuffles before and after, and its last spread lines: why a fill wasn't shuffled, when one isn't)
+    said = [l for l in log.splitlines() if l.startswith(("spread:", "shuffle:", "filling "))][-6:]
+    return {"checks": checks, "made_s": made_s, "streamed": sent[0], "run": ran, "shuffled": [before, after], "said": said}
 
 
 def dedup():
@@ -8838,6 +8842,8 @@ HOT_LINE_ROWS = 8_000_000  # the values array_agg holds in hot_under_line's quer
 HOT_LINE_FILES = 20  # the bulk INSERTs of hot_under_line's table: a file of its own each (about 32 MB decoded each)
 HOT_HELD_FILES = 12  # the bulk INSERTs of its second check's table `hw`: about 384 MB decoded, so the cache can hold HOT_HELD_BYTES
 HOT_STOP_SLACK = 80  # MB past the line the watch's own reading at a stop may be: two of its 5 ms looks at the 8 GB/s it allows for (`oom::RATE`)
+HOT_FREE_SLACK = 256  # MB of free pages jemalloc may still hold HOT_FREE_AFTER after the stopped query's answer: none with the purge, 769-782 without (12-01)
+HOT_FREE_AFTER = 0.5  # s after that answer, when they are read: the watch purges for a second after a stop (`oom::SETTLE`), jemalloc's own decay takes ten
 HOT_HELD_BYTES = 100 << 20  # what the cache must hold of `hw` before the second check's query: a trim worth crediting (the grower's overshoot grew with it)
 
 
@@ -8864,6 +8870,12 @@ def hot_under_line():
     answers `SELECT 1`. Near the line, as the node holds itself to it: the watch's own reading at each stop (its stderr) at
     most HOT_STOP_SLACK (80 MB) past the line, two of its looks at the 8 GB/s it allows for (`oom::RATE`), and the peak at
     most 1.25 × the line (1,280 MB), for a stopped query that runs on. The peak is reset after the warm-up (`clear_refs`).
+    And the stopped query's memory goes back to the OS at once (the purge, its own check): HOT_FREE_AFTER (0.5 s) after the
+    answer, jemalloc holds at most HOT_FREE_SLACK (256 MB) of free pages, read from `/metrics` (`pondra_allocator_bytes`,
+    kind `free`). On 12-01 it held none over 4 runs (resident 148-163 MB), and 769-782 MB over 2 runs of a build without the
+    purge (resident 910-912 MB), which jemalloc's own decay gives back over ten seconds. Before the watch went on purging
+    for a second after the stopped request left (`oom::SETTLE`), 2 of 3 runs held 606 MB (resident 769 MB): its tasks' last
+    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s.
     The peak was held to 1.1 × the line (1,126 MB) until 12-01, which runner timing pushed over: past a stop the node grows
     on by what the stopped query's step already in its poll builds, which no stop can cut short. `array_agg`'s steps here
     run 50-400 ms a poll (traced 12-01), and wherever in them the watch stopped it the peak landed up to 112 MB past the
@@ -8871,7 +8883,7 @@ def hot_under_line():
     with the watch's reading at 1,028 MB, the curve still rising 20 ms on at 5 GB/s. Holding the stopped query's tasks from
     their next poll on made no clear difference (1,045-1,101 MB over 4 runs). Nor does the peak tell the purge apart any
     more: a build with no purge peaked at 1,118 and 1,151 MB, inside that spread (readings 1,034-1,050 MB; under the line
-    0.12-0.58 s after its answer, against 0.01-0.03 s with the purge, which the seen numbers keep).
+    0.12-0.58 s after its answer, against 0.01-0.03 s with the purge, which the seen numbers keep): its free pages do (above).
     Eight times, not three: the stopped first try's memory is purged with the cache's, so its second try starts near
     130 MB, and over three times the rows it reached the line only in `array_agg`'s last steps, which build about 400 MB
     at 4-6 GB/s in polls no stop can cut short. Wherever in them the watch stopped it, the node grew on for some 20 ms:
@@ -8881,8 +8893,7 @@ def hot_under_line():
     (`logs/round36/memory-line-check.json`). That was 11-01's `array_agg`; 12-01's builds in the longer steps above.
     Calibrated on pondra-grower (the build before the purge, which keeps the credit): 128 MB held, the query stopped at
     1,038 MB, and a peak of 1,198 MB (174 MB past the line, against 26 MB past it with 32 MB held: the overshoot grows with
-    what the cache gave back), so the 1.1 × bound failed there. The 1.25 × bound would pass it: the purge has no sharp
-    check here until a query passes the line a batch at a time again on today's `array_agg` (above)."""
+    what the cache gave back), so the 1.1 × bound failed there. The 1.25 × bound would pass it; a build without the purge fails on its free pages (above)."""
     import re
     lake = new_lake()
     # The table is made by `pondra sql` in its own processes (as `scale` makes its tables), so the node starts with
@@ -8982,6 +8993,9 @@ def hot_under_line():
                 back = time.monotonic() - answered
             else:
                 time.sleep(0.01)
+        # (the purge's own check: what jemalloc holds freed and not given back, HOT_FREE_AFTER after the answer)
+        time.sleep(max(0.0, answered + HOT_FREE_AFTER - time.monotonic()))
+        free, rss_after2 = metrics_of(A.port).get('pondra_allocator_bytes{kind="free"}'), resident_of(node.p.pid)
         with open(node.log, errors="replace") as log:
             log.seek(logged)
             readings = [int(m.group(1)) for m in re.finditer(r"stopped a query.*?: the node held (\d+) MB", log.read())]
@@ -8996,6 +9010,7 @@ def hot_under_line():
             "stopped": stopped2 - stopped_before2, "held after": held_after2, "peak resident": peak2 >> 20,
             "peak reset": peak_reset, "select 1": after_ok, "the watch's readings at its stops (MB)": readings,
             "under the line after the answer (s)": back and round(back, 3),
+            f"{HOT_FREE_AFTER} s after the answer: jemalloc's free pages, resident (MB)": [None if free is None else int(free) >> 20, rss_after2 >> 20],
             "over the line (ms from the query's start, MB): first, peak, last": over and [over[0], max(over, key=lambda o: o[1]), over[-1]],
             "samples": len(curve)}
         near = bool(readings) and max(readings) <= 1024 + HOT_STOP_SLACK and peak2 <= 1.25 * (1 << 30)
@@ -9004,6 +9019,8 @@ def hot_under_line():
         checks["a query that needs more than the line is stopped near it, even while the hot columns give memory back (the watch's reading at most 80 MB past the line, the peak at most 1.25 × it)"] = (
             held_before2 >= HOT_HELD_BYTES and status2 == 503 and sqlstate2 == "53200" and "out of memory" in body2
             and stopped2 - stopped_before2 == 1 and held_after2 < held_before2 and near and after_ok)
+        checks[f"the stopped query's freed memory goes back to the OS at once: {HOT_FREE_AFTER} s after its answer, jemalloc holds at most {HOT_FREE_SLACK} MB of free pages (the watch's purge)"] = (
+            free is not None and free <= HOT_FREE_SLACK << 20)
     finally:
         node.kill()
         clean_up()
@@ -26566,6 +26583,30 @@ def sparksql():
         and br["mode"] == [["a", 1], ["b", 3], ["c", None]] \
         and br["mode names"] == ["g", "mode(v)", "mode() WITHIN GROUP (ORDER BY v DESC)"] and br["spark.sql"] == [[2]] \
         and br["Pondra's SQL"] == [{"b": 2.0, "m": 1}]
+    # (Spark's AES: the bytes Spark writes (PySpark's docstring: GCM under a 32-byte key and a zero IV, with an AAD and without),
+    # each mode's round trip under each key length, try_aes_decrypt's NULL, and the errors Spark gives)
+    sealed = spark.createDataFrame([("Spark", "abcdefghijklmnop12345678ABCDEFGH", "GCM", "DEFAULT", "000000000000000000000000",
+                                     "This is an AAD mixed into the input")], ["input", "key", "mode", "padding", "iv", "aad"])
+    got["aes"] = tried(lambda: {
+        "gcm": [list(r) for r in sealed.select(F.base64(F.aes_encrypt(sealed.input, sealed.key, "mode", sealed.padding, F.to_binary(sealed.iv, F.lit("hex")), sealed.aad)),
+                                               F.base64(F.aes_encrypt(sealed.input, sealed.key, "mode", sealed.padding, F.to_binary(sealed.iv, F.lit("hex"))))).collect()],
+        "names": sealed.select(F.aes_encrypt("input", "key"), F.try_aes_decrypt("input", "key", "mode", "padding", "aad")).columns,
+        "round trips": [r[0] for r in spark.sql(
+            "SELECT CAST(aes_decrypt(aes_encrypt('Spark SQL', k, m), k, m) AS STRING) AS t FROM VALUES "
+            "('abcdefghijklmnop', 'GCM'), ('abcdefghijklmnop12345678', 'CBC'), ('abcdefghijklmnop12345678ABCDEFGH', 'ECB'), "
+            "('abcdefghijklmnop', 'cbc') AS v(k, m)").collect()],
+        "random iv": spark.sql("SELECT aes_encrypt('x', 'abcdefghijklmnop') = aes_encrypt('x', 'abcdefghijklmnop') AS same").collect()[0][0],
+        "try": [r[0] for r in spark.sql("SELECT try_aes_decrypt(aes_encrypt('x', 'abcdefghijklmnop'), '0000111122223333') AS t").collect()],
+        "short key": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'short') AS t").collect()),
+        "ecb iv": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'abcdefghijklmnop', 'ECB', 'PKCS', unhex('00000000000000000000000000000000')) AS t").collect()),
+        "Pondra's SQL": q("SELECT CAST(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop') AS VARCHAR) AS t"),
+    })
+    ae = got["aes"]
+    checks["Spark's aes_encrypt writes Spark's bytes (the docstring's GCM, with an AAD and without), each mode decrypts what it encrypts under each key length, an empty IV is random, try_aes_decrypt is NULL under a wrong key, a short key and an ECB IV are errors; Pondra's SQL has spark_aes_encrypt and spark_aes_decrypt"] = \
+        isinstance(ae, dict) and ae["gcm"] == [["AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4", "AAAAAAAAAAAAAAAAQiYi+sRNYDAOTjdSEcYBFsAWPL1f"]] \
+        and ae["names"] == ["aes_encrypt(input, key, GCM, DEFAULT, , )", "try_aes_decrypt(input, key, mode, padding, aad)"] \
+        and ae["round trips"] == ["Spark SQL"] * 4 and ae["random iv"] is False and ae["try"] == [None] \
+        and "16, 24 or 32" in ae["short key"] and "IV" in ae["ecb iv"] and ae["Pondra's SQL"] == [{"t": "ok"}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
