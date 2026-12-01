@@ -394,6 +394,7 @@
   "view"
  ],
  "metrics": [
+  "pondra_ack_copies",
   "pondra_ai_requests_total",
   "pondra_bucket_turns",
   "pondra_bucket_turns_most",

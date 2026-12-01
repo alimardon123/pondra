@@ -380,11 +380,16 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     Ok(Some(shares))
 }
 
-/// A share sent to the node that writes it (`/cluster/{what}`), and its answer.
+/// A share sent to the node that writes it (`/cluster/{what}`), and its answer; given up once that node stops answering at
+/// all (`while_answers`): a share sent to a member frozen fails its statement, not holds it for as long as it is frozen
+/// (12-01 audit M4).
 async fn ask<A: Serialize, R: serde::de::DeserializeOwned>(from: &NodeState, node: &str, what: &str, body: &A) -> Result<R> {
-    let res = crate::dial::call(from, node, crate::dial::Call::json(format!("/cluster/{what}"), body)?).await?;
-    ensure!(res.ok(), "{node}: {}", res.text().await?);
-    Ok(res.json::<R>().await?)
+    while_answers(from, node, async {
+        let res = crate::dial::call(from, node, crate::dial::Call::json(format!("/cluster/{what}"), body)?).await?;
+        ensure!(res.ok(), "{node}: {}", res.text().await?);
+        Ok(res.json::<R>().await?)
+    })
+    .await
 }
 
 /// `COPY … TO` a folder across the nodes (`copy.rs`): each writes its share's files. Every share
@@ -898,12 +903,61 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bo
     Ok(None)
 }
 
-/// Tell the others to forget the shuffle `id` just given up on (and forget it here): the nodes that kept its buckets
-/// let them go now. `run` calls it for every shuffle that fails, with that shuffle's own id.
-async fn abandon(lake: &Lake, nodes: &[String], me: &str, id: &str) {
+/// Forget shuffle `id` here, and tell members `others` to forget it: the nodes that kept its buckets let them go now. Its
+/// run's end calls it (`Ends`). They are told aside, each given `GONE_AFTER`: a member frozen holds up neither the run's
+/// error nor its run again (12-01 audit M4), and forgets the shuffle by itself once it goes stale (`gc`).
+fn let_go<'a>(lake: &Lake, others: impl Iterator<Item = &'a String>, id: &str) {
     forget(lake, id);
-    let asks = nodes.iter().filter(|n| *n != me).map(|n| get(&lake.node, n, format!("/cluster/shuffle?id={id}&exchange=0&to=0&drop=true")));
-    futures::future::join_all(asks).await;
+    for n in others.cloned() {
+        let (node, path) = (lake.node.clone(), format!("/cluster/shuffle?id={id}&exchange=0&to=0&drop=true"));
+        let _ = lake.node.tasks.aside(crate::auth::caller(), async move { tokio::time::timeout(GONE_AFTER, get(&node, &n, path)).await }); // (as its run: it reads no table)
+    }
+}
+
+/// What a shuffle's run leaves on its members, let go of at the run's end however it ends (12-01 audit M6): `run` ends it
+/// (`ended`), and a run dropped before its end (a client's cancel, a statement timeout) ends it as it drops, so no member
+/// keeps its job, its kept buckets or its spill until they go stale (`gc`: ten minutes for a job not done), and its pieces
+/// in the store don't stay there for ever.
+struct Ends<'a> {
+    lake: &'a Lake,
+    nodes: &'a [String],
+    mine: usize,
+    id: &'a str,
+    pieces: Option<Arc<dyn pieces::Pieces>>, // (None: ended)
+    stood: Mutex<Vec<usize>>, // (the members stood in for: `stood_in`)
+}
+
+impl Ends<'_> {
+    /// Member `d` is gone, and stood in for: told to forget the shuffle at its end, however it ends (its part's job, its
+    /// buckets and its spill would otherwise wait ten minutes for the sweep, if it comes back).
+    fn stood_in(&self, d: usize) { self.stood.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(d) }
+
+    /// The others told to forget the shuffle: every one when it failed or was dropped; when it answered, those stood in
+    /// for (the others' jobs are done, and go with their sweep in half a minute, kept meanwhile for a step run again).
+    fn others(&self, answered: bool) -> Vec<&String> {
+        let stood = self.stood.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.nodes.iter().enumerate().filter(|&(i, _)| i != self.mine && (!answered || stood.contains(&i))).map(|(_, n)| n).collect()
+    }
+
+    /// The run's end, reached (`answered`: it answered): let go, its pieces in the store deleted before the run answers.
+    async fn ended(mut self, answered: bool) {
+        let_go(self.lake, self.others(answered).into_iter(), self.id);
+        if let Some(pieces) = &self.pieces {
+            pieces.gone(self.id).await;
+        }
+        self.pieces = None;
+    }
+}
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        // (dropped before its end: let go now, its pieces in the store deleted aside. Not with no runtime left: the node
+        // goes with it)
+        let Some(pieces) = self.pieces.take().filter(|_| tokio::runtime::Handle::try_current().is_ok()) else { return };
+        let_go(self.lake, self.others(false).into_iter(), self.id);
+        let id = self.id.to_string();
+        let _ = self.lake.node.tasks.aside(crate::auth::caller(), async move { pieces.gone(&id).await });
+    }
 }
 
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
@@ -966,7 +1020,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
                 forget(lake, &job.id);
                 return Ok(refused("its plan does more on its coordinator than gather what its members wrote"));
             }
-            if guard.is_some_and(|(link, read)| !job.pays(lake, sql, link, read, nodes.len())) {
+            if guard.is_some_and(|(link, read)| !job.pays(lake, sql, link, read, nodes.len(), write.is_some())) {
                 forget(lake, &job.id);
                 return Ok(refused("it wouldn't pay"));
             }
@@ -982,7 +1036,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
                     Ok(out) => return Ok(Some(out)),
                     Err(e) if e.is::<Apart>() => return Err(e), // (planned the same way again, it would fail the same way)
                     Err(e) => {
-                        // Given up whole (`run` abandoned it on every member), and run again one step after another,
+                        // Given up whole (`run` let it go on every member), and run again one step after another,
                         // under an id of its own, so nothing of the first run's mixes with it; out of room too, as
                         // the stepped run holds less at once. (A member gone was stood in for inside the run, `at_once`:
                         // what reaches here is what that couldn't rescue.)
@@ -1022,10 +1076,11 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
             Ok((Out::Rows(rows), Some(finish)))
         }
     };
+    let ends = Ends { lake, nodes, mine, id: &id, pieces: Some(job.pieces.clone()), stood: Default::default() };
     let run = async {
         let (mut last, mut sizes): (Last, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
         if streamed {
-            let last = at_once(lake, nodes, mine, slices, &job, scope).await?;
+            let last = at_once(lake, nodes, mine, slices, &job, &ends, scope).await?;
             return end(last).await;
         }
         // Each member's part, where it runs: on the member, or once the member is gone, on a live one that stands in for
@@ -1046,8 +1101,10 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                     // (out of room, or nobody gone to stand in for: given up, as the step's first error says)
                     return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
                 };
+                gone_whole(&job, &lost)?;
                 for &d in &lost {
                     hosts[d] = nodes[stand_in(nodes, &hosts, &lost, d)].clone();
+                    ends.stood_in(d);
                     eprintln!("shuffle: node {d} is gone; {} stands in for it from step {}", hosts[d], if in_store { step } else { 0 });
                 }
                 // A member's pieces went with it, so its part's steps before this one are run again on its stand-in, from
@@ -1100,15 +1157,10 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
         (Out::Rows(_), Some(finish)) if slices[mine].analyze => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()).map(Out::Rows),
         (out, _) => Ok(out),
     });
-    if out.is_err() {
-        abandon(lake, nodes, &nodes[mine], &id).await; // (the nodes that kept buckets for it let them go now)
-    }
     crate::metrics::add(&lake.node.metrics.shuffled, (out.is_ok() && !job.exchanges.is_empty()) as u64);
     let ranged = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.how == How::Ranged);
     crate::metrics::add(&lake.node.metrics.ranged, (out.is_ok() && ranged) as u64);
-    let _ = held(lake, |held| held.jobs.retain(|key, _| shuffle_of(key) != id)); // (all steps done: nobody fetches from here any more, from a stand-in's job here either)
-    crate::spill::clear(&id, &lake.node);
-    job.pieces.gone(&id).await;
+    ends.ended(out.is_ok()).await; // (all steps done or given up: nobody fetches from this node any more, from a stand-in's job either)
     out
 }
 
@@ -1190,6 +1242,17 @@ async fn once(lake: &Lake, nodes: &[String], mine: usize, i: usize, hosts: &[Str
         let _ = held(lake, |h| h.ran.entry(s.id.clone()).or_default().push(shown));
     }
     out
+}
+
+/// A member gone from a job with a volatile expression below an exchange gives its run up (`Dead`: the shuffle runs again
+/// whole without it, or here) instead of being stood in for. A stand-in's steps run again would make those values anew
+/// and send rows by them elsewhere than its first run did, while the live members keep what they took of the first:
+/// rows counted twice or not at all (12-01 audit M5). Run whole again, every value is drawn once.
+fn gone_whole(job: &Job, gone: &[usize]) -> Result<()> {
+    match gone.first().filter(|_| job.volatile) {
+        Some(&node) => Err(Dead { node, why: "gone; not stood in for, as a volatile expression below an exchange would draw its values again".into() }.into()),
+        None => Ok(()),
+    }
 }
 
 /// Member `i`'s part of step `step`. A step is the same work every time (the buckets it reads are kept until the job
@@ -1302,7 +1365,7 @@ fn stand_in(nodes: &[String], hosts: &[String], gone: &[usize], d: usize) -> usi
 /// shares out, or whether it goes broadcast after all (`skew::adapt`), as the stepped run's do. The steps between two adapt points run at once. A member gone
 /// is stood in for, and what failed runs again (piece 11.5b); any other failure fails the run, and `spread_once` runs it
 /// again one step after another. The last step's replies and parts, in member order, as the stepped run gives them.
-async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Last> {
+async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, ends: &Ends<'_>, scope: &crate::rights::Scope) -> Result<Last> {
     let (n, in_store) = (job.exchanges.len(), slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
     let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Last) = (HashMap::new(), vec![]);
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
@@ -1327,8 +1390,10 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             let Some(gone) = lost(lake, nodes, mine, &hosts, &parts, room).await else {
                 return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
             };
+            gone_whole(job, &gone)?;
             for &d in &gone {
                 hosts[d] = nodes[stand_in(nodes, &hosts, &gone, d)].clone();
+                ends.stood_in(d);
                 eprintln!("shuffle: node {d} is gone; {} stands in for it, its steps at once", hosts[d]);
             }
             let given_up = |e: anyhow::Error| anyhow::Error::from(Dead { node: gone[0], why: format!("stood in for, then {e:#}") });
@@ -1386,7 +1451,9 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
     let mut running: futures::stream::FuturesUnordered<_> = runs.enumerate().map(|(at, run)| async move { (at, run.await) }).collect();
     let mut telling = futures::stream::FuturesUnordered::new();
     let mut open: Vec<&crate::join_filters::Join> = job.filters.iter().filter(|f| steps.contains(&f.build) && steps.contains(&f.probe)).collect();
-    loop {
+    // (until every part has answered: a tell still on its way then is dropped, as its probe step has run, and a member
+    // that froze after its build must not hold the run up, its stand-in unstarted: 12-01 audit M4)
+    while !running.is_empty() {
         tokio::select! {
             Some((at, out)) = running.next() => {
                 outs[at] = Some(out);
@@ -1458,6 +1525,9 @@ struct Job {
     cut: Option<Arc<dyn ExecutionPlan>>,     // the first gather on the plan's path down (None: nodes run it all)
     shape: String,
     id: String,
+    // What may answer otherwise below an exchange (`random()`, `uuid()`, a sequence's `nextval`, a volatile user function:
+    // `reuse::answers_otherwise`): a member gone isn't stood in for (`gone_whole`).
+    volatile: bool,
     buckets: Arc<Kept>, // (exchange, node) -> its rows for that node, by partition (`pieces::Members`)
     steps: tokio::sync::watch::Sender<Steps>, // which of its exchanges' steps put their pieces here, or failed: what a streamed take waits on
     pieces: Arc<dyn pieces::Pieces>, // where its pieces wait between steps, as its coordinator chose
@@ -1705,7 +1775,8 @@ impl Job {
             if let Some(line) = lake.node.line.get() {
                 line.charge_first("shuffle", Arc::downgrade(&buckets) as std::sync::Weak<dyn crate::ledger::Charged>); // (it goes with the job)
             }
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let volatile = exchanges.iter().any(|x| crate::reuse::answers_otherwise(&x.plan).unwrap_or(true));
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })
@@ -1715,15 +1786,23 @@ impl Job {
     /// Does running it across `n` nodes pay (`guard.rs`), for a query reading `read` bytes? What
     /// its exchanges move — a hash exchange's rows but the share each node keeps, an all-gather's
     /// to every other node, a whole table's own keys nothing — and what reaches the coordinator.
-    fn pays(&self, lake: &Lake, sql: &str, link: crate::guard::Link, read: u64, n: usize) -> bool {
+    /// Where its members write its last step's rows (`writes`: `shuffled_insert`), none reach it,
+    /// and the writing is shared out as the reading is: here it costs at least as long as reading
+    /// as many bytes, so they count with what it reads (a view's first fill of 1 GB on 3 nodes:
+    /// 0.55 GB counted as gathered and its 0.8 GB written left out kept it on one node).
+    fn pays(&self, lake: &Lake, sql: &str, link: crate::guard::Link, read: u64, n: usize, writes: bool) -> bool {
         let (n, out) = (n as u64, |p: &Arc<dyn ExecutionPlan>| crate::guard::bytes_out(p).unwrap_or(3 * read));
         let moved: u64 = self.exchanges.iter().map(|x| match (x.own, x.whole) {
             (true, _) => 0,
             (_, true) => out(&x.plan) * (n - 1),
             _ => out(&x.plan) * (n - 1) / n,
         }).sum();
-        let last = self.cut.as_ref().map_or(self.plan.clone(), |c| c.children()[0].clone());
-        crate::guard::pays(lake, sql, link, moved + out(&last) * (n - 1) / n, self.exchanges.len(), read, n as usize)
+        let last = out(&self.cut.as_ref().map_or(self.plan.clone(), |c| c.children()[0].clone()));
+        let (gathered, written) = match writes {
+            true => (0, last),
+            false => (last * (n - 1) / n, 0),
+        };
+        crate::guard::pays(lake, sql, link, moved + gathered, self.exchanges.len(), read + written, n as usize)
     }
 
     /// Done here for half a minute (the others have fetched what they need), or given up on ten

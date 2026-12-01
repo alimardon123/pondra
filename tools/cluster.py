@@ -4,7 +4,8 @@
   cluster.py users    --users 64 --readers 16 --nodes 3   many independent writers + readers at once
   cluster.py race     --nodes 5                           all nodes start together: exactly one leads
   cluster.py failover --nodes 3                           sharded stateful task; the leader is killed
-                                                          twice mid-run; exactly-once + state vs a model
+                                                          twice mid-run; exactly-once + state vs a model;
+                                                          then all killed, one node back alone
   cluster.py latency  --secs 20 [--load 4]                event -> view row pushed to a watcher on another
                                                           node; optionally with background producers
   cluster.py split    --secs 20                           Arrow producers write through the followers only:
@@ -12,8 +13,9 @@
   cluster.py spread   --rows 4000000                      distributed (SPMD) queries vs the same queries on
                                                           one node: results must match
   cluster.py isolate                                      a follower loses its link to a healthy leader:
-                                                          it must not take over; a real failure must still
-                                                          be taken over
+                                                          it must not take over; nor may the followers of a
+                                                          leader none hears but that answers its bell; a
+                                                          real failure must still be taken over
 """
 import argparse, http.client, json, os, random, subprocess, sys, tempfile, threading, time
 from collections import defaultdict
@@ -228,6 +230,11 @@ def failover():
     [t.start() for t in threads]
     failovers = []
     time.sleep(A.secs / 6)
+    # (with writes flowing: what an ack waits for. `--ack auto`, the default, is replicated from 3 nodes, durable below)
+    given = dict(f.split("=", 1) for f in A.flag)
+    mode = given.get("ack", "auto")
+    want = 1 if mode == "durable" or (mode == "auto" and A.nodes < 3) else int(given.get("replicas", 2))
+    ack = call(leader(nodes)[0].port, "GET", "/stats").get("ack") or {}
     victim = next(nd for nd in nodes if nd is not leader(nodes)[0])
     victim.kill()  # a follower dies mid-flush (its producers retry on other nodes), then comes back
     time.sleep(1)
@@ -254,18 +261,28 @@ def failover():
     view = {r["user"]: [r["total"], r["n"]] for r in q("SELECT user, total, n FROM totals_v")}
     ev = q("SELECT count(*) AS n, count(DISTINCT producer || ':' || CAST(seq AS VARCHAR)) AS b FROM events")[0]
     runs = {nd.port: call(nd.port, "GET", "/stats").get("shard_runs") for nd in nodes}
-    ok = state == dict(model) == view and ev["n"] == sent[0]
+    ok = state == dict(model) == view and ev["n"] == sent[0] and ack.get("mode") == mode and ack.get("copies") == want
     for name, got in {"task": state, "view": view}.items():
         bad = {u: (got.get(u), model[u]) for u in set(model) | set(got) if got.get(u) != model.get(u)}
         if bad:
             print(f"  {name}: {len(bad)} users differ from the model, e.g. {list(bad.items())[:3]}")
     print(f"failover: {A.nodes} nodes, {A.shards} shards, {A.producers} producers, {sent[0]} events, 1 follower + 2 leader kills")
+    print(f"  acks (--ack {mode}, {want} {'copy' if want == 1 else 'copies'} wanted): {ack.get('promise')} ({ack.get('copies')} copies)")
     print(f"  failovers: {', '.join(f'{x:.1f}s' for x in failovers)} (kill -> writes acked again); state caught up {caught:.1f}s after the last write")
     print(f"  events exactly once: {ev['n'] == sent[0]} ({ev['n']} rows); for {len(model)} users, task state == model: "
           f"{state == dict(model)}, inline view == model: {view == dict(model)}")
     print(f"  shard runs per node (since each node's last start): {runs}")
+    # The whole cluster killed at once, and only one node back: its followers' acknowledged copies are on disks it can't
+    # reach, so it leaves them the next term first (`replica::Unreached`), then leads without them when none took it,
+    # every event there. (12-01: it let its term go forever, its own marks through the wait keeping that term fresh.)
     [nd.kill() for nd in nodes]
-    return ok
+    t = time.time()
+    back = nodes[0].start()
+    alone = time.time() - t
+    kept = sql(back.port, "SELECT count(*) AS n FROM events")[0]["n"]
+    print(f"  the whole cluster killed, one node back alone: it leads after {alone:.1f}s, {kept} of {sent[0]} events there")
+    back.kill()
+    return ok and kept == sent[0] and alone < 100
 
 
 def latency():
@@ -309,7 +326,7 @@ def latency():
     stop.set()
     lat = [got[u] - t for u, t in sent.items() if u in got]
     print(f"latency: 3 nodes, {A.load} background producers; {len(sent)} probe events, {len(lat)} pushed back")
-    mode = "replicated" if "ack=replicated" in A.flag else "durable"
+    mode = (call(nodes[0].port, "GET", "/stats").get("ack") or {}).get("promise", "?").split(":")[0]  # (`--ack auto`, the default: replicated on 3 nodes)
     print(f"  ack ({mode}){' ' * (26 - len(mode))}p50 {pct(ack, .5)} ms  p99 {pct(ack, .99)} ms")
     print(f"  view row pushed to another node     p50 {pct(lat, .5)} ms  p99 {pct(lat, .99)} ms")
     [nd.kill() for nd in nodes]
@@ -390,8 +407,11 @@ def spread():
 
 def isolate():
     lake, drop = harness.new_lake(), os.path.join(tempfile.mkdtemp(), "drop")
-    nodes = [Node(lake, A.port, env={"PONDRA_DROP_BEATS": drop}).start()]
-    nodes += [Node(lake, A.port + i).start() for i in (1, 2)]
+    # (each node's temp folder its own, as on machines of their own: no node sees another's claim lock file. On one machine
+    # too, a leader's bell says whether it is there: `Cluster::still_there`)
+    own = lambda: {"TMPDIR": tempfile.mkdtemp()}
+    nodes = [Node(lake, A.port, env={"PONDRA_DROP_BEATS": drop, **own()}).start()]
+    nodes += [Node(lake, A.port + i, env=own()).start() for i in (1, 2)]
     wait(lambda: len(leader(nodes)[1]["nodes"]) == 3, 30, "followers never joined")
     cut = nodes[2]
     open(drop, "w").write(f"127.0.0.1:{cut.port}\n")  # the leader stops answering this follower
@@ -399,12 +419,23 @@ def isolate():
     ld, st = leader(nodes)
     kept = ld is nodes[0] and st["term"] == 1 and len(st["nodes"]) == 2
     call(cut.port, "POST", "/tables/t", b'[["a","Int64"]]')  # writes through it still reach the leader
+    open(drop, "w").close()
+    wait(lambda: len(leader(nodes)[1]["nodes"]) == 3, 30, "the cut-off follower never came back")
+    # The leader answers no follower's beats, but is there: as a leader busy with a big fill on small machines, its link
+    # full of the fill's reads (12-01, Google Cloud). It answers its bell (its mark in the lake), and keeps its term.
+    open(drop, "w").write("".join(f"127.0.0.1:{nd.port}\n" for nd in nodes[1:]))
+    time.sleep(15)  # > the lease and a bell's answer (5 s each)
+    ld, st = leader(nodes)
+    busy = ld is nodes[0] and st["term"] == 1
+    open(drop, "w").close()
+    back = wait(lambda: len(leader(nodes)[1]["nodes"]) == 3, 30, "the followers never came back")
     nodes[0].kill()  # now the leader really dies
     took = wait(lambda: leader(nodes)[0] in nodes[1:], 60, "no takeover")
-    print(f"isolate: cut-off follower deposed a healthy leader: {not kept}; after the leader died, "
+    print(f"isolate: cut-off follower deposed a healthy leader: {not kept}; a leader no follower heard but there (its bell) "
+          f"kept its term: {busy} (followed again in {back:.1f}s); after the leader died, "
           f":{leader(nodes)[0].port} took over in {took:.1f}s (term {leader(nodes)[1]['term']})")
     [nd.kill() for nd in nodes]
-    return kept
+    return kept and busy and took < 20
 
 
 if __name__ == "__main__":
