@@ -1093,12 +1093,11 @@ fn calls_tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut
         let view = |n: &str| candidates(&text::object_of(n), &me).iter().find_map(|c| facts.measure_views.get(c).cloned());
         // (the tables the views asked for rows behind read, with their columns: which is a table, which holds a column)
         let mut tables = std::collections::BTreeSet::new();
-        for ask in behind_calls(stmts) {
-            let d = match &ask.query {
-                Some(q) => crate::behind::definition_of(q).ok().map(Arc::new),
-                None => view(&ask.view),
-            };
-            if let Some(d) = d {
+        let (names, ctes) = behind_calls(stmts);
+        for parts in names {
+            // (a WITH query of the statement by its name, wherever it is: here only to learn the tables it reads)
+            let cte = |n: &str| ctes.get(n).cloned();
+            if let Ok((d, _)) = crate::behind::asked(&parts, &cte, &view) {
                 tables.extend(d.select.from.iter().flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation))).filter_map(|r| match r {
                     TableFactor::Table { name, args: None, .. } => Some(text::object(name)),
                     _ => None,
@@ -1114,24 +1113,30 @@ fn calls_tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut
     })
 }
 
-/// What each `pondra.rows_behind(…)` call of the statements asks (a call that can't be read is refused when it is put in
-/// its place).
-fn behind_calls(stmts: &[Statement]) -> Vec<crate::measure_query::Behind> {
-    let mut out = vec![];
+/// The name each `pondra.rows_behind(…)` call of the statements gives (a call that can't be read is refused when it is
+/// put in its place), and every WITH query of them by its name.
+fn behind_calls(stmts: &[Statement]) -> (Vec<Vec<String>>, HashMap<String, ast::Query>) {
+    let mut calls = BehindCalls(vec![], HashMap::new());
     for stmt in stmts {
-        let _ = crate::walk::visit(stmt, &mut BehindCalls(&mut out));
+        let _ = crate::walk::visit(stmt, &mut calls);
     }
-    out
+    (calls.0, calls.1)
 }
 
-struct BehindCalls<'a>(&'a mut Vec<crate::measure_query::Behind>);
+struct BehindCalls(Vec<Vec<String>>, HashMap<String, ast::Query>);
 
-impl ast::Visitor for BehindCalls<'_> {
+impl ast::Visitor for BehindCalls {
     type Break = ();
+    fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
+        for cte in q.with.iter().flat_map(|w| w.cte_tables.iter()) {
+            self.1.insert(text::ident(&cte.alias.name), (*cte.query).clone());
+        }
+        ControlFlow::Continue(())
+    }
     fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
         if let TableFactor::Table { name, args: Some(args), .. } = t {
             if text::object(name).eq_ignore_ascii_case("pondra.rows_behind") {
-                self.0.extend(crate::measure_query::Behind::of_call(&args.args).ok());
+                self.0.extend(crate::measure_query::Behind::named(&args.args).ok());
             }
         }
         ControlFlow::Continue(())
@@ -1149,10 +1154,17 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
         made: Vec<ast::Query>,
         view: &'a dyn Fn(&str) -> Option<Arc<Definition>>,
         columns: &'a HashMap<String, Vec<String>>,
+        /// The WITH queries in scope, innermost last.
+        ctes: Vec<HashMap<String, ast::Query>>,
     }
     impl VisitorMut for Calls<'_> {
         type Break = anyhow::Error;
+        fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
+            self.ctes.push(q.with.iter().flat_map(|w| w.cte_tables.iter()).map(|c| (text::ident(&c.alias.name), (*c.query).clone())).collect());
+            ControlFlow::Continue(())
+        }
         fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
+            self.ctes.pop();
             let SetExpr::Select(s) = &*q.body else { return ControlFlow::Continue(()) };
             let [only] = &s.from[..] else { return ControlFlow::Continue(()) };
             let TableFactor::Derived { subquery, .. } = &only.relation else { return ControlFlow::Continue(()) };
@@ -1167,11 +1179,10 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
             let called = text::object(name).to_lowercase();
             let written = match called.as_str() {
                 "pondra.measures" => crate::measure_query::Ask::of_call(&args.args).and_then(|a| crate::measure_query::sql(&a)),
-                "pondra.rows_behind" => crate::measure_query::Behind::of_call(&args.args).and_then(|a| {
-                    let d = match &a.query {
-                        Some(q) => Arc::new(crate::behind::definition_of(q)?),
-                        None => (self.view)(&a.view).ok_or_else(|| crate::codes::coded("42P01", format!("pondra.rows_behind: no view with measures named {} that you may see (pondra.find('…') looks for one)", a.view)))?,
-                    };
+                "pondra.rows_behind" => crate::measure_query::Behind::named(&args.args).and_then(|parts| {
+                    let ctes = &self.ctes;
+                    let cte = |n: &str| ctes.iter().rev().find_map(|scope| scope.get(n).cloned());
+                    let (d, a) = crate::behind::asked(&parts, &cte, self.view)?;
                     crate::behind::sql(&d, &a, self.columns)
                 }),
                 #[cfg(feature = "lake")] // (an Ossie document's statements, as rows: `ossie.rs`)
@@ -1192,7 +1203,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
             }
         }
     }
-    let mut calls = Calls { changed: false, made: vec![], view, columns };
+    let mut calls = Calls { changed: false, made: vec![], view, columns, ctes: vec![] };
     for stmt in stmts.iter_mut() {
         if matches!(stmt, Statement::CreateMacro { .. } | Statement::CreateFunction(_)) || matches!(stmt, Statement::CreateView(v) if !v.materialized) {
             continue;

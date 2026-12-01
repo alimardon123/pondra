@@ -36,7 +36,13 @@ impl How<'_> {
 pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let sent = req.sql.clone();
     let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
-    crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))
+    let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))?;
+    if crate::set::durable() && !crate::txn::open() && is_write(&sent) {
+        // (a session that asked for durable acks: its write is answered once it is in the bucket, not once the nodes
+        // the node's `--ack` counts hold it; one in a transaction at its COMMIT)
+        app.durable().await.map_err(|e| e.context("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable')"))?;
+    }
+    Ok(answer)
 }
 
 async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {

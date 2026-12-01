@@ -1650,6 +1650,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.garbage_deletes.clear();
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
+        m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
         }
