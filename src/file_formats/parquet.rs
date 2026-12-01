@@ -284,9 +284,16 @@ impl FileStats for ParquetMetaData {
 /// A row group at most, as the writer counts it (`writer`).
 pub(crate) const ROW_GROUP_BYTES: usize = 64 << 20;
 
+/// A keyed table's data and dictionary pages at most, as the writer counts them (encoded, before the codec). A lookup
+/// reads its row's page of each column and that column's dictionary page (`BlockIndex::read_row`): at Parquet's 1 MB
+/// each, P1's 26-column spans decoded about 5 MB for one row, 17.5 ms P50; at 64 KB, 8.3 ms, with the bench's scans,
+/// the write cost and the files' size within 1% (16 KB: 7.1 ms, files 4.5% bigger).
+const KEYED_PAGE: usize = 64 << 10;
+
 /// Parquet writer. Keyed tables are written for lookups as well as scans — sorted by key (see
-/// `latest_sql`), with a bloom filter per key column, and in small row groups and pages, so reading
-/// one key touches one page instead of a million rows.
+/// `latest_sql`), with a bloom filter per key column, and in small row groups and pages (`KEYED_PAGE`), so reading
+/// one key touches one page instead of a million rows. A key of one column has no dictionary: its values are unique in
+/// a file, so the dictionary would be the column again, read whole by every lookup of the file.
 ///
 /// Every table's row groups hold at most `ROW_GROUP_BYTES` as the writer counts them (about 40 MB
 /// written): a scan holds a row group's columns while it decodes it, so a million rows of a wide
@@ -296,10 +303,13 @@ pub(crate) const ROW_GROUP_BYTES: usize = 64 << 20;
 pub(crate) fn writer(schema: SchemaRef, keys: &[String]) -> Result<ArrowWriter<Vec<u8>>> {
     let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES));
     if !keys.is_empty() {
-        props = props.set_max_row_group_row_count(Some(256 << 10));
+        props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
     }
     for k in keys {
         props = props.set_column_bloom_filter_enabled(k.as_str().into(), true);
+    }
+    if let [k] = keys {
+        props = props.set_column_dictionary_enabled(k.as_str().into(), false);
     }
     // System columns: row ids count up, deltas of a few bits each; versions and times repeat per
     // commit, and plain values the codec squeezes are what costs least to write (the files come
@@ -350,6 +360,36 @@ mod tests {
         assert_eq!(picked(&[2, 5], Some((1, 8)), None), vec![1, 3, 4, 6, 7]);
         assert_eq!(picked(&[3, 12], None, None), vec![0, 1, 2, 4, 5, 6, 7, 8, 9]);
         assert_eq!(picked(&[], None, Some(&[0, 9, 12])), vec![0, 9], "a place past its rows is none of them");
+    }
+
+    /// A keyed table's files are written for lookups: pages of `KEYED_PAGE` at most, and no dictionary of a one-column key;
+    /// a table without a key keeps Parquet's pages.
+    #[test]
+    fn a_keyed_tables_pages_are_small_and_its_key_has_no_dictionary() -> anyhow::Result<()> {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::basic::Encoding;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false), Field::new("body", DataType::Utf8, true)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from_iter_values((0..5_000).map(|i| format!("id-{i:06}")))),
+            Arc::new(StringArray::from_iter_values((0..5_000).map(|i| format!("{i:0200}")))),
+        ])?;
+        let pages = |keys: &[String]| -> anyhow::Result<(usize, bool)> {
+            let mut w = writer(schema.clone(), keys)?;
+            w.write(&rows)?;
+            let bytes = bytes::Bytes::from(w.into_inner()?);
+            let read = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required))?;
+            let meta = read.metadata();
+            let body = meta.offset_index().context("pages' places")?[0][1].page_locations().len();
+            let key_dict = meta.row_group(0).column(0).encodings().any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY));
+            Ok((body, key_dict))
+        };
+        let (keyed, key_dict) = pages(&["id".to_string()])?;
+        assert!(keyed >= 10, "1 MB of bodies in {keyed} pages");
+        assert!(!key_dict, "a one-column key has no dictionary");
+        let (plain, id_dict) = pages(&[])?;
+        assert!(plain < keyed / 4 && id_dict, "a table without a key: {plain} pages, a dictionary of id {id_dict}");
+        Ok(())
     }
 
     /// A row read by its place reads the pages that hold it: its footer is read again with where its pages are (the

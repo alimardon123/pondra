@@ -476,6 +476,9 @@ class _BuilderProperty:
         return _Builder()
 
 
+_ANSI_INTERVAL = re.compile(r"(?i)\bINTERVAL\s+'?[-+]?\d")  # (Spark SQL's typed interval literal: INTERVAL 1 YEAR, INTERVAL '1-2' YEAR TO MONTH)
+
+
 class SparkSession:
     builder = _BuilderProperty()
     _active = None
@@ -516,6 +519,10 @@ class SparkSession:
         while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
             caller = caller.f_back
         out = _sql_from(self.con, query, caller, names, params)
+        if isinstance(out, Frame) and _ANSI_INTERVAL.search(query) and any(str(f.type).startswith("month_day_nano_interval") for f in out.schema):
+            raise NotImplementedError("INTERVAL 1 YEAR as a column: Spark's literal is a year-month or day-time interval, shown as "
+                                      "INTERVAL '1' YEAR, where the node's is a calendar interval (shown as 1 years); "
+                                      "compute with it in the query, or make the column with F.make_interval")
         if isinstance(out, Frame) and order:  # (the steps after it sort again, as SQL drops a CTE's sort: by columns it keeps)
             columns = out.columns
             out._order = order if all(n in columns for _, n in order) else None

@@ -4,7 +4,7 @@ use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::arrow::array::StringArray;
+use datafusion::arrow::array::{ArrayRef, StringArray};
 use datafusion::arrow::datatypes::IntervalUnit;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -38,6 +38,8 @@ fn add(ctx: SessionContext) -> SessionContext {
     [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
     ["spark_try_element_at", "spark_element_at"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
+    [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
+    ctx.register_udaf(TryAvg::udaf());
     ctx
 }
 
@@ -65,6 +67,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.insert("typeof".into(), TYPEOF.into()); // (Spark SQL's typeof is Spark's own: `TypeOf`)
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
     names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
+    names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
@@ -528,6 +531,414 @@ impl ScalarUDFImpl for Affix {
     }
 }
 
+/// Spark's `try_add`, `try_subtract`, `try_multiply` and `try_divide` as `spark_try_add`, … (Pondra's own SQL keeps the names
+/// free): the arithmetic of two numbers, of a date and days, of a date or timestamp and an interval, and of intervals, and NULL
+/// where it overflows, or where `/`'s divisor is 0. Integers of one type give that type, and an overflow of it is NULL, checked
+/// row by row (`checked_ints`); a date plus days is a date, NULL past the range of dates. A DECIMAL or a DOUBLE, and an interval,
+/// is DataFusion's own operator on the types: a DECIMAL that overflows is DataFusion's error, not Spark's NULL. `/` is Spark's
+/// (`divide::spark`, fractional) and is NULL for a zero divisor, as the simplified `CASE` says. Spark SQL's `try_add(a, b)` is
+/// this one (`Spark::names`), and so is `pondra.spark`'s `F.try_add`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TryArith {
+    op: TryOp,
+    signature: Signature,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TryOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+impl TryOp {
+    fn spark_name(self) -> &'static str {
+        match self {
+            TryOp::Add => "spark_try_add",
+            TryOp::Subtract => "spark_try_subtract",
+            TryOp::Multiply => "spark_try_multiply",
+            TryOp::Divide => "spark_try_divide",
+        }
+    }
+    fn operator(self) -> datafusion::logical_expr::Operator {
+        use datafusion::logical_expr::Operator;
+        match self {
+            TryOp::Add => Operator::Plus,
+            TryOp::Subtract => Operator::Minus,
+            TryOp::Multiply => Operator::Multiply,
+            TryOp::Divide => Operator::Divide,
+        }
+    }
+}
+
+impl TryArith {
+    fn new(op: TryOp) -> TryArith {
+        TryArith { op, signature: Signature::user_defined(Volatility::Immutable) }
+    }
+    fn short(&self) -> &str {
+        &self.op.spark_name()["spark_".len()..]
+    }
+}
+
+/// The width of a signed integer type, in bits (Spark has no unsigned ones: Pondra's are refused as a pair's types).
+fn int_bits(t: &DataType) -> Option<u8> {
+    use DataType::*;
+    Some(match t {
+        Int8 => 8,
+        Int16 => 16,
+        Int32 => 32,
+        Int64 => 64,
+        _ => return None,
+    })
+}
+
+fn is_decimal(t: &DataType) -> bool {
+    matches!(t, DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..))
+}
+
+/// A number Spark has: a signed integer, a float or a DECIMAL.
+fn is_number(t: &DataType) -> bool {
+    int_bits(t).is_some() || matches!(t, DataType::Float32 | DataType::Float64) || is_decimal(t)
+}
+
+/// The refusal of a pair of types that no Spark answer is written for here, named as Spark writes them.
+fn refuse_pair(name: &str, a: &DataType, b: &DataType) -> datafusion::common::Result<Vec<DataType>> {
+    datafusion::common::plan_err!(
+        "{name}({}, {}) is not written here: {name} takes two numbers, a date and days, a date or timestamp and an interval, or two intervals",
+        spark_type(a),
+        spark_type(b)
+    )
+}
+
+impl ScalarUDFImpl for TryArith {
+    fn name(&self) -> &str {
+        self.op.spark_name()
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        use DataType::*;
+        let name = self.short();
+        let [a, b] = types else { return datafusion::common::plan_err!("{name} takes two arguments: {name}(a, b), not {}", types.len()) };
+        let op = self.op;
+        match (a, b) {
+            (x, y) if is_number(x) && is_number(y) => {
+                if op == TryOp::Divide {
+                    Ok(types.to_vec()) // (`/` is Spark's, `divide::spark`, which takes any two numbers)
+                } else if int_bits(x).is_some() && int_bits(y).is_some() {
+                    let w = if int_bits(x) >= int_bits(y) { x } else { y };
+                    Ok(vec![w.clone(), w.clone()]) // (the wider of the two: int with bigint is bigint)
+                } else if matches!(x, Float32 | Float64) || matches!(y, Float32 | Float64) {
+                    if is_decimal(x) || is_decimal(y) {
+                        return refuse_pair(name, a, b);
+                    }
+                    let t = if matches!(x, Float64) || matches!(y, Float64) { Float64 } else { Float32 }; // (Spark's: a float with a double is a double)
+                    Ok(vec![t.clone(), t])
+                } else {
+                    Ok(types.to_vec()) // (a DECIMAL with an integer or a DECIMAL: DataFusion's coercion)
+                }
+            }
+            (Date32, y) if matches!(op, TryOp::Add | TryOp::Subtract) && int_bits(y).is_some() => Ok(vec![Date32, Int64]), // (days)
+            (x, Date32) if op == TryOp::Add && int_bits(x).is_some() => Ok(vec![Int64, Date32]),
+            (x, Interval(_)) if matches!(x, Date32 | Timestamp(..)) && matches!(op, TryOp::Add | TryOp::Subtract) => Ok(types.to_vec()),
+            (Interval(_), y) if matches!(y, Date32 | Timestamp(..)) && op == TryOp::Add => Ok(types.to_vec()),
+            (Interval(_), Interval(_)) if matches!(op, TryOp::Add | TryOp::Subtract) => Ok(types.to_vec()),
+            (Interval(_), y) if is_number(y) && matches!(op, TryOp::Multiply | TryOp::Divide) => Ok(vec![Interval(IntervalUnit::MonthDayNano), Float64]), // (`interval_scaled`)
+            (x, Interval(_)) if is_number(x) && op == TryOp::Multiply => Ok(vec![Float64, Interval(IntervalUnit::MonthDayNano)]),
+            _ => refuse_pair(name, a, b),
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
+        use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+        use DataType::*;
+        let name = self.short();
+        let [a, b] = types else { return datafusion::common::plan_err!("{name} takes two arguments: {name}(a, b), not {}", types.len()) };
+        if matches!((a, b), (Interval(_), Float64) | (Float64, Interval(_))) {
+            return Ok(Interval(IntervalUnit::MonthDayNano)); // (an interval times or over a number: `interval_scaled`)
+        }
+        if self.op == TryOp::Divide && !matches!(a, Interval(_)) {
+            let divide = crate::divide::spark();
+            return divide.return_type(&divide.coerce_types(types)?); // (a quotient, as `/` gives it)
+        }
+        if int_bits(a).is_some() && int_bits(b).is_some() {
+            return Ok(if int_bits(a) >= int_bits(b) { a.clone() } else { b.clone() });
+        }
+        if matches!(a, Date32) || matches!(b, Date32) {
+            return Ok(Date32);
+        }
+        let op = self.op.operator();
+        let coercer = BinaryTypeCoercer::new(a, &op, b);
+        coercer.get_result_type()
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        let n = args.number_rows;
+        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<datafusion::common::Result<Vec<_>>>()?;
+        let [a, b] = &arrays[..] else { return datafusion::common::internal_err!("{} takes two arguments", self.short()) };
+        // (only what `simplify` keeps comes here, and a call of literals before it: anything else fails, so it is simplified)
+        let out = match (self.op, a.data_type(), b.data_type()) {
+            (TryOp::Add | TryOp::Subtract, DataType::Date32, _) => date_plus(self.op == TryOp::Subtract, a, b)?,
+            (TryOp::Add, _, DataType::Date32) => date_plus(false, b, a)?,
+            (TryOp::Add | TryOp::Subtract | TryOp::Multiply, x, y) if int_bits(x).is_some() && x == y => checked_ints(self.op, a, b)?,
+            (TryOp::Multiply | TryOp::Divide, DataType::Interval(_), DataType::Float64) => interval_scaled(self.op == TryOp::Divide, a, b)?,
+            (TryOp::Multiply, DataType::Float64, DataType::Interval(_)) => interval_scaled(false, b, a)?,
+            (_, x, y) => return datafusion::common::internal_err!("{}({x}, {y}) runs as the expression it is simplified to", self.short()),
+        };
+        Ok(ColumnarValue::Array(out))
+    }
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> datafusion::common::Result<ExprSimplifyResult> {
+        use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+        use datafusion::logical_expr::{binary_expr, cast, expr::ScalarFunction, lit, when};
+        use DataType::*;
+        let name = self.short();
+        let [a, b] = <[Expr; 2]>::try_from(args).map_err(|_| datafusion::common::DataFusionError::Plan(format!("{name} takes two arguments")))?;
+        let (ta, tb) = (info.get_data_type(&a)?, info.get_data_type(&b)?);
+        // (the expressions made here are past type coercion, so each operand is cast to the type the operation takes)
+        let typed = |e: Expr, from: &DataType, to: &DataType| if from == to { e } else { cast(e, to.clone()) };
+        let operation = |a: Expr, b: Expr| -> datafusion::common::Result<Expr> {
+            let op = self.op.operator();
+            let (l, r) = BinaryTypeCoercer::new(&ta, &op, &tb).get_input_types()?;
+            Ok(binary_expr(typed(a, &ta, &l), op, typed(b, &tb, &r)))
+        };
+        if matches!((&ta, &tb), (Interval(_), Float64) | (Float64, Interval(_))) {
+            return Ok(ExprSimplifyResult::Original(vec![a, b])); // (an interval times or over a number: `interval_scaled`)
+        }
+        if self.op == TryOp::Divide {
+            // (Spark's quotient, or an interval's by a number, and NULL where the divisor is 0)
+            let to = self.return_type(&[ta.clone(), tb.clone()])?;
+            let quotient = if matches!(ta, Interval(_)) {
+                operation(a, b.clone())?
+            } else {
+                let divide = crate::divide::spark();
+                let [l, r] = <[DataType; 2]>::try_from(divide.coerce_types(&[ta.clone(), tb.clone()])?)
+                    .map_err(|_| datafusion::common::DataFusionError::Plan(format!("{name} takes two arguments")))?;
+                Expr::ScalarFunction(ScalarFunction::new_udf(divide, vec![typed(a, &ta, &l), typed(b.clone(), &tb, &r)]))
+            };
+            let none = lit(ScalarValue::try_from(&to)?);
+            return Ok(ExprSimplifyResult::Simplified(when(b.eq(typed(lit(0i64), &Int64, &tb)), none).otherwise(quotient)?));
+        }
+        if (int_bits(&ta).is_some() && int_bits(&tb).is_some()) || matches!((&ta, &tb), (Date32, Int64) | (Int64, Date32)) {
+            return Ok(ExprSimplifyResult::Original(vec![a, b])); // (checked per row in `invoke_with_args`)
+        }
+        Ok(ExprSimplifyResult::Simplified(operation(a, b)?)) // (DataFusion's own operator, on DECIMALs, floats and intervals)
+    }
+}
+
+/// Each row's `a op b` for two signed integers of one type, checked: NULL where it overflows the type (or either is NULL).
+fn checked_ints(op: TryOp, a: &ArrayRef, b: &ArrayRef) -> datafusion::common::Result<ArrayRef> {
+    use datafusion::arrow::array::{ArrowNativeTypeOp, AsArray, PrimitiveArray};
+    use datafusion::arrow::datatypes::{Int16Type, Int32Type, Int64Type, Int8Type};
+    macro_rules! on {
+        ($t:ty) => {{
+            let out: PrimitiveArray<$t> = a.as_primitive::<$t>().iter().zip(b.as_primitive::<$t>().iter())
+                .map(|(x, y)| {
+                    let (Some(x), Some(y)) = (x, y) else { return None };
+                    let r = match op {
+                        TryOp::Add => x.add_checked(y),
+                        TryOp::Subtract => x.sub_checked(y),
+                        _ => x.mul_checked(y),
+                    };
+                    r.ok()
+                })
+                .collect();
+            let arr: ArrayRef = Arc::new(out);
+            arr
+        }};
+    }
+    Ok(match a.data_type() {
+        DataType::Int8 => on!(Int8Type),
+        DataType::Int16 => on!(Int16Type),
+        DataType::Int32 => on!(Int32Type),
+        DataType::Int64 => on!(Int64Type),
+        other => return datafusion::common::internal_err!("try arithmetic on integers of one type, not {other}"),
+    })
+}
+
+/// Each row's interval times (or over) its number, as Spark's `multiply` and `divide` of an interval answer: each of its
+/// months, days and microseconds times (over) the number as a DOUBLE, the months and days cut to whole ones and the days'
+/// fraction carried into the microseconds, rounded (`IntervalUtils.fromDoubles`). NULL where a part passes its type, where
+/// the number is 0 for `/`, or where either is NULL.
+fn interval_scaled(divide: bool, intervals: &ArrayRef, numbers: &ArrayRef) -> datafusion::common::Result<ArrayRef> {
+    use datafusion::arrow::array::{AsArray, IntervalMonthDayNanoArray};
+    use datafusion::arrow::datatypes::{Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType};
+    let numbers = datafusion::arrow::compute::cast(numbers, &DataType::Float64)?;
+    let out: IntervalMonthDayNanoArray = intervals
+        .as_primitive::<IntervalMonthDayNanoType>()
+        .iter()
+        .zip(numbers.as_primitive::<Float64Type>().iter())
+        .map(|(i, n)| {
+            let (i, n) = (i?, n?);
+            if divide && n == 0.0 {
+                return None;
+            }
+            let by = |x: f64| if divide { x / n } else { x * n };
+            let whole = |x: f64| (x.is_finite() && x.abs() < 2_147_483_648.0).then(|| x.trunc() as i32);
+            let (months, days) = (by(f64::from(i.months)), by(f64::from(i.days)));
+            let micros = (by((i.nanoseconds / 1_000) as f64) + 86_400_000_000.0 * days.fract()).round();
+            let micros = (micros.is_finite() && micros.abs() < 9.2e15).then_some(micros as i64)?; // (nanoseconds within an i64)
+            Some(IntervalMonthDayNano::new(whole(months)?, whole(days)?, micros * 1_000))
+        })
+        .collect();
+    Ok(Arc::new(out))
+}
+
+/// Each row's date plus (or minus) its days, a date: NULL where the days are NULL or the date passes the range of a date.
+fn date_plus(subtract: bool, dates: &ArrayRef, days: &ArrayRef) -> datafusion::common::Result<ArrayRef> {
+    use datafusion::arrow::array::{AsArray, PrimitiveArray};
+    use datafusion::arrow::datatypes::{Date32Type, Int64Type};
+    let days = datafusion::arrow::compute::cast(days, &DataType::Int64)?;
+    let out: PrimitiveArray<Date32Type> = dates
+        .as_primitive::<Date32Type>()
+        .iter()
+        .zip(days.as_primitive::<Int64Type>().iter())
+        .map(|(d, n)| {
+            let (Some(d), Some(n)) = (d, n) else { return None };
+            let r = if subtract { (d as i64).checked_sub(n) } else { (d as i64).checked_add(n) };
+            r.and_then(|r| i32::try_from(r).ok())
+        })
+        .collect();
+    Ok(Arc::new(out))
+}
+
+/// Spark's `try_avg(x)` as `spark_try_avg` (Pondra's own SQL keeps the name free). Of an integer or a float, the average as a
+/// DOUBLE, Spark's `avg` (`datafusion_spark`'s `SparkAvg`). Of a DECIMAL(p, s), a DECIMAL(p + 4, s + 4), at most 38 digits as
+/// Spark bounds it: the sum over the count rounded half up, and NULL where the sum passes its DECIMAL(p + 10, s) or the
+/// average its type, where `avg` would fail (`DecimalMean`). Spark SQL's `try_avg` is this one (`Spark::names`), and so is
+/// `pondra.spark`'s `F.try_avg`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TryAvg {
+    inner: datafusion_spark::function::aggregate::avg::SparkAvg,
+    signature: Signature,
+}
+
+impl TryAvg {
+    fn udaf() -> datafusion::logical_expr::AggregateUDF {
+        let inner = datafusion_spark::function::aggregate::avg::SparkAvg::new();
+        datafusion::logical_expr::AggregateUDF::new_from_impl(TryAvg { inner, signature: Signature::user_defined(Volatility::Immutable) })
+    }
+}
+
+/// A DECIMAL's precision and scale, as a DECIMAL128 holds it (one of more than 38 digits isn't one).
+fn decimal128(t: &DataType) -> Option<(u8, i8)> {
+    match t {
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) => Some((*p, *s)),
+        DataType::Decimal256(p, s) if *p <= 38 => Some((*p, *s)),
+        _ => None,
+    }
+}
+
+impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
+    fn name(&self) -> &str {
+        "spark_try_avg"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        use DataType::*;
+        match types {
+            [Null | Float32 | Float64 | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64] => Ok(vec![Float64]),
+            [d] if decimal128(d).is_some() => Ok(decimal128(d).map(|(p, s)| vec![Decimal128(p, s)]).unwrap_or_default()),
+            [other] => datafusion::common::plan_err!("try_avg(x) takes a number, not {}", spark_type(other)),
+            _ => datafusion::common::plan_err!("try_avg takes one argument: try_avg(x)"),
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(match types.first().and_then(decimal128) {
+            Some((p, s)) => DataType::Decimal128((p + 4).min(38), (s + 4).min(38)),
+            None => DataType::Float64,
+        })
+    }
+    fn accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::common::Result<Box<dyn datafusion::logical_expr::Accumulator>> {
+        match (args.expr_fields.first().and_then(|f| decimal128(f.data_type())), args.return_field.data_type()) {
+            (Some((p, s)), DataType::Decimal128(rp, rs)) => Ok(Box::new(DecimalMean::new(p, s, (*rp, *rs)))),
+            _ => self.inner.accumulator(args),
+        }
+    }
+    fn state_fields(&self, args: datafusion::logical_expr::function::StateFieldsArgs) -> datafusion::common::Result<Vec<FieldRef>> {
+        use datafusion::arrow::datatypes::Field;
+        match args.input_fields.first().and_then(|f| decimal128(f.data_type())) {
+            Some((_, s)) => Ok(vec![
+                Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, "sum"), DataType::Decimal128(38, s), true)),
+                Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, "count"), DataType::Int64, true)),
+            ]),
+            None => self.inner.state_fields(args),
+        }
+    }
+    fn groups_accumulator_supported(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> bool {
+        args.expr_fields.first().and_then(|f| decimal128(f.data_type())).is_none() && self.inner.groups_accumulator_supported(args)
+    }
+    fn create_groups_accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::common::Result<Box<dyn datafusion::logical_expr::GroupsAccumulator>> {
+        self.inner.create_groups_accumulator(args)
+    }
+    fn default_value(&self, data_type: &DataType) -> datafusion::common::Result<ScalarValue> {
+        ScalarValue::try_from(data_type)
+    }
+}
+
+/// `try_avg` of a DECIMAL(p, s): the sum in DECIMAL(p + 10, s) (at most 38 digits), past which it is NULL, as Spark's try
+/// sum is, and the count; the average is the sum over the count in the result's places, rounded half up, NULL where it
+/// passes the result's precision. Its state is the sum, NULL once it has passed, and the count.
+#[derive(Debug)]
+struct DecimalMean {
+    sum: Option<i128>,
+    count: i64,
+    most: i128,
+    scale: i8,
+    to: (u8, i8),
+}
+
+impl DecimalMean {
+    fn new(precision: u8, scale: i8, to: (u8, i8)) -> DecimalMean {
+        DecimalMean { sum: Some(0), count: 0, most: 10i128.pow(u32::from((precision + 10).min(38))) - 1, scale, to }
+    }
+    fn add(&mut self, x: i128) {
+        self.sum = self.sum.and_then(|s| s.checked_add(x)).filter(|s| s.unsigned_abs() <= self.most.unsigned_abs());
+    }
+    fn mean(&self) -> Option<i128> {
+        use datafusion::arrow::datatypes::i256;
+        let sum = self.sum.filter(|_| self.count > 0)?;
+        let places = u32::try_from(self.to.1 - self.scale).ok()?;
+        let up = i256::from_i128(10).checked_pow(places)?;
+        let scaled = i256::from_i128(sum).checked_mul(up)?;
+        let count = i256::from_i128(i128::from(self.count));
+        let (q, r) = (scaled.checked_div(count)?, scaled.checked_rem(count)?);
+        let half_up = r.wrapping_abs().checked_mul(i256::from_i128(2))? >= count; // (half away from zero, as Spark rounds)
+        let q = if !half_up { q } else if scaled.is_negative() { q.checked_sub(i256::ONE)? } else { q.checked_add(i256::ONE)? };
+        q.to_i128().filter(|q| q.unsigned_abs() < 10u128.pow(u32::from(self.to.0)))
+    }
+}
+
+impl datafusion::logical_expr::Accumulator for DecimalMean {
+    fn update_batch(&mut self, values: &[datafusion::arrow::array::ArrayRef]) -> datafusion::common::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        for x in values[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>().iter().flatten() {
+            self.count += 1;
+            self.add(x);
+        }
+        Ok(())
+    }
+    fn merge_batch(&mut self, states: &[datafusion::arrow::array::ArrayRef]) -> datafusion::common::Result<()> {
+        use datafusion::arrow::array::{Array, AsArray};
+        let (sums, counts) = (states[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>(), states[1].as_primitive::<datafusion::arrow::datatypes::Int64Type>());
+        for r in (0..sums.len()).filter(|&r| counts.is_valid(r)) {
+            self.count += counts.value(r);
+            if sums.is_valid(r) { self.add(sums.value(r)) } else { self.sum = None } // (a part whose sum passed)
+        }
+        Ok(())
+    }
+    fn state(&mut self) -> datafusion::common::Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Decimal128(self.sum, 38, self.scale), ScalarValue::Int64(Some(self.count))])
+    }
+    fn evaluate(&mut self) -> datafusion::common::Result<ScalarValue> {
+        Ok(ScalarValue::Decimal128(self.mean(), self.to.0, self.to.1))
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+}
+
 /// A type's name as Spark writes it (`DataType.simpleString`), as `pondra.spark`'s `_spark_type` writes a column's: a
 /// timestamp is Spark's `timestamp`, with a zone or without. A type Spark has no name for is Arrow's.
 fn spark_type(t: &DataType) -> String {
@@ -677,5 +1088,64 @@ mod tests {
         }
         let refused = ctx.sql("SELECT mask('a')").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused.contains("mask"), "Pondra's own SQL has no plain mask: {refused}");
+    }
+
+    /// Spark's `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_avg`, as Spark answers them (the PySpark
+    /// docstrings' examples, the overflows NULL, a zero divisor NULL, a date and days, an interval). Pondra's own SQL has
+    /// none of the plain names.
+    #[tokio::test]
+    async fn a_try_arithmetic_is_spark_s() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let answers = [
+            ("spark_try_add(CAST(1982 AS INT), CAST(15 AS INT))", "1997"),
+            ("spark_try_subtract(CAST(1982 AS INT), CAST(15 AS INT))", "1967"),
+            ("spark_try_multiply(CAST(6000 AS INT), CAST(15 AS INT))", "90000"),
+            ("spark_try_multiply(CAST(1990 AS INT), CAST(2 AS INT))", "3980"),
+            ("spark_try_add(CAST(2147483647 AS INT), CAST(1 AS INT))", "NULL"), // (an int's overflow is NULL at int's width)
+            ("spark_try_divide(6000, 15)", "400.0"),
+            ("spark_try_divide(1234, 0)", "NULL"),
+            ("spark_try_divide(CAST(1234 AS INT), CAST(0 AS BIGINT))", "NULL"),
+            ("spark_try_add(9223372036854775807, 9223372036854775807)", "NULL"),
+            ("spark_try_subtract(-9223372036854775807, 9223372036854775807)", "NULL"),
+            ("spark_try_multiply(9223372036854775807, 9223372036854775807)", "NULL"),
+            ("spark_try_add(DATE '2015-09-30', 1)", "2015-10-01"),
+            ("spark_try_subtract(DATE '2015-10-01', 1)", "2015-09-30"),
+            ("spark_try_add(DATE '2015-09-30', 2147483647)", "NULL"), // (past the range of dates)
+            ("spark_try_add(DATE '2015-09-30', INTERVAL '1 year')", "2016-09-30"),
+            ("spark_try_subtract(DATE '2015-09-30', INTERVAL '1 year')", "2014-09-30"),
+            ("spark_try_add(CAST(1.5 AS DECIMAL(10, 2)), CAST(1 AS DECIMAL(10, 0)))", "2.50"),
+        ];
+        for (sql, want) in answers {
+            assert_eq!(text_of(&ctx, &format!("SELECT {sql}")).await.unwrap(), want, "{sql}");
+        }
+        // (intervals: equal to the interval Spark gives, the docstrings' year-month ones)
+        for sql in [
+            "spark_try_add(INTERVAL '1 year', INTERVAL '2 year') = INTERVAL '3 year'",
+            "spark_try_subtract(INTERVAL '1 year', INTERVAL '2 year') = INTERVAL '-1 year'",
+            "spark_try_multiply(INTERVAL '2 year 3 month', 2) = INTERVAL '4 year 6 month'",
+            "spark_try_divide(INTERVAL '1 year', 2) = INTERVAL '6 month'",
+            "spark_try_divide(INTERVAL '1 year', 0) IS NULL",
+        ] {
+            assert_eq!(text_of(&ctx, &format!("SELECT {sql}")).await.unwrap(), "true", "{sql}");
+        }
+
+        assert_eq!(text_of(&ctx, "SELECT spark_try_avg(x) FROM (VALUES (8), (9)) AS t(x)").await.unwrap(), "8.5");
+        let means = [(&["1", "2", "2"][..], "DECIMAL(3, 2)", "1.666667"), // (DECIMAL(7, 6), half up)
+                     (&["-1", "-2", "-2"][..], "DECIMAL(3, 2)", "-1.666667"),
+                     (&["'11111111111111111111111111111111111111'", "0"][..], "DECIMAL(38, 0)", "NULL"), // (past DECIMAL(38, 4))
+                     (&["'99999999999999999999999999999999999999'", "1"][..], "DECIMAL(38, 0)", "NULL")]; // (a sum past 38 digits)
+        for (values, kind, want) in means {
+            let rows = values.iter().map(|v| format!("(CAST({v} AS {kind}))")).collect::<Vec<_>>().join(", ");
+            assert_eq!(text_of(&ctx, &format!("SELECT spark_try_avg(x) FROM (VALUES {rows}) AS t(x)")).await.unwrap(), want, "{rows}");
+        }
+        let text = text_of(&ctx, "SELECT spark_try_avg('a')").await.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.contains("try_avg(x) takes a number, not string"), "{text}");
+        let pair = text_of(&ctx, "SELECT spark_try_add('a', 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(pair.contains("try_add(string, bigint) is not written here"), "{pair}");
+
+        for sql in ["SELECT try_add(1, 2)", "SELECT try_subtract(1, 2)", "SELECT try_multiply(1, 2)", "SELECT try_divide(1, 2)", "SELECT try_avg(x) FROM (VALUES (1)) AS t(x)"] {
+            let plain = text_of(&ctx, sql).await.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(!plain.is_empty(), "Pondra's own SQL has no plain name: {sql}");
+        }
     }
 }
