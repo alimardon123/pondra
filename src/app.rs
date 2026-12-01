@@ -602,7 +602,7 @@ impl App {
             Some(seq) => {
                 crate::views::fill_all(self).await?; // (the leader: views filled from the rows already there)
                 crate::views::join_all(&self.lake, self.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await?; // (and stream joins)
-                crate::rerun::run_all(&self.lake, seq, &self.lock).await // (and views kept by key: each in a task of its own)
+                crate::rerun::run_all(self, seq).await // (and views kept by key: each in a task of its own)
             }
             None => Ok(()),
         }
