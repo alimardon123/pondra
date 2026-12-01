@@ -35,6 +35,9 @@ if spec.get("state") == "rocksdb":
     conf.set("state.backend.type", "rocksdb")
     if not remote:
         conf.set("taskmanager.memory.managed.size", spec["managed"])  # (RocksDB's memory: local execution keeps a size it is given)
+if not remote:  # (all twenty queries in one job at parallelism 8 need more than the default 64 MB of network buffers)
+    conf.set("taskmanager.memory.network.min", "1gb")
+    conf.set("taskmanager.memory.network.max", "1gb")
 conf.set("table.local-time-zone", "UTC")
 conf.set("table.exec.mini-batch.enabled", "true")  # (Flink's advice for aggregations)
 conf.set("table.exec.mini-batch.allow-latency", "200 ms")
