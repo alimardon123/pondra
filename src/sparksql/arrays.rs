@@ -1,6 +1,6 @@
 //! Spark's `array_insert` and `sequence`, as `spark_array_insert` and `spark_sequence` (Pondra's own SQL keeps the names
 //! free; Spark SQL's and `F`'s are these, through `Spark::names`), so both doors answer by one rule (12-01 audit M2).
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Int64Builder, ListArray, ListBuilder, MutableArrayData};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Builder, ListArray, ListBuilder, MutableArrayData};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::{exec_err, plan_err, Result};
@@ -61,8 +61,7 @@ impl ScalarUDFImpl for SparkArrayInsert {
         let (list, pos, value) = (arrays[0].as_list::<i32>(), arrays[1].as_primitive::<Int64Type>(), &arrays[2]);
         let DataType::List(field) = list.data_type() else { return exec_err!("array_insert: an array first") };
         let (values, value) = (list.values().to_data(), value.to_data());
-        let pad = new_null_array(field.data_type(), 1).to_data();
-        let mut out = MutableArrayData::new(vec![&values, &value, &pad], true, values.len() + n);
+        let mut out = MutableArrayData::new(vec![&values, &value], true, values.len() + n);
         let (mut offsets, mut valid, mut at) = (Vec::with_capacity(n + 1), Vec::with_capacity(n), 0i64);
         offsets.push(0i32);
         for r in 0..n {
@@ -82,20 +81,19 @@ impl ScalarUDFImpl for SparkArrayInsert {
             if long > LONGEST || at + long > i32::MAX as i64 {
                 return exec_err!("array_insert: {long} elements, past the longest array ({LONGEST})");
             }
-            let nulls = |out: &mut MutableArrayData, k: i64| (0..k).for_each(|_| out.extend(2, 0, 1));
             if i < 0 {
-                out.extend(1, r, r + 1);
-                nulls(&mut out, -i);
-                out.extend(0, start, end);
+                out.try_extend(1, r, r + 1)?;
+                out.try_extend_nulls((-i) as usize)?;
+                out.try_extend(0, start, end)?;
             } else if i >= len {
-                out.extend(0, start, end);
-                nulls(&mut out, i - len);
-                out.extend(1, r, r + 1);
+                out.try_extend(0, start, end)?;
+                out.try_extend_nulls((i - len) as usize)?;
+                out.try_extend(1, r, r + 1)?;
             } else {
                 let cut = start + i as usize;
-                out.extend(0, start, cut);
-                out.extend(1, r, r + 1);
-                out.extend(0, cut, end);
+                out.try_extend(0, start, cut)?;
+                out.try_extend(1, r, r + 1)?;
+                out.try_extend(0, cut, end)?;
             }
             at += long;
             offsets.push(at as i32);
