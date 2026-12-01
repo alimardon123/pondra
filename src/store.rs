@@ -3053,10 +3053,24 @@ impl Lake {
     }
 
     pub async fn delete(&self, path: &str) {
-        if path.starts_with("_base/") {
-            return; // a branch never deletes its base's files (ADR-047): the base lets them go
+        if ours(path) {
+            self.store.delete(&Path::from(path)).await.ok();
         }
-        self.store.delete(&Path::from(path)).await.ok();
+    }
+
+    /// `delete` of each path, in a task of its own: for a drop, which can't wait (`tier::Putting`). None outside a runtime.
+    pub fn delete_later(&self, paths: Vec<String>) {
+        let paths: Vec<String> = paths.into_iter().filter(|p| ours(p)).collect();
+        if paths.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let store = self.store.clone();
+        // (untracked: a stop that cut it midway would leave the files for the sweep, as before)
+        crate::spawns::untracked(async move {
+            for p in paths {
+                store.delete(&Path::from(p)).await.ok();
+            }
+        });
     }
 }
 
@@ -4592,6 +4606,9 @@ pub fn node_partitions(node: &NodeState) -> usize { partitions_of(node_memory(no
 
 /// What `Sending` holds before it sends a part: S3's and GCS's parts are 5 MiB at least (but the last).
 const PART: usize = 8 << 20;
+
+/// Is the object at `path` this lake's to delete? A branch never deletes its base's files (ADR-047): the base lets them go.
+fn ours(path: &str) -> bool { !path.starts_with("_base/") }
 
 /// A lake object on its way in parts (`Lake::send`): two parts at most in flight beside the one it is filling, so what it
 /// holds stays about `3 * PART`. Each part is sent on a task of its own while the file goes on being encoded. Dropped

@@ -1999,8 +1999,7 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
         });
         Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(out, kept)) as datafusion::execution::SendableRecordBatchStream
     });
-    let writes = streams.map(|rows| crate::tier::write_stream(lake, name, rows, 4_000_000, &meta.key, meta.partition.as_deref()));
-    let mut files = futures::future::try_join_all(writes).await?.concat();
+    let mut files = crate::tier::write_streams(lake, name, streams, 4_000_000, &meta.key, meta.partition.as_deref()).await?;
     files.iter_mut().for_each(|f| f.spec = meta.spec);
     let failed = std::mem::take(&mut *failed.lock().unwrap());
     let rejected = std::mem::take(&mut *rejected.lock().unwrap());
