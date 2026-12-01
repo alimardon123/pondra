@@ -185,14 +185,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\basof\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b").expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b").expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
+    let passes = [positional_join, asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -553,6 +553,17 @@ fn asof_on(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         edits.push((t.start[on], t.start[on], format!("MATCH_CONDITION ({}) ", if left { "pondra_duckdb_asof_left" } else { "pondra_duckdb_asof" })));
     }
     Ok(edits)
+}
+
+/// DuckDB's `a POSITIONAL JOIN b` (row n of each side, side by side), refused (0A000) with what to write: the parser
+/// read it as `a AS positional JOIN b`, a JOIN with no ON, so every row of a met every row of b (scales1201/D1). A
+/// table's rows have no order of their own here, so the rows to pair are numbered by the columns that order them.
+fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let positional = |i: usize| matches!(&t.toks[i], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("positional"));
+    match (0..t.toks.len()).any(|i| positional(i) && t.word(t.next(i), Keyword::JOIN)) {
+        true => Err(crate::codes::coded("0A000", "POSITIONAL JOIN is DuckDB's: a table's rows have no order of their own in Pondra, so number each side's rows by what orders them and join on the number: SELECT * FROM (SELECT *, row_number() OVER (ORDER BY …) AS n FROM a) FULL JOIN (SELECT *, row_number() OVER (ORDER BY …) AS n FROM b) USING (n)")),
+        false => Ok(Vec::new()),
+    }
 }
 
 /// DuckDB's `FROM … USING SAMPLE 10%` (or `10 ROWS`) as a marker in the WHERE that `sample`
@@ -2514,6 +2525,13 @@ mod tests {
         assert!(text("SELECT * FROM t ASOF JOIN q ON t.k = q.k AND t.ts >= q.ts").unwrap().contains("MATCH_CONDITION (pondra_duckdb_asof) ON"));
         assert!(text("SELECT * FROM t ASOF LEFT JOIN q ON t.ts >= q.ts").unwrap().contains("ASOF JOIN q MATCH_CONDITION (pondra_duckdb_asof_left) ON"));
         assert_eq!(text("SELECT * FROM t USING SAMPLE 10% WHERE x > 1").unwrap(), "SELECT * FROM t WHERE pondra_sample('10%') AND x > 1");
+        // (POSITIONAL JOIN was read as `t AS positional JOIN q`, every row with every row: refused by name, D1)
+        let refused = text("SELECT * FROM t POSITIONAL JOIN q").unwrap_err();
+        assert_eq!(crate::codes::of(&refused), "0A000");
+        assert!(refused.to_string().starts_with("POSITIONAL JOIN is DuckDB's"), "{refused}");
+        assert!(text("select * from t positional\njoin q").is_err());
+        assert_eq!(text("SELECT positional FROM t JOIN q ON true").unwrap(), "SELECT positional FROM t JOIN q ON true");
+        assert_eq!(text("SELECT * FROM t \"positional\" JOIN q ON true").unwrap(), "SELECT * FROM t \"positional\" JOIN q ON true");
         assert_eq!(text("SELECT * FROM t USING SAMPLE 5 ROWS").unwrap(), "SELECT * FROM t WHERE pondra_sample('5 ROWS') ");
         // (DuckDB's PIVOT and UNPIVOT statements are the fallback dialect's: `pivot_hooks_read_as_the_old_pass_wrote`)
         assert_eq!(text("PIVOT t ON g USING sum(x) GROUP BY id").unwrap(), "PIVOT t ON g USING sum(x) GROUP BY id");
