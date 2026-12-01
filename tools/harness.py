@@ -26519,6 +26519,38 @@ def sparksql():
     checks["selectExpr, expr and filter read Spark SQL (id / 2 is 0.5, \"ann\" a string, substring from the end), and a column's / is Spark's (11-30 audit H2)"] = \
         got["selectExpr"] == [{"id": 1, "h": 0.5, "is_ann": True}, {"id": 2, "h": 1.0, "is_ann": False}] \
         and got["expr"] == [{"id": 1, "h": 0.5, "tail": "nn"}, {"id": 2, "h": 1.0, "tail": "ob"}] and got["column /"] == [{"h": 0.5}]
+    # (the session's time zone, as Spark's: text and parts read in it, an instant's fields, format, date and row in it, its
+    # epoch counts its own; in the spring gap a time moves past it and in the autumn overlap it is the earlier, as Java's)
+    def zoned():
+        was, SparkSession._active = SparkSession._active, spark  # (F's functions read the active session's zone, as PySpark's)
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        try:
+            texts = spark.createDataFrame([("2015-07-22 10:00:00",), ("2021-03-14 02:30:00",), ("2021-11-07 01:30:00",)], ["s"])
+            ts = texts.select(F.to_timestamp("s").alias("ts"))
+            parts = spark.createDataFrame([(2014, 12, 28, 6, 30, 45.887, "CET")], ["y", "mo", "d", "h", "mi", "s", "tz"])
+            return {
+                "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
+                "rows": [str(r[0]) for r in ts.collect()],
+                "fields": [[r[0], r[1], r[2], str(r[3])] for r in ts.select(F.hour("ts"), F.dayofmonth("ts"), F.date_format("ts", "yyyy-MM-dd HH:mm"), F.to_date("ts")).collect()],
+                "date_trunc": [str(r[0]) for r in ts.select(F.date_trunc("day", "ts")).collect()],
+                "from_unixtime": [r[0] for r in spark.createDataFrame([(1428476400,)], ["u"]).select(F.from_unixtime("u")).collect()],
+                "unix_timestamp": [r[0] for r in spark.createDataFrame([("2015-04-08",)], ["d"]).select(F.unix_timestamp("d", "yyyy-MM-dd")).collect()],
+                "make_timestamp": [str(v) for v in parts.select(F.make_timestamp("y", "mo", "d", "h", "mi", "s", "tz"), F.make_timestamp("y", "mo", "d", "h", "mi", "s")).collect()[0]],
+                "a date cast": [str(r[0]) for r in ts.select(F.col("ts").cast("date")).collect()],
+            }
+        finally:
+            spark.conf.unset("spark.sql.session.timeZone")
+            SparkSession._active = was
+    got["session zone"] = tried(zoned)
+    sz = got["session zone"]
+    checks["in the session's time zone (America/Los_Angeles) to_timestamp reads text, make_timestamp its parts and unix_timestamp a pattern there, an instant's hour, day, format, date, date_trunc and row are its wall-clock time there, and its epoch seconds its own; 02:30 in the spring gap is 03:30, 01:30 in the autumn overlap the earlier, as Spark's"] = \
+        isinstance(sz, dict) and sz["epoch"] == [1437584400, 1615717800, 1636273800] \
+        and sz["rows"] == ["2015-07-22 10:00:00", "2021-03-14 03:30:00", "2021-11-07 01:30:00"] \
+        and sz["fields"] == [[10, 22, "2015-07-22 10:00", "2015-07-22"], [3, 14, "2021-03-14 03:30", "2021-03-14"], [1, 7, "2021-11-07 01:30", "2021-11-07"]] \
+        and sz["date_trunc"] == ["2015-07-22 00:00:00", "2021-03-14 00:00:00", "2021-11-07 00:00:00"] \
+        and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
+        and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
+        and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
