@@ -186,32 +186,25 @@ def inline_outer(col):
 
 
 def sequence(start, stop, step=None):
-    """The integers from `start` to `stop` (both included) by `step`; by 1 when start is at most stop, else by -1. NULL where
-    an argument is. (The node's generate_series, which includes its stop; a date sequence isn't matched here.)"""
+    """Spark's (`spark_sequence`, which Spark SQL's `sequence` is too): the whole numbers from `start` to `stop`, both included,
+    by `step`; by 1 when start is at most stop, else by -1. NULL where an argument is. A step away from stop, or 0 between two
+    different numbers, raises as Spark's does; a sequence of dates or timestamps is refused (Spark's interval steps)."""
     s, e = _col(start), _col(stop)
     if step is None:
-        by, label = f"(CASE WHEN {s.sql} <= {e.sql} THEN 1 ELSE -1 END)", f"sequence({s._name}, {e._name})"
-    else:
-        t = _col(step)
-        by, label = t.sql, f"sequence({s._name}, {e._name}, {t._name})"
-    return Column(f"(CASE WHEN {s.sql} IS NULL OR {e.sql} IS NULL THEN NULL ELSE generate_series({s.sql}, {e.sql}, {by}) END)", label)
+        return Column(f"spark_sequence({s.sql}, {e.sql})", f"sequence({s._name}, {e._name})")
+    t = _col(step)
+    return Column(f"spark_sequence({s.sql}, {e.sql}, {t.sql})", f"sequence({s._name}, {e._name}, {t._name})")
 
 
 def array_insert(arr, pos, value):
-    """The array with `value` inserted at the 1-based `pos`; a negative pos counts from the end (-1 is after the last element),
-    and a pos past the end pads with NULLs. NULL where the array or the pos is NULL. (Not matched: a negative pos that
-    reaches past the front of the array.)"""
-    if isinstance(pos, int) and not isinstance(pos, bool) and pos == 0:  # (Spark's INVALID_INDEX_OF_ZERO)
+    """Spark's (`spark_array_insert`, which Spark SQL's `array_insert` is too): the array with `value` at the 1-based `pos`; a
+    negative pos counts from the end (-1 is after the last element), and past either end the array is padded with NULLs.
+    NULL where the array or the pos is NULL; a pos of 0 is refused."""
+    if isinstance(pos, int) and not isinstance(pos, bool) and pos == 0:  # (Spark's INVALID_INDEX_OF_ZERO, before the query)
         raise ValueError("array_insert: the position counts from 1 (or from -1 at the end); 0 isn't one")
     x, p = _col(arr), _arg(pos)
     v = value if isinstance(value, Column) else _lit(value)
-    n = f"CAST(cardinality({x.sql}) AS BIGINT)"
-    q = f"(CASE WHEN {p.sql} > 0 THEN CAST({p.sql} AS BIGINT) ELSE {n} + CAST({p.sql} AS BIGINT) + 2 END)"
-    base = f"(CASE WHEN {q} - 1 > {n} THEN array_resize({x.sql}, {q} - 1, NULL) ELSE {x.sql} END)"
-    inserted = (f"array_concat(array_slice({base}, 1, {q} - 1), make_array({v.sql}), "
-                f"array_slice({base}, {q}, CAST(cardinality({base}) AS BIGINT)))")
-    return Column(f"(CASE WHEN {x.sql} IS NULL OR {p.sql} IS NULL THEN NULL ELSE {inserted} END)",
-                  f"array_insert({x._name}, {p._name}, {v._name})")
+    return Column(f"spark_array_insert({x.sql}, {p.sql}, {v.sql})", f"array_insert({x._name}, {p._name}, {v._name})")
 
 
 def regexp_extract_all(str, regexp, idx=1):  # noqa: A002 (PySpark's names)
@@ -269,6 +262,43 @@ def pandas_udf(f=None, returnType=None, functionType=None):
         rt = returnType if f is None else f
         return lambda g: UserDefinedFunction(g, rt, pandas=True)
     return UserDefinedFunction(f, returnType, pandas=True)
+
+
+def sentences(string, language=None, country=None):
+    """Spark's: the text's sentences, each an array of its words (`spark_sentences`). The language and country (columns)
+    choose Spark's locale, whose rules are the same for the languages written with spaces."""
+    s = _col(string)
+    lang, land = (_lit("") if x is None else _col(x) for x in (language, country))
+    return Column(f"spark_sentences({s.sql}, {lang.sql}, {land.sql})", f"sentences({s._name}, {lang._name}, {land._name})")
+
+
+def raise_error(errMsg):
+    """PySpark's `raise_error`: the query fails with `errMsg` (a text, or a column's)."""
+    m = errMsg if isinstance(errMsg, Column) else _lit(errMsg)
+    return Column(f"spark_raise_error(CAST({m.sql} AS VARCHAR))", f"raise_error({m._name})")
+
+
+def assert_true(col, errMsg=None):
+    """PySpark's `assert_true`: NULL where `col` is true, and the query fails where it is false or NULL, with `errMsg`
+    (a text or a column), else Spark's `'<condition>' is not true!`."""
+    c = _col(col)
+    m = _lit(f"'{c._name}' is not true!") if errMsg is None else errMsg if isinstance(errMsg, Column) else _lit(errMsg)
+    return Column(f"spark_assert_true({c.sql}, CAST({m.sql} AS VARCHAR))", f"assert_true({c._name}, {m._name})")
+
+
+def call_udf(udfName, *cols):
+    """PySpark's `call_udf`: the function `spark.udf.register` made as `udfName` (the lake's function of that name), on
+    `cols`, named `udfName(col)`."""
+    return __getattr__(udfName)(*cols)
+
+
+def call_function(funcName, *cols):
+    """PySpark's `call_function`: the function named `funcName` on `cols`, one of PySpark's (as `F.<name>` is: `avg(id)`)
+    or one `spark.udf.register` made."""
+    own = globals().get(funcName)
+    if callable(own) and not funcName.startswith("_") and getattr(own, "__module__", None) == __name__:
+        return own(*cols)
+    return __getattr__(funcName)(*cols)
 
 
 def when(condition, value):
@@ -932,21 +962,13 @@ def percentile_approx(col, percentage, accuracy=10000):
 
 
 def months_between(date1, date2, roundOff=True):
-    """The months from date2 to date1, as PySpark's months_between: whole months where both fall on the same day of their
-    months or both on the last day of them; otherwise the whole months plus the days and seconds past, over a 31-day
-    month, rounded to 8 digits unless roundOff is False. Dates are read at midnight, text as an ISO timestamp."""
+    """Spark's (`spark_months_between`, which Spark SQL's `months_between` is too): the months from date2 to date1, whole
+    where both fall on the same day of their months or both on the last day of them; otherwise the whole months plus the
+    days and whole seconds past, over a 31-day month, rounded to 8 digits unless roundOff is False. Dates are read at
+    midnight, text as a timestamp."""
     a, b = _col(date1), _col(date2)
-    ta, tb = f"CAST({a.sql} AS TIMESTAMP)", f"CAST({b.sql} AS TIMESTAMP)"
-    whole = (f"CAST(((date_part('year', {ta}) - date_part('year', {tb})) * 12 + date_part('month', {ta}) - "
-             f"date_part('month', {tb})) AS DOUBLE)")
-    last = lambda t: f"(date_part('day', {t}) = date_part('day', last_day(CAST({t} AS DATE))))"
-    same = f"(date_part('day', {ta}) = date_part('day', {tb}) OR ({last(ta)} AND {last(tb)}))"
-    seconds = lambda t: f"(date_part('epoch', {t}) - date_part('epoch', date_trunc('day', {t})))"
-    rest = f"(((date_part('day', {ta}) - date_part('day', {tb})) * 86400.0 + {seconds(ta)} - {seconds(tb)}) / 2678400.0)"
-    value = f"(CASE WHEN {same} THEN {whole} ELSE {whole} + {rest} END)"
-    if roundOff:
-        value = f"round({value}, 8)"
-    return Column(value, f"months_between({a._name}, {b._name}, {'true' if roundOff else 'false'})")
+    flag = "true" if roundOff else "false"
+    return Column(f"spark_months_between({a.sql}, {b.sql}, {flag})", f"months_between({a._name}, {b._name}, {flag})")
 
 
 def _csv_options(options, name, keys):
@@ -2053,66 +2075,47 @@ def try_make_interval(years=None, months=None, weeks=None, days=None, hours=None
                   f"try_make_interval({', '.join([c._name for c in cs] + zeros)})")
 
 
-def _make_timestamp(name, years, months, days, hours, mins, secs, timezone, strict, zoned=True):
-    """A timestamp of date and time parts: a date (make_date) plus the time's interval. `strict` raises where the parts don't make
-    one (an error from make_date, or a time out of range); else NULL. A time is 00:00:00 to 23:59:60, where 60 is the next minute
-    (only exactly 60). The timestamp is UTC's: a session zone that isn't UTC is refused, and so is a time zone argument, unless it
-    is the literal 'UTC'."""
+def _make_timestamp(name, years, months, days, hours, mins, secs, timezone=None, zoned=True):
+    """Spark's (`spark_<name>`, which Spark SQL's `<name>` is too): a timestamp of date and time parts, seconds to the
+    microsecond, 60 being the next minute. It raises where the parts make none, and the `try_` forms give NULL. A time zone column reads the
+    parts as its local time; without one they are UTC's, and a session zone that isn't UTC is refused (pondra's timestamps
+    are UTC)."""
     cs = [_col(v) for v in (years, months, days, hours, mins, secs)]
-    labels = [c._name for c in cs]
     if zoned:  # (a timestamp without a zone is the same in every session zone: `_ntz`)
         _utc_session(name)
     if timezone is not None:
-        if not (isinstance(timezone, Column) and timezone.sql == "'UTC'"):
-            raise NotImplementedError(f"{name}(…, timezone): a time zone other than UTC isn't here (pondra's timestamps are UTC, and a "
-                                      "column's zone isn't known); leave it out, or make the timestamp in spark.sql")
-        labels.append(timezone._name)
-    y, mo, d, h, mi = (f"CAST({c.sql} AS INT)" for c in cs[:5])
-    if strict:
-        s = f"CAST({cs[5].sql} AS DECIMAL(8,6))"
-        nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
-        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
-        ts = f"CAST(make_date({y}, {mo}, {d}) AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s})"
-        # (the error is a cast of text that only the out-of-range branch makes, as the node raises at that row)
-        sql = (f"(CASE WHEN {nulls} THEN NULL WHEN {ok} THEN {ts} "
-               f"ELSE CAST(CASE WHEN {ok} THEN '2000-01-01' ELSE 'time out of range' END AS TIMESTAMP) END)")
-    else:
-        s = f"TRY_CAST({cs[5].sql} AS DECIMAL(8,6))"
-        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
-        day = (f"TRY_CAST(LPAD(CAST({y} AS VARCHAR), 4, '0') || '-' || LPAD(CAST({mo} AS VARCHAR), 2, '0') || '-' "
-               f"|| LPAD(CAST({d} AS VARCHAR), 2, '0') AS DATE)")
-        sql = f"(CASE WHEN {ok} THEN CAST({day} AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s}) ELSE NULL END)"
-    return Column(sql, f"{name}({', '.join(labels)})")
+        cs.append(_col(timezone))
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
 
 
 def make_timestamp(years, months, days, hours, mins, secs, timezone=None):
     """A timestamp of the parts (seconds to microseconds, a DECIMAL(8, 6)); raises where they make none."""
-    return _make_timestamp("make_timestamp", years, months, days, hours, mins, secs, timezone, strict=True)
+    return _make_timestamp("make_timestamp", years, months, days, hours, mins, secs, timezone)
 
 
 def try_make_timestamp(years, months, days, hours, mins, secs, timezone=None):
     """As make_timestamp, NULL where the parts don't make a timestamp (a month 13, a second 60.5)."""
-    return _make_timestamp("try_make_timestamp", years, months, days, hours, mins, secs, timezone, strict=False)
+    return _make_timestamp("try_make_timestamp", years, months, days, hours, mins, secs, timezone)
 
 
 def make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
     """As make_timestamp: pondra's timestamps are UTC, so the session zone must be UTC too."""
-    return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=True)
+    return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
 def try_make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
     """As try_make_timestamp, with the session zone UTC as make_timestamp_ltz."""
-    return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=False)
+    return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
 def make_timestamp_ntz(years, months, days, hours, mins, secs):
     """As make_timestamp, a timestamp without a zone: the same in any session zone."""
-    return _make_timestamp("make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=True, zoned=False)
+    return _make_timestamp("make_timestamp_ntz", years, months, days, hours, mins, secs, zoned=False)
 
 
 def try_make_timestamp_ntz(years, months, days, hours, mins, secs):
     """As try_make_timestamp, a timestamp without a zone: the same in any session zone."""
-    return _make_timestamp("try_make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=False, zoned=False)
+    return _make_timestamp("try_make_timestamp_ntz", years, months, days, hours, mins, secs, zoned=False)
 
 
 def current_timezone():

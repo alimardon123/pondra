@@ -25,11 +25,13 @@ use crate::clock::Instant;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-/// Small flushes ride inside the commit; big ones (high volume) are objects. With replicated
-/// acks up to 1 MB rides inside: an object write first would cost the latency they save.
-fn inline_bytes() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| crate::env::value::<usize>("PONDRA_INLINE_KB") << 10)
+/// Small flushes ride inside the commit; big ones (high volume) are objects. While acks count followers' copies
+/// (`Kept::copies`) up to 1 MB rides inside: an object write first would cost the latency they save. `PONDRA_INLINE_KB`
+/// given is the line whatever the acks.
+fn inline_bytes(lake: &Lake) -> usize {
+    static GIVEN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let given = *GIVEN.get_or_init(|| crate::env::parse::<usize>("PONDRA_INLINE_KB").map(|kb| kb << 10));
+    given.unwrap_or(if lake.log.copies() > 1 { 1 << 20 } else { 64 << 10 })
 }
 const FLUSHES_IN_FLIGHT: usize = 4; // per node: object-store latency overlaps instead of adding up
 const COMMITS_IN_FLIGHT: usize = 4; // leader: catalog writes not yet committed
@@ -106,7 +108,27 @@ pub struct Src {
     pub producer: String,
     pub seq: u64,
     pub prev: Option<u64>,
+    /// A door's producer, named by its client (`/append`, Flight's DoPut): its mark is the table's (`mark_name`). A node
+    /// from before sends none, and its producers' marks are the lake's, as they were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub door: bool,
 }
+
+/// The name a producer's mark is kept under (`p/{name}`), on the leader, with the table its batch goes to as the leader has
+/// it. A door's producer (`Src::door`) has one per table it writes, as that table was made (`TableMeta::marks`): its
+/// sequence starts over in another table, and in a table dropped and made again under the name, where its batches were
+/// taken for retries of the old table's and lost (12-01 GCP benchmark). A table made before keeps its producers' marks
+/// the lake's, by their name alone, so a batch sent again across an upgrade is still the duplicate it was. Every other
+/// producer's name is its own already (`job:…`, `emit:…`, `kafka:{id}:{table}`, …).
+pub fn mark_name<'a>(src: &'a Src, meta: &TableMeta) -> std::borrow::Cow<'a, str> {
+    match (src.door, &meta.marks) {
+        (true, Some(marks)) => format!("@{marks}/{}", src.producer).into(),
+        _ => src.producer.as_str().into(),
+    }
+}
+
+/// A new table's own name for its producers' marks (`TableMeta::marks`, `mark_name`).
+pub fn new_marks() -> String { uuid::Uuid::new_v4().simple().to_string() }
 
 /// A byte range of a flush holding one table's rows: a producer's batch, or a view's output.
 #[derive(Serialize, Deserialize, Clone)]
@@ -607,7 +629,7 @@ pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<Strin
         add(&table, &batch, None, None)?;
     }
     let mut f = Flush { parts, ..Default::default() };
-    if data.len() > inline_bytes() {
+    if data.len() > inline_bytes(lake) {
         f.path = format!("log/{}-{:015}.seg", uuid::Uuid::new_v4().simple(), now_ms()); // (a random first part: every node's flushes spread over the key range, C5; the catalog holds each path)
         lake.put(&f.path, data).await?;
         maybe_crash("after_seg_put", &lake.node);
@@ -816,6 +838,29 @@ pub struct Kept {
     /// leader's door is closing, and it steps down a moment later). Its follow loop (`cluster.rs`) asks it again at once, then
     /// every tenth of a second (`To::outcome`, `send`).
     pub(crate) untaken: Arc<tokio::sync::Notify>,
+    /// The copies of a write its ack waits for now, the leader's among them (1: the bucket's alone; 0: none said yet, the
+    /// mode's own, `Ack`): its leader's commits say it (`acked_on`), a follower's beats (`Ack::copies_with` the lake's live
+    /// nodes, `Cluster::follow`). What its flushes pack for (`inline_bytes`), and what `SHOW ack` and `/stats` say.
+    copies: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Kept {
+    /// The copies of a write its ack waits for now (1: the bucket's alone).
+    pub fn copies(&self) -> usize {
+        match self.copies.load(Ordering::Relaxed) {
+            0 => crate::replica::Ack::given().copies_with(1),
+            n => n,
+        }
+    }
+
+    /// Leader: its commits now wait for `n` copies (the leader's own among them).
+    pub(crate) fn acked_on(&self, n: usize) { self.copies.store(n, Ordering::Relaxed); }
+}
+
+/// Follower: what its beats tell it of the lake's live nodes sets the copies its leader's acks wait for (`Cluster::follow`).
+pub fn heard(kept: &Kept) -> Box<dyn Fn(usize) + Send + Sync> {
+    let copies = kept.copies.clone();
+    Box::new(move |nodes| copies.store(crate::replica::Ack::given().copies_with(nodes), Ordering::Relaxed))
 }
 
 pub fn forget_producers(lake: &Lake, names: impl IntoIterator<Item = String>) { lake.log.forgotten.lock().unwrap().extend(names); }
@@ -1126,12 +1171,16 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // may not know of an ALTER TABLE … ADD CONSTRAINT a moment ago), and an INSERT without a column list's
         // only by the columns' order the table has (a node may not have seen a move: `Part::placed`).
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
+        let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
         for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| written(p)) {
             match lake.cat.meta(&table_key(&p.table)).await? {
                 None => acks[i].gone = true,
                 Some(m) if !f.checked && crate::constraints::checked(&m) => acks[i].refused = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
-                Some(_) => continue,
+                Some(m) => {
+                    metas.insert(i, m);
+                    continue;
+                }
             }
             bad.push(i);
         }
@@ -1139,13 +1188,18 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // (A part without a producer name is at-least-once: nothing to check.)
         let refused = bad.clone();
         for (i, src) in f.parts.iter().enumerate().filter(|(i, _)| !refused.contains(i)).filter_map(|(i, p)| Some((i, p.src.as_ref().filter(|s| !s.producer.is_empty())?))) {
-            let last = producers.seq_of(lake, &src.producer, &[&mine, &seqs]).await?;
+            let meta = match (src.door, metas.get(&i)) {
+                (true, None) => lake.cat.meta(&table_key(&f.parts[i].table)).await?, // (a batch of no rows: its seq alone)
+                (_, m) => m.cloned(),
+            };
+            let name = meta.map_or(std::borrow::Cow::Borrowed(src.producer.as_str()), |m| mark_name(src, &m));
+            let last = producers.seq_of(lake, &name, &[&mine, &seqs]).await?;
             if src.seq <= last {
                 acks[i].duplicate = true;
             } else if src.prev.is_some_and(|p| p != last) {
                 acks[i].conflict = true;
             } else {
-                mine.insert(src.producer.clone(), src.seq);
+                mine.insert(name.into_owned(), src.seq);
                 continue;
             }
             bad.push(i);
@@ -1669,9 +1723,12 @@ mod tests {
         }
 
         /// One commit at `now`: each of `marks` is a producer's batch with no rows, at its seq.
-        async fn send(&mut self, now: u64, marks: &[(&str, u64)]) -> Outcome {
+        async fn send(&mut self, now: u64, marks: &[(&str, u64)]) -> Outcome { self.send_as(now, marks, false).await }
+
+        /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
+        async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None }), placed: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door }), placed: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -1687,6 +1744,36 @@ mod tests {
             }
             self.lake.node.metrics.catalog_writes.load(std::sync::atomic::Ordering::Relaxed) - before
         }
+    }
+
+    /// A door's producer's sequence is the table's, as it was made (`mark_name`): another table, or one dropped and made
+    /// again under the name, starts it over, where its batches were taken for the old table's retries and lost (12-01 GCP
+    /// benchmark). A table made before keeps the lake's marks, by name alone (a batch sent again across an upgrade is the
+    /// duplicate it was), and the node's own producers keep their names whatever the table.
+    #[tokio::test]
+    async fn a_doors_producer_starts_over_in_a_table_made_again() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let made = |marks: Option<&str>| {
+            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+            m.marks = marks.map(String::from);
+            (table_key("t"), json(&m))
+        };
+        lake.cat.commit(vec![made(Some("one"))], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(!duplicate(&s.send_as(1, &[("bench", 1), ("bench", 2)], true).await));
+        assert!(duplicate(&s.send_as(2, &[("bench", 2)], true).await), "a retry");
+        assert_eq!((mark(&lake, "@one/bench").await, mark(&lake, "bench").await), (Some(2), None));
+        lake.cat.commit(vec![made(Some("two"))], &[]).await?; // (dropped and made again)
+        assert!(!duplicate(&s.send_as(3, &[("bench", 1)], true).await), "the new table's first batch");
+        assert!(duplicate(&s.send_as(4, &[("bench", 1)], true).await));
+        assert_eq!(mark(&lake, "@two/bench").await, Some(1));
+        lake.cat.commit(vec![made(None)], &[]).await?; // (a table made before 12-01)
+        assert!(!duplicate(&s.send_as(5, &[("bench", 1)], true).await));
+        assert!(duplicate(&s.send_as(6, &[("bench", 1)], true).await));
+        assert_eq!(mark(&lake, "bench").await, Some(1), "the lake's, by its name");
+        lake.cat.commit(vec![made(Some("three"))], &[]).await?;
+        assert!(duplicate(&s.send(7, &[("bench", 1)]).await), "the node's own producer: its name, whatever the table");
+        done(lake, dir).await
     }
 
     /// `kept_ms` by kind and by job: the named window for a job a client named (its name not starting `auto-`), the retry
@@ -1721,6 +1808,7 @@ mod tests {
             ("fill:view", 0),
             ("feed:view:0", 0),
             ("py-abc", 0),
+            ("@0123456789abcdef0123456789abcdef/py-abc", 0), // (a door's producer's, in a table: `mark_name`)
         ] {
             assert_eq!(kept_ms(producer, 0), kept, "{producer}");
         }
