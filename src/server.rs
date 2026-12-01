@@ -2,7 +2,7 @@
 //! writes (tables, views, tasks, bulk inserts, tiering) go to the leader (followers forward them).
 use crate::app::App;
 use crate::log::{decode_flush, Ack, Src};
-use crate::query::{latest_sql, raw, tail};
+use crate::query::{latest_sql, raw};
 use crate::store::*;
 use crate::tasks::Task;
 use axum::body::{Body, Bytes};
@@ -19,7 +19,6 @@ use serde::Deserialize;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use crate::statement::Rendered;
 
 pub fn router(app: App) -> Router {
     let leader_only = Router::new()
@@ -856,7 +855,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
     if !p.producer.is_empty() && p.seq == 0 {
         return Err(E(anyhow::anyhow!(crate::log::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
-    let writer = crate::writer::Writer::open(app, None, name, crate::rules::How::Load, false).await?; // (the caller's rights first: `writer::may`)
+    let writer = crate::writer::Writer::open(app, None, name, crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await?; // (the caller's rights first: `writer::may`)
     let (meta, rules) = (writer.meta(), writer.rules());
     let schema = rules.schema.clone(); // (rows come under SQL's names; the log keeps stored ones: ADR-022)
     let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
@@ -1160,8 +1159,8 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     let sessions = crate::temp::sessions(&app.lake); // (the node's: whether the session holds anything here, `held_session`)
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let mut r = match said.reply {
-        Ok(crate::statement::Reply::Rendered(r)) => respond(r, format.as_deref(), &node),
-        Ok(crate::statement::Reply::Done(v)) => Json(v).into_response(),
+        Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
+        Ok(r) => respond(r, format.as_deref(), &node),
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, said.session.as_deref(), sessions.as_deref());
@@ -1216,11 +1215,13 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
 
 /// An answer as the HTTP door sends it, in `format`'s content type: its bytes, or its pieces (`pieces`), or no body for
 /// `Sent` (its answer went to the door in pieces as its plan made them, `query::collect_or_send`, and the door has it).
-fn respond(r: Rendered, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+    use crate::answer::Settled;
     let body = match r {
-        Rendered::Whole(bytes) => Body::from(bytes),
-        Rendered::Pieces(h) => pieces(h, node),
-        Rendered::Sent => return StatusCode::NO_CONTENT.into_response(),
+        Settled::Whole(bytes) => Body::from(bytes),
+        Settled::Pieces(h) => pieces(h, node),
+        Settled::Said(v) => return Json(v).into_response(),
+        Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
     };
     ([("content-type", crate::answer::content_type(format))], body).into_response()
 }
@@ -1293,36 +1294,24 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
     let revoked = crate::rights::follow_until(app.clone(), who.map(|w| w.0), operator, header, move |p| {
         crate::rights::may(p, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table)).is_ok()
     });
-    let hwm = app.lake.hwm.subscribe();
     let after = p.after.unwrap_or_else(|| app.lake.visible());
-    let (marks, changes) = (p.marks, p.changes);
+    let kind = if p.changes { crate::follow::Kind::Changes } else { crate::follow::Kind::Rows };
+    let marks = p.marks;
     let node = app.lake.node.clone(); // (its door closing ends the watch: `Drain::endless`)
-    let rows = futures::stream::unfold((app, hwm, after, name), move |(app, mut hwm, after, name)| async move {
-        loop {
-            hwm.borrow_and_update();
-            let now = app.lake.visible();
-            if now > after {
-                let mark = |mut b: Vec<u8>| {
-                    if marks && !b.is_empty() {
-                        b.extend(format!("{{\"_after\":{now}}}\n").into_bytes());
-                    }
-                    b
-                };
-                let rows = match changes {
-                    true => crate::change::feed(&app.lake, &name, after, Some(now)).await,
-                    false => tail(&app.lake, &name, after, Some(now), false).await,
-                };
-                let rows = match rows {
-                    Ok(b) => sql_ordered(&app.lake, &name, b).await, // (a table that moved a column: SQL's order)
-                    e => e,
-                };
-                let chunk = rows.and_then(|b| ndjson(&b)).map(mark);
-                return Some((chunk.map_err(|e| std::io::Error::other(e.to_string())), (app, hwm, now, name)));
+    let lake = app.lake.clone();
+    let rows = crate::follow::rows(app.lake.clone(), name.clone(), after, kind).then(move |step| {
+        let (lake, name) = (lake.clone(), name.clone());
+        async move {
+            let (rows, now) = step?;
+            let mut b = ndjson(&sql_ordered(&lake, &name, rows).await?)?; // (a table that moved a column: SQL's order)
+            if marks && !b.is_empty() {
+                b.extend(format!("{{\"_after\":{now}}}\n").into_bytes());
             }
-            hwm.changed().await.ok()?;
+            Ok::<_, anyhow::Error>(b)
         }
     });
-    Body::from_stream(node.drain.endless(rows.filter(|c| std::future::ready(!matches!(c, Ok(b) if b.is_empty()))).take_until(revoked))).into_response() // (never ends by itself: `Drain::endless`)
+    let rows = futures::TryStreamExt::map_err(rows, |e| std::io::Error::other(e.to_string())).filter(|c| std::future::ready(!matches!(c, Ok(b) if b.is_empty())));
+    Body::from_stream(node.drain.endless(rows.take_until(revoked))).into_response() // (never ends by itself: `Drain::endless`)
 }
 
 /// A table's rows (`tail`'s, the change feed's) with its columns in SQL's order (`TableMeta::sql_order`), the system

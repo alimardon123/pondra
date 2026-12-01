@@ -30,6 +30,16 @@ read -r first ip < "$hosts"
 . "$env"  # (LAKE, BUCKET: put into the scripts below, so the machines need no copy of it)
 : "${LAKE:?$env sets no LAKE}" "${BUCKET:?$env sets no BUCKET (gs://…: gcp.sh up writes both)}"
 data=$BUCKET/tpch-sf$sf
+# (the nodes listen on the network and answer only env.sh's PONDRA_ADMIN_TOKEN: /stats lists no members without it)
+# A `pondra sql` there is a node of its own that asks its leader what the catalog holds: refused, it waited, and every
+# statement failed "still catching up" (57P03; the benchmark thread, 11-30).
+auth_py= auth_curl= auth_env=
+if [ -n "${PONDRA_ADMIN_TOKEN:-}" ]; then
+  # (the token goes to the machines in env.sh, which cluster.sh copied to /tmp: each script sources it there, so the
+  # token is on no ssh command line, where ps would show it. The $ is escaped: the machine expands it, not us)
+  auth_py="'Authorization': 'Bearer ' + __import__('os').environ['PONDRA_ADMIN_TOKEN']"; auth_curl="-H \"Authorization: Bearer \$PONDRA_ADMIN_TOKEN\""
+  auth_env=". /tmp/$(basename "$env")"
+fi
 
 # What machine $1 (counting from 1) runs. Each is sent as one command: ssh -n, nothing on stdin.
 gen_script() {
@@ -56,6 +66,7 @@ EOF
 load_script() {
   cat <<EOF
 set -euo pipefail
+$auth_env
 for t in region nation supplier customer part partsupp orders lineitem; do
   [ -d /mnt/ssd/tpch/\$t ] || continue
   /tmp/pondra sql --lake '$LAKE' "INSERT INTO \$t SELECT * FROM read_parquet('/mnt/ssd/tpch/\$t/*.parquet')"
@@ -66,6 +77,7 @@ EOF
 create_script() {  # on machine 1, which has a part of every table: the tables, empty
   cat <<EOF
 set -euo pipefail
+$auth_env
 for t in region nation supplier customer part partsupp orders lineitem; do
   /tmp/pondra sql --lake '$LAKE' "CREATE TABLE IF NOT EXISTS \$t AS SELECT * FROM read_parquet('/mnt/ssd/tpch/\$t/*.parquet') LIMIT 0"
 done
@@ -74,8 +86,9 @@ EOF
 
 wait_script() {  # on machine 1: until all N nodes are in the cluster
   cat <<EOF
+$auth_env
 for _ in \$(seq 1 120); do
-  if python3 -c "import json, urllib.request as u; s = json.load(u.urlopen('http://$ip:8080/stats', timeout=3)); raise SystemExit(len(s['nodes']) < $n)" 2>/dev/null; then exit 0; fi
+  if python3 -c "import json, urllib.request as u; s = json.load(u.urlopen(u.Request('http://$ip:8080/stats', headers={$auth_py}), timeout=3)); raise SystemExit(len(s.get('nodes', [])) < $n)" 2>/dev/null; then exit 0; fi
   sleep 5
 done
 echo "not all $n nodes joined" >&2; exit 1
@@ -84,8 +97,9 @@ EOF
 
 count_script() {
   cat <<EOF
+$auth_env
 for t in region nation supplier customer part partsupp orders lineitem; do
-  echo "\$t \$(curl -s -X POST --data "SELECT count(*) AS n FROM \$t" http://$ip:8080/sql | sed 's/[^0-9]*\([0-9]*\).*/\1/')"
+  echo "\$t \$(curl -s $auth_curl -X POST --data "SELECT count(*) AS n FROM \$t" http://$ip:8080/sql | sed 's/[^0-9]*\([0-9]*\).*/\1/')"
 done
 EOF
 }

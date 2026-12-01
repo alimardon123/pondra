@@ -11,9 +11,9 @@
 #
 # `up` writes, in this folder: hosts.txt (`user@external_ip private_ip` per node, what cluster.sh
 # reads), hosts.internal.txt (the same over private addresses, for the client VM), client.txt
-# (the client in the same form) and env.sh (`LAKE=gs://<project>-<name>/lake`). No secret is
-# written anywhere: the VMs have the storage scope, and a node opens `gs://` with the VM's own
-# account. `--dry-run` prints every command instead of running it.
+# (the client in the same form) and env.sh (`LAKE=gs://<project>-<name>/lake`, and a random
+# PONDRA_ADMIN_TOKEN that the nodes answer). No cloud key is written anywhere: the VMs have the
+# storage scope, and a node opens `gs://` with the VM's own account. `--dry-run` prints every command instead of running it.
 #
 # `--iap` is for a shell that can't reach port 22 (a cloud session's only way out is HTTPS): ssh goes
 # through Google's IAP tunnel, the firewall lets in only the tunnel's addresses, the host lists name
@@ -130,7 +130,9 @@ EOF
   # A VM that nobody deletes costs money: it deletes itself after --max-hours (0: never).
   life=; [ "$max_hours" != 0 ] && life="--max-run-duration=${max_hours}h --instance-termination-action=DELETE"
   # shellcheck disable=SC2086  # ($ssd and $life are flags, or nothing)
-  common="--zone $zone --image-family debian-12 --image-project debian-cloud
+  # Ubuntu 24.04 (glibc 2.39): runs a pull request's CI build (built on ubuntu-24.04) as well as a release's
+  # (glibc 2.17); Debian 12's glibc 2.36 runs only the second.
+  common="--zone $zone --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud
     --boot-disk-type pd-balanced --scopes storage-rw --tags $name --labels pondra-bench=$name $life
     ${vm_account:+--service-account $vm_account}
     --metadata enable-oslogin=FALSE --metadata-from-file startup-script=$tmp/startup.sh,ssh-keys=$tmp/ssh-keys"
@@ -143,7 +145,7 @@ EOF
   if [ $dry = 1 ]; then
     [ $iap = 1 ] && say "ssh_config: Host $name-*, ProxyCommand gcloud compute start-iap-tunnel %h 22 --listen-on-stdin"
     say "then: wait until each VM answers ssh, and write hosts.txt ($n lines), hosts.internal.txt, client.txt, env.sh"
-    say "env.sh: LAKE=gs://$bucket/lake  BUCKET=gs://$bucket"
+    say "env.sh: LAKE=gs://$bucket/lake  BUCKET=gs://$bucket  PONDRA_ADMIN_TOKEN=<random>"
     return
   fi
   vms=$(gcloud compute instances list --project "$project" --filter "labels.pondra-bench=$name" \
@@ -164,7 +166,10 @@ EOF
   done
   read -r ext int <<< "$(echo "$vms" | awk -v v="$name-client" '$1 == v { print $2, $3 }')"
   echo "$user@$(at "$name-client" "$ext") $int" > client.txt
-  printf 'LAKE=gs://%s/lake\nBUCKET=gs://%s\n' "$bucket" "$bucket" > env.sh
+  # (the nodes listen on the network, so they answer only a token, the same on every node: cluster.sh sources
+  # env.sh on each, and the kit's scripts send it; a new one each `up`)
+  (umask 077; printf 'LAKE=gs://%s/lake\nBUCKET=gs://%s\nexport PONDRA_ADMIN_TOKEN=%s\n' "$bucket" "$bucket" "$(openssl rand -hex 24)" > env.sh)
+  chmod 600 env.sh  # (0600: it holds the nodes' token; an env.sh from an older run keeps its 0644 otherwise)
   # The first ssh to each VM also puts its key in known_hosts (cluster.sh's ssh can't ask). Through
   # IAP the timeout covers gcloud's start and the tunnel's too.
   if [ $iap = 1 ]; then wait_s=30; else wait_s=5; fi
@@ -191,7 +196,7 @@ sync() {  # what the client VM needs to run scale.py: it runs inside the VPC, th
   run scp $(cfg) -rq "$here" "$login:pondra/tools/"
   run scp $(cfg) -rq "$root/tools/bench/tpch-queries" "$login:pondra/tools/bench/"
   run scp $(cfg) -q "$bin" "$login:pondra/target/dist/pondra"
-  run scp $(cfg) -q hosts.txt hosts.internal.txt env.sh "$login:pondra/"
+  run scp $(cfg) -pq hosts.txt hosts.internal.txt env.sh "$login:pondra/"  # (-p: env.sh stays 0600 there)
   # (the client's ssh to the nodes over private addresses: its key, and their host keys asked for once)
   run ssh $(cfg) "$login" 'chmod 600 ~/.ssh/id_ed25519; ssh-keyscan -H $(cut -d" " -f2 pondra/hosts.txt) >> ~/.ssh/known_hosts 2>/dev/null'
   }

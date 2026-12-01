@@ -342,6 +342,12 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         ("Function", "What it says"),
         lambda r: (code_span(r["name"]), f"{code_span(r['refused'])} (`{r['code']}`)"),
     ),
+    "about:options": (
+        os.path.join(DOCS, "guides", "measures.mdx"),
+        "SELECT option, holds, about, on, later FROM pondra.about_options ORDER BY later IS NOT NULL, option",
+        ("Option", "Value", "Said of", "What it says"),
+        lambda r: (code_span(r["option"]), r["holds"], r["on"], prose(r["about"] if r.get("later") is None else f"{r['about']}; refused by name until it {r['later']}")),
+    ),
     "metrics": (
         os.path.join(DOCS, "guides", "observability.mdx"),
         "SELECT name, kind, help FROM pondra.metrics GROUP BY name, kind, help ORDER BY name",

@@ -69,8 +69,10 @@ impl Principal {
 
     /// Must a session that holds it make it again before its next statement? Who may do what changed since it was made
     /// (a REVOKE, a DROP USER, a new password, a token revoked: `Catalog::rights_version`), or its credential ended.
+    /// Never an operator's (a token of the node's own, or the program that started it): the catalog's rights don't move
+    /// its, so it has nothing to sign in again to (Kafka's fetch answered it nothing, on and on, once they moved).
     pub fn stale(&self, lake: &crate::store::Lake) -> bool {
-        self.epoch != lake.cat.rights_version() || self.until.is_some_and(|u| u <= crate::log::now_ms())
+        !self.operator && (self.epoch != lake.cat.rights_version() || self.until.is_some_and(|u| u <= crate::log::now_ms()))
     }
 
     /// Who this is now, for a session or stream that outlives a change of who may do what: every door asks it before its
@@ -80,7 +82,7 @@ impl Principal {
     /// read before it was asked, so a change meanwhile is seen next time; or why it signs in no more, kept in the audit
     /// log (a user's: nothing signed in, nothing kept), and worded to it by `signed_out`.
     pub async fn again<F: std::future::Future<Output = std::result::Result<Principal, String>>>(&self, app: &crate::app::App, sign_in: impl FnOnce() -> F) -> Option<std::result::Result<Principal, String>> {
-        if self.operator || !self.stale(&app.lake) {
+        if !self.stale(&app.lake) {
             return None;
         }
         let epoch = app.lake.cat.rights_version(); // (before it is asked, as at sign-in)

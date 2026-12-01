@@ -283,15 +283,18 @@ impl App {
         // first byte. Only a door's answer (`answering`): never a query inside another one, nor one a write or a script reads)
         let cap = scope.max_rows().filter(|_| top && ANSWERING.try_with(|_| ()).is_ok());
         let run = async {
-            let over = if spread == Some("0") || self.here_only_for(query, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
+            // (a plain EXPLAIN ANALYZE spreads as its query would, and answers what each member's steps ran: step 11.2)
+            let analyzed = crate::explain::analyzed(query);
+            let spread_sql = analyzed.as_deref().unwrap_or(query);
+            let over = if spread == Some("0") || self.here_only_for(spread_sql, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
             // (boxed, and only with nodes to spread over: its future is 300 KB, which every query on one node carried)
             let spread_out = match over.live > 1 {
-                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), query, spread == Some("1"), scope)).await,
+                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, spread == Some("1"), analyzed.is_some(), scope)).await,
                 false => Ok(None),
             };
             match spread_out {
                 Ok(Some(batches)) => {
-                    crate::guard::ran_spread(&self.lake, query, start.elapsed());
+                    crate::guard::ran_spread(&self.lake, spread_sql, start.elapsed()); // (an EXPLAIN ANALYZE's time is its query's: it ran its spread plan)
                     crate::history::spread(over.nodes.len());
                     return Ok((batches, true));
                 }
@@ -597,7 +600,7 @@ impl App {
     async fn keep_views(&self) -> anyhow::Result<()> {
         match &self.seq {
             Some(seq) => {
-                crate::views::fill_all(&self.lake, seq, self.log()?, &self.lock).await?; // (the leader: views filled from the rows already there)
+                crate::views::fill_all(self).await?; // (the leader: views filled from the rows already there)
                 crate::views::join_all(&self.lake, self.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await?; // (and stream joins)
                 crate::rerun::run_all(&self.lake, seq, &self.lock).await // (and views kept by key: each in a task of its own)
             }

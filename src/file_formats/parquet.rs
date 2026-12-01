@@ -63,12 +63,13 @@ impl TableFileFormat for Parquet {
 /// A file's blocks are its row groups, its index its footer: a row group's min and max say whether it may hold a key.
 impl Blocks for Parquet {
     fn index<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<Arc<dyn BlockIndex>>> {
-        async move { Ok(Arc::new(Footer(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?)) as Arc<dyn BlockIndex>) }.boxed()
+        async move { Ok(Arc::new(Footer(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?, Default::default())) as Arc<dyn BlockIndex>) }.boxed()
     }
 }
 
-/// A file's footer, as a lookup keeps it.
-struct Footer(ArrowReaderMetadata);
+/// A file's footer, as a lookup keeps it; and with its page index, read the first time a row is read by its place
+/// (`read_row`), so a lookup that keeps its blocks whole never holds one.
+struct Footer(ArrowReaderMetadata, tokio::sync::OnceCell<ArrowReaderMetadata>);
 
 impl BlockIndex for Footer {
     fn holding(&self, column: &str, key: &ScalarValue) -> Result<Vec<usize>> {
@@ -77,15 +78,44 @@ impl BlockIndex for Footer {
         Ok((0..meta.num_row_groups()).filter(|g| may_hold(meta.row_group(*g).column(col).statistics(), key)).collect())
     }
 
-    fn read<'a>(&'a self, file: &'a Stored, b: usize) -> BoxFuture<'a, Result<RecordBatch>> {
+    fn read<'a>(&'a self, file: &'a Stored, b: usize) -> BoxFuture<'a, Result<RecordBatch>> { rows_of(&self.0, file, b, ProjectionMask::all(), None).boxed() }
+
+    fn decoded(&self, b: usize) -> Option<u64> { u64::try_from(self.0.metadata().row_group(b).total_byte_size()).ok() }
+
+    fn read_columns<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str]) -> BoxFuture<'a, Result<RecordBatch>> {
         async move {
-            let rows = self.0.metadata().row_group(b).num_rows() as usize;
-            let stream = ParquetRecordBatchStreamBuilder::new_with_metadata(Reader::of(file), self.0.clone()).with_row_groups(vec![b]).with_batch_size(rows.max(1)).build()?;
-            let batches: Vec<RecordBatch> = stream.try_collect().await?;
-            Ok(datafusion::arrow::compute::concat_batches(self.0.schema(), &batches)?)
+            let fields = self.0.schema().fields();
+            let at = columns.iter().map(|c| fields.iter().position(|f| f.name() == c).with_context(|| format!("{}: no column {c}", file.path))).collect::<Result<Vec<_>>>()?;
+            rows_of(&self.0, file, b, ProjectionMask::roots(self.0.metadata().file_metadata().schema_descr(), at), None).await
         }
         .boxed()
     }
+
+    fn read_row<'a>(&'a self, file: &'a Stored, b: usize, row: usize) -> BoxFuture<'a, Result<RecordBatch>> {
+        async move {
+            let paged = self.1.get_or_try_init(|| async {
+                let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional); // (where its pages are)
+                ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await
+            });
+            let only = RowSelection::from(vec![RowSelector::skip(row), RowSelector::select(1)]);
+            rows_of(paged.await?, file, b, ProjectionMask::all(), Some(only)).await
+        }
+        .boxed()
+    }
+}
+
+/// Row group `b`'s columns `mask` of a file whose footer is `meta`, its rows `only` (all: None), in one batch. With the
+/// file's page index in `meta`, a row selection reads only the pages that hold its rows.
+async fn rows_of(meta: &ArrowReaderMetadata, file: &Stored, b: usize, mask: ProjectionMask, only: Option<RowSelection>) -> Result<RecordBatch> {
+    let rows = meta.metadata().row_group(b).num_rows() as usize;
+    let mut read = ParquetRecordBatchStreamBuilder::new_with_metadata(Reader::of(file), meta.clone()).with_row_groups(vec![b]).with_projection(mask).with_batch_size(rows.max(1));
+    if let Some(only) = only {
+        read = read.with_row_selection(only);
+    }
+    let read = read.build()?;
+    let schema = read.schema().clone();
+    let batches: Vec<RecordBatch> = read.try_collect().await?;
+    Ok(datafusion::arrow::compute::concat_batches(&schema, &batches)?)
 }
 
 /// Whether a row group's min/max can contain `key` (unknown types and missing statistics: yes).
@@ -113,9 +143,16 @@ impl AsyncFileReader for Reader {
         async move { self.0.get_range(&self.1, range).await.map_err(|e| datafusion::parquet::errors::ParquetError::External(Box::new(e))) }.boxed()
     }
 
-    fn get_metadata<'a>(&'a mut self, _: Option<&'a ArrowReaderOptions>) -> BoxFuture<'a, datafusion::parquet::errors::Result<Arc<ParquetMetaData>>> {
+    /// The footer as `options` ask for it, with the page index they name, as Parquet's own readers read it: without it a
+    /// row read by its place (`read_row`) reads its row group's every column whole.
+    fn get_metadata<'a>(&'a mut self, options: Option<&'a ArrowReaderOptions>) -> BoxFuture<'a, datafusion::parquet::errors::Result<Arc<ParquetMetaData>>> {
         let size = self.2;
-        async move { Ok(Arc::new(datafusion::parquet::file::metadata::ParquetMetaDataReader::new().load_and_finish(self, size).await?)) }.boxed()
+        let read = datafusion::parquet::file::metadata::ParquetMetaDataReader::new();
+        let read = match options {
+            Some(o) => read.with_metadata_options(Some(o.metadata_options().clone())).with_column_index_policy(o.column_index_policy()).with_offset_index_policy(o.offset_index_policy()),
+            None => read,
+        };
+        async move { Ok(Arc::new(read.load_and_finish(self, size).await?)) }.boxed()
     }
 }
 
@@ -232,6 +269,14 @@ struct Writer(ArrowWriter<Vec<u8>>);
 impl TableWriter for Writer {
     fn write(&mut self, b: &RecordBatch) -> Result<()> { Ok(self.0.write(b)?) }
     fn bytes(&self) -> usize { self.0.bytes_written() + self.0.in_progress_size() }
+    // (the writer only appends, and counts what it wrote itself: what reached its sink is final; what its own buffer
+    // still holds reaches the emptied sink after it)
+    fn written(&mut self, at_least: usize) -> Vec<u8> {
+        match self.0.inner().len() >= at_least.max(1) {
+            true => std::mem::take(self.0.inner_mut()),
+            false => vec![],
+        }
+    }
     fn finish(mut self: Box<Self>) -> Result<Finished> {
         let footer = self.0.finish()?; // (its statistics: the file's min and max, without a second pass)
         Ok(Finished { bytes: std::mem::take(self.0.inner_mut()), stats: Box::new(footer) })
@@ -247,9 +292,16 @@ impl FileStats for ParquetMetaData {
 /// A row group at most, as the writer counts it (`writer`).
 pub(crate) const ROW_GROUP_BYTES: usize = 64 << 20;
 
+/// A keyed table's data and dictionary pages at most, as the writer counts them (encoded, before the codec). A lookup
+/// reads its row's page of each column and that column's dictionary page (`BlockIndex::read_row`): at Parquet's 1 MB
+/// each, P1's 26-column spans decoded about 5 MB for one row, 17.5 ms P50; at 64 KB, 8.3 ms, with the bench's scans,
+/// the write cost and the files' size within 1% (16 KB: 7.1 ms, files 4.5% bigger).
+const KEYED_PAGE: usize = 64 << 10;
+
 /// Parquet writer. Keyed tables are written for lookups as well as scans — sorted by key (see
-/// `latest_sql`), with a bloom filter per key column, and in small row groups and pages, so reading
-/// one key touches one page instead of a million rows.
+/// `latest_sql`), with a bloom filter per key column, and in small row groups and pages (`KEYED_PAGE`), so reading
+/// one key touches one page instead of a million rows. A key of one column has no dictionary: its values are unique in
+/// a file, so the dictionary would be the column again, read whole by every lookup of the file.
 ///
 /// Every table's row groups hold at most `ROW_GROUP_BYTES` as the writer counts them (about 40 MB
 /// written): a scan holds a row group's columns while it decodes it, so a million rows of a wide
@@ -259,10 +311,13 @@ pub(crate) const ROW_GROUP_BYTES: usize = 64 << 20;
 pub(crate) fn writer(schema: SchemaRef, keys: &[String]) -> Result<ArrowWriter<Vec<u8>>> {
     let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES));
     if !keys.is_empty() {
-        props = props.set_max_row_group_row_count(Some(256 << 10));
+        props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
     }
     for k in keys {
         props = props.set_column_bloom_filter_enabled(k.as_str().into(), true);
+    }
+    if let [k] = keys {
+        props = props.set_column_dictionary_enabled(k.as_str().into(), false);
     }
     // System columns: row ids count up, deltas of a few bits each; versions and times repeat per
     // commit, and plain values the codec squeezes are what costs least to write (the files come
@@ -298,6 +353,31 @@ pub(crate) fn codec() -> Compression {
 mod tests {
     use super::*;
 
+    /// A file whose bytes are taken out as it is written (`written`, a streamed put) is the same file, byte for byte, as one
+    /// put whole: the bytes taken, then `finish`'s. Nothing comes out until a row group is written (keyed: 256k rows).
+    #[test]
+    fn a_file_taken_out_as_it_is_written_is_the_same_file() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let keys = ["id".to_string()];
+        let (mut whole, mut taken) = (Box::new(Writer(writer(schema.clone(), &keys).unwrap())), Box::new(Writer(writer(schema.clone(), &keys).unwrap())));
+        let (mut out, mut early) = (vec![], 0);
+        for k in 0..60i64 {
+            let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(k * 10_000..(k + 1) * 10_000)) as ArrayRef]).unwrap();
+            whole.write(&b).unwrap();
+            taken.write(&b).unwrap();
+            let got = taken.written(1);
+            early += usize::from(!got.is_empty());
+            out.extend(got);
+        }
+        assert!(early >= 2, "two row groups of 256k rows were written before the end: {early}");
+        assert!(taken.written(usize::MAX).is_empty(), "none while it holds fewer than asked");
+        let (whole, rest) = (whole.finish().unwrap().bytes, taken.finish().unwrap().bytes);
+        out.extend(rest);
+        assert_eq!(out, whole);
+    }
+
     /// A file's rows by their places, as Parquet's row selection: those its deletes leave in its range, or those at places.
     #[test]
     fn rows_by_their_places_are_a_row_selection() {
@@ -313,5 +393,62 @@ mod tests {
         assert_eq!(picked(&[2, 5], Some((1, 8)), None), vec![1, 3, 4, 6, 7]);
         assert_eq!(picked(&[3, 12], None, None), vec![0, 1, 2, 4, 5, 6, 7, 8, 9]);
         assert_eq!(picked(&[], None, Some(&[0, 9, 12])), vec![0, 9], "a place past its rows is none of them");
+    }
+
+    /// A keyed table's files are written for lookups: pages of `KEYED_PAGE` at most, and no dictionary of a one-column key;
+    /// a table without a key keeps Parquet's pages.
+    #[test]
+    fn a_keyed_tables_pages_are_small_and_its_key_has_no_dictionary() -> anyhow::Result<()> {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::basic::Encoding;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false), Field::new("body", DataType::Utf8, true)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from_iter_values((0..5_000).map(|i| format!("id-{i:06}")))),
+            Arc::new(StringArray::from_iter_values((0..5_000).map(|i| format!("{i:0200}")))),
+        ])?;
+        let pages = |keys: &[String]| -> anyhow::Result<(usize, bool)> {
+            let mut w = writer(schema.clone(), keys)?;
+            w.write(&rows)?;
+            let bytes = bytes::Bytes::from(w.into_inner()?);
+            let read = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required))?;
+            let meta = read.metadata();
+            let body = meta.offset_index().context("pages' places")?[0][1].page_locations().len();
+            let key_dict = meta.row_group(0).column(0).encodings().any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY));
+            Ok((body, key_dict))
+        };
+        let (keyed, key_dict) = pages(&["id".to_string()])?;
+        assert!(keyed >= 10, "1 MB of bodies in {keyed} pages");
+        assert!(!key_dict, "a one-column key has no dictionary");
+        let (plain, id_dict) = pages(&[])?;
+        assert!(plain < keyed / 4 && id_dict, "a table without a key: {plain} pages, a dictionary of id {id_dict}");
+        Ok(())
+    }
+
+    /// A row read by its place reads the pages that hold it: its footer is read again with where its pages are (the
+    /// offset index), which the reader is asked for, and it is that row.
+    #[tokio::test]
+    async fn a_row_read_by_its_place_knows_where_its_pages_are() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{AsArray, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("body", DataType::Utf8, true)]));
+        let props = WriterProperties::builder().set_data_page_row_count_limit(64).set_write_batch_size(64).build();
+        let mut w = ArrowWriter::try_new(vec![], schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1_000)), Arc::new(StringArray::from_iter_values((0..1_000).map(|i| format!("{i:0500}"))))])?)?;
+        let bytes = w.into_inner()?;
+        let store: Arc<dyn datafusion::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("t/a.parquet");
+        store.put(&path, bytes.clone().into()).await?;
+        let file = Stored { store, path, bytes: bytes.len() as u64 };
+        let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
+        assert!(footer.0.metadata().offset_index().is_none(), "a lookup's index is the footer alone");
+        let row = footer.read_row(&file, 0, 637).await?;
+        assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
+        assert_eq!(row.column(1).as_string::<i32>().value(0), format!("{:0500}", 637));
+        let paged = footer.1.get().expect("read again for its pages");
+        let pages = &paged.metadata().offset_index().expect("its pages' places")[0][1];
+        assert!(pages.page_locations().len() > 10, "{} pages", pages.page_locations().len());
+        Ok(())
     }
 }

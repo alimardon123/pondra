@@ -429,6 +429,18 @@ impl Ledger {
         }
     }
 
+    /// `charge`, but its kind gives back before every kind charged so far: the cheapest to give back first. A shuffle's
+    /// kept buckets (`spmd::Kept`, step 11.6) are read again only by a rerun or a stand-in, and from this node's disk,
+    /// where giving back hot columns or ranges makes the next ordinary queries read the store again.
+    pub fn charge_first(&self, name: &'static str, cache: Weak<dyn Charged>) {
+        let mut caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
+        caches.retain(|(_, c)| c.strong_count() > 0);
+        if !caches.iter().any(|(_, c)| Weak::ptr_eq(c, &cache)) {
+            let at = caches.iter().take_while(|(n, _)| *n == name).count(); // (after its own kind's: those charged first go first)
+            caches.insert(at, (name, cache));
+        }
+    }
+
     /// The caches still alive, for the caller to hold a moment (a closed lake's go here), by kind: each name's together, in
     /// the order the names were first charged, so every lake's hot columns come before any lake's ranges (11-06 audit L7).
     /// The order they give memory back in.
@@ -1253,6 +1265,30 @@ mod tests {
         assert_eq!((keys(&c), c.bytes()), (vec!["b"], 20));
         assert!(c.shed(1000, 10).len() == 1 && c.is_empty() && c.bytes() == 0);
         assert!(c.put("d", 0, 100).is_empty(), "it fills again to its bound");
+    }
+
+    /// A kind charged first gives back before every kind charged before it (`charge_first`: a shuffle's kept buckets, step
+    /// 11.6), each of its caches in the order charged; one that covers the ask leaves the others as they were.
+    #[test]
+    fn a_kind_charged_first_gives_back_before_the_caches_charged_earlier() {
+        let ledger = Ledger::new(1000, usize::MAX);
+        let cache = |bytes: usize| {
+            let c = Arc::new(Mutex::new(ByteLru::new(1000)));
+            let _ = c.lock().unwrap().put(0, (), bytes);
+            c
+        };
+        let (hot, ranges, shuffle, later) = (cache(100), cache(100), cache(60), cache(40));
+        let charged: Vec<Arc<dyn Charged>> = vec![hot.clone(), ranges.clone(), shuffle.clone(), later.clone()];
+        ledger.charge("hot", Arc::downgrade(&charged[0]));
+        ledger.charge("ranges", Arc::downgrade(&charged[1]));
+        ledger.charge_first("shuffle", Arc::downgrade(&charged[2]));
+        ledger.charge_first("shuffle", Arc::downgrade(&charged[3]));
+        ledger.charge_first("shuffle", Arc::downgrade(&charged[3])); // (charged once)
+        assert_eq!(ledger.kinds(), vec!["shuffle", "hot", "ranges"]);
+        assert_eq!(ledger.give_back(50), 60, "the first shuffle cache charged, whole: its entry was 60 bytes");
+        assert_eq!((shuffle.held(), later.held(), hot.held(), ranges.held()), (0, 40, 100, 100), "the hot columns untouched");
+        assert_eq!(ledger.give_back(100), 140, "the rest of the shuffle's, then the hot columns");
+        assert_eq!((later.held(), hot.held(), ranges.held()), (0, 0, 100));
     }
 
     #[test]

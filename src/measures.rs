@@ -60,7 +60,27 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         passes().into_iter().for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
         r.section_mut::<crate::front::Trees>().add(tree_pass());
+        ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "about_options", columns: crate::about::COLUMNS, rows: crate::lists::Rows::Built(crate::about::rows) });
     },
+};
+
+/// What a column, a table, a view or a schema may say it means (`ALTER … [ALTER COLUMN c] SET (…)`, `about.rs`):
+/// semantic-layer-plan §5's keys. A measure's keys for S3 are refused by name until then, never ignored.
+static ABOUT: &[&crate::about::Key] = {
+    use crate::about::{Holds, Key, Part, EVERY};
+    const S3: Option<&str> = Some("comes in a later step of the semantic layer (S3): today a measure adds over every row it reads");
+    &[
+        &Key { name: "label", holds: Holds::Text, about: "the name people see (Net revenue)", on: EVERY, later: None },
+        &Key { name: "synonyms", holds: Holds::Texts, about: "other words people use for it, which find matches", on: EVERY, later: None },
+        &Key { name: "format", holds: Holds::Text, about: "how a value is shown (currency, percent, accounting)", on: &[Part::Column], later: None },
+        &Key { name: "unit", holds: Holds::Text, about: "what a number counts (USD, ms, orders)", on: &[Part::Column], later: None },
+        &Key { name: "instructions", holds: Holds::Text, about: "guidance for agents (only paid orders count; the fiscal year starts in April)", on: EVERY, later: None },
+        &Key { name: "hierarchy", holds: Holds::Levels, about: "its drill levels, coarsest first, which dashboards and agents break a number down along", on: &[Part::Table, Part::View], later: None },
+        &Key { name: "over_time", holds: Holds::Text, about: "how a measure adds up over time", on: &[Part::Column], later: S3 },
+        &Key { name: "private", holds: Holds::Text, about: "a measure only other measures read", on: &[Part::Column], later: S3 },
+        &Key { name: "time", holds: Holds::Text, about: "the time column a measure is semi-additive over", on: &[Part::Column, Part::View], later: S3 },
+    ]
 };
 
 /// The passes measures add: `expr AS MEASURE name`, a hook of the fallback dialect (`dialect.rs`), so only a text
@@ -74,8 +94,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         marks: vec![],
         run: Run::Parse(Parse {
             claims: "as measure",
-            reads: &["SELECT sum(x) AS MEASURE revenue FROM t", "SELECT region, sum(x) / count(*) AS MEASURE \"Per Order\" FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m FROM t"],
-            hook: Hook::Infix { next: |p| measure_name(p).map(|_| 1), read: as_measure, settle: aliased },
+            reads: &["SELECT sum(x) AS MEASURE revenue FROM t", "SELECT region, sum(x) / count(*) AS MEASURE \"Per Order\" FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m WITH (label = 'Revenue', synonyms = ['sales']) FROM t"],
+            hook: Hook::Infix { next: |p| measure_name(p).map(|_| 1), read: as_measure, settle: |s| crate::about::aliased(s, |n| n.starts_with(MARK)) },
         }),
     }]
 }
@@ -95,34 +115,16 @@ fn measure_name(parser: &Parser) -> Option<String> {
     }
 }
 
-/// `expr AS MEASURE name`, after `expr`: the expression named `"pondra_measure:name"`, which `aliased` makes the select
-/// item's alias.
+/// `expr AS MEASURE name [WITH (…)]`, after `expr`: the expression named `"pondra_measure:name"`, which the settle
+/// (`about::aliased`) makes the select item's alias, so the stored text (`expr AS "pondra_measure:name"`) and the tree
+/// kept for it are one. A `WITH (…)` after it says what the measure means (`about::listed`).
 fn as_measure(parser: &mut Parser, expr: &Expr) -> Option<Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
     let name = measure_name(parser)?;
     for _ in 0..3 {
         parser.next_token();
     }
-    Some(Ok(Expr::Named { expr: Box::new(expr.clone()), name: ast::Ident::with_quote('"', format!("{MARK}{name}")) }))
-}
-
-/// Each select item `expr AS MEASURE name`, read as a named expression, made the alias generic reads its stored text as
-/// (`expr AS "pondra_measure:name"`), so the stored text and the tree kept for it are one.
-fn aliased(s: &mut Statement) {
-    struct Aliased;
-    impl VisitorMut for Aliased {
-        type Break = ();
-        fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
-            for item in &mut select.projection {
-                let SelectItem::UnnamedExpr(Expr::Named { expr, name }) = item else { continue };
-                if name.value.starts_with(MARK) {
-                    let (expr, alias) = ((**expr).clone(), name.clone());
-                    *item = SelectItem::ExprWithAlias { expr, alias };
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let _ = crate::walk::visit_mut(s, &mut Aliased);
+    let alias = crate::about::listed(parser, ast::Ident::with_quote('"', format!("{MARK}{name}")), name);
+    Some(alias.map(|name| Expr::Named { expr: Box::new(expr.clone()), name }))
 }
 
 /// Does a statement hold a measure, an alias `"pondra_measure:…"` in a SELECT?
@@ -164,6 +166,9 @@ pub struct Definition {
 }
 
 impl Definition {
+    /// Might a view's stored entry, as its bytes are, hold a measure? Not without the mark: its entry is never parsed.
+    pub fn marked(entry: &[u8]) -> bool { entry.windows(MARK.len()).any(|w| w == MARK.as_bytes()) }
+
     /// The definition in a view's stored SQL, or None when it has no measure (a plain view's columns are not read).
     pub fn parse(sql: &str) -> Result<Option<Definition>> {
         if !sql.contains(MARK) {

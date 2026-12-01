@@ -1862,17 +1862,17 @@ class _Writer:
         f = self.df._f
         if not overwrite:
             return f.write_table(name, "append")
-        # (the table kept, its rows replaced in one commit, as PySpark's overwrite is: an insert that fails leaves the rows as
-        # they were, and no reader sees the table empty)
-        t, con = _table_name(name), self.df.spark.con
-        try:
-            return con._run(f"BEGIN; DELETE FROM {t}; INSERT INTO {t} {f.sql}; COMMIT", f._params, f._sent)
-        except Exception:
-            try:
-                con._run("ROLLBACK")  # (a session's transaction ends with the failure, not left open and aborted)
-            except Exception:
-                pass
-            raise
+        # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
+        # every row of the frame and deletes every row it had. One statement reads the frame as of its start, so a frame
+        # that reads the table itself (`spark.table("t").filter(…)`) gives the rows it had (BEGIN; DELETE; INSERT read the
+        # emptied table and committed none: 12-01 audit H1), and it is one commit of its own, or a part of the caller's
+        # transaction (`with con.transaction():`), whose COMMIT stays the caller's. One that fails leaves the rows.
+        # (its columns by place, as insertInto takes them, each named: a MERGE's `*` from its own target names the target's
+        # row ids too)
+        t, cols = _table_name(name), ['"' + c.replace('"', '""') + '"' for c in f.columns]
+        return self.df.spark.con._run(
+            f"MERGE INTO {t} USING (SELECT {', '.join(cols)} FROM ({f.sql}) AS _f) AS _s ON false "
+            f"WHEN NOT MATCHED THEN INSERT VALUES ({', '.join('_s.' + c for c in cols)}) WHEN NOT MATCHED BY SOURCE THEN DELETE", f._params, f._sent)
 
     def save(self, path=None, format=None, mode=None, partitionBy=None, **options):
         if format:

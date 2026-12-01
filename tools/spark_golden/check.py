@@ -79,8 +79,9 @@ def shown(v):
         return "NaN"
     if isinstance(v, float) and math.isinf(v):
         return "Infinity" if v > 0 else "-Infinity"
-    if isinstance(v, datetime.datetime):
-        return v.isoformat(sep=" ")
+    if isinstance(v, datetime.datetime):  # (a fraction of a second without its trailing zeros, as Spark writes it: 45.887)
+        text = v.isoformat(sep=" ")
+        return text.rstrip("0") if v.microsecond and v.tzinfo is None else text
     if isinstance(v, datetime.date):
         return v.isoformat()
     if isinstance(v, Row):

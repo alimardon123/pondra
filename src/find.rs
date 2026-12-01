@@ -27,6 +27,8 @@ pub struct PartRow {
     pub ty: Option<String>,
     pub comment: Option<String>,
     pub definition: Option<String>,
+    /// What a column or measure means (`about.rs`): its label, synonyms and the rest.
+    pub about: Option<crate::store::About>,
 }
 
 tokio::task_local! {
@@ -81,7 +83,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope)
 
 /// A part of `o`, placed inside it.
 fn part(o: &Object, kind: &'static str, name: String, ty: Option<String>, comment: Option<String>, definition: Option<String>) -> PartRow {
-    PartRow { kind, lake: o.lake.clone(), schema: o.schema.clone(), object: o.name.clone(), object_kind: o.kind, name, ty, comment, definition }
+    PartRow { kind, lake: o.lake.clone(), schema: o.schema.clone(), object: o.name.clone(), object_kind: o.kind, name, ty, comment, definition, about: None }
 }
 
 /// The columns of `o` that a limited caller may read, when it may read only some of them: None when
@@ -117,7 +119,7 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, s
         }
         let ty = crate::types::shown(c);
         let comment = comments.get(stored).cloned();
-        out.push(part(o, "column", name.clone(), Some(ty), comment, None));
+        out.push(PartRow { about: c.about.as_deref().cloned(), ..part(o, "column", name.clone(), Some(ty), comment, None) });
     }
     // A materialized view's facts and expectations are its definition: a caller who may not see code is not shown them.
     if partial.is_some() || (o.kind == "materialized view" && !scope.shows_code()) {
@@ -170,10 +172,12 @@ async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here
     let columns = columns.into_iter().filter(|(name, _)| partial.is_none_or(|cols| cols.contains(name)));
     let mut out: Vec<PartRow> = columns.map(|(name, ty)| {
         let comment = comments.get(&name).cloned();
-        match measures.get(&name) {
+        let about = stored.as_ref().and_then(|v| v.about.get(&name).cloned()); // (what it means: `about.rs`)
+        let p = match measures.get(&name) {
             Some(e) => part(o, "measure", name, Some(ty), comment, crate::views::code_for_caller(scope, || e.clone())),
             None => part(o, "column", name, Some(ty), comment, None),
-        }
+        };
+        PartRow { about, ..p }
     }).collect();
     // A view's key facts are listed as a table's are, unless a limited caller may not see the columns they name, or the
     // code they are written in (`views::code_for_caller`: a link names the table it refers to).
@@ -285,12 +289,28 @@ fn concepts() -> Vec<Candidate> {
 
 fn object_candidate(o: &Object) -> Candidate {
     let found = Found { rank: 0, is: "object", kind: o.kind.into(), lake: Some(o.lake.clone()), schema: o.schema.clone(), object: Some(o.name.clone()), name: o.name.clone(), about: o.comment.clone(), matched: "" };
-    (found, fields(&[("name", Some(o.name.as_str())), ("comment", o.comment.as_deref()), ("definition", o.definition.as_deref())]))
+    // (what it means, `about.rs`: its label and the other words people use for it, searched after its name)
+    let (label, synonyms) = (said(o.about.as_ref(), "label"), said(o.about.as_ref(), "synonyms"));
+    (found, fields(&[("name", Some(o.name.as_str())), ("label", label.as_deref()), ("synonyms", synonyms.as_deref()), ("comment", o.comment.as_deref()), ("definition", o.definition.as_deref())]))
 }
 
 fn part_candidate(p: &PartRow) -> Candidate {
     let found = Found { rank: 0, is: "part", kind: p.kind.into(), lake: Some(p.lake.clone()), schema: p.schema.clone(), object: Some(p.object.clone()), name: p.name.clone(), about: p.comment.clone(), matched: "" };
-    (found, fields(&[("name", Some(p.name.as_str())), ("comment", p.comment.as_deref()), ("definition", p.definition.as_deref())]))
+    // (what it means, `about.rs`: its label and the other words people use for it, searched after its name)
+    let (label, synonyms) = (about_text(p, "label"), about_text(p, "synonyms"));
+    (found, fields(&[("name", Some(p.name.as_str())), ("label", label.as_deref()), ("synonyms", synonyms.as_deref()), ("comment", p.comment.as_deref()), ("definition", p.definition.as_deref())]))
+}
+
+/// One key of a part's meaning as text: a string as it is, a list's strings joined with ", ".
+fn about_text(p: &PartRow, key: &str) -> Option<String> { said(p.about.as_ref(), key) }
+
+/// One key of what a thing means as text (`about_text`).
+fn said(about: Option<&crate::store::About>, key: &str) -> Option<String> {
+    match about?.get(key)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+        v => Some(v.to_string()),
+    }
 }
 
 /// `pondra.find('words' [, kind => 'k'])` where SQL comes in: each call becomes its rows, as a
@@ -389,8 +409,43 @@ fn find_call(args: &Value) -> Result<String> {
     Ok(format!("SELECT * FROM pondra.find({}{kind})", quote(text)))
 }
 
+/// `pondra.objects` and, when `parts` (a query names it), `pondra.parts`, as batches of `all`'s rows.
+pub async fn batches(lake: &Lake, all: &[Object], parts: bool, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
+    let mut out = vec![("objects", objects_batch(all)?)];
+    if parts {
+        out.push(("parts", parts_batch(&self::parts(lake, all, scope).await?)?));
+    }
+    Ok(out)
+}
+
+/// The registry's keys of what `part` may say it means, now (`about.rs`): a column of `pondra.objects` or `parts` each.
+fn meant_keys(part: crate::about::Part) -> Vec<&'static str> {
+    crate::registry::get().find::<crate::about::Keys>().into_iter().flat_map(|k| k.all()).filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect()
+}
+
+/// `pondra.objects` as a batch: one row per object, then a column for each key of what an object means (label, …).
+fn objects_batch(all: &[Object]) -> Result<datafusion::arrow::array::RecordBatch> {
+    use crate::about::Part;
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    let o = |f: &dyn Fn(&Object) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    let mut keys = meant_keys(Part::Table);
+    keys.extend(meant_keys(Part::View).into_iter().chain(meant_keys(Part::Schema)).filter(|k| !keys.contains(k)).collect::<Vec<_>>());
+    Ok(RecordBatch::try_from_iter(vec![
+        ("kind", o(&|o| Some(o.kind.to_string()))),
+        ("lake", o(&|o| Some(o.lake.clone()))),
+        ("schema", o(&|o| o.schema.clone())),
+        ("name", o(&|o| Some(o.name.clone()))),
+        ("comment", o(&|o| o.comment.clone())),
+        ("definition", o(&|o| o.definition.clone())),
+    ]
+    .into_iter()
+    .map(|(n, a)| (n.to_string(), a))
+    .chain(keys.into_iter().map(|k| (k.to_string(), o(&|o| said(o.about.as_ref(), k)))))
+    .collect::<Vec<_>>())?)
+}
+
 /// `pondra.parts` as a batch: one row per part, its object's place and kind beside it.
-pub fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
+fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
     use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
     let p = |f: &dyn Fn(&PartRow) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
     Ok(RecordBatch::try_from_iter(vec![
@@ -403,7 +458,12 @@ pub fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBa
         ("type", p(&|p| p.ty.clone())),
         ("comment", p(&|p| p.comment.clone())),
         ("definition", p(&|p| p.definition.clone())),
-    ])?)
+    ]
+    .into_iter()
+    .map(|(n, a)| (n.to_string(), a))
+    // (then a column for each key of what a part means that the registry has now, `about.rs`: label, synonyms, …)
+    .chain(meant_keys(crate::about::Part::Column).into_iter().map(|k| (k.to_string(), p(&|p| about_text(p, k)))))
+    .collect::<Vec<_>>())?)
 }
 
 #[cfg(test)]
@@ -411,11 +471,11 @@ mod tests {
     use super::*;
 
     fn object(kind: &'static str, name: &str, comment: Option<&str>) -> Object {
-        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None }
+        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None }
     }
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {
-        PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None }
+        PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None, about: None }
     }
 
     #[test]
@@ -432,6 +492,18 @@ mod tests {
         let got = found("revenue", Some("column"), &[object("table", "revenue", None)], &parts);
         let names: Vec<(&str, &str)> = got.iter().map(|f| (f.is, f.name.as_str())).collect();
         assert_eq!(names, [("part", "revenue_total"), ("part", "amount")]);
+    }
+
+    /// A column's label and the other words people use for it (`about.rs`) are searched after its name, before its
+    /// comment.
+    #[test]
+    fn find_matches_a_label_and_synonyms() {
+        let about = |label: &str, synonyms: &[&str]| Some(crate::store::About::from([("label".to_string(), j!(label)), ("synonyms".to_string(), j!(synonyms))]));
+        let parts = [PartRow { about: about("Net revenue", &["sales", "turnover"]), ..column("revenue", None) }, PartRow { about: about("Area", &["territory"]), ..column("region", Some("net of sales tax")) }];
+        let got = |text: &str| found(text, Some("column"), &[], &parts).into_iter().map(|f| (f.name, f.matched)).collect::<Vec<_>>();
+        assert_eq!(got("turnover"), [("revenue".to_string(), "synonyms")]);
+        assert_eq!(got("net"), [("revenue".to_string(), "label"), ("region".to_string(), "comment")]);
+        assert_eq!(about_text(&parts[0], "synonyms").as_deref(), Some("sales, turnover"));
     }
 
     #[test]
