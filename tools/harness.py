@@ -3360,13 +3360,16 @@ def sessions():
 
 def finals_on_three():
     """`finals`' cluster part: rows appended to three nodes, exactly once, while the leader is
-    killed twice; each group kept once, equal to the ad hoc query, on every node."""
+    killed twice; each group kept once, equal to the ad hoc query, on every node; each session
+    once, every row in one; and the members ran some of the views' runs (`views::placed`)."""
     import datetime
     lake, at = new_lake(), A.port + 1
     nodes = [Node(lake, at + i, tier_secs=1).start() for i in range(3)]
     q = lambda s, i=0: sql(at + i, s)
     q("CREATE TABLE clicks (visitor VARCHAR, ts TIMESTAMP, amount BIGINT)")
     q("CREATE MATERIALIZED VIEW per_minute WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, visitor, count(*) AS n, sum(amount) AS total FROM clicks GROUP BY 1, 2 EMIT FINAL")
+    # (each visitor's rows of one append are 4 s apart at most, and 6 s or more from its next append's: a session each)
+    q("CREATE MATERIALIZED VIEW visits WITH (lateness = '2 seconds') AS SELECT visitor, count(*) AS n FROM clicks GROUP BY visitor, SESSION(ts, INTERVAL '5 seconds') EMIT FINAL")
     base, seqs, killed = 1_790_000_000 // 60 * 60, {}, 0
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -3394,9 +3397,16 @@ def finals_on_three():
     want = q(f"SELECT date_bin(INTERVAL '1 minute', ts) AS minute, visitor, count(*) AS n, sum(amount) AS total FROM clicks WHERE ts < '{iso(base + 1200)}' GROUP BY 1, 2 ORDER BY 1, 2")
     got = [until(lambda i=i: q("SELECT minute, visitor, n, total FROM per_minute ORDER BY 1, 2", i), want, 60) for i in range(3)]
     groups = q("SELECT count(*) AS g, count(DISTINCT (minute, visitor)) AS d FROM per_minute")[0]
+    every = {"s": 480, "d": 480, "n": 600}  # (120 appends, a session for each of 4 visitors in each; 600 rows)
+    seen = lambda i: q(f"SELECT count(*) AS s, count(DISTINCT (visitor, session_start)) AS d, sum(n) AS n FROM visits WHERE session_start < '{iso(base + 1200)}'", i)[0]
+    sessions = [until(lambda i=i: seen(i), every, 60) for i in range(3)]
+    taken = sum(metrics_of(at + i).get('pondra_view_runs_away_total{side="taken"}', 0) for i in range(3))
     for n in nodes:
         n.kill()
-    return killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got)
+    ok = killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got) and all(s == every for s in sessions) and taken > 0
+    if not ok:
+        print(json.dumps({"finals_on_three": {"killed": killed, "want": len(want), "groups": groups, "same": [g == want for g in got], "sessions": sessions, "taken": taken}}))
+    return ok
 
 
 def finals():
@@ -3505,7 +3515,7 @@ def finals():
         "dropped and made again from SHOW CREATE, or OR REPLACE: from the rows there, each group that is over": again == every and len(every) == 5
             and replaced == upto and len(upto) == 4,
         "listed as materialized views, under their own names": all(listed.get(k) == "materialized view" for k in made) and not any("$" in k for k in listed),
-        "three nodes, rows appended to each, the leader killed twice: each group once, == ad hoc, on every node": finals_on_three(),
+        "three nodes, rows appended to each, the leader killed twice: each group and each session once, == ad hoc, on every node; members ran views' runs": finals_on_three(),
     }
     ok = all(checks.values())
     print(json.dumps({"finals": checks, "ok": ok}, indent=1))
@@ -17527,9 +17537,28 @@ def begin():
         keyed["after COMMIT"] = [tuple(r) for r in c.execute(f"SELECT id, v FROM {kv} ORDER BY id").fetchall()]
     checks["a keyed table's own rows in one transaction, read by key: a key updated twice answers 12 (also as id = 01); one deleted then updated changes 0 rows and answers no row; one inserted then updated answers 31; a SAVEPOINT's update rolled back answers 12; after COMMIT the table is (1, 12), (3, 31)"] = \
         keyed == {"updated twice": ([12], [12]), "deleted, then updated": (0, []), "inserted, then updated": [31], "savepoint rolled back": [12], "after COMMIT": [(1, 12), (3, 31)]}
+    # A transaction's rows are shaped for the table's rules as each statement wrote them; COMMIT checks them again when the
+    # rules changed since: another session's SET NOT NULL refuses its NULL at COMMIT (23502), an INSERT's, an UPDATE's of an
+    # append table and a keyed one's, and nothing of it lands
+    unset = {}
+    with psycopg.connect(dsn, autocommit=True) as c, psycopg.connect(dsn, autocommit=True) as other:
+        for case, made, write in (("insert", "(id BIGINT, c BIGINT)", "INSERT INTO {t} VALUES (2, NULL)"), ("update", "(id BIGINT, c BIGINT)", "UPDATE {t} SET c = NULL WHERE id = 1"),
+                                  ("keyed", "(id BIGINT PRIMARY KEY, c BIGINT)", "UPDATE {t} SET c = NULL WHERE id = 1")):
+            t = f"nn_{case}_{tag}"
+            other.execute(f"CREATE TABLE {t} {made}"); other.execute(f"INSERT INTO {t} VALUES (1, 5)")
+            c.execute("BEGIN"); c.execute(write.format(t=t))
+            other.execute(f"ALTER TABLE {t} ALTER COLUMN c SET NOT NULL")
+            try:
+                c.execute("COMMIT"); code = None
+            except psycopg.Error as e:
+                code = e.sqlstate
+                c.execute("ROLLBACK")
+            unset[case] = (code, other.execute(f"SELECT count(*) FROM {t} WHERE c IS NULL").fetchone()[0])
+    checks["a transaction's NULL refused at COMMIT (23502) once another session set NOT NULL since it wrote: an INSERT's, an append table's UPDATE, a keyed one's; nothing lands"] = \
+        unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
     a.kill(); b.kill()
     ok = all(checks.values())
-    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed}}, indent=1, default=str))
+    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset}}, indent=1, default=str))
     if not ok:
         sys.exit(1)
 
@@ -26467,11 +26496,21 @@ def sparksql():
         "generators in spark.sql": tried(lambda: [[list(r) for r in spark.sql(q).collect()] for q in (
             "SELECT posexplode(array(10, 20))", "SELECT stack(2, 1, 2, 3)",
             "SELECT i, p, x FROM VALUES (1, array(7, 8)), (2, array()) AS t(i, a) LATERAL VIEW OUTER posexplode(a) v AS p, x ORDER BY i, p")]),
-        "map": tried(lambda: spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()),
+        "map": tried(lambda: [[r["i"], r["key"], r["value"]] for r in spark.sql("SELECT * FROM VALUES (1, MAP(1, 2, 3, 4)) AS t(i, m)").select("*", F.explode("m")).collect()]),
+        "map outer, posexplode, alias": tried(lambda: [list(r) for r in spark.sql("SELECT * FROM VALUES (1, MAP(1, 2)), (2, MAP()), (3, NULL) AS t(i, m)")
+            .select("i", F.posexplode_outer("m").alias("p", "k", "v")).orderBy("i").collect()]),
+        "map in spark.sql": tried(lambda: [list(r) for r in spark.sql("SELECT i, p, k, v FROM VALUES (1, MAP(1, 2, 3, 4)), (2, MAP()) AS t(i, m) "
+                                                                     "LATERAL VIEW OUTER posexplode(m) e AS p, k, v ORDER BY i, p").collect()]),
+        "inline of structs": tried(lambda: (lambda d: [d.columns] + [list(r) for r in d.collect()])(
+            spark.sql("SELECT * FROM VALUES (1, array(named_struct('a', 1, 'b', 'x'), NULL)), (2, NULL) AS t(i, s)").select("i", F.inline_outer("s")).orderBy("i"))),
+        "struct star": tried(lambda: (lambda d: [d.columns] + [list(r) for r in d.collect()])(spark.sql("SELECT named_struct('a', 1, 'b', 'x') AS s").select("s.*"))),
+        "empty map": tried(lambda: [[r[0], list(r[1])] for r in spark.sql("SELECT map() AS m, map_values(map()) AS v").collect()]
+            + [[r[0], r[1]] for r in spark.sql("SELECT i, m FROM VALUES (1, MAP(1, 2)), (2, MAP()) AS t(i, m) ORDER BY i").collect()]
+            + [[r[0]] for r in spark.range(1).select(F.create_map()).collect()]),
         "inline": tried(lambda: arrs.select(F.inline("a")).collect()),
     })
     gn = got["generators"]
-    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop (spark.sql's too, and a step away from stop raises), array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; a map and inline are refused"] = \
+    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop (spark.sql's too, and a step away from stop raises), array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; map() and F.create_map() are an empty map; explode and posexplode of a map give key and value (alias and LATERAL VIEW name them), inline gives a struct's fields, s.* too; inline of an array of numbers is refused"] = \
         isinstance(gn, dict) and gn["explode"] == [[1, 1], [1, 2], [1, 3], [1, None]] and gn["explode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["posexplode alias"] == [[0, 1], [1, 2], [2, 3], [3, None]] \
         and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
@@ -26480,7 +26519,10 @@ def sparksql():
         and sorted(gn["sequence in spark.sql"]) == [[1, 5, 9], [5, 4, 3, 2, 1]] \
         and isinstance(gn["sequence the wrong way"], str) and "Illegal sequence boundaries" in gn["sequence the wrong way"] \
         and gn["generators in spark.sql"] == [[[0, 10], [1, 20]], [[1, 2], [3, None]], [[1, 0, 7], [1, 1, 8], [2, None, None]]] \
-        and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
+        and gn["map"] == [[1, 1, 2], [1, 3, 4]] and gn["map outer, posexplode, alias"] == [[1, 0, 1, 2], [2, None, None, None], [3, None, None, None]] \
+        and gn["map in spark.sql"] == [[1, 0, 1, 2], [1, 1, 3, 4], [2, None, None, None]] and gn["inline"].startswith("error: ") and "struct" in gn["inline"] \
+        and gn["inline of structs"] == [["i", "a", "b"], [1, 1, "x"], [1, None, None], [2, None, None]] and gn["struct star"] == [["a", "b"], [1, "x"]] \
+        and gn["empty map"] == [[{}, []], [1, {1: 2}], [2, {}], [{}]]
     # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
     # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
     lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
@@ -26712,6 +26754,84 @@ def sparksql():
     got["range"] = tried(lambda: {"spark": [list(r) for r in spark.sql("SELECT id FROM RANGE(1, 7, 2, 3)").collect()], "Pondra's SQL": q("SELECT value FROM range(2)")})
     checks["Spark SQL's range(…) in a FROM, RANGE too, is its rows as id (a fourth argument, the partitions, says nothing here); Pondra's range keeps value"] = \
         got["range"] == {"spark": [[1], [3], [5]], "Pondra's SQL": [{"value": 0}, {"value": 1}]}
+    # (Spark's reverse, concat, skewness, kurtosis, product, conv, grouping_id, decode and validate_utf8: F's and spark.sql's
+    # are one each, the node's spark_<name> (PySpark's docstring examples); Pondra's own concat skips a NULL, as before)
+    ones = spark.createDataFrame([(1,), (1,), (2,)], ["c"])
+    cubed = spark.createDataFrame([(1, "a", "a"), (3, "a", "a"), (4, "b", "c")], ["c1", "c2", "c3"])
+    got["small functions"] = tried(lambda: {
+        "reverse": [list(r) for r in spark.createDataFrame([("Spark SQL", [2, 1, 3])], ["s", "a"]).select(F.reverse("s"), F.reverse("a")).collect()]
+                   + [list(r) for r in spark.sql("SELECT reverse('abc') AS s, reverse(array(1, 2)) AS a").collect()],
+        "concat": [list(r) for r in spark.createDataFrame([(1, 2, [1, 2], None)], "a bigint, b bigint, x array<bigint>, n array<bigint>").select(
+                       F.concat("a", "b"), F.concat("x", "x"), F.concat("x", "n")).collect()]
+                  + [list(r) for r in spark.sql("SELECT concat(array(1), array(2, 3)) AS a, concat('a', NULL) AS b").collect()],
+        "moments": [list(r) for r in ones.select(F.skewness("c"), F.kurtosis("c")).collect()]
+                   + [list(r) for r in spark.sql("SELECT kurtosis(c) AS k, skewness(c) AS s FROM VALUES (1), (1), (2) AS t(c)").collect()],
+        "product": [list(r) for r in spark.createDataFrame([(1,), (4,), (7,), (None,)], "v bigint").agg(F.product("v")).collect()]
+                   + [list(r) for r in spark.sql("SELECT product(v) AS p FROM VALUES (2), (5), (8) AS t(v)").collect()],
+        "conv": [list(r) for r in spark.createDataFrame([("010101",)], ["n"]).select(F.conv("n", 2, 16), F.conv(F.lit("-1"), 10, 16)).collect()]
+                + [list(r) for r in spark.sql("SELECT conv('ff', 16, 10) AS a, conv('-10', 16, -10) AS b").collect()],
+        "grouping_id": [list(r) for r in cubed.cube("c2", "c3").agg(F.grouping_id(), F.sum("c1")).orderBy("c2", "c3").collect()]
+                       + [list(r) for r in spark.sql("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM VALUES (1, 'a', 'a') AS t(c1, c2, c3) "
+                                                     "GROUP BY CUBE(c2, c3) ORDER BY 2").collect()],
+        "names": ones.select(F.skewness("c"), F.kurtosis("c")).columns + cubed.cube("c2", "c3").agg(F.grouping_id()).columns
+                 + spark.sql("SELECT grouping_id() FROM VALUES (1) AS t(a) GROUP BY CUBE(a)").columns,
+        "decode": [list(r) for r in spark.createDataFrame([(b"abcd",)], ["a"]).select(F.decode("a", "UTF-8"), F.validate_utf8(F.lit("SparkSQL")), F.try_validate_utf8(F.lit("x"))).collect()]
+                  + [list(r) for r in spark.sql("SELECT decode(X'E9', 'ISO-8859-1') AS a, decode(2, 1, 'one', 2, 'two') AS b, decode(NULL, 6, 'x', NULL, 'nul') AS c, "
+                                                "decode(5, 1, 'one', 'other') AS d, try_validate_utf8(X'FF') AS e").collect()],
+        "bad bytes": _raises_text(lambda: spark.sql("SELECT decode(X'FF', 'UTF-8') AS a").collect()),
+        "Pondra's SQL": q("SELECT concat('a', NULL) AS c, spark_reverse(make_array(1, 2)) AS r"),
+    })
+    sm = got["small functions"]
+    checks["Spark's reverse of text and arrays, concat of numbers and arrays (NULL in any part is NULL), skewness and kurtosis (Spark's -1.5), product, conv, grouping_id (of a cube's columns, a BIGINT), decode by charset (refusing bad bytes) and its CASE form, validate_utf8: F's and spark.sql's are Spark's; Pondra's concat skips a NULL"] = \
+        isinstance(sm, dict) and sm["reverse"] == [["LQS krapS", [3, 1, 2]], ["cba", [2, 1]]] \
+        and sm["concat"] == [["12", [1, 2, 1, 2], None], [[1, 2, 3], None]] \
+        and [[round(v, 12) for v in r] for r in sm["moments"]] == [[0.707106781187, -1.5], [-1.5, 0.707106781187]] and sm["moments"][0][1] == -1.5 \
+        and sm["product"] == [[28.0], [80.0]] and sm["conv"] == [["15", "FFFFFFFFFFFFFFFF"], ["255", "-16"]] \
+        and sm["grouping_id"][:4] == [[None, None, 3, 8], [None, "a", 2, 4], [None, "c", 2, 4], ["a", None, 1, 4]] \
+        and sm["grouping_id"][7:] == [["a", 0, 0], ["a", 1, 1], [None, 2, 0], [None, 3, 1]] \
+        and sm["names"] == ["skewness(c)", "kurtosis(c)", "c2", "c3", "grouping_id()", "grouping_id()"] \
+        and sm["decode"] == [["abcd", "SparkSQL", "x"], ["é", "two", "nul", "other", None]] and "UTF-8" in sm["bad bytes"] \
+        and sm["Pondra's SQL"] == [{"c": "a", "r": [2, 1]}]
+    # (Spark's xpath functions: an XPath 1.0 path on XML text, F's and spark.sql's one each, the node's spark_xpath…)
+    xs = spark.createDataFrame([("<a><b>b1</b><b>b2</b><b>b3</b><c x='9'>c1</c></a>",), ("<a><b>1</b><b>2</b></a>",), ("",), (None,)], ["x"])
+    got["xpath"] = tried(lambda: {
+        "rows": [list(r) for r in xs.select(F.xpath(xs.x, F.lit("a/b/text()")), F.xpath(xs.x, F.lit("a/*")), F.xpath_string(xs.x, F.lit("a/c")),
+                                            F.xpath_boolean(xs.x, F.lit("a/c/@x = 9")), F.xpath_double("x", F.lit("count(a/b) div 2")),
+                                            F.xpath_int(xs.x, F.lit("count(//b)"))).collect()],
+        "names": xs.select(F.xpath(xs.x, F.lit("a/b/text()")), F.xpath_number("x", F.lit("sum(a/b)"))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT xpath('<a><b>1</b><b>2</b></a>', 'a/b/text()') AS a, xpath_long('<a><b>1</b><b>2</b></a>', 'sum(a/b)') AS b, "
+                                                 "xpath_short('<a>70000</a>', 'a') AS c, xpath_float('<a/>', '1 div 4') AS d, xpath_string('<a>x</a>', 'name(*)') AS e").collect()],
+        "not XML": _raises_text(lambda: spark.sql("SELECT xpath_string('<a>', 'a') AS a").collect()),
+        "Pondra's SQL": q("SELECT spark_xpath_int('<a><b>4</b></a>', 'a/b * 2') AS i"),
+    })
+    xp = got["xpath"]
+    checks["Spark's xpath, xpath_string, xpath_boolean, xpath_double, xpath_number, xpath_int, xpath_long, xpath_short and xpath_float evaluate an XPath 1.0 path on XML text (an element's value is NULL, an empty text NULL, text that isn't XML an error, a short Java's cast): F's and spark.sql's are Spark's; Pondra's SQL has spark_xpath…"] = \
+        isinstance(xp, dict) and xp["rows"] == [[["b1", "b2", "b3"], [None, None, None, None], "c1", True, 1.5, 3], [["1", "2"], [None, None], "", False, 1.0, 2],
+                                                [None] * 6, [None] * 6] \
+        and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
+        and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (Spark's from_xml, schema_of_xml and to_xml: F's and spark.sql's one each, the node's spark_<name>; schema_of_xml of a
+    # literal is from_xml's schema)
+    xd = spark.createDataFrame([(1, "<p><a>1</a><a>2</a><b x='y'>t</b></p>"), (2, "<p>"), (3, None)], ["k", "v"])
+    got["xml"] = tried(lambda: {
+        "schema": [list(r) for r in xd.limit(1).select(F.schema_of_xml(F.lit("<p><a>1</a><a>2</a><b x='y'>t</b></p>")),
+                                                       F.schema_of_xml("<p><a x='1'>2</a></p>", {"excludeAttribute": True})).collect()],
+        "from": [repr(r[0]) for r in xd.select(F.from_xml("v", F.schema_of_xml(F.lit("<p><a>1</a><a>2</a><b x='y'>t</b></p>")))).collect()],
+        "names": xd.select(F.from_xml("v", "a ARRAY<BIGINT>"), F.to_xml(F.struct("k"))).columns,
+        "to": [r[0] for r in xd.select(F.to_xml(F.struct("k", "v"), {"rowTag": "row"})).collect()],
+        "spark.sql": [list(r) for r in spark.sql("SELECT schema_of_xml('<p><n>1.5</n></p>') AS s, from_xml('<p><n>1.5</n></p>', schema_of_xml('<p><n>1.5</n></p>')).n AS n, "
+                                                 "to_xml(named_struct('a', 1, '_id', 'x')) AS t").collect()],
+        "bad option": _raises_text(lambda: xd.select(F.to_xml(F.struct("k"), {"indent": ""})).collect()),
+        "Pondra's SQL": q("SELECT spark_schema_of_xml('<p><a>x</a></p>') AS s"),
+    })
+    xm = got["xml"]
+    checks["Spark's schema_of_xml infers a literal's schema (attributes as _name, text beside them as _VALUE, a repeated element an ARRAY), from_xml reads text as a schema (a DDL string, or schema_of_xml of a literal; text that isn't XML gives NULL fields), to_xml writes a struct a field a line: F's and spark.sql's are Spark's; Pondra's SQL has spark_schema_of_xml"] = \
+        isinstance(xm, dict) and xm["schema"] == [["STRUCT<a: ARRAY<BIGINT>, b: STRUCT<_VALUE: STRING, _x: STRING>>", "STRUCT<a: BIGINT>"]] \
+        and xm["from"] == ["Row(a=[1, 2], b=Row(_VALUE='t', _x='y'))", "Row(a=None, b=None)", "None"] \
+        and xm["names"] == ["from_xml(v)", "to_xml(struct(k))"] \
+        and xm["to"] == ["<row>\n    <k>1</k>\n    <v>&lt;p&gt;&lt;a&gt;1&lt;/a&gt;&lt;a&gt;2&lt;/a&gt;&lt;b x='y'&gt;t&lt;/b&gt;&lt;/p&gt;</v>\n</row>", "<row>\n    <k>2</k>\n    <v>&lt;p&gt;</v>\n</row>", "<row>\n    <k>3</k>\n</row>"] \
+        and xm["spark.sql"] == [["STRUCT<n: DOUBLE>", 1.5, '<ROW id="x">\n    <a>1</a>\n</ROW>']] and "indent" in xm["bad option"] \
+        and xm["Pondra's SQL"] == [{"s": "STRUCT<a: STRING>"}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

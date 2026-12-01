@@ -90,7 +90,7 @@ impl Results {
 
     fn put(&self, key: String, version: u64, body: bytes::Bytes) {
         if body.len() > Self::BIGGEST {
-            return;
+            return; // (the body as kept, its JSON or CSV too: what the cache holds. Whether an answer may be kept is `query::answer_bytes`)
         }
         let bytes = body.len();
         let left = self.0.lock().unwrap().put(key, Cached { version, at: crate::clock::Instant::now(), body, refreshing: None }, bytes);

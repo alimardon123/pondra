@@ -95,57 +95,65 @@ def array_position(col, value):
                   f"array_position({x._name}, {v._name})")
 
 
-def _generated(sql, name, of):
-    """A generator's column (explode and its kin): `of` is the source column's name, which select looks up in the frame's
-    schema to refuse a map (a map is two columns, key and value, which one column can't be)."""
+def _generated(sql, name, of, src=None, kind=None):
+    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL) and `kind` (the
+    generator, as Spark names it) are for select, which plans `spark_generate(src, kind)` (`sparksql/generate.rs`, Spark's
+    rule) to learn the columns it makes: an array's element, a map's `key` and `value`, an array of structs' fields."""
     c = Column(sql, name)
     c._explode_of = of
+    c._gen = (src, kind) if src is not None else None
     return c
 
 
+def _gen_field(x, kind, name):
+    """One column of `spark_generate(x, kind)`'s rows, as its `unnest` gives them (one unnest, however many columns)."""
+    return f"get_field(unnest(spark_generate({x.sql}, {_lit(kind).sql})), {_lit(name).sql})"
+
+
 def explode(col):
-    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's)."""
+    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's).
+    A map's entries are two columns, `key` and `value`."""
     x = _col(col)
-    return _generated(f"unnest({x.sql})", "col", x._name)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "explode")
 
 
 def explode_outer(col):
-    """As explode, but a NULL or empty array keeps its row, with a NULL element."""
+    """As explode, but a NULL or empty array (or map) keeps its row, with a NULL element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    return _generated(f"unnest({kept})", "col", x._name)
+    return _generated(_gen_field(x, "explode_outer", "col"), "col", x._name, x.sql, "explode_outer")
 
 
 class _Columns(list):
     """A generator's columns (posexplode's `pos` and `col`), as select takes them: `df.select("*", F.posexplode("a"))`, and
-    `.alias("p", "v")` names them, as PySpark's does. Anything else a Column does is refused: they are two columns."""
+    `.alias("p", "v")` names them, as PySpark's does (`.alias("p", "k", "v")` a map's). Anything else a Column does is
+    refused: they are several columns."""
 
     def alias(self, *names):
+        last = self[-1] if self else None
+        if len(names) > len(self) and getattr(last, "_gen", None):  # (the generator's own columns: a map's key and value)
+            return _Columns([c.alias(n) for c, n in zip(self[:-1], names)] + [last.alias(*names[len(self) - 1:])])
         if len(names) != len(self):
             raise ValueError(f"alias: {len(self)} names for {len(self)} columns, not {len(names)}")
-        out = _Columns(c.alias(n) for c, n in zip(self, names))
-        for o, c in zip(out, self):
-            o._explode_of = getattr(c, "_explode_of", None)
-        return out
+        return _Columns(c.alias(n) for c, n in zip(self, names))
 
     def __getattr__(self, name):
         raise NotImplementedError(f"{name}: a generator's columns ({', '.join(c._name for c in self)}) are for select, and alias")
 
 
 def posexplode(col):
-    """The position and element of each element of the array, as two columns (`pos`, `col`), which select takes as its
-    columns (`df.select("*", F.posexplode("a"))`). A NULL or empty array drops its row."""
+    """The position (from 0) and element of each element of the array, as two columns (`pos`, `col`), which select takes as
+    its columns (`df.select("*", F.posexplode("a"))`); a map's entry is two, `key` and `value`. A NULL or empty array drops
+    its row."""
     x = _col(col)
-    return _Columns([_generated(f"unnest(range(0, cardinality({x.sql})))", "pos", x._name),
-                     _generated(f"unnest({x.sql})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
 
 
 def posexplode_outer(col):
     """As posexplode, but a NULL or empty array keeps its row, with NULL position and element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    pos = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE range(0, cardinality({x.sql})) END)"
-    return _Columns([_generated(f"unnest({pos})", "pos", x._name), _generated(f"unnest({kept})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode_outer", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
 
 
 def _int_arg(name, v):
@@ -173,16 +181,17 @@ def stack(n, *cols):
 
 
 def inline(col):
-    """Refused: an array of structs becomes a column per field, named as the struct's fields, which a call doesn't know;
-    explode the array and select the fields (col.field) in spark.sql or with F.expr."""
-    raise NotImplementedError("inline(col): one column per struct field, named as the struct's fields, and a call doesn't know "
-                              "those names; explode the array, then select the fields in spark.sql or F.expr")
+    """A row for each struct of an array of structs, a column for each of its fields, named as the struct names them (select
+    reads the names from the array's type); a NULL or empty array drops its row. It goes in a select, and `.alias(…)` names
+    its columns."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline")
 
 
 def inline_outer(col):
-    """Refused, as inline."""
-    raise NotImplementedError("inline_outer(col): one column per struct field, named as the struct's fields, and a call doesn't "
-                              "know those names; explode_outer the array, then select the fields in spark.sql or F.expr")
+    """As inline, but a NULL or empty array keeps its row, with NULL in each field's column."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline_outer")
 
 
 def sequence(start, stop, step=None):
@@ -637,10 +646,16 @@ def substring(c, pos, length):
 
 
 def concat(*cols):
-    """Null if any part is (PySpark's), unlike SQL's concat(): an array too (the node's || skips a NULL array)."""
+    """Texts (a number as its text), bytes or arrays joined, NULL where any part is: the node's `spark_concat`, which Spark
+    SQL's concat is too (SQL's concat skips a NULL)."""
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
-    nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE ({' || '.join(c.sql for c in cs)}) END)", f"concat({', '.join(c._name for c in cs)})")
+    return Column(f"spark_concat({', '.join(c.sql for c in cs)})", f"concat({', '.join(c._name for c in cs)})")
+
+
+def reverse(col):
+    """A text's characters in reverse order, or an array's elements: the node's `spark_reverse`, Spark SQL's reverse."""
+    x = _col(col)
+    return Column(f"spark_reverse({x.sql})", f"reverse({x._name})")
 
 
 def concat_ws(sep, *cols):
@@ -744,9 +759,75 @@ def encode(col, charset):
 
 
 def decode(col, charset):
-    """Refused: the node's cast of bytes to text stops at a byte that isn't UTF-8 (where Spark writes U+FFFD)."""
-    raise NotImplementedError(f"decode(col, {charset!r}): the node's cast of bytes to text stops at a byte that isn't UTF-8, where Spark "
-                              "writes U+FFFD; write CAST(col AS VARCHAR) in spark.sql where every value is UTF-8")
+    """Bytes as text in `charset` (UTF-8, US-ASCII, ISO-8859-1, UTF-16BE, UTF-16LE, UTF-16 or UTF-32): the node's
+    `spark_decode`, which refuses bytes that aren't the charset's, as Spark 4's decode does."""
+    x = _col(col)
+    return Column(f"spark_decode({x.sql}, {_lit(charset).sql})", f"decode({x._name}, {charset})")
+
+
+def _utf8_valid(name):
+    """`validate_utf8` and `try_validate_utf8`: the text where it is UTF-8 (an error, or NULL, where it isn't), the
+    node's `spark_<name>`."""
+    def go(str):  # noqa: A002 (PySpark's name)
+        x = _col(str)
+        return Column(f"spark_{name}({x.sql})", f"{name}({x._name})")
+    go.__name__ = name
+    return go
+
+
+validate_utf8, try_validate_utf8 = _utf8_valid("validate_utf8"), _utf8_valid("try_validate_utf8")
+
+
+def _xpath(name):
+    """`xpath` and its kin: an XPath 1.0 path, a literal (`F.lit('a/b/text()')`), evaluated on the XML text of each row, as
+    Spark's; the node's `spark_<name>`, which refuses text that isn't XML."""
+    def go(xml, path):
+        x, p = _col(xml), _col(path)
+        return Column(f"spark_{name}({x.sql}, {p.sql})", f"{name}({x._name}, {p._name})")
+    go.__name__ = name
+    return go
+
+
+xpath, xpath_boolean, xpath_double, xpath_number, xpath_float, xpath_int, xpath_long, xpath_short, xpath_string = (
+    _xpath(n) for n in ("xpath", "xpath_boolean", "xpath_double", "xpath_number", "xpath_float", "xpath_int", "xpath_long",
+                        "xpath_short", "xpath_string"))
+
+
+def _xml_options(options):
+    """An XML function's options as the node's literal map, `map(make_array(k, …), make_array(v, …))`: Spark's text (a bool
+    as `true` or `false`). The node reads the options Spark's XML functions have, and refuses the others by name."""
+    if not options:
+        return ""
+    keys = ", ".join(_lit(str(k)).sql for k in options)
+    values = ", ".join(_lit(str(v).lower() if isinstance(v, bool) else str(v)).sql for v in options.values())
+    return f", map(make_array({keys}), make_array({values}))"
+
+
+def schema_of_xml(xml, options=None):
+    """PySpark's schema_of_xml: the DDL Spark infers from a literal XML text (`STRUCT<a: BIGINT>`), the node's
+    `spark_schema_of_xml`. from_xml reads it as its schema."""
+    x = _lit(xml) if isinstance(xml, str) else xml
+    return Column(f"spark_schema_of_xml({x.sql}{_xml_options(options)})", f"schema_of_xml({x._name})")
+
+
+def from_xml(col, schema, options=None):
+    """PySpark's from_xml: each row's XML text read as the schema, the node's `spark_from_xml`. The schema is a DDL string
+    (`STRUCT<a: BIGINT>`, `a BIGINT`), a StructType, or schema_of_xml of a literal: a literal, as Spark's."""
+    if isinstance(schema, Column):
+        s = schema
+    elif isinstance(schema, str) or hasattr(schema, "fields"):
+        s = _lit(_json_ddl(schema))
+    else:
+        raise TypeError(f"from_xml(col, schema): the schema is a DDL string, a StructType or schema_of_xml(…), not {type(schema).__name__}")
+    x = _col(col)
+    return Column(f"spark_from_xml({x.sql}, {s.sql}{_xml_options(options)})", f"from_xml({x._name})")
+
+
+def to_xml(col, options=None):
+    """PySpark's to_xml: a struct as XML text, its fields a line each (`rowTag` names its element), the node's
+    `spark_to_xml`."""
+    x = _col(col)
+    return Column(f"spark_to_xml({x.sql}{_xml_options(options)})", f"to_xml({x._name})")
 
 
 # A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
@@ -1685,8 +1766,9 @@ def map_concat(*cols):
     if not ms:
         raise NotImplementedError("map_concat(): at least one map")
     nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
-    entries = ", ".join(f"map_entries({m.sql})" for m in ms)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map_from_entries(array_concat({entries})) END)",
+    # (the keys and the values each in one list: an empty map's, map(), are of no type, which a list of its entries can't be cast from)
+    keys, values = (", ".join(f"{part}({m.sql})" for m in ms) for part in ("map_keys", "map_values"))
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map(array_concat({keys}), array_concat({values})) END)",
                   f"map_concat({', '.join(m._name for m in ms)})")
 
 
@@ -1937,8 +2019,10 @@ def create_map(*cols):
     if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
         cols = tuple(cols[0])
     cs = [_arg(c) for c in cols]
-    if not cs or len(cs) % 2:
-        raise NotImplementedError("create_map: its arguments are keys and values in pairs, and at least one pair")
+    if not cs:  # (no entries: an empty map, as Spark's)
+        return Column("map(make_array(), make_array())", "map()")
+    if len(cs) % 2:
+        raise NotImplementedError("create_map: its arguments are keys and values in pairs")
     keys = ", ".join(c.sql for c in cs[0::2])
     values = ", ".join(c.sql for c in cs[1::2])
     return Column(f"map(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")
@@ -2114,7 +2198,7 @@ FALLBACK.update({"shuffle", "to_json", "flatten", "from_unixtime", "unix_timesta
 
 # PySpark's names for functions it names unlike their SQL: the math ones in upper case, the arguments a call
 # leaves out (`make_interval(…, 0)`, `overlay(…, -1)`), the one it hides (shuffle's seed), and an alias.
-_UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "hypot",
+_UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "expm1", "hypot",
           "pi", "radians", "regexp_like", "sec", "signum", "sin", "sinh", "tan", "tanh"}
 _FILL = {"make_dt_interval": ("0",) * 4, "make_interval": ("0",) * 7, "overlay": (None, None, None, "-1"),
          "regexp_instr": (None, None, "0"), "str_to_map": (None, ",", ":"),
@@ -2126,6 +2210,40 @@ _SHOWN = {"shuffle": 1}
 _LITS = {"array_join": (1, 2), "collate": (1,), "date_format": (1,), "format_string": (0,),
          "from_unixtime": (1,), "instr": (1,), "lpad": (2,), "rpad": (2,), "substring_index": (1,), "translate": (1, 2),
          "unix_timestamp": (1,)}
+
+
+def skewness(col):
+    """The population's skewness, as Spark's: the node's `spark_skewness` (NULL where every value is the same)."""
+    x = _col(col)
+    return Column(f"spark_skewness({x.sql})", f"skewness({x._name})")
+
+
+def kurtosis(col):
+    """The population's excess kurtosis, as Spark's: the node's `spark_kurtosis` (NULL where every value is the same)."""
+    x = _col(col)
+    return Column(f"spark_kurtosis({x.sql})", f"kurtosis({x._name})")
+
+
+def product(col):
+    """The values multiplied, as a DOUBLE (NULLs passed over), as Spark's: the node's `spark_product`."""
+    x = _col(col)
+    return Column(f"spark_product({x.sql})", f"product({x._name})")
+
+
+def conv(col, fromBase, toBase):
+    """A number's digits in base `fromBase` as digits in base `toBase` (a negative one writes it signed), as Spark's:
+    the node's `spark_conv`."""
+    x = _col(col)
+    return Column(f"spark_conv({x.sql}, {int(fromBase)}, {int(toBase)})", f"conv({x._name}, {int(fromBase)}, {int(toBase)})")
+
+
+def grouping_id(*cols):
+    """The grouping bits of `cols`, the first the highest, as a BIGINT; with none, of every column the group (a cube, a
+    rollup, grouping sets) is by, which `agg` puts in for `grouping_id()`."""
+    cs = [_col(c) for c in cols]
+    if not cs:
+        return Column("grouping_id()", "grouping_id()")
+    return Column(f"CAST(grouping({', '.join(c.sql for c in cs)}) AS BIGINT)", f"grouping_id({', '.join(c._name for c in cs)})")
 
 
 def __getattr__(name):

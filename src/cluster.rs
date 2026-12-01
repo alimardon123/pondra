@@ -673,7 +673,9 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
 pub fn client(token: Option<String>, release: &str) -> reqwest::Client {
     let mut headers: reqwest::header::HeaderMap = token.iter().filter_map(|t| format!("Bearer {t}").parse().ok()).map(|v| (reqwest::header::AUTHORIZATION, v)).collect();
     headers.extend(crate::format::headers(release).into_iter().filter_map(|(k, v)| Some((reqwest::header::HeaderName::from_static(k), v.parse().ok()?)))); // (who calls: ADR-039)
-    let client = |b: reqwest::ClientBuilder| crate::tls::client(b).default_headers(headers.clone()).build(); // (HTTPS between nodes: `tls.rs`)
+    // (a member that is gone without refusing, its host blackholed, is passed in 5 s, not the system's ~2 min: a node's calls
+    // to its members treat a connect that times out as a member not reached, `Http::unreached`)
+    let client = |b: reqwest::ClientBuilder| crate::tls::client(b.connect_timeout(std::time::Duration::from_secs(5))).default_headers(headers.clone()).build(); // (HTTPS between nodes: `tls.rs`)
     client(reqwest::Client::builder()).unwrap_or_else(|e| {
         // (a minimal container image with no CA certificates: nodes talk plain HTTP anyway)
         eprintln!("HTTPS calls out will fail: {e} (install the ca-certificates package)");
@@ -800,6 +802,29 @@ fn relock(t: &Term, node: &Arc<crate::node_state::NodeState>) {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+
+    /// A member whose host doesn't answer a connect (blackholed: here a listener whose queue is full, so the system drops
+    /// the next connect's SYN) is passed in seconds, as not reached, not after the system's ~2 min of SYN retries.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_member_that_never_answers_a_connect_is_passed_in_seconds() {
+        use std::time::Duration;
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = s.listen(1).unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut held = vec![]; // (connected, never accepted: the queue fills, then a connect hangs)
+        while let Ok(c) = tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr)).await {
+            held.push(c.unwrap());
+            assert!(held.len() < 64, "the listener's queue never filled");
+        }
+        let t = std::time::Instant::now();
+        let call = super::client(None, "test").post(format!("http://{addr}/cluster/beat")).send();
+        let e = tokio::time::timeout(Duration::from_secs(20), call).await.expect("passed in seconds, not minutes").unwrap_err();
+        assert!(e.is_connect() || e.is_timeout(), "taken for a member not reached (`Http::unreached`): {e}");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        drop((held, l));
+    }
 
     /// A form's `Net` that makes the nodes' clients itself, counting each it makes and the token it was given.
     #[derive(Default)]

@@ -73,7 +73,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), shape: Default::default(), ended: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), shape: Default::default(), ended: Default::default(), late: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -135,6 +135,7 @@ struct Backend {
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
     shape: std::sync::Mutex<Option<crate::pg_types::Shape>>, // (the columns of the query whose rows may go to `told` as its plan makes them: `streamed`)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
+    late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
 }
 
 /// What a statement drops of the statements the protocol prepared (a Parse's), as Postgres's does.
@@ -517,6 +518,18 @@ fn said(e: &PgWireError) -> String {
 fn worded(e: anyhow::Error, shows_code: bool) -> PgWireError {
     let (_, code, words) = crate::codes::answer(&e, shows_code);
     PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), code.into(), words)))
+}
+
+/// A COPY's error, with the rows it wrote before it as its detail: each 32 MB of its data is committed as it comes (`load`), so
+/// one refused past its first chunk keeps the chunks before it (12-01 audit M3).
+fn written_before(e: PgWireError, rows: u64) -> PgWireError {
+    match e {
+        PgWireError::UserError(mut info) if rows > 0 => {
+            info.detail = Some(format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes"));
+            PgWireError::UserError(info)
+        }
+        e => e,
+    }
 }
 
 /// An error whose words quote no routine's code (a COPY's form, a parameter's value, a value's cast): the same for every
@@ -993,10 +1006,15 @@ impl Backend {
             true => {
                 let null = regex::Regex::new(&format!("^{}$", regex::escape(&null))).map_err(|e| err(e.into()))?;
                 let as_text = Arc::new(Schema::new(schema.fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect::<Vec<_>>()));
-                let reader = datafusion::arrow::csv::ReaderBuilder::new(as_text).with_header(header).with_delimiter(delimiter).with_null_regex(null);
+                let reader = datafusion::arrow::csv::ReaderBuilder::new(as_text.clone()).with_header(header).with_delimiter(delimiter).with_null_regex(null);
                 let lines = crate::pg_copy::csv_blank_lines(text);
                 let batches = reader.build(std::io::Cursor::new(lines.as_bytes())).map_err(|e| err(copy_refused(&given, e)))?.collect::<Result<Vec<_>, _>>().map_err(|e| err(copy_refused(&given, e)))?;
-                batches.iter().map(|b| b.columns().to_vec()).collect()
+                // (one set for the chunk, as text's: the reader's 1,024-row batches were each a commit of their own, waited for
+                // in turn, and a row refused left the ones before it written: 12-01 audit M3)
+                match batches.is_empty() {
+                    true => vec![],
+                    false => vec![datafusion::arrow::compute::concat_batches(&as_text, &batches).map_err(|e| err(e.into()))?.columns().to_vec()],
+                }
             }
             false => vec![crate::pg_copy::text_columns(text, &given, delimiter, &null, header).map_err(&err)?],
         };
@@ -1009,8 +1027,10 @@ impl Backend {
             let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
             let left_out = rules.left_out(&given); // (the columns not given take their DEFAULT, or are null)
             let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false };
-            // (each set is committed as it comes, as before: a set refused leaves the ones before it written. Without a column
-            // list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07 audit M1)
+            // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
+            // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
+            // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
+            // audit M1)
             let placed = p.copy.columns.is_empty().then(|| (p.copy.table.clone(), writer.meta().placed()));
             let queued = crate::log::placed_as(placed, writer.put(crate::rules::Rows::Named(b, left_out), src)).await.map_err(|r| err(r.into()))?;
             let rows = queued.rows.rows().num_rows() as u64;
@@ -1044,7 +1064,7 @@ impl Backend {
             if crate::query::handed().is_some() {
                 return Ok((None, batches)); // (its rows went to `told` as its plan made them: nothing to keep, `remembered`)
             }
-            let keep = match batches.iter().map(|b| b.get_array_memory_size()).sum::<usize>() <= crate::app::Results::BIGGEST {
+            let keep = match crate::query::answer_bytes(&batches) <= crate::app::Results::BIGGEST {
                 true => Some(crate::answer::ipc(&batches)?.into()),
                 false => None, // (a big answer: `Results` keeps none past `Results::BIGGEST`, nor encodes it to find out)
             };
@@ -1633,6 +1653,7 @@ impl CopyHandler for Backend {
         };
         // (a chunk refused ends the COPY: pgwire answers it, and drops what the client still sends, so its bytes go too)
         if let Err(e) = self.load(&mut p, false).await {
+            let e = written_before(e, p.rows);
             p.load.end(Some(said(&e)));
             return Err(e);
         }
@@ -1647,7 +1668,7 @@ impl CopyHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let Some(mut p) = self.copy.lock().unwrap().take() else { return Err(self.err()(anyhow::anyhow!("COPY done without a COPY"))) };
-        let loaded = self.load(&mut p, true).await;
+        let loaded = self.load(&mut p, true).await.map_err(|e| written_before(e, p.rows));
         p.load.end(loaded.as_ref().err().map(said));
         loaded?;
         // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
@@ -1951,6 +1972,22 @@ impl ExtendedQueryHandler for Backend {
         // (pgwire writes the rows this Execute sends inside this call, so the drain counts the call until they are written)
         let _busy = self.app.lake.node.drain.busy();
         let out = self._on_execute(&mut Corked::new(client), message).await;
+        // (what a statement said after its rows, once a portal read a few at a time has sent its last, `do_query`; one whose
+        // portal went before its end, its rows' stream with it, is let go)
+        let said: Vec<crate::answer::Notice> = {
+            let mut said = vec![];
+            self.late.lock().unwrap().retain(|e| match e.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(status) => {
+                    said.extend(status.notices);
+                    false
+                }
+                None => Arc::strong_count(e) > 1,
+            });
+            said
+        };
+        for n in said {
+            client.feed(notice(n)).await?;
+        }
         self.forgotten(client.portal_store());
         if self.app.lake.node.drain.draining() {
             client.flush().await?; // (a node stopping writes the rows now, while the drain still counts this call)
@@ -2044,6 +2081,12 @@ impl ExtendedQueryHandler for Backend {
                 Response::Query(mut rows) if max_rows == 0 => {
                     let n = rows_out(client, &mut rows, ended).await?;
                     Ok(Response::Execution(Tag::new(rows.command_tag()).with_rows(n)))
+                }
+                // (a portal read a few rows an Execute, JDBC's fetchSize: pgwire writes them, across Executes, and what its
+                // statement said after them is written once they are all sent, `on_execute`: 12-01 audit L8)
+                out @ Response::Query(_) => {
+                    self.late.lock().unwrap().extend(ended);
+                    Ok(out)
                 }
                 out => Ok(out),
             },
