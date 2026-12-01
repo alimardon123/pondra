@@ -358,7 +358,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, scope: &c
     if over.live < 2 {
         return Ok(refused("one node"));
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, false, scope).await? else { return Ok(None) };
+    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, forced(), scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
         return Ok(refused("every other member runs another release"));
@@ -441,9 +441,13 @@ pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, 
 
 tokio::task_local! {
     /// The statement asked to run across the cluster even where it may not pay (`/sql?spread=1`, `statement::run`): an
-    /// `INSERT … SELECT` it runs is shuffled then too (`shuffled_insert`), as its query alone would be (`query`'s `force`).
+    /// `INSERT … SELECT` or `COPY … TO` it runs is spread then too however small (`writers`, `shuffled_insert`), as its
+    /// query alone would be (`query`'s `force`).
     pub static SPREAD: bool;
 }
+
+/// Whether the statement running asked to spread (`SPREAD`).
+fn forced() -> bool { SPREAD.try_with(|forced| *forced).unwrap_or(false) }
 
 /// `insert`'s query shuffled (`shuffle`), its members writing its last step's rows into `table`'s folder (`write_last`),
 /// each part with a block of row ids of its own: their columns and files, for the leader to record in one commit. None:
@@ -454,7 +458,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
     if over.live < 2 {
         return Ok(None);
     }
-    let forced = SPREAD.try_with(|forced| *forced).unwrap_or(false);
+    let forced = forced();
     let Some(Main { tables, main, .. }) = sliced(lake, over.live, sql, forced, scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
@@ -674,19 +678,20 @@ fn stage_ctx(ctx: &SessionContext) -> Arc<datafusion::execution::TaskContext> {
 }
 
 /// Every partition of `plan` run into a bucket of its own: what this node passes on, held in
-/// memory while it is small and on this node's disk beyond, so a stage's result isn't bounded by
-/// memory (`spill.rs`). Its buckets are node `here`'s: in its folder, counted into its counters.
+/// memory while it is small and the node's memory lets it, and on this node's disk beyond, so a stage's result isn't
+/// bounded by memory (`spill.rs`, `Buckets`). Its buckets are node `here`'s: in its folder, counted into its counters.
 async fn drain(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>, job: &str, name: &str, here: &NodeState) -> Result<Vec<Spill>> {
     let dir = crate::spill::dir(job, here)?;
     let runs = (0..plan.output_partitioning().partition_count()).map(|p| {
         let (plan, ctx, dir) = (plan.clone(), ctx.clone(), dir.clone());
         let name = format!("{name}-{p}");
         async move {
-            let (mut spill, mut rows) = (Spill::new(dir, name, &here.metrics), plan.execute(p, ctx)?);
+            let mut spill = crate::spill::Buckets::new(vec![Spill::new(dir, name.clone(), &here.metrics)], format!("shuffle bucket {name}"), ctx.memory_pool());
+            let mut rows = plan.execute(p, ctx)?;
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
-                spill.push(b?)?;
+                spill.push(0, b?)?;
             }
-            Ok::<_, anyhow::Error>(spill)
+            Ok::<_, anyhow::Error>(spill.into_inner().pop().expect("its one bucket"))
         }
     });
     futures::future::try_join_all(runs).await
@@ -2229,7 +2234,8 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
         return Ok((with_shown(job.shape.clone(), analyze, &top)?, out));
     }
     // Split by the exchange's hash (the same on every node): a bucket per node and partition. A
-    // bucket past 64 MB goes to this node's disk as it is filled, so a shuffle isn't bounded by memory.
+    // bucket past 64 MB, or the biggest when the node's memory refuses more, goes to this node's disk as it is filled,
+    // so a shuffle isn't bounded by memory (`spill::Buckets`).
     let x = &job.exchanges[sh.step];
     let mut keys: Option<crate::join_filters::Sent> = None;
     let made = match x.plan.output_partitioning().clone() {
@@ -2365,7 +2371,8 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
 }
 
 /// Every partition of `plan` run and split by the exchange's hash into a bucket per node and
-/// partition — as it runs, so a step's output is bounded by this node's disk, not by its memory.
+/// partition — as it runs, so a step's output is bounded by this node's disk, not by its memory: each run's buckets
+/// hold in memory only what the node's memory lets them (`spill::Buckets`), however many they are.
 /// Hashing into `nodes × parts` buckets does both splits at once: bucket `i` goes to node
 /// `i / parts` and lands in partition `i % parts`, which is the partition DataFusion itself would
 /// put the row in (`hash % parts`), so a receiving node needs no second pass and the operators
@@ -2378,7 +2385,7 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
     let runs = (0..plan.output_partitioning().partition_count()).map(|p| {
         let (plan, ctx, dir, exprs, tag, summed) = (plan.clone(), ctx.clone(), dir.clone(), exprs.clone(), tag.to_string(), summed.clone());
         async move {
-            let mut into: Vec<Spill> = (0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect();
+            let mut into = crate::spill::Buckets::new((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect(), format!("shuffle buckets {tag}-p{p}"), ctx.memory_pool());
             let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap)).transpose()?, exprs.clone());
             let (mut split, mut rows) = (BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)?, plan.execute(p, ctx)?);
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
@@ -2388,13 +2395,13 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
                 }
                 split.partition(b, |i, b| {
                     if only.is_none_or(|me| i / parts == me) && wrote.is_ok() {
-                        wrote = into[i].push(b); // (after a refusal nothing more is written, and the refusal is kept as it was: its SQLSTATE too)
+                        wrote = into.push(i, b); // (after a refusal nothing more is written, and the refusal is kept as it was: its SQLSTATE too)
                     }
                     Ok(())
                 })?;
                 wrote?;
             }
-            Ok::<_, anyhow::Error>((into, keys))
+            Ok::<_, anyhow::Error>((into.into_inner(), keys))
         }
     });
     let (mut out, mut summary): (Vec<Spill>, Option<crate::join_filters::Keys>) = ((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}"), metrics)).collect(), None);
