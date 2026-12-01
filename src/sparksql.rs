@@ -26,6 +26,7 @@ mod sentences;
 mod moments;
 mod round;
 mod text;
+mod xpath;
 pub use functions::{spark_functions, SPARK};
 
 /// Spark SQL, as a language of the registry's (`languages.rs`): its text read with Spark's grammar and turned into
