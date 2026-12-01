@@ -81,7 +81,7 @@ def prepare_hits(data):
 
 
 def prepare(data):
-    """tpchgen Parquet -> money as DOUBLE, 122,880-row row groups, Snappy (as tpchgen writes).
+    """tpchgen Parquet -> money as DOUBLE, strings as plain strings (not string_view, which Bodo can't read), 122,880-row row groups, Snappy (as tpchgen writes).
     Also a copy with upper-case column names, which Bodo's TPC-H code expects (renaming on read
     breaks its filter pushdown)."""
     import pyarrow as pa, pyarrow.parquet as pq
@@ -90,7 +90,7 @@ def prepare(data):
         os.makedirs(folder, exist_ok=True)
         for t in TABLES:
             f = pq.ParquetFile(os.path.join(data, f"{t}.parquet"))
-            schema = pa.schema([pa.field(name(x.name), pa.float64() if pa.types.is_decimal(x.type) else x.type) for x in f.schema_arrow])
+            schema = pa.schema([pa.field(name(x.name), pa.float64() if pa.types.is_decimal(x.type) else pa.string() if pa.types.is_string_view(x.type) else x.type) for x in f.schema_arrow])
             with pq.ParquetWriter(os.path.join(folder, f"{t}.parquet"), schema, compression="snappy") as w:
                 for b in f.iter_batches(batch_size=122_880):
                     w.write_table(pa.Table.from_batches([b.rename_columns(schema.names)]).cast(schema), row_group_size=122_880)
@@ -142,7 +142,7 @@ if engine.startswith("duckdb"):
     print(json.dumps({"load": time.time() - t0, "version": duckdb.__version__}), flush=True)
     qs = json.load(open(os.path.join(repos, "sql.json")))
     for q in queries:
-        report(q, lambda: con.execute(qs[str(q)]).to_arrow_table())
+        report(q, lambda: con.sql(qs[str(q)]).to_arrow_table())
 
 elif engine.startswith("clickhouse"):
     import re, shutil, subprocess, tempfile, pyarrow as pa, pyarrow.parquet as pq
@@ -292,7 +292,7 @@ def run_engine(engine, python, qs_left, env):
         p.wait()
         if left:  # the next query failed or took too long
             err = p.stderr.read()[-400:]
-            out[left[0]] = {"q": left[0], "error": err.strip().splitlines()[-1] if err.strip() else f"exit {p.returncode}"}
+            out[left[0]] = {"q": left[0], "error": f"exit {p.returncode}" + (f": {err.strip().splitlines()[-1]}" if err.strip() else "")}
             print(f"  {engine:17} q{left[0]:<2} FAILED: {out[left[0]]['error'][:120]}", flush=True)
             left = left[1:]
     return out
