@@ -1159,13 +1159,15 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
     }
     let Some(c) = SHOW.captures(sql) else { return Ok(None) };
     let word = c[1].split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let name = {
+    let (name, options) = {
         let mut p = Parser::new(&GenericDialect {}).try_with_sql(&c[2])?;
         let n = crate::text::object(&p.parse_object_name(false)?);
-        ensure!(p.peek_token().token == Token::EOF, "SHOW CREATE {} name", word.to_uppercase());
-        n
+        let options = p.parse_options(Keyword::WITH)?;
+        ensure!(p.peek_token().token == Token::EOF, "SHOW CREATE {} name [WITH (format = '…')]", word.to_uppercase());
+        (n, options)
     };
     let wanted = kind(&word).context("SHOW CREATE TABLE | VIEW | MATERIALIZED VIEW | FUNCTION | PROCEDURE | TASK | SCHEMA | ROLE | DATABASE | SHARE name")?;
+    let written = written_as(&options, wanted.name)?;
     let here = crate::naming::lake_name(lake);
     let parts: Vec<&str> = name.split('.').collect();
     if let ([n], "relation") = (&parts[..], wanted.family) {
@@ -1184,6 +1186,17 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
         }
     }).min_by_key(|o| o.lake != here); // (this lake's schema before an attached lake's name)
     let o = found.with_context(|| format!("no {word} {name}"))?;
+    if let Some((publisher, level)) = written {
+        let text = (publisher.write)(lake, o, level, scope).await?;
+        return Ok(Some(format!("SELECT {} AS definition", literal(&text))));
+    }
+    Ok(Some(format!("SELECT {} AS definition", literal(&script(lake, o, &name, scope).await?))))
+}
+
+/// The statements that make `o` again, its comments and what it means included, as `SHOW CREATE` gives them (`name`:
+/// as it was asked for, for what is said when they aren't shown).
+pub async fn script(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Result<String> {
+    let here = crate::naming::lake_name(lake);
     let def = o.definition.as_ref().with_context(|| format!("{} {name}: {}", o.kind, match o.kind {
         _ if o.lake != here && o.family() != "relation" => "it is made by a node of its own lake: SHOW CREATE it there",
         "secret" => "a secret's values are never shown",
@@ -1252,7 +1265,81 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
         }
         script.extend(questions_sql(&format!("ALTER {word} {named}"), entry.as_ref())); // (a view's questions: `questions.rs`)
     }
-    Ok(Some(format!("SELECT {} AS definition", literal(&format!("{};", script.join(";\n"))))))
+    Ok(format!("{};", script.join(";\n")))
+}
+
+/// One more way `SHOW CREATE <kind> name WITH (format = '…')` writes a thing than as the SQL that makes it again: a
+/// diagram (`mermaid`), a model file (`ossie`). An extension registers each (`semantic`: `publish.rs`); `sql` is the
+/// core's own.
+pub struct Publisher {
+    pub format: &'static str,
+    /// The kinds it writes (`schema`).
+    pub kinds: &'static [&'static str],
+    /// Its levels, its default first; none when it takes no `level`.
+    pub levels: &'static [&'static str],
+    /// The text, of the object as the caller may see it, at a level of `levels` ("" when it has none).
+    pub write: for<'a> fn(&'a Lake, &'a Object, &'a str, &'a Scope) -> BoxFuture<'a, Result<String>>,
+}
+
+/// The registry's publishers section: each format once.
+#[derive(Default)]
+pub struct Publishers(Vec<&'static Publisher>);
+
+impl crate::registry::Section for Publishers {
+    const NAME: &'static str = "publishers";
+}
+
+impl Publishers {
+    pub fn add(&mut self, p: &'static Publisher) {
+        assert!(p.format != "sql" && self.0.iter().all(|o| o.format != p.format), "two publishers write format = '{}'", p.format);
+        self.0.push(p);
+    }
+}
+
+/// `SHOW CREATE`'s `WITH (format = '…', level = '…')`: None for SQL (the default), else the publisher that writes the
+/// format and the level it is asked for. Each refusal names what is taken.
+pub(crate) fn written_as(options: &[datafusion::sql::sqlparser::ast::SqlOption], kind: &str) -> Result<Option<(&'static Publisher, &'static str)>> {
+    use datafusion::sql::sqlparser::ast::{Expr, SqlOption, Value as V};
+    let mut said: BTreeMap<String, String> = BTreeMap::new();
+    for o in options {
+        let SqlOption::KeyValue { key, value } = o else { return Err(crate::codes::coded("42601", format!("SHOW CREATE … WITH ({o}): its options are format = '…' and level = '…'"))) };
+        let k = key.value.to_lowercase();
+        let v = match value {
+            Expr::Value(v) => match &v.value {
+                V::SingleQuotedString(s) => s.to_lowercase(),
+                _ => return Err(crate::codes::coded("42601", format!("SHOW CREATE … WITH ({k} = {value}): a {k} is a string ({k} = '…')"))),
+            },
+            _ => return Err(crate::codes::coded("42601", format!("SHOW CREATE … WITH ({k} = {value}): a {k} is a string ({k} = '…')"))),
+        };
+        if !matches!(k.as_str(), "format" | "level") {
+            return Err(crate::codes::coded("42601", format!("SHOW CREATE … WITH ({k} = …): its options are format = '…' and level = '…'")));
+        }
+        if said.insert(k.clone(), v).is_some() {
+            return Err(crate::codes::coded("42601", format!("SHOW CREATE … WITH (…): {k} is said twice")));
+        }
+    }
+    let all: &[&'static Publisher] = crate::registry::get().find::<Publishers>().map_or(&[], |p| &p.0);
+    let formats = || std::iter::once("sql").chain(all.iter().map(|p| p.format)).map(|f| format!("'{f}'")).collect::<Vec<_>>().join(", ");
+    let format = said.get("format").map_or("sql", String::as_str);
+    if format == "sql" {
+        return match said.get("level") {
+            Some(_) => Err(crate::codes::coded("42601", "SHOW CREATE … WITH (level = …): a level is a diagram's or a model's, and SQL has none (format = 'mermaid', level = 'logical')")),
+            None => Ok(None),
+        };
+    }
+    let p = all.iter().find(|p| p.format == format).ok_or_else(|| crate::codes::coded("22023", format!("SHOW CREATE … WITH (format = '{format}'): the formats are {}", formats())))?;
+    if !p.kinds.contains(&kind) {
+        let kinds = p.kinds.iter().map(|k| k.to_uppercase()).collect::<Vec<_>>().join(" or ");
+        return Err(crate::codes::coded("0A000", format!("SHOW CREATE {} … WITH (format = '{format}'): format = '{format}' writes a {kinds}", kind.to_uppercase())));
+    }
+    let level = match (said.get("level"), p.levels) {
+        (None, levels) => levels.first().copied().unwrap_or(""),
+        (Some(l), []) => return Err(crate::codes::coded("42601", format!("SHOW CREATE … WITH (format = '{format}', level = '{l}'): format = '{format}' takes no level"))),
+        (Some(l), levels) => levels.iter().copied().find(|x| x == l).ok_or_else(|| {
+            crate::codes::coded("22023", format!("SHOW CREATE … WITH (level = '{l}'): format = '{format}''s levels are {}", levels.iter().map(|x| format!("'{x}'")).collect::<Vec<_>>().join(", ")))
+        })?,
+    };
+    Ok(Some((p, level)))
 }
 
 /// An entry's questions (`questions.rs`), each as the statement that adds it after `head`: read from the entry's JSON

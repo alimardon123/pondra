@@ -59,6 +59,10 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::front::Trees>().add(tree_pass());
         r.section_mut::<crate::front::Trees>().add(calls_pass());
         ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
+        #[cfg(feature = "lake")] // (SHOW CREATE is a node's: `objects.rs`)
+        r.section_mut::<crate::objects::Publishers>().add(&crate::publish::MERMAID);
+        #[cfg(feature = "lake")]
+        r.section_mut::<crate::objects::Publishers>().add(&crate::publish::OSSIE);
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "about_options", columns: crate::about::COLUMNS, rows: crate::lists::Rows::Built(crate::about::rows) });
     },
 };

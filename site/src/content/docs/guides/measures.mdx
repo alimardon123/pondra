@@ -376,3 +376,69 @@ join onto a view takes the view's `PRIMARY KEY` as a key.
 To find every measure and key in a lake, use `pondra.find` (see the [system tables](/pondra/sql/system-tables/#parts-and-finding-things)),
 or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
 To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).
+
+## Draw the schema
+
+`SHOW CREATE SCHEMA` writes a schema again as SQL. With `WITH (format = 'mermaid')` it draws it instead, as one
+[Mermaid](https://mermaid.js.org/syntax/entityRelationshipDiagram.html) `erDiagram` in its `definition`, which GitHub,
+GitLab and most Markdown viewers draw.
+
+```sql
+CREATE SCHEMA shop;
+CREATE TABLE shop.customers (id BIGINT, email VARCHAR, PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED);
+CREATE TABLE shop.orders (id BIGINT, customer_id BIGINT, amount DOUBLE, PRIMARY KEY (id) NOT ENFORCED,
+  FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED);
+CREATE VIEW shop.sales AS SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
+SHOW CREATE SCHEMA shop WITH (format = 'mermaid');
+```
+
+```text
+CONCEPTUAL_OUTPUT
+```
+
+- `level = 'conceptual'`, the default, draws the tables and views that have a key or a link, and their links.
+- `level = 'logical'` draws every table and view of the schema with its columns and their types. A column of a key
+  is marked `PK` (`UK` for a `UNIQUE` one), a link's column `FK`, and a measure shows its expression.
+- A link is drawn many to one, or one to one when its columns are its own table's key; solid when its table's key
+  holds its columns, dashed when not. Whether a column may be NULL isn't drawn.
+- A link to a table of another schema draws that table by its name, with nothing inside.
+- What is drawn is what you may see: a column you may not read isn't drawn, and neither is a key or link that names one.
+- `format = 'sql'` is the default and gives the statements, as `SHOW CREATE SCHEMA shop` does. A `level` with it is
+  refused (`42601`), and so is an unknown format or level (`22023`) or a format for a kind it doesn't draw (`0A000`).
+
+```sql
+SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical');
+```
+
+```text
+LOGICAL_OUTPUT
+```
+
+## Write it as an Ossie model
+
+[Apache Ossie](https://ossie.apache.org/) (incubating) is the open format other tools read a semantic model in: YAML
+of datasets, their fields and keys, the relationships between them, and metrics. `WITH (format = 'ossie')` writes a
+schema as one, or `SHOW CREATE VIEW v WITH (format = 'ossie')` one view.
+
+```sql
+SHOW CREATE SCHEMA shop WITH (format = 'ossie');
+```
+
+```text
+OSSIE_OUTPUT
+```
+
+- The model is the schema: its comment is the `description`, and its instructions, synonyms and questions are the
+  `ai_context`.
+- Each table and view is a dataset, its key facts its `primary_key` and `unique_keys`, each column that isn't a measure
+  a field with its `datatype`.
+- A view with measures over one table is written over that table, as Ossie means a model: the table (with the view's
+  `WHERE`, as a query) is its `source`, each field is its expression and each measure a metric of its aggregate,
+  the table's columns written `source.c` and a measure it names written out. A view with measures over a join is its
+  own `source`, each measure `AGG(source.m)`.
+- Links between the schema's tables are its `relationships`. One to a table of another schema can't be, and the
+  document's head says so in a comment, as it says anything else it leaves out.
+- Each dataset carries the statements that make it again (labels, formats, tags and questions too) under
+  `nonportable_extensions`, vendor `PONDRA`, which other tools keep as they are.
+- What is written is what you may see, as for the diagram, and a view's code only if you may see code.
+- The version written is the spec's current draft, `0.3.0.dev0`. `format = 'ossie'` takes no `level` (`42601`).
