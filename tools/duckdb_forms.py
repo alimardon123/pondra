@@ -149,6 +149,8 @@ FORMS = {
     "time_bucket": "SELECT time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-01-01 10:35:00') AS a, time_bucket(INTERVAL '1 week', TIMESTAMP '2026-03-17 10:00:00') AS b, time_bucket(INTERVAL '1 month', TIMESTAMP '2026-03-17 10:00:00') AS c, time_bucket(INTERVAL '1 week', DATE '2026-03-17') AS d, time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-03-17 10:35:00', INTERVAL '15 minutes') AS e",
     "COLUMNS(* EXCLUDE (…)) in an aggregate": "SELECT max(COLUMNS(* EXCLUDE (l, s, g))) FROM t UNION ALL SELECT min(COLUMNS(* EXCLUDE (l, s, g))) FROM t",
     "struct star s.*": "SELECT s.*, id FROM t",
+    "histogram": "SELECT histogram(k) AS h, histogram(y) AS hy FROM t, u WHERE t.id < 3 AND u.id = 1",
+    "struct_insert": "SELECT struct_insert({'a': 1}, b := 2) AS b, struct_insert(s, c := id) AS c FROM t WHERE id < 2",
     "age, Postgres's too": "SELECT age(TIMESTAMP '2026-12-01', TIMESTAMP '2026-01-01') AS a, age(TIMESTAMP '2026-12-01 10:00', TIMESTAMP '2026-01-15 12:00') AS b, age(DATE '2026-01-15', DATE '2026-03-01') AS c",
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
 }
@@ -168,8 +170,6 @@ GAPS = {
     "SHOW TABLES": ("SHOW TABLES", "2026-12-15", "differs", "SHOW TABLES lists every schema's tables, information_schema's too, in four columns; DuckDB's lists the current schema's names"),
     "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
     "unnest recursive": ("SELECT unnest([[1, 2], [3]], recursive := true) AS v", "2027-01-15", "refused", "unnest(…, recursive := true)"),
-    "struct_insert": ("SELECT struct_insert({'a': 1}, b := 2) AS b", "2026-12-15", "refused", "struct_insert: a field added to a struct"),
-    "histogram": ("SELECT histogram(k) AS h FROM t", "2026-12-15", "refused", "histogram(x)"),
     "kurtosis, skewness, entropy": ("SELECT kurtosis(x) AS a, skewness(x) AS b, entropy(k) AS c FROM t", "2027-01-15", "refused", "kurtosis, skewness, entropy"),
     "COLUMNS lambda": ("SELECT COLUMNS(c -> c LIKE 'i%') FROM u", "2027-01-15", "refused", "COLUMNS(c -> …)"),
     "list_transform with index": ("SELECT list_transform([7, 8], (x, i) -> x + i) AS a", "2027-01-15", "refused", "a lambda's second parameter, the index"),

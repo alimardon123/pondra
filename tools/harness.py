@@ -30548,7 +30548,7 @@ def duckdb_forms():
         if isinstance(v, (list, tuple)):
             return tuple(norm(x) for x in v)
         if isinstance(v, dict):
-            return tuple(sorted((k, norm(x)) for k, x in v.items()))
+            return tuple(sorted((norm(k), norm(x)) for k, x in v.items()))
         return str(v)
 
     def answers(form):  # (Pondra's and DuckDB's: column names and sorted rows, or ("ERR", why))

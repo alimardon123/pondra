@@ -431,12 +431,18 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::split_regex());
     ctx.register_udf(duck::age());
     ctx.register_udaf(duck::product());
+    ctx.register_udaf(duck::histogram());
+    ctx.register_udf(duck::struct_insert());
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
 /// `string_split_regex` (Postgres's `regexp_split_to_array`) and the aggregate `product`.
 mod duck {
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, StringBuilder};
+    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::UInt64Type;
+    use datafusion::logical_expr::ReturnFieldArgs;
+    use std::collections::HashMap;
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
     use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
     use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
@@ -451,6 +457,10 @@ mod duck {
     pub(super) fn split_regex() -> ScalarUDF {
         ScalarUDF::new_from_impl(SplitRegex(Signature::string(2, Volatility::Immutable), vec!["regexp_split_to_array".into(), "str_split_regex".into()]))
     }
+
+    pub(super) fn histogram() -> AggregateUDF { AggregateUDF::from(Histogram(Signature::any(1, Volatility::Immutable))) }
+
+    pub(super) fn struct_insert() -> ScalarUDF { ScalarUDF::new_from_impl(StructInsert(Signature::variadic_any(Volatility::Immutable))) }
 
     pub(super) fn age() -> ScalarUDF { ScalarUDF::new_from_impl(Age(Signature::any(2, Volatility::Immutable))) }
 
@@ -602,6 +612,131 @@ mod duck {
         }
         let nanos = ((hour * 3600 + min * 60 + sec) * 1_000_000 + micros) * 1000;
         Some(IntervalMonthDayNano::new((sign * (year * 12 + month)) as i32, (sign * day) as i32, sign * nanos))
+    }
+
+    /// DuckDB's `histogram(x)`: a MAP of each value to how many rows hold it, the values in order, NULLs left out; NULL
+    /// over no value.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Histogram(Signature);
+
+    /// A histogram's MAP entries: the value, and its count.
+    fn entries(key: &DataType) -> FieldRef {
+        let pair = vec![Field::new("key", key.clone(), false), Field::new("value", DataType::UInt64, true)];
+        Arc::new(Field::new("entries", DataType::Struct(pair.into()), false))
+    }
+
+    impl AggregateUDFImpl for Histogram {
+        fn name(&self) -> &str { "histogram" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+            let [t] = args else { return plan_err!("histogram takes one value") };
+            Ok(DataType::Map(entries(t), false))
+        }
+        fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+            let DataType::Map(entries, _) = args.return_field.data_type() else { return exec_err!("histogram's answer is a MAP") };
+            let DataType::Struct(pair) = entries.data_type() else { return exec_err!("histogram's entries are pairs") };
+            Ok(Box::new(Counted { key: pair[0].data_type().clone(), counts: HashMap::new() }))
+        }
+        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+            let list = |t: &DataType| DataType::List(Arc::new(Field::new_list_field(t.clone(), true)));
+            Ok(vec![
+                Arc::new(Field::new(format!("{}[keys]", args.name), list(args.input_fields[0].data_type()), true)),
+                Arc::new(Field::new(format!("{}[counts]", args.name), list(&DataType::UInt64), true)),
+            ])
+        }
+    }
+
+    #[derive(Debug)]
+    struct Counted {
+        key: DataType,
+        counts: HashMap<ScalarValue, u64>,
+    }
+
+    impl Counted {
+        /// The values in order, and their counts.
+        fn sorted(&self) -> (Vec<ScalarValue>, Vec<u64>) {
+            let mut all: Vec<(&ScalarValue, &u64)> = self.counts.iter().collect();
+            all.sort_by(|a, b| a.0.partial_cmp(b.0).unwrap_or(std::cmp::Ordering::Equal));
+            all.into_iter().map(|(k, n)| (k.clone(), *n)).unzip()
+        }
+    }
+
+    impl Accumulator for Counted {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            for i in (0..values[0].len()).filter(|&i| values[0].is_valid(i)) {
+                *self.counts.entry(ScalarValue::try_from_array(&values[0], i)?).or_default() += 1;
+            }
+            Ok(())
+        }
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            let (keys, counts) = (states[0].as_list::<i32>(), states[1].as_list::<i32>());
+            for row in (0..keys.len()).filter(|&r| keys.is_valid(r)) {
+                let (k, n) = (keys.value(row), counts.value(row));
+                let n = n.as_primitive::<UInt64Type>();
+                for j in 0..k.len() {
+                    *self.counts.entry(ScalarValue::try_from_array(&k, j)?).or_default() += n.value(j);
+                }
+            }
+            Ok(())
+        }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            let (keys, counts) = self.sorted();
+            let counts: Vec<ScalarValue> = counts.into_iter().map(|n| ScalarValue::UInt64(Some(n))).collect();
+            Ok(vec![ScalarValue::List(ScalarValue::new_list_nullable(&keys, &self.key)), ScalarValue::List(ScalarValue::new_list_nullable(&counts, &DataType::UInt64))])
+        }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            let entries = entries(&self.key);
+            if self.counts.is_empty() {
+                return ScalarValue::try_from(&DataType::Map(entries, false));
+            }
+            let (keys, counts) = self.sorted();
+            let DataType::Struct(pair) = entries.data_type() else { return exec_err!("histogram's entries are pairs") };
+            let n = keys.len() as i32;
+            let columns: Vec<ArrayRef> = vec![ScalarValue::iter_to_array(keys)?, Arc::new(UInt64Array::from(counts))];
+            let pairs = StructArray::try_new(pair.clone(), columns, None)?;
+            let map = MapArray::try_new(entries, OffsetBuffer::new(vec![0, n].into()), pairs, None, false)?;
+            Ok(ScalarValue::Map(Arc::new(map)))
+        }
+        fn size(&self) -> usize { size_of::<Self>() + self.counts.keys().map(|k| k.size() + 8).sum::<usize>() }
+    }
+
+    /// DuckDB's `struct_insert(s, b := 2)`, which `friendly` writes `struct_insert(s, 'b', 2)`: `s` with more fields.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct StructInsert(Signature);
+
+    impl ScalarUDFImpl for StructInsert {
+        fn name(&self) -> &str { "struct_insert" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> { exec_err!("struct_insert's type is its fields'") }
+        fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+            let Some(DataType::Struct(old)) = args.arg_fields.first().map(|f| f.data_type()) else {
+                return plan_err!("struct_insert(s, name := value, …): s is a STRUCT");
+            };
+            if args.arg_fields.len() < 3 || args.arg_fields.len() % 2 == 0 {
+                return plan_err!("struct_insert(s, name := value, …): each field a name and a value");
+            }
+            let mut fields: Vec<FieldRef> = old.iter().cloned().collect();
+            for i in (1..args.arg_fields.len()).step_by(2) {
+                let Some(Some(ScalarValue::Utf8(Some(n)) | ScalarValue::Utf8View(Some(n)) | ScalarValue::LargeUtf8(Some(n)))) = args.scalar_arguments.get(i) else {
+                    return plan_err!("struct_insert(s, name := value, …): a field's name is written in the call");
+                };
+                fields.push(Arc::new(Field::new(n, args.arg_fields[i + 1].data_type().clone(), true)));
+            }
+            Ok(Arc::new(Field::new(self.name(), DataType::Struct(fields.into()), true)))
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_insert's answer is a STRUCT") };
+            let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+            let arrays = args.args.iter().map(|a| a.to_array(args.number_rows)).collect::<Result<Vec<_>>>()?;
+            let s = arrays[0].as_struct();
+            let mut columns: Vec<ArrayRef> = s.columns().to_vec();
+            columns.extend(arrays.iter().skip(2).step_by(2).cloned());
+            let out: ArrayRef = Arc::new(StructArray::try_new(fields.clone(), columns, s.nulls().cloned())?);
+            Ok(match one_row {
+                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+                false => ColumnarValue::Array(out),
+            })
+        }
     }
 
     /// DuckDB's `product(x)`: the values multiplied, a DOUBLE; NULL over none.
