@@ -6606,11 +6606,64 @@ def fills():
     checks["a view made from a plain view: the plain view can't be replaced, renamed or dropped while it reads it (409, naming the view), SHOW CREATE shows the query as written, and both drop after"] = (
         all(r.startswith("409") and "materialized view from_plain" in r for r in refused.values()) and "FROM big_notes" in shown and rows == [{"n": 1}])
     a.kill(); b.kill()
+    spread = fill_spread()
+    checks.update(spread.pop("checks"))
     ok = all(checks.values())
-    print(json.dumps({"fills": checks, "rows": count, "bad_fill": bad_fill, "made_from": made_from, "ok": ok}, indent=1))
+    print(json.dumps({"fills": checks, "rows": count, "bad_fill": bad_fill, "made_from": made_from, "spread": spread, "ok": ok}, indent=1))
     if not ok:
         sys.exit(1)
-    return f"views filled from existing rows while {count:,} rows streamed in, made again, and through a leader restart: all {len(checks)} checks pass"
+    return f"views filled from existing rows while {count:,} rows streamed in, made again, through a leader restart, and by every node of three: all {len(checks)} checks pass"
+
+
+def fill_spread():
+    """A GROUP BY view's first fill on three nodes is written by every node (`views::spread`: `spmd::insert` as of the
+    fill's commit, shuffled; PONDRA_TEST_FILL_SPREAD has the leader spread it however small), recorded in one commit.
+    Rows stream in throughout and are tiered every 0.2 s, and the leader holds the filling 1.5 s after the commit that
+    sets where it ends (PONDRA_TEST_FILL_PAUSE_MS): the rows after that end are in the files the fill reads, and must be
+    left out of it (they reach the view through the log). The view == its query over every row, once."""
+    lake = new_lake()
+    ports = [A.port + 1 + i for i in range(3)]
+    env0 = {"PONDRA_TEST_FILL_SPREAD": "1", "PONDRA_TEST_FILL_PAUSE_MS": "1500"}
+    nodes = [Node(lake, p, tier_secs=0.2, env=env0 if i == 0 else {}).start() for i, p in enumerate(ports)]
+    while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
+        time.sleep(0.1)
+    q = lambda s: call(ports[0], "POST", "/sql", s.encode(), timeout=600)
+    q("CREATE TABLE src (id BIGINT, k BIGINT, v DOUBLE)")
+    for i in range(6):
+        q(f"INSERT INTO src SELECT value + {i * 20000}, value % 50, value * 0.5 FROM generate_series(1, 20000)")
+    stop, sent = threading.Event(), [0]
+    def produce():
+        seq = 0
+        while not stop.is_set():
+            seq += 1
+            body = "".join(json.dumps({"id": 10**7 + seq * 100 + i, "k": (seq + i) % 50, "v": float(i)}) + "\n" for i in range(100)).encode()
+            call(ports[0], "POST", f"/append/src?producer=p&seq={seq}", body, timeout=15)
+            sent[0] += 100
+            time.sleep(0.02)
+    t = threading.Thread(target=produce, daemon=True)
+    t.start()
+    time.sleep(1)
+    shuffled = lambda: metrics_of(ports[0]).get("pondra_shuffled_queries_total", 0)
+    before, started = shuffled(), time.time()
+    q("CREATE MATERIALIZED VIEW by_k AS SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k")
+    made_s = round(time.time() - started, 2)
+    time.sleep(1)
+    stop.set()
+    t.join()
+    want = q("SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k ORDER BY k")
+    got = until(lambda: q("SELECT k, n, v FROM by_k ORDER BY k"), want, secs=30)
+    deadline = time.time() + 10
+    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
+        time.sleep(0.3)
+    log = open(nodes[0].log).read()
+    checks = {
+        "a GROUP BY view filled by every node of three, rows tiered past its end meanwhile: by_k == its query, every row once": got == want and len(want) == 50,
+        "… its filling was shuffled over the nodes, and nothing fell back to one node": shuffled() > before and "across the nodes failed" not in log,
+        "… its run in pondra.runs, ok, saying the files it wrote": len(ran or []) >= 1 and ran[-1]["status"] == "ok" and " files, " in (ran[-1]["notices"] or ""),
+    }
+    for n in nodes:
+        n.kill()
+    return {"checks": checks, "made_s": made_s, "streamed": sent[0], "run": ran}
 
 
 def dedup():
@@ -8788,6 +8841,8 @@ HOT_LINE_ROWS = 8_000_000  # the values array_agg holds in hot_under_line's quer
 HOT_LINE_FILES = 20  # the bulk INSERTs of hot_under_line's table: a file of its own each (about 32 MB decoded each)
 HOT_HELD_FILES = 12  # the bulk INSERTs of its second check's table `hw`: about 384 MB decoded, so the cache can hold HOT_HELD_BYTES
 HOT_STOP_SLACK = 80  # MB past the line the watch's own reading at a stop may be: two of its 5 ms looks at the 8 GB/s it allows for (`oom::RATE`)
+HOT_FREE_SLACK = 256  # MB of free pages jemalloc may still hold HOT_FREE_AFTER after the stopped query's answer: none with the purge, 769-782 without (12-01)
+HOT_FREE_AFTER = 0.5  # s after that answer, when they are read: the watch purges for a second after a stop (`oom::SETTLE`), jemalloc's own decay takes ten
 HOT_HELD_BYTES = 100 << 20  # what the cache must hold of `hw` before the second check's query: a trim worth crediting (the grower's overshoot grew with it)
 
 
@@ -8814,6 +8869,12 @@ def hot_under_line():
     answers `SELECT 1`. Near the line, as the node holds itself to it: the watch's own reading at each stop (its stderr) at
     most HOT_STOP_SLACK (80 MB) past the line, two of its looks at the 8 GB/s it allows for (`oom::RATE`), and the peak at
     most 1.25 × the line (1,280 MB), for a stopped query that runs on. The peak is reset after the warm-up (`clear_refs`).
+    And the stopped query's memory goes back to the OS at once (the purge, its own check): HOT_FREE_AFTER (0.5 s) after the
+    answer, jemalloc holds at most HOT_FREE_SLACK (256 MB) of free pages, read from `/metrics` (`pondra_allocator_bytes`,
+    kind `free`). On 12-01 it held none over 4 runs (resident 148-163 MB), and 769-782 MB over 2 runs of a build without the
+    purge (resident 910-912 MB), which jemalloc's own decay gives back over ten seconds. Before the watch went on purging
+    for a second after the stopped request left (`oom::SETTLE`), 2 of 3 runs held 606 MB (resident 769 MB): its tasks' last
+    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s.
     The peak was held to 1.1 × the line (1,126 MB) until 12-01, which runner timing pushed over: past a stop the node grows
     on by what the stopped query's step already in its poll builds, which no stop can cut short. `array_agg`'s steps here
     run 50-400 ms a poll (traced 12-01), and wherever in them the watch stopped it the peak landed up to 112 MB past the
@@ -8821,7 +8882,7 @@ def hot_under_line():
     with the watch's reading at 1,028 MB, the curve still rising 20 ms on at 5 GB/s. Holding the stopped query's tasks from
     their next poll on made no clear difference (1,045-1,101 MB over 4 runs). Nor does the peak tell the purge apart any
     more: a build with no purge peaked at 1,118 and 1,151 MB, inside that spread (readings 1,034-1,050 MB; under the line
-    0.12-0.58 s after its answer, against 0.01-0.03 s with the purge, which the seen numbers keep).
+    0.12-0.58 s after its answer, against 0.01-0.03 s with the purge, which the seen numbers keep): its free pages do (above).
     Eight times, not three: the stopped first try's memory is purged with the cache's, so its second try starts near
     130 MB, and over three times the rows it reached the line only in `array_agg`'s last steps, which build about 400 MB
     at 4-6 GB/s in polls no stop can cut short. Wherever in them the watch stopped it, the node grew on for some 20 ms:
@@ -8831,8 +8892,7 @@ def hot_under_line():
     (`logs/round36/memory-line-check.json`). That was 11-01's `array_agg`; 12-01's builds in the longer steps above.
     Calibrated on pondra-grower (the build before the purge, which keeps the credit): 128 MB held, the query stopped at
     1,038 MB, and a peak of 1,198 MB (174 MB past the line, against 26 MB past it with 32 MB held: the overshoot grows with
-    what the cache gave back), so the 1.1 × bound failed there. The 1.25 × bound would pass it: the purge has no sharp
-    check here until a query passes the line a batch at a time again on today's `array_agg` (above)."""
+    what the cache gave back), so the 1.1 × bound failed there. The 1.25 × bound would pass it; a build without the purge fails on its free pages (above)."""
     import re
     lake = new_lake()
     # The table is made by `pondra sql` in its own processes (as `scale` makes its tables), so the node starts with
@@ -8932,6 +8992,9 @@ def hot_under_line():
                 back = time.monotonic() - answered
             else:
                 time.sleep(0.01)
+        # (the purge's own check: what jemalloc holds freed and not given back, HOT_FREE_AFTER after the answer)
+        time.sleep(max(0.0, answered + HOT_FREE_AFTER - time.monotonic()))
+        free, rss_after2 = metrics_of(A.port).get('pondra_allocator_bytes{kind="free"}'), resident_of(node.p.pid)
         with open(node.log, errors="replace") as log:
             log.seek(logged)
             readings = [int(m.group(1)) for m in re.finditer(r"stopped a query.*?: the node held (\d+) MB", log.read())]
@@ -8946,6 +9009,7 @@ def hot_under_line():
             "stopped": stopped2 - stopped_before2, "held after": held_after2, "peak resident": peak2 >> 20,
             "peak reset": peak_reset, "select 1": after_ok, "the watch's readings at its stops (MB)": readings,
             "under the line after the answer (s)": back and round(back, 3),
+            f"{HOT_FREE_AFTER} s after the answer: jemalloc's free pages, resident (MB)": [None if free is None else int(free) >> 20, rss_after2 >> 20],
             "over the line (ms from the query's start, MB): first, peak, last": over and [over[0], max(over, key=lambda o: o[1]), over[-1]],
             "samples": len(curve)}
         near = bool(readings) and max(readings) <= 1024 + HOT_STOP_SLACK and peak2 <= 1.25 * (1 << 30)
@@ -8954,6 +9018,8 @@ def hot_under_line():
         checks["a query that needs more than the line is stopped near it, even while the hot columns give memory back (the watch's reading at most 80 MB past the line, the peak at most 1.25 × it)"] = (
             held_before2 >= HOT_HELD_BYTES and status2 == 503 and sqlstate2 == "53200" and "out of memory" in body2
             and stopped2 - stopped_before2 == 1 and held_after2 < held_before2 and near and after_ok)
+        checks[f"the stopped query's freed memory goes back to the OS at once: {HOT_FREE_AFTER} s after its answer, jemalloc holds at most {HOT_FREE_SLACK} MB of free pages (the watch's purge)"] = (
+            free is not None and free <= HOT_FREE_SLACK << 20)
     finally:
         node.kill()
         clean_up()
@@ -18682,6 +18748,11 @@ def objects():
     http("CREATE OR REPLACE TABLE rq (k BIGINT UNIQUE, v BIGINT) AS SELECT value AS k, value * 3 AS v FROM range(0, 2000)")
     uq = read("SELECT count(*) AS n, sum(v) AS s FROM rq")
     uq_dup = http("INSERT INTO rq VALUES (5, 0)")
+    # a replace by VALUES: its rows go through the log into the table it stages (a keyed table's too)
+    q("CREATE TABLE rbv (a INT)")
+    q("CREATE TABLE rbk (id BIGINT PRIMARY KEY, v BIGINT)")
+    by_values = [http("CREATE OR REPLACE TABLE rbv AS VALUES (1), (2)")[0], http("CREATE OR REPLACE TABLE rbk (id BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 2), (2, 4)")[0]]
+    by_values += [read("SELECT count(*) AS n FROM rbv"), read("SELECT sum(v) AS s FROM rbk")]
     # an identity column: the replaced table counts from 1 again
     q("CREATE TABLE ri (id BIGINT GENERATED ALWAYS AS IDENTITY, v VARCHAR)")
     q("INSERT INTO ri (v) VALUES ('a'), ('b')")
@@ -18693,7 +18764,7 @@ def objects():
     again = sent("CREATE OR REPLACE TABLE rj AS SELECT value AS a FROM range(0, 3)", "rep-job-1")
     job_rows = read("SELECT count(*) AS n FROM rj")
     info["replace"] = {"self": self_read, "failed": [failed[0], str(failed[2])[:200]], "cli": [cli_failed.returncode, (cli_failed.stdout + cli_failed.stderr)[-200:]],
-                       "followed": [followed[0], str(followed[2])[:200]], "undrop": undrop[:2], "undone": undone, "renamed": renamed, "pk": [pk, pk_dup[:2]], "uq": [uq, uq_dup[:2]],
+                       "followed": [followed[0], str(followed[2])[:200]], "undrop": undrop[:2], "undone": undone, "renamed": renamed, "pk": [pk, pk_dup[:2]], "uq": [uq, uq_dup[:2]], "by_values": by_values,
                        "ids": ids, "job": [first[0], again[0], job_rows]}
     checks["CREATE OR REPLACE TABLE t AS SELECT … FROM t reads the old t"] = self_read == [{"a": 10}, {"a": 20}, {"a": 30}]
     checks["a CREATE OR REPLACE TABLE that fails leaves the old table as it was: a cast failing as it runs, and a replace a materialized view follows (refused by name)"] = \
@@ -18702,6 +18773,7 @@ def objects():
         cli_failed.returncode != 0 and cli_after.returncode == 0 and "| 10 |" in cli_after.stdout and "| 30 |" in cli_after.stdout
     checks["a PRIMARY KEY table of 2,000 rows and a UNIQUE one replaced: both read back, and their keys still hold in the new ones"] = \
         pk == [{"n": 2000, "s": 5997000}] and pk_dup[1] == "23505" and uq == [{"n": 2000, "s": 5997000}] and uq_dup[1] == "23505"
+    checks["CREATE OR REPLACE TABLE … AS VALUES replaces a table and a keyed one"] = by_values == [200, 200, [{"n": 2}], [{"s": 6}]]
     checks["a replaced table with an identity column takes values again from 1"] = ids == [{"id": 1, "v": "c"}]
     checks["a view over t reads the new t after a replace"] = view_made and through_view == [{"a": 5}]
     checks["the table a replace took the place of is kept: UNDROP brings it back once t is renamed, and the new t is under the renamed name"] = \
@@ -25567,6 +25639,68 @@ def measures():
     checks["an object's meaning: a hierarchy's column not there, options and meaning in one list, a key not said of the part refused by name, never a server error"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(object_refused, object_refusals))
 
+    # 15d. agents read what a table, a view and a schema mean (S1-3b): find matches an object's label, pondra.objects has a
+    # column for each key, MCP's list_tables puts the keys beside a table's name and gives what its tables' schemas say;
+    # `comment` as a key writes COMMENT ON's field, in the same statement
+    q("ALTER TABLE meant_t SET (comment = 'one row per territory', label = 'Territories')")
+    commented = q("COMMENT ON COLUMN meant_t.territory IS 'its sales territory'")
+    q("CREATE TABLE meant_s.leads (id BIGINT)")
+    found_object = q("SELECT kind, name, matched FROM pondra.find('territories') WHERE kind = 'table'")
+    in_objects = q("SELECT kind, name, label, synonyms, instructions, comment FROM pondra.objects WHERE name IN ('meant', 'meant_t', 'meant_s') ORDER BY kind, name")
+    listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
+                  headers={"content-type": "application/json"})
+    listed = json.loads(listed["result"]["content"][0]["text"])
+    told = {t["table"]: t for t in listed["tables"]}
+    info["object_meaning_read"] = [found_object, in_objects, told.get("meant_t"), listed.get("schemas"), commented]
+    checks["agents read what a table, a view and a schema mean: find, pondra.objects and MCP's list_tables, and comment is COMMENT ON's field"] = \
+        found_object == [{"kind": "table", "name": "meant_t", "matched": "label"}] \
+        and in_objects == [{"kind": "schema", "name": "meant_s", "instructions": "The fiscal year starts on 1 April."},
+                           {"kind": "table", "name": "meant_t", "label": "Territories", "synonyms": "territories", "comment": "one row per territory"},
+                           {"kind": "view", "name": "meant", "label": "Sales by region"}] \
+        and (told["meant_t"].get("label"), told["meant_t"].get("synonyms"), told["meant_t"].get("about")) == ("Territories", ["territories"], "one row per territory") \
+        and told["meant"].get("label") == "Sales by region" \
+        and {"schema": "meant_s", "instructions": "The fiscal year starts on 1 April."} in (listed.get("schemas") or []) \
+        and '"meant_t.territory"' in json.dumps(commented)
+
+    # 15e. what a view's outputs mean, said inline where it is made (S1-4): `x AS name WITH (…)` and `AS MEASURE m WITH (…)`
+    # at both doors, kept where ALTER VIEW … ALTER COLUMN keeps it and written back so by SHOW CREATE, `comment` COMMENT ON's
+    # field; CREATE OR REPLACE sets what it says over what was kept; anywhere else, or a key not said of a column, refused
+    q("CREATE VIEW said AS SELECT c.region AS area WITH (synonyms = ['territory', 'zone'], comment = 'where the customer is'), "
+      "sum(o.amount) AS MEASURE revenue WITH (label = 'Revenue', unit = 'USD') FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute('CREATE VIEW said_pg AS SELECT status AS "Status" WITH (label = \'Order status\'), count(*) AS n FROM orders GROUP BY status')
+    said_def = show("VIEW", "said")
+    q("ALTER VIEW said ALTER COLUMN revenue SET (synonyms = ['sales'])")
+    q("CREATE OR REPLACE VIEW said AS SELECT c.region AS area, sum(o.amount) AS MEASURE revenue WITH (label = 'Net revenue') "
+      "FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    replaced_def, pg_def = show("VIEW", "said"), show("VIEW", "said_pg")
+    pg_columns = list(q("SELECT * FROM said_pg LIMIT 1")[0].keys())
+    info["inline_meaning"] = [said_def, replaced_def, pg_def, pg_columns]
+    checks["a view's outputs say what they mean inline at every door: kept as ALTER VIEW … ALTER COLUMN keeps it, comment is COMMENT ON's, OR REPLACE sets over what was kept"] = \
+        "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in said_def \
+        and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Revenue', unit = 'USD')" in said_def \
+        and "COMMENT ON COLUMN said.area IS 'where the customer is'" in said_def and "pondra_about" not in said_def \
+        and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales'], unit = 'USD')" in replaced_def \
+        and "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in replaced_def \
+        and 'ALTER VIEW said_pg ALTER COLUMN "Status" SET (label = \'Order status\')' in pg_def and pg_columns == ["Status", "n"]
+    inline_refusals = [
+        ("SELECT status AS s WITH (label = 'x') FROM orders", "in a view's definition only"),
+        ("SELECT sum(amount) AS MEASURE m WITH (label = 'x') FROM orders", "in a view's definition only"),
+        ("CREATE VIEW said_n AS SELECT * FROM (SELECT status AS s WITH (label = 'x') FROM orders) o", "in a view's definition only"),
+        ("CREATE MATERIALIZED VIEW said_mv AS SELECT status AS s WITH (label = 'x') FROM orders", "isn't taken yet"),
+        ("CREATE TEMP VIEW said_t AS SELECT status AS s WITH (label = 'x') FROM orders", "temporary view"),
+        ("CREATE VIEW said_l (s) AS SELECT status AS st WITH (label = 'x') FROM orders", "in a list after its name"),
+        ("CREATE VIEW said_k AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
+        ("CREATE VIEW said_h AS SELECT status AS s WITH (hierarchy = 's') FROM orders", "a column's meaning takes"),
+        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (over_time = 'last') FROM orders", "S3"),
+    ]
+    inline_refused = [http(s) for s, _ in inline_refusals]
+    none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mv', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
+    info["inline_meaning_refused"] = [inline_refused, none_made]
+    checks["inline meaning: outside a view's own SELECT, in a materialized, temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(inline_refused, inline_refusals)) \
+        and none_made == [{"n": 0}]
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
@@ -26189,6 +26323,57 @@ def sparksql():
         isinstance(tr, dict) and tr["F"] == [[1997, 1967, 90000, None, None], [1992, 1988, 3980, 995.0, None]] and tr["avg"] == 8.5 \
         and tr["date"] == ["2015-10-01"] and tr["overflow"] == [[None, None]] and tr["spark.sql"] == [[1997, None]] \
         and tr["names"] == ["try_add(birth, age)", "try_divide(a, b)"] and "try_add" in tr["Pondra's SQL"]
+    # (Spark's hash, Murmur3 from seed 42: the numbers Spark gives, a NULL passed over, '*' every column; and regexp_extract_all,
+    # each match's group, '' for a group that took no part; Pondra's own SQL has spark_hash and spark_regexp_extract_all)
+    hashed = spark.createDataFrame([("ABC", "DEF", None)], "c1 string, c2 string, n string")
+    found = spark.createDataFrame([("100-200, 300-400", r"(\d+)-(\d+)"), ("x", r"(\d+)"), (None, r"(\d)")], "str string, regexp string")
+    got["hash and regexp_extract_all"] = tried(lambda: {
+        "hash": [list(r) for r in hashed.select(F.hash("c1"), F.hash("c1", hashed.c2), F.hash("n"), F.hash("c1", "n")).collect()],
+        "every": [list(r) for r in hashed.select("c1", "c2").select(F.hash("*")).collect()],
+        "names": hashed.select(F.hash("c1", "c2"), F.hash("*"), F.xxhash64("*")).columns,
+        "numbers": [list(r) for r in spark.sql("SELECT hash(CAST(1 AS INT)) AS i, hash(CAST(1 AS BIGINT)) AS l, hash(true) AS b, "
+                                               "hash(DATE'1970-01-02') AS d").collect()],
+        "all": [r[0] for r in found.select(F.regexp_extract_all("str", "regexp")).collect()],
+        "group 2": [r[0] for r in found.select(F.regexp_extract_all("str", F.lit(r"(\d+)-(\d+)"), 2)).collect()],
+        "whole and optional": [list(r) for r in spark.sql("SELECT regexp_extract_all('a1 b c3', '([a-z])([0-9])?', 0) AS w, "
+                                                          "regexp_extract_all('a1 b c3', '([a-z])([0-9])?', 2) AS o").collect()],
+        "past the groups": _raises_text(lambda: found.select(F.regexp_extract_all("str", F.lit(r"(\d+)"), 2)).collect()),
+        "Pondra's SQL": q("SELECT spark_hash('ABC') AS h, spark_regexp_extract_all('a1 b2', '[a-z]([0-9])') AS r"),
+    })
+    hx = got["hash and regexp_extract_all"]
+    checks["Spark's hash is its Murmur3 from seed 42 (hash('ABC') -757602832, an INT 1 -559580957, a BIGINT 1 -1712319331; a boolean and a date as an int; a NULL passed over; '*' every column); regexp_extract_all gives each match's group, '' for one that took no part, and an error past the groups; Pondra's SQL has them as spark_hash and spark_regexp_extract_all"] = \
+        isinstance(hx, dict) and hx["hash"] == [[-757602832, 599895104, 42, -757602832]] and hx["every"] == [[599895104]] \
+        and hx["names"] == ["hash(c1, c2)", "hash(c1, c2, n)", "xxhash64(c1, c2, n)"] \
+        and hx["numbers"] == [[-559580957, -1712319331, -559580957, -559580957]] \
+        and hx["all"] == [["100", "300"], [], None] and hx["group 2"] == [["200", "400"], [], None] \
+        and hx["whole and optional"] == [[["a1", "b", "c3"], ["1", "", "3"]]] and "group" in hx["past the groups"] \
+        and hx["Pondra's SQL"] == [{"h": -757602832, "r": ["1", "2"]}]
+    # (Spark's bround, half even with Spark's types (a whole number and a float keep theirs; a DECIMAL's is Spark's), on a float's
+    # shortest decimal; and mode, the most frequent value of a group, the smallest of a tie)
+    rounded = spark.createDataFrame([(25, 2.675, 1)], "i int, d double, one int")
+    moded = spark.createDataFrame([("a", 1), ("a", 1), ("a", 2), ("b", 4), ("b", 3), ("c", None)], "g string, v int")
+    got["bround and mode"] = tried(lambda: {
+        "bround": [list(r) for r in spark.range(1).select(F.bround(F.lit(2.5)), F.bround(F.lit(3.5)), F.bround(F.lit(-2.5)),
+                                                           F.bround(F.lit(2.1267), F.lit(2))).collect()],
+        "types": [list(r) for r in rounded.select(F.bround("i", -1), F.bround("d", 2), F.bround(F.col("i") + 10, -1)).collect()],
+        "type names": [t for _, t in rounded.select(F.bround("i", -1), F.bround("d", 2)).dtypes],
+        "decimal": [[str(v) for v in r] for r in spark.sql("SELECT bround(CAST(2.345 AS DECIMAL(5, 3)), 2) AS a, "
+                                                           "bround(CAST(2.355 AS DECIMAL(5, 3)), 2) AS b, "
+                                                           "typeof(bround(CAST(2.345 AS DECIMAL(5, 3)), 2)) AS t").collect()],
+        "names": spark.range(1).select(F.bround(F.lit(2.5)), F.bround(F.lit(2.1267), F.lit(2))).columns,
+        "mode": [list(r) for r in moded.groupBy("g").agg(F.mode("v", True)).orderBy("g").collect()],
+        "mode names": moded.groupBy("g").agg(F.mode("v"), F.mode("v", True)).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT mode(v) AS m FROM VALUES (1), (2), (2), (3), (3) AS t(v)").collect()],
+        "Pondra's SQL": q("SELECT spark_bround(CAST(2.5 AS DOUBLE)) AS b, spark_mode(v) AS m FROM (VALUES (1), (1), (2)) AS t(v)"),
+    })
+    br = got["bround and mode"]
+    checks["Spark's bround rounds half even (2.5 is 2, 3.5 is 4, -2.5 is -2; 25 to tens is 20, an INT; 2.675 to 2 places is 2.68, on its shortest decimal; a DECIMAL to Spark's type); mode is the most frequent value, the smallest of a tie, NULLs passed over; Pondra's SQL has spark_bround and spark_mode"] = \
+        isinstance(br, dict) and br["bround"] == [[2.0, 4.0, -2.0, 2.13]] and br["types"] == [[20, 2.68, 40]] \
+        and br["type names"] == ["int", "double"] and br["decimal"] == [["2.34", "2.36", "decimal(5,2)"]] \
+        and br["names"] == ["bround(2.5, 0)", "bround(2.1267, 2)"] \
+        and br["mode"] == [["a", 1], ["b", 3], ["c", None]] \
+        and br["mode names"] == ["g", "mode(v)", "mode() WITHIN GROUP (ORDER BY v DESC)"] and br["spark.sql"] == [[2]] \
+        and br["Pondra's SQL"] == [{"b": 2.0, "m": 1}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

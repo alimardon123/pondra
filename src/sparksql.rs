@@ -19,6 +19,8 @@ mod arrays;
 mod csv;
 mod dates;
 mod functions;
+mod hash;
+mod round;
 pub use functions::{spark_functions, SPARK};
 
 /// Spark SQL, as a language of the registry's (`languages.rs`): its text read with Spark's grammar and turned into

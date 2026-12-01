@@ -200,6 +200,51 @@ impl Spill {
     }
 }
 
+/// A run's buckets (a step's partition's: `spmd::scatter`, `drain`), the rows they hold in memory counted on the node's
+/// memory as a spiller's (`held`): a bucket's rows go to its disk as a piece once they pass a piece's size
+/// (`PONDRA_SHUFFLE_MEMORY_MB`), or, the biggest bucket first, as soon as the node's memory refuses more. So a step's
+/// buckets hold no more than its share of the line, however many nodes and partitions they are cut for: without it each
+/// held its 64 MB, and a GROUP BY's 48 buckets a node (3 nodes, 4 partitions, each of 4 runs) held 0.8 GB over a 0.25 GB
+/// line (B1d), more with every core. Once the step is done its buckets are the ledger's, kept (`spmd::Kept`, 11.6).
+pub struct Buckets {
+    all: Vec<Spill>,
+    held: datafusion::execution::memory_pool::MemoryReservation,
+}
+
+impl Buckets {
+    /// `all`, counted on `pool` as `name`.
+    pub fn new(all: Vec<Spill>, name: String, pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> Buckets {
+        Buckets { all, held: datafusion::execution::memory_pool::MemoryConsumer::new(name).with_can_spill(true).register(pool) }
+    }
+
+    /// `batch` into bucket `i`; while the memory refuses its rows, the biggest bucket's go to disk (`i`'s, with them, at the
+    /// latest). Counted: what the buckets hold in memory, always (`Spill::in_memory`).
+    pub fn push(&mut self, i: usize, batch: RecordBatch) -> Result<()> {
+        let before = self.all[i].in_memory();
+        self.all[i].push(batch)?;
+        let after = self.all[i].in_memory();
+        if after < before {
+            self.held.shrink(before); // (a piece written: the new rows with it)
+            return Ok(());
+        }
+        let more = after - before;
+        while more > 0 && self.held.try_grow(more).is_err() {
+            let big = (0..self.all.len()).max_by_key(|&j| self.all[j].in_memory()).expect("bucket i holds rows");
+            let freed = self.all[big].in_memory();
+            self.all[big].write()?;
+            if big == i {
+                self.held.shrink(freed - more); // (the new rows went with it, never counted)
+                return Ok(());
+            }
+            self.held.shrink(freed);
+        }
+        Ok(())
+    }
+
+    /// The buckets, no longer counted here.
+    pub fn into_inner(self) -> Vec<Spill> { self.all }
+}
+
 /// One piece with its length before it, as `framed` sends them.
 pub fn frame(bytes: &[u8]) -> Vec<u8> {
     let mut out = (bytes.len() as u32).to_le_bytes().to_vec();
@@ -546,6 +591,39 @@ mod tests {
         let folder = crate::store::spill_folder().expect("this process's spill folder");
         let user = folder.parent().expect("the user's folder, which holds the process's");
         assert_eq!(std::fs::metadata(user).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    /// A run's buckets hold in memory only what the node's memory lets them (B1d): under a 1 MB line, 15 MB dealt over 12
+    /// buckets (each far under a piece's 64 MB, so without it all of it stays in memory) go to disk as they fill, the
+    /// biggest first, every row still there in its order; the memory is given back with the buckets.
+    #[tokio::test]
+    async fn buckets_hold_no_more_than_the_memory_lets_them() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::atomic::Ordering::Relaxed;
+        let node = NodeState::unhosted();
+        let job = format!("held-{}", uuid::Uuid::new_v4().simple());
+        let (line, n, rows) = (1usize << 20, 12, 8192i64);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(line));
+        let mut buckets = Buckets::new((0..n).map(|i| Spill::new(dir(&job, &node).unwrap(), format!("b{i}"), &node.metrics)).collect(), "a test's".into(), &pool);
+        let batch = |k: i64| RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from_iter_values(k * rows..(k + 1) * rows)) as ArrayRef)]).unwrap(); // (64 KB)
+        let mut most = 0;
+        for k in 0..240 {
+            buckets.push(k % n, batch(k as i64)).unwrap();
+            most = most.max(pool.reserved());
+        }
+        assert!(most > 0 && most <= line, "held at most the line: {most}");
+        let all = buckets.into_inner();
+        assert_eq!(pool.reserved(), 0, "given back with the buckets");
+        assert!(all.iter().all(|b| b.files.len() > 1), "each bucket went to disk in pieces: {:?}", all.iter().map(|b| b.files.len()).collect::<Vec<_>>());
+        assert!(node.metrics.spilled.load(Relaxed) > 0, "counted as spilled");
+        let schema = batch(0).schema();
+        for (i, bucket) in all.into_iter().enumerate() {
+            let got: Vec<i64> = chain(vec![bucket], schema.clone()).execute(Arc::new(TaskContext::default())).try_collect::<Vec<_>>().await.unwrap().iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+            let want: Vec<i64> = (0..240).filter(|k| k % n == i).flat_map(|k| k as i64 * rows..(k as i64 + 1) * rows).collect();
+            assert!(got == want, "bucket {i}: every row, in order ({} of {})", got.len(), want.len());
+        }
+        clear(&job, &node);
     }
 
     /// A bucket counts on its job's node: what one node sends another counts as the receiver's wire bytes alone.

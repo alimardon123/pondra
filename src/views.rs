@@ -1815,7 +1815,7 @@ pub async fn fill_all(app: &crate::app::App) -> Result<()> {
                 let (app, lake) = (app.clone(), app.lake.clone());
                 aside(&lake, turn, async move {
                     let (seq, log) = (app.seq.as_ref().expect("the leader's"), app.log.as_ref().expect("the leader's"));
-                    let out = filling.run(&app.lake, seq, log, &app.lock).await;
+                    let out = filling.run(&app, seq, log).await;
                     let ended = out.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}"));
                     run.finish(&app, out.map(|f| f.map_or_else(|| vec!["nothing recorded: its view was dropped, made again or filled meanwhile".into()], |f| f.said())));
                     ended
@@ -1927,10 +1927,14 @@ impl Streamed {
     /// (`fill_end`), changes of it wait (`filling`), and the files it lists stay while it is read (`readings.rs`).
     /// Memory: the query's (it spills) and a file being written per partition; the rows the expectations drop are held
     /// until the end (`{producer}:rejects`, once).
-    async fn run(self, lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Log, lock: &tokio::sync::Mutex<()>) -> Result<Option<Filled>> {
+    async fn run(self, app: &crate::app::App, seq: &crate::log::Sequencer, log: &crate::log::Log) -> Result<Option<Filled>> {
+        let lake = &app.lake;
         let Streamed { name, v, meta, sql, upto, producer, node } = self;
-        let (files, failed, rejected) = written(lake, &name, &v, &meta, &sql, upto, &node).await?;
-        let _guard = lock.lock().await;
+        let (files, failed, rejected) = match spread(app, &name, &v, upto, &node).await {
+            Some(files) => (files, vec![], vec![]), // (no expectations: `spread` takes only a view without them)
+            None => written(lake, &name, &v, &meta, &sql, upto, &node).await?,
+        };
+        let _guard = app.lock.lock().await;
         let now: Option<View> = lake.cat.get(&view_key(&name)).await?;
         let id = |v: &View| v.fill.as_ref().map(|f| f.id.clone());
         if now.is_none_or(|now| id(&now) != id(&v)) || lake.cat.get::<u64>(&producer_key(&producer)).await?.is_some() {
@@ -2001,6 +2005,70 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
     let failed = std::mem::take(&mut *failed.lock().unwrap());
     let rejected = std::mem::take(&mut *rejected.lock().unwrap());
     Ok((files, failed, rejected))
+}
+
+/// `Streamed::run`'s files written by every node of the cluster (`spmd::insert`, every node reading the tables as of
+/// `upto`), where that writes what `written` would here: a view without row ids or expectations, whose query reads its
+/// source as of `upto` (`spread_text`). None: it is written here (one node, a plan that doesn't split or wouldn't pay,
+/// a text that can't be rewritten, or a spread that failed, which is logged: what it wrote is no commit's, the sweep's).
+async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Option<Vec<crate::store::DataFile>> {
+    if v.ids || !v.expect.is_empty() {
+        return None;
+    }
+    let text = crate::sys::planned(&spread_text(&v.sql, &v.source, upto)?).ok()?.into_owned(); // (it names `_version`: read with the system columns)
+    let over = crate::spmd::Over::of(&*app.members);
+    let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, None, Some(upto), node);
+    // (spread where it pays, as an INSERT … SELECT is; a test's however small: `harness.py fills`' `fill_spread`)
+    let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
+    let out = if forced { crate::spmd::SPREAD.scope(true, insert).await } else { insert.await };
+    match out {
+        Ok(Some((_, files))) => Some(files),
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("filling {name} across the nodes failed, filling it from here: {e:#}");
+            None
+        }
+    }
+}
+
+/// A view's query (`sql`) as a text every node runs (`spread`): each reference to its source read as
+/// `(SELECT * FROM source WHERE "_version" <= upto) AS source`, so the rows tiered into files after `upto` stay out, as
+/// `written`'s filter keeps them out. Its columns go into the table's by place, as `written`'s do (`query::cast_as`). None:
+/// a text that doesn't parse as one query, or that names its source nowhere.
+fn spread_text(sql: &str, source: &str, upto: u64) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::{Ident, Statement, TableAlias, TableFactor, VisitorMut};
+    use std::ops::ControlFlow;
+    let [Statement::Query(mut q)] = <[Statement; 1]>::try_from(crate::parsed::generic(sql).ok()?).ok()? else { return None };
+    let read = format!("SELECT * FROM {} WHERE \"{}\" <= {upto}", crate::write::sql_name(source), crate::text::VERSION);
+    let source = crate::text::object_of(source);
+    let [Statement::Query(as_of)] = <[Statement; 1]>::try_from(crate::parsed::generic(&read).ok()?).ok()? else { return None };
+    struct AsOf<'a> {
+        source: &'a str,
+        as_of: &'a datafusion::sql::sqlparser::ast::Query,
+        replaced: usize,
+    }
+    impl VisitorMut for AsOf<'_> {
+        type Break = ();
+        // (after its children: the subquery put in its place names the source again, and is not walked)
+        fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, alias, args: None, version: None, .. } = t {
+                let named = crate::text::object(name);
+                if named == self.source || named.strip_prefix("public.") == Some(self.source) {
+                    let last = name.0.last().and_then(|p| p.as_ident()).map_or_else(|| Ident::new(self.source), |i| i.clone());
+                    let alias = alias.take().unwrap_or(TableAlias { explicit: true, name: last, columns: vec![], at: None }); // (so `source.c` still means it)
+                    *t = TableFactor::Derived { lateral: false, subquery: Box::new(self.as_of.clone()), alias: Some(alias), sample: None };
+                    self.replaced += 1;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut each = AsOf { source: &source, as_of: &as_of, replaced: 0 };
+    let _ = crate::walk::visit_mut(&mut *q, &mut each);
+    if each.replaced == 0 {
+        return None;
+    }
+    Some(crate::text::sql(&Statement::Query(q)))
 }
 
 /// A view's rows of `rows`, in its table's columns; a row-by-row view's with their source rows'
@@ -2515,6 +2583,19 @@ mod tests {
         kept.runs.lock().unwrap().get_mut(key).unwrap().after = None;
         drop(turn_of(&kept, key, "", "emission of").expect("a turn"));
         assert!(kept.runs.lock().unwrap().get(key).is_some_and(|r| !r.running), "a turn dropped unfinished is given back");
+    }
+
+    #[test]
+    fn a_spread_fills_text_reads_its_source_as_of_its_end() {
+        let as_of = |sql: &str| spread_text(sql, "src", 7);
+        let shown = as_of("SELECT k, count(*) AS n FROM src GROUP BY k").expect("rewritten");
+        assert!(shown.contains(r#"FROM (SELECT * FROM "src" WHERE "_version" <= 7) AS src GROUP BY k"#), "{shown}");
+        let joined = as_of("SELECT s.k, d.name, sum(s.v) AS v FROM public.src AS s JOIN dims d ON s.k = d.k GROUP BY s.k, d.name").expect("rewritten");
+        assert!(joined.contains(r#"FROM (SELECT * FROM "src" WHERE "_version" <= 7) AS s JOIN dims"#) && !joined.contains("FROM dims") && joined.matches("_version").count() == 1, "its alias kept, the other table as it is: {joined}");
+        let twice = as_of("SELECT k, count(*) AS n FROM src WHERE k IN (SELECT k FROM src WHERE v > 1) GROUP BY k").expect("rewritten");
+        assert_eq!(twice.matches(r#""_version" <= 7"#).count(), 2, "each reference: {twice}");
+        assert_eq!(as_of("SELECT k FROM other GROUP BY k"), None, "a text that names the source nowhere: filled here");
+        assert_eq!(as_of("not sql"), None);
     }
 
     #[tokio::test]

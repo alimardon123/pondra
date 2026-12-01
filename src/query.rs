@@ -2591,7 +2591,7 @@ mod tests {
             for t in ["a", "b", "s.c", "MiXed", "x-y", "unused", "a$new-0123abcd", "s.c$new-0123abcd"] {
                 crate::write::create_table(&lake, t, r#"{"columns": [["x", "Int64"]]}"#).await?;
             }
-            let view = |name: &str, sql: &str| Ddl::CreateView { name: name.into(), sql: sql.into(), replace: false, facts: None, text: None };
+            let view = |name: &str, sql: &str| Ddl::CreateView { name: name.into(), sql: sql.into(), replace: false, facts: None, text: None, about: vec![] };
             apply(&lake, view("v", "SELECT x FROM a"), &crate::auth::Principal::node()).await?;
             apply(&lake, view("w", "SELECT v.x FROM v JOIN b ON v.x = b.x"), &crate::auth::Principal::node()).await?;
             let registered = |ctx: &SessionContext| -> std::collections::BTreeSet<String> {
@@ -2661,7 +2661,7 @@ mod tests {
             for t in ["t", "s.u", "under", "unused"] {
                 crate::write::create_table(&other, t, r#"{"columns": [["x", "Int64"]]}"#).await?;
             }
-            apply(&other, Ddl::CreateView { name: "w".into(), sql: "SELECT x FROM under".into(), replace: false, facts: None, text: None }, me).await?;
+            apply(&other, Ddl::CreateView { name: "w".into(), sql: "SELECT x FROM under".into(), replace: false, facts: None, text: None, about: vec![] }, me).await?;
             lake.attach("ext", other.clone())?;
             let read = |sql: &'static str| {
                 let lake = &lake;
