@@ -50,6 +50,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
     ctx.register_udaf(super::round::SparkMode::udaf());
     super::aes::SparkAes::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::generate::SparkGenerate::new())); // (spark_generate: explode's and inline's rows, `generate.rs`)
     super::raise::SparkRaise::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::sentences::SparkSentences::new()));
     ctx
