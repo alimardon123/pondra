@@ -1146,8 +1146,8 @@ impl Kept {
         run.after = (run.failed.failures > 0).then(|| crate::clock::Instant::now() + run.failed.backoff());
     }
 
-    /// How long `view`'s run on a member may take before the leader tries it elsewhere (`placed`): twice its last
-    /// there, at least 30 s. A member that took it and stalled (a starved runtime) then holds the turn no longer.
+    /// How long `view`'s run on a member may take before the leader asks whether the member still beats, and tries it
+    /// elsewhere if not (`placed`): twice its last there, at least 30 s.
     fn bound(&self, view: &str) -> std::time::Duration {
         let took = self.runs.lock().unwrap().get(view).map(|run| run.took).unwrap_or_default();
         (took * 2).max(std::time::Duration::from_secs(30))
@@ -1347,9 +1347,12 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
 
 /// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else here
 /// once a slot of its own is free (the leader also takes every write and commit, so its members go first). A member
-/// that is busy or behind (53300: 429), stopping or catching up (503), not reached, or past its bound (`Kept::bound`), is
-/// passed by; any other failure is the run's, tried again at its next turn. A run passed by after it began is safe to do
-/// again: its rows go in once (`emit:{view}`'s seq and prev), so of two that both finish, one fails.
+/// that is busy or behind (53300: 429), stopping or catching up (503), or not reached is passed by, and so is one past its
+/// bound (`Kept::bound`) that no longer beats (it left the live members); one that still beats is waited for, since a run
+/// started over elsewhere does its work again (L7's Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was
+/// started over on another, and ended last). Any other failure is the run's, tried again at its next turn. A run passed
+/// by after it began is safe to do again: its rows go in once (`emit:{view}`'s seq and prev), so of two that both
+/// finish, one fails. A member that hangs while it beats holds the turn until the run's own bound (`bounded`).
 async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
@@ -1358,9 +1361,24 @@ async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
     let (first, bound) = (kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kept.bound(&a.view));
     for i in 0..others.len() {
         let (node, began) = (&others[(first + i) % others.len()], crate::clock::Instant::now());
-        match tokio::time::timeout(bound, crate::tier::hand(lake, node, a.clone())).await {
-            Err(_) => eprintln!("{}'s run on {node} took over {bound:?}: tried elsewhere", a.view),
-            Ok(ran) => {
+        let hand = crate::tier::hand(lake, node, a.clone());
+        tokio::pin!(hand);
+        let mut past = false;
+        let ran = loop {
+            match tokio::time::timeout(bound, &mut hand).await {
+                Ok(ran) => break Some(ran),
+                Err(_) if app.members.nodes().contains(node) => {
+                    if !past {
+                        eprintln!("{}'s run on {node} is past {bound:?}: waited for, as the node still beats", a.view);
+                        past = true;
+                    }
+                }
+                Err(_) => break None,
+            }
+        };
+        match ran {
+            None => eprintln!("{}'s run on {node} took over {bound:?} and the node stopped beating: tried elsewhere", a.view),
+            Some(ran) => {
                 if let Some(ran) = ran? {
                     crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
                     if let Some(run) = kept.runs.lock().unwrap().get_mut(&a.view) {
