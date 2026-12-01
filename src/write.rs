@@ -748,6 +748,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 Some(Err(e)) => Stmt::Invalid(format!("{e:#}")),
                 None => return None,
             },
+            // (a list that says what the table means: its label, synonyms, … (`about.rs`), beside its options)
+            [ast::AlterTableOperation::SetOptionsParens { options }] if crate::about::says_meaning(options) => crate::about::table_set(object(&a.name), options),
             [ast::AlterTableOperation::SetOptionsParens { options } | ast::AlterTableOperation::SetTblProperties { table_properties: options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
                 ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
                 _ => None,
@@ -1057,7 +1059,7 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
                     // for them (Iceberg's table properties); '' takes one out.
                     p if p.contains('.') && v.is_empty() => drop(spec["properties"].as_object_mut().map(|o| o.remove(p))),
                     p if p.contains('.') => spec["properties"][p] = j!(v),
-                    other => bail!("{other}: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by, retention and file_format, and other engines' properties (write.delete.mode = 'merge-on-read')"),
+                    other => return Err(crate::codes::coded("42601", format!("{other}: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by, retention and file_format, other engines' properties (write.delete.mode = 'merge-on-read'){}", crate::about::table_keys_said()))),
                 }
             }
         }

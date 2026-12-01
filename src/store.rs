@@ -957,6 +957,9 @@ pub struct TableMeta {
     /// lists too. Files there go only by the orphan sweep, which counts every table listing them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<String>,
+    /// What the table itself means (`ALTER TABLE t SET (label = …)`, `about.rs`); its columns' are on their records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub about: About,
     /// The rules made from this parse, once (`rules`): never in the catalog, and a clone starts without them.
     #[serde(skip)]
     pub rules: crate::memo::Memo<crate::table_record::Table>,

@@ -25449,6 +25449,21 @@ def measures():
         "ALTER VIEW meant ALTER COLUMN status SET (instructions = 'paid, open or void')" in with_status \
         and "ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')" in view_def and "instructions" not in view_def \
         and "ALTER TABLE meant_t ALTER COLUMN territory SET (synonyms = ['area'])" in table_def and "label" not in table_def
+    # agents read it (S1-2): find matches a label and synonyms, pondra.parts has a column for each key, and MCP's list_tables
+    # puts the keys beside a column's name (a view lists the columns that say what they mean)
+    by_synonym = q("SELECT kind, object, name, matched FROM pondra.find('turnover')")
+    by_label = q("SELECT object, name, matched FROM pondra.find('net revenue', kind => 'measure') WHERE object = 'meant'")
+    in_parts = q("SELECT object, name, label, synonyms, unit FROM pondra.parts WHERE object IN ('meant', 'meant_t') AND (label IS NOT NULL OR synonyms IS NOT NULL) ORDER BY object, name")
+    listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
+                  headers={"content-type": "application/json"})
+    listed = {t["table"]: t for t in json.loads(listed["result"]["content"][0]["text"])["tables"]}
+    info["meaning_read"] = [by_synonym, by_label, in_parts, listed.get("meant"), listed.get("meant_t")]
+    checks["agents read a column's meaning: find matches its label and synonyms, pondra.parts and MCP's list_tables show it"] = \
+        by_synonym == [{"kind": "measure", "object": "meant", "name": "revenue", "matched": "synonyms"}] \
+        and by_label == [{"object": "meant", "name": "revenue", "matched": "label"}] \
+        and in_parts == [{"object": "meant", "name": "revenue", "label": "Net revenue", "synonyms": "sales, turnover", "unit": "USD"}, {"object": "meant_t", "name": "territory", "synonyms": "area"}] \
+        and listed["meant"].get("columns") == [{"name": "revenue", "label": "Net revenue", "synonyms": ["sales", "turnover"], "unit": "USD"}] \
+        and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
         ("ALTER VIEW meant ALTER COLUMN revenue SET (over_time = 'last')", "S3"),
@@ -25457,8 +25472,43 @@ def measures():
     ]
     meaning_refused = [http(s) for s, _ in meaning_refusals]
     info["meaning_refused"] = meaning_refused
-    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name"] = \
-        all(st_code >= 400 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
+    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name, each with its own code (never a server error)"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
+
+    # 15c. what a table, a view, a materialized view and a schema mean (S1-3): set without ALTER COLUMN at both doors, written
+    # back by SHOW CREATE; CREATE OR REPLACE keeps it, a materialized view's columns' too, and drops a hierarchy whose column
+    # went; a hierarchy's column not there, a table's options and meaning in one list, a key not said of the part refused
+    q("ALTER VIEW meant SET (label = 'Sales by region', hierarchy = 'region')")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER TABLE meant_t SET (synonyms = ['territories'], instructions = 'one row per territory')")
+        c.execute("ALTER TABLE meant_t RESET (instructions)")
+    q("CREATE SCHEMA meant_s")
+    q("ALTER SCHEMA meant_s SET (instructions = 'The fiscal year starts on 1 April.')")
+    q("CREATE MATERIALIZED VIEW meant_mv AS SELECT status, count(*) AS n FROM orders GROUP BY status")
+    q("ALTER MATERIALIZED VIEW meant_mv SET (label = 'Orders by status', hierarchy = 'status')")
+    q("ALTER MATERIALIZED VIEW meant_mv ALTER COLUMN n SET (label = 'Orders')")
+    q("CREATE OR REPLACE MATERIALIZED VIEW meant_mv AS SELECT status, count(*) AS n, sum(amount) AS amount FROM orders GROUP BY status")
+    q("CREATE OR REPLACE VIEW meant AS SELECT c.region AS area, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    object_defs = [show("VIEW", "meant"), show("TABLE", "meant_t"), show("SCHEMA", "meant_s"), show("MATERIALIZED VIEW", "meant_mv")]
+    info["object_meaning"] = object_defs
+    checks["a table's, a view's, a materialized view's and a schema's meaning is set at every door, written back by SHOW CREATE and kept by CREATE OR REPLACE"] = \
+        "ALTER VIEW meant SET (label = 'Sales by region')" in object_defs[0] and "hierarchy" not in object_defs[0] \
+        and "ALTER TABLE meant_t SET (synonyms = ['territories'])" in object_defs[1] \
+        and "ALTER SCHEMA meant_s SET (instructions = 'The fiscal year starts on 1 April.')" in object_defs[2] \
+        and "ALTER MATERIALIZED VIEW meant_mv SET (hierarchy = 'status', label = 'Orders by status')" in object_defs[3] \
+        and "ALTER MATERIALIZED VIEW meant_mv ALTER COLUMN n SET (label = 'Orders')" in object_defs[3]
+    object_refusals = [
+        ("ALTER VIEW meant SET (hierarchy = 'area > nothing')", "has no column nothing"),
+        ("ALTER TABLE meant_t SET (label = 'x', retention = '7 days')", "set them in two statements"),
+        ("ALTER TABLE meant_t SET (labl = 'x')", "and what it means: label"),
+        ("ALTER TABLE meant_t RESET (retention)", "is one of meant_t's options"),
+        ("ALTER SCHEMA meant_s SET (unit = 'USD')", "a schema's meaning takes"),
+        ("ALTER SCHEMA public SET (label = 'x')", "COMMENT ON DATABASE"),
+    ]
+    object_refused = [http(s) for s, _ in object_refusals]
+    info["object_meaning_refused"] = object_refused
+    checks["an object's meaning: a hierarchy's column not there, options and meaning in one list, a key not said of the part refused by name, never a server error"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(object_refused, object_refusals))
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
