@@ -213,6 +213,14 @@ class Node:
             return True
         return False
 
+    def stop(self, secs=120):
+        """SIGTERM, as a scheduler stops a node: drained, its commits in the bucket, its term given back, and a leader's
+        followers no longer listed as holding copies (`replica::let_go`). (Killed instead, a cluster's acknowledged changes
+        live on its followers' disks, and a node back alone waits for them first: `cluster.py failover`'s last check.)"""
+        if self.p and self.p.poll() is None:
+            self.p.send_signal(signal.SIGTERM)
+            self.p.wait(timeout=secs)
+
     def alive(self):
         return self.p.poll() is None
 
@@ -4520,8 +4528,8 @@ def scale():
             break
         time.sleep(1)
     checks["a published table's partition_by changes: readers read both specs' files"] = all(v == n_rows + 100 for v in respec.values()) and q("SELECT count(*) AS n FROM ev")[0]["n"] == n_rows + 100
-    for n in list(NODES):
-        n.kill()
+    for n in reversed(list(NODES)):  # (the followers first, then the leader)
+        n.stop()
     # A 50 MB memory limit: a 2M-group aggregation and a sort spill, a join of 3M rows switches
     # to sort-merge (hash joins can't spill), and the node stays up. As on a 4-core machine
     # (GitHub's runners), where each partition's sort kept 10 MB aside and the merge above the
@@ -33393,8 +33401,8 @@ def pkey():
         up5 == (2, [(1, None), (2, None)])
 
     # pondra sql with no leader: it leads for a moment, and refuses the same way
-    for n in nodes:
-        n.kill()
+    for n in reversed(nodes):  # (stopped, the followers first: `Node.stop`)
+        n.stop()
     led_dup = subprocess.run([BIN, "sql", "--dir", lake, "INSERT INTO people VALUES (1, 'nobody leads')"], capture_output=True, text=True, timeout=120)
     led_new = subprocess.run([BIN, "sql", "--dir", lake, "INSERT INTO people VALUES (900, 'nobody leads')"], capture_output=True, text=True, timeout=120)
     read = subprocess.run([BIN, "sql", "--dir", lake, "SELECT name FROM people WHERE id = 900"], capture_output=True, text=True, timeout=120)

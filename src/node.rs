@@ -359,6 +359,11 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // guest starts over through them, as `write::deliver` does: audit 10-31 L11)
         Some(Err(e)) if e.downcast_ref::<replica::Unreached>().is_some() => {
             eprintln!("{e:#}");
+            // (the term's marks end here, before the wait, and its mark goes again after them: a mark through the wait kept
+            // the let-go term fresh, so the next claim, this node's again, found the members' leader alive and let go
+            // again, forever, whatever was left of the cluster after all its nodes were killed. 12-01, #1069's CI)
+            lake.node.tasks.abort_all();
+            crate::terms::release(&lake.store, term, &lake.node.claims).await;
             crate::terms::newer_claimed(&lake.store, term).await;
             lake.node.life.restart("not leading past members this node can't reach", &[])
         }
