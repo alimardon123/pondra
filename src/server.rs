@@ -93,7 +93,9 @@ pub fn router(app: App) -> Router {
             let process = crate::node_metrics::sees_process(&app.lake, &scope_of(who)).await; // (the process's samples: whoever runs the nodes')
             crate::prometheus::render(&app, process).await.map_err(E)
         }))
-        .route("/metrics/tables", get(|State(app): State<App>| async move { crate::prometheus::tables(&app).await.map_err(E) }))
+        .route("/metrics/tables", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
+            crate::prometheus::tables(&app, &scope_of(who)).await.map_err(E)
+        }))
         .route("/cluster/commit", post(commit))
         .route("/cluster/log", get(feed))
         .route("/cluster/kv", get(kv))
@@ -881,7 +883,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
         None => crate::rules::LeftOut::None,
     };
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
-    let queued = writer.put(crate::rules::Rows::Named(batch, left_out), Src { producer: p.producer, seq: p.seq, prev: p.prev }).await?;
+    let queued = writer.put(crate::rules::Rows::Named(batch, left_out), Src { producer: p.producer, seq: p.seq, prev: p.prev, door: true }).await?;
     Ok(Json(queued.ack.await?))
 }
 
@@ -1353,6 +1355,8 @@ async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     s["background_failures"] = j!(app.lake.node.metrics.failures().into_iter().filter(|(_, n)| *n > 0).collect::<std::collections::BTreeMap<_, _>>());
     s["signed"] = j!(crate::users::signed(&app.lake).await); // (served with tokens once: a node without them answers no one unsigned)
     s["move_failed"] = j!(app.lake.node.move_failed.get()); // (a move that failed: the lake stays in memory, and why)
+    let (ack, copies) = (crate::replica::Ack::given(), app.lake.log.copies());
+    s["ack"] = j!({"mode": ack.word(), "copies": copies, "promise": ack.promise(copies)}); // (what an ack promises now: `SHOW ack`)
     if let (true, Some(node)) = (members.is_leader(), crate::cluster::of(&app)) {
         s["releases"] = j!(node.releases()); // (each live node's: a rolling upgrade's progress)
     }

@@ -111,7 +111,9 @@ impl Held {
         if let (Some(_), Some(l)) = (term, lake.filter(|l| !crate::memory_lake::in_memory(&l.url))) {
             // (what it committed in the bucket, with replicated acks too; the catalog's
             // memtable written out: the next leader replays no WAL, C5)
-            let _ = tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await;
+            if tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await.is_ok() {
+                crate::replica::let_go(l).await; // (all in the bucket: no follower's copy counts, and the next leader asks none)
+            }
             tr("durable");
             let _ = tokio::time::timeout(Duration::from_secs(5), l.cat.checkpoint()).await;
             tr("checkpoint");
@@ -217,10 +219,11 @@ impl Node {
         // (a guest answers one program's statements and ends: none of the loops and doors a node that lives keeps, so
         // every `lives` below keeps them for a node that lives only)
         let lives = guest.is_none();
-        // (the machine and the network, installed by the program's start; a library's process or a test's installs them here,
+        // (the machine, the network and AES, installed by the program's start; a library's process or a test's installs them here,
         // its first node's start, as the host it is)
         crate::machine::install(Arc::new(crate::os::Os::default()));
         crate::net::install(Arc::new(crate::os::Net::default()));
+        crate::cipher::install(&crate::crypto::Aes); // (Spark SQL's aes_encrypt: `sparksql::aes`)
         // (what this node does when it must stop or start again, and what its stop waits for: its lakes and its member hold it)
         let routed = host.as_ref().is_some_and(crate::node::Host::keeps_beside); // (its host reaches it in this process: no door of its own, `Options::database`)
         let here = crate::node::native_with(!lives, settings, host, &given);
@@ -384,7 +387,7 @@ impl Node {
                 let weak = Arc::downgrade(&lake); // (its running statements, said to the leader: their files stay, `readings.rs`)
                 let said: crate::cluster::Said = Arc::new(move || weak.upgrade().map(|l| crate::readings::said(&l)).unwrap_or_default());
                 match reader {
-                    false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), said, &here),
+                    false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), crate::log::heard(&lake.log), said, &here),
                     true => cluster.clone().watch_leader(store, streamed, down.clone(), said, &here), // a reader never votes or leads
                 }
             }

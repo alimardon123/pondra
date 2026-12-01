@@ -161,6 +161,12 @@ Depth by evidence, then the platform on top, each a part behind a small surface 
   refuses `CREATE CONNECTION` showing the `ATTACH` and the `CREATE SECRET … SCOPE` to write. Row filters
   and column masks come before the dashboards (J6), whose tiles run as their viewer (§4.9). **J5, J7:** a workspace exported whole, and ETL as code, a canvas and YAML
   over one definition, as plugins.
+- **A history view keeps only changes** (`reviews/etl-bi-posts-2026-12-01.md` H1; the owner, 2026-12-01): a version
+  whose tracked columns equal its key's previous version is skipped as the view is read, with one `lag()` beside the
+  `lead()` the read already runs. The tracked columns are all but the key and `sequence_by`, and the open ETL pick's
+  `track = 'city, street'` narrows them; it lands with that pick. 25 nightly snapshots of a customer who moved once
+  give 2 versions, not 25. Proof: 25 loads of 10 keys with 3 changes give 13 versions, and reading 1 M versions is no
+  slower than 1.1x today's.
 - **Iceberg engine extras and Delta tables, 1.1** (the owner, 2026-11-09; `reviews/iceberg-engine-compat-2026-11-09.md` I8, I9): on
   another catalog's tables, branches and tags with write-audit-publish; incremental reads between snapshots, which feed
   streams, live views and the change feed; Puffin statistics read for planning and written; Iceberg views; v3 types

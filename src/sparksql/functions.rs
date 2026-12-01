@@ -40,10 +40,14 @@ fn add(ctx: SessionContext) -> SessionContext {
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     ctx.register_udaf(TryAvg::udaf());
+    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
     ctx.register_udaf(super::round::SparkMode::udaf());
+    super::aes::SparkAes::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
+    super::raise::SparkRaise::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
     ctx
 }
 
@@ -72,8 +76,11 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
     names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
+    names.extend(["array_insert", "months_between"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `dates::SparkMonthsBetween`)
     names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
     names.extend(["bround", "mode"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`)
+    names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
+    names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),

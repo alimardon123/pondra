@@ -220,11 +220,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
         r.section_mut::<crate::answer::Agent>().set(crate::objects::sql_type, crate::set::agent_budget); // (`?format=agent`: a column's SQL type, the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::text::types_pass(), crate::grouping::pass(), crate::rules::create::toast_pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::text::types_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
-        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, the expander, DuckDB's forms)
-        for p in [crate::diff::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass()] {
+        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms)
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -291,11 +291,13 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         }
         #[cfg(feature = "lake")] // (the engine floor's catalog records: `records`)
         for p in [crate::backup::PREFIXES, crate::branch::PREFIXES, crate::copy::PREFIXES, crate::ddl::PREFIXES, crate::undrop::PREFIXES, crate::ext::PREFIXES, crate::protect::PREFIXES,
-                  crate::runs::PREFIXES, crate::tasks::PREFIXES, crate::users::PREFIXES, crate::views::PREFIXES] {
+                  crate::runs::PREFIXES, crate::tasks::PREFIXES, crate::users::PREFIXES, crate::views::PREFIXES, crate::about::PREFIXES] {
             r.section_mut::<crate::records::Prefixes>().add(p);
         }
         #[cfg(feature = "lake")]
         r.section_mut::<crate::records::Rights>().add(crate::users::RIGHTS);
+        #[cfg(feature = "lake")]
+        r.section_mut::<crate::records::Rights>().add(crate::about::RIGHTS);
         #[cfg(feature = "lake")] // (who still reads a lake's old files: `pins`)
         for p in [crate::branch::readers(), crate::tasks::readers(), crate::rerun::readers(), crate::readings::readers()] {
             r.section_mut::<crate::pins::Pins>().add(p);

@@ -51,6 +51,9 @@ pub struct Schema {
     /// What the schema means (`ALTER SCHEMA s SET (instructions = …)`, `about.rs`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub about: crate::store::About,
+    /// Its questions (`ALTER SCHEMA s ADD QUESTION …`, `questions.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -71,6 +74,9 @@ pub struct StoredView {
     /// What the view itself means (`ALTER VIEW v SET (label = …)`, `about.rs`): kept by CREATE OR REPLACE.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub own: crate::store::About,
+    /// Its questions (`ALTER VIEW v ADD QUESTION …`, `questions.rs`): kept by CREATE OR REPLACE.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 /// Another lake, attached in SQL (`ATTACH 'dir' AS name`): every node attaches it.
@@ -335,7 +341,7 @@ pub enum Ddl {
     Undrop { name: String },                                                   // UNDROP TABLE (ADR-043)
     UndropKept { kind: String, name: String },                                 // UNDROP VIEW, FUNCTION, TASK, …: a kept definition (`undrop.rs`)
     Clone { name: String, from: String },                                      // CREATE TABLE c CLONE t: t's files, none copied (ADR-043)
-    CreateView { name: String, sql: String, replace: bool, #[serde(default)] facts: Option<Vec<crate::constraints::Constraint>>, #[serde(default, skip_serializing_if = "Option::is_none")] text: Option<String> }, // (None: as before, or kept through OR REPLACE: `facts.rs`; `text`: its query as written, `authored.rs`)
+    CreateView { name: String, sql: String, replace: bool, #[serde(default)] facts: Option<Vec<crate::constraints::Constraint>>, #[serde(default, skip_serializing_if = "Option::is_none")] text: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] about: Vec<crate::about::Change> }, // (None: as before, or kept through OR REPLACE: `facts.rs`; `text`: its query as written, `authored.rs`; `about`: what its outputs say inline, `about::inline`)
     CreateExternal { name: String, sql: String, replace: bool, if_not_exists: bool }, // DataFusion's CREATE EXTERNAL TABLE: a view of files (`ext::external`)
     CreateMaterialized { name: String, sql: String, options: std::collections::BTreeMap<String, String>, #[serde(default, skip_serializing_if = "Option::is_none")] text: Option<String> }, // (`views::options`; `text`: its query as written, `authored.rs`)
     DropView { name: String, if_exists: bool },
@@ -388,6 +394,7 @@ pub enum Ddl {
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
     About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW | SCHEMA x [ALTER [COLUMN] c] SET (label = …) | RESET (…): what it means (`about.rs`)
+    Question(crate::questions::Change), // ALTER SCHEMA | VIEW x ADD QUESTION … | DROP QUESTION …: its verified questions (`questions.rs`)
     ViewFacts { view: String, #[serde(default)] if_exists: bool, change: crate::constraints::Change }, // ALTER [MATERIALIZED] VIEW [IF EXISTS] v ADD | DROP CONSTRAINT: a view's key facts (ADR-065 §2, `facts.rs`)
     PlaceViewColumn { view: String, column: String, place: Place, #[serde(default)] materialized: bool }, // ALTER [MATERIALIZED] VIEW v ALTER COLUMN c FIRST | AFTER b
     Object(crate::objects::Op),                              // the registry's: COMMENT ON, CREATE OR ALTER TABLE (`objects.rs`)
@@ -501,7 +508,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::Undrop { name } => Ddl::Undrop { name: here(name) },
         Ddl::UndropKept { kind, name } => Ddl::UndropKept { name: here(name), kind },
         Ddl::Clone { name, from } => Ddl::Clone { name: here(name), from: here(from) },
-        Ddl::CreateView { name, sql, replace, facts, text } => Ddl::CreateView { name: here(name), sql, replace, facts, text },
+        Ddl::CreateView { name, sql, replace, facts, text, about } => Ddl::CreateView { name: here(name), sql, replace, facts, text, about },
         Ddl::CreateExternal { name, sql, replace, if_not_exists } => Ddl::CreateExternal { name: here(name), sql, replace, if_not_exists },
         Ddl::CreateMaterialized { name, sql, options, text } => Ddl::CreateMaterialized { name: here(name), sql, options, text },
         Ddl::DropView { name, if_exists } => Ddl::DropView { name: here(name), if_exists },
@@ -551,6 +558,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         }
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
         Ddl::About(c) => crate::about::apply(lake, c).await,
+        Ddl::Question(c) => crate::questions::apply(lake, c).await,
         Ddl::PlaceViewColumn { view, column, place, materialized } => {
             let name = local(lake, &view).ok_or_else(|| anyhow::anyhow!("{view} is an attached lake's: ALTER it from a node of that lake"))?;
             match materialized {
@@ -635,7 +643,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::UndropKept { kind, name } if kind == "database" => undrop_database(lake, &name.to_lowercase(), by).await,
         Ddl::UndropKept { kind, name } => crate::undrop::undrop(lake, &kind, &crate::undrop::named(lake, &kind, &name).await?, by).await,
         Ddl::Clone { name, from } => clone(lake, &new_name(lake, &name).await?, &from).await,
-        Ddl::CreateView { name, sql, replace, facts, text } => create_view(lake, &name, sql, replace, false, facts, text, &by.scope).await,
+        Ddl::CreateView { name, sql, replace, facts, text, about } => create_view(lake, &name, sql, replace, false, facts, text, about, &by.scope).await,
         Ddl::CreateExternal { name, sql, replace, if_not_exists } => {
             let name = new_name(lake, &name).await?;
             let taken = lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(&name)).await?.is_some()
@@ -644,7 +652,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 return Ok(j!({"table": name, "unchanged": true}));
             }
             ensure!(replace || !taken, "{name} already exists (CREATE OR REPLACE EXTERNAL TABLE, or IF NOT EXISTS)");
-            create_view(lake, &name, sql, replace, true, None, None, &by.scope).await
+            create_view(lake, &name, sql, replace, true, None, None, vec![], &by.scope).await
         }
         Ddl::CreateMaterialized { name, sql, mut options, text } => {
             let name = new_name(lake, &name).await?;
@@ -1318,7 +1326,7 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
 
 /// `CREATE VIEW` (and CREATE EXTERNAL TABLE's view of files): a query by name, planned once here
 /// to be sure it can be, and kept as written.
-async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, external: bool, facts: Option<Vec<crate::constraints::Constraint>>, text: Option<String>, scope: &crate::rights::Scope) -> Result<Value> {
+async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, external: bool, facts: Option<Vec<crate::constraints::Constraint>>, text: Option<String>, inline: Vec<crate::about::Change>, scope: &crate::rights::Scope) -> Result<Value> {
     let name = new_name(lake, name).await?;
     unclaimed(lake, &name).await?;
     ensure!(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_none(), "{name} is a table");
@@ -1339,11 +1347,14 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         None => (None, false),
     };
     let has = |c: &str| df.schema().fields().iter().any(|f| f.name() == c);
-    let (about, own) = match before {
-        Some(b) => (b.about.into_iter().filter(|(c, _)| has(c)).collect(), crate::about::kept(b.own, &has)), // (what it and its columns still there mean)
+    let (mut about, own, questions) = match before {
+        Some(b) => (b.about.into_iter().filter(|(c, _)| has(c)).collect(), crate::about::kept(b.own, &has), b.questions), // (what it and its columns still there mean, and its questions)
         None => Default::default(),
     };
-    lake.cat.commit(vec![(query_key(&name), json(&StoredView { sql, external, facts, authored, about, own }))], &[]).await?;
+    let (mut puts, gone) = crate::about::said_inline(&name, &mut about, inline, &has)?; // (and what its outputs say inline)
+    crate::about::kept_on_entry(lake, !about.is_empty() || !own.is_empty() || !questions.is_empty()).await?;
+    puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own, questions })));
+    lake.cat.commit(puts, &gone).await?;
     Ok(match (external, unkept) {
         (true, _) => j!({"table": name, "files": true}),
         (false, false) => j!({"view": name}),
@@ -1639,6 +1650,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.garbage_deletes.clear();
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
+        m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
         }
@@ -2667,7 +2679,7 @@ mod tests {
         let node = &crate::auth::Principal::node();
         crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"], ["b", "Int64"]]}"#).await?;
         crate::write::create_table(&lake, "s", r#"{"columns": [["c", "Utf8"]]}"#).await?;
-        let view = |name: &str, sql: &str| Ddl::CreateView { name: name.into(), sql: sql.into(), replace: false, facts: None, text: None };
+        let view = |name: &str, sql: &str| Ddl::CreateView { name: name.into(), sql: sql.into(), replace: false, facts: None, text: None, about: vec![] };
         let materialized = Ddl::CreateMaterialized { name: "v".into(), sql: "SELECT * FROM t WHERE b > (SELECT count(*) FROM s)".into(), options: Default::default(), text: None };
         apply(&lake, materialized, node).await?;
         let made = lake.cat.get::<crate::views::View>(&crate::views::view_key("v")).await?.expect("v");

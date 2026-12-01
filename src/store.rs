@@ -185,6 +185,15 @@ pub struct Col {
 /// entry written in that shape (a new one, a `logical()` copy) leaves it out.
 pub type About = BTreeMap<String, serde_json::Value>;
 
+/// The key of an `About` that holds its tags (`ALTER … SET TAG`, semantic layer S1-5): each tag's name to its value, null
+/// for none. Reserved: no `SET (…)` key takes it. `tags` is its one reader and `about::changed` its one writer.
+pub const TAGS: &str = "tags";
+
+/// An `About`'s tags (`TAGS`): each name, and its value if it has one, in name order.
+pub fn tags(about: &About) -> impl Iterator<Item = (&str, Option<&str>)> {
+    about.get(TAGS).and_then(|t| t.as_object()).into_iter().flatten().map(|(name, value)| (name.as_str(), value.as_str()))
+}
+
 /// A table's columns as its entry stores them from lake format 6: every column, dropped ones too, in field-id order, and
 /// SQL's order of them by id when it isn't the stored one (before format 6, `shown`). Written as `[columns]`, or
 /// `[columns, order]` when a column was moved; a column's id only where it isn't its place + 1.
@@ -944,6 +953,12 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// Its own name for its door producers' marks (`log::mark_name`), new with each table made, a clone too: a producer's
+    /// sequence starts over in it. None: a table made before 12-01, whose producers' marks are the lake's, by name alone.
+    /// (A node from before that writes the entry again drops it, and the table's producers go back to the lake's marks: in
+    /// a rolling upgrade's mix, a batch sent again then may be taken once more.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<String>,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1240,6 +1255,12 @@ impl TableMeta {
 
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
+
+    /// The live columns that carry `tag` (`tags`), by their names in SQL: what step 6's rules draw a principal's masks
+    /// from (a rule on the columns tagged `pii`), from the entry already loaded.
+    pub fn tagged(&self, tag: &str) -> Vec<String> {
+        self.live().filter(|(s, _, _)| self.col(s).and_then(|c| c.about.as_deref()).is_some_and(|a| tags(a).any(|(t, _)| t == tag))).map(|(_, n, _)| n.to_string()).collect()
+    }
 
     /// A column's *about* (`About`; `about.rs`), none where it is empty.
     pub fn set_about(&mut self, stored: &str, about: About) {
@@ -2525,8 +2546,8 @@ impl Lake {
     }
 
     /// Leader: commits, in write order. A write is committed — acknowledged, visible here, and
-    /// streamed as committed — once it is in the bucket, or (`--ack replicated`) once
-    /// `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket a
+    /// streamed as committed — once it is in the bucket, or (`--ack replicated`, and `auto` in a lake of 3 or more
+    /// nodes: `Catalog::need`) once `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket a
     /// moment later either way. A write that fails to reach the bucket (a newer leader fenced
     /// us out) has an unknown outcome: restart and rejoin; the restart reloads the state.
     /// Both loops hold the lake weakly: the writes' sender is the lake's own (`Catalog::writes`), so
@@ -2550,7 +2571,8 @@ impl Lake {
             let Some(lake) = me.upgrade() else { return };
             let cat = &lake.cat;
             let t = cat.stage("queued", sent);
-            let need = cat.replicas.saturating_sub(1);
+            let need = cat.need();
+            lake.log.acked_on(need + 1); // (what flushes here pack for, and `SHOW ack` says: `log::Kept::copies`)
             if need > 0 {
                 cat.send(Frame::Change(d.clone())); // followers keep it and say so
             }
@@ -2920,6 +2942,18 @@ impl Lake {
         Ok(())
     }
 
+    /// An object written as it is made (`tier::Encoding::send`): its bytes go to the bucket in parts while the rest is
+    /// still being encoded, and to the SSD tier as they come, so a big file is never held whole (`Sending`). A
+    /// multipart upload has no `PutMode::Create`: its name is a new uuid's, as a `put` file's is.
+    pub async fn send(&self, path: &str) -> Result<Sending> {
+        if self.cat.frozen.load(Relaxed) {
+            return Err(crate::frozen::refused(Some(&self.url)));
+        }
+        let up = self.store.put_multipart(&Path::from(path)).await?;
+        let disk = self.disk.as_ref().filter(|_| !(published(path) || replaceable(path))).and_then(|d| d.writer(path));
+        Ok(Sending { path: path.into(), up: Some(up), held: vec![], parts: VecDeque::new(), disk, sent: 0 })
+    }
+
     /// A whole lake object: from the SSD tier if it's there, else from the bucket (and kept). A
     /// user's file (`files/`) may be replaced, so it is always the bucket's (ADR-034).
     pub async fn object(&self, path: &str) -> Result<Bytes> {
@@ -3041,10 +3075,24 @@ impl Lake {
     }
 
     pub async fn delete(&self, path: &str) {
-        if path.starts_with("_base/") {
-            return; // a branch never deletes its base's files (ADR-047): the base lets them go
+        if ours(path) {
+            self.store.delete(&Path::from(path)).await.ok();
         }
-        self.store.delete(&Path::from(path)).await.ok();
+    }
+
+    /// `delete` of each path, in a task of its own: for a drop, which can't wait (`tier::Putting`). None outside a runtime.
+    pub fn delete_later(&self, paths: Vec<String>) {
+        let paths: Vec<String> = paths.into_iter().filter(|p| ours(p)).collect();
+        if paths.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let store = self.store.clone();
+        // (untracked: a stop that cut it midway would leave the files for the sweep, as before)
+        crate::spawns::untracked(async move {
+            for p in paths {
+                store.delete(&Path::from(p)).await.ok();
+            }
+        });
     }
 }
 
@@ -3207,6 +3255,7 @@ pub struct Catalog {
     committed: AtomicU64,           // leader: the last committed write (what reads see)
     durable: watch::Sender<u64>,    // leader: the last write that is in the bucket
     pub replicas: usize,            // leader: copies that commit a write (1: the bucket's alone)
+    auto: bool,                     // leader: `--ack auto`: the copies count only once two followers do (`need`)
     acks: Mutex<(BTreeMap<String, (u64, u64)>, Vec<String>)>, // leader: follower -> the run of changes it holds; the members whose copies count
     acked: watch::Sender<()>,       // leader: an ack arrived
     pending: Mutex<BTreeMap<u64, Arc<Delta>>>, // follower: changes streamed but not yet committed
@@ -3453,7 +3502,11 @@ impl Catalog {
         if traced_commits() {
             Stages::sample_lag(Arc::downgrade(&cat.stages), node); // (a leader's commits are what it times)
         }
-        cat.replicas = crate::env::value("PONDRA_REPLICAS");
+        (cat.replicas, cat.auto) = match crate::replica::Ack::given() {
+            crate::replica::Ack::Durable => (1, false),
+            crate::replica::Ack::Replicated { copies } => (copies, false),
+            crate::replica::Ack::Auto { copies } => (copies, true),
+        };
         cat.last_n.store(cat.get::<u64>("n").await?.unwrap_or(1), Relaxed);
         let c = cat.get::<u64>("c").await?.unwrap_or(0);
         *cat.order.get_mut() = c + 1;
@@ -3511,7 +3564,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -3572,6 +3625,28 @@ impl Catalog {
     /// Leader: the followers whose copies count towards committing (listed in the catalog as
     /// "m", so a new leader knows whom to ask for them; see `replica::recover`).
     pub fn set_members(&self, members: Vec<String>) { self.acks.lock().unwrap().1 = members; }
+
+    /// Leader: of its live followers, those whose copies count, as "m" lists them (`replica::members`): every one; under
+    /// `--ack auto` none until there are two (`need`). A lake of 2 nodes then lists none, and a leader that follows it
+    /// waits for no follower's copies (`replica::recover`): a leader that ran beside one follower, then went, was waited
+    /// for 20 s by the next (12-01, CI's upgrade check).
+    pub fn counted(&self, live: Vec<String>) -> Vec<String> {
+        match self.auto && live.len() < 2 {
+            true => vec![],
+            false => live,
+        }
+    }
+
+    /// Leader: the followers' copies a commit waits for before it's acknowledged (0: the bucket's alone). `--ack auto`
+    /// waits for none until two followers count: a lake of 3 or more nodes. (Waiting for the bucket is always safe, so a
+    /// follower leaving mid-commit only makes that commit wait for it.)
+    fn need(&self) -> usize {
+        let need = self.replicas.saturating_sub(1);
+        match self.auto && self.acks.lock().unwrap().1.len() < 2 {
+            true => 0,
+            false => need,
+        }
+    }
 
     /// Leader: how many members hold change `id`.
     fn holders(&self, id: u64) -> usize {
@@ -4578,6 +4653,91 @@ pub fn partitions_of(memory: usize) -> usize {
 /// A node's partitions: `partitions_of` its memory for queries (`node_memory`).
 pub fn node_partitions(node: &NodeState) -> usize { partitions_of(node_memory(node)) }
 
+/// What `Sending` holds before it sends a part: S3's and GCS's parts are 5 MiB at least (but the last).
+const PART: usize = 8 << 20;
+
+/// Is the object at `path` this lake's to delete? A branch never deletes its base's files (ADR-047): the base lets them go.
+fn ours(path: &str) -> bool { !path.starts_with("_base/") }
+
+/// A lake object on its way in parts (`Lake::send`): two parts at most in flight beside the one it is filling, so what it
+/// holds stays about `3 * PART`. Each part is sent on a task of its own while the file goes on being encoded. Dropped
+/// before `finish` (its statement failed, or its node stopped), the upload is taken back once its parts have ended, and
+/// the SSD tier's file with it.
+pub struct Sending {
+    path: String,
+    up: Option<Box<dyn object_store::MultipartUpload>>,
+    held: Vec<u8>,
+    parts: VecDeque<tokio::task::JoinHandle<object_store::Result<()>>>,
+    disk: Option<crate::cache::DiskWrite>,
+    sent: u64,
+}
+
+impl Sending {
+    /// Where it goes.
+    pub fn path(&self) -> &str { &self.path }
+
+    /// `bytes`, after those before.
+    pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if let Some(disk) = &mut self.disk {
+            disk.write(&bytes);
+        }
+        self.sent += bytes.len() as u64;
+        match self.held.is_empty() {
+            true => self.held = bytes,
+            false => self.held.extend_from_slice(&bytes),
+        }
+        while self.held.len() >= PART {
+            let rest = self.held.split_off(PART);
+            let part = std::mem::replace(&mut self.held, rest);
+            self.part(part).await?;
+        }
+        Ok(())
+    }
+
+    async fn part(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let up = self.up.as_mut().context("an upload already ended")?;
+        let sent = up.put_part(object_store::PutPayload::from(bytes));
+        self.parts.push_back(crate::spawns::untracked(sent)); // (it ends by itself, soon: a node's stop drops this, whose `Drop` waits for it)
+        while self.parts.len() > 2 {
+            let first = self.parts.pop_front().expect("three");
+            first.await.context("a part's upload")??;
+        }
+        Ok(())
+    }
+
+    /// The last of its bytes sent and the object made whole: its size.
+    pub async fn finish(mut self, last: Vec<u8>) -> Result<u64> {
+        self.write(last).await?;
+        let rest = std::mem::take(&mut self.held);
+        if !rest.is_empty() || self.parts.is_empty() {
+            self.part(rest).await?;
+        }
+        while let Some(part) = self.parts.pop_front() {
+            part.await.context("a part's upload")??;
+        }
+        self.up.take().context("an upload already ended")?.complete().await?;
+        if let Some(disk) = self.disk.take() {
+            disk.done();
+        }
+        Ok(self.sent)
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        if let Some(mut up) = self.up.take() {
+            let parts = std::mem::take(&mut self.parts);
+            // (untracked: a stop that cut it midway would leave the upload's parts kept, unseen, for ever)
+            crate::spawns::untracked(async move {
+                for part in parts {
+                    let _ = part.await;
+                }
+                let _ = up.abort().await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -4672,7 +4832,8 @@ pub(crate) mod tests {
     }
 
     /// A commit that changes who may do what moves the rights version (`moves_rights`): users, roles, grants and tokens,
-    /// identity providers, the lake's keys and its signed mark, put or deleted. A table's rows or entry don't.
+    /// identity providers, the lake's keys and its signed mark, put or deleted, and a change of tags (`about::TAGGED`). A
+    /// table's rows or entry don't.
     #[test]
     fn rights_move_with_users_providers_and_keys() {
         let d = |puts: &[&str], deletes: &[&str]| Delta { id: 9, puts: puts.iter().map(|k| (k.to_string(), Bytes::new())).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
@@ -4685,6 +4846,7 @@ pub(crate) mod tests {
             (&["t/orders", "d/3", "s/3", "c", "n"], &[], false),
             (&["c"], &["p/sql:1"], false),
             (&["e/stripe", "v/u_view"], &[], false),
+            (&["t/orders", "tg/at"], &[], true),
         ] {
             assert_eq!(moves_rights(crate::registry::get().find::<crate::records::Rights>(), &d(puts, deletes)), moves, "{puts:?} {deletes:?}");
         }
@@ -4863,6 +5025,26 @@ pub(crate) mod tests {
         assert!(!lake.cat.moved_since("g/", "g0", since, now, |k: &str| k != "g/2"), "one the reader may not see doesn't");
         assert!(lake.cat.moved_since("x/", "x0", now, now + 2, all), "commits `recent` doesn't hold can't be told apart");
         crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// `--ack auto` counts followers' copies once two of them do (a lake of 3 or more nodes); `replicated` from the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_acks_wait_for_copies_from_three_nodes() -> Result<()> {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let mut cat = { let node = NodeState::unhosted(); Catalog::writer(kv::writer(store, "memory://t", None, true, node.clone()).await?, Instant::now(), &node).await? };
+        let members = |n: usize| (0..n).map(|i| format!("10.0.0.{i}:8080")).collect::<Vec<_>>();
+        (cat.replicas, cat.auto) = (2, true);
+        let auto: Vec<usize> = (0..4).map(|n| { cat.set_members(members(n)); cat.need() }).collect();
+        assert_eq!(auto, [0, 0, 1, 1], "the bucket's alone below 3 nodes, a follower's copy from 3");
+        let listed: Vec<usize> = (0..4).map(|n| cat.counted(members(n)).len()).collect();
+        assert_eq!(listed, [0, 0, 2, 3], "\"m\" lists no follower below 3 nodes, so a next leader waits for none");
+        (cat.replicas, cat.auto) = (2, false);
+        let replicated: Vec<usize> = (0..3).map(|n| { cat.set_members(members(n)); cat.need() }).collect();
+        assert_eq!(replicated, [1, 1, 1], "a follower's copy, or the bucket while none holds it");
+        assert_eq!(cat.counted(members(1)), members(1), "replicated: every live follower is listed");
+        cat.replicas = 1;
+        assert_eq!(cat.need(), 0);
         Ok(())
     }
 
@@ -5898,6 +6080,24 @@ pub(crate) mod tests {
         let mut five = t.clone();
         five.record.listed = false;
         assert!(!String::from_utf8(json(&five)).unwrap().contains("synonyms"), "format 5's fields leave it out");
+    }
+
+    /// `tagged` names the live columns that carry a tag (`tags`), by their names in SQL: a renamed one by its new name, a
+    /// dropped one never.
+    #[test]
+    fn tagged_names_the_columns_that_carry_a_tag() {
+        let tagged = |t: &[(&str, Option<&str>)]| -> About {
+            [(TAGS.to_string(), serde_json::Value::Object(t.iter().map(|(n, v)| (n.to_string(), v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)))).collect()))].into()
+        };
+        let mut t = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into()), ("c".into(), "Utf8".into())]).as_list();
+        t.set_about("a", tagged(&[("pii", None)]));
+        t.set_about("b", tagged(&[("domain", Some("sales")), ("pii", None)]));
+        t.set_about("c", tagged(&[("pii", None)]));
+        t.rename_column("b", "email");
+        t.drop_column("c");
+        assert_eq!((t.tagged("pii"), t.tagged("domain")), (vec!["a".to_string(), "email".into()], vec!["email".to_string()]));
+        assert!(t.tagged("certified").is_empty());
+        assert_eq!(tags(t.col("b").unwrap().about.as_deref().unwrap()).collect::<Vec<_>>(), [("domain", Some("sales")), ("pii", None)]);
     }
 
     /// A list's `order` names columns by id, and an id is its place + 1 only as lists are written so far (the format writes

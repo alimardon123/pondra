@@ -1159,6 +1159,18 @@ tokio::task_local! {
 pub fn sent() -> bool { SENT.try_with(|t| !t.is_empty()).unwrap_or(false) }
 
 tokio::task_local! {
+    /// The table a MERGE's queries change (`change::merge`, as its SQL name), which they read as `TARGET_NAME` with its system
+    /// columns; with whether the MERGE's own text names a system column and `_deleted` (`.1`, as `mentioned::columns`), and
+    /// whether it reads the table itself (`.2`). Each other table, and that one by its own name, is read as the MERGE names it:
+    /// a `*` in its source is the table's columns alone, not the system columns or a keyed table's `_deleted` its queries name
+    /// (L1's 12-01 report: `USING (SELECT * FROM t) AS s(a, b)` was 6 columns).
+    pub static TARGET: (String, (bool, bool), bool);
+}
+
+/// The name a MERGE's queries read its target by (`TARGET`).
+pub const TARGET_NAME: &str = "__pondra_target";
+
+tokio::task_local! {
     /// The memory of the last answer a request collected (`collect`), counted until the request's body
     /// is sent: an answer sent in pieces (`answer::Settled::Pieces`) takes it over. Only the last one is kept:
     /// an earlier statement's batches were dropped when that statement ended.
@@ -1902,7 +1914,10 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let seen = temps.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (the tables and views it names, and theirs, read at one commit; a listing, or a statement the parser doesn't take,
     // reads every table and view as before)
-    let texts: Vec<&str> = std::iter::once(sql).chain(temps.iter().map(|(_, s)| s.as_str())).collect();
+    // (a MERGE's query reads its target as `TARGET_NAME`: the table's record is read with the ones its text names)
+    let target = TARGET.try_with(|t| t.clone()).ok().filter(|_| crate::text::contains_ci(sql, TARGET_NAME));
+    let target_text = target.as_ref().map(|(t, ..)| format!("SELECT 1 FROM {}", crate::write::sql_name(t)));
+    let texts: Vec<&str> = std::iter::once(sql).chain(temps.iter().map(|(_, s)| s.as_str())).chain(target_text.as_deref()).collect();
     let records = if scan { None } else { named_records(lake, &ctx, &texts, scope).await? };
     // (a listing reads every table; a text the parser doesn't take reads the tables its words name, as before)
     let listing = match &records {
@@ -1948,6 +1963,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(m) => (m.system_columns, m.deleted),
         None => crate::mentioned::columns(&text),
     };
+    // (a MERGE's queries name them for its target alone: the other tables are read as its own text names them)
+    let (target_deleted, (named_sys, deleted)) = (deleted, target.as_ref().map_or((named_sys, deleted), |(_, own, _)| *own));
     let (catalog, normalize) = (ctx.state().config().options().catalog.clone(), ctx.state().config().options().sql_parser.enable_ident_normalization);
     let quoted: std::collections::BTreeSet<String> = mentioned.iter().flat_map(|m| local(&catalog, &m.quoted)).collect();
     let default = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog"); // (`lake.schema.table`)
@@ -1969,9 +1986,26 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             Some(_) => quoted.contains(name),
             None => text.contains(&format!("\"{name}\"")),
         };
-        if name != except && (staged || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
+        let target = target.as_ref().filter(|(t, ..)| t == name);
+        if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
             let meta = lake.cat.parsed(&key, &raw)?; // (only the tables it names: decoding every one was half of a small query's time)
             let touched = crate::txn::touched(name);
+            if let Some((_, _, reads_itself)) = target {
+                // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
+                let mut t = named(&ctx, table_view(lake, &ctx, name, &meta, true, upto, scope).await?, &meta, target_deleted)?;
+                if touched {
+                    t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
+                }
+                if let Some(h) = &meta.history {
+                    t = crate::views::history_view(&ctx, t, h, true).await?;
+                }
+                if let Some(t) = guarded(scope, name, t, listing, &asked) {
+                    ctx.register_table(TARGET_NAME, t)?;
+                }
+                if !reads_itself {
+                    continue;
+                }
+            }
             let view = table_view(lake, &ctx, name, &meta, touched || named_sys, upto, scope).await?;
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
@@ -2124,6 +2158,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         }
     }
     crate::temp::register(&ctx, &text, named_sys)?; // (the session's temporary tables, over the lake's)
+    if let Some((t, ..)) = &target {
+        crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
+    }
     // A listing leaves out a table its user may not read, but a view over it is planned against it: the table is there
     // for the views' planning and taken out again after, unless the session has a table of that name already.
     let mut planned_only = vec![];
@@ -2250,7 +2287,21 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    work(copy).await
+    retried(node, stopped, work(copy).await)
+}
+
+/// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the
+/// pool, ran out of it, the answer is the watch's stop, counted, as when the watch stops the retry itself: which of the two
+/// ended the retry turned on a few milliseconds, and the answer and `pondra_queries_stopped_for_memory_total` turned with
+/// it (harness `scale`'s memory line, red on CI 12-01: the pool's "Failed to allocate …" and a count of 0).
+fn retried<T>(node: &crate::node_state::NodeState, stopped: bool, r: Result<T>) -> Result<T> {
+    match r {
+        Err(e) if stopped && exhausted(&e) => {
+            crate::metrics::add(&node.metrics.stopped_for_memory, 1);
+            Err(anyhow::anyhow!(crate::oom::OOM))
+        }
+        r => r,
+    }
 }
 
 /// Whether the pool refused a sort's merge: a partition's merge of its spilled runs, or the merge of the partitions'
@@ -2611,7 +2662,7 @@ mod tests {
             for t in ["a", "b", "s.c", "MiXed", "x-y", "unused", "a$new-0123abcd", "s.c$new-0123abcd"] {
                 crate::write::create_table(&lake, t, r#"{"columns": [["x", "Int64"]]}"#).await?;
             }
-            let view = |name: &str, sql: &str| Ddl::CreateView { name: name.into(), sql: sql.into(), replace: false, facts: None, text: None };
+            let view = |name: &str, sql: &str| Ddl::CreateView { name: name.into(), sql: sql.into(), replace: false, facts: None, text: None, about: vec![] };
             apply(&lake, view("v", "SELECT x FROM a"), &crate::auth::Principal::node()).await?;
             apply(&lake, view("w", "SELECT v.x FROM v JOIN b ON v.x = b.x"), &crate::auth::Principal::node()).await?;
             let registered = |ctx: &SessionContext| -> std::collections::BTreeSet<String> {
@@ -2681,7 +2732,7 @@ mod tests {
             for t in ["t", "s.u", "under", "unused"] {
                 crate::write::create_table(&other, t, r#"{"columns": [["x", "Int64"]]}"#).await?;
             }
-            apply(&other, Ddl::CreateView { name: "w".into(), sql: "SELECT x FROM under".into(), replace: false, facts: None, text: None }, me).await?;
+            apply(&other, Ddl::CreateView { name: "w".into(), sql: "SELECT x FROM under".into(), replace: false, facts: None, text: None, about: vec![] }, me).await?;
             lake.attach("ext", other.clone())?;
             let read = |sql: &'static str| {
                 let lake = &lake;
@@ -3019,7 +3070,7 @@ mod tests {
         .await
     }
 
-    use super::{exhausted, frugally, keep, peak_pool, retrying, tails, task_with_peak, Facts, FactsMemo, Tail, Tails, TAILS};
+    use super::{exhausted, frugally, keep, peak_pool, retried, retrying, tails, task_with_peak, Facts, FactsMemo, Tail, Tails, TAILS};
     use crate::store::TableMeta;
     use datafusion::common::DataFusionError;
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
@@ -3147,6 +3198,22 @@ mod tests {
         assert!(!exhausted(&anyhow::Error::new(cap)));
         // The memory watch's stop (`oom::OOM`) says "out of memory", not "Resources exhausted": not retried either.
         assert!(!exhausted(&anyhow::anyhow!("{}", crate::oom::OOM)));
+    }
+
+    /// A retry after the watch stopped the first try answers the watch's stop, counted, whether the watch stops it again or
+    /// the pool (half the room) refuses it (`retried`); a retry after the pool refused the first try answers what it ran into.
+    #[test]
+    fn a_retry_after_the_watchs_stop_answers_the_stop_whoever_ends_it() {
+        let node = crate::node_state::NodeState::unhosted();
+        let pool = || Err::<(), _>(anyhow::Error::new(DataFusionError::ResourcesExhausted("Failed to allocate additional 204.3 MB for FinalHashAggregateStream[3] with 0.0 B already allocated for this reservation - 170.7 MB remain available for the total memory pool".into())));
+        let stops = || node.metrics.stopped_for_memory.load(std::sync::atomic::Ordering::Relaxed);
+        let e = retried(&node, true, pool()).unwrap_err();
+        assert_eq!((format!("{e:#}"), crate::codes::of(&e), stops()), (crate::oom::OOM.to_string(), "53200", 1), "the pool ended it: the watch's stop");
+        let e = retried(&node, false, pool()).unwrap_err();
+        assert!(format!("{e:#}").contains("Failed to allocate") && stops() == 1, "after the pool's refusal: the pool's again, not a stop");
+        let e = retried(&node, true, Err::<(), _>(anyhow::anyhow!("division by zero"))).unwrap_err();
+        assert!(format!("{e:#}") == "division by zero" && stops() == 1, "another error: as it is");
+        assert!(retried(&node, true, Ok(())).is_ok() && stops() == 1, "an answer: as it is");
     }
 
     /// A query whose sort's merge the pool refused runs again frugally on one partition; one refused elsewhere, frugally on

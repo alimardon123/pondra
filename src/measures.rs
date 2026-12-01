@@ -45,9 +45,6 @@ static BARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[a-z
 /// A measure's stored alias, as sqlparser writes it.
 static STORED: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(&format!(r#""{}((?:[^"]|"")*)""#, regex::escape(MARK))).expect("a regex"));
-/// A `MEASURE(`, `AGG(` or `AGGREGATE(` call in a text, looked for before any view is read.
-pub(crate) static CALL_TEXT: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:measure|agg|aggregate)\s*\(").expect("a regex"));
 
 // The text: `AS MEASURE name`, read by the fallback dialect as the alias `AS "pondra_measure:name"` (step 8, PR 3d), and
 // back again for display.
@@ -94,8 +91,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         marks: vec![],
         run: Run::Parse(Parse {
             claims: "as measure",
-            reads: &["SELECT sum(x) AS MEASURE revenue FROM t", "SELECT region, sum(x) / count(*) AS MEASURE \"Per Order\" FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m FROM t"],
-            hook: Hook::Infix { next: |p| measure_name(p).map(|_| 1), read: as_measure, settle: aliased },
+            reads: &["SELECT sum(x) AS MEASURE revenue FROM t", "SELECT region, sum(x) / count(*) AS MEASURE \"Per Order\" FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m WITH (label = 'Revenue', synonyms = ['sales']) FROM t"],
+            hook: Hook::Infix { next: |p| measure_name(p).map(|_| 1), read: as_measure, settle: |s| crate::about::aliased(s, |n| n.starts_with(MARK)) },
         }),
     }]
 }
@@ -115,34 +112,16 @@ fn measure_name(parser: &Parser) -> Option<String> {
     }
 }
 
-/// `expr AS MEASURE name`, after `expr`: the expression named `"pondra_measure:name"`, which `aliased` makes the select
-/// item's alias.
+/// `expr AS MEASURE name [WITH (…)]`, after `expr`: the expression named `"pondra_measure:name"`, which the settle
+/// (`about::aliased`) makes the select item's alias, so the stored text (`expr AS "pondra_measure:name"`) and the tree
+/// kept for it are one. A `WITH (…)` after it says what the measure means (`about::listed`).
 fn as_measure(parser: &mut Parser, expr: &Expr) -> Option<Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
     let name = measure_name(parser)?;
     for _ in 0..3 {
         parser.next_token();
     }
-    Some(Ok(Expr::Named { expr: Box::new(expr.clone()), name: ast::Ident::with_quote('"', format!("{MARK}{name}")) }))
-}
-
-/// Each select item `expr AS MEASURE name`, read as a named expression, made the alias generic reads its stored text as
-/// (`expr AS "pondra_measure:name"`), so the stored text and the tree kept for it are one.
-fn aliased(s: &mut Statement) {
-    struct Aliased;
-    impl VisitorMut for Aliased {
-        type Break = ();
-        fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
-            for item in &mut select.projection {
-                let SelectItem::UnnamedExpr(Expr::Named { expr, name }) = item else { continue };
-                if name.value.starts_with(MARK) {
-                    let (expr, alias) = ((**expr).clone(), name.clone());
-                    *item = SelectItem::ExprWithAlias { expr, alias };
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let _ = crate::walk::visit_mut(s, &mut Aliased);
+    let alias = crate::about::listed(parser, ast::Ident::with_quote('"', format!("{MARK}{name}")), name);
+    Some(alias.map(|name| Expr::Named { expr: Box::new(expr.clone()), name }))
 }
 
 /// Does a statement hold a measure, an alias `"pondra_measure:…"` in a SELECT?
@@ -547,7 +526,7 @@ impl<'a> Uses<'a> {
         let arg = single_arg(f);
         if measure_call(f, self.routine) {
             let Some(arg) = arg else { bail!("{name}() takes one measure of {}", self.alias) };
-            return self.measure_ref(arg).map(Some).ok_or_else(|| anyhow!("no measure {arg} in {} (its measures: {})", self.alias, self.names()));
+            return self.measure_ref(arg).map(Some).ok_or_else(|| crate::codes::coded("42703", format!("no measure {arg} in {} (its measures: {})", self.alias, self.names())));
         }
         let plain = listed_in(PLAIN_USES, &name) && f.filter.is_none() && f.over.is_none();
         Ok(arg.filter(|_| plain).and_then(|a| self.measure_ref(a)))
@@ -1019,7 +998,7 @@ pub fn rewrite_with(stmts: &mut [Statement], view: &dyn Fn(&ObjectName) -> Optio
 /// Whether `sql` may need the measure rewrite: it names a measure (`MARK`, a `MEASURE(…)` call), or names one of
 /// `views` (every name a view with measures can be read by).
 pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> bool {
-    sql.contains(MARK) || CALL_TEXT.is_match(sql) || views.keys().any(|n| text::mentions(sql, n))
+    sql.contains(MARK) || text::calls_measure(sql) || views.keys().any(|n| text::mentions(sql, n))
 }
 
 /// The names a view may be found under for a name a statement gives: with `public.` and this lake's own name optional.

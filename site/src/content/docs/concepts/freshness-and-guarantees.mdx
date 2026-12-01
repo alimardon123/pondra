@@ -17,6 +17,9 @@ A batch you write is applied once, even if you send it twice. The rules for a **
   of 0 is refused), one request in flight.
 - It sends to any node, and retries, on any node, until it is acknowledged.
 - A retry of a batch that already committed comes back as `"duplicate": true`, and adds nothing.
+- Its `seq` counts in each table it writes: in another table, or in a table dropped and made again
+  under the same name, it starts from 1 again. (A table made by a release before this one keeps
+  one count for each producer name across the lake.)
 
 An append with no producer name has no `seq` to recognise a repeat by, so it is applied each time it is
 sent: at least once, like a Kafka producer that isn't idempotent.
