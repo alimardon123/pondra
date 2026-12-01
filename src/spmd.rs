@@ -1872,7 +1872,7 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
     Ok(plan.transform_up(|p| {
         let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
         let fails = || spread(j.left(), &mut vec![]).is_some() && spread(j.right(), &mut vec![]).is_some() && spread(&p, &mut vec![]).is_none();
-        if *j.partition_mode() != PartitionMode::CollectLeft || !matches!(j.join_type(), Left | LeftSemi | LeftAnti | LeftMark) || j.null_aware || !fails() {
+        if *j.partition_mode() != PartitionMode::CollectLeft || !matches!(j.join_type(), Left | LeftSemi | LeftAnti | LeftMark | Full) || j.null_aware || !fails() {
             return Ok(Transformed::no(p));
         }
         let left = if j.left().name() == "CoalescePartitionsExec" { j.left().children()[0] } else { j.left() };
@@ -2717,13 +2717,17 @@ impl ShareExec {
             true => datafusion::physical_plan::union::UnionExec::try_new(vec![input.clone(), Arc::new(datafusion::physical_plan::empty::EmptyExec::new(input.schema()))])?,
             false => input,
         };
-        let mut share = ShareExec { range, ..ShareExec::of(input, table, rows, bytes, false) };
-        if let Some(c) = columns.filter(|c| c.len() == share.input.schema().fields().len()) {
-            let mut stats = share.stats.as_ref().clone();
+        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, bytes, false) }.with_columns(columns))
+    }
+
+    /// Each column's distinct values and range as given (the catalog's), when they are one a column.
+    fn with_columns(mut self, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> ShareExec {
+        if let Some(c) = columns.filter(|c| c.len() == self.input.schema().fields().len()) {
+            let mut stats = self.stats.as_ref().clone();
             stats.column_statistics = c;
-            share.stats = Arc::new(stats);
+            self.stats = Arc::new(stats);
         }
-        Ok(share)
+        self
     }
 
     fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, whole: bool) -> ShareExec {
@@ -2762,7 +2766,14 @@ impl datafusion::catalog::TableProvider for WholeTable {
     }
     async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[datafusion::logical_expr::Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let input = self.inner.scan(state, projection, filters, limit).await?;
-        Ok(Arc::new(ShareExec::of(input, &self.name, self.size.0, self.size.1, true)))
+        // (with each column's distinct values and range, as one node plans with them: without, a join with a table read
+        // whole can't tell how many rows it keeps, and members build the side one node would probe — the whole customer
+        // table on every member, TPC-DS q19 and q73)
+        let columns = self.inner.statistics().map(|s| match projection {
+            Some(p) => p.iter().filter_map(|&i| s.column_statistics.get(i).cloned()).collect(),
+            None => s.column_statistics,
+        });
+        Ok(Arc::new(ShareExec::of(input, &self.name, self.size.0, self.size.1, true).with_columns(columns)))
     }
 }
 
