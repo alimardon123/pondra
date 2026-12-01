@@ -25910,7 +25910,8 @@ def measures():
     py_rows = _try(lambda: pondra.connect(f"http://127.0.0.1:{A.port}").measures("sales", "revenue", by="region", order="region"))
     info["measures_clients"] = [shell.returncode, shell.stderr[-400:], shell_rows, py_rows]
     checks["pondra measures (shell) prints the query it writes, then the same rows; Python's db.measures gives them too"] = \
-        shell.returncode == 0 and shell.stderr.strip().splitlines()[:1] == [HAND_1] and shell_rows == by_hand and py_rows == by_hand
+        shell.returncode == 0 and shell.stderr.strip().splitlines()[:1] == [HAND_1] and filled(shell_rows) == filled(by_hand) and len(shell_rows) > 0 \
+        and filled(py_rows) == filled(by_hand)
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
