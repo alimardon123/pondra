@@ -17575,13 +17575,16 @@ def begin():
     checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows; a COPY into a keyed table still runs at once, with the notice"] = \
         all({k: t4[d][k] for k in ("bad", "after", "word", "left", "keyed")} == {k: want[k] for k in ("bad", "after", "word", "left", "keyed")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
-    # each, COMMIT (at scale 1: 100,000 accounts). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits
-    # for VACUUM, step 11) and an ALTER TABLE … ADD PRIMARY KEY of a table with rows (`p`, refused by name): `-I dtg` here.
+    # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
+    # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
+    # 11): `-I dtgp` here.
     if shutil.which("pgbench"):
-        r = subprocess.run(["pgbench", "-i", "-I", "dtg", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
+        r = subprocess.run(["pgbench", "-i", "-I", "dtgp", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
         made = r.returncode == 0 and [q(f"SELECT count(*) AS n FROM pgbench_{t}")[0]["n"] for t in ("branches", "tellers", "accounts", "history")]
-        info["pgbench -i"] = {"code": r.returncode, "out": r.stdout[-400:], "err": r.stderr[-800:], "rows": made}
-        checks["pgbench -i -I dtg (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT): 1 branch, 10 tellers, 100,000 accounts"] = made == [1, 10, 100000, 0]
+        keyed = r.returncode == 0 and [http(A.port, f"INSERT INTO pgbench_{t} ({c}) VALUES (1)")[1] for t, c in (("branches", "bid"), ("tellers", "tid"), ("accounts", "aid"))]
+        info["pgbench -i"] = {"code": r.returncode, "out": r.stdout[-400:], "err": r.stderr[-800:], "rows": made, "keyed": keyed}
+        checks["pgbench -i -I dtgp (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT, ADD PRIMARY KEY of three): 1 branch, 10 tellers, 100,000 accounts, each key once (a held key's INSERT 23505)"] = \
+            made == [1, 10, 100000, 0] and keyed == ["23505"] * 3
     else:
         info["pgbench -i"] = "not installed: not run"
     q(f"CREATE TABLE inc_{tag} (id INT, v INT)"); q(f"INSERT INTO inc_{tag} VALUES (1, 10), (2, 20)")
@@ -33676,6 +33679,27 @@ def pkey():
     checks["CREATE TABLE … PRIMARY KEY AS SELECT: a key's rows once go in; two rows of one key are refused (23505) and the table isn't left behind, nor kept for UNDROP (an ordinary DROP is: the control)"] = \
         q("SELECT count(*) AS n FROM people_copy") == q("SELECT count(*) AS n FROM people") and refused(ctas_dup) and no_table[0] == 404 \
         and undrop_control[0] == 200 and undrop_dup[0] != 200
+
+    # ALTER TABLE … ADD PRIMARY KEY of a filled table (step 10, T5), sent to a follower, which writes its rows again: a key two
+    # rows give (23505) and a NULL key (23502) refuse it, the table as it was; then it is keyed, its rows once each, a held
+    # key's plain INSERT refused, its ALWAYS identity numbering on (no number taken twice), and a second key refused (42P16).
+    q("CREATE TABLE grown (id BIGINT GENERATED ALWAYS AS IDENTITY, k BIGINT, v TEXT)")
+    q("INSERT INTO grown (k, v) SELECT value, 'v' || value FROM generate_series(1, 3000)")
+    q("INSERT INTO grown (k, v) VALUES (7, 'again')")
+    add_dup = err("ALTER TABLE grown ADD PRIMARY KEY (k)", P + 1)
+    q("DELETE FROM grown WHERE v = 'again'")
+    q("INSERT INTO grown (k, v) VALUES (NULL, 'none')")
+    add_null = err("ALTER TABLE grown ADD PRIMARY KEY (k)", P + 1)
+    q("DELETE FROM grown WHERE k IS NULL")
+    added = err("ALTER TABLE grown ADD PRIMARY KEY (k)", P + 1)
+    add_held = err("INSERT INTO grown (k, v) VALUES (5, 'x')", P + 1)
+    q("INSERT INTO grown (k, v) VALUES (3001, 'next')")
+    grown = q("SELECT count(*) AS n, count(DISTINCT k) AS k, count(DISTINCT id) AS ids, max(id) AS top FROM grown")
+    add_again = err("ALTER TABLE grown ADD PRIMARY KEY (v)", P + 1)
+    info["add_key"] = [add_dup, add_null, added, add_held, grown, add_again]
+    checks["ALTER TABLE … ADD PRIMARY KEY from a follower: 23505 (naming the key) and 23502 refuse it; then 3,000 rows are keyed, a held key's INSERT is refused, the identity numbers on, a second key is 42P16"] = \
+        add_dup[1] == "23505" and "Key (k)=(7) is duplicated" in add_dup[2] and add_null[1] == "23502" and added[0] == 200 and refused(add_held) \
+        and grown == [{"n": 3001, "k": 3001, "ids": 3001, "top": grown[0]["top"]}] and grown[0]["top"] > 3002 and add_again[1] == "42P16"
 
     # Upserts whose rows share a key (`change.rs`, `Upsert::merge`): Postgres 16's answers, checked against it one statement at
     # a time in fresh tables. A statement meets k (holding (1, 'a')) or u (empty) as it would alone. DO NOTHING keeps each key's

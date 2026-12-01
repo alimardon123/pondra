@@ -230,19 +230,16 @@ pub enum Change {
 }
 
 /// `ALTER TABLE t ADD [CONSTRAINT n] UNIQUE (…) | CHECK (…) | … NOT ENFORCED`, `ALTER TABLE t DROP
-/// CONSTRAINT [IF EXISTS] n` as a change; None for any other ALTER TABLE.
+/// CONSTRAINT [IF EXISTS] n` as a change; None for any other ALTER TABLE (an enforced PRIMARY KEY is `write::Stmt::AddKey`).
 pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Change>> {
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
         ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => {
             Ok(Change::AddCheck(k.name.as_ref().map(crate::text::ident).unwrap_or_else(|| format!("{table}_check")), k.expr.to_string()))
         }
-        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. } if !informational(&p.characteristics) => {
-            Err(anyhow::anyhow!("ADD PRIMARY KEY: a table's key is made with it (CREATE TABLE … PRIMARY KEY), since its rows are kept by key; PRIMARY KEY (…) NOT ENFORCED adds it as a fact"))
-        }
         ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table) {
             Ok(Some(c)) => Ok(Change::Add(c, false)),
-            Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take UNIQUE, CHECK, and PRIMARY KEY or FOREIGN KEY said NOT ENFORCED")),
+            Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take PRIMARY KEY, UNIQUE, CHECK, and FOREIGN KEY said NOT ENFORCED")),
             Err(e) => Err(e),
         },
         ast::AlterTableOperation::DropConstraint { if_exists, name, .. } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists }),

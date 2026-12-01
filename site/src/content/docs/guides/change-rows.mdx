@@ -603,7 +603,7 @@ DDL that runs at once first makes the tables the transaction made at once too, a
 them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
 
 A `COPY … FROM STDIN` in a transaction into a table with no key, merge or enforced `UNIQUE` keeps its rows
-until `COMMIT`, as an `INSERT` does. So pgbench's load (`pgbench -i -I dtg`) and a client's
+until `COMMIT`, as an `INSERT` does. So pgbench's load (`pgbench -i -I dtgp`) and a client's
 `BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions see the table as it was until
 `COMMIT`, and a `COPY` that fails fails the transaction. Its rows wait in memory until `COMMIT`, up to a
 quarter of the node's memory for queries: a bigger load is refused (`53200`), and runs outside a
