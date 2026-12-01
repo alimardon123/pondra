@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 mod arrays;
 mod dates;
 mod functions;
+mod generate;
 mod aes;
 mod hash;
 mod round;
@@ -310,8 +311,10 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
         let name = crate::text::object(&f.name);
         ensure!(["explode", "explode_outer", "posexplode", "posexplode_outer"].contains(&name.as_str()), "LATERAL VIEW {name}: Pondra takes explode and posexplode (and their _outer) of an array");
         let posexplode = name.starts_with("pos");
-        ensure!(v.lateral_col_alias.len() == if posexplode { 2 } else { 1 }, "LATERAL VIEW {} {} AS …: {} (a map's key and value: not yet)",
-            v.lateral_view, v.lateral_view_name, if posexplode { "two columns, its position and value" } else { "one column" });
+        // (a map's entry is two columns, key and value: one more name than an array's element takes)
+        let map = v.lateral_col_alias.len() == if posexplode { 3 } else { 2 };
+        ensure!(map || v.lateral_col_alias.len() == if posexplode { 2 } else { 1 }, "LATERAL VIEW {} {} AS …: {}",
+            v.lateral_view, v.lateral_view_name, if posexplode { "its position and value (two names), or a map's position, key and value (three)" } else { "one name, or a map's key and value (two)" });
         views.insert(v.lateral_view_name.to_string().to_lowercase(), alias.value.clone());
         let mut call = v.lateral_view.clone();
         if v.outer {
@@ -330,6 +333,14 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             ControlFlow::<()>::Continue(())
         });
         let made = match &call {
+            Expr::Function(f) if map => {
+                let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: {name} of a map") };
+                let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: {name} of one map") };
+                let kind = format!("{}{}", name.trim_end_matches("_outer"), if v.outer || name.ends_with("_outer") { "_outer" } else { "" });
+                let columns = if posexplode { &[generate::POS, generate::KEY, generate::VALUE][..] } else { &[generate::KEY, generate::VALUE][..] };
+                let rows = format!("unnest({}({a}, '{kind}'))", generate::NAME); // (one unnest: its fields paired row by row)
+                columns.iter().zip(&v.lateral_col_alias).map(|(c, name)| format!("get_field({rows}, '{c}') AS {name}")).collect::<Vec<_>>().join(", ")
+            }
             Expr::Function(f) if posexplode => {
                 let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: posexplode of an array") };
                 let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: posexplode of one array") };
@@ -375,6 +386,11 @@ mod tests {
             "SELECT id, p, x FROM (SELECT t.*, unnest(range(0, cardinality(xs))) AS p, unnest(xs) AS x FROM t) AS t");
         let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(xs) v AS p, x");
         assert!(outer.contains("ELSE range(0, cardinality(xs)) END) AS p, unnest(CASE WHEN xs IS NULL OR cardinality(xs) = 0 THEN make_array(NULL) ELSE xs END) AS x"), "{outer}");
+        // (a map's entry, named key and value by the view's two names, or three with its position: `generate.rs`)
+        assert_eq!(q("SELECT id, k, v FROM t LATERAL VIEW explode(m) e AS k, v"),
+            "SELECT id, k, v FROM (SELECT t.*, get_field(unnest(spark_generate(m, 'explode')), 'key') AS k, get_field(unnest(spark_generate(m, 'explode')), 'value') AS v FROM t) AS t");
+        let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(m) e AS p, k, v");
+        assert!(outer.contains("get_field(unnest(spark_generate(m, 'posexplode_outer')), 'pos') AS p") && outer.contains("'value') AS v"), "{outer}");
         for refused in ["SELECT stack(0, a) FROM t", "SELECT stack(n, a) FROM t", "SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
             assert!(super::statements(refused).is_err(), "{refused}");
         }
