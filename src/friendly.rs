@@ -871,6 +871,7 @@ struct Column {
     name: String,
     numeric: bool,
     sql_type: String,
+    nullable: bool,
 }
 
 enum Asks {
@@ -1002,13 +1003,13 @@ async fn answered<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<
     };
     let df = host.ask(&sql).await?;
     if !values {
-        return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: sql_type(f.data_type()) }).collect());
+        return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: sql_type(f.data_type()), nullable: f.is_nullable() }).collect());
     }
     let mut out = Vec::new();
     for b in host.collect(df).await? {
         let col = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?;
         let col = col.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().context("a pivot's values as text")?;
-        out.extend(col.iter().flatten().map(|v| Column { table: None, name: v.to_string(), numeric: false, sql_type: String::new() }));
+        out.extend(col.iter().flatten().map(|v| Column { table: None, name: v.to_string(), numeric: false, sql_type: String::new(), nullable: true }));
         ensure!(out.len() <= 1000, "PIVOT: more than 1,000 values; name them with IN (…)");
     }
     Ok(out)
@@ -1036,6 +1037,21 @@ fn sql_type(t: &datafusion::arrow::datatypes::DataType) -> String {
         D::Decimal128(p, s) | D::Decimal256(p, s) => format!("DECIMAL({p},{s})"),
         D::Binary | D::LargeBinary | D::BinaryView => "BLOB".into(),
         D::List(f) | D::LargeList(f) | D::ListView(f) => format!("{}[]", sql_type(f.data_type())),
+        D::FixedSizeList(f, n) => format!("{}[{n}]", sql_type(f.data_type())),
+        D::Struct(fs) => {
+            let field = |n: &str| match n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                true => n.to_string(),
+                false => name(n),
+            };
+            format!("STRUCT({})", fs.iter().map(|f| format!("{} {}", field(f.name()), sql_type(f.data_type()))).collect::<Vec<_>>().join(", "))
+        }
+        D::Map(f, _) => match f.data_type() {
+            D::Struct(kv) if kv.len() == 2 => format!("MAP({}, {})", sql_type(kv[0].data_type()), sql_type(kv[1].data_type())),
+            t => t.to_string(),
+        },
+        D::Time32(_) | D::Time64(_) => "TIME".into(),
+        D::Interval(_) | D::Duration(_) => "INTERVAL".into(),
+        D::Null => "\"NULL\"".into(),
         t => t.to_string(),
     }
 }
@@ -2694,6 +2710,35 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- DESCRIBE
+
+/// DuckDB's `DESCRIBE t` and `DESCRIBE SELECT …` (`DESC` too): a row per column, in order, with its name, its type as SQL
+/// names it and whether it takes a NULL, in DuckDB's six columns (`key`, `default` and `extra` NULL here). DataFusion's
+/// answer named Arrow's types (`Int32`, `Utf8View`) in three (scales1201/D1). Another form (`DESCRIBE SHARE s`, Spark's
+/// `DESCRIBE EXTENDED t`) is left to whoever reads it.
+pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
+    static DESCRIBE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*desc(?:ribe)?\s+(.+?)\s*;?\s*$").expect("a regex"));
+    static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:select|from|with|values)\b").expect("a regex"));
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
+    let Some(m) = DESCRIBE.captures(sql) else { return Ok(None) };
+    let what = m[1].trim();
+    let from = match (QUERY.is_match(what), NAME.is_match(what)) {
+        (true, _) => format!("({what}) AS __described"),
+        (false, true) if !["share", "table", "extended", "formatted", "history", "detail"].contains(&what.to_lowercase().as_str()) => what.to_string(),
+        _ => return Ok(None),
+    };
+    let cols = Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0")))).await?;
+    if cols.is_empty() {
+        return Ok(None);
+    }
+    let none = "CAST(NULL AS VARCHAR)";
+    let rows = cols.iter().enumerate().map(|(i, c)| format!("({i}, {}, {}, '{}', {none}, {none}, {none})", quote(&c.name), quote(&c.sql_type), if c.nullable { "YES" } else { "NO" }));
+    Ok(Some(format!(
+        "SELECT column_name, column_type, \"null\", \"key\", \"default\", extra FROM (VALUES {}) AS __describe(n, column_name, column_type, \"null\", \"key\", \"default\", extra) ORDER BY n",
+        rows.collect::<Vec<_>>().join(", ")
+    )))
+}
+
 // ---------------------------------------------------------------- SUMMARIZE
 
 /// DuckDB's `SUMMARIZE t` (or `SUMMARIZE SELECT …`): a row per column (its type, least and
@@ -3016,7 +3061,7 @@ mod tests {
     #[test]
     fn a_select_reads_an_alias_of_its_own_list_unless_a_column_has_the_name() {
         // (DuckDB's lateral column alias, scales1201/D1)
-        let col = |name: &str| Column { table: None, name: name.into(), numeric: true, sql_type: "INTEGER".into() };
+        let col = |name: &str| Column { table: None, name: name.into(), numeric: true, sql_type: "INTEGER".into(), nullable: true };
         let select = |sql: &str| match *query(sql).unwrap().body {
             SetExpr::Select(s) => *s,
             _ => unreachable!(),
@@ -3045,6 +3090,16 @@ mod tests {
         assert_eq!(named("SELECT * FROM generate_series(1, 2) t(v)"), "SELECT * FROM generate_series(1, 2) AS t (v)");
         assert_eq!(named("SELECT a.value FROM range(1, 4) a"), "SELECT a.value FROM range(1, 4) AS a");
         assert_eq!(named("SELECT value FROM generate_series(1, 3)"), "SELECT value FROM generate_series(1, 3)");
+    }
+
+    #[test]
+    fn types_as_duckdb_names_them() {
+        use datafusion::arrow::datatypes::{DataType as D, Field, Fields};
+        use std::sync::Arc;
+        let s = D::Struct(Fields::from(vec![Field::new("a", D::Int32, true), Field::new("B c", D::Utf8View, true)]));
+        assert_eq!(sql_type(&s), "STRUCT(a INTEGER, \"B c\" VARCHAR)");
+        assert_eq!(sql_type(&D::FixedSizeList(Arc::new(Field::new_list_field(D::Float32, true)), 3)), "FLOAT[3]");
+        assert_eq!(sql_type(&D::List(Arc::new(Field::new_list_field(D::Int64, true)))), "BIGINT[]");
     }
 
     #[test]

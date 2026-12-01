@@ -134,6 +134,9 @@ FORMS = {
     "generate_series table function": "SELECT * FROM generate_series(1, 3)",
     "a series named by its alias (Postgres's too)": "SELECT bid, r FROM generate_series(1, 2) AS bid, range(2) AS r",
     "mode and quantile_cont": "SELECT mode(k) AS m, quantile_cont(x, 0.5) AS q, median(x) AS me FROM t",
+    "DESCRIBE a table": "DESCRIBE u",
+    "DESCRIBE a query": "DESCRIBE SELECT id FROM u",
+    "DESCRIBE a list, a struct and a NOT NULL column": ["CREATE TABLE dsc (a INTEGER NOT NULL, l INTEGER[])", "DESCRIBE SELECT a, l, {'x': a} AS s FROM dsc"],
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -152,8 +155,6 @@ GAPS = {
     "INSERT BY NAME": (["CREATE TABLE bn (id INTEGER, y VARCHAR)", "INSERT INTO bn BY NAME SELECT 'x' AS y, 5 AS id", "SELECT * FROM bn"], "2026-12-15", "refused", "INSERT INTO t BY NAME SELECT …: columns matched by name"),
     "STRUCT(a INTEGER, …) column type": (["CREATE TABLE st (s STRUCT(a INTEGER, b VARCHAR))", "INSERT INTO st VALUES ({'a': 1, 'b': 'x'})", "SELECT s.a AS a FROM st"], "2026-12-15", "refused", "DuckDB's STRUCT(…) as a column's type"),
     "MAP(VARCHAR, INTEGER) column type": (["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1})", "SELECT m['a'] AS a FROM mt"], "2026-12-15", "refused", "DuckDB's MAP(k, v) as a column's type"),
-    "DESCRIBE a table": ("DESCRIBE u", "2026-12-15", "differs", "DESCRIBE answers DataFusion's three columns with Arrow's type names (Int32, Utf8View), not DuckDB's six with SQL's"),
-    "DESCRIBE a query": ("DESCRIBE SELECT id FROM u", "2026-12-15", "differs", "as DESCRIBE a table"),
     "SHOW TABLES": ("SHOW TABLES", "2026-12-15", "differs", "SHOW TABLES lists every schema's tables, information_schema's too, in four columns; DuckDB's lists the current schema's names"),
     "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
     "unnest recursive": ("SELECT unnest([[1, 2], [3]], recursive := true) AS v", "2027-01-15", "refused", "unnest(…, recursive := true)"),
