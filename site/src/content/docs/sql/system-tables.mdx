@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -399,6 +399,78 @@ SELECT is, kind, name, matched FROM pondra.find('foreign key');
 Both are worked out for each statement, so they are never a remembered answer. The clients have
 `db.find(text, kind=…)` ([Python](/pondra/reference/python/), [JavaScript](/pondra/reference/javascript/)),
 and agents the [MCP](/pondra/reference/mcp/) tool `find`.
+
+## Describing a name
+
+`pondra.describe('name')` answers what a name is in one call. The name is a table, view or schema, or one
+part of one, written as SQL writes it: `sales`, `crm.sales`, or the object and its part with a dot between
+(`sales.net`). A measure's expression, what it means, its view's tags, the tables its view reads and how
+current the view is come back together, so a number can be checked before it is used. The MCP tool
+`describe` gives the same rows.
+
+Asked for an object, the rows are its own first, then one row for each part (columns, keys, links, measures,
+verified questions and expectations), then the tables it reads. Asked for a part, the part's rows come first,
+then its object's own row, then the tables it reads.
+
+| Column | Meaning |
+|---|---|
+| `is` | `object` (the object's own row), `part` (a part of it, as `pondra.parts` lists it) or `reads` (a table a view reads, through other views) |
+| `kind`, `lake`, `schema`, `object`, `name` | as `pondra.objects` and `pondra.parts` name them |
+| `type`, `comment` | a column's type, and its comment |
+| `definition` | a view's query, a measure's expression, or a key's, link's or check's SQL; no definition for a caller who may not see code |
+| `label`, `synonyms`, `instructions`, `format`, `unit`, … | what it means, as [measures](/pondra/guides/measures/#say-what-it-means) says it: one column for each meaning key |
+| `tags` | the tags as `SET TAG` writes them, such as `certified, domain = 'sales'` |
+| `row_count`, `min_value`, `max_value`, `distinct_count` | the estimates described below |
+| `fresh` | how current a view or a materialized view is, described below |
+
+Estimates come from the planner, read from the table's files and sketches without a scan, so the answer is quick
+however large the table is. `row_count`, `min_value`, `max_value` and `distinct_count` are given for an append
+table or a materialized view, to a caller who may read all of it. A view has none, since a guess would not be the
+view's answer, and a [keyed table](#keyed-tables) has none either, since its files also hold older rows of its keys.
+Rows still in the log since the last tiering round are not counted yet, so `row_count` can trail the latest writes
+for a short while. `min_value` and `max_value` are text, whatever the column's type.
+
+`fresh` says how current a view's numbers are. A view says `live: worked out when read`, since it is computed each
+time it is read. A materialized view says `current: kept in each write's commit`, or that it is run again by key
+after each write, or whole again, with its lag. For a caller who may see code, a materialized view whose last runs
+failed adds `; its last runs failed: …` and the reason. A table's `fresh` is NULL.
+
+A view's `reads` rows name the tables it reads, through other views, for a caller who may see its code. A caller
+who may read only some columns of a table sees only those as parts, and a caller who may not read the whole table
+gets no estimates for it. A name nothing matches is an error: `nothing named …`. So is a part that is not there:
+`has no column, measure or other part named …`.
+
+The find examples above set `label` on `sales.net`. Its describe rows give the part and then its table:
+
+```sql
+SELECT is, kind, name, label FROM pondra.describe('sales.net');
+```
+
+```text
++--------+--------+-------+-------------+
+| is     | kind   | name  | label       |
++--------+--------+-------+-------------+
+| part   | column | net   | Net revenue |
+| object | table  | sales |             |
++--------+--------+-------+-------------+
+```
+
+A measure in a view lists the measure, the view, and the tables the view reads:
+
+```sql
+CREATE VIEW sales_v AS SELECT region, sum(net) AS MEASURE revenue FROM sales;
+SELECT is, kind, name FROM pondra.describe('sales_v.revenue');
+```
+
+```text
++--------+---------+---------+
+| is     | kind    | name    |
++--------+---------+---------+
+| part   | measure | revenue |
+| object | view    | sales_v |
+| reads  | table   | sales   |
++--------+---------+---------+
+```
 
 ## Dropped objects and deleted files
 
