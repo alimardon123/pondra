@@ -881,7 +881,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
         None => crate::rules::LeftOut::None,
     };
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
-    let queued = writer.put(crate::rules::Rows::Named(batch, left_out), Src { producer: p.producer, seq: p.seq, prev: p.prev }).await?;
+    let queued = writer.put(crate::rules::Rows::Named(batch, left_out), Src { producer: p.producer, seq: p.seq, prev: p.prev, door: true }).await?;
     Ok(Json(queued.ack.await?))
 }
 
