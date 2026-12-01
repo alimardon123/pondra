@@ -132,7 +132,7 @@ pub fn json_of(s: &str) -> anyhow::Result<String> { checked(s).map(|()| s.to_str
 fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::LargeList(_)) }
 
 /// The JSON type a field is marked with (`json` or `jsonb`), if it is.
-pub(crate) fn json_mark(f: &Field) -> Option<&str> { f.metadata().get(MARK).map(String::as_str).filter(|m| matches!(*m, "json" | "jsonb")) }
+fn json_mark(f: &Field) -> Option<&str> { f.metadata().get(MARK).map(String::as_str).filter(|m| matches!(*m, "json" | "jsonb")) }
 
 /// Whether `-` or `#-` deletes from a document here (`jsonb_delete`, `jsonb_delete_path`), else DataFusion keeps the
 /// operator it has. A document takes `-` a key, an integer or a list of keys, and `#-` a path (text or a list): what

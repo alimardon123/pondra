@@ -463,7 +463,10 @@ impl ExprPlanner for Substrings {
     fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
         use datafusion::functions::unicode::expr_fn::character_length;
         use datafusion::logical_expr::{lit, when, GetFieldAccess};
-        let text = e.expr.to_field(schema).is_ok_and(|(_, f)| crate::pg_json::is_text(f.data_type()) && crate::pg_json::json_mark(&f).is_none());
+        let text = e.expr.to_field(schema).is_ok_and(|(_, f)| {
+            matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
+                && !f.metadata().get(crate::column_types::MARK).is_some_and(|m| matches!(m.as_str(), "json" | "jsonb"))
+        });
         let (s, access) = (e.expr, e.field_access);
         if !text || matches!(access, GetFieldAccess::NamedStructField { .. }) {
             return Ok(PlannerResult::Original(RawFieldAccessExpr { expr: s, field_access: access }));
