@@ -1048,6 +1048,9 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
         Stmt::SetOptions(_, options) => {
             let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
             for (k, v) in options {
+                if crate::rules::create::storage_parameter(k, v)? {
+                    continue; // (Postgres's own, for its heap: kept nowhere, as CREATE TABLE … WITH takes them)
+                }
                 match k.as_str() {
                     "publish" | "cluster_by" => spec[k] = j!(list(v)),
                     "ttl" | "order_by" | "retention" | "file_format" => spec[k.as_str()] = j!(v),
@@ -1305,10 +1308,20 @@ pub async fn rows_of(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, nam
             shaped(home, t, name, planned(&ctx, &t.schema, sql).await?, how).await?
         }
     };
-    if let Some(f) = scope.rows(&crate::rights::Privilege::Insert, name).filter(|_| std::ptr::eq(lake, home)) {
-        crate::row_filter::holds(&lake.session_with(1), name, std::slice::from_ref(rows.rows()), &f, "INSERT").await?;
+    if std::ptr::eq(lake, home) {
+        held(lake, name, rows.rows(), scope).await?;
     }
     Ok(rows)
+}
+
+/// Rows a writer a grant's filter on `name`'s rows for INSERT holds may insert: each must meet it, or the write is refused,
+/// 42501 (`row_filter::holds`: Postgres's WITH CHECK). Every SQL path that works out an INSERT's rows asks it: `rows_of`,
+/// and a table with an enforced UNIQUE's, checked on its leader (`change::inserted`).
+pub async fn held(lake: &Lake, name: &str, rows: &RecordBatch, scope: &crate::rights::Scope) -> Result<()> {
+    match scope.rows(&crate::rights::Privilege::Insert, name) {
+        Some(f) => crate::row_filter::holds(&lake.session_with(1), name, std::slice::from_ref(rows), &f, "INSERT").await,
+        None => Ok(()),
+    }
 }
 
 /// An INSERT's `VALUES` with each value for a DOUBLE, REAL or DECIMAL column cast to that column's

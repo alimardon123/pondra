@@ -31,9 +31,12 @@ read -r first ip < "$hosts"
 : "${LAKE:?$env sets no LAKE}" "${BUCKET:?$env sets no BUCKET (gs://…: gcp.sh up writes both)}"
 data=$BUCKET/tpch-sf$sf
 # (the nodes listen on the network and answer only env.sh's PONDRA_ADMIN_TOKEN: /stats lists no members without it)
-auth_py= auth_curl=
+# A `pondra sql` there is a node of its own that asks its leader what the catalog holds: refused, it waited, and every
+# statement failed "still catching up" (57P03; the benchmark thread, 11-30).
+auth_py= auth_curl= auth_env=
 if [ -n "${PONDRA_ADMIN_TOKEN:-}" ]; then
   auth_py="'Authorization': 'Bearer $PONDRA_ADMIN_TOKEN'"; auth_curl="-H 'Authorization: Bearer $PONDRA_ADMIN_TOKEN'"
+  auth_env="export PONDRA_ADMIN_TOKEN='$PONDRA_ADMIN_TOKEN'"
 fi
 
 # What machine $1 (counting from 1) runs. Each is sent as one command: ssh -n, nothing on stdin.
@@ -61,6 +64,7 @@ EOF
 load_script() {
   cat <<EOF
 set -euo pipefail
+$auth_env
 for t in region nation supplier customer part partsupp orders lineitem; do
   [ -d /mnt/ssd/tpch/\$t ] || continue
   /tmp/pondra sql --lake '$LAKE' "INSERT INTO \$t SELECT * FROM read_parquet('/mnt/ssd/tpch/\$t/*.parquet')"
@@ -71,6 +75,7 @@ EOF
 create_script() {  # on machine 1, which has a part of every table: the tables, empty
   cat <<EOF
 set -euo pipefail
+$auth_env
 for t in region nation supplier customer part partsupp orders lineitem; do
   /tmp/pondra sql --lake '$LAKE' "CREATE TABLE IF NOT EXISTS \$t AS SELECT * FROM read_parquet('/mnt/ssd/tpch/\$t/*.parquet') LIMIT 0"
 done

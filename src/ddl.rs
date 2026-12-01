@@ -195,24 +195,45 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
     }
     if !scope.whole() {
         let here = lake_name(lake);
-        // (a user's: what it may read, at every listing: S27; another lake's by the grants naming it, as its reads ask)
-        all.retain(|o| match o.lake == here {
-            true => scope.sees(crate::rights::Object::Table(&join(&o.schema, &o.name))),
-            false => scope.sees_named(&o.named(&here)),
+        all.retain_mut(|o| match seen(scope, (o.lake != here).then_some(o.lake.as_str()), &o.schema, &o.name) {
+            Some(s) => {
+                (o.shown, o.whole, o.filtered) = (s.shown, s.whole, s.filtered);
+                true
+            }
+            None => false,
         });
-        // (of one granted in part, the columns granted; whole, when every column and every row are: `rights::may`'s SelectAll)
-        let select = crate::rights::Privilege::Select;
-        for o in &mut all {
-            let named = o.named(&here);
-            let (columns, filtered, whole) = match o.lake == here {
-                true => (scope.columns(&named), scope.rows(&select, &named).is_some(), scope.reads_all(&named)),
-                false => (scope.columns_named(&named), scope.rows_named(&select, &named).is_some(), scope.reads_all_named(&named)),
-            };
-            (o.whole, o.filtered) = (whole, filtered);
-            o.shown = columns.flatten();
-        }
     }
     Ok(all)
+}
+
+/// What a listing shows `scope` of a table or view (`Listed`'s `shown`, `whole` and `filtered`).
+pub struct Seen {
+    pub shown: Option<std::collections::HashSet<String>>,
+    pub whole: bool,
+    pub filtered: bool,
+}
+
+/// What `scope` sees of `schema.name`, of this lake or of the one attached here as `attached`, at every listing
+/// (`listed_for`, `pg_catalog`): none when it may read none of it (S27; another lake's by the grants naming it, as its
+/// reads ask); else, of one granted in part, the columns granted, and whole when every column and every row are
+/// (`rights::may`'s SelectAll).
+pub fn seen(scope: &crate::rights::Scope, attached: Option<&str>, schema: &str, name: &str) -> Option<Seen> {
+    let (select, table) = (crate::rights::Privilege::Select, join(schema, name));
+    Some(match attached {
+        None => {
+            if !scope.sees(crate::rights::Object::Table(&table)) {
+                return None;
+            }
+            Seen { shown: scope.columns(&table).flatten(), whole: scope.reads_all(&table), filtered: scope.rows(&select, &table).is_some() }
+        }
+        Some(db) => {
+            let named = format!("{db}.{table}");
+            if !scope.sees_named(&named) {
+                return None;
+            }
+            Seen { shown: scope.columns_named(&named).flatten(), whole: scope.reads_all_named(&named), filtered: scope.rows_named(&select, &named).is_some() }
+        }
+    })
 }
 
 pub async fn schemas(lake: &Lake) -> Result<Vec<String>> {

@@ -381,6 +381,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_READ_TOKEN", Secret, No).flag("flight", "Access tokens (also PONDRA_READ_TOKEN, PONDRA_WRITE_TOKEN, \
         PONDRA_ADMIN_TOKEN): reading needs any, writing rows write or admin, tables/views/tasks admin. Give every node the same \
         ones; none set = no checks."),
+    node("PONDRA_REJOIN_DRAIN_SECS", Secs, Is("10")),
     node("PONDRA_REPLICAS", Int, Is("1")),
     node("PONDRA_RUNS_DAYS", Days, Is("30")),
     node("PONDRA_SECRET_KEY", Secret, No),

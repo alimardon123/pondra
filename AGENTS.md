@@ -1334,7 +1334,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    leader's own) runs as the node. A door that can't tell who it is refuses (no principal is never
    "everything"). Every stream that goes on (the commit feed, `/watch`, `/live`, Flight's follow) ends
    through `rights::follow_until`: asked again as each commit that moves the lake's rights is applied,
-   on every node, and at its credential's end; none polls. `harness.py users`.
+   on every node, and at its credential's end; none polls. A wait inside one request (Kafka's long-poll
+   fetch) ends on the same (`rights::moved_or_ended`) and answers what it has, so its next request signs
+   in again. `harness.py users`.
 177. **A password is kept as SCRAM's verifier, a token as its hash, a secret sealed by a key the master
    key wraps** (`users.rs`, `ext.rs`): the catalog gives none of them away, and nothing is written in
    the clear. `harness.py users`, `harness.py secrets`.

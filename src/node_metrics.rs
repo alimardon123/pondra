@@ -124,6 +124,7 @@ static CORE: &[Metric] = &[
         by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
     }),
     counter("shuffle_spilled_bytes_total", "shuffle rows written to this node's disk", |l| one(get(&l.node.metrics.spilled))),
+    counter("shuffle_kept_written_bytes_total", "of them, a shuffle's kept buckets' rows written to disk because the node needed the memory back (they are read from there if a step runs again)", |l| one(get(&l.node.metrics.kept_written))),
     gauge("shuffle_disk_bytes", "shuffle buckets on this node's disk now", |l| one(crate::spill::held_by(&l.node) as f64)),
     gauge("shuffle_skew", "worst bucket vs the average one in a shuffle here (1 = even)", |l| one(get(&l.node.metrics.skew) / 100.0)),
     counter("skew_splits_total", "hot partitions of shuffled joins shared out over the nodes", |l| one(get(&l.node.metrics.skew_splits))),
@@ -164,7 +165,7 @@ static CORE: &[Metric] = &[
     // (one line a cache the node's line counts, by its name: `Ledger::charge`)
     gauge(
         "cache_bytes",
-        "what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index",
+        "what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index, a shuffle's buckets kept in memory for a step run again",
         |l| by("cache", l.cached_bytes().into_iter().map(|(c, b)| (c, b as f64))),
     ),
     of_process(gauge("resident_bytes", "resident memory of the process", |l| one(l.node.machine.resident().unwrap_or(0) as f64))),

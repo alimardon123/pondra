@@ -779,36 +779,25 @@ async fn log_stream(w: Worded, app: App, table: String, after: Option<u64>, colu
     };
     let schema = Arc::new(full.project(&pick).map_err(w.err())?);
     let after = after.unwrap_or_else(|| app.lake.visible());
-    let hwm = app.lake.hwm.subscribe();
     let first = FlightDataEncoderBuilder::new().with_schema(schema.clone()).build(futures::stream::empty()).map_err(move |e| w.stream(e));
-    let chunks = futures::stream::unfold((app, hwm, after, false), move |(app, mut hwm, mut after, done)| {
-        let (table, schema, pick) = (table.clone(), schema.clone(), pick.clone());
-        async move {
-            loop {
-                if done {
-                    return None;
-                }
-                hwm.borrow_and_update();
-                let now = app.lake.visible();
-                if now > after || !follow {
-                    let rows = crate::query::tail(&app.lake, &table, after, Some(now), false).await.map_err(w.err());
-                    if follow && rows.as_ref().is_ok_and(|r| r.iter().all(|b| b.num_rows() == 0)) {
-                        after = now; // (commits to other tables: nothing to send while following)
-                        continue;
-                    }
-                    let chunk = rows.and_then(|rows| {
-                        let rows = rows.iter().map(|b| b.project(&pick).map(crate::answer::compact)).collect::<Result<Vec<_>, _>>().map_err(w.err())?;
-                        let mut data: Vec<Result<FlightData, Status>> = arrow_flight::utils::batches_to_flight_data(&schema, rows).map_err(w.err())?.into_iter().skip(1).map(Ok).collect(); // (the schema went first)
-                        data.push(Ok(FlightData { app_metadata: format!("{{\"after\":{now}}}").into_bytes().into(), ..Default::default() }));
-                        Ok(data)
-                    });
-                    let chunk = chunk.unwrap_or_else(|e| vec![Err(e)]);
-                    return Some((futures::stream::iter(chunk), (app, hwm, now, !follow)));
-                }
-                hwm.changed().await.ok()?;
-            }
-        }
-    });
+    let encode = move |rows: Vec<RecordBatch>, now: u64| -> Vec<Result<FlightData, Status>> {
+        let data = rows.iter().map(|b| b.project(&pick).map(crate::answer::compact)).collect::<Result<Vec<_>, _>>().map_err(w.err()).and_then(|rows| {
+            let mut data: Vec<Result<FlightData, Status>> = arrow_flight::utils::batches_to_flight_data(&schema, rows).map_err(w.err())?.into_iter().skip(1).map(Ok).collect(); // (the schema went first)
+            data.push(Ok(FlightData { app_metadata: format!("{{\"after\":{now}}}").into_bytes().into(), ..Default::default() }));
+            Ok(data)
+        });
+        data.unwrap_or_else(|e| vec![Err(e)])
+    };
+    let (lake, kind) = (app.lake.clone(), crate::follow::Kind::Rows);
+    let steps = match follow {
+        true => crate::follow::rows(lake, table, after, kind).boxed(), // (each commit's rows as it lands: `follow::rows`)
+        false => futures::stream::once(async move {
+            let now = lake.visible();
+            crate::follow::read(&lake, &table, after, now, kind).await.map(|rows| (rows, now)) // (what is there now, once)
+        })
+        .boxed(),
+    };
+    let chunks = steps.map(move |step| futures::stream::iter(step.map_err(w.err()).map_or_else(|e| vec![Err(e)], |(rows, now)| encode(rows, now))));
     // (ended for its sign-in, the client is told why: a stream that just stops reads as the node's going away)
     let (ended, why) = tokio::sync::oneshot::channel();
     let revoked = async move {

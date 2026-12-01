@@ -14,7 +14,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use datafusion::arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -374,7 +373,7 @@ fn answer(app: &App, whole: Result<crate::answer::Whole>, heard: Vec<crate::answ
     }
 }
 
-/// Rows committed after `after`, in steps of doubling size until about `ROWS` are in hand.
+/// Rows committed after `after`, about `ROWS` of them (`follow::some`), and the position to ask from next.
 async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Option<u64>) -> Result<String> {
     let found = lakes(app).into_iter().rev().find_map(|(p, l)| Some((table.strip_prefix(p.as_str())?.to_string(), p, l)));
     let (name, prefix, lake) = found.ok_or_else(|| crate::codes::coded("42P01", format!("no table {table}")))?;
@@ -385,12 +384,6 @@ async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Op
     if lake.cat.meta(&crate::store::table_key(&name)).await?.is_none() {
         return Err(crate::codes::coded("42P01", format!("no table {table}")));
     }
-    let now = lake.visible();
-    let (mut at, mut step, mut got) = (after.unwrap_or(now).min(now), 16, vec![]);
-    while at < now && got.iter().map(RecordBatch::num_rows).sum::<usize>() < ROWS {
-        let upto = now.min(at + step);
-        got.extend(crate::change::feed(&lake, &name, at, Some(upto)).await?);
-        (at, step) = (upto, step * 2);
-    }
+    let (got, at) = crate::follow::some(&lake, &name, after, crate::follow::Kind::Changes, ROWS).await?;
     crate::answer::agent_cut(&got, usize::MAX, &[("position", json!(at))]) // (all of them, no budget: `position` is past every one)
 }

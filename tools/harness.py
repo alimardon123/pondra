@@ -12520,11 +12520,17 @@ def row_filters():
                 "begun": [pg_said(d, "BEGIN"), pg_said(d, "INSERT INTO w VALUES (30, 'us', 0)"), pg_said(d, "ROLLBACK")],
                 "load": copied("w", "40\tus\t0\n", "dee"), "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
+    # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
+    for q in ["CREATE TABLE wu (id BIGINT UNIQUE, region VARCHAR)", "GRANT INSERT ON wu TO dee WHERE region = 'eu'"]:
+        assert "ERROR" not in str(as_(boss, q)), q
+    unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
+              "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
     checks["a writer's INSERT writes rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
         and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and "with SQL's INSERT" in inserted["load"] \
-        and inserted["after"] == [1, 3, 5, 10, 11, 12]
+        and inserted["after"] == [1, 3, 5, 10, 11, 12] \
+        and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
     refused = {
@@ -19678,6 +19684,17 @@ def ddlgaps():
     info["alias"] = [upd, da_left, dk_left, sa_left, sk_left]
     checks["DELETE / UPDATE with an alias and a correlated EXISTS (append and keyed), and a self-reference"] = \
         upd == [[1, 0, 0], [1, 0, 0]] and da_left == [1] and dk_left == [1] and sa_left == [[1, 7], [2, 3]] and sk_left == [2]
+    # Postgres's storage parameters (pgbench's tables, pg_dump's autovacuum settings): taken over Postgres and HTTP, kept
+    # nowhere; a value Postgres refuses refused as it words it (22023), and so is an option neither has
+    store = [pg_state("CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int, tbalance int, filler char(84)) WITH (fillfactor=100)"),
+             pg_state("ALTER TABLE pgbench_tellers SET (fillfactor = 90, autovacuum_enabled = false)"),
+             pg_state("INSERT INTO pgbench_tellers (tid, bid, tbalance) VALUES (1, 1, 0)"),
+             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)")]
+    low = err("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)")
+    info["storage"] = [store, low, count("pgbench_tellers")]
+    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
+        store[:4] == [None, None, None, "22023"] and store[4] is not None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
+        and count("pgbench_tellers") == 1
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"ddlgaps": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -25939,6 +25956,95 @@ def sparksql():
         and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["sequence"] == [[-2, -1, 0, 1, 2], [5, 4, 3, 2, 1]] and gn["array_insert"] == [["a", "d", "b", "c"]] \
         and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
+    # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
+    # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
+    lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
+    # lists don't take a lambda over a column, so the frame is built from rows)
+    got["lambdas"] = tried(lambda: {
+        "transform with index": [r[0] for r in lam.select(F.transform("a", lambda x, i: F.when(i % 2 == 0, x).otherwise(-x))).collect()],
+        "exists with NULL": [r[0] for r in lam.select(F.exists("n", lambda x: x > 5)).collect()],
+        "forall with NULL": [r[0] for r in lam.select(F.forall("n", lambda x: x > 0)).collect()],
+        "map_filter": [dict(r[0]) for r in lam.select(F.map_filter("m", lambda k, v: v > 5)).collect()],
+        "zip_with": [r[0] for r in lam.select(F.zip_with("a", "n", lambda x, y: x * y)).collect()],
+        "aggregate": tried(lambda: F.aggregate("a", F.lit(0), lambda acc, x: acc + x)),
+    })
+    gl = got["lambdas"]
+    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs; aggregate is refused by name"] = \
+        isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
+        and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
+        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
+    # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
+    # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
+    # built with F.struct as PySpark does (NULL empty, a comma quoted), from_csv reads it back by a DDL string; a to_csv of a column is refused)
+    mb = spark.createDataFrame([("1997-02-28 10:30:00", "1996-10-30", "2024-03-15", "2024-01-15", "2024-02-29", "2023-01-31")],
+                               ["d1", "d2", "e1", "e2", "f1", "f2"])
+    st = spark.createDataFrame([(1, 2, 3)], ["a", "b", "c"])
+    rt = spark.createDataFrame([(1, "x", None), (2, None, "z")], ["a", "b", "c"])
+    rq = spark.createDataFrame([(1, "x,y", 'q"t')], ["a", "b", "c"])
+    got["csv"] = tried(lambda: {
+        "months_between": [list(r) for r in mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", False),
+                                                      F.months_between("e1", "e2"), F.months_between("f1", "f2")).collect()],
+        "names": mb.select(F.months_between("d1", "d2"), F.months_between("d1", "d2", roundOff=False)).columns,
+        "stack": [list(r) for r in st.select("a", F.stack(2, "a", "b", "c").alias("x", "y")).collect()],
+        "stack names": st.select("*", F.stack(2, "a", "b", "c")).columns,
+        "to_csv": [r[0] for r in rt.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "to_csv quoted": [r[0] for r in rq.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
+        "from_csv round trip": [list(r[0]) for r in rt.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "from_csv quoted": [list(r[0]) for r in rq.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
+        "to_csv of a column": tried(lambda: rt.select(F.to_csv("b")).collect()),
+    })
+    gc = got["csv"]
+    checks["months_between is whole months on the same day or the last day of the months, else the days and seconds over 31 days, rounded to 8 digits unless roundOff is False; stack spreads values over rows and .alias names its columns; to_csv and from_csv round trip as PySpark's docstrings (a quoted field's separators and quotes too), and to_csv of a column is refused by name"] = \
+        isinstance(gc, dict) and abs(gc["months_between"][0][0] - 3.94959677) < 1e-9 and abs(gc["months_between"][0][1] - 3.9495967741935) < 1e-9 \
+        and gc["months_between"][0][2] == 2.0 and gc["months_between"][0][3] == 13.0 \
+        and gc["names"] == ["months_between(d1, d2, true)", "months_between(d1, d2, false)"] \
+        and gc["stack"] == [[1, 1, 2], [1, 3, None]] and gc["stack names"] == ["a", "b", "c", "col0", "col1"] \
+        and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q""t"'] \
+        and gc["from_csv round trip"] == [[1, "x", None], [2, None, "z"]] and gc["from_csv quoted"] == [[1, "x,y", 'q"t']] \
+        and gc["to_csv of a column"].startswith("error: ") and "struct" in gc["to_csv of a column"]
+    # (from_json reads a nested struct, a blank text is NULL and an invalid one gives NULL fields; schema_of_json infers a literal's DDL,
+    # and reads an unquoted key with its option; json_tuple makes a column per field; a MAP schema is refused by name)
+    jt = spark.createDataFrame([("1", '{"f1": "value1", "f2": "value2"}'), ("2", '{"f1": "value12"}'), ("3", None)], ["key", "jstring"])
+    jv = spark.createDataFrame([(1, '{"a": 1, "n": {"b": "x", "c": [1, 2]}}'), (2, ""), (3, '{"a": 1')], ["k", "v"])
+    got["json"] = tried(lambda: {
+        "from_json": [str(r[0]) for r in jv.select(F.from_json("v", "a INT, n STRUCT<b: STRING, c: ARRAY<INT>>")).collect()],
+        "schema_of_json": [list(r) for r in spark.range(1).select(F.schema_of_json(F.lit('{"a": 0}')),
+                                                                 F.schema_of_json("{a: 1}", {"allowUnquotedFieldNames": "true"})).collect()],
+        "json_tuple": [list(r) for r in jt.select("key", F.json_tuple("jstring", "f1", "f2")).collect()],
+        "json_tuple names": jt.select("key", F.json_tuple("jstring", "f1", "f2")).columns,
+        "map": tried(lambda: jv.select(F.from_json("v", "a INT, m MAP<STRING, INT>")).collect()),
+        "nested as text": [r[0]["o"] for r in spark.createDataFrame([('{"o": { "k": "a b", "l": [1, 2] }}',)], ["v"]).select(F.from_json("v", "o STRING")).collect()],
+        "sorted": spark.range(1).select(F.schema_of_json('{"b": 1, "a": {"d": "2020-01-01", "c": 1.5}}')).first()[0],
+    })
+    gj = got["json"]
+    checks["from_json reads a nested struct, a blank text is NULL and an invalid one NULL fields; schema_of_json infers a literal's DDL (an unquoted key with its option); json_tuple makes c0, c1 with NULL where a field is missing; a MAP schema is refused by name; an object read as text is compact, as Spark writes it back, and an inferred struct's fields are sorted by name"] = \
+        isinstance(gj, dict) and gj["from_json"] == ["Row(a=1, n=Row(b='x', c=[1, 2]))", "None", "Row(a=None, n=None)"] \
+        and gj["schema_of_json"] == [["STRUCT<a: BIGINT>", "STRUCT<a: BIGINT>"]] \
+        and gj["json_tuple"] == [["1", "value1", "value2"], ["2", "value12", None], ["3", None, None]] and gj["json_tuple names"] == ["key", "c0", "c1"] \
+        and gj["map"].startswith("error: ") and "MAP" in gj["map"] \
+        and gj["nested as text"] == ['{"k":"a b","l":[1,2]}'] and gj["sorted"] == "STRUCT<a: STRUCT<c: DOUBLE, d: STRING>, b: BIGINT>"
+    # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
+    # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
+    # none of the plain names)
+    tries = spark.createDataFrame([(1982, 15, 6000, 0), (1990, 2, 1990, 2)], "birth int, age int, a int, b int")
+    dated_days = spark.createDataFrame([("2015-09-30",)], "d date")
+    got["try arithmetic"] = tried(lambda: {
+        "F": [list(r) for r in tries.select(F.try_add("birth", "age"), F.try_subtract("birth", "age"), F.try_multiply("a", "age"),
+                                             F.try_divide("a", "b"), F.try_divide("a", F.lit(0))).collect()],
+        "avg": tries.select(F.try_avg("age")).collect()[0][0],
+        "date": [str(r[0]) for r in dated_days.select(F.try_add("d", F.lit(1))).collect()],
+        "overflow": [list(r) for r in spark.range(1).select(F.try_add(F.lit(9223372036854775807), F.lit(9223372036854775807)),
+                                                            F.try_multiply(F.lit(9223372036854775807), F.lit(9223372036854775807))).collect()],
+        "spark.sql": [list(r) for r in spark.sql("SELECT try_add(birth, age) AS s, try_divide(a, b) AS d "
+                                                 "FROM VALUES (1982, 15, 6000, 0) AS t(birth, age, a, b)").collect()],
+        "names": tries.select(F.try_add("birth", "age"), F.try_divide("a", "b")).columns,
+        "Pondra's SQL": _raises_text(lambda: q("SELECT try_add(1, 2) AS s")),
+    })
+    tr = got["try arithmetic"]
+    checks["Spark's try_add, try_subtract, try_multiply, try_divide and try_avg, as F and spark.sql read them, are Spark's (the docstring examples, NULL where they overflow or divide by 0); Pondra's SQL has none of the plain names"] = \
+        isinstance(tr, dict) and tr["F"] == [[1997, 1967, 90000, None, None], [1992, 1988, 3980, 995.0, None]] and tr["avg"] == 8.5 \
+        and tr["date"] == ["2015-10-01"] and tr["overflow"] == [[None, None]] and tr["spark.sql"] == [[1997, None]] \
+        and tr["names"] == ["try_add(birth, age)", "try_divide(a, b)"] and "try_add" in tr["Pondra's SQL"]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

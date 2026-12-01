@@ -4,6 +4,10 @@ Each builds a `Column` — its SQL, and the name PySpark would give its column (
 `(a + 1)`) — where PySpark's meaning differs from SQL's, the SQL says PySpark's (a string
 concatenation with a null is null, `dayofweek` counts from Sunday = 1, …).
 """
+import csv as _csv_mod
+import inspect
+import itertools
+import json as _json_mod
 import re
 
 from . import Column, UserDefinedFunction, _col, _lit, _value_name
@@ -144,6 +148,30 @@ def posexplode_outer(col):
     return _Columns([_generated(f"unnest({pos})", "pos", x._name), _generated(f"unnest({kept})", "col", x._name)])
 
 
+def _int_arg(name, v):
+    """A number argument PySpark takes as a column or a literal (`F.lit(2)`, or 2): the node needs its value now."""
+    if isinstance(v, Column) and re.fullmatch(r"\d+", v.sql) and v._name == v.sql:
+        return int(v.sql)
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v
+    raise NotImplementedError(f"{name}: its count is a number here (2, or F.lit(2)), not a column's value")
+
+
+def stack(n, *cols):
+    """The values spread over `n` rows: each row holds the next ceil(len/n) of them, as col0, col1, … (NULL past the last).
+    It is generator columns, so it goes in a select (`select("*", F.stack(2, "a", "b", "c"))`), and `.alias(…)` names them."""
+    n = _int_arg("stack(n, …)", n)
+    if n < 1:
+        raise NotImplementedError("stack(n, …): n is at least 1")
+    vals = [_col(c) for c in cols]
+    width = -(-len(vals) // n)  # (ceil: the columns, each of n values)
+    out = []
+    for j in range(width):
+        slots = [vals[i * width + j].sql if i * width + j < len(vals) else "NULL" for i in range(n)]
+        out.append(_generated(f"unnest(make_array({', '.join(slots)}))", f"col{j}", None))
+    return _Columns(out)
+
+
 def inline(col):
     """Refused: an array of structs becomes a column per field, named as the struct's fields, which a call doesn't know;
     explode the array and select the fields (col.field) in spark.sql or with F.expr."""
@@ -205,9 +233,19 @@ def to_unix_timestamp(timestamp, format=None):  # noqa: A002 (PySpark's names)
 
 
 def json_tuple(json, *fields):
-    """Refused: one call makes a column for each field (c0, c1…), and a column is one value here."""
-    raise NotImplementedError("json_tuple: one call makes a column per field, and a column is one value here; "
-                              "write get_json_object(col, '$.field') for each field")
+    """PySpark's json_tuple: each field's text of a JSON object, as columns c0, c1, … (a generator: select takes them, and
+    `.alias` names them). A string is its text unquoted, a number or true or false is its text, and NULL where the field is
+    missing or null; a text that isn't an object gives NULLs. The fields are text literals ('f1', 'f2')."""
+    x = _col(json)
+    if not fields or not all(isinstance(f, str) for f in fields):
+        raise NotImplementedError("json_tuple(col, *fields): the fields are text literals, as 'f1', 'f2'")
+    gate = _json_object_gate(x.sql)
+    cols = []
+    for j, f in enumerate(fields):
+        k = _lit(f).sql
+        cols.append(_generated(f"unnest(make_array(CAST((CASE WHEN {gate} THEN {_json_value('string', x.sql, k)} END) AS VARCHAR)))",
+                               f"c{j}", x._name))
+    return _Columns(cols)
 
 
 def array_remove(col, element):
@@ -347,8 +385,32 @@ def _array_agg(name, c):
     return Column(f"array_agg({x.sql}) FILTER (WHERE {x.sql} IS NOT NULL)", f"{name}({x._name})")
 
 
+def _dedup_asked():
+    """Whether the session asked for a duplicate-key policy the node doesn't follow (LAST_WIN, refused by spark.conf.set): the node
+    raises on a duplicate key, where the policy keeps the last value, so the maps aren't answered here."""
+    from . import SparkSession
+    session = SparkSession._active
+    return session is not None and "spark.sql.mapKeyDedupPolicy" in getattr(session, "_refused_conf", ())
+
+
+def _dedup_refused(name):
+    if _dedup_asked():
+        raise NotImplementedError(f"{name}: the session asked for the LAST_WIN duplicate-key policy, which the node doesn't follow "
+                                  "(its duplicate keys are an error); leave spark.sql.mapKeyDedupPolicy as it is")
+
+
+def map_keys(col):
+    """The map's keys as an array; NULL for a NULL map."""
+    _dedup_refused("map_keys")
+    m = _col(col)
+    return Column(f"map_keys({m.sql})", f"map_keys({m._name})")
+
+
 def map_entries(col):
-    raise NotImplementedError("map_entries: its structs don't show as PySpark's {key, value} yet; use map_keys and map_values, or spark.sql")
+    """The map as an array of {key, value} structs (the node's own names for the fields, as PySpark's); NULL for a NULL map."""
+    _dedup_refused("map_entries")
+    m = _col(col)
+    return Column(f"map_entries({m.sql})", f"map_entries({m._name})")
 
 
 def abs(c):  # noqa: A001
@@ -831,8 +893,389 @@ def percentile_approx(col, percentage, accuracy=10000):
 
 
 def months_between(date1, date2, roundOff=True):
-    raise NotImplementedError("months_between: Spark's count has a fraction (a month is 31 days here); "
-                              "date_diff('month', a, b) counts whole months only")
+    """The months from date2 to date1, as PySpark's months_between: whole months where both fall on the same day of their
+    months or both on the last day of them; otherwise the whole months plus the days and seconds past, over a 31-day
+    month, rounded to 8 digits unless roundOff is False. Dates are read at midnight, text as an ISO timestamp."""
+    a, b = _col(date1), _col(date2)
+    ta, tb = f"CAST({a.sql} AS TIMESTAMP)", f"CAST({b.sql} AS TIMESTAMP)"
+    whole = (f"CAST(((date_part('year', {ta}) - date_part('year', {tb})) * 12 + date_part('month', {ta}) - "
+             f"date_part('month', {tb})) AS DOUBLE)")
+    last = lambda t: f"(date_part('day', {t}) = date_part('day', last_day(CAST({t} AS DATE))))"
+    same = f"(date_part('day', {ta}) = date_part('day', {tb}) OR ({last(ta)} AND {last(tb)}))"
+    seconds = lambda t: f"(date_part('epoch', {t}) - date_part('epoch', date_trunc('day', {t})))"
+    rest = f"(((date_part('day', {ta}) - date_part('day', {tb})) * 86400.0 + {seconds(ta)} - {seconds(tb)}) / 2678400.0)"
+    value = f"(CASE WHEN {same} THEN {whole} ELSE {whole} + {rest} END)"
+    if roundOff:
+        value = f"round({value}, 8)"
+    return Column(value, f"months_between({a._name}, {b._name}, {'true' if roundOff else 'false'})")
+
+
+def _csv_options(options, name, keys):
+    """The separator (`sep` or `delimiter`, a comma by default) and the flags of CSV's options that `name` takes (`keys`, by their
+    names in Spark's casing). Another option is refused by name."""
+    sep, flags = ",", {}
+    for k, v in (options or {}).items():
+        key = k.lower()
+        if key in ("sep", "delimiter"):
+            sep = v
+        elif key in {x.lower() for x in keys}:
+            flags[key] = v in (True, "true", "True")
+        else:
+            raise NotImplementedError(f"{name}(…, options): the option {k!r} isn't here; the options are "
+                                      f"{', '.join(['sep', *keys]) or 'sep'}, and other CSV options are written in spark.sql")
+    if not isinstance(sep, str) or len(sep) != 1:
+        raise NotImplementedError(f"{name}(…, options): the separator is one character")
+    return sep, flags
+
+
+def to_csv(col, options=None):
+    """PySpark's to_csv: a struct's fields as one CSV line, joined by the separator. NULL is nothing, an empty text is `""`, and a
+    text with the separator, a quote or a line break is quoted (its quotes doubled). The struct is built in the call with
+    F.struct, since a column's fields aren't known until its frame is; a field's text is its CAST to text (a date or a
+    timestamp isn't Spark's CSV form)."""
+    sep, _ = _csv_options(options, "to_csv", ())
+    fields = getattr(col, "_fields", None)
+    if fields is None:
+        raise NotImplementedError("to_csv(col): the struct's fields aren't known to a call on a column; build the struct in the call "
+                                  "(to_csv(struct('a', 'b'))), or write the line from its fields in spark.sql")
+    s, empty, q, qq = _lit(sep).sql, _lit("").sql, _lit('"').sql, _lit('""').sql
+    quote_me = _lit('["\r\n]').sql
+    parts = []
+    for c in fields:
+        t = f"CAST({c.sql} AS VARCHAR)"
+        parts.append(f"(CASE WHEN {c.sql} IS NULL THEN {empty} WHEN {t} = {empty} THEN {qq} "
+                     f"WHEN strpos({t}, {s}) > 0 OR regexp_like({t}, {quote_me}) THEN {q} || replace({t}, {q}, {qq}) || {q} "
+                     f"ELSE {t} END)")
+    line = ", ".join(p if i == 0 else f"{s}, {p}" for i, p in enumerate(parts))
+    return Column(f"concat({line})", f"to_csv({col._name})")
+
+
+# The types of a from_csv schema, as the node casts them (Spark's names, and the aliases it also takes).
+_CSV_TYPES = {"INT": "INT", "INTEGER": "INT", "BIGINT": "BIGINT", "LONG": "BIGINT", "DOUBLE": "DOUBLE", "BOOLEAN": "BOOLEAN",
+              "STRING": "STRING"}
+
+
+def _csv_schema(schema, name):
+    """The fields of a schema, as [(name, type)]: a DDL string (`a INT, b STRING`), or schema_of_csv's answer of a literal."""
+    text = getattr(schema, "_csv_schema", None) if isinstance(schema, Column) else schema
+    if not isinstance(text, str):
+        raise NotImplementedError(f"{name}(col, schema): the schema is a DDL string (\"a INT, b STRING\") or schema_of_csv of a "
+                                  "literal line; a column's values don't give a schema")
+    body = text.strip()
+    if body.upper().startswith("STRUCT<") and body.endswith(">"):
+        body = body[len("STRUCT<"):-1]
+    fields = []
+    for part in body.split(","):
+        bits = part.split(":", 1) if ":" in part else part.split(None, 1)
+        if len(bits) != 2 or not bits[0].strip():
+            raise NotImplementedError(f"{name}(col, {text!r}): a field is a name and a type, as 'a INT'")
+        field, kind = bits[0].strip().strip("`"), bits[1].strip().upper()
+        if kind not in _CSV_TYPES:
+            raise NotImplementedError(f"{name}(col, {text!r}): the types are {', '.join(_CSV_TYPES)}; {kind} is written in spark.sql")
+        fields.append((field, _CSV_TYPES[kind]))
+    return fields
+
+
+def _csv_cells(line, sep):
+    """The fields of a CSV line, quotes read as Spark's reader reads them: a quoted field keeps its separators, and "" in it is a
+    quote. The line is cut at its quotes: the odd pieces are inside quotes and kept as they are; in the others the separators
+    become \x01 (where the line is cut afterwards), and an empty one between two quoted pieces is an escaped quote."""
+    pieces = f"string_to_array(CAST({line} AS VARCHAR), '\"')"  # (typed: the node's lambda takes its variable's type from the plan)
+    z = f"z_{next(_LAMBDA_IDS)}"
+    piece, at = f"{z}['1']", f"{z}['2']"
+    each = (f"CASE WHEN {at} % 2 = 1 THEN {piece} "
+            f"WHEN {piece} = '' AND {at} > 0 AND {at} < cardinality({pieces}) - 1 THEN '\"' "
+            f"ELSE replace({piece}, {_lit(sep).sql}, chr(1)) END")
+    read = f"string_to_array(array_to_string(array_transform(arrays_zip({pieces}, range(0, cardinality({pieces}))), {z} -> {each}), ''), chr(1))"
+    return f"(CASE WHEN strpos({line}, '\"') = 0 THEN string_to_array({line}, {_lit(sep).sql}) ELSE {read} END)"
+
+
+def from_csv(col, schema, options=None):
+    """PySpark's from_csv: a line of text as a struct of the schema's fields, each cut at the separator and read as its type; a
+    field that doesn't read as its type, or is empty, is NULL. A quoted field keeps its separators, and "" in it is a quote."""
+    sep, flags = _csv_options(options, "from_csv", ("ignoreLeadingWhiteSpace",))
+    fields = _csv_schema(schema, "from_csv")
+    x = _col(col)
+    cells = _csv_cells(x.sql, sep)
+    pairs = []
+    for i, (field, kind) in enumerate(fields):
+        raw = f"array_element({cells}, {i + 1})"
+        if flags.get("ignoreleadingwhitespace"):
+            raw = f"ltrim({raw})"
+        t = f"NULLIF({raw}, {_lit('').sql})"
+        if kind in ("INT", "BIGINT"):
+            value = f"(CASE WHEN regexp_like({t}, {_lit('^[+-]?[0-9]+$').sql}) THEN TRY_CAST({t} AS {kind}) END)"
+        elif kind == "BOOLEAN":
+            value = f"(CASE WHEN regexp_like({t}, {_lit('^(?i)(true|false)$').sql}) THEN TRY_CAST({t} AS BOOLEAN) END)"
+        elif kind == "DOUBLE":
+            value = f"TRY_CAST({t} AS DOUBLE)"
+        else:
+            value = t
+        pairs.append(f"{_lit(field).sql}, {value}")
+    return Column(f"(CASE WHEN {x.sql} IS NULL THEN NULL ELSE named_struct({', '.join(pairs)}) END)", f"from_csv({x._name})")
+
+
+_CSV_INT = re.compile(r"[+-]?\d+")
+_CSV_DOUBLE = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+
+
+def _csv_kind(text):
+    """The type schema_of_csv infers for one field's text (quotes already off): Spark's INT, BIGINT, DOUBLE, BOOLEAN or STRING."""
+    if re.match(r"\d{4}-\d{2}-\d{2}", text) or text.lstrip("+-") in ("NaN", "Infinity"):
+        raise NotImplementedError(f"schema_of_csv({text!r}): a date, timestamp or NaN is inferred as Spark does, not here; "
+                                  "write the schema as a DDL string")
+    if text == "":
+        return "STRING"
+    if text.lower() in ("true", "false"):
+        return "BOOLEAN"
+    if _CSV_INT.fullmatch(text):
+        n = int(text)
+        if -2**31 <= n < 2**31:
+            return "INT"
+        if -2**63 <= n < 2**63:
+            return "BIGINT"
+        raise NotImplementedError(f"schema_of_csv({text!r}): a number beyond a BIGINT is a DECIMAL in Spark, not here")
+    if _CSV_DOUBLE.fullmatch(text):
+        return "DOUBLE"
+    return "STRING"
+
+
+def schema_of_csv(csv, options=None):
+    """PySpark's schema_of_csv: the DDL of a literal CSV line's fields, as `STRUCT<_c0: INT, _c1: STRING>`, each typed from its text
+    (quotes off). It takes a literal (F.lit or a str), since the schema is set when the call is made; from_csv reads it."""
+    sep, _ = _csv_options(options, "schema_of_csv", ())
+    c = _lit(csv) if isinstance(csv, str) else csv
+    if not (isinstance(c, Column) and isinstance(c._name, str) and c.sql == _lit(c._name).sql):
+        raise NotImplementedError("schema_of_csv(csv): the line is a literal (F.lit(…), or a str), as the schema is set when the call "
+                                  "is made; a column's values don't give one, so write the schema as a DDL string")
+    fields = next(_csv_mod.reader([c._name], delimiter=sep), [])
+    if not fields:
+        raise NotImplementedError("schema_of_csv: the line has no fields")
+    ddl = "STRUCT<" + ", ".join(f"_c{i}: {_csv_kind(v)}" for i, v in enumerate(fields)) + ">"
+    out = Column(_lit(ddl).sql, f"schema_of_csv({c._name})")
+    out._csv_schema = ddl
+    return out
+
+
+# JSON is text here: a value is read from its parent's text by json_get_json (its raw text), and typed as Spark's JSON reader
+# types it. A schema is ("int" | "bigint" | "double" | "boolean" | "string") or ("struct", [(name, type)]) or ("array", type).
+# The node reads a text it can't parse without failing (json_get_* give what is there), so a text is read only where
+# json_length (NULL for a text that isn't JSON) says it parses as the object or array the schema asks for.
+_JSON_TYPES = {"INT": "int", "INTEGER": "int", "BIGINT": "bigint", "LONG": "bigint", "DOUBLE": "double", "BOOLEAN": "boolean",
+               "STRING": "string"}
+_JSON_CASTS = {"int": "INT", "bigint": "BIGINT", "double": "DOUBLE", "boolean": "BOOLEAN"}
+# A number's text as the type reads it (a quoted number, or a float for an int, is NULL, as Spark's reader gives).
+_JSON_TEXT = {"int": r"^-?[0-9]+$", "bigint": r"^-?[0-9]+$", "double": r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$",
+              "boolean": r"^(true|false)$"}
+
+
+def _json_fields(body, name, whole):
+    """The fields of a DDL body (`a INT, b STRUCT<c: STRING>`), as [(name, type)]; a comma inside <…> is no separator."""
+    parts, depth, cur = [], 0, ""
+    for ch in body:
+        depth += (ch == "<") - (ch == ">")
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    fields = []
+    for part in parts:
+        m = re.fullmatch(r"\s*`?([^`:\s<>]+)`?\s*:?\s*(\S.*?)\s*", part, re.S)
+        if m is None:
+            raise NotImplementedError(f"{name}(…, {whole!r}): a field is a name and a type, as 'a INT'")
+        fields.append((m.group(1), _json_type(m.group(2), name, whole)))
+    return fields
+
+
+def _json_type(text, name, whole):
+    """One type of a DDL: a primitive, STRUCT<…> or ARRAY<…>. A MAP is refused by name."""
+    t = text.strip()
+    up = t.upper()
+    if up.startswith("STRUCT<") and t.endswith(">"):
+        return ("struct", _json_fields(t[len("STRUCT<"):-1], name, whole))
+    if up.startswith("ARRAY<") and t.endswith(">"):
+        return ("array", _json_type(t[len("ARRAY<"):-1], name, whole))
+    if up.startswith("MAP<"):
+        raise NotImplementedError(f"{name}(…, {whole!r}): a MAP schema isn't here; read the object's keys with json_object_keys "
+                                  "and each value in spark.sql")
+    if up in _JSON_TYPES:
+        return _JSON_TYPES[up]
+    raise NotImplementedError(f"{name}(…, {whole!r}): the types are INT, BIGINT, DOUBLE, BOOLEAN, STRING, STRUCT<…> and ARRAY<…>; "
+                              f"{t} is written in spark.sql")
+
+
+def _json_ddl(t):
+    """A pondra StructType, ArrayType or a type's simpleString, as its DDL text."""
+    if isinstance(t, str):
+        return t
+    if isinstance(t, type):
+        raise NotImplementedError(f"from_json(…, schema): give the type an instance, as {t.__name__}()")
+    if hasattr(t, "fields"):
+        return "STRUCT<" + ", ".join(f"`{f.name}`: {_json_ddl(f.dataType)}" for f in t.fields) + ">"
+    if hasattr(t, "elementType"):
+        return f"ARRAY<{_json_ddl(t.elementType)}>"
+    if hasattr(t, "keyType"):
+        return f"MAP<{_json_ddl(t.keyType)},{_json_ddl(t.valueType)}>"
+    return t.simpleString()
+
+
+def _json_schema(schema, name):
+    """The type of a from_json schema: a DDL string (`a INT`, or STRUCT<…>/ARRAY<…>), schema_of_json's answer of a literal, or
+    pondra's StructType or ArrayType. A column's values don't give a schema."""
+    if isinstance(schema, Column):
+        text = getattr(schema, "_json_schema", None)
+    elif isinstance(schema, str):
+        text = schema
+    elif hasattr(schema, "fields") or hasattr(schema, "elementType") or hasattr(schema, "keyType"):
+        text = _json_ddl(schema)
+    else:
+        text = None
+    if not isinstance(text, str):
+        raise NotImplementedError(f"{name}(col, schema): the schema is a DDL string (\"a INT\"), a StructType or ArrayType, or "
+                                  "schema_of_json of a literal; a column's values don't give a schema")
+    t = text.strip()
+    if t.upper().startswith(("STRUCT<", "ARRAY<", "MAP<")) and t.endswith(">"):
+        kind = _json_type(t, name, text)
+    else:
+        kind = ("struct", _json_fields(t, name, text))
+    if kind[0] == "struct" and not kind[1]:
+        raise NotImplementedError(f"{name}(col, schema): the schema has no fields")
+    return kind
+
+
+def _json_object_gate(x):
+    """True where the text is a JSON object (json_length is NULL for a text that doesn't parse, and a scalar's is NULL too)."""
+    return f"(json_length({x}) IS NOT NULL AND left(ltrim({x}), 1) = {_lit('{').sql})"
+
+
+def _json_value(kind, parent, key):
+    """The SQL of a value of `kind` at `key` (a field's name, or an array index's SQL) in the JSON text `parent` (SQL), where
+    the parent is an object or an array. A struct or an array is NULL where the value isn't one (not NULL fields)."""
+    raw = f"json_get_json({parent}, {key})"
+    if kind == "string":  # (a string is its text unquoted; a number, true or false is its raw text, an object or an array its
+        # text without the spaces outside its strings, as Spark's reader writes it back)
+        quote = _lit('"').sql  # (Python before 3.12 takes no backslash in an f-string's braces)
+        return (f"(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = {quote} "
+                f"THEN json_get_str({parent}, {key}) WHEN left({raw}, 1) IN ('{{', '[') "
+                f"THEN regexp_replace({raw}, {_lit(_JSON_SPACES).sql}, '${{1}}', 'g') ELSE {raw} END)")
+    if isinstance(kind, tuple) and kind[0] == "struct":
+        fields = ", ".join(f"{_lit(n).sql}, {_json_value(t, raw, _lit(n).sql)}" for n, t in kind[1])
+        return f"(CASE WHEN left({raw}, 1) = {_lit('{').sql} THEN named_struct({fields}) END)"
+    if isinstance(kind, tuple):
+        i = f"i_{next(_LAMBDA_IDS)}"
+        return (f"(CASE WHEN left({raw}, 1) = {_lit('[').sql} THEN "
+                f"array_transform(range(0, json_length({raw})), {i} -> {_json_value(kind[1], raw, i)}) END)")
+    return f"(CASE WHEN regexp_like({raw}, {_lit(_JSON_TEXT[kind]).sql}) THEN TRY_CAST({raw} AS {_JSON_CASTS[kind]}) END)"
+
+
+def _json_top(kind, x):
+    """A whole JSON text as the top-level kind (a struct or an array): NULL where the text is NULL or blank; a struct of NULL
+    fields where the text isn't an object, as Spark's reader gives a malformed record; an array's NULL where it isn't an array."""
+    blank = f"({x} IS NULL OR trim({x}) = '')"
+    if kind[0] == "struct":
+        gate = _json_object_gate(x)
+        fields = ", ".join(f"{_lit(n).sql}, (CASE WHEN {gate} THEN {_json_value(t, x, _lit(n).sql)} END)" for n, t in kind[1])
+        return f"(CASE WHEN {blank} THEN NULL ELSE named_struct({fields}) END)"
+    gate = f"(json_length({x}) IS NOT NULL AND left(ltrim({x}), 1) = {_lit('[').sql})"
+    i = f"i_{next(_LAMBDA_IDS)}"
+    return (f"(CASE WHEN {blank} THEN NULL WHEN {gate} THEN "
+            f"array_transform(range(0, json_length({x})), {i} -> {_json_value(kind[1], x, i)}) END)")
+
+
+def from_json(col, schema, options=None):
+    """PySpark's from_json: a JSON text read as the schema, a DDL string (`"a INT, b STRUCT<c: STRING>"`), a StructType or
+    ArrayType of pondra's types, or schema_of_json's answer. Each field is read as its type: INT, BIGINT, DOUBLE, BOOLEAN, STRING
+    (a number, true or false as its text), a nested STRUCT or ARRAY. A field that is missing or doesn't read as its type is NULL,
+    and a text that isn't an object gives NULL fields. A NULL or blank text is NULL. Options and MAP are refused by name."""
+    if options:
+        raise NotImplementedError("from_json(col, schema, options): the options aren't here (allowUnquotedFieldNames and the rest); "
+                                  "write the JSON in spark.sql")
+    kind = _json_schema(schema, "from_json")
+    x = _col(col)
+    return Column(_json_top(kind, x.sql), f"from_json({x._name})")
+
+
+_JSON_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_JSON_SPACES = r'("(?:[^"\\]|\\.)*")|\s+'  # (a string, kept by the replacement's ${1}, or spaces outside one, dropped)
+_JSON_BARE = re.compile(r'("(?:[^"\\]|\\.)*")|([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)')
+
+
+def _json_no_constant(name):
+    raise NotImplementedError(f"schema_of_json: {name} isn't JSON that Spark infers here; write the schema as a DDL string")
+
+
+def _json_pairs(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise NotImplementedError("schema_of_json: an object with a key twice isn't checked here; write the schema as a DDL string")
+    return dict(pairs)
+
+
+def _json_infer(v):
+    """The DDL type Spark infers for a JSON value: BIGINT and DOUBLE numbers, STRING, BOOLEAN, ARRAY<…> and STRUCT<…> (its fields
+    sorted by name). The cases whose inference isn't checked here (a null, an empty array or object, a number beyond a BIGINT,
+    arrays that mix types) are refused by name."""
+    if v is None:
+        raise NotImplementedError("schema_of_json: a null's type is Spark's inference rule, not checked here; write the schema as a DDL string")
+    if isinstance(v, bool):
+        return "BOOLEAN"
+    if isinstance(v, int):
+        if -2**63 <= v < 2**63:
+            return "BIGINT"
+        raise NotImplementedError(f"schema_of_json: the number {v} is beyond a BIGINT, a DECIMAL in Spark, not here")
+    if isinstance(v, float):
+        if v in (float("inf"), float("-inf")):
+            raise NotImplementedError("schema_of_json: a number beyond a DOUBLE isn't here")
+        return "DOUBLE"
+    if isinstance(v, str):  # (a date's or timestamp's text too: Spark infers them only with inferTimestamp, off by default)
+        return "STRING"
+    if isinstance(v, dict):
+        if not v:
+            raise NotImplementedError("schema_of_json: an empty object's schema is Spark's inference rule, not checked here")
+        for k in v:
+            if not _JSON_KEY.fullmatch(k):
+                raise NotImplementedError(f"schema_of_json: the key {k!r} needs quoting in the DDL, not here")
+        return f"STRUCT<{', '.join(f'{k}: {_json_infer(v[k])}' for k in sorted(v))}>"  # (Spark's inference sorts the fields by name)
+    if not v:
+        raise NotImplementedError("schema_of_json: an empty array's element type is Spark's inference rule, not checked here")
+    ts = {_json_infer(e) for e in v}
+    if len(ts) == 1:
+        return f"ARRAY<{ts.pop()}>"
+    if ts == {"BIGINT", "DOUBLE"}:
+        return "ARRAY<DOUBLE>"
+    raise NotImplementedError(f"schema_of_json: an array of mixed types ({', '.join(sorted(ts))}) isn't inferred here")
+
+
+def schema_of_json(json, options=None):
+    """PySpark's schema_of_json: the DDL Spark infers from a literal JSON text, as `STRUCT<a: BIGINT>` (integers BIGINT, decimals
+    DOUBLE, text STRING, true and false BOOLEAN, an array ARRAY<…>). It takes a literal (F.lit or a str), since the schema is set
+    when the call is made; from_json reads it. Options and the inference's refused cases are refused by name."""
+    lenient = False  # (allowUnquotedFieldNames: a key that is a bare name is quoted before it is read; other options are refused)
+    for k, v in (options or {}).items():
+        if k == "allowUnquotedFieldNames" and v in (True, "true", "True"):
+            lenient = True
+        else:
+            raise NotImplementedError(f"schema_of_json(json, options): the option {k!r} isn't here; allowUnquotedFieldNames is, "
+                                      "and the others are written as a DDL string")
+    c = _lit(json) if isinstance(json, str) else json
+    if not (isinstance(c, Column) and isinstance(c._name, str) and c.sql == _lit(c._name).sql):
+        raise NotImplementedError("schema_of_json(json): the text is a literal (F.lit(…), or a str), as the schema is set when the call "
+                                  "is made; a column's values don't give one")
+    text = c._name
+    if lenient:  # (a bare name after { or , and before a colon, outside a string, is quoted)
+        text = _JSON_BARE.sub(lambda m: m.group(0) if m.group(1) else f'{m.group(2)}"{m.group(3)}"{m.group(4)}', text)
+    try:
+        v = _json_mod.loads(text, object_pairs_hook=_json_pairs, parse_constant=_json_no_constant)
+    except ValueError:
+        raise NotImplementedError(f"schema_of_json({c._name!r}): the text isn't JSON, and Spark's answer for it isn't checked here")
+    if not isinstance(v, (dict, list)):
+        raise NotImplementedError("schema_of_json: a JSON object or array has a schema; a scalar's isn't checked here")
+    ddl = _json_infer(v)
+    out = Column(_lit(ddl).sql, f"schema_of_json({c._name})")
+    out._json_schema = ddl
+    return out
 
 
 # A unit of timestamp_add: its slot in make_interval(years, months, weeks, days, hours, mins, secs), and its factor.
@@ -961,6 +1404,39 @@ def element_at(col, extraction):
     return Column(f"spark_element_at({x.sql}, {e.sql})", f"element_at({x._name}, {e._name})")
 
 
+def _try_arith(name, left, right):
+    """`try_add` and the other arithmetic of two values, as the node's `spark_<name>`. A string there is a column's name."""
+    cs = [_arg(left), _arg(right)]
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
+def try_add(left, right):
+    """Spark's `left + right`, NULL where it overflows (or a date and days, a date and an interval). `try_add('birth', 'age')`."""
+    return _try_arith("try_add", left, right)
+
+
+def try_subtract(left, right):
+    """Spark's `left - right`, NULL where it overflows (or a date less days, a date less an interval)."""
+    return _try_arith("try_subtract", left, right)
+
+
+def try_multiply(left, right):
+    """Spark's `left * right`, NULL where it overflows (or an interval times a number)."""
+    return _try_arith("try_multiply", left, right)
+
+
+def try_divide(left, right):
+    """Spark's `left / right` (a DOUBLE for numbers), NULL where `right` is 0."""
+    return _try_arith("try_divide", left, right)
+
+
+def try_avg(col):
+    """The average of a column's values: a DOUBLE of numbers, and of a DECIMAL(p, s) a DECIMAL(p + 4, s + 4), NULL where it
+    overflows (the node's `spark_try_avg`)."""
+    c = _col(col)
+    return Column(f"spark_try_avg({c.sql})", f"try_avg({c._name})")
+
+
 def current_catalog():
     raise NotImplementedError("current_catalog(): the lake has no catalog named as Spark's spark_catalog; current_database() is the lake's schema")
 
@@ -1025,12 +1501,181 @@ def udtf(cls=None, returnType=None, *, useArrow=None):
     raise NotImplementedError("udtf: Python table functions aren't on the node; write a SQL table function, or a udf (F.udf) for each row")
 
 
-def exists(col, f):
-    raise NotImplementedError("exists(col, function): the node has no lambda functions; test the elements in spark.sql, or with explode")
+# The node's lambdas take one parameter (array_transform, array_filter, array_any_match), so a Python function of two is
+# walked over a zip: arrays_zip's fields '1' and '2' are the elements, and a map's entries are its {key, value} structs.
+_LAMBDA_IDS = itertools.count()
+
+
+def _lambda_names(f, *arities):
+    """f's parameters as PySpark names its lambda variables: the parameter's name and a number (x_0, i_1, …)."""
+    names = [f"{p}_{next(_LAMBDA_IDS)}" for p in inspect.signature(f).parameters]
+    if len(names) not in arities:
+        raise NotImplementedError(f"a function of {len(names)} parameters here: this one takes {' or '.join(str(a) for a in arities)}")
+    return names
+
+
+def _apply(f, args):
+    """f's answer for the Columns `args`: a Column, or the literal of a value it returns."""
+    out = f(*args)
+    return out if isinstance(out, Column) else _lit(out)
+
+
+def _unless_null(x, sql):
+    return f"(CASE WHEN {x.sql} IS NULL THEN NULL ELSE {sql} END)"
+
+
+def _lambda_label(name, x, body, names):
+    """The name PySpark gives a lambda call: `transform(values, lambdafunction((x_0 * 2), x_0))`."""
+    return f"{name}({x._name}, lambdafunction({body._name}, {', '.join(names)}))"
+
+
+def _over_elements(x, f):
+    """The elements of the array `x` for f, as the node's lambda: (what the lambda walks, `variable -> body`, the body, the
+    names). f takes an element, or an element and its 0-based index: then the array is x zipped with the indexes, and the
+    lambda reads the element and the index from the zip's fields '1' and '2'."""
+    names = _lambda_names(f, 1, 2)
+    if len(names) == 1:
+        body = _apply(f, [Column(names[0], names[0])])
+        return x.sql, f"{names[0]} -> {body.sql}", body, names
+    z = f"z_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{z}['1']", names[0]), Column(f"{z}['2']", names[1])])
+    return f"arrays_zip({x.sql}, range(0, cardinality({x.sql})))", f"{z} -> {body.sql}", body, names
+
+
+def transform(col, f):
+    """PySpark's transform: each element through f, or through f of the element and its 0-based index. NULL for a NULL array."""
+    x = _col(col)
+    source, lam, body, names = _over_elements(x, f)
+    return Column(_unless_null(x, f"array_transform({source}, {lam})"), _lambda_label("transform", x, body, names))
 
 
 def filter(col, f):  # noqa: A001 (PySpark's name)
-    raise NotImplementedError("filter(col, function): the node has no lambda functions; filter the elements in spark.sql, or with explode")
+    """PySpark's filter: the elements f is true for (a NULL answer drops the element), f of an element, or of an element and its
+    0-based index. NULL for a NULL array."""
+    x = _col(col)
+    source, lam, body, names = _over_elements(x, f)
+    if len(names) == 1:
+        kept = f"array_filter({source}, {lam})"
+    else:  # (the zip's elements, to take back their element field)
+        w = f"w_{next(_LAMBDA_IDS)}"
+        kept = f"array_transform(array_filter({source}, {lam}), {w} -> {w}['1'])"
+    return Column(_unless_null(x, kept), _lambda_label("filter", x, body, names))
+
+
+def exists(col, f):
+    """PySpark's exists: whether f is true for an element. Three-valued as PySpark's: NULL where no element is true and one's answer
+    is NULL, and NULL for a NULL array."""
+    x = _col(col)
+    names = _lambda_names(f, 1)
+    body = _apply(f, [Column(names[0], names[0])])
+    return Column(_unless_null(x, f"array_any_match({x.sql}, {names[0]} -> {body.sql})"), _lambda_label("exists", x, body, names))
+
+
+def forall(col, f):
+    """PySpark's forall: whether f is true for every element: false where one's answer is false, NULL where none is false and one's
+    is NULL, and NULL for a NULL array."""
+    x = _col(col)
+    names = _lambda_names(f, 1)
+    body = _apply(f, [Column(names[0], names[0])])
+    failing = f"array_any_match({x.sql}, {names[0]} -> (NOT {body.sql}))"
+    return Column(_unless_null(x, f"(NOT {failing})"), _lambda_label("forall", x, body, names))
+
+
+def zip_with(left, right, f):
+    """PySpark's zip_with: f of the elements at each position, as an array; the shorter array's missing elements are NULL.
+    NULL where either array is."""
+    a, b = _col(left), _col(right)
+    names = _lambda_names(f, 2)
+    z = f"z_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{z}['1']", names[0]), Column(f"{z}['2']", names[1])])
+    sql = (f"(CASE WHEN {a.sql} IS NULL OR {b.sql} IS NULL THEN NULL "
+           f"ELSE array_transform(arrays_zip({a.sql}, {b.sql}), {z} -> {body.sql}) END)")
+    return Column(sql, f"zip_with({a._name}, {b._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def arrays_zip(*cols):
+    """PySpark's arrays_zip: the elements at each position, as structs whose fields are named by their columns (a column's name, else
+    its place). The shorter array is padded with NULLs; NULL where any array is."""
+    xs = [_col(c) for c in cols]
+    names = [x._name if x._named else str(i) for i, x in enumerate(xs)]
+    z = f"z_{next(_LAMBDA_IDS)}"
+    fields = ", ".join(f"{_lit(n).sql}, {z}['{i + 1}']" for i, n in enumerate(names))
+    nulls = " OR ".join(f"{x.sql} IS NULL" for x in xs)
+    zipped = f"arrays_zip({', '.join(x.sql for x in xs)})"
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE array_transform({zipped}, {z} -> named_struct({fields})) END)",
+                  f"arrays_zip({', '.join(x._name for x in xs)})")
+
+
+def transform_keys(col, f):
+    """PySpark's transform_keys: each key through f(key, value), the values kept. NULL for a NULL map."""
+    m = _col(col)
+    names = _lambda_names(f, 2)
+    e = f"e_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{e}['key']", names[0]), Column(f"{e}['value']", names[1])])
+    entries = f"array_transform(map_entries({m.sql}), {e} -> named_struct('key', {body.sql}, 'value', {e}['value']))"
+    return Column(_unless_null(m, f"map_from_entries({entries})"),
+                  f"transform_keys({m._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def transform_values(col, f):
+    """PySpark's transform_values: each value through f(key, value), the keys kept. NULL for a NULL map."""
+    m = _col(col)
+    names = _lambda_names(f, 2)
+    e = f"e_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{e}['key']", names[0]), Column(f"{e}['value']", names[1])])
+    entries = f"array_transform(map_entries({m.sql}), {e} -> named_struct('key', {e}['key'], 'value', {body.sql}))"
+    return Column(_unless_null(m, f"map_from_entries({entries})"),
+                  f"transform_values({m._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def map_filter(col, f):
+    """PySpark's map_filter: the entries f(key, value) is true for (a NULL answer drops the entry). NULL for a NULL map."""
+    m = _col(col)
+    names = _lambda_names(f, 2)
+    e = f"e_{next(_LAMBDA_IDS)}"
+    body = _apply(f, [Column(f"{e}['key']", names[0]), Column(f"{e}['value']", names[1])])
+    kept = f"array_filter(map_entries({m.sql}), {e} -> {body.sql})"
+    return Column(_unless_null(m, f"map_from_entries({kept})"), f"map_filter({m._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def map_zip_with(map1, map2, f):
+    """PySpark's map_zip_with: f(key, value1, value2) for each key of either map, the first map's keys in its order and then the
+    second's new ones; a value a map lacks is NULL. NULL where either map is."""
+    a, b = _col(map1), _col(map2)
+    names = _lambda_names(f, 3)
+    k = names[0]
+    v1 = Column(f"array_element(map_extract({a.sql}, {k}), 1)", names[1])
+    v2 = Column(f"array_element(map_extract({b.sql}, {k}), 1)", names[2])
+    body = _apply(f, [Column(k, k), v1, v2])
+    keys = f"array_distinct(array_concat(map_keys({a.sql}), map_keys({b.sql})))"
+    entries = f"array_transform({keys}, {k} -> named_struct('key', {k}, 'value', {body.sql}))"
+    return Column(f"(CASE WHEN {a.sql} IS NULL OR {b.sql} IS NULL THEN NULL ELSE map_from_entries({entries}) END)",
+                  f"map_zip_with({a._name}, {b._name}, lambdafunction({body._name}, {', '.join(names)}))")
+
+
+def map_concat(*cols):
+    """PySpark's map_concat: the entries of the maps in one map. A key in two of them is a duplicate, which the node raises on as
+    Spark's default does (the LAST_WIN setting isn't the node's). NULL where any map is."""
+    _dedup_refused("map_concat")
+    if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
+        cols = tuple(cols[0])
+    ms = [_col(c) for c in cols]
+    if not ms:
+        raise NotImplementedError("map_concat(): at least one map")
+    nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
+    entries = ", ".join(f"map_entries({m.sql})" for m in ms)
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map_from_entries(array_concat({entries})) END)",
+                  f"map_concat({', '.join(m._name for m in ms)})")
+
+
+def aggregate(col, initialValue, merge, finish=None):
+    raise NotImplementedError("aggregate(col, zero, merge): the node has no fold, so no accumulator runs over the elements; "
+                              "write the fold in spark.sql, or explode the array and group it")
+
+
+def reduce(col, initialValue, merge, finish=None):
+    raise NotImplementedError("reduce(col, zero, merge): the node has no fold, so no accumulator runs over the elements; "
+                              "write the fold in spark.sql, or explode the array and group it")
 
 
 def struct(*cols):
@@ -1039,12 +1684,9 @@ def struct(*cols):
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
     names = [c._name if c._named else f"col{i + 1}" for i, c in enumerate(cs)]
     fields = ", ".join(f"{_lit(n).sql}, {c.sql}" for n, c in zip(names, cs))
-    return Column(f"named_struct({fields})", f"struct({', '.join(c._name for c in cs)})")
-
-
-def arrays_zip(*cols):
-    raise NotImplementedError("arrays_zip: the node names the fields of its structs 1, 2, …, where PySpark names them by their columns; "
-                              "write the zip in spark.sql, or explode the arrays")
+    out = Column(f"named_struct({fields})", f"struct({', '.join(c._name for c in cs)})")
+    out._fields = cs  # (to_csv writes a struct built here field by field)
+    return out
 
 
 def shuffle(col, seed=None):
