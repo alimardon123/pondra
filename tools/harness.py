@@ -14773,6 +14773,8 @@ def served():
         all(v["s"] < 5 and "--attach" in str(v["said"]) for v in l4.values())
     for n in (A_node, B_node, C_node, M, E, D, X, BK):
         n.kill()
+    sim.kill()  # (its port is the next mode's to take: `guesses` serves on P + 20 too)
+    sim.wait()
     ok = all(checks.values())
     print(json.dumps({"served": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
