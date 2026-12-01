@@ -233,15 +233,19 @@ fn watch() {
             let mut felt = resident;
             if felt > trim {
                 // The caches go first: what they held is read again when it is needed, a query can't be.
-                give_back(felt - trim);
+                let freed = give_back(felt - trim);
                 // The pages just freed would stay resident for seconds (`purge`), and so would those the queries freed
                 // (a streamed write's row groups and reads, made and freed by the hundred MB: at a filling view's peak
-                // 1.2 GB of the 1.8 GB it held), so they are handed back now, caches or none: the reading after it is
-                // what the process holds, and the watch goes by that alone, before it stops anything.
-                purge();
-                felt = crate::machine::process().resident().unwrap_or(felt);
-                WATCH.seen.store(felt, Relaxed);
-                crate::panics::note(felt);
+                // 1.2 GB of the 1.8 GB it held, and with the caches empty it was stopped for them). So they are handed
+                // back when the caches gave some, and at the line, caches or none, before the watch judges: the reading
+                // after it is what the process holds, and the watch goes by that alone. (Not at every look past the trim
+                // line: a query running there would fault back, every 5 ms, the pages its allocator reuses.)
+                if freed > 0 || line.is_some_and(|line| felt >= line) {
+                    purge();
+                    felt = crate::machine::process().resident().unwrap_or(felt);
+                    WATCH.seen.store(felt, Relaxed);
+                    crate::panics::note(felt);
+                }
             }
             if let Some(line) = line {
                 // (a request stopped and not gone yet is still letting its memory go: no other is stopped for that memory)
