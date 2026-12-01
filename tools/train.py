@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """The merge train's conductor: many PRs land on main with one CI run.
 
-A lane labels its PR `train` once its own checks passed. The conductor merges the queued PRs, in
-order, onto main in a branch named `train`, starts CI on that branch once, and when that run is green
-moves main to the train's tip (a fast-forward). So main becomes exactly the tree CI tested, and GitHub
-marks each PR merged by itself. A check that can't flake (the build, the unit tests and static checks, the
-forms check: anything outside FLAKY) fails the train the minute it fails: the run is stopped and judged then,
-with no rerun. A red run whose failures can flake (the suites that run nodes) is retried once. Then the train
-is halved (its first half is tested alone), so one PR can't hold the others for long. A PR labelled in the
-first minutes of a train's run (JOIN) joins it: the train is cut again with it. One labelled later rides a car
-stacked on the train: its merges go on the train's tip and get a run of their own, so it lands one run after the
-train instead of two. Each car is the train up to a merge with a run of its own; the train lands at its furthest
-green car, which tested every merge before it too. Only the front car's failures are judged (a car behind tests
-the front's merges as well), and a new train stops the runs of the old one. Two cars run at most. A push to main
-of its own (a PR that changes a workflow) means the train can't land: it is cut again on main at once. A PR that
-changes a workflow can't ride (the workflow's token may not push one), but one that branched before main changed a
-workflow does: its merge's first parent is main, with main's workflows. Should GitHub refuse that push, the train is
-made again without the PRs whose workflows aren't main's, and they are told to merge main. `riding` marks the PRs
-in the train now; only this script adds or removes it.
+A lane labels its PR `train` once its own checks passed. The conductor merges the queued PRs, in order, onto
+main in a branch named `train`, starts CI on that branch once, and when that run is green moves main to the
+train's tip (a fast-forward). So main becomes exactly the tree CI tested, and GitHub marks each PR merged by
+itself. A check that can't flake (the build, the unit tests and static checks, the forms check: anything outside
+FLAKY) fails the train the minute it fails: the run is stopped and judged then, with no rerun. A red run whose
+failures can flake (the suites that run nodes) is retried once. Then the train is halved (its first half is
+tested alone), so one PR can't hold the others for long. A run that fails only as main's own run does waits for
+main's next, but a PR labelled meanwhile joins it: it may be main's fix. A PR labelled in the first minutes of a
+train's run (JOIN) joins it: the train is cut again with it. One labelled later rides a car stacked on the
+train: its merges go on the train's tip and get a run of their own, so it lands one run after the train instead
+of two. Each car is the train up to a merge with a run of its own; the train lands at its furthest green car,
+which tested every merge before it too. Only the front car's failures are judged (a car behind tests the front's
+merges as well), and a new train stops the runs of the old one. Two cars run at most. A push to main of its own
+(a PR that changes a workflow) means the train can't land: it is cut again on main at once. A PR that changes a
+workflow can't ride (the workflow's token may not push one), but one that branched before main changed a
+workflow does: its merge's first parent is main, with main's workflows. Should GitHub refuse that push, the
+train is made again without the PRs whose workflows aren't main's, and they are told to merge main. `riding`
+marks the PRs in the train now; only this script adds or removes it.
 
 A release branch's PR (`release/0.80`) labelled train rides no train: it lands on its own, as a merge, once its own
 `ci` (or `full-ci`) run is green on the branch's head, and the branch's run is dispatched then. One without that label
@@ -443,7 +444,7 @@ class Train:
         by_number = {p.number: p for p in riding}
         if base is None or not merges or {n for n, _, _ in merges} != set(by_number):
             return self.cut(self.queue())   # a broken state: start over
-        prs = [by_number[n] for n, _, _ in merges]
+        prs = riders = [by_number[n] for n, _, _ in merges]
         if main != base:
             # Main moved since the cut, by a push of its own: the train can't land on it (that's no fast-forward), and
             # it may carry the fix for a red one. So the same riders are cut again on it now, before anyone is blamed
@@ -473,7 +474,7 @@ class Train:
             if not final:
                 return self.going(merges, runs, ends, by_number, first, tip)
             if self.as_main(final, tip):
-                return say(f"waiting: main fails the same way: {', '.join(final)}")
+                return self.red_as_main(riders, final)
             # A check that can't flake failed: the rest of the run changes nothing, so it stops and is judged now.
             self.cancel(run)
             say(f"stopped the train's run: {', '.join(final)} failed")
@@ -487,8 +488,20 @@ class Train:
             return say(f"rerun the train's failed jobs: {', '.join(failed)}")
         if self.as_main(failed, tip):
             # Not a wait on the train's own run: main's next run, a landing's or as_main's, steps again when it ends.
-            return say(f"waiting: main fails the same way: {', '.join(failed)}")
+            return self.red_as_main(riders, failed)
         return self.halve(prs, run, failed, heads)
+
+    def red_as_main(self, riders, failed):
+        """The front car fails only as main does, so nothing lands until main is fixed: a PR labelled since (it may be
+        the fix) joins, and the train is cut again with it; else the train waits for main's next run. (12-01: main
+        went past its size line, and its one-file fix, labelled train, waited behind such a train until it was merged
+        by hand: only a going run with nothing final failed took joiners.)"""
+        joining = sorted((p for p in self.open_prs() if "train" in p.labels and "riding" not in p.labels), key=lambda p: p.number)[:6]
+        if not joining:
+            return say(f"waiting: main fails the same way: {', '.join(failed)}")
+        say(f"{' '.join(f'#{p.number}' for p in joining)} joined the train while main fails the same way ({', '.join(failed)}): "
+            "cutting it again")
+        return self.cut(riders + joining)
 
     def going(self, merges, runs, ends, by_number, first, tip):
         """The front car's run goes with nothing final failed. A car behind it with a final failure is stopped (it is

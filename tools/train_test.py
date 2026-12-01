@@ -761,6 +761,24 @@ def red_same_as_main(path):
 
 
 @case
+def red_same_as_main_a_pr_joins(path):
+    """Red only as main is, and a PR labelled since: it may be main's fix, and nothing lands while main fails, so it
+    joins and the train is cut again with it (12-01: main's fix waited behind such a train until merged by hand)."""
+    with Scenario(path) as sc:
+        sc.riders()
+        sc.add_run(9, sc.tip(), attempt=2, failed=("lint",))
+        sc.add_run(3, sc.main_sha(), event="push", branch="main", failed=("lint",))
+        sc.open_pr(3, "main's fix", {"c.txt": "three\n"})
+        out = sc.step()
+        expect("#3 joined the train while main fails the same way (lint): cutting it again" in out, out)
+        expect(sc.train_heads() == [1, 2, 3] and sc.labels(3) == ["riding", "train"], f"{sc.train_heads()} {sc.labels(3)}")
+        sc.add_run(10, sc.tip(), status="in_progress", conclusion=None, failed=("lint",))
+        sc.open_pr(4, "another", {"d.txt": "four\n"})
+        out = sc.step()   # (the run going fails only as main does: #4 joins it too, and it stops)
+        expect("#4 joined the train while main fails the same way (lint): cutting it again" in out and sc.train_heads() == [1, 2, 3, 4], out)
+
+
+@case
 def red_partly_as_main(path):
     """Red in a job main fails too and in one it doesn't: the train is judged (halved), not left waiting on main."""
     with Scenario(path) as sc:
