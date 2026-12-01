@@ -1050,7 +1050,6 @@ mod tests {
         }
     }
 
-    /// A plain read of a view with a measure at a changed context: each measure at the dimensions' grain.
     /// SET and WHERE with CURRENT (S3-2): a day before, a constant, running and rolling totals, a pinned CURRENT; each the
     /// query written by hand. A context that holds no row gives NULL, a count too.
     #[tokio::test]
@@ -1092,6 +1091,7 @@ mod tests {
         }
     }
 
+    /// A plain read of a view with a measure at a changed context: each measure at the dimensions' grain.
     #[tokio::test]
     async fn the_default_form_works_a_kept_context_out() {
         let ctx = lake().await;
