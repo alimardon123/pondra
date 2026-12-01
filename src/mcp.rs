@@ -276,7 +276,7 @@ async fn procedures(app: &App, scope: &crate::rights::Scope) -> Vec<Value> {
 /// A procedure's name as a tool's (letters, digits, `_`, `-`; not one of the four).
 fn tool(name: &str) -> String {
     let t = name.replace('.', "__");
-    if ["list_tables", "query", "write", "changes"].contains(&t.as_str()) || crate::find::is_tool(&t) { format!("call_{t}") } else { t }
+    if ["list_tables", "query", "page", "write", "changes"].contains(&t.as_str()) || crate::find::is_tool(&t) { format!("call_{t}") } else { t }
 }
 
 /// The procedure a tool stands for.
