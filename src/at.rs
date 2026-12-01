@@ -4,12 +4,15 @@
 //! A use of a measure is worked out over its context: the group's keys (a term for each GROUP BY item) and the query's
 //! WHERE (a term for each of its conjuncts), as Pondra reads every measure. A term is on each dimension it reads. The
 //! modifiers change that context, left to right: `ALL` takes every term away (the view's own WHERE stays: it is the
-//! view), `ALL d` the terms on `d`, `VISIBLE` puts the query's WHERE back.
+//! view), `ALL d` the terms on `d`, `VISIBLE` puts the query's WHERE back, `SET d = e` takes the terms on `d` away and adds
+//! `d = e`, `WHERE p` makes `p` the only term. `CURRENT d` in `e` or `p` is the group's value of `d`: a key of the query's
+//! groups, or the value its WHERE pins `d` to (refused by name otherwise: a NULL there would be a silent wrong answer).
 //!
 //! The parser's hooks keep the form as calls, `pondra_at(MEASURE(m), pondra_all(d), pondra_visible())`, so a view's
 //! stored text is still SQL; `shown` writes `AT (…)` back. The rewrite works each context out as one side query over
-//! the view's base rows, grouped by the keys it keeps and LEFT JOINed to the query's own groups on them: one more scan
-//! of the rows for each context, never the groups times the rows.
+//! the view's base rows, grouped by the keys it keeps (and each `SET` dimension) and LEFT JOINed to the query's own groups
+//! on them: one more scan of the rows for each context, never the groups times the rows. A context whose `WHERE` reads
+//! the group (`day <= CURRENT day`) joins each group's keys to the rows it keeps instead: the groups times their rows.
 use anyhow::Result;
 use datafusion::sql::sqlparser::{
     ast::{self, Expr, Ident, OrderBy, SelectItem, TableFactor},
@@ -150,7 +153,6 @@ fn modifiers(p: &mut Parser) -> Result<Vec<Expr>, ParserError> {
     Ok(mods)
 }
 
-/// The words after `CURRENT` that are SQL's own (`CURRENT ROW`, `CURRENT DATE`, `WHERE CURRENT OF c`), never a dimension.
 /// Whether `sql` may hold `AT (…)` after a measure or `CURRENT d`, so the measure rewrite runs and refuses either by name where
 /// it means nothing (rather than the engine's "invalid function").
 pub(crate) fn wanted(sql: &str) -> bool {
@@ -161,6 +163,7 @@ pub(crate) fn wanted(sql: &str) -> bool {
     AT_LOOK.is_match(sql) || CURRENT_LOOK.captures_iter(sql).any(|c| !NOT_A_DIMENSION.iter().any(|n| c[1].eq_ignore_ascii_case(n)))
 }
 
+/// The words after `CURRENT` that are SQL's own (`CURRENT ROW`, `CURRENT DATE`, `WHERE CURRENT OF c`), never a dimension.
 const NOT_A_DIMENSION: &[&str] = &["row", "rows", "date", "time", "timestamp", "user", "role", "schema", "catalog", "of", "value", "path"];
 
 /// `CURRENT d` where an expression starts: `pondra_current(d)`.
@@ -507,6 +510,32 @@ pub(crate) fn lift_select(d: &Definition, alias: &str, s: &mut ast::Select, orde
 struct Context {
     keys: Vec<bool>,
     wheres: Vec<bool>,
+    terms: Vec<Term>,
+}
+
+/// A term a modifier adds: `SET d = e` (`set` is d) or `WHERE p`, `CURRENT` in it still to read; the dimensions it is on.
+struct Term {
+    dims: std::collections::HashSet<String>,
+    set: Option<String>,
+    expr: Expr,
+}
+
+/// What the query's WHERE pins a dimension to: `d = literal` (either way round), for `CURRENT d` when d isn't grouped.
+fn pins(wheres: &[Expr], alias: &str, d: &Definition) -> std::collections::HashMap<String, Expr> {
+    let mut out = std::collections::HashMap::new();
+    let literal = |e: &Expr| matches!(e, Expr::Value(_) | Expr::TypedString(_));
+    for w in wheres {
+        if let Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } = w {
+            for (a, b) in [(left, right), (right, left)] {
+                if let Some(dim) = key_text(a, alias, d).strip_prefix("dimension ") {
+                    if literal(b) {
+                        out.entry(dim.to_string()).or_insert_with(|| (**b).clone());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One context of the query: its modifiers, and the measures worked out at it.
@@ -665,49 +694,147 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
     }
     let q = grouped_select(q_base, alias, q_items, and(s.selection.clone(), kept.clone()), group.len());
     // A side query for each context.
+    let pinned = pins(&wheres, alias, d);
+    let not_a_dimension = |dim: &str, form: &str| -> anyhow::Error {
+        let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        refused("42703", format!("AT ({form} {dim}): no dimension {dim} in {alias} (its dimensions: {names})"))
+    };
     let mut from = ast::TableWithJoins { relation: derived(q, "__pondra_q"), joins: vec![] };
     for (c, side) in sides.iter().enumerate() {
-        let mut ctx = Context { keys: vec![true; group.len()], wheres: vec![true; wheres.len()] };
+        let mut ctx = Context { keys: vec![true; group.len()], wheres: vec![true; wheres.len()], terms: vec![] };
+        let drop_on = |ctx: &mut Context, dim: &str| {
+            for (i, g) in group.iter().enumerate() {
+                if dims_of(&[g]).contains(dim) {
+                    ctx.keys[i] = false;
+                }
+            }
+            for (j, w) in wheres.iter().enumerate() {
+                if dims_of(&[w]).contains(dim) {
+                    ctx.wheres[j] = false;
+                }
+            }
+            ctx.terms.retain(|t| !t.dims.contains(dim));
+        };
         for m in &side.mods {
             match m {
                 Modifier::All(dims) if dims.is_empty() => {
                     ctx.keys.fill(false);
                     ctx.wheres.fill(false);
+                    ctx.terms.clear();
                 }
                 Modifier::All(dims) => {
                     for dim in dims {
                         if !d.dimensions.iter().any(|(n, _)| n == dim) {
-                            let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-                            return Err(refused("42703", format!("AT (ALL {dim}): no dimension {dim} in {alias} (its dimensions: {names})")));
+                            return Err(not_a_dimension(dim, "ALL"));
                         }
-                        for (i, g) in group.iter().enumerate() {
-                            if dims_of(&[g]).contains(dim) {
-                                ctx.keys[i] = false;
-                            }
-                        }
-                        for (j, w) in wheres.iter().enumerate() {
-                            if dims_of(&[w]).contains(dim) {
-                                ctx.wheres[j] = false;
-                            }
-                        }
+                        drop_on(&mut ctx, dim);
                     }
                 }
                 Modifier::Visible => ctx.wheres.fill(true),
-                Modifier::Set(..) | Modifier::Where(_) => {
-                    return Err(refused("0A000", "AT (SET …) and AT (WHERE …) come in the next step of the semantic layer (S3-2): ALL and VISIBLE are taken now"));
+                Modifier::Set(dim, e) => {
+                    if !d.dimensions.iter().any(|(n, _)| n == dim) {
+                        return Err(not_a_dimension(dim, "SET"));
+                    }
+                    drop_on(&mut ctx, dim);
+                    let mut dims = dims_of(&[e]);
+                    dims.insert(dim.clone());
+                    ctx.terms.push(Term { dims, set: Some(dim.clone()), expr: e.clone() });
+                }
+                Modifier::Where(p) => {
+                    ctx.keys.fill(false);
+                    ctx.wheres.fill(false);
+                    ctx.terms = vec![Term { dims: dims_of(&[p]), set: None, expr: p.clone() }];
                 }
             }
         }
         let kept_keys: Vec<usize> = (0..group.len()).filter(|&i| ctx.keys[i]).collect();
         let kept_wheres: Vec<Expr> = wheres.iter().zip(&ctx.wheres).filter(|(_, k)| **k).map(|(w, _)| w.clone()).collect();
-        let s_dims = dims_of(&kept_keys.iter().map(|&i| &group[i]).chain(&kept_wheres).chain(kept.iter()).collect::<Vec<_>>());
-        let (s_base, s_over) = measures::base(d, &s_dims, &side.measures, alias)?;
-        let mut s_items: Vec<SelectItem> = kept_keys.iter().map(|&i| named(group[i].clone(), &format!("__k{i}"))).collect();
-        s_items.extend(side.measures.iter().enumerate().map(|(j, m)| named(Expr::Nested(Box::new(s_over[m].clone())), &format!("__v{j}"))));
-        let selection = kept_wheres.into_iter().fold(kept.clone(), |acc, w| and(acc, Some(w)));
-        let side_select = grouped_select(s_base, alias, s_items, selection, kept_keys.len());
+        // `CURRENT d` is the group's value of d: a key of the query's groups (a column of `q`), or what its WHERE pins d to.
+        let current = |e: &Expr, of: &dyn Fn(usize) -> Expr| -> Result<(Expr, bool)> {
+            let mut reads = false;
+            let new = replaced(e, &mut |x| {
+                let Some((n, args)) = ours(x) else { return Ok(None) };
+                if n != CURRENT {
+                    return Ok(None);
+                }
+                let dim = match args.as_slice() {
+                    [Expr::Identifier(i)] => text::ident(i),
+                    _ => return Err(refused("42601", format!("CURRENT names a dimension, not {x}"))),
+                };
+                if let Some(i) = group_text.iter().position(|g| *g == format!("dimension {dim}")) {
+                    reads = true;
+                    return Ok(Some(of(i)));
+                }
+                match pinned.get(&dim) {
+                    Some(v) => Ok(Some(v.clone())),
+                    None => Err(refused("42803", format!("CURRENT {dim} needs {dim} in GROUP BY, or WHERE {dim} = …: it is the group's value of {dim}"))),
+                }
+            })?;
+            Ok((new, reads))
+        };
+        let term_expr = |t: &Term, e: Expr| match &t.set {
+            Some(dim) => Expr::BinaryOp { left: Box::new(Expr::Identifier(measures::ident_of(dim))), op: ast::BinaryOperator::Eq, right: Box::new(Expr::Nested(Box::new(e))) },
+            None => e,
+        };
         let name = format!("__pondra_at{c}");
-        let on = kept_keys.iter().map(|&i| Expr::IsNotDistinctFrom(Box::new(column("__pondra_q", &format!("__k{i}"))), Box::new(column(&name, &format!("__k{i}"))))).fold(None, |acc, e| and(acc, Some(e)));
+        // Equality contexts (no WHERE that reads the group): the measures grouped by the keys kept and each SET's dimension,
+        // joined on the keys and on `d = e` with the group's values. Any other: each group's own rows (`ranged`).
+        let q_key = |i: usize| column("__pondra_q", &format!("__k{i}"));
+        let mut consts: Vec<Expr> = vec![];
+        let mut set_keys: Vec<(String, Expr)> = vec![];
+        let mut ranged = false;
+        for t in &ctx.terms {
+            let (e, reads) = current(&t.expr, &q_key)?;
+            match (&t.set, reads) {
+                (_, false) => consts.push(term_expr(t, e)),
+                (Some(dim), true) => set_keys.push((dim.clone(), e)),
+                (None, true) => ranged = true,
+            }
+        }
+        let (side_select, on) = if !ranged {
+            let s_dims: std::collections::HashSet<String> = dims_of(&kept_keys.iter().map(|&i| &group[i]).chain(&kept_wheres).chain(kept.iter()).chain(&consts).collect::<Vec<_>>())
+                .into_iter().chain(set_keys.iter().map(|(dim, _)| dim.clone())).collect();
+            let (s_base, s_over) = measures::base(d, &s_dims, &side.measures, alias)?;
+            let mut s_items: Vec<SelectItem> = kept_keys.iter().map(|&i| named(group[i].clone(), &format!("__k{i}"))).collect();
+            s_items.extend(set_keys.iter().enumerate().map(|(n, (dim, _))| named(Expr::Identifier(measures::ident_of(dim)), &format!("__s{n}"))));
+            s_items.extend(side.measures.iter().enumerate().map(|(j, m)| named(Expr::Nested(Box::new(s_over[m].clone())), &format!("__v{j}"))));
+            let selection = kept_wheres.into_iter().chain(consts).fold(kept.clone(), |acc, w| and(acc, Some(w)));
+            let side_select = grouped_select(s_base, alias, s_items, selection, kept_keys.len() + set_keys.len());
+            let on = kept_keys.iter().map(|&i| Expr::IsNotDistinctFrom(Box::new(q_key(i)), Box::new(column(&name, &format!("__k{i}")))))
+                .chain(set_keys.iter().enumerate().map(|(n, (_, e))| Expr::BinaryOp { left: Box::new(column(&name, &format!("__s{n}"))), op: ast::BinaryOperator::Eq, right: Box::new(Expr::Nested(Box::new(e.clone()))) }))
+                .fold(None, |acc, e| and(acc, Some(e)));
+            (side_select, on)
+        } else {
+            // Each group's keys (`__pondra_k`, as `q` groups them), joined to the rows its context keeps, `CURRENT d` read from
+            // the keys: a group whose context holds no row has none, and gets NULL, as an equality context with no rows does.
+            let k_key = |i: usize| column("__pondra_k", &format!("__k{i}"));
+            let mut terms = vec![];
+            for t in &ctx.terms {
+                let (e, _) = current(&t.expr, &k_key)?;
+                terms.push(term_expr(t, e));
+            }
+            let s_dims = dims_of(&kept_keys.iter().map(|&i| &group[i]).chain(&kept_wheres).chain(kept.iter()).chain(&terms).collect::<Vec<_>>());
+            let (s_base, s_over) = measures::base(d, &s_dims, &side.measures, alias)?;
+            let (k_base, _) = measures::base(d, &q_dims, &[], alias)?;
+            let k_items = group.iter().enumerate().map(|(i, g)| named(g.clone(), &format!("__k{i}"))).collect();
+            let k = grouped_select(k_base, alias, k_items, and(s.selection.clone(), kept.clone()), group.len());
+            let joined_on = kept_keys.iter().map(|&i| Expr::IsNotDistinctFrom(Box::new(group[i].clone()), Box::new(k_key(i))))
+                .chain(kept_wheres).chain(kept.clone()).chain(terms)
+                .fold(None, |acc, e| and(acc, Some(e)))
+                .unwrap_or_else(|| Expr::value(ast::Value::Boolean(true)));
+            let mut select = measures::empty_select();
+            select.projection = (0..group.len()).map(|i| named(k_key(i), &format!("__k{i}")))
+                .chain(side.measures.iter().enumerate().map(|(j, m)| named(Expr::Nested(Box::new(s_over[m].clone())), &format!("__v{j}"))))
+                .collect();
+            let rows = TableFactor::Derived { lateral: false, subquery: Box::new(s_base), alias: Some(ast::TableAlias { explicit: true, name: measures::ident_of(alias), columns: vec![], at: None }), sample: None };
+            select.from = vec![ast::TableWithJoins {
+                relation: derived(k, "__pondra_k"),
+                joins: vec![ast::Join { relation: rows, global: false, join_operator: ast::JoinOperator::Inner(ast::JoinConstraint::On(joined_on)) }],
+            }];
+            select.group_by = ast::GroupByExpr::Expressions((1..=group.len()).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);
+            let on = (0..group.len()).map(|i| Expr::IsNotDistinctFrom(Box::new(q_key(i)), Box::new(column(&name, &format!("__k{i}"))))).fold(None, |acc, e| and(acc, Some(e)));
+            (measures::query_of(select), on)
+        };
         let join_operator = match on {
             Some(on) => ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(on)),
             None => ast::JoinOperator::CrossJoin(ast::JoinConstraint::None),
@@ -838,7 +965,11 @@ pub(crate) fn checked(d: &Definition) -> Result<()> {
             return Err(refused("0A000", format!("dimension {name} holds AT (…) or CURRENT: a dimension is one value per row")));
         }
     }
-    for (name, _) in &d.measures {
+    for (name, e) in &d.measures {
+        let outside = replaced(e, &mut |x| Ok(is_at(x).then(|| Expr::value(ast::Value::Null))))?;
+        if holds_current(&outside) {
+            return Err(refused("42601", format!("measure {name}: CURRENT d is read inside AT (SET …) or AT (WHERE …), after a measure")));
+        }
         if measure_holds_at(d, name) {
             lifted(d, name, &[])?;
         }
@@ -852,9 +983,10 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use std::sync::Arc;
 
-    /// A view over one table: two plain measures, a ratio, and a measure at a changed context.
+    /// A view over one table: two plain measures, a ratio, and two measures at a changed context.
     const SALES: &str = "SELECT day, region, sum(amount) AS MEASURE revenue, count(DISTINCT customer_id) AS MEASURE customers, \
-        revenue / customers AS MEASURE per_customer, revenue AT (ALL region) AS MEASURE day_total FROM o";
+        revenue / customers AS MEASURE per_customer, revenue AT (ALL region) AS MEASURE day_total, \
+        revenue AT (SET day = CURRENT day - INTERVAL '1 day') AS MEASURE prev_day FROM o";
 
     fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ") }
 
@@ -919,12 +1051,54 @@ mod tests {
     }
 
     /// A plain read of a view with a measure at a changed context: each measure at the dimensions' grain.
+    /// SET and WHERE with CURRENT (S3-2): a day before, a constant, running and rolling totals, a pinned CURRENT; each the
+    /// query written by hand. A context that holds no row gives NULL, a count too.
+    #[tokio::test]
+    async fn set_and_where_with_current_are_the_queries_written_by_hand() {
+        let ctx = lake().await;
+        let days = "(SELECT day, sum(amount) AS r FROM o GROUP BY day)";
+        for (query, by_hand) in [
+            // the day before, by SET with the group's day
+            ("SELECT day, MEASURE(revenue) AS r, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS prev FROM sales GROUP BY day",
+             format!("SELECT a.day, a.r, b.r FROM {days} a LEFT JOIN {days} b ON b.day = a.day - INTERVAL '1 day'")),
+            // a view's own measure at the day before, by region: south's 01-06 is 5, east's 01-07 has none
+            ("SELECT region, day, MEASURE(prev_day) AS p FROM sales GROUP BY region, day",
+             "SELECT a.region, a.day, b.r FROM (SELECT DISTINCT region, day FROM o) a LEFT JOIN (SELECT region, day, sum(amount) AS r FROM o GROUP BY region, day) b \
+              ON b.day = a.day - INTERVAL '1 day' AND b.region IS NOT DISTINCT FROM a.region".to_string()),
+            // SET to a constant keeps the rest of the group
+            ("SELECT region, MEASURE(revenue) AT (SET day = DATE '2026-01-06') AS on6 FROM sales GROUP BY region",
+             "SELECT a.region, b.r FROM (SELECT DISTINCT region FROM o) a LEFT JOIN (SELECT region, sum(amount) AS r FROM o WHERE day = DATE '2026-01-06' GROUP BY region) b \
+              ON a.region IS NOT DISTINCT FROM b.region".to_string()),
+            // CURRENT of a day the WHERE pins; SET takes the WHERE's term on day away
+            ("SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS prev FROM sales WHERE day = DATE '2026-01-06' GROUP BY region",
+             "SELECT a.region, b.r FROM (SELECT DISTINCT region FROM o WHERE day = DATE '2026-01-06') a \
+              LEFT JOIN (SELECT region, sum(amount) AS r FROM o WHERE day = DATE '2026-01-05' GROUP BY region) b ON a.region IS NOT DISTINCT FROM b.region".to_string()),
+            // a running total: every day up to the group's
+            ("SELECT day, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM sales GROUP BY day",
+             "SELECT a.day, sum(o.amount) FROM (SELECT DISTINCT day FROM o) a JOIN o ON o.day <= a.day GROUP BY a.day".to_string()),
+            // rolling two days of distinct customers, by region (a NULL region equals none: NULL)
+            ("SELECT region, day, MEASURE(customers) AT (WHERE region = CURRENT region AND day BETWEEN CURRENT day - INTERVAL '1 day' AND CURRENT day) AS c2 FROM sales GROUP BY region, day",
+             "SELECT a.region, a.day, nullif(count(DISTINCT o.customer_id), 0) FROM (SELECT DISTINCT region, day FROM o) a \
+              LEFT JOIN o ON o.region = a.region AND o.day BETWEEN a.day - INTERVAL '1 day' AND a.day GROUP BY a.region, a.day".to_string()),
+            // WHERE, then VISIBLE: the running total of the north
+            ("SELECT day, MEASURE(revenue) AT (WHERE day <= CURRENT day VISIBLE) AS running FROM sales WHERE region = 'north' GROUP BY day",
+             "SELECT a.day, sum(o.amount) FROM (SELECT DISTINCT day FROM o WHERE region = 'north') a JOIN o ON o.day <= a.day AND o.region = 'north' GROUP BY a.day".to_string()),
+            // a ratio at a context: this day's revenue over the running total, HAVING on it
+            ("SELECT day, round(MEASURE(revenue) / MEASURE(revenue) AT (WHERE day <= CURRENT day), 6) AS part FROM sales GROUP BY day HAVING MEASURE(revenue) AT (WHERE day <= CURRENT day) > 40",
+             "SELECT a.day, round(a.r / sum(o.amount), 6) FROM (SELECT day, sum(amount) AS r FROM o GROUP BY day) a JOIN o ON o.day <= a.day GROUP BY a.day, a.r HAVING sum(o.amount) > 40".to_string()),
+        ] {
+            let sql = rewritten(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert_eq!(rows(&ctx, &sql).await, rows(&ctx, &by_hand).await, "{query}\n{sql}");
+        }
+    }
+
     #[tokio::test]
     async fn the_default_form_works_a_kept_context_out() {
         let ctx = lake().await;
         let form = measures::default_form(&sales()).expect("a form").to_string();
-        let by_hand = "SELECT a.day, a.region, a.r, a.c, a.p, b.t FROM (SELECT day, region, sum(amount) AS r, count(DISTINCT customer_id) AS c, \
-            sum(amount) / count(DISTINCT customer_id) AS p FROM o GROUP BY day, region) a JOIN (SELECT day, sum(amount) AS t FROM o GROUP BY day) b ON a.day = b.day";
+        let by_hand = "SELECT a.day, a.region, a.r, a.c, a.p, b.t, d.pd FROM (SELECT day, region, sum(amount) AS r, count(DISTINCT customer_id) AS c, \
+            sum(amount) / count(DISTINCT customer_id) AS p FROM o GROUP BY day, region) a JOIN (SELECT day, sum(amount) AS t FROM o GROUP BY day) b ON a.day = b.day \
+            LEFT JOIN (SELECT day, region, sum(amount) AS pd FROM o GROUP BY day, region) d ON d.day = a.day - INTERVAL '1 day' AND d.region IS NOT DISTINCT FROM a.region";
         assert_eq!(rows(&ctx, &form).await, rows(&ctx, by_hand).await, "{form}");
     }
 
@@ -948,6 +1122,11 @@ mod tests {
         assert_eq!(code("SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 1 GROUP BY region").as_deref(), Some("0A000"), "AT in WHERE");
         assert_eq!(code("SELECT x AT (ALL) FROM t").as_deref(), Some("42601"), "no view with measures");
         assert_eq!(code("SELECT CURRENT x + 1 FROM t").as_deref(), Some("42601"), "CURRENT outside AT");
+        assert_eq!(code("SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') FROM sales GROUP BY region").as_deref(), Some("42803"), "CURRENT day not grouped");
+        assert_eq!(code("SELECT region, MEASURE(prev_day) FROM sales GROUP BY region").as_deref(), Some("42803"), "a view's CURRENT day not grouped");
+        assert_eq!(code("SELECT region, MEASURE(revenue) AT (SET city = 'x') FROM sales GROUP BY region").as_deref(), Some("42703"), "SET of no dimension");
+        let why = rewritten("SELECT region, MEASURE(revenue) AT (WHERE day <= CURRENT day) FROM sales GROUP BY region").expect_err("refused").to_string();
+        assert!(why.contains("CURRENT day needs day in GROUP BY, or WHERE day = …"), "{why}");
         // the rewrite runs for AT and CURRENT written anywhere (so they are refused by name), and not for their look-alikes
         assert!(wanted("SELECT x AT (ALL) FROM t") && wanted("SELECT x at(visible) FROM t") && wanted("SELECT CURRENT year - 1"));
         assert!(!wanted("SELECT * FROM t AT (VERSION => 3)") && !wanted("SELECT now() AT TIME ZONE 'UTC'"));
@@ -959,5 +1138,7 @@ mod tests {
         assert!(shaped("SELECT region, sum(x) AS MEASURE r, r AT (ALL) AS MEASURE t FROM t").is_ok());
         assert!(shaped("SELECT region, sum(x) AS MEASURE r, x AT (ALL) AS MEASURE t FROM t").is_err(), "AT after a column");
         assert!(shaped("SELECT region AT (ALL) AS d, sum(x) AS MEASURE r FROM t").is_err(), "AT in a dimension");
+        assert!(shaped("SELECT region, sum(x) AS MEASURE r, r AT (SET region = CURRENT region) AS MEASURE t FROM t").is_ok());
+        assert!(shaped("SELECT region, sum(x) AS MEASURE r, r + CURRENT region AS MEASURE t FROM t").is_err(), "CURRENT outside AT in a measure");
     }
 }

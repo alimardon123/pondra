@@ -102,6 +102,8 @@ use, so a share of the total or a grand total sits in the same row as the number
 | `MEASURE(m) AT (ALL)` | every row of the view, whatever the query groups by or filters |
 | `MEASURE(m) AT (ALL region)` | the query's group and `WHERE`, less what they say about `region`; list more dimensions with commas |
 | `MEASURE(m) AT (ALL VISIBLE)` | every row the query's `WHERE` keeps, whatever it groups by |
+| `MEASURE(m) AT (SET day = CURRENT day - INTERVAL '1 day')` | the query's group and `WHERE`, with `day` set to the day before the group's |
+| `MEASURE(m) AT (WHERE day <= CURRENT day)` | the rows the condition keeps, and only those: here every day up to the group's, a running total |
 
 Each region's share of all revenue:
 
@@ -150,8 +152,24 @@ that away for the total it divides by:
 [{"day":"2026-01-05","share":1.0},{"day":"2026-01-06","share":0.42857142857142855}]
 ```
 
+`SET` moves the context along a dimension, and `WHERE` gives it a condition of its own. `CURRENT day` is the
+group's day. Revenue by day, beside the day before and the running total:
+
+<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS day_before, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM sales GROUP BY day ORDER BY day`} />
+
+```text
+[{"day":"2026-01-05","revenue":30.0,"day_before":null,"running":30.0},{"day":"2026-01-06","revenue":70.0,"day_before":30.0,"running":100.0}]
+```
+
+A context with no rows gives `NULL`, as the first day's `day_before` does. `WHERE` replaces the query's own
+`WHERE` and group; put `VISIBLE` after it to keep the query's `WHERE` too. `CURRENT d` needs a value of `d` for
+the group: `d` in `GROUP BY`, or a `WHERE d = …` that pins it. Without one it is refused by name rather than
+read as `NULL`. A view keeps `SET` and `WHERE` as it keeps `ALL`:
+`revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago`.
+
 `SHOW CREATE VIEW` writes `AT (…)` back as you wrote it. Each changed context is one more read of the
-view's rows, joined to the query's groups on their keys. So a measure such as `count(DISTINCT …)` stays
+view's rows, joined to the query's groups on their keys. A `WHERE` that reads `CURRENT` joins each group to the
+rows it keeps, so its cost grows with the groups times their rows. So a measure such as `count(DISTINCT …)` stays
 exact at any context, and a query with no `AT` costs what it did before.
 
 ## Ask for measures by name
@@ -408,6 +426,7 @@ what to write instead:
 | `SELECT status, region AT (ALL) FROM sales GROUP BY status, region` | `AT (…) follows a measure of sales, not region` | `AT` after `MEASURE(…)`: a plain column has one value per row already |
 | `SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 50 GROUP BY region` | `AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE` | `HAVING MEASURE(revenue) AT (ALL) > 50` |
 | `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
+| `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
 
 <Aside type="caution">
 A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,
