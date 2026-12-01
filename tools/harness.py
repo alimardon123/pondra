@@ -3337,13 +3337,16 @@ def sessions():
 
 def finals_on_three():
     """`finals`' cluster part: rows appended to three nodes, exactly once, while the leader is
-    killed twice; each group kept once, equal to the ad hoc query, on every node."""
+    killed twice; each group kept once, equal to the ad hoc query, on every node; each session
+    once, every row in one; and the members ran some of the views' runs (`views::placed`)."""
     import datetime
     lake, at = new_lake(), A.port + 1
     nodes = [Node(lake, at + i, tier_secs=1).start() for i in range(3)]
     q = lambda s, i=0: sql(at + i, s)
     q("CREATE TABLE clicks (visitor VARCHAR, ts TIMESTAMP, amount BIGINT)")
     q("CREATE MATERIALIZED VIEW per_minute WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, visitor, count(*) AS n, sum(amount) AS total FROM clicks GROUP BY 1, 2 EMIT FINAL")
+    # (each visitor's rows of one append are 4 s apart at most, and 6 s or more from its next append's: a session each)
+    q("CREATE MATERIALIZED VIEW visits WITH (lateness = '2 seconds') AS SELECT visitor, count(*) AS n FROM clicks GROUP BY visitor, SESSION(ts, INTERVAL '5 seconds') EMIT FINAL")
     base, seqs, killed = 1_790_000_000 // 60 * 60, {}, 0
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -3371,9 +3374,16 @@ def finals_on_three():
     want = q(f"SELECT date_bin(INTERVAL '1 minute', ts) AS minute, visitor, count(*) AS n, sum(amount) AS total FROM clicks WHERE ts < '{iso(base + 1200)}' GROUP BY 1, 2 ORDER BY 1, 2")
     got = [until(lambda i=i: q("SELECT minute, visitor, n, total FROM per_minute ORDER BY 1, 2", i), want, 60) for i in range(3)]
     groups = q("SELECT count(*) AS g, count(DISTINCT (minute, visitor)) AS d FROM per_minute")[0]
+    every = {"s": 480, "d": 480, "n": 600}  # (120 appends, a session for each of 4 visitors in each; 600 rows)
+    seen = lambda i: q(f"SELECT count(*) AS s, count(DISTINCT (visitor, session_start)) AS d, sum(n) AS n FROM visits WHERE session_start < '{iso(base + 1200)}'", i)[0]
+    sessions = [until(lambda i=i: seen(i), every, 60) for i in range(3)]
+    taken = sum(metrics_of(at + i).get('pondra_view_runs_away_total{side="taken"}', 0) for i in range(3))
     for n in nodes:
         n.kill()
-    return killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got)
+    ok = killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got) and all(s == every for s in sessions) and taken > 0
+    if not ok:
+        print(json.dumps({"finals_on_three": {"killed": killed, "want": len(want), "groups": groups, "same": [g == want for g in got], "sessions": sessions, "taken": taken}}))
+    return ok
 
 
 def finals():
@@ -3482,7 +3492,7 @@ def finals():
         "dropped and made again from SHOW CREATE, or OR REPLACE: from the rows there, each group that is over": again == every and len(every) == 5
             and replaced == upto and len(upto) == 4,
         "listed as materialized views, under their own names": all(listed.get(k) == "materialized view" for k in made) and not any("$" in k for k in listed),
-        "three nodes, rows appended to each, the leader killed twice: each group once, == ad hoc, on every node": finals_on_three(),
+        "three nodes, rows appended to each, the leader killed twice: each group and each session once, == ad hoc, on every node; members ran views' runs": finals_on_three(),
     }
     ok = all(checks.values())
     print(json.dumps({"finals": checks, "ok": ok}, indent=1))

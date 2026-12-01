@@ -645,10 +645,14 @@ struct FilterParams {
     step: usize,
 }
 
-/// A share of the leader's data work (tiering, merging, compaction): the files written.
-async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(job): Json<crate::tier::Job>) -> Result<Json<Vec<DataFile>>, E> {
+/// A share of the leader's data work: a tiering job's (tiering, merging, compaction) files written, or a view's run
+/// (`views::taken`) and what it appended.
+async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(job): Json<crate::tier::Job>) -> Result<Json<crate::tier::Done>, E> {
     let who = signed_of(who);
-    Ok(Json(crate::tier::run_job(&app.lake, job, &who.scope).await?))
+    Ok(Json(match job.into_view() {
+        Ok(run) => crate::tier::Done::Ran(crate::views::taken(&app, run).await?), // (a view's run the leader hands here)
+        Err(job) => crate::tier::Done::Files(crate::tier::run_job(&app.lake, job, &who.scope).await?),
+    }))
 }
 
 /// The commit stream (see `Frame`): who leads, then the recent frames, then every new one. A follower's are the leader's

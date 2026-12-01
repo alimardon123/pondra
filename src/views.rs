@@ -1091,6 +1091,7 @@ pub struct Kept {
     since: std::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>, // (by `table|time|part`)
     inline: std::sync::Mutex<Option<std::sync::Arc<Inline>>>,
     bounded: std::sync::Mutex<Vec<String>>, // (the fills its sequencer set `upto` for)
+    next: std::sync::atomic::AtomicUsize, // (the member the next run handed out goes to first: `placed`)
 }
 
 impl crate::lake_state::LakeState for Kept {
@@ -1201,10 +1202,14 @@ fn forget_runs(lake: &Lake, views: &[(String, View)]) {
 /// A slot for one of `lake`'s background view runs: waits until one is free. As many go at once as `PONDRA_VIEW_RUNS` says
 /// (half its node's cores, at least 2), rerun's included. Taken inside a run's own task (a Semaphore is first come first
 /// served: every view gets its turn).
-pub(crate) async fn slot(lake: &Lake) -> tokio::sync::OwnedSemaphorePermit {
+pub(crate) async fn slot(lake: &Lake) -> tokio::sync::OwnedSemaphorePermit { slots(lake).acquire_owned().await.expect("never closed") }
+
+/// A slot for a run the leader hands this node (`taken`), if one is free now: none, and the leader asks another node.
+fn free_slot(lake: &Lake) -> Option<tokio::sync::OwnedSemaphorePermit> { slots(lake).try_acquire_owned().ok() }
+
+fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
     let made = || std::sync::Arc::new(tokio::sync::Semaphore::new(crate::env::value::<usize>("PONDRA_VIEW_RUNS").max(1)));
-    let slots = lake.state::<Kept>().map(|k| k.slots.get_or_init(made).clone()).unwrap_or_else(|_| made());
-    slots.acquire_owned().await.expect("never closed")
+    lake.state::<Kept>().map(|k| k.slots.get_or_init(made).clone()).unwrap_or_else(|_| made())
 }
 
 /// A background view run, stopped as a statement is once it has run `PONDRA_VIEW_RUN_SECS` (3600; 0: none): its future
@@ -1234,6 +1239,7 @@ where
     let Some(turn) = turn(lake, name, of, what) else { return };
     let (held, name) = (lake.clone(), name.to_string());
     aside(lake, turn, async move {
+        let _slot = slot(&held).await;
         match held.cat.get::<View>(&view_key(&name)).await {
             Ok(Some(v)) => bounded(run(held.clone(), name.clone(), v)).await,
             Ok(None) => Ok(()),
@@ -1242,20 +1248,20 @@ where
     });
 }
 
-/// A view's run (its `turn`) in a task of its own on the queries' runtime, once a slot is free; how it went noted as it ends.
+/// A view's run (its `turn`) in a task of its own on the queries' runtime; how it went noted as it ends.
 fn aside(lake: &Arc<Lake>, turn: Turn, run: impl std::future::Future<Output = Result<()>> + Send + 'static) {
-    let held = lake.clone();
     // (a view's run is the node's own work, as its refresh is, whoever reads it after: `auth::as_node`)
     lake.node.tasks.aside(crate::spawns::Node, async move {
-        let _slot = slot(&held).await;
         turn.ended(&run.await);
     });
 }
 
 /// Leader: start the runs of the views that emit windows, sessions, once or matches, each whose turn it is: in a task of
 /// its own, once a slot is free, bounded, and backed off after failures (a run that keeps failing shows its error in
-/// `pondra.flows`). A matches view's run writes through `seq`, under `lock`.
-pub async fn emit_all(lake: &Arc<Lake>, log: &Arc<crate::log::Log>, seq: &Arc<crate::log::Sequencer>, lock: &Arc<tokio::sync::Mutex<()>>) -> Result<()> {
+/// `pondra.flows`). A matches view's run writes through `seq`, under `lock`, here; a window's or a session's goes to
+/// another node with a free slot where there is one (`hand_out_away`).
+pub async fn emit_all(app: &crate::app::App) -> Result<()> {
+    let (lake, Some(log), Some(seq)) = (&app.lake, &app.log, &app.seq) else { return Ok(()) };
     if crate::backup::frozen(lake) {
         return Ok(()); // (a backup emits nothing: ADR-070)
     }
@@ -1263,21 +1269,134 @@ pub async fn emit_all(lake: &Arc<Lake>, log: &Arc<crate::log::Log>, seq: &Arc<cr
     forget_runs(lake, &views);
     crate::matches::forget(lake, &views);
     for (key, v) in views {
-        if v.matches.is_none() && v.emit.is_none() && v.sessions.is_none() && v.once.is_none() {
+        if v.matches.is_none() && v.once.is_none() {
+            if v.emit.is_some() || v.sessions.is_some() {
+                hand_out_away(app, &key[2..], identity(&v));
+            }
             continue;
         }
-        let (log, seq, lock) = (log.clone(), seq.clone(), lock.clone());
+        let (log, seq, lock) = (log.clone(), seq.clone(), app.lock.clone());
         hand_out(lake, &key[2..], identity(&v), "emission of", move |lake, name, v| async move {
-            match (&v.matches, &v.emit, &v.sessions, &v.once) {
-                (Some(m), _, _, _) => crate::matches::run(&lake, &log, &seq, &lock, &name, &v, m).await,
-                (_, Some(e), _, _) => emit(&lake, &log, &name, &v, e).await,
-                (_, _, Some(s), _) => sessions(&lake, &log, &name, &v, s).await,
-                (_, _, _, Some(o)) => crate::once::emit(&lake, &log, &name, &v, o).await,
+            match (&v.matches, &v.once) {
+                (Some(m), _) => crate::matches::run(&lake, &log, &seq, &lock, &name, &v, m).await,
+                (_, Some(o)) => crate::once::emit(&lake, &log, &name, &v, o).await,
                 _ => Ok(()),
             }
         });
     }
     Ok(())
+}
+
+/// A view's run, worked out where its turn is (the leader: `due`) and run there or on another node (`placed`), so a
+/// cluster's nodes share its views' work. `of`: the view's `identity`; `at`: the leader's commit it was worked out at,
+/// which the node that runs it reads as far as first.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Away {
+    pub view: String,
+    of: String,
+    at: u64,
+    run: Run,
+}
+
+/// What a run away does.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+enum Run {
+    /// A window view's or a session view's: what ended by the watermark `upto` (µs), its view having emitted up to `done`,
+    /// so it emits the same rows wherever it runs, once (its producer's seq: `emit`).
+    Emit { upto: i64, done: u64 },
+}
+
+/// What a run did (`Away`): the rows it appended, and a session view's bound for its next read (`open_key`), which only
+/// the leader writes.
+#[derive(Serialize, Deserialize, Default, Debug)]
+pub struct Ran {
+    pub rows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<i64>,
+}
+
+/// Start `name`'s run if it is its turn, as `hand_out` does: what it emits worked out here (`due`), then run where a slot
+/// is free (`placed`), and a session view's bound written here after.
+fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
+    let Some(turn) = turn(&app.lake, name, of, "emission of") else { return };
+    let (held, name) = (app.clone(), name.to_string());
+    aside(&app.lake, turn, async move {
+        let app = held;
+        bounded(async {
+            let lake = &app.lake;
+            let Some(v) = lake.cat.get::<View>(&view_key(&name)).await? else { return Ok(()) }; // (dropped meanwhile: nothing)
+            let Some((upto, done)) = due(lake, &name, &v).await? else { return Ok(()) };
+            // (as of a commit after the one its watermark read: the rows of every window it ends are there)
+            let away = Away { view: name.clone(), of: identity(&v).to_string(), at: lake.cat.committed(), run: Run::Emit { upto, done } };
+            if let Some(reach) = placed(&app, &away).await?.open {
+                lake.cat.commit(vec![(open_key(&name), json(&reach))], &[]).await?; // (a lower bound: stale is safe, only slower)
+            }
+            anyhow::Ok(())
+        })
+        .await
+    });
+}
+
+/// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else here
+/// once a slot of its own is free (the leader also takes every write and commit, so its members go first). A member
+/// that is busy or behind (53300: 429), stopping or catching up (503), or not reached, is passed by; any other failure is
+/// the run's, tried again at its next turn.
+async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
+    let lake = &app.lake;
+    let me = app.members.me().to_string();
+    let others: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
+    let first = lake.state::<Kept>()?.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for i in 0..others.len() {
+        if let Some(ran) = crate::tier::hand(lake, &others[(first + i) % others.len()], a.clone()).await? {
+            crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
+            return Ok(ran);
+        }
+    }
+    let _slot = slot(lake).await;
+    run_here(lake, app.log.as_ref().context("read-only node")?, a).await
+}
+
+/// `POST /cluster/job`'s view run (`tier::hand`): the leader's `a`, run here when one of this node's view slots is
+/// free now and its reads hold the leader's commit `a.at` within a few seconds. Else refused 53300, and the leader asks
+/// another node or runs it itself (`placed`).
+pub async fn taken(app: &crate::app::App, a: Away) -> Result<Ran> {
+    let busy = |why: &str| coded("53300", format!("{why}: the leader runs {}'s turn elsewhere", a.view));
+    let (Some(log), Some(_slot)) = (&app.log, free_slot(&app.lake)) else { return Err(busy("no view slot free here")) };
+    if !crate::write::holds(&app.lake, a.at, std::time::Duration::from_secs(5)).await {
+        return Err(busy("this node is behind the leader"));
+    }
+    crate::metrics::add(&app.lake.node.metrics.view_runs_taken, 1);
+    crate::auth::as_node(run_here(&app.lake, log, &a)).await // (the node's own work, as on the leader: `aside`)
+}
+
+/// `a`'s run here: its view read again (dropped or made again since: nothing), its rows appended through `log`.
+async fn run_here(lake: &Lake, log: &crate::log::Log, a: &Away) -> Result<Ran> {
+    let Some(v) = lake.cat.get::<View>(&view_key(&a.view)).await?.filter(|v| identity(v) == a.of) else { return Ok(Ran::default()) };
+    match (&a.run, &v.emit, &v.sessions) {
+        (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, e, upto, done).await?, open: None }),
+        (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done).await.map(|(rows, reach)| Ran { rows, open: Some(reach) }),
+        _ => Ok(Ran::default()),
+    }
+}
+
+/// What `view`'s next run emits, worked out where its turn is (`hand_out_away`): its watermark (a window view's with the
+/// window's size and lateness as its lateness: a window starting at or before it has ended), and how far it has emitted
+/// (`emit:{view}`'s seq). None when nothing new has ended since.
+async fn due(lake: &Lake, view: &str, v: &View) -> Result<Option<(i64, u64)>> {
+    let upto = match (&v.emit, &v.sessions) {
+        (Some(e), _) => {
+            let time = match &e.time {
+                Some(t) => t.clone(),
+                None => event_time(crate::engine::sql(&session_for(lake, &v.sql, "", None, &crate::auth::Principal::node().scope).await?, &crate::sys::planned(&v.sql)?).await?.logical_plan(), &e.window).context("a window view whose window has no event-time column")?,
+            };
+            watermark(lake, &v.source, &time, e.size_secs + e.lateness_secs, None).await?
+        }
+        (_, Some(s)) => watermark(lake, &v.source, &s.time, s.lateness_secs, s.idle_secs).await?, // (rows at or before it are late)
+        _ => None,
+    };
+    let Some(upto) = upto else { return Ok(None) };
+    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{view}"))).await?.unwrap_or(0);
+    Ok((upto > done as i64).then_some((upto, done)))
 }
 
 /// The part of a table a row's progress is counted in, for the watermark: each part's newest time is kept apart, and the
@@ -1373,20 +1492,11 @@ fn micros(b: &RecordBatch, column: &str) -> Result<datafusion::arrow::array::Tim
 
 fn quoted(c: &str) -> String { format!("\"{}\"", c.replace('"', "\"\"")) }
 
-/// The windows of `view` now past the watermark, appended to `{view}_final` with the watermark
-/// as the producer's seq (`prev`: the last one), so each window is emitted exactly once.
-async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, e: &Emit) -> Result<()> {
-    let time = match &e.time {
-        Some(t) => t.clone(),
-        None => event_time(crate::engine::sql(&session_for(lake, &v.sql, "", None, &crate::auth::Principal::node().scope).await?, &crate::sys::planned(&v.sql)?).await?.logical_plan(), &e.window).context("a window view whose window has no event-time column")?,
-    };
-    // (a window starting at or before `upto` has ended: the watermark, with the window's size and lateness as its lateness)
-    let Some(upto) = watermark(lake, &v.source, &time, e.size_secs + e.lateness_secs, None).await? else { return Ok(()) };
+/// The windows of `view` that ended in (`done`, `upto`] (µs: `due`), appended to `{view}_final` with `upto` as the
+/// producer's seq (`prev`: `done`), so each window is emitted exactly once, whichever node runs it (`Away`). The rows
+/// appended.
+async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, e: &Emit, upto: i64, done: u64) -> Result<usize> {
     let (producer, final_table) = (format!("emit:{view}"), format!("{view}_final"));
-    let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
-    if upto <= done as i64 {
-        return Ok(());
-    }
     let w = quoted(&e.window);
     let sql = match e.slide_secs {
         None => format!("SELECT * FROM {} WHERE {w} > to_timestamp_micros({done}) AND {w} <= to_timestamp_micros({upto}) ORDER BY {w}", quoted(view)),
@@ -1407,7 +1517,9 @@ async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, e: &Emit
         }
     };
     let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
-    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done) }, rows).await
+    let n = rows.iter().map(RecordBatch::num_rows).sum();
+    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done) }, rows).await?;
+    Ok(n)
 }
 
 /// `rows` into `table` (as its columns), with `src`: output and progress commit together. (A
@@ -1420,18 +1532,14 @@ pub(crate) async fn append(lake: &Lake, log: &crate::log::Log, table: &str, src:
     Ok(())
 }
 
-/// The sessions of `view` the watermark has passed: each key's rows cut where a gap of
+/// The sessions of `view` the watermark `wm` (µs: `due`) has passed: each key's rows cut where a gap of
 /// `gap_secs` falls, over the rows that may still be in a session not yet emitted (from the
 /// earliest start of those still open), leaving out rows inside a session already emitted. The
 /// closed ones run through the view's SQL and are appended to its table, with the watermark as
-/// the producer's seq, as windows are.
-async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &Sessions) -> Result<()> {
-    let Some(wm) = watermark(lake, &v.source, &s.time, s.lateness_secs, s.idle_secs).await? else { return Ok(()) }; // (rows at or before it are late)
+/// the producer's seq (`prev`: `done`), as windows are. The rows appended, and where its next
+/// run reads from (`open_key`).
+async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &Sessions, wm: i64, done: u64) -> Result<(usize, i64)> {
     let producer = format!("emit:{view}");
-    let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
-    if wm <= done as i64 {
-        return Ok(());
-    }
     let from: Option<i64> = lake.cat.get(&open_key(view)).await?;
     let (t, by, at) = (quoted(&s.time), s.keys.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", "), |us: i64| format!("to_timestamp_micros({us})"));
     let on = s.keys.iter().map(|k| format!("e.{0} IS NOT DISTINCT FROM l.{0}", quoted(k))).collect::<Vec<_>>().join(" AND ");
@@ -1456,13 +1564,14 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
     let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.context("a session view without its source")?.logical();
     let with = sessionized(&v.sql)?;
     let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, extended(&src, &s.time)?, closed, &with, &crate::auth::Principal::node().scope).await?, &with).await?.collect().await?;
+    let n = out.iter().map(RecordBatch::num_rows).sum();
     append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done) }, out).await?;
     // Read from a gap before the earliest open session: a row that comes later, behind the
     // watermark, still belongs to a session that ends after it (its own, or an open one it reaches
     // back to), as Flink's rule has it. From the open session's start, a new key's such row was
-    // never read, or read only when it beat the round that moved the bound.
-    let reach = open - s.gap_secs as i64 * 1_000_000;
-    lake.cat.commit(vec![(open_key(view), json(&reach))], &[]).await // (a lower bound: stale is safe, only slower)
+    // never read, or read only when it beat the round that moved the bound. The leader writes it
+    // (`hand_out_away`): a member's catalog takes no writes.
+    Ok((n, open - s.gap_secs as i64 * 1_000_000))
 }
 
 /// Can what follows `table` take its rows' changes (UPDATE, DELETE, MERGE)? A view over the table

@@ -442,6 +442,7 @@
   "pondra_table_rows",
   "pondra_tables",
   "pondra_untiered_rows",
+  "pondra_view_runs_away_total",
   "pondra_visible_segment",
   "pondra_wire_bytes_total"
  ],
