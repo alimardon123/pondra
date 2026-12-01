@@ -179,6 +179,9 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         // (Spark's `/` is always fractional, and two DECIMALs have Spark's places: `spark_divide`, `divide.rs`)
         Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({left}, {right})", crate::divide::SPARK_NAME))?),
         Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({left}) IS NOT DISTINCT FROM ({right})"))?),
+        // (Spark's `^` is a bitwise XOR, Pondra's a power as in Postgres and DuckDB: the XOR as | and &, exactly, the two
+        // never overflowing apart)
+        Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => Some(expr(&format!("((({left}) | ({right})) - (({left}) & ({right})))"))?),
         Expr::RLike { negated, expr: x, pattern, .. } => Some(expr(&format!("{}regexp_like({x}, {pattern})", if *negated { "NOT " } else { "" }))?),
         Expr::Substring { expr: x, substring_from, substring_for, .. } => match spark("substring") {
             Some(f) => {
@@ -388,6 +391,7 @@ mod tests {
     fn spark_becomes_pondra() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
+        assert_eq!(q("SELECT 5 ^ 3 AS x"), "SELECT (((5) | (3)) - ((5) & (3))) AS x"); // (Spark's XOR, not Pondra's power, D1)
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)

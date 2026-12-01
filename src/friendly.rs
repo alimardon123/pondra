@@ -63,9 +63,9 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     ];
     forms.extend(tables);
     vec![
-        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top"], marks: vec![&["@@"]], run: Run::Text(text) },
+        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top", "positional", "materialized", "filter"], marks: vec![&["@@"], &["^"]], run: Run::Text(text) },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
-        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"]], run: Run::Wants(wants_forms) },
+        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"]], run: Run::Wants(wants_forms) },
         Pass {
             name: "friendly.marked",
             order: 20,
@@ -108,6 +108,17 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             run: Run::Parse(Parse { claims: "unpivot", reads: &["UNPIVOT t ON a, b INTO NAME k VALUE v ORDER BY 1", "UNPIVOT t ON a, b"], hook: Hook::Statement(unpivot_statement) }),
         },
         Pass {
+            name: "friendly.power",
+            order: 45,
+            words: vec![],
+            marks: vec![&["**"]],
+            run: Run::Parse(Parse {
+                claims: "**",
+                reads: &["SELECT 2 ** 10", "SELECT 2 * x ** 2 + 1 FROM t", "SELECT -2 ** 2", "SELECT 2 ** 3 ** 2"],
+                hook: Hook::Infix { next: power_next, read: power_read, settle: powers },
+            }),
+        },
+        Pass {
             name: "friendly.lambda",
             order: 20,
             words: vec!["lambda"],
@@ -126,7 +137,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -186,14 +197,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b").expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\^|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b").expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [positional_join, asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
+    let passes = [positional_join, carets, materialized, filter_where, asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -282,6 +293,76 @@ fn lambda_words(p: &mut Parser) -> Option<Result<Expr, datafusion::sql::sqlparse
 /// `array_transform(array_filter(list, x -> (cond)), x -> (expr))` (`array_transform((list), x -> (expr))` without IF):
 /// the tree GenericDialect reads that text to, so the tree passes and the engine take it as they took the text.
 /// None when the bracket is not one (`comprehends`): the dialect reads it as an array.
+/// `**` (two `*` with nothing between, and `^` as `carets` writes it): a power, binding tighter than `*` and `/` and
+/// looser than a cast or a subscript, as Postgres's `^` does, from the left (`2 ** 3 ** 2` is 64).
+fn power_next(p: &Parser) -> Option<u8> {
+    let [a, b] = p.peek_tokens_ref::<2>();
+    (matches!(a.token, Token::Mul) && matches!(b.token, Token::Mul) && a.span.end == b.span.start).then_some(POWER)
+}
+
+/// sqlparser's precedence of a power: above `*`, `/` and `%` (40), below `::` and `[` (50).
+const POWER: u8 = 45;
+
+fn power_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    power_next(p)?;
+    p.next_token();
+    p.next_token();
+    Some(p.parse_subexpr(POWER).map(|right| Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(POWER_MARK)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(left.clone())), FunctionArg::Unnamed(FunctionArgExpr::Expr(right))],
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })))
+}
+
+/// The name `power_read` gives a power until `powers` settles it: a sign before one is its base's (`-2 ** 2` is 4, as in
+/// Postgres and DuckDB; the parser read it as `-(2 ** 2)`), then it is `power`.
+const POWER_MARK: &str = "pondra_power";
+
+fn powers(s: &mut Statement) {
+    let _ = crate::walk::visit_expressions_mut(s, |e| {
+        if let Expr::UnaryOp { op: op @ (UnaryOperator::Minus | UnaryOperator::Plus), expr: inner } = e {
+            if matches!(&**inner, Expr::Function(f) if function_name(f) == POWER_MARK) {
+                let (op, mut chain) = (*op, std::mem::replace(&mut **inner, Expr::value(Value::Null)));
+                signed_base(&mut chain, op);
+                *e = chain;
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let _ = crate::walk::visit_expressions_mut(s, |e| {
+        if let Expr::Function(f) = e {
+            if function_name(f) == POWER_MARK {
+                f.name = ObjectName::from(vec![Ident::new("power")]);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// A sign put on a chain of powers' first base: `-(2 ** 2 ** 3)` as the parser read `-2 ** 2 ** 3` is `((-2) ** 2) ** 3`.
+fn signed_base(e: &mut Expr, op: UnaryOperator) {
+    if let Expr::Function(f) = e {
+        if function_name(f) == POWER_MARK {
+            if let FunctionArguments::List(l) = &mut f.args {
+                if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) = l.args.first_mut() {
+                    return signed_base(first, op);
+                }
+            }
+        }
+    }
+    let base = std::mem::replace(e, Expr::value(Value::Null));
+    *e = Expr::UnaryOp { op, expr: Box::new(base) };
+}
+
 fn comprehension(p: &mut Parser) -> Option<Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
     use datafusion::sql::sqlparser::parser::ParserError;
     if p.peek_token_ref().token != Token::LBracket || !comprehends(p) {
@@ -565,6 +646,62 @@ fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         true => Err(crate::codes::coded("0A000", "POSITIONAL JOIN is DuckDB's: a table's rows have no order of their own in Pondra, so number each side's rows by what orders them and join on the number: SELECT * FROM (SELECT *, row_number() OVER (ORDER BY …) AS n FROM a) FULL JOIN (SELECT *, row_number() OVER (ORDER BY …) AS n FROM b) USING (n)")),
         false => Ok(Vec::new()),
     }
+}
+
+/// Postgres's and DuckDB's `^`, a power, written `**` (DuckDB's other spelling of it), which the fallback dialect reads
+/// with Postgres's precedence (`power_next`): GenericDialect reads `^` as a bitwise XOR, below `*` and `+`, so `2 ^ 10`
+/// answered 8 (scales1201/D1). A MATCH_RECOGNIZE's `PATTERN (^ …)`, where `^` is the partition's start, is left as it is.
+fn carets(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let (mut edits, mut depth, mut pattern) = (Vec::new(), 0usize, None);
+    for i in 0..t.toks.len() {
+        match &t.toks[i] {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if pattern == Some(depth) {
+                    pattern = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Token::Word(_) if pattern.is_none() && t.word(i, Keyword::PATTERN) && matches!(t.toks.get(t.next(i)), Some(Token::LParen)) => pattern = Some(depth + 1),
+            Token::Caret if pattern.is_none() => edits.push((t.start[i], t.end(i), "**".to_string())),
+            _ => {}
+        }
+    }
+    Ok(edits)
+}
+
+/// A CTE written `AS MATERIALIZED (…)` or `AS NOT MATERIALIZED (…)` (Postgres's and DuckDB's), its query as any CTE's:
+/// the words say how to plan it, and the planner decides that here.
+fn materialized(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let plain = |i: usize, w: &str| matches!(&t.toks.get(i), Some(Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let mut edits = Vec::new();
+    for i in (0..t.toks.len()).filter(|&i| t.word(i, Keyword::AS)) {
+        let mut j = t.next(i);
+        if plain(j, "not") {
+            j = t.next(j);
+        }
+        if plain(j, "materialized") && matches!(t.toks.get(t.next(j)), Some(Token::LParen)) {
+            edits.push((t.end(i), t.start[t.next(j)], " ".to_string()));
+        }
+    }
+    Ok(edits)
+}
+
+/// DuckDB's `agg(…) FILTER (cond)`, the WHERE left out: `FILTER (WHERE cond)`.
+fn filter_where(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
+    for i in 0..t.toks.len() {
+        let Token::Word(w) = &t.toks[i] else { continue };
+        if w.quote_style.is_some() || !w.value.eq_ignore_ascii_case("filter") {
+            continue;
+        }
+        let before = (0..i).rev().find(|&j| !matches!(t.toks[j], Token::Whitespace(_)));
+        let open = t.next(i);
+        if before.is_some_and(|j| matches!(t.toks[j], Token::RParen)) && matches!(t.toks.get(open), Some(Token::LParen)) && !t.word(t.next(open), Keyword::WHERE) {
+            edits.push((t.end(open), t.end(open), "WHERE ".to_string()));
+        }
+    }
+    Ok(edits)
 }
 
 /// DuckDB's `FROM … USING SAMPLE 10%` (or `10 ROWS`) as a marker in the WHERE that `sample`
@@ -1742,6 +1879,12 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::Like { pattern, escape_char, .. } | Expr::ILike { pattern, escape_char, .. } = e {
         return like_escape(pattern, escape_char);
     }
+    // (DuckDB's `a // b`: a whole number of two whole numbers, toward zero, and a plain division of any other two, which is
+    // Postgres's `/`: -7 // 2 is -3, 7.5 // 2 is 3.75, as DuckDB answers)
+    if let Expr::BinaryOp { op: op @ BinaryOperator::DuckIntegerDivide, .. } = e {
+        *op = BinaryOperator::Divide;
+        return Ok(());
+    }
     if let Some(text) = typed_literal(e)? {
         *e = grouped(expr(&text)?); // (a literal in Postgres's spelling, as the expression DataFusion reads)
         return Ok(());
@@ -2695,6 +2838,28 @@ mod tests {
         assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('^(?:', '[pq]', ')$'))");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         assert!(wanted("SELECT max(x, 2) FROM t") && wanted("SELECT first(x) FROM t") && !wanted("SELECT max(x), min(y) FROM t") && !wanted("SELECT x FROM t ORDER BY x NULLS FIRST"));
+    }
+
+    #[test]
+    fn a_caret_and_two_stars_are_a_power_and_two_slashes_a_division() {
+        // (scales1201/D1: `^` was a bitwise XOR, so `2 ^ 10` answered 8; Postgres and DuckDB answer 1024)
+        assert_eq!(text("SELECT 2 ^ 10, x^2 FROM t WHERE s ~ '^a'").unwrap(), "SELECT 2 ** 10, x**2 FROM t WHERE s ~ '^a'");
+        let pattern = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (^ a b+) DEFINE b AS x > 2 ^ 1)";
+        assert_eq!(text(pattern).unwrap(), "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (^ a b+) DEFINE b AS x > 2 ** 1)");
+        assert_eq!(text("SELECT 'a' ^@ 'b'").unwrap(), "SELECT 'a' ^@ 'b'");
+        let read = |sql| crate::parsed::read(sql).unwrap();
+        assert_eq!(read("SELECT 2 ** 10"), read("SELECT power(2, 10)"));
+        assert_eq!(read("SELECT 2 * x ** 2 + 1 FROM t"), read("SELECT 2 * power(x, 2) + 1 FROM t"));
+        assert_eq!(read("SELECT 2 ** 3 ** 2"), read("SELECT power(power(2, 3), 2)"));
+        assert_eq!(read("SELECT -2 ** 2, -(2 ** 2), - x ** 2 ** 3 FROM t"), read("SELECT power(-2, 2), -(power(2, 2)), power(power(- x, 2), 3) FROM t"));
+        assert_eq!(read("SELECT x::INT ** 2 FROM t"), read("SELECT power(x::INT, 2) FROM t"));
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| e.to_string())
+        };
+        assert_eq!(call("7 // 2").unwrap(), "7 / 2");
+        assert_eq!(text("WITH m AS MATERIALIZED (SELECT 1), n AS NOT MATERIALIZED (SELECT 2) SELECT 1").unwrap(), "WITH m AS (SELECT 1), n AS (SELECT 2) SELECT 1");
+        assert_eq!(text("SELECT count(*) FILTER (k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t").unwrap(), "SELECT count(*) FILTER (WHERE k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t");
     }
 
     #[test]
