@@ -42,6 +42,8 @@ pub enum Holds {
     Levels,
     /// One of the object's own columns: `time = 'day'`. It must be the table's or the view's (42703), and goes with it.
     Column,
+    /// One of these words: `over_time = 'last'` (22023 for another).
+    OneOf(&'static [&'static str]),
 }
 
 /// What a key may be said of. A materialized view is a table here.
@@ -110,7 +112,7 @@ pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
     keys.sort_by_key(|k| k.name);
     let on = |k: &Key| and_listed(&k.on.iter().map(|p| format!("{}s", p.word())).collect::<Vec<_>>());
-    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text", Holds::Texts => "a list of text", Holds::Levels => "columns, coarsest first: 'a > b; c > d'", Holds::Column => "a column" }, "about": k.about, "on": on(k), "later": k.later})).collect()
+    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text".to_string(), Holds::Texts => "a list of text".to_string(), Holds::Levels => "columns, coarsest first: 'a > b; c > d'".to_string(), Holds::Column => "a column".to_string(), Holds::OneOf(words) => one_of(words) }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
 
 /// Where the statement names its object: the kind as written, which the object must be.
@@ -449,10 +451,11 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
         _ => None,
     };
     let refused = || crate::codes::coded("22023", format!("{} takes {}, not {value}", k.name, match k.holds {
-        Holds::Text => "a quoted string",
-        Holds::Texts => "a list of quoted strings (['a', 'b'])",
-        Holds::Levels => "columns in a quoted string, coarsest first ('category > product; region > country')",
-        Holds::Column => "a column's name in a quoted string ('day')",
+        Holds::Text => "a quoted string".to_string(),
+        Holds::Texts => "a list of quoted strings (['a', 'b'])".to_string(),
+        Holds::Levels => "columns in a quoted string, coarsest first ('category > product; region > country')".to_string(),
+        Holds::Column => "a column's name in a quoted string ('day')".to_string(),
+        Holds::OneOf(words) => one_of(words),
     }));
     // (a list as written, `['a', 'b']` or `ARRAY['a', 'b']`, or as the dialect's pass wrote it before sqlparser reads a
     // table's options: `make_array('a', 'b')`)
@@ -479,8 +482,16 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
             j!(levels.iter().map(|h| h.join(" > ")).collect::<Vec<_>>().join("; "))
         }
         (Holds::Column, e) => j!(text(e).ok_or_else(refused)?.trim()),
+        (Holds::OneOf(words), e) => {
+            let said = text(e).ok_or_else(refused)?.trim().to_ascii_lowercase();
+            ensure!(said.is_empty() || words.contains(&said.as_str()), refused());
+            j!(said)
+        }
     })
 }
+
+/// `one of 'a', 'b' or 'c'`: what a key that holds one of some words takes.
+fn one_of(words: &[&str]) -> String { format!("one of {}", and_listed(&words.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>()).replacen(" and ", " or ", 1)) }
 
 /// A hierarchy's levels (`Holds::Levels`): each hierarchy's columns, coarsest first. Empty for an empty one.
 pub fn levels(said: &str) -> Vec<Vec<&str>> {

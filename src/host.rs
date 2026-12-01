@@ -130,6 +130,8 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         if let Ok(Some(mut d)) = Definition::parse(&view.sql) {
             // (its time column is what its entry says: `ALTER VIEW v SET (time = 'day')`)
             d.time = view.own.get("time").and_then(|t| t.as_str()).map(str::to_string);
+            // (and how each semi-additive measure adds up over it: `WITH (over_time = 'last')`)
+            d.over_time = d.measures.iter().filter_map(|(m, _)| Some((m.clone(), view.about.get(m)?.get("over_time")?.as_str()?.to_string()))).collect();
             out.insert(local.to_string(), Arc::new(d));
         }
     }

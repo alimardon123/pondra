@@ -16,6 +16,7 @@
 use anyhow::Result;
 use datafusion::sql::sqlparser::{
     ast::{self, Expr, Ident, OrderBy, SelectItem, TableFactor},
+    dialect::GenericDialect,
     parser::{Parser, ParserError},
     tokenizer::Token,
 };
@@ -327,14 +328,15 @@ fn joined(use_: Expr, mods: &[Modifier]) -> Expr {
 
 // A view's measures that hold `AT`: a use of one is its expression, with the measures it names as uses.
 
-/// Does measure `name` hold `AT`, itself or through a measure it names?
+/// Does measure `name` hold `AT`, itself or through a measure it names? One that names a semi-additive measure
+/// (`over_time`) is taken as one too: its parts are worked out apart, that one at its own times.
 pub(crate) fn measure_holds_at(d: &Definition, name: &str) -> bool {
     fn holds(d: &Definition, name: &str, path: &mut Vec<String>) -> bool {
         if path.iter().any(|p| p == name) {
             return false; // (a loop: `measures::shape` refuses it)
         }
         let Some((_, e)) = d.measures.iter().find(|(n, _)| n == name) else { return false };
-        if holds_at(e) {
+        if holds_at(e) || (!path.is_empty() && d.over_time.contains_key(name)) {
             return true;
         }
         path.push(name.to_string());
@@ -362,9 +364,13 @@ fn named_measures(d: &Definition, e: &Expr) -> Vec<String> {
 
 /// Measure `name` as a query uses it, with the modifiers `outer` put before its own: a measure without `AT` is
 /// `MEASURE(name) AT (outer)`, and one with is its expression, each part lifted (`(a AT (m2)) AT (m1)` is
-/// `a AT (m1 m2)`; a ratio at a context is each of its measures at it).
-fn lifted(d: &Definition, name: &str, outer: &[Modifier]) -> Result<Expr> {
+/// `a AT (m1 m2)`; a ratio at a context is each of its measures at it). A semi-additive measure the query's groups
+/// don't hold the time of (`semi`) is `MEASURE(name) AT ()`: the query's own context, in a side query of its own.
+fn lifted(d: &Definition, name: &str, outer: &[Modifier], semi: &dyn Fn(&str) -> Result<bool>) -> Result<Expr> {
     if !measure_holds_at(d, name) {
+        if outer.is_empty() && semi(name)? {
+            return Ok(call(AT, vec![measures::call_of(name)]));
+        }
         return Ok(joined(measures::call_of(name), outer));
     }
     let (_, e) = d.measures.iter().find(|(n, _)| n == name).ok_or_else(|| refused("42703", format!("no measure {name}")))?;
@@ -372,10 +378,10 @@ fn lifted(d: &Definition, name: &str, outer: &[Modifier]) -> Result<Expr> {
     replaced(&e, &mut |x| {
         if let Some((inner, mods)) = parts(x)? {
             let m = own_measure(d, &inner)?;
-            return Ok(Some(lifted(d, &m, &[outer, &mods[..]].concat())?));
+            return Ok(Some(lifted(d, &m, &[outer, &mods[..]].concat(), semi)?));
         }
         match x {
-            Expr::Identifier(i) if d.measures.iter().any(|(m, _)| *m == text::ident(i)) => Ok(Some(lifted(d, &text::ident(i), outer)?)),
+            Expr::Identifier(i) if d.measures.iter().any(|(m, _)| *m == text::ident(i)) => Ok(Some(lifted(d, &text::ident(i), outer, semi)?)),
             _ => Ok(None),
         }
     })
@@ -462,13 +468,30 @@ pub(crate) fn lift_select(d: &Definition, alias: &str, s: &mut ast::Select, orde
         }
     }
     let uses = Uses::new(d, alias, None, routine);
+    // A semi-additive measure is plain where the query groups by the time column itself (one time a group); elsewhere
+    // its value is the one at the group's own times, worked out apart (`over_time`).
+    let items: Vec<(Expr, Option<String>)> = s.projection.iter().filter_map(|i| match i {
+        SelectItem::UnnamedExpr(e) => Some((e.clone(), None)),
+        SelectItem::ExprWithAlias { expr, alias } => Some((expr.clone(), Some(text::ident(alias)))),
+        _ => None,
+    }).collect();
+    let keys: Vec<String> = match &s.group_by {
+        ast::GroupByExpr::Expressions(g, _) if !g.is_empty() => g.iter().map(|e| grouped(e, &items, d).map(|e| key_text(&e, alias, d))).collect::<Result<_>>()?,
+        _ => items.iter().map(|(e, _)| key_text(e, alias, d)).collect(),
+    };
+    let semi = |m: &str| -> Result<bool> {
+        match time_of(d, m, alias)? {
+            Some(t) => Ok(!keys.contains(&format!("dimension {t}"))),
+            None => Ok(false),
+        }
+    };
     let mut lift = |x: &Expr| -> Result<Option<Expr>> {
         if let Some((inner, mods)) = parts(x)? {
             let Some(m) = uses.use_of(&inner)? else { return Err(refused("42601", format!("AT (…) follows a measure of {alias}, not {inner}"))) };
-            return Ok(Some(lifted(d, &m, &mods)?));
+            return Ok(Some(lifted(d, &m, &mods, &semi)?));
         }
         match uses.use_of(x)? {
-            Some(m) if measure_holds_at(d, &m) => Ok(Some(lifted(d, &m, &[])?)),
+            Some(m) if measure_holds_at(d, &m) || semi(&m)? => Ok(Some(lifted(d, &m, &[], &semi)?)),
             _ => Ok(None),
         }
     };
@@ -543,6 +566,8 @@ struct Side {
     mods: Vec<Modifier>,
     text: String,
     measures: Vec<String>,
+    /// Its measures are semi-additive (`over_time`): worked out at each time first, unless its groups hold the time.
+    over: bool,
 }
 
 /// What a part of the query's own groups is: a measure of the view, or another aggregate (`count(*)`).
@@ -596,11 +621,13 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
     let mut part = |x: &Expr| -> Result<Option<Expr>> {
         if let Some((inner, mods)) = parts(x)? {
             let Some(m) = uses.use_of(&inner)? else { return Err(refused("42601", format!("AT (…) follows a measure of {alias}, not {inner}"))) };
-            let text = joined(Expr::value(ast::Value::Null), &mods).to_string();
+            // (a semi-additive measure's context is a side of its own: its measures are worked out at each time first)
+            let over = time_of(d, &m, alias)?.is_some();
+            let text = joined(Expr::value(ast::Value::Null), &mods).to_string() + if over { " over_time" } else { "" };
             let c = match sides.iter().position(|s| s.text == text) {
                 Some(c) => c,
                 None => {
-                    sides.push(Side { mods, text, measures: vec![] });
+                    sides.push(Side { mods, text, measures: vec![], over });
                     sides.len() - 1
                 }
             };
@@ -797,15 +824,25 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
                 (None, true) => ranged = true,
             }
         }
+        // A semi-additive side whose groups don't hold the time column: its measures at each time, then each one's pick.
+        let at_times = d.time.clone().filter(|t| side.over && !kept_keys.iter().any(|&i| group_text[i] == format!("dimension {t}")));
         let (side_select, on) = if !ranged {
             let s_dims: std::collections::HashSet<String> = dims_of(&kept_keys.iter().map(|&i| &group[i]).chain(&kept_wheres).chain(kept.iter()).chain(&consts).collect::<Vec<_>>())
-                .into_iter().chain(set_keys.iter().map(|(dim, _)| dim.clone())).collect();
+                .into_iter().chain(set_keys.iter().map(|(dim, _)| dim.clone())).chain(at_times.clone()).collect();
             let (s_base, s_over) = measures::base(d, &s_dims, &side.measures, alias)?;
             let mut s_items: Vec<SelectItem> = kept_keys.iter().map(|&i| named(group[i].clone(), &format!("__k{i}"))).collect();
             s_items.extend(set_keys.iter().enumerate().map(|(n, (dim, _))| named(Expr::Identifier(measures::ident_of(dim)), &format!("__s{n}"))));
+            s_items.extend(at_times.iter().map(|t| named(Expr::Identifier(measures::ident_of(t)), "__t")));
             s_items.extend(side.measures.iter().enumerate().map(|(j, m)| named(Expr::Nested(Box::new(s_over[m].clone())), &format!("__v{j}"))));
             let selection = kept_wheres.into_iter().chain(consts).fold(kept.clone(), |acc, w| and(acc, Some(w)));
-            let side_select = grouped_select(s_base, alias, s_items, selection, kept_keys.len() + set_keys.len());
+            let side_select = grouped_select(s_base, alias, s_items, selection, kept_keys.len() + set_keys.len() + at_times.iter().count());
+            let side_select = match at_times {
+                Some(_) => {
+                    let names: Vec<String> = kept_keys.iter().map(|i| format!("__k{i}")).chain((0..set_keys.len()).map(|n| format!("__s{n}"))).collect();
+                    over_time(d, side_select, &names, &side.measures)?
+                }
+                None => side_select,
+            };
             let on = kept_keys.iter().map(|&i| Expr::IsNotDistinctFrom(Box::new(q_key(i)), Box::new(column(&name, &format!("__k{i}")))))
                 .chain(set_keys.iter().enumerate().map(|(n, (_, e))| Expr::BinaryOp { left: Box::new(column(&name, &format!("__s{n}"))), op: ast::BinaryOperator::Eq, right: Box::new(Expr::Nested(Box::new(e.clone()))) }))
                 .fold(None, |acc, e| and(acc, Some(e)));
@@ -819,7 +856,8 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
                 let (e, _) = current(&t.expr, &k_key)?;
                 terms.push(term_expr(t, e));
             }
-            let s_dims = dims_of(&kept_keys.iter().map(|&i| &group[i]).chain(&kept_wheres).chain(kept.iter()).chain(&terms).collect::<Vec<_>>());
+            let mut s_dims = dims_of(&kept_keys.iter().map(|&i| &group[i]).chain(&kept_wheres).chain(kept.iter()).chain(&terms).collect::<Vec<_>>());
+            s_dims.extend(at_times.clone());
             let (s_base, s_over) = measures::base(d, &s_dims, &side.measures, alias)?;
             let (k_base, _) = measures::base(d, &q_dims, &[], alias)?;
             let k_items = group.iter().enumerate().map(|(i, g)| named(g.clone(), &format!("__k{i}"))).collect();
@@ -833,6 +871,7 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
                 .unwrap_or_else(|| Expr::value(ast::Value::Boolean(true)));
             let mut select = measures::empty_select();
             select.projection = (0..group.len()).map(|i| named(k_key(i), &format!("__k{i}")))
+                .chain(at_times.iter().map(|t| named(column(alias, t), "__t")))
                 .chain(side.measures.iter().enumerate().map(|(j, m)| named(Expr::Nested(Box::new(s_over[m].clone())), &format!("__v{j}"))))
                 .collect();
             let rows = TableFactor::Derived { lateral: false, subquery: Box::new(s_base), alias: Some(ast::TableAlias { explicit: true, name: measures::ident_of(alias), columns: vec![], at: None }), sample: None };
@@ -840,9 +879,13 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
                 relation: derived(k, "__pondra_k"),
                 joins: vec![ast::Join { relation: rows, global: false, join_operator: ast::JoinOperator::Inner(ast::JoinConstraint::On(joined_on)) }],
             }];
-            select.group_by = ast::GroupByExpr::Expressions((1..=group.len()).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);
+            select.group_by = ast::GroupByExpr::Expressions((1..=group.len() + at_times.iter().count()).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);
             let on = (0..group.len()).map(|i| Expr::IsNotDistinctFrom(Box::new(q_key(i)), Box::new(column(&name, &format!("__k{i}"))))).fold(None, |acc, e| and(acc, Some(e)));
-            (measures::query_of(select), on)
+            let side_select = match at_times {
+                Some(_) => over_time(d, measures::query_of(select), &(0..group.len()).map(|i| format!("__k{i}")).collect::<Vec<_>>(), &side.measures)?,
+                None => measures::query_of(select),
+            };
+            (side_select, on)
         };
         let join_operator = match on {
             Some(on) => ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(on)),
@@ -864,6 +907,40 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
         }
     }
     Ok(())
+}
+
+// Semi-additive measures (S3-4): a balance or a level, which doesn't add up over time.
+
+/// The time column a semi-additive measure (`WITH (over_time = …)`) is worked out over: the view's; None for a measure
+/// that adds over every row. A view with no time column can't say which time is last (42P17).
+fn time_of<'d>(d: &'d Definition, m: &str, alias: &str) -> Result<Option<&'d str>> {
+    let Some(how) = d.over_time.get(m) else { return Ok(None) };
+    match &d.time {
+        Some(t) => Ok(Some(t)),
+        None => Err(refused("42P17", format!("measure {m} adds up over time as over_time = '{how}' says, and {alias} has no time column to say which time is last: ALTER VIEW {alias} SET (time = 'day')"))),
+    }
+}
+
+/// A semi-additive side: `inner` gives its measures at each time (`__t`) beside its keys (`names`); each measure's value
+/// is then the one at the group's last time (`last`) or first (`first`), or the average over its times (`avg`). A row
+/// whose time is NULL is at no time, so it is left out.
+fn over_time(d: &Definition, inner: ast::Query, names: &[String], measures_of: &[String]) -> Result<ast::Query> {
+    let mut select = measures::empty_select();
+    select.projection = names.iter().map(|k| named(column("__pondra_in", k), k)).collect();
+    for (j, m) in measures_of.iter().enumerate() {
+        let v = format!("__pondra_in.__v{j}");
+        let pick = match d.over_time.get(m).map(String::as_str) {
+            Some("last") => format!("last_value({v} ORDER BY __pondra_in.__t)"),
+            Some("first") => format!("first_value({v} ORDER BY __pondra_in.__t)"),
+            Some("avg") => format!("avg({v})"),
+            other => return Err(refused("22023", format!("measure {m}: over_time takes 'last', 'first' or 'avg', not {other:?}"))),
+        };
+        let e = Parser::new(&GenericDialect {}).try_with_sql(&format!("{pick} FILTER (WHERE __pondra_in.__t IS NOT NULL)"))?.parse_expr()?;
+        select.projection.push(named(e, &format!("__v{j}")));
+    }
+    select.from = vec![ast::TableWithJoins { relation: derived(inner, "__pondra_in"), joins: vec![] }];
+    select.group_by = ast::GroupByExpr::Expressions((1..=names.len()).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);
+    Ok(measures::query_of(select))
 }
 
 // The calendar (S3-3): a time column's periods, so a period with no rows is a group of its own.
@@ -1078,7 +1155,7 @@ pub(crate) fn checked(d: &Definition) -> Result<()> {
             return Err(refused("42601", format!("measure {name}: CURRENT d is read inside AT (SET …) or AT (WHERE …), after a measure")));
         }
         if measure_holds_at(d, name) {
-            lifted(d, name, &[])?;
+            lifted(d, name, &[], &|_| Ok(false))?;
         }
     }
     Ok(())
@@ -1192,6 +1269,67 @@ mod tests {
             let d = Definition::parse(&stored(&format!("SELECT {dim} AS t, sum(amount) AS MEASURE revenue FROM g"))).expect("parses").expect("has measures");
             assert_eq!(grain(&d, "t"), step, "{dim}");
         }
+    }
+
+    /// Semi-additive measures (S3-4): a balance is its value at the group's last time, not the sum over every day; `first`
+    /// and `avg` likewise. Where the query groups by the time column it is a plain sum; a measure that reads one takes its
+    /// value; a row with no time is at none; a view with no time column refuses by name.
+    #[tokio::test]
+    async fn a_balance_is_its_value_at_the_groups_last_time() {
+        let ctx = SessionContext::new();
+        // (north's last day is the 6th, where a2 has no row: north's balance is a1's 120, not a1's and a2's own last rows)
+        ctx.sql("CREATE TABLE b AS SELECT * FROM (VALUES (DATE '2026-01-05', 'a1', 'north', 100.0), (DATE '2026-01-05', 'a2', 'north', 50.0), \
+            (DATE '2026-01-05', 'a3', 'south', 10.0), (DATE '2026-01-06', 'a1', 'north', 120.0), (DATE '2026-01-06', 'a3', 'south', 20.0), \
+            (DATE '2026-01-07', 'a3', 'south', 30.0), (NULL, 'a1', 'north', 999.0)) AS t(day, account, region, amount)").await.expect("made").collect().await.expect("made");
+        let mut d = Definition::parse(&stored("SELECT day, region, account, sum(amount) AS MEASURE balance, sum(amount) AS MEASURE opening, \
+            sum(amount) AS MEASURE average, count(*) AS MEASURE n, balance / n AS MEASURE per_row FROM b")).expect("parses").expect("has measures");
+        d.time = Some("day".into());
+        d.over_time = [("balance", "last"), ("opening", "first"), ("average", "avg")].into_iter().map(|(m, h)| (m.to_string(), h.to_string())).collect();
+        let d = Arc::new(d);
+        let mut untimed = (*d).clone();
+        untimed.time = None;
+        let untimed = Arc::new(untimed);
+        let run = |sql: &str| -> Result<String> {
+            let mut stmts = crate::parsed::read(sql)?;
+            let view = |name: &ast::ObjectName| -> Option<Arc<Definition>> {
+                match text::object(name).as_str() {
+                    "bals" => Some(d.clone()),
+                    "untimed" => Some(untimed.clone()),
+                    _ => None,
+                }
+            };
+            measures::rewrite_with(&mut stmts, &view, &|_: &str| false)?;
+            Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+        };
+        for (query, by_hand) in [
+            // north: the 6th's 120, the 5th's 150, (150 + 120) / 2 days, four rows; south: the 7th's 30, the 5th's 10, 20
+            ("SELECT region, balance, opening, average, n FROM bals GROUP BY region",
+             "SELECT * FROM (VALUES ('north', 120.0, 150.0, 135.0, 4), ('south', 30.0, 10.0, 20.0, 3))"),
+            // no groups: the last day of all (the 7th), the first (the 5th), the days' average
+            ("SELECT balance, opening, average FROM bals", "SELECT 30.0, 160.0, 110.0"),
+            // a measure that reads one: north's 120 over its 4 rows
+            ("SELECT region, per_row FROM bals GROUP BY region", "SELECT * FROM (VALUES ('north', 30.0), ('south', 10.0))"),
+            // at another context: the whole view's last day, beside each region's own
+            ("SELECT region, balance, MEASURE(balance) AT (ALL region) AS total FROM bals GROUP BY region",
+             "SELECT * FROM (VALUES ('north', 120.0, 30.0), ('south', 30.0, 30.0))"),
+            // a running context over the days: the balance at each day's last day up to it, which is that day's
+            ("SELECT day, MEASURE(balance) AT (WHERE day <= CURRENT day) AS running FROM bals GROUP BY day",
+             "SELECT * FROM (VALUES (DATE '2026-01-05', 160.0), (DATE '2026-01-06', 140.0), (DATE '2026-01-07', 30.0), (NULL, NULL))"),
+            // the query's WHERE first: south's days before the 7th
+            ("SELECT region, balance FROM bals WHERE day < DATE '2026-01-07' GROUP BY region",
+             "SELECT * FROM (VALUES ('north', 120.0), ('south', 20.0))"),
+        ] {
+            let sql = run(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert_eq!(rows(&ctx, &sql).await, rows(&ctx, by_hand).await, "{query}\n{sql}");
+        }
+        // grouped by the time column: a plain sum (the NULL day's row too), today's path
+        let plain = run("SELECT day, region, balance FROM bals GROUP BY day, region").expect("rewrites");
+        assert!(!plain.contains("last_value"), "{plain}");
+        assert_eq!(rows(&ctx, &plain).await, rows(&ctx, "SELECT day, region, sum(amount) FROM b GROUP BY day, region").await, "{plain}");
+        // no time column: which day is last isn't known
+        let refused = run("SELECT region, balance FROM untimed GROUP BY region").expect_err("refused").to_string();
+        assert!(refused.contains("has no time column") && refused.contains("ALTER VIEW untimed SET (time = 'day')"), "{refused}");
+        assert!(run("SELECT region, n FROM untimed GROUP BY region").is_ok(), "a measure that adds needs no time column");
     }
 
     /// Each query with `AT` gives the hand-written query's rows.

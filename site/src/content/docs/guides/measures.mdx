@@ -206,6 +206,42 @@ days are the groups. `pondra.calendar` lists the days, so a dashboard can use th
 `pondra.calendar(traffic, 'month')` gives the months instead. `SHOW CREATE VIEW` writes the time column back,
 and `CREATE OR REPLACE VIEW` keeps it while the view still has the column.
 
+## A balance at its last day
+
+Most measures add up: a week's revenue is the sum of its days'. A balance, a stock level or a head count
+doesn't: a week's balance is the balance on its last day. Say how such a measure adds up over the view's time
+column with `over_time`, after the measure's name or by `ALTER VIEW … ALTER COLUMN … SET (over_time = …)`:
+
+```sql
+CREATE TABLE balances (day DATE, account VARCHAR, region VARCHAR, amount DOUBLE);
+INSERT INTO balances VALUES ('2026-03-01', 'a1', 'north', 100), ('2026-03-01', 'a2', 'north', 50),
+  ('2026-03-02', 'a1', 'north', 120), ('2026-03-02', 'a3', 'south', 20), ('2026-03-03', 'a3', 'south', 30);
+CREATE VIEW accounts AS SELECT day, region, account, sum(amount) AS MEASURE balance WITH (over_time = 'last') FROM balances;
+ALTER VIEW accounts SET (time = 'day');
+```
+
+<Ways sql={`SELECT region, balance FROM accounts GROUP BY region ORDER BY region`} />
+
+```text
+SEMI_OUTPUT
+```
+
+North's last day is the 2nd, where only a1 has a row, so north's balance is a1's 120: the total at the
+group's last day, not each account's own last row. `over_time` takes one of three words:
+
+| `over_time` | A group's value |
+|---|---|
+| `'last'` | the measure over the rows at the group's last time |
+| `'first'` | the measure over the rows at its first time |
+| `'avg'` | the average of the measure at each of its times |
+
+Grouped by the time column itself, each group has one time, so the measure is worked out as any other. A row
+whose time is NULL is at no time and is left out. A measure that reads one (`balance / accounts`) takes its
+value, and `AT (…)` works with it: `MEASURE(balance) AT (ALL region)` is the whole view's balance on its last
+day. A view with no time column can't say which day is last, so a query of such a measure is refused (42P17)
+until `ALTER VIEW … SET (time = …)` names one. An Ossie model leaves it out of its metrics and says so at
+its head: only Pondra's own statements, which it carries, make it again.
+
 ## Ask for measures by name
 
 `pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
@@ -494,6 +530,7 @@ what to write instead:
 | `SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 50 GROUP BY region` | `AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE` | `HAVING MEASURE(revenue) AT (ALL) > 50` |
 | `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
 | `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
+| `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
 
 <Aside type="caution">
 A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,
