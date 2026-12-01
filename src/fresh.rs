@@ -248,4 +248,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// A kept plan that joins on an aggregate's keys, whose rows a join's keys filter (`keys_below`), filters each run's
+    /// rows by that run's keys. It kept the first run's, and a streaming task's second run lost key 2's group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_plan_filters_by_its_own_runs_keys() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-fresh-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let s: SchemaRef = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let rows = |k: [i64; 4], v: [i64; 4]| -> Result<Vec<RecordBatch>> {
+            Ok(vec![RecordBatch::try_new(s.clone(), vec![Arc::new(Int64Array::from(k.to_vec())), Arc::new(Int64Array::from(v.to_vec()))])?])
+        };
+        let sql = "SELECT g.k, g.n FROM (SELECT k FROM t WHERE v > 100) f JOIN (SELECT k, count(*) AS n FROM t GROUP BY k) g ON f.k = g.k";
+        let runs = [([1, 2, 3, 1], [500, 0, 0, 0], (1, 2)), ([1, 2, 3, 2], [0, 500, 0, 0], (2, 2)), ([3, 2, 3, 3], [900, 0, 0, 0], (3, 3))];
+        for (k, v, (key, n)) in runs {
+            let (_, out) = crate::auth::as_node(run(&lake, "t", s.clone(), &rows(k, v)?, sql, "", Ok)).await?;
+            let got: Vec<(i64, i64)> = out.iter().flat_map(|b| {
+                let (k, n) = (b.column(0).as_any().downcast_ref::<Int64Array>().unwrap(), b.column(1).as_any().downcast_ref::<Int64Array>().unwrap());
+                (0..b.num_rows()).map(|i| (k.value(i), n.value(i))).collect::<Vec<_>>()
+            }).collect();
+            assert_eq!(got, vec![(key, n)], "the run whose filtered key is {key}");
+        }
+        let plans = lake.state::<Plans>()?;
+        let kept = plans.0.lock().unwrap().iter().flat_map(|(_, p)| p.iter().map(|(plan, _, _)| datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())).collect::<Vec<_>>();
+        assert!(kept.iter().any(|p| p.contains("KeysExec")), "the kept plan has the join's keys filter the grouped rows: {kept:?}");
+        lake.cat.close().await?;
+        drop(lake);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

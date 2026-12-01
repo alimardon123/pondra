@@ -381,6 +381,21 @@ impl App {
         crate::write::record(&self.lake, f, seq).await
     }
 
+    /// Every write acknowledged so far in the bucket: what a session that asks for durable acks (`SET ack = 'durable'`,
+    /// `set::durable`) waits for after each write, whatever the node's `--ack` (`replica::Ack`). The leader waits for its
+    /// last commit to reach the bucket, at once when acks wait for it anyway; a follower asks its leader to
+    /// (`/cluster/durable`), whose commits its own writes are.
+    pub async fn durable(&self) -> anyhow::Result<()> {
+        if self.seq.is_none() {
+            let node = &self.lake.node; // (through the node's own dial, `calls::Dial`, as `dial::call` is)
+            let r = node.dial.call(node, &self.members.leader().addr, crate::calls::Call::post("/cluster/durable", bytes::Bytes::new())).await?;
+            anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
+            return Ok(());
+        }
+        self.lake.cat.wait_durable(self.lake.cat.committed()).await;
+        Ok(())
+    }
+
     /// Another engine's append (`iceberg_rest::update`), recorded by the leader under the lake's lock.
     pub async fn record_iceberg(&self, c: Vec<crate::iceberg::Commit>) -> anyhow::Result<Value> {
         let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Iceberg(c)).await };
@@ -667,7 +682,7 @@ impl App {
             static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));
             let text = &format!("{text} {}", crate::past_names::spelled(text));
             let q = text.to_lowercase();
-            (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.parts", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+            (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.parts", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
         };
         let volatile = asks(query) || crate::pg_catalog::asked(query) // (Postgres's catalog: another answer to the same text)
             || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)

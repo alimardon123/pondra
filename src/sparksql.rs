@@ -3,7 +3,8 @@
 //! SQL as they come in (`statement::in_language`, `languages::inline`), so what is built on them (a frame's steps, a join, a view)
 //! is Pondra's SQL as everywhere else, and one text answers the same either way. What it turns: `"text"` (a string in
 //! Spark), `a / b` (always fractional, `spark_divide`), `a DIV b`, `<=>`, `!`, `RLIKE`, `LATERAL VIEW [OUTER] explode(…)` and
-//! `posexplode(…)`, those and `stack(n, …)` in a select's list, and the functions both have with Spark's answers (`floor` a BIGINT, `substring`, `round`, …): Spark's
+//! `posexplode(…)`, those and `stack(n, …)` in a select's list, `range(…)` in a FROM (its column `id`, `RANGE` too), and the
+//! functions both have with Spark's answers (`floor` a BIGINT, `substring`, `round`, …): Spark's
 //! own, registered in every session as `spark_floor`, … (`SPARK`), so DataFusion's answers never change outside it
 //! (invariant 190). A cast to an integer cuts its fraction toward zero, as Spark does (`pondra_truncate`: Pondra's own
 //! casts round it), and so does a cast written as its type's name (`int(x)`, `float(x)`: `CASTS`). Backticks are names in
@@ -21,6 +22,8 @@ mod dates;
 mod functions;
 mod aes;
 mod hash;
+mod raise;
+mod sentences;
 mod round;
 pub use functions::{spark_functions, SPARK};
 
@@ -111,6 +114,27 @@ impl VisitorMut for Turn<'_> {
             }
             Ok(())
         });
+        ControlFlow::Continue(())
+    }
+
+    /// Spark's `range(…)`, its name in any case, is its rows as `id`: a BIGINT from `start` (0) up to `end` by `step`, as
+    /// DataFusion's `range` is with its column `value`. A fourth argument, the partitions, says nothing here.
+    fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
+        let TableFactor::Table { name, args: Some(args), alias, .. } = &*t else { return ControlFlow::Continue(()) };
+        if crate::text::object(name) != "range" || args.args.is_empty() || args.args.len() > 4 {
+            return ControlFlow::Continue(());
+        }
+        let given = args.args.iter().take(3).map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+        let named = alias.clone(); // (its own alias, else `range`, as Spark names it)
+        match Parser::new(&GenericDialect {}).try_with_sql(&format!("(SELECT value AS id FROM range({given})) AS range")).and_then(|mut p| p.parse_table_factor()) {
+            Ok(mut rows) => {
+                if let (TableFactor::Derived { alias, .. }, Some(named)) = (&mut rows, named) {
+                    *alias = Some(named);
+                }
+                *t = rows
+            }
+            Err(e) => return ControlFlow::Break(e.into()),
+        }
         ControlFlow::Continue(())
     }
 
@@ -356,6 +380,8 @@ mod tests {
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
         assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m FROM t"), "SELECT CAST(1e10 AS DOUBLE) AS d, -CAST(2.5E-3 AS DOUBLE) AS e, 2.5 AS m FROM t");
+        assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
+        assert_eq!(q("SELECT r.id FROM range(0, 10, 2, 4) AS r JOIN my.range(3) ON true"), "SELECT r.id FROM (SELECT value AS id FROM range(0, 10, 2)) AS r JOIN my.range(3) ON true");
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_divide(a, 2) AS VARCHAR) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
