@@ -274,3 +274,4 @@ join onto a view takes the view's `PRIMARY KEY` as a key.
 
 To find every measure and key in a lake, use `pondra.find` (see the [system tables](/pondra/sql/system-tables/#parts-and-finding-things)),
 or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
+To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).

@@ -124,6 +124,7 @@ facts engine
 about engine
 questions engine
 find engine
+describe engine
 finish engine
 fresh engine
 friendly engine

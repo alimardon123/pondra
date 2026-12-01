@@ -208,6 +208,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod flight;
 #[cfg(feature = "lake")] mod fresh;
 #[cfg(feature = "lake")] mod frugal;
+#[cfg(feature = "lake")] mod describe;
 #[cfg(feature = "lake")] mod find;
 #[cfg(feature = "lake")] mod git;
 #[cfg(feature = "lake")] mod hot;

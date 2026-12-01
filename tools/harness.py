@@ -2728,7 +2728,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -25878,6 +25878,38 @@ def measures():
     values_mcp = [] if values_reply["isError"] else mcp_dicts(json.loads(values_reply["content"][0]["text"]))["rows"]
     info["values_mcp"] = values_mcp
     checks["values: MCP's values tool finds a column's values by part of their text, any case"] = values_mcp == [{"value": "north"}]
+    # describe (S1-7b, P1: one call answers what a name is): a measure's rows, a table's rows and estimates, a view's and a
+    # materialized view's freshness, the refusals by name, and the MCP tool's answer
+    trio = lambda rows: [(r["is"], r["kind"], r["name"]) for r in rows]
+    measure_rows = q("SELECT \"is\", kind, object, name, definition, label FROM pondra.describe('meant.revenue')")
+    mcp_describe = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "describe", "arguments": {"name": "meant.revenue"}}}).encode(),
+                        headers={"content-type": "application/json"})["result"]
+    describe_mcp = [] if mcp_describe["isError"] else mcp_dicts(json.loads(mcp_describe["content"][0]["text"]))["rows"]
+    customers_count = q("SELECT count(*) AS n FROM customers")[0]["n"]
+    customers_rows = lambda: _try(lambda: q("SELECT \"is\", kind, object, name, row_count, min_value, max_value FROM pondra.describe('customers')")) or []
+    object_count = lambda: next((r["row_count"] for r in customers_rows() if r["is"] == "object"), None)
+    until(object_count, customers_count, 20)  # (the rows reach files on the leader's tiering round: the estimate follows them)
+    cust = customers_rows()
+    region = next((r for r in cust if r["is"] == "part" and r["name"] == "region"), {})
+    extremes = q("SELECT min(region) AS lo, max(region) AS hi FROM customers")[0]
+    meant_object = q("SELECT fresh FROM pondra.describe('meant') WHERE \"is\" = 'object'")
+    mv_object = q("SELECT fresh FROM pondra.describe('meant_mv') WHERE \"is\" = 'object'")
+    describe_names = [("SELECT * FROM pondra.describe('nope')", "nothing named nope"), ("SELECT * FROM pondra.describe('meant.nope')", "has no column, measure or other part named nope")]
+    describe_refused = [http(s) for s, _ in describe_names]
+    info["describe"] = [measure_rows, describe_mcp, cust, meant_object, mv_object, describe_refused]
+    checks["describe: a measure's rows: its own, its view's, and the tables the view reads"] = \
+        trio(measure_rows) == [("part", "measure", "revenue"), ("object", "view", "meant"), ("reads", "table", "customers"), ("reads", "table", "orders")] \
+        and measure_rows[0]["label"] == "Net revenue" and "sum" in measure_rows[0]["definition"]
+    checks["describe: a table's rows, columns and estimates without a scan"] = \
+        cust[0]["is"] == "object" and cust[0]["kind"] == "table" and [r["name"] for r in cust if r["is"] == "part" and r["kind"] == "column"] == ["id", "region"] \
+        and cust[0]["row_count"] == customers_count and region.get("min_value") == extremes["lo"] and region.get("max_value") == extremes["hi"]
+    mv_fresh = [r["fresh"] for r in mv_object]
+    checks["describe: a view is live, a materialized view says how it is kept"] = \
+        [r["fresh"] for r in meant_object] == ["live: worked out when read"] and len(mv_fresh) == 1 and isinstance(mv_fresh[0], str) and mv_fresh[0] != ""
+    checks["describe: refused by name, and the table still described after"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(describe_refused, describe_names)) and len(meant_object) == 1
+    checks["describe: MCP's describe tool answers what SQL does, the same (is, kind, name) rows for a measure"] = \
+        trio(describe_mcp) == trio(measure_rows) and len(describe_mcp) == 4
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
