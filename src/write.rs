@@ -2078,7 +2078,7 @@ impl Drop for Undo {
 fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
         if let Stmt::Truncate(tables) = stmt {
-            return truncate_each(app, tables, job, files, by).await;
+            return Box::pin(truncate_each(app, tables, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
         }
         let stmt = crate::protect::door(&app.lake, stmt, &by.name).await?; // (a project's objects in a protected database: an apply's only)
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
@@ -2089,18 +2089,23 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
     })
 }
 
-/// `TRUNCATE a, b, …` (pgbench -i's): each table's rows deleted in the order named, each as its own TRUNCATE's are, a DELETE
-/// of every row through every door's checks (`on_node_listed`: a temporary table's, a protected one's), under its own part of
-/// the job. In a transaction they are kept, so its COMMIT writes all of them or none, as Postgres's one statement does.
-/// Outside one each table is a commit of its own, after the caller's rights on every one were asked (`rights::may_run`).
+/// `TRUNCATE a, b, …` (pgbench -i's): all of them or none, as Postgres's one statement. In a transaction each table's rows are
+/// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
+/// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
+/// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
+/// (`rights::may_run`).
 async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
-    let mut rows = 0;
-    for (i, table) in tables.into_iter().enumerate() {
-        let part = job.as_ref().map(|j| format!("{j}:truncate.{i}")); // (a retried run deletes each once: `script.rs`'s parts)
-        let out = on_node_listed(app, Stmt::Delete(table, None), part, files, by).await?;
-        rows += out["rows"].as_u64().unwrap_or(0);
+    let all = || async {
+        let mut rows = 0;
+        for table in &tables {
+            rows += on_node_listed(app, Stmt::Delete(table.clone(), None), None, files, by).await?["rows"].as_u64().unwrap_or(0);
+        }
+        Ok(j!({"rows": rows}))
+    };
+    if crate::txn::open() {
+        return all().await;
     }
-    Ok(j!({"rows": rows}))
+    Ok(crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
 }
 
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {

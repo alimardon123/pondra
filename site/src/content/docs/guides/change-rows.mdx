@@ -105,8 +105,8 @@ the row, as a load does, and `MERGE` does the same jobs and more. Two rows of on
 ## Empty a table
 
 `TRUNCATE t` deletes every row and keeps the table, its columns and its options. To remove the table
-too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables: in a transaction, in its one commit; outside
-one, each table in a commit of its own.
+too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables in one commit: all of them or none, as in
+Postgres.
 
 ```sql
 CREATE TABLE scratch (a BIGINT);

@@ -17520,7 +17520,13 @@ def begin():
             c.execute("COMMIT")
             truncated = counts(o)
             fill()
-            c.execute(f"TRUNCATE {a_}, {b_}")  # (no transaction)
+            try:
+                c.execute(f"TRUNCATE {a_}, nope_{tag}")  # (no transaction: all or none)
+                typo = "ran"
+            except psycopg.Error as e:
+                typo = e.sqlstate
+            typo = (typo, counts(o))
+            c.execute(f"TRUNCATE {a_}, {b_}")
             alone = counts(o)
             c.execute("BEGIN")
             with c.cursor().copy(f"COPY {a_} FROM STDIN") as cp:
@@ -17557,13 +17563,13 @@ def begin():
                 cp.write_row((1, 1))
             c.execute("ROLLBACK")
             keyed = (o.execute(f"SELECT count(*) FROM {k_}").fetchone()[0], any(m.startswith("COPY ran at once") for m in notes))
-        t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "alone": alone, "during": during, "rolled": rolled,
+        t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "typo": typo, "alone": alone, "during": during, "rolled": rolled,
                     "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed}
-    want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "alone": (0, 0), "during": (3, 0), "rolled": 0,
+    want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "typo": ("42P01", (2, 1)), "alone": (0, 0), "during": (3, 0), "rolled": 0,
             "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0, "keyed": (1, True)}
     info["t4"] = t4
-    checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied"] = \
-        all({k: t4[d][k] for k in ("mid", "undone", "truncated", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "alone")} for d in ("leader", "follower"))
+    checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied, and one naming no table (42P01) empties none"] = \
+        all({k: t4[d][k] for k in ("mid", "undone", "truncated", "typo", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "typo", "alone")} for d in ("leader", "follower"))
     checks["… COPY FROM STDIN into a plain table in a transaction is its own until COMMIT, as an INSERT's rows (no notice): seen there, unseen elsewhere, undone by ROLLBACK, and later statements change its rows"] = \
         all({k: t4[d][k] for k in ("during", "rolled", "copied", "quiet")} == {k: want[k] for k in ("during", "rolled", "copied", "quiet")} for d in ("leader", "follower"))
     checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows; a COPY into a keyed table still runs at once, with the notice"] = \

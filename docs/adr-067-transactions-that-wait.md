@@ -221,8 +221,9 @@ round, DDL in a transaction was refused by name).
   that the COPY is refused (53200) and fails the transaction (Postgres writes them to disk instead; staging them in
   files is a later piece). Into any other table it runs at once, as DDL does (rule 8): ROLLBACK doesn't undo it, and a
   notice says so. A READ ONLY transaction refuses it (25006), a failed one answers 25P02.
-- `TRUNCATE a, b` outside a transaction is a commit per table, in the order named, each as its own `TRUNCATE` is
-  (Postgres's is one); in a transaction it is the transaction's, its rows read into memory as a `DELETE`'s are.
+- `TRUNCATE a, b` is all or none, as Postgres's: in a transaction it is the transaction's, and outside one a transaction
+  of its own (`txn::as_one`). Its tables' rows are read into memory, as a `DELETE` in a transaction reads them, where
+  Postgres's `TRUNCATE` reads none. A one-table `TRUNCATE` outside a transaction is a `DELETE` of every row, as before.
 
 ## What it costs
 

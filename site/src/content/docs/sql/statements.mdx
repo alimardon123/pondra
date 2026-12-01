@@ -290,7 +290,7 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Drop a constraint | `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name` |
 | Change the layout | `ALTER TABLE t CLUSTER BY (user)`, `ALTER TABLE t TTL ts + INTERVAL '2 hours'`, `ALTER TABLE t SEQUENCE BY ts` |
 | Change options | `ALTER TABLE t SET (publish = delta, retention = '7 days')` |
-| Empty | `TRUNCATE [TABLE] t [, t2 …]` (several: in a transaction, one commit; outside one, a commit per table) |
+| Empty | `TRUNCATE [TABLE] t [, t2 …]` (several: all of them or none, in one commit) |
 | Drop | `DROP TABLE [IF EXISTS] t [, t2 …] [PURGE]` |
 | Bring back what was dropped | `UNDROP TABLE t`, `UNDROP VIEW v`, `UNDROP FUNCTION f`, … (`pondra.dropped` lists each) |
 | Bring back a deleted file | `UNDROP FILE 'notes/a.txt'` |
