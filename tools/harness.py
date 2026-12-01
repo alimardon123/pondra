@@ -26430,6 +26430,30 @@ def sparksql():
         and br["mode"] == [["a", 1], ["b", 3], ["c", None]] \
         and br["mode names"] == ["g", "mode(v)", "mode() WITHIN GROUP (ORDER BY v DESC)"] and br["spark.sql"] == [[2]] \
         and br["Pondra's SQL"] == [{"b": 2.0, "m": 1}]
+    # (Spark's AES: the bytes Spark writes (PySpark's docstring: GCM under a 32-byte key and a zero IV, with an AAD and without),
+    # each mode's round trip under each key length, try_aes_decrypt's NULL, and the errors Spark gives)
+    sealed = spark.createDataFrame([("Spark", "abcdefghijklmnop12345678ABCDEFGH", "GCM", "DEFAULT", "000000000000000000000000",
+                                     "This is an AAD mixed into the input")], ["input", "key", "mode", "padding", "iv", "aad"])
+    got["aes"] = tried(lambda: {
+        "gcm": [list(r) for r in sealed.select(F.base64(F.aes_encrypt(sealed.input, sealed.key, "mode", sealed.padding, F.to_binary(sealed.iv, F.lit("hex")), sealed.aad)),
+                                               F.base64(F.aes_encrypt(sealed.input, sealed.key, "mode", sealed.padding, F.to_binary(sealed.iv, F.lit("hex"))))).collect()],
+        "names": sealed.select(F.aes_encrypt("input", "key"), F.try_aes_decrypt("input", "key", "mode", "padding", "aad")).columns,
+        "round trips": [r[0] for r in spark.sql(
+            "SELECT CAST(aes_decrypt(aes_encrypt('Spark SQL', k, m), k, m) AS STRING) AS t FROM VALUES "
+            "('abcdefghijklmnop', 'GCM'), ('abcdefghijklmnop12345678', 'CBC'), ('abcdefghijklmnop12345678ABCDEFGH', 'ECB'), "
+            "('abcdefghijklmnop', 'cbc') AS v(k, m)").collect()],
+        "random iv": spark.sql("SELECT aes_encrypt('x', 'abcdefghijklmnop') = aes_encrypt('x', 'abcdefghijklmnop') AS same").collect()[0][0],
+        "try": [r[0] for r in spark.sql("SELECT try_aes_decrypt(aes_encrypt('x', 'abcdefghijklmnop'), '0000111122223333') AS t").collect()],
+        "short key": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'short') AS t").collect()),
+        "ecb iv": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'abcdefghijklmnop', 'ECB', 'PKCS', unhex('00000000000000000000000000000000')) AS t").collect()),
+        "Pondra's SQL": q("SELECT CAST(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop') AS VARCHAR) AS t"),
+    })
+    ae = got["aes"]
+    checks["Spark's aes_encrypt writes Spark's bytes (the docstring's GCM, with an AAD and without), each mode decrypts what it encrypts under each key length, an empty IV is random, try_aes_decrypt is NULL under a wrong key, a short key and an ECB IV are errors; Pondra's SQL has spark_aes_encrypt and spark_aes_decrypt"] = \
+        isinstance(ae, dict) and ae["gcm"] == [["AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4", "AAAAAAAAAAAAAAAAQiYi+sRNYDAOTjdSEcYBFsAWPL1f"]] \
+        and ae["names"] == ["aes_encrypt(input, key, GCM, DEFAULT, , )", "try_aes_decrypt(input, key, mode, padding, aad)"] \
+        and ae["round trips"] == ["Spark SQL"] * 4 and ae["random iv"] is False and ae["try"] == [None] \
+        and "16, 24 or 32" in ae["short key"] and "IV" in ae["ecb iv"] and ae["Pondra's SQL"] == [{"t": "ok"}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
