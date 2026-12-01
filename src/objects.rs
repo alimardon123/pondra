@@ -1273,10 +1273,10 @@ pub fn about_sql(about: &About) -> String {
     about.iter().filter(|(k, _)| *k != crate::store::TAGS).map(|(k, v)| format!("{k} = {}", value(v))).collect::<Vec<_>>().join(", ")
 }
 
-/// Does `sql` read `pondra.objects` or `pondra.parts`?
+/// Does `sql` read `pondra.objects`, `pondra.parts` or `pondra.tags`?
 pub fn mentioned(sql: &str) -> bool {
     let s = sql.to_lowercase();
-    s.contains("pondra.objects") || s.contains("pondra.parts")
+    s.contains("pondra.objects") || s.contains("pondra.parts") || s.contains("pondra.tags")
 }
 
 /// `pondra.objects`, as it is now (when `text` reads it). `pondra.parts` is listed only when a query names it: its views
@@ -1289,9 +1289,9 @@ pub async fn tables(lake: &Lake, text: &str, scope: &Scope) -> Result<Vec<(&'sta
     }
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     let all = list(lake, scope).await?;
-    // (each object's row, what it means beside it, `about.rs`; its parts' when a query names them)
-    let parts = text.to_lowercase().contains("pondra.parts");
-    crate::find::batches(lake, &all, parts, scope).await?.into_iter().map(|(name, b)| Ok((name, mem(b)?))).collect()
+    // (each object's row, what it means beside it, `about.rs`; its parts' and the tags when a query names them)
+    let s = text.to_lowercase();
+    crate::find::batches(lake, &all, (s.contains("pondra.parts"), s.contains("pondra.tags")), scope).await?.into_iter().map(|(name, b)| Ok((name, mem(b)?))).collect()
 }
 
 /// `pondra.kinds`' columns: a list's cell is its words joined with ", ".
