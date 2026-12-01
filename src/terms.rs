@@ -370,6 +370,19 @@ impl Ear {
         Some(Ear { key, mark, before, rang: tokio::time::Instant::now() })
     }
 
+    /// Ring term `t`'s claimer for a follower whose beats it stopped answering, though they weren't refused (`Cluster`'s
+    /// `still_there`): on this machine too, where its lock file says only that its process lives, not that it runs
+    /// (frozen, or busy). None when its claimer doesn't answer the bell (an older release's, a replicating one's) or the
+    /// ring or its mark can't be read: it can't tell then.
+    pub async fn ring_slow(store: &Store, t: &Term) -> Option<Ear> {
+        if !t.bell {
+            return None;
+        }
+        let mark = mark_of(t.n);
+        let m = store.head(&mark).await.ok()?;
+        crate::inbox::ring(store, &uuid::Uuid::new_v4().to_string()).await.then(|| Ear { key: rung_key(store, t), mark, before: (m.last_modified, m.e_tag), rang: tokio::time::Instant::now() })
+    }
+
     async fn before(store: &Store, t: &Term, claims: Option<&Claims>) -> Option<((String, u64, String), Path, (chrono::DateTime<chrono::Utc>, Option<String>))> {
         // (its own claim, or one made on this machine by this user: the lock file decides, `gone_here`. A lake in this
         // process's memory has no claimer elsewhere)

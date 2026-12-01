@@ -272,7 +272,8 @@ impl Cluster {
             let mut reached: Option<Instant> = None; // (since when we reach the bucket the leader says it can't)
             let mut missed = false; // (the last beat went unanswered)
             let mut slow = false; // (…and wasn't refused at once: the leader may be there, slow to reach: `still_there`)
-            let mut there_since: Option<Instant> = None; // (since when the leader, past its lease, is still there by the bucket's word)
+            let mut there_since: Option<Instant> = None; // (since when the leader, past its lease, is still there by its bell's answer)
+            let mut ear: Option<crate::terms::Ear> = None; // (its bell, rung at the first slow beat: `still_there`)
             loop {
                 // A drained leader closes its door, then steps down (`node::run::Held::stop`): its followers take over
                 // then, not at their next beat up to a second on (invariant 210). So a beat unanswered is asked again
@@ -291,6 +292,11 @@ impl Cluster {
                 // (refused at once: nothing listens at the leader's address. Answered with an error, or not in time: a
                 // process may be there, slow to reach)
                 slow = missed && (answer.is_ok() || sent.elapsed() >= Duration::from_secs(1));
+                if slow && ear.is_none() && self.may_lead {
+                    // (rung now, not at the lease: its answer, a mark in `HEARD`, is in by then or soon after, so a
+                    // frozen leader is passed about as soon as before)
+                    ear = crate::terms::Ear::ring_slow(&store, &self.leader).await;
+                }
                 if self.may_lead && answer.as_ref().is_ok_and(|r| r.headers.contains_key(CUT_OFF_HEADER)) {
                     // The leader says it can't reach the bucket: no lease to wait out, no peer to
                     // ask. Take the next term once this node has reached the bucket for a few
@@ -326,7 +332,7 @@ impl Cluster {
                         *self.view_releases.lock().unwrap() = releases;
                         *self.last_ok.lock().unwrap() = Instant::now();
                         self.heard.store(true, std::sync::atomic::Ordering::Relaxed);
-                        there_since = None;
+                        (there_since, ear) = (None, None);
                     }
                     // A leader that stepped down is gone for good: the next term at once.
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
@@ -341,7 +347,7 @@ impl Cluster {
                     Err(_) if self.may_lead && if self.heard.load(std::sync::atomic::Ordering::Relaxed) { !self.leader_ok() } else { !alive(&store, &self.leader, Some(self.node.at(&lake))).await || deaf(&store, &self.leader, Some(self.node.at(&lake))).await } => match latest(&store).await {
                         Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]), // follow it
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
-                        Ok(_) if slow && self.still_there(&store, &lake, &mut there_since).await => {} // a leader there, slow to reach
+                        Ok(_) if slow && self.still_there(&store, ear.as_ref(), &mut there_since).await => {} // a leader there, slow to reach
                         Ok(_) => {
                             claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.ok(); // we win the term, or someone else does
                             self.node.life.restart("the leader stopped answering (and no peer hears it): the next term was claimed", &[]);
@@ -390,26 +396,33 @@ impl Cluster {
     /// Does the leader of our term answer? (A read-only node follows its commit stream only then.)
     pub async fn leader_alive(&self) -> bool { answers(&self.leader, &self.node).await }
 
-    /// Does another member still hear our leader (same term)?
-    /// A leader no follower hears, past its lease, whose beats weren't refused (`slow`): is it still there by the bucket's
-    /// word? A claim on this machine is while its process holds its lock file; one elsewhere that answers its bell
-    /// (`Term::bell`) is when rung, its mark fresh (`deaf`, `alive`). Then this follower doesn't take its term, for up to
-    /// `THERE` past the lease (`since`): a leader busy with a big fill on small machines, its link full of the fill's reads,
-    /// kept missing beats while it worked, and a follower took its term and ended the fill (12-01 on Google Cloud, 2 vCPUs a
-    /// node). One no follower reaches for longer is passed all the same, so writes through them don't stall for good. A
-    /// replicating leader, which doesn't answer its bell, is passed at its lease as before.
-    async fn still_there(&self, store: &Store, lake: &str, since: &mut Option<Instant>) -> bool {
-        let (t, first) = (&self.leader, since.is_none());
-        if since.get_or_insert_with(Instant::now).elapsed() >= THERE || !(t.bell || lock_path(t).is_some_and(|p| p.exists())) {
+    /// A leader no follower hears, past its lease, whose beats weren't refused (`slow`): is it still there? Its bell was rung
+    /// at the first slow beat (`terms::Ear::ring_slow`): a leader that marked itself since is there, busy, and this
+    /// follower doesn't take its term, for up to `THERE` past the lease (`since`); one silent for `HEARD` is frozen or gone,
+    /// and passed. (A leader busy with a big fill on small machines, its link full of the fill's reads, kept missing beats
+    /// while it worked, and a follower took its term and ended the fill: 12-01 on Google Cloud, 2 vCPUs a node.) Its lock
+    /// file can't tell: a frozen process holds it as a busy one does. One no follower reaches for longer than `THERE` is
+    /// passed all the same, so writes through them don't stall for good; one that doesn't answer its bell (an older
+    /// release's, a replicating one's: no `ear`) is passed at its lease, as before.
+    async fn still_there(&self, store: &Store, ear: Option<&crate::terms::Ear>, since: &mut Option<Instant>) -> bool {
+        let Some(ear) = ear else { return false };
+        let first = since.is_none();
+        if since.get_or_insert_with(Instant::now).elapsed() >= THERE {
             return false;
         }
-        let there = !deaf(store, t, Some(self.node.at(lake))).await && alive(store, t, Some(self.node.at(lake))).await;
-        if there && first {
-            eprintln!("the leader at {} answered none of this node's beats for the lease, but it is there (by its mark in the bucket): its term is kept up to {} s more", t.addr, THERE.as_secs());
+        match ear.gone(store).await {
+            Some(true) => false, // (rung, and silent for `HEARD`)
+            None => true,        // (rung, its answer not in yet: looked at again next beat)
+            Some(false) => {
+                if first {
+                    eprintln!("the leader at {} answered none of this node's beats for the lease, but it answered its bell: its term is kept up to {} s more", self.leader.addr, THERE.as_secs());
+                }
+                true
+            }
         }
-        there
     }
 
+    /// Does another member still hear our leader (same term)?
     async fn peer_sees_leader(&self) -> bool {
         let peers = self.view.lock().unwrap().clone(); // the last member list we were given
         for peer in peers.iter().filter(|p| **p != self.addr && **p != self.leader.addr) {

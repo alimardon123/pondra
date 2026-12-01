@@ -407,8 +407,8 @@ def spread():
 
 def isolate():
     lake, drop = harness.new_lake(), os.path.join(tempfile.mkdtemp(), "drop")
-    # (each node's temp folder its own, as on machines of their own: no node sees another's claim lock file, so a leader's
-    # bell says whether it is there, `Cluster::still_there`)
+    # (each node's temp folder its own, as on machines of their own: no node sees another's claim lock file. On one machine
+    # too, a leader's bell says whether it is there: `Cluster::still_there`)
     own = lambda: {"TMPDIR": tempfile.mkdtemp()}
     nodes = [Node(lake, A.port, env={"PONDRA_DROP_BEATS": drop, **own()}).start()]
     nodes += [Node(lake, A.port + i, env=own()).start() for i in (1, 2)]
