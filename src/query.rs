@@ -448,19 +448,27 @@ async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Table
     if names.is_empty() {
         return Ok(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?));
     }
+    Ok(aux.sql(&newest_of(meta, &names)).await?.into_view())
+}
+
+/// The query `upsert_view` reads its parts with (`parts`: the newest first): each part's rows tagged with its place, less
+/// the rows whose key a newer part has. Which part is each key's newest is worked out once, from the keys of every part
+/// but the oldest, so k parts make 2k - 1 scans and one join, not k(k+1)/2 scans and k - 1 joins (P1's upserts planned
+/// the merge for a fifth of their CPU: l1-wip/upsert-cost-1130.md). A filter on the key reaches every scan, through the
+/// join and the grouping.
+fn newest_of(meta: &TableMeta, parts: &[String]) -> String {
     let q = |c: &str| format!("\"{c}\"");
     let cols = |p: &str| meta.columns().map(|(c, _)| format!("{p}{}", q(c))).collect::<Vec<_>>().join(", ");
-    let keys = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
-    let on = meta.key.iter().map(|k| format!("s.{} = n.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
-    let parts: Vec<String> = names.iter().enumerate().map(|(i, src)| match i {
-        0 => format!("SELECT {} FROM \"{src}\"", cols("")),
-        _ => {
-            let newer = names[..i].iter().map(|n| format!("SELECT {keys} FROM \"{n}\"")).collect::<Vec<_>>().join(" UNION ALL ");
-            format!("SELECT {} FROM \"{src}\" s LEFT ANTI JOIN ({newer}) n ON {on}", cols("s."))
-        }
-    }).collect();
-    let sql = format!("SELECT {} FROM ({}){}", cols(""), parts.join(" UNION ALL "), live(meta));
-    Ok(aux.sql(&sql).await?.into_view())
+    let [only] = parts else {
+        let keys = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
+        let on = meta.key.iter().map(|k| format!("s.{} = n.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
+        let place = q("__part");
+        let tagged = |what: &str, parts: &[String]| parts.iter().enumerate().map(|(i, p)| format!("SELECT {what}, {i} AS {place} FROM \"{p}\"")).collect::<Vec<_>>().join(" UNION ALL ");
+        let rows = tagged(&cols(""), parts);
+        let newest = format!("SELECT {keys}, min({place}) AS {place} FROM ({}) GROUP BY {keys}", tagged(&keys, &parts[..parts.len() - 1]));
+        return format!("SELECT {} FROM (SELECT {} FROM ({rows}) s LEFT ANTI JOIN ({newest}) n ON {on} AND n.{place} < s.{place}){}", cols(""), cols("s."), live(meta));
+    };
+    format!("SELECT {} FROM \"{only}\"{}", cols(""), live(meta))
 }
 
 /// A table's reads under the names SQL knows its columns by (ADR-022): renamed columns aliased
@@ -1152,7 +1160,7 @@ pub fn sent() -> bool { SENT.try_with(|t| !t.is_empty()).unwrap_or(false) }
 
 tokio::task_local! {
     /// The memory of the last answer a request collected (`collect`), counted until the request's body
-    /// is sent: an answer sent in pieces (`statement::Rendered`) takes it over. Only the last one is kept:
+    /// is sent: an answer sent in pieces (`answer::Settled::Pieces`) takes it over. Only the last one is kept:
     /// an earlier statement's batches were dropped when that statement ended.
     pub static HELD: std::cell::RefCell<Option<MemoryReservation>>;
 }
@@ -2503,6 +2511,45 @@ mod tests {
         assert_eq!(rows(None, "SELECT v FROM generate_series(1, 100) AS g(v)").await?, 100);
         let set = ctx.state().create_logical_plan("SET datafusion.execution.batch_size = 100").await?;
         assert!(matches!(capped(set, Some(3))?, datafusion::logical_expr::LogicalPlan::Statement(_)), "a statement's plan as it is");
+        Ok(())
+    }
+
+    /// An upsert table's parts read as each key's row from the newest part that has it (`newest_of`), a deleted one left
+    /// out, with one part or four; and a filter on the key reaches every part's scan, through the join and the grouping.
+    #[tokio::test]
+    async fn an_upsert_tables_parts_read_as_each_keys_newest_row() -> anyhow::Result<()> {
+        use super::*;
+        use crate::store::TableMeta;
+        let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Utf8".into()), ("_deleted".into(), "Boolean".into())]);
+        meta.key = vec!["id".into()];
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let parts = [
+            "(1, 'p0', false), (2, 'p0', true)",               // (the newest: the log's tail)
+            "(2, 'p1', false), (3, 'p1', false)",
+            "(1, 'p2', false), (3, 'p2', false), (4, 'p2', false)",
+            "(4, 'p3', false), (5, 'p3', false)",              // (the oldest)
+        ];
+        for (i, rows) in parts.iter().enumerate() {
+            ctx.sql(&format!("CREATE TABLE p{i} AS SELECT * FROM (VALUES {rows}) AS t(id, v, \"_deleted\")")).await?.collect().await?;
+        }
+        let names: Vec<String> = (0..parts.len()).map(|i| format!("p{i}")).collect();
+        let all = |names: &[String]| format!("SELECT id, v FROM ({}) ORDER BY id", newest_of(&meta, names));
+        let cell = |b: &datafusion::arrow::record_batch::RecordBatch, c: usize, r: usize| datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap_or_default();
+        let rows = |sql: String| {
+            let ctx = &ctx;
+            async move {
+                let out = ctx.sql(&sql).await?.collect().await?;
+                anyhow::Ok(out.iter().flat_map(|b| (0..b.num_rows()).map(move |r| format!("{}:{}", cell(b, 0, r), cell(b, 1, r)))).collect::<Vec<_>>())
+            }
+        };
+        assert_eq!(rows(all(&names)).await?, ["1:p0", "3:p1", "4:p2", "5:p3"], "each key's newest row; 2's newest is a delete");
+        assert_eq!(rows(all(&names[1..2])).await?, ["2:p1", "3:p1"], "one part reads as itself");
+        let plan = ctx.sql(&format!("EXPLAIN SELECT v FROM ({}) WHERE id IN (3, 4)", newest_of(&meta, &names))).await?.collect().await?;
+        let shown = datafusion::arrow::util::pretty::pretty_format_batches(&plan)?.to_string();
+        let logical = shown.split("physical_plan").next().unwrap_or_default();
+        let lines: Vec<&str> = logical.lines().collect();
+        let filtered = lines.windows(2).filter(|w| w[0].contains("Filter:") && w[0].contains("Int64(3)") && w[1].contains("TableScan:")).count();
+        assert_eq!(filtered, 7, "the key filter right above all 7 scans (4 parts' rows, 3 newer parts' keys):\n{shown}");
         Ok(())
     }
 

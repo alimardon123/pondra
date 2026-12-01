@@ -97,6 +97,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                     };
                     match next {
                         Some(Event::Restart(why)) => {
+                            node.rejoining().await; // (its requests in flight answered first: the router stays till then, 11.11)
                             running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (no request reaches a node being halted)
                             halt(&held, Some(node));
                             if since.elapsed() >= Duration::from_secs(60) {

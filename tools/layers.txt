@@ -101,6 +101,7 @@ branch engine
 backup engine
 casts engine
 change engine
+follow engine
 constraints engine
 copy engine
 cursors engine
@@ -120,6 +121,7 @@ ext engine
 ext_names engine
 table_formats engine
 facts engine
+about engine
 find engine
 finish engine
 fresh engine

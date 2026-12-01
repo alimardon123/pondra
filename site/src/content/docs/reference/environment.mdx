@@ -129,7 +129,7 @@ A query is spread over the nodes of a cluster when that is cheaper than running 
 | `PONDRA_SPILL_DIR` | `PONDRA_CACHE_DIR` when set, else the temporary folder (your cache folder where the temporary one is held in memory) | the folder a node's queries spill to when they need more than their memory: sorts, aggregations, joins and shuffles |
 | `PONDRA_SPILL_GB` | that disk's free space, less what the lake keeps for itself | how much a node's queries may spill, written compressed (LZ4: `datafusion.execution.spill_compression=uncompressed` in `PONDRA_SQL_OPTIONS` writes it as it is). Past it a query is refused with SQLSTATE `53100`, saying to raise this. `0`: nothing spills, and a query that needs to is refused with `53200` |
 | `PONDRA_SPILL_FAN_IN` | 512 over the partitions, from 4 to 64; for the sorts feeding a window, the query memory a partition has in 8 MB, from 4 to 64 | how many spilled runs a merge (a sort's, a GROUP BY's) reads at once: one pass when its memory holds them all, and each pass more writes the rows again. Set, it is both numbers; `0` is DataFusion's own, no limit, where a sort's merge can take all of the query memory |
-| `PONDRA_SHUFFLE_MEMORY_MB` | `64` | rows a shuffle holds in memory before they go to disk |
+| `PONDRA_SHUFFLE_MEMORY_MB` | `64` | rows a shuffle's bucket holds in memory before they go to disk as a piece. All of a node's buckets together hold no more than its query memory lets them (`PONDRA_MEMORY_GB`): past that, the biggest go to disk first |
 | `PONDRA_LINK` | measured | the network between nodes as `ms,MB/s` (`0.5,1000`), instead of measuring it every 10 minutes |
 | `PONDRA_JOIN_ORDER` | `2` | how much cheaper a new join order must look before it is taken. `0` turns join reordering off |
 | `PONDRA_LANGUAGE` | `pondra` | the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too. The Postgres port's sessions read Pondra's SQL whatever it says, until one sets its own |
@@ -141,6 +141,7 @@ A query is spread over the nodes of a cluster when that is cheaper than running 
 |---|---|---|
 | `PONDRA_DRAIN_GRACE_SECS` | `0` | a node told to stop answers `GET /ready` with 503 for this long before it turns requests away, so a load balancer notices first ([upgrades](/pondra/guides/upgrades/#stop-a-node-without-dropping-work)) |
 | `PONDRA_DRAIN_SECS` | `30` | how long a stopping node waits for the requests that were running when it was told to stop to finish. Then a leader steps down and the node stops |
+| `PONDRA_REJOIN_DRAIN_SECS` | `10` | how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. `0`: it restarts at once |
 
 ## Housekeeping
 

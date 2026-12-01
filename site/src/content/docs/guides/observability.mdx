@@ -202,7 +202,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints) that failed; a rising count is a stall to look at |
 | `pondra_bucket_turns` | gauge | requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter) |
 | `pondra_bucket_turns_most` | gauge | the most requests it had at once there so far |
-| `pondra_cache_bytes` | gauge | what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index |
+| `pondra_cache_bytes` | gauge | what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index, a shuffle's buckets kept in memory for a step run again |
 | `pondra_catalog_records_total` | counter | catalog records this node read and wrote |
 | `pondra_files_planned_from_footers_total` | counter | table files a plan read the footer of: ones written before their catalog entries kept their columns' sizes (others are planned from their entries) |
 | `pondra_files_scanned_total` | counter | Parquet files queries read |
@@ -227,6 +227,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_shuffle_disk_bytes` | gauge | shuffle buckets on this node's disk now |
 | `pondra_shuffle_join_filters_total` | counter | shuffled joins whose probe side's scans were given every member's build keys as one filter |
 | `pondra_shuffle_joins_broadcast_total` | counter | shuffled joins gone broadcast after all: one side came out small, so it went whole to every node and the other stayed where it was hashed |
+| `pondra_shuffle_kept_written_bytes_total` | counter | of them, a shuffle's kept buckets' rows written to disk because the node needed the memory back (they are read from there if a step runs again) |
 | `pondra_shuffle_received_bytes_total` | counter | shuffle bytes this node's steps read |
 | `pondra_shuffle_reruns_total` | counter | shuffles whose steps ran at once on every member, given up whole and run again one step after another: `out_of_room`, a step ran out of disk or memory (53xxx); `failed`, any other failure |
 | `pondra_shuffle_skew` | gauge | worst bucket vs the average one in a shuffle here (1 = even) |

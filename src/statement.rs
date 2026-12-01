@@ -1,16 +1,16 @@
 //! Runs one statement for any door: the steps every door used to run before the engine, in one place. A door reads
-//! its wire into a `Request`, calls `run` with how it asks and what its encoding needs, and writes the `Answer` back
-//! in its own encoding (HTTP's, `HttpWire`, is here, as `sql` is). A plain query is answered by a key lookup, a remembered answer or a
+//! its wire into a `Request`, calls `run` with how it asks and what it takes of the answer (`answer::Takes`: a format, by
+//! one rule for every door, `written`, or the rows), and sends the `answer::Answer` back. A plain query is answered by a key lookup, a remembered answer or a
 //! run; anything else is a script. The steps every `/sql` takes are here too (`sql`), for every door that reads one.
 
 use crate::audit;
 use crate::routines::{self, Request, Who};
+use crate::answer::Takes;
 use crate::app::{App, Kept};
 use crate::temp;
 use anyhow::Result;
 use bytes::Bytes;
 use datafusion::arrow::record_batch::RecordBatch;
-use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,92 +28,51 @@ impl How<'_> {
     pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None };
 }
 
-/// What a door's wire needs from the core's path, and nothing more.
-pub trait Wire: Send + Sync {
-    /// What this door's own caller takes: HTTP's `Rendered`, Postgres's and Flight's batches, MCP's JSON.
-    type Own: Send;
-    /// The results cache's name for this encoding (the key's start); None keeps nothing, and `remembers` isn't asked.
-    fn kept_as(&self) -> Option<Cow<'_, str>>;
-    /// This caller's answer from the rows, and the bytes to keep and share (None: not kept), as `App::remembered`'s
-    /// run gives them. It runs inside `audit::statement`, so a refusal while writing the answer is the statement's.
-    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, Self::Own)>;
-    /// Does a key lookup's JSON answer this wire as it is (`serve::point_sql`: HTTP's JSON)?
-    fn takes_point_json(&self) -> bool {
-        false
-    }
-    /// The format a query's answer is handed over in, in pieces, as its plan makes them (`query::arm`); None: collected.
-    fn pieces(&self, _query: &str) -> Option<Option<&str>> {
-        None
-    }
-}
-
-/// What `run` gives its door: the wire's own bytes (a key lookup's, or another run's remembered answer), this run's
-/// answer as the wire's `encode` made it, the rows for the door to write (a script's last answer), a statement's
-/// outcome that isn't rows, or `Sent`: the answer went to the door in pieces as its plan made them (`query::handed`).
-pub enum Answer<O> {
-    Kept(Bytes),
-    Own(O),
-    Rows(Vec<RecordBatch>),
-    Done(Value),
-    Sent,
-}
-
-/// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as `wire` encodes it. It is read in
+/// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as its door `takes` it (None: it
+/// went to the door in pieces as its plan made them, `query::handed`, and the door has it). It is read in
 /// a context of its own (`context::scope`), and a script's statements each in theirs (`routines::one`). An error that
 /// stood at a spot in the text as sent says where (`parsed::located`, E1). Every door's entry, and through `run_rows`
 /// every caller's inside the node: no other runs SQL from its start (step 8, l6/step8-run-plan.md; `only_run_starts_sql`).
-pub async fn run<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
+pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let sent = req.sql.clone();
-    crate::context::scope(run_in(app, req, how, who, wire)).await.map_err(|e| crate::parsed::located(&sent, e))
+    let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
+    crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))
 }
 
-async fn run_in<W: Wire>(app: &App, mut req: Request, how: How<'_>, who: Who, wire: &W) -> Result<Answer<W::Own>> {
+async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let read = in_its_language(crate::set::language(), &mut req)?; // (phase 1: the session's language read once, as the request arrives; what follows reads Pondra's SQL)
-    Ok(match ran(app, req, how, who, wire, !read).await? {
+    Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
-        Ran::Script(whole) => match whole.status.said {
-            Some(v) => Answer::Done(v),
-            None => Answer::Rows(whole.rows),
-        },
+        Ran::Script(whole) => Some(match whole.status.said {
+            Some(v) => crate::answer::Answer::done(v),
+            None => written(whole.rows, takes, &app.lake)?.1, // (a script's last rows, as its door takes a query's)
+        }),
     })
 }
 
 /// `run` for a caller inside the node that takes the answer whole: a task's tick, a file's or a notebook's SQL, a
 /// project's apply and its tests, Iceberg's REST, MCP's procedure tools. Its SQL is Pondra's, as stored or made, so no
 /// session's language reads it (phase 1 is a door's: a procedure a Spark session calls runs as written). Nothing it
-/// asks is answered from a door's results cache or kept in one (`Rows`).
+/// asks is answered from a door's results cache or kept in one (`Takes::Rows`).
 pub async fn run_rows(app: &App, req: Request, how: How<'_>, who: Who) -> Result<crate::answer::Whole> {
     let sent = req.sql.clone(); // (an error that stood at a spot in the text as sent says where, as `run` says it: `parsed::located`)
-    match crate::context::scope(ran(app, req, how, who, &Rows, true)).await.map_err(|e| crate::parsed::located(&sent, e))? {
-        Ran::Plain(answer) => answer.whole(),
+    match crate::context::scope(ran(app, req, how, who, Takes::Rows, true)).await.map_err(|e| crate::parsed::located(&sent, e))? {
+        Ran::Plain(answer) => whole(answer).await,
         Ran::Script(whole) => Ok(whole),
     }
 }
 
-/// The wire of a caller that takes the rows (`run_rows`, MCP's write tool): no results cache's name, so nothing is
-/// remembered under a door's key or answered from one; no pieces.
-pub struct Rows;
-
-impl Wire for Rows {
-    type Own = Vec<RecordBatch>;
-    fn kept_as(&self) -> Option<Cow<'_, str>> { None }
-    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, Vec<RecordBatch>)> { Ok((None, rows)) }
-}
-
-impl Answer<Vec<RecordBatch>> {
-    /// The answer `Rows` gave, whole: its rows, or what a statement that isn't a query said.
-    pub fn whole(self) -> Result<crate::answer::Whole> {
-        match self {
-            Answer::Own(rows) | Answer::Rows(rows) => Ok(crate::answer::Whole::rows(rows)),
-            Answer::Done(said) => Ok(crate::answer::Whole::done(said)),
-            Answer::Kept(_) | Answer::Sent => anyhow::bail!("an answer kept or sent in pieces, which a caller of rows never asks for"),
-        }
+/// An answer `run` gave rows for (`Takes::Rows`), whole: its rows, or what a statement that isn't a query said.
+pub async fn whole(answer: Option<crate::answer::Answer>) -> Result<crate::answer::Whole> {
+    match answer {
+        Some(answer) => answer.whole().await,
+        None => anyhow::bail!("an answer sent in pieces, which a caller of rows never asks for"),
     }
 }
 
-/// What a request ran as: one plain statement, its answer as its wire made it; or a script, its last answer whole.
-enum Ran<O> {
-    Plain(Answer<O>),
+/// What a request ran as: one plain statement, its answer as its door takes it (`run`); or a script, its last answer whole.
+enum Ran {
+    Plain(Option<crate::answer::Answer>),
     Script(crate::answer::Whole),
 }
 
@@ -122,7 +81,7 @@ enum Ran<O> {
 /// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
 /// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
 /// (`codes::placed`), E1.
-async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W, as_sent: bool) -> Result<Ran<W::Own>> {
+async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
@@ -131,7 +90,7 @@ async fn ran<W: Wire>(app: &App, req: Request, how: How<'_>, who: Who, wire: &W,
         if let Some((sent, one)) = plain_of(app, &req.sql, &who.scope).await? {
             if !crate::txn::open() {
                 crate::query::mark("request read and checked");
-                let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, wire)).await; // (the audit log and history keep it as it was sent)
+                let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, takes)).await; // (the audit log and history keep it as it was sent)
                 // (a place in its plan is one in the caller's text when no language read changed it, and the door and the
                 // front left the text as it came, or changed only its tree: E1)
                 return answer.map(Ran::Plain).map_err(|e| match as_sent {
@@ -412,41 +371,45 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 
 /// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`): the key lookup, the
 /// remembered answer or the run, on the front's `Expanded` (its text is the key and what is audited).
-pub(crate) async fn query<W: Wire>(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, wire: &W) -> Result<Answer<W::Own>> {
+pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
-    if wire.takes_point_json() && !crate::temp::mentioned(one) {
+    if takes.takes_point_json() && !crate::temp::mentioned(one) {
         if let Some(body) = crate::serve::point_sql(&app.lake, one, scope).await? {
-            return Ok(Answer::Kept(body.into())); // a key lookup: no planning (of the columns its caller may read: `serve::point`)
+            return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), body.into()))); // a key lookup: no planning (of the columns its caller may read: `serve::point`)
         }
     }
     // The program that started the node (`files`) has its answers remembered apart, run with its
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
-    let remembered = match wire.kept_as() {
+    let remembered = match takes.kept_as() {
         Some(_) if scope.max_rows().is_some() => None, // (a cut answer says so each time it is asked: `answer::cut`)
         Some(kept) => app.remembers(one, scope).await.map(|version| (kept, version)),
         None => None,
     };
     let Some((kept, version)) = remembered else {
         crate::query::mark("answer kept?");
-        return Ok(run_once(app, how, front, files, scope, wire).await?.1);
+        return Ok(run_once(app, how, front, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
     let key = format!("{kept}|{}|{}|{}|{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
-    Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, files, scope, wire)).await? {
-        Kept::Bytes(body) => Answer::Kept(body),
+    Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, files, scope, takes)).await? {
+        Kept::Bytes(body) => Some(crate::answer::Answer::written(takes.format(), empty(), body)),
         Kept::Own(answer) => answer,
     })
 }
 
-/// One run of the query, as `remembered` runs it for everyone asking at the same moment: the answer encoded for the wire
-/// (inside the statement's audit), with the bytes to keep when it has them; `Sent` when the plan already handed the
+/// No columns: the schema of an answer that comes as bytes written whole, which carry their own.
+fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arrow::datatypes::Schema::empty()) }
+
+/// One run of the query, as `remembered` runs it for everyone asking at the same moment: the answer as its door takes
+/// it (inside the statement's audit), with the bytes to keep when it has them; None when the plan already handed the
 /// answer to the door.
-async fn run_once<W: Wire>(app: &App, how: &How<'_>, front: &crate::front::Expanded, files: bool, scope: &crate::rights::Scope, wire: &W) -> Result<(Option<Bytes>, Answer<W::Own>)> {
+async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
     let batches = {
-        // (an answer in a format that streams may be sent to the door from its plan: `query::collect_or_send`)
-        let _armed = wire.pieces(&front.text).map(crate::query::arm);
+        // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
+        // EXPLAIN's is collected)
+        let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);
         crate::app::answering(async {
             match files {
                 true => app.query_as(&crate::sys::planned(&front.text)?, Some("0"), true, scope).await, // (a file here: this node only)
@@ -456,11 +419,28 @@ async fn run_once<W: Wire>(app: &App, how: &How<'_>, front: &crate::front::Expan
         .await?
     };
     if crate::query::handed().is_some() {
-        return Ok((None, Answer::Sent)); // (its answer went to the door in pieces as its plan made them)
+        return Ok((None, None)); // (its answer went to the door in pieces as its plan made them)
     }
-    let (keep, own) = wire.encode(batches)?;
+    let (keep, answer) = written(batches, takes, &app.lake)?;
     crate::query::mark("answer rendered");
-    Ok((keep, Answer::Own(own)))
+    Ok((keep, Some(answer)))
+}
+
+/// Rows as their door takes them, by one rule for every door that asks for a format (HTTP's `?format=`, the console's
+/// typed page, Flight's Arrow): a typed answer's first page as many rows as `?rows=` says; past what the results cache
+/// keeps (`big`), in pieces for a format that streams (`query::hand_out`), each written as its
+/// client reads it, so its first bytes go before the last are written; else written whole (`render`), with the bytes
+/// the results cache keeps. A door that takes rows (`Takes::Rows`) gets them as they are.
+fn written(batches: Vec<RecordBatch>, takes: Takes<'_>, lake: &crate::store::Lake) -> Result<(Option<Bytes>, crate::answer::Answer)> {
+    let Takes::Format { format, rows } = takes else { return Ok((None, crate::answer::Answer::rows(batches))) };
+    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(empty);
+    let keep = |b: &[RecordBatch]| crate::pages::keep(lake, b); // (a typed answer's rows, kept by its lake for their later pages)
+    let body: Bytes = match (format, rows) {
+        (Some("typed"), Some(n)) => crate::answer::typed(&batches, n.clamp(1, crate::answer::MOST), &keep)?.into(),
+        (format, _) if crate::answer::streams(format) && big(&batches) => return Ok((None, crate::query::hand_out(batches, format, crate::query::take_held(), &lake.node)?)),
+        (format, _) => crate::answer::render(&batches, format, &keep)?,
+    };
+    Ok((Some(body.clone()), crate::answer::Answer::written(format, schema, body)))
 }
 
 /// `POST /sql`'s options, as the HTTP door reads them from its query string (`axum`'s `Query`): what each one asks is its comment.
@@ -519,29 +499,9 @@ pub fn notices(heard: &[crate::answer::Notice]) -> Option<String> {
 /// What one `/sql` request answers, by any door that reads one (the HTTP door, a page): its reply, the notices its
 /// statements said, and its session, which the door says it holds while it has temporary tables (`temp::Sessions::holds`).
 pub struct Said {
-    pub reply: anyhow::Result<Reply>,
+    pub reply: anyhow::Result<crate::answer::Settled>,
     pub heard: Vec<crate::answer::Notice>,
     pub session: Option<String>,
-}
-
-/// A `/sql` answer: rows as its wire renders them, or a statement's outcome that isn't rows (JSON).
-pub enum Reply {
-    Rendered(Rendered),
-    Done(Value),
-}
-
-/// An answer as the HTTP door sends it: rendered whole (what `Results` keeps and the others asking at
-/// the same moment share), or as a body in pieces, for an answer too big to render as one, or
-/// `Sent`: its answer went to the door in pieces as its plan made them (`query::collect_or_send`), and the
-/// door already has its body (`sql`).
-pub enum Rendered {
-    Whole(Bytes),
-    /// An answer already collected, sent in pieces of about 1 MB of Arrow, each written as `render` writes its rows
-    /// (`query::hand_out`), so the pieces together are the answer's bytes. The first piece is written before the body
-    /// starts, so a format that can't write the answer's columns (a list in CSV) is refused as `render` refuses it,
-    /// with its message; a failure later cuts the body short. (The door sends it: `server::pieces`.)
-    Pieces(crate::answer::Answer),
-    Sent,
 }
 
 /// `f` in the scope a `/sql` request's statement runs in: its session's temporary tables, views and variables (`session`), and
@@ -578,8 +538,16 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     let statement = Box::pin(crate::query::traced(crate::python::holder(vars.is_some(), applied)));
     // (what it said before its first piece is in the header; what it says later goes with its answer's End)
     match crate::query::told(&node, statement, true, ended).await {
-        (crate::query::Told::Done(out), heard) => Said { reply: out, heard, session },
-        (crate::query::Told::Handed(h), heard) => Said { reply: Ok(Reply::Rendered(Rendered::Pieces(h))), heard, session },
+        (crate::query::Told::Done(out), heard) => Said { reply: settled(out).await, heard, session },
+        (crate::query::Told::Handed(h), heard) => Said { reply: Ok(crate::answer::Settled::Pieces(h)), heard, session },
+    }
+}
+
+/// What a statement's answer settled as, as HTTP sends it (`Answer::settled`); `Sent` for one already handed to the door.
+async fn settled(out: Result<Option<crate::answer::Answer>>) -> Result<crate::answer::Settled> {
+    match out? {
+        Some(answer) => answer.settled().await,
+        None => Ok(crate::answer::Settled::Sent),
     }
 }
 
@@ -594,7 +562,7 @@ pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> anyhow::Result
 }
 
 /// `sql`'s statement, as HTTP asks it: its text as its content type says (`routines::Request`), how it asks (`How`), and who.
-async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth::Principal, headers: http::HeaderMap, body: Bytes) -> anyhow::Result<Reply> {
+async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth::Principal, headers: http::HeaderMap, body: Bytes) -> anyhow::Result<Option<crate::answer::Answer>> {
     let kind = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default();
     let req = crate::routines::Request::read(kind, &body)?;
     // (a Python procedure's own calls, through the token lent to it; anyone else's is a first call)
@@ -602,64 +570,15 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
     let depth = headers.get("x-pondra-depth").filter(|_| lent).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
     let who = Who { depth, ..Who::signed(by, role, owner(&app.lake, &app.auth, &headers)) };
     let how = How { job: p.job.as_deref(), spread: p.spread.as_deref(), after: p.after, stale: p.stale_ms.map(Duration::from_millis) };
-    Ok(match crate::statement::run(&app, req, how, who, &HttpWire(&p, &app.lake)).await? {
-        Answer::Kept(body) => Reply::Rendered(Rendered::Whole(body)),
-        Answer::Own(r) => Reply::Rendered(r),
-        Answer::Rows(batches) => Reply::Rendered(answer(&batches, &p, &app.lake)?),
-        Answer::Done(v) => Reply::Done(v),
-        Answer::Sent => Reply::Rendered(Rendered::Sent),
-    })
+    crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows }).await
 }
 
-/// HTTP's encoding of an answer, for `statement::run`: JSON (or the format `?format=` names), with the console's typed
-/// first page of `?rows=` rows.
-struct HttpWire<'a>(&'a SqlParams, &'a crate::store::Lake);
-
-impl Wire for HttpWire<'_> {
-    type Own = Rendered;
-    fn kept_as(&self) -> Option<Cow<'_, str>> {
-        // (the key starts with the format, JSON when none is given, then a typed first page's rows; an agent answer's
-        // budget is its session's, so one cut to another budget is never this one)
-        let format = match self.0.format.as_deref().unwrap_or("json") {
-            "agent" => Cow::Owned(format!("agent:{}", crate::answer::agent_budget())),
-            format => Cow::Borrowed(format),
-        };
-        Some(match self.0.rows {
-            None => format,
-            Some(n) => Cow::Owned(format!("{format}:{n}")),
-        })
-    }
-    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, Rendered)> {
-        let r = answer(&rows, self.0, self.1)?;
-        let keep = match &r {
-            Rendered::Whole(b) => Some(b.clone()),
-            Rendered::Pieces(_) | Rendered::Sent => None, // (a big answer: sent to its own caller only)
-        };
-        Ok((keep, r))
-    }
-    fn takes_point_json(&self) -> bool {
-        self.0.format.as_deref().unwrap_or("json") == "json"
-    }
-    fn pieces(&self, query: &str) -> Option<Option<&str>> {
-        (crate::answer::streams(self.0.format.as_deref()) && !crate::explain::asked(query)).then_some(self.0.format.as_deref())
-    }
-}
-
-/// Rows as `p` asks: `render`'s, a typed answer's first page as many rows as `?rows=` says, or, from
-/// `PONDRA_STREAM_MB` of Arrow up, in pieces (`query::hand_out`).
-fn answer(batches: &[RecordBatch], p: &SqlParams, lake: &crate::store::Lake) -> Result<Rendered> {
-    let keep = |b: &[RecordBatch]| crate::pages::keep(lake, b); // (a typed answer's rows, kept by its lake for their later pages)
-    match (p.format.as_deref(), p.rows) {
-        (Some("typed"), Some(n)) => Ok(Rendered::Whole(crate::answer::typed(batches, n.clamp(1, crate::answer::MOST), &keep)?.into())),
-        (format, _) if crate::answer::streams(format) && big(batches) => Ok(Rendered::Pieces(crate::query::hand_out(batches.to_vec(), format, crate::query::take_held(), &lake.node)?)),
-        (format, _) => Ok(Rendered::Whole(crate::answer::render(batches, format, &keep)?)),
-    }
-}
-
-/// Is an answer big enough to send in pieces (`query::stream_bytes`: `PONDRA_STREAM_MB` of Arrow)?
+/// Is an answer too big for the results cache to keep (`Results::BIGGEST` of Arrow), or past `PONDRA_STREAM_MB` when that
+/// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
+/// over Flight took 17% longer.)
 fn big(batches: &[RecordBatch]) -> bool {
     let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new(); // (as `query::collect` counts it)
-    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() >= crate::query::stream_bytes()
+    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
 }
 
 #[cfg(test)]
@@ -706,14 +625,14 @@ mod tests {
     }
 
     /// A caller inside the node is answered from no door's results cache and keeps nothing in one, whole.
-    #[test]
-    fn a_caller_inside_the_node_keeps_no_answer() {
-        use super::Wire;
-        assert!(super::Rows.kept_as().is_none() && super::Rows.pieces("SELECT 1").is_none() && !super::Rows.takes_point_json());
+    #[tokio::test]
+    async fn a_caller_inside_the_node_keeps_no_answer() {
+        let rows = crate::answer::Takes::Rows;
+        assert!(rows.kept_as().is_none() && rows.pieces().is_none() && !rows.takes_point_json());
         let said = serde_json::json!({"command": "INSERT 0 1"});
-        let done = super::Answer::<Vec<datafusion::arrow::record_batch::RecordBatch>>::Done(said.clone()).whole().unwrap();
+        let done = super::whole(Some(crate::answer::Answer::done(said.clone()))).await.unwrap();
         assert_eq!(done.status.said, Some(said));
-        assert!(super::Answer::<Vec<datafusion::arrow::record_batch::RecordBatch>>::Sent.whole().is_err());
+        assert!(super::whole(None).await.is_err(), "an answer sent in pieces is never a caller's rows");
     }
 
     /// A Spark session's request is Pondra's SQL once read: each statement by Spark's grammar and turned, Pondra's own

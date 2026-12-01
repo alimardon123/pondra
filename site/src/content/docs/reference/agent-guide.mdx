@@ -24,7 +24,7 @@ Over MCP, at `POST /mcp` on the node's HTTP port. These are its tools:
 {/* agent:tools */}
 | Tool | What it does |
 |---|---|
-| `list_tables` | Every table and view, as SQL names it (schema.table in a schema other than public; attached lakes' as lake.table or lake.schema.table): its columns; its kind — append, upsert (a primary key: the newest row per key wins), merge (rows per key combine, e.g. sum) or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row. |
+| `list_tables` | Every table and view, as SQL names it (schema.table in a schema other than public; attached lakes' as lake.table or lake.schema.table): its columns; its kind — append, upsert (a primary key: the newest row per key wins), merge (rows per key combine, e.g. sum) or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row. A table, a view and a column may also say what they mean: a label, synonyms (other words people use for it) and instructions, a column its format and unit, a table or view its hierarchy (drill levels, coarsest first); a view lists only the columns that do. `schemas` gives what the schemas of these tables say, their instructions among it: read them before you query. |
 | `query` | Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' order, `total`, and `next`, the first row left out, when the answer was cut at agent_answer_bytes (32768 bytes; SET agent_answer_bytes in a session for more), and `pages`, the id the whole answer is kept under: the page tool gives its rows from `next` on, the same rows in the same order. `WHERE key = …` on an upsert table is a fast point lookup. Vector search: ORDER BY cosine_distance(embedding, [0.1, …]) LIMIT k. In a session (see write) it reads the transaction's snapshot and its own writes, and the session's variables. |
 | `page` | More rows of an answer query or write cut: its rows from `from` on, cut at agent_answer_bytes (32768 bytes) as query's are, with `total`, and `next` while more are left. They are the rows of the answer as it was sent, kept for 20 minutes after it was last read; past that, or for another user's, it is an error (SQLSTATE 55000): run the query again. |
 | `write` | Runs any script: one statement or several, a SELECT or a CALL among them, and BEGIN … COMMIT or ROLLBACK (see below). INSERT, UPDATE or DELETE; CREATE/DROP of a TABLE, VIEW, MATERIALIZED VIEW or SCHEMA. Outside a transaction, committed and durable when this returns. Needs a write token; CREATE and DROP an admin token. In a session (the client keeps the Mcp-Session-Id that initialize gave, as MCP's SDKs do), BEGIN … COMMIT and ROLLBACK make a transaction, committed as one; without a session each call is on its own. A session idle for PONDRA_SESSION_IDLE_SECS (3600) ends, its transaction rolled back, and its next call is HTTP 404: send initialize again. |
@@ -39,6 +39,8 @@ the body of `POST /sql`; the answer is JSON rows. Over the Postgres port, any Po
 
 Before you write a query, look at what is there, and read what the owners wrote about it:
 
+- What the owners wrote of the whole database (`COMMENT ON DATABASE`) ends MCP's opening words, after "About this
+  database". It names the domain and its terms: read it first.
 - `list_tables` (MCP), or `SHOW TABLES`, lists every table and view. A table's **kind** tells you how to read it:
   - **append**: every row ever written;
   - **upsert**: a primary key, and the newest row per key wins, so each key's current row is the one you see;
@@ -194,19 +196,32 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER MATERIALIZED VIEW IF EXISTS … RENAME` | a view's new name: a materialized view keeps its own |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … AFTER`, `ALTER MATERIALIZED VIEW … ALTER … AFTER`, `ALTER VIEW … ALTER COLUMN … AFTER`, `ALTER VIEW … ALTER … AFTER` | puts a view's column after another |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … FIRST`, `ALTER MATERIALIZED VIEW … ALTER … FIRST`, `ALTER VIEW … ALTER COLUMN … FIRST`, `ALTER VIEW … ALTER … FIRST` | puts a view's column first in SQL's order |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … RESET (`, `ALTER MATERIALIZED VIEW … ALTER … RESET (` | takes keys of what a materialized view's column means off |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET (`, `ALTER MATERIALIZED VIEW … ALTER … SET (` | what a materialized view's column means: its label, synonyms, format, unit and instructions (semantic layer) |
 | `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name |
 | `ALTER MATERIALIZED VIEW … RENAME` | a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one) |
+| `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off |
+| `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means: its label, synonyms, instructions and hierarchy (semantic layer) |
 | `ALTER RECIPIENT` | a recipient's token, rotated |
 | `ALTER ROLE` | a role's superuser, sign-in and limits |
+| `ALTER SCHEMA … RESET (` | takes keys of what a schema means off |
+| `ALTER SCHEMA … SET (` | what a schema means: its label, synonyms and instructions (semantic layer) |
 | `ALTER SEQUENCE` | a sequence's options, its next value (RESTART) or its name |
 | `ALTER SHARE` | a share's tables: ADD TABLE, REMOVE TABLE |
 | `ALTER TABLE … ALTER COLUMN … AFTER`, `ALTER TABLE … ALTER … AFTER` | puts a column after another in SQL's order |
 | `ALTER TABLE … ALTER COLUMN … FIRST`, `ALTER TABLE … ALTER … FIRST` | puts a column first in SQL's order |
+| `ALTER TABLE … ALTER COLUMN … RESET (`, `ALTER TABLE … ALTER … RESET (` | takes keys of what a table's column means off |
+| `ALTER TABLE … ALTER COLUMN … SET (`, `ALTER TABLE … ALTER … SET (` | what a table's column means: its label, synonyms, format, unit and instructions (semantic layer) |
+| `ALTER TABLE … RESET (` | takes keys of what a table means off (its SET (label = …) is read with its options) |
 | `ALTER TASK` | suspends or resumes a task |
 | `ALTER TYPE` | an enum's new label (ADD VALUE) or its name |
 | `ALTER USER` | a user's password, superuser, sign-in and limits |
 | `ALTER VIEW IF EXISTS … RENAME` | renames a view |
+| `ALTER VIEW … ALTER COLUMN … RESET (`, `ALTER VIEW … ALTER … RESET (` | takes keys of what a view's column means off |
+| `ALTER VIEW … ALTER COLUMN … SET (`, `ALTER VIEW … ALTER … SET (` | what a view's column means: its label, synonyms, format, unit and instructions (semantic layer) |
 | `ALTER VIEW … RENAME` | renames a view (dbt's ALTER VIEW v RENAME TO w) |
+| `ALTER VIEW … RESET (` | takes keys of what a view means off |
+| `ALTER VIEW … SET (` | what a view means: its label, synonyms, instructions and hierarchy (semantic layer) |
 | `ATTACH` | another lake's tables, or a Delta, Iceberg or shared table's, or a connection's, by name |
 | `BACKUP DATABASE` | a database's backup, a lake of its own (ADR-070) |
 | `COMMENT IF EXISTS ON` | a comment on an object, where it is there |

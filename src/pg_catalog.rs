@@ -405,28 +405,20 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         let comments = cols.iter().filter_map(|(c, ..)| Some((c.clone(), notes.get(&format!("column/{name}/{c}"))?.clone()))).collect();
         rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: view.into(), kind: 'v', columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
     }
-    // A user granted some tables sees those, and of one granted by columns those columns, as at every other
-    // listing (`ddl::listed_for`, invariant 382). Postgres's pg_class names every table; Pondra names none its
-    // reader may not read, so a BI tool's table list is the user's.
+    // A user granted some tables sees those, and of one granted by columns those columns, by every listing's rule
+    // (`ddl::seen`, invariant 382). Postgres's pg_class names every table; Pondra names none its reader may not read,
+    // so a BI tool's table list is the user's.
     let mut hidden: BTreeMap<u32, Vec<String>> = BTreeMap::new(); // (each relation's columns its reader may not read)
     if !scope.whole() {
         // (a lake attached here, under `USE`, is read by the grants naming its tables, `l.t`, as its reads are: 11-09 audit L1)
-        let granted = |table: String| match attached {
-            Some(db) => scope.columns_named(&format!("{db}.{table}")),
-            None => scope.columns(&table),
-        };
-        // (a table a grant's filter on its rows reads in part: its count and size are its hidden rows' too, so unknown)
-        let filtered = |table: String| match attached {
-            Some(db) => scope.rows_named(&crate::rights::Privilege::Select, &format!("{db}.{table}")).is_some(),
-            None => scope.rows(&crate::rights::Privilege::Select, &table).is_some(),
-        };
-        for r in rels.iter_mut().filter(|r| r.kind != 'v' && filtered(crate::text::join(&r.schema, &r.name))) {
-            (r.rows, r.bytes) = (None, 0);
-        }
-        rels.retain_mut(|r| match granted(crate::text::join(&r.schema, &r.name)) {
+        rels.retain_mut(|r| match crate::ddl::seen(scope, attached, &r.schema, &r.name) {
             None => false,
-            Some(None) => true,
-            Some(Some(these)) => {
+            Some(seen) => {
+                // (a table a grant's filter on its rows reads in part: its count and size are its hidden rows' too, so unknown)
+                if seen.filtered && r.kind != 'v' {
+                    (r.rows, r.bytes) = (None, 0);
+                }
+                let Some(these) = seen.shown else { return true };
                 let gone: Vec<String> = r.columns.iter().map(|(c, ..)| c.clone()).filter(|c| !these.contains(c)).collect();
                 r.columns.retain(|(c, ..)| these.contains(c));
                 // (and what names one: its key, a constraint or CHECK over it, its comment, so no definition names a
@@ -1416,12 +1408,13 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
 
 /// Postgres's catalog, its functions and its `information_schema` in `ctx`, for a client logged in as `user`.
 pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) -> Result<()> {
-    let lower = sql.to_lowercase();
+    let code = code(sql);
+    let words: std::collections::HashSet<&str> = code.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
     let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (whose the session is: what its catalog shows)
     // (a view's columns: its `attnum`s and a key's `conkey`, which name them, need them too)
-    let columns = ["pg_attribute", "pg_constraint", "information_schema", "columns"].iter().any(|w| lower.contains(w));
+    let columns = ["pg_attribute", "pg_constraint", "information_schema", PG_INFO, "columns"].iter().any(|w| words.contains(w));
     // (and the log's rows only for SQL that sizes tables: they cost a read of the log tail's entries)
-    let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| lower.contains(w));
+    let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
     // and its name as `table_catalog` and `current_database`'s row; the list of databases stays this node's)
     let l = match crate::path::current(lake) {
@@ -1438,7 +1431,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
     let pg = Arc::new(MemorySchemaProvider::new());
-    let want = |t: &str| lower.contains(t); // (a table's name, as the rewritten statement has it)
+    let want = |t: &str| words.contains(t); // (a table's name, as the rewritten statement has it)
     for (name, t) in tables(&l, &want)? {
         pg.register_table(name.to_string(), t)?;
     }
@@ -1453,6 +1446,19 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
 }
 
 const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
+
+/// `sql`'s code, lowercased, for the words of the tables it reads: its strings and comments left out (a quoted name is
+/// code). dbt's list of what reads what says `'information_schema'` in a string: every view was planned for its columns,
+/// 64 ms on a lake of 150 tables and 150 views; and `pg_tables` isn't information_schema's `tables` (12-01 dbt bench).
+fn code(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    crate::text::stretches(sql, |s, r| match s {
+        crate::text::Stretch::Code => out.push_str(&sql[r]),
+        crate::text::Stretch::Quoted if sql[r.clone()].starts_with('"') => out.push_str(&sql[r]),
+        _ => out.push(' '),
+    });
+    out.to_lowercase()
+}
 const INFO_TABLES: &[&str] = &["schemata", "tables", "columns", "views", "table_constraints", "key_column_usage", "routines", "referential_constraints", "constraint_column_usage", "sequences",
     "table_privileges", "column_privileges", "routine_privileges"];
 
@@ -2070,6 +2076,16 @@ mod tests {
         for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'"] {
             assert!(!names_catalog(sql), "{sql}");
         }
+    }
+
+    /// The words a catalog query's tables are found by are its code's: not a string's or a comment's, and a quoted name's too.
+    #[test]
+    fn a_catalog_query_reads_the_tables_its_code_names() {
+        let c = code("SELECT relname FROM pg_catalog.pg_class /* columns */ WHERE nspname != 'information_schema' -- pg_attribute\n");
+        assert!(c.contains("pg_class") && !c.contains("information_schema") && !c.contains("columns") && !c.contains("pg_attribute"), "{c}");
+        assert!(code(r#"SELECT * FROM "pg_information_schema"."COLUMNS""#).contains("\"columns\""));
+        let e = code("SELECT E'pg_stat' AS x, $$pg_class$$ AS y");
+        assert!(!e.contains("pg_stat") && !e.contains("pg_class") && e.contains(" as x"), "{e}");
     }
 
     #[test]

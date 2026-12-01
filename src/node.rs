@@ -137,6 +137,7 @@ pub struct Native {
     settings: crate::settings::Values, // (the node's, which the processes it starts are handed: `lead_elsewhere`)
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
+    node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
 }
 
 /// A node's state as the code below the hosts sees it, with this host's lifecycle: a guest's when `guest`.
@@ -146,12 +147,18 @@ pub fn native(guest: bool) -> Arc<crate::node_state::NodeState> { native_with(gu
 /// `native`, the node starting with `settings` (`Options::settings`) under `host` (`Options::host`).
 pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: Option<Host>, given: &crate::node_state::Given) -> Arc<crate::node_state::NodeState> {
     let claims = Arc::<crate::node_state::Claims>::default();
-    crate::node_state::NodeState::claiming(Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone() }), settings, claims, given)
+    let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default() });
+    let node = crate::node_state::NodeState::claiming(native.clone(), settings, claims, given);
+    let _ = native.node.set(Arc::downgrade(&node));
+    node
 }
 
 impl crate::lifecycle::Lifecycle for Native {
     fn stop(&self, why: String) { stop(why, self.host.as_ref()) }
-    fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! { restart_with(self.guest, &self.claims, why, carried, self.host.as_ref()) }
+    fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! {
+        let node = self.node.get().and_then(std::sync::Weak::upgrade);
+        restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
+    }
     /// (a library's host and a `pondra sql` guest's shell show only trouble, so there it is not said)
     fn say(&self, line: &str) {
         if !hosted() && !self.guest {
@@ -217,23 +224,22 @@ impl crate::lifecycle::Lifecycle for PageLife {
 /// The node starts again to rejoin its cluster (`Lifecycle::restart`), with settings of the command line's own for the
 /// next run (`pondra sql`'s job and its tries: `env.rs`), on top of what this process was given. A guest sent back five times gives up: its statement
 /// fails, saying why. In a library the node is halted and started again in place: the supervisor is told, and the
-/// task that asked unwinds, past the panic hook (a host's error reporting sees no panic for a takeover). In the
-/// program the same binary runs again (`run::exec_again`). On a page there is no program to run again, so a restart
-/// is a stop until the page decides otherwise (L2's answer in the design).
-fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carried: &[(&str, String)], host: Option<&Host>) -> ! {
+/// task that asked unwinds, past the panic hook (a host's error reporting sees no panic for a takeover); the supervisor
+/// lets the node's requests answer before it halts it (`drain::rejoin`). In the program `node`'s requests answer first
+/// too, then the same binary runs again (`run::exec_again`). A guest's one statement is the one restarting: it waits for
+/// nothing. On a page there is no program to run again, so a restart is a stop until the page decides otherwise (L2's
+/// answer in the design).
+fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carried: &[(&str, String)], host: Option<&Host>, node: Option<&crate::node_state::NodeState>) -> ! {
     if guest && crate::write::tries() >= 5 {
         eprintln!("gave up after 5 restarts: {why}"); // (a guest that is sent back five times is a statement that fails: it says why)
         crate::memory::leave();
         std::process::exit(1);
     }
     eprintln!("restarting to rejoin the cluster: {why}");
-    // (our claims' lock files say we're coming back: an exec, or a new process on Windows, lets go of
-    // them for a moment, and nobody here may take that for our end: `gone_here`. A guest's don't: its
-    // lock is let go by the exec, and counts as gone at once, so the next writer doesn't wait on it)
+    // (a guest's claims don't say it: its lock is let go by the exec, and counts as gone at once, so the next writer
+    // doesn't wait on it)
     if !guest {
-        if let Ok(held) = claims.0.lock() {
-            held.values().for_each(|(_, f)| crate::terms::say(f, &format!("restarting {}", crate::log::now_ms())));
-        }
+        coming_back(claims);
     }
     if hosted() || host.is_some_and(Host::keeps_beside) {
         if let Some(h) = host {
@@ -242,13 +248,40 @@ fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carr
         std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
     }
     #[cfg(feature = "doors")]
-    run::exec_again(guest, carried);
+    {
+        if let Some(node) = node.filter(|_| !guest) {
+            let own = crate::panics::own(); // (a request that asked: read in its task, before the wait)
+            answered_first(node, own);
+            coming_back(claims); // (said again as the process lets go: the wait took some of the while it is believed)
+        }
+        run::exec_again(guest, carried);
+    }
     #[cfg(not(feature = "doors"))]
     {
-        let _ = carried; // (a page carries nothing: nothing runs again)
+        let _ = (carried, node); // (a page carries nothing: nothing runs again)
         stop(format!("{why}"), host); // (a page: a restart is a stop, until the page decides otherwise)
         unreachable!("stop ends an unhosted process")
     }
+}
+
+/// Our claims' lock files say we're coming back: an exec, a new process on Windows, or a node halted in place lets go of
+/// them for a moment, and nobody here may take that for our end within 30 s of this (`terms::gone_here`).
+pub(crate) fn coming_back(claims: &crate::node_state::Claims) {
+    if let Ok(held) = claims.0.lock() {
+        held.values().for_each(|(_, f)| crate::terms::say(f, &format!("restarting {}", crate::log::now_ms())));
+    }
+}
+
+/// The program's node lets its requests in flight answer before it runs again (`drain::rejoin`). A restart is asked from a
+/// task of the node's, which can't await, so the wait holds its thread (`block_in_place`) while the runtime's other threads
+/// run the requests. With no runtime of many threads to hand the task's others to, it waits for nothing, as before.
+#[cfg(feature = "doors")]
+fn answered_first(node: &crate::node_state::NodeState, own: usize) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    if rt.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return;
+    }
+    tokio::task::block_in_place(|| rt.block_on(crate::drain::rejoin(node, own)));
 }
 
 /// The program a node starts helpers with (`pondra lead`, Python workers looked for beside it): this
@@ -878,7 +911,7 @@ mod tests {
         use crate::lifecycle::{Lifecycle, Move, NO_MOVE};
         let to = |to: &str| Move { from: "memory://a".into(), to: to.into(), copied: Default::default() };
         let (host, mut told) = super::Host::new();
-        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default() };
+        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default(), node: Default::default() };
         assert!(node.movable());
         node.move_lake(to("/tmp/b")).unwrap();
         assert_eq!(told.moves.try_recv().map(|m| m.to).ok().as_deref(), Some("/tmp/b"));
@@ -887,7 +920,7 @@ mod tests {
         drop(told); // (the host is gone)
         assert!(!node.movable());
         assert_eq!(node.move_lake(to("/tmp/c")).unwrap_err().to_string(), NO_MOVE);
-        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default() };
+        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default(), node: Default::default() };
         assert!(!alone.movable());
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
@@ -933,6 +966,52 @@ mod tests {
             assert!(crate::clock::wall_ms() >= until && t.elapsed() < std::time::Duration::from_secs(4), "ended as its credential did: {:?}", t.elapsed());
             token.abort();
             operator.abort();
+            marks.abort();
+        })
+        .await;
+    }
+
+    /// A Kafka fetch's long poll ends with the commit that takes its reader's grant, with no time passing, and the rows
+    /// written after it never reach it (step 6 piece 4, the fetch onto `rights::moved_or_ended`); a commit that moves no
+    /// rights leaves it waiting, and one that writes its topic answers it.
+    #[tokio::test(start_paused = true)]
+    async fn a_kafka_fetch_ends_with_the_commit_that_takes_its_grant() {
+        use crate::auth::{Credential, Principal};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            for sql in ["CREATE TABLE t (a BIGINT)", "CREATE TABLE x (a BIGINT)", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON t TO ann"] {
+                run(sql).await.unwrap();
+            }
+            let ann = crate::signin::again(&app, &Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await.unwrap();
+            let end = || crate::log::ord(app.lake.visible() + 1, 0);
+            let wait = std::time::Duration::from_secs(30);
+            let fetch = |offset: u64| {
+                let (app, ann) = (app.clone(), ann.clone());
+                tokio::spawn(async move { crate::kafka::fetch_one(&app, &ann, "t", offset, wait).await.unwrap() })
+            };
+            // (a reply's last four bytes are its one partition's records' length: 0, none)
+            let none = |reply: &[u8]| reply.ends_with(&0i32.to_be_bytes());
+            let rows = fetch(end());
+            run("INSERT INTO t VALUES (1)").await.unwrap();
+            assert!(!none(&rows.await.unwrap()), "a row of its topic answers it");
+            let waiting = fetch(end());
+            run("INSERT INTO x VALUES (1)").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            assert!(!waiting.is_finished(), "commits that move no rights leave it waiting");
+            // (on paused time a wait that didn't end would run to the next timer: the 100 ms, not the fetch's 30 s)
+            let soon = std::time::Duration::from_millis(100);
+            run("REVOKE SELECT ON t FROM ann").await.unwrap();
+            let ended = tokio::time::timeout(soon, waiting).await.expect("ended with the commit, not at its wait's end");
+            assert!(none(&ended.unwrap()), "answered with nothing");
+            // (and one let in before the revoke, asked after it: answered at once, its next request signing in again)
+            let late = fetch(end());
+            run("INSERT INTO t VALUES (2)").await.unwrap();
+            assert!(none(&tokio::time::timeout(soon, late).await.expect("answered at once").unwrap()), "no row written after the revoke");
+            // (a token of the node's own, whose rights the catalog's don't move: its rows, though they moved since it was made)
+            let token = crate::auth::Principal::token(crate::auth::Role::Read);
+            assert!(!none(&crate::kafka::fetch_one(&app, &token, "t", 0, wait).await.unwrap()), "an operator's fetch reads its rows");
             marks.abort();
         })
         .await;

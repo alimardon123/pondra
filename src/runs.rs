@@ -114,6 +114,20 @@ impl Run {
         self.ended(app, if out.is_ok() { "ok" } else { "failed" }, out.as_ref().err().map(|e| format!("{e:#}")), notices)
     }
 
+    /// A run of the node's own work, not a call: a view's filling (`views::fill_all`). `kind` is its caller (`fill`),
+    /// `of` its routine (the view), `job` its producer, `args` what it runs over.
+    pub fn job(app: &App, kind: &str, of: &str, job: &str, args: serde_json::Value) -> Run {
+        CALLER.sync_scope(kind.to_string(), || Run::begin(app, of, Role::Admin, Some(job), args.to_string(), None))
+    }
+
+    /// A run's line, ended as `out` says: `ok` with its notices (what it did), or `failed` with its error.
+    pub fn finish(self, app: &App, out: Result<Vec<String>>) {
+        let _ = match out {
+            Ok(notices) => self.ended(app, "ok", None, notices),
+            Err(e) => self.ended(app, "failed", Some(format!("{e:#}")), vec![]),
+        };
+    }
+
     /// The call's line, ended as `status` says (a task's run may be `skipped`).
     fn ended(mut self, app: &App, status: &'static str, error: Option<String>, notices: Vec<String>) -> tokio::sync::oneshot::Receiver<()> {
         let (_, mut line) = self.0.take().expect("a run ends once");

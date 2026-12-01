@@ -34,6 +34,12 @@ you get depends on the key:
 An option name that isn't in this table is refused when you `CREATE` the table, and the error names
 it. In `CREATE TABLE t … AS SELECT …`, the clauses and `WITH` come before `AS`.
 
+Postgres's storage parameters of a table, such as `fillfactor` and the `autovacuum_…` ones, are taken
+by `CREATE TABLE … WITH (…)` and `ALTER TABLE t SET (…)` and kept nowhere: they tune Postgres's heap,
+which Pondra doesn't have. So pgbench's `WITH (fillfactor=100)` and pg_dump's
+`WITH (autovacuum_enabled='false')` run as they are. A value Postgres refuses is refused with its
+words, such as `value 5 out of bounds for option "fillfactor"` (`22023`).
+
 Each clause is also an option, for tools that write options: `partition_by = 'day(ts)'`,
 `cluster_by = 'a, b'`, `order_by = 'seen'`, `ttl = 'seen:3600'` (seconds) and
 `merge = 'amount:sum, n:count'`. Giving a clause and its option both is refused. Spark's

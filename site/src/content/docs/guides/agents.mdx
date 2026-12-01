@@ -78,12 +78,20 @@ a sum does) or `view`. A view also gives its SQL, so the agent can see how it is
 
 ## Find what the data means
 
-`find` searches tables, views, columns, keys, links and routines by their names, comments and definitions,
+`find` searches tables, views, columns, keys, links and routines by their names, a column's label and synonyms, comments and definitions,
 best match first, so an agent asked about "revenue" finds the column whose comment says so. It takes
 other products' words too: "foreign key" finds Pondra's `link`. `kind` narrows it to one kind, such as
 `column`. It answers the rows of [`pondra.find`](/pondra/sql/system-tables/#parts-and-finding-things),
 and only what the agent's token may see. Comments on tables and columns (`COMMENT ON`) are what make it
 useful.
+
+Say what the whole database is about with `COMMENT ON DATABASE`, under its own name: what it holds, what its
+words mean, which views hold the business rules. An agent gets it first: MCP's `initialize` ends its opening
+words with it.
+
+```sql
+COMMENT ON DATABASE lake IS 'A shop: customers, orders and their lines. Revenue is paid orders only (the revenue view).';
+```
 
 ## Query
 
