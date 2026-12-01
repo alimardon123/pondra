@@ -195,8 +195,9 @@ curl -s -X POST 'http://localhost:8080/sql?format=table' -d "SELECT * FROM event
 per line, or an Arrow IPC stream with `Content-Type: application/vnd.apache.arrow.stream`. A
 column left out takes its `DEFAULT`, or null. `producer` names the writer and `seq` counts its
 appends, from 1 (`seq=0` is refused), so a retry with the same `producer` and `seq` is recognised
-and not applied twice. `prev` is a compare-and-swap: the append applies only if the producer's last
-`seq` is `prev`. Without `producer`, an append is applied each time it is sent (at least once), as a
+and not applied twice. The count is the table's: the same `producer` counts again from 1 in another
+table, and in a table dropped and made again under the same name. `prev` is a compare-and-swap: the
+append applies only if the producer's last `seq` in the table is `prev`. Without `producer`, an append is applied each time it is sent (at least once), as a
 Kafka producer that isn't idempotent. The answer is:
 
 | Field | Meaning |
