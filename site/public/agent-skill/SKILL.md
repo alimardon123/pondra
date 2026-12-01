@@ -33,6 +33,7 @@ Over MCP, at `POST /mcp` on the node's HTTP port. These are its tools:
 | `changes` | What was committed to a table after a position — every insert, update and delete, each row with its `_change_type` (insert, update_preimage, update_postimage, delete; upsert on a keyed table), `_row_id` and `_version` — about 1000 rows at a time, written as query's answer is (columns once, rows as arrays), and `position`, to ask from next. |
 | `find` | Find tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, and the concepts Pondra has under other products' names ("field" finds column, "relationship" finds link). Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched). |
 | `questions` | The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. Each row: schema, object, name, question (in words), sql (the query that answers it; run it with query). |
+| `values` | The distinct values of a column that contain the text (any case), to find how a value is written before filtering on it ('acme' finds 'ACME Corp.'). Each row: value. It runs SELECT DISTINCT column … ILIKE '%text%' as your query does, so it shows only what you may read. |
 
 Each procedure the lake's owner wrote is a tool too, under its own name, with its own arguments. Over HTTP, send SQL as
 the body of `POST /sql`; the answer is JSON rows. Over the Postgres port, any Postgres client or driver works.
@@ -51,6 +52,7 @@ Before you write a query, look at what is there, and read what the owners wrote 
 - `about` (MCP), or `COMMENT ON TABLE` and `COMMENT ON COLUMN`, is what the owner wrote of a table or a column. Read it:
   it says, for example, that each row is one change to a key rather than the key's current row, or what a code means.
 - `DESCRIBE t` gives a table's columns and their types.
+- `values` (MCP) shows how a value is written. Give it a column and some of the value's text, and it lists the values that match, in any case: 'acme' finds 'ACME Corp.'. Use it before you filter on a value.
 - A view often holds a business rule (what "active" means, what counts as revenue). When one exists, use it rather than
   writing the rule again yourself.
 
