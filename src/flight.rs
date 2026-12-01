@@ -705,7 +705,7 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
                     let given: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
                     let left_out = writer.rules().left_out(&given);
                     let (seq, prev) = if producer.is_empty() { (0, None) } else { (first + i, (i > 0).then(|| first + i - 1)) };
-                    let src = crate::log::Src { producer: producer.clone(), seq, prev };
+                    let src = crate::log::Src { producer: producer.clone(), seq, prev, door: true };
                     writer.put(crate::rules::Rows::Named(b, left_out), src).await.map_err(|r| match r {
                         crate::writer::Refused::Rights(e) => denied_as(&who, e),
                         r => worded(&who).status(anyhow::Error::from(r)),

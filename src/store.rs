@@ -953,6 +953,12 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// Its own name for its door producers' marks (`log::mark_name`), new with each table made, a clone too: a producer's
+    /// sequence starts over in it. None: a table made before 12-01, whose producers' marks are the lake's, by name alone.
+    /// (A node from before that writes the entry again drops it, and the table's producers go back to the lake's marks: in
+    /// a rolling upgrade's mix, a batch sent again then may be taken once more.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<String>,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
