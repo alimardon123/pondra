@@ -1147,7 +1147,7 @@ impl Kept {
     }
 
     /// How long `view`'s run on a member may take before the leader asks whether the member still beats, and tries it
-    /// elsewhere if not (`placed`): twice its last there, at least 30 s.
+    /// elsewhere if not (`placed`): twice its last there, at least 30 s. Up to `WAITS` of them while it beats.
     fn bound(&self, view: &str) -> std::time::Duration {
         let took = self.runs.lock().unwrap().get(view).map(|run| run.took).unwrap_or_default();
         (took * 2).max(std::time::Duration::from_secs(30))
@@ -1214,6 +1214,10 @@ pub(crate) async fn slot(lake: &Lake) -> tokio::sync::OwnedSemaphorePermit { slo
 
 /// A slot for a run the leader hands this node (`taken`), if one is free now: none, and the leader asks another node.
 fn free_slot(lake: &Lake) -> Option<tokio::sync::OwnedSemaphorePermit> { slots(lake).try_acquire_owned().ok() }
+
+/// The bounds a view's run on a member that still beats is waited for, at most (`placed`): past them it is taken to be
+/// stuck (a deadlock, a bucket call that never returns) and tried elsewhere, 5 min at the 30 s floor (L7's review, 12-01).
+const WAITS: u32 = 10;
 
 fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
     let made = || std::sync::Arc::new(tokio::sync::Semaphore::new(crate::env::value::<usize>("PONDRA_VIEW_RUNS").max(1)));
@@ -1347,12 +1351,12 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
 
 /// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else here
 /// once a slot of its own is free (the leader also takes every write and commit, so its members go first). A member
-/// that is busy or behind (53300: 429), stopping or catching up (503), or not reached is passed by, and so is one past its
-/// bound (`Kept::bound`) that no longer beats (it left the live members); one that still beats is waited for, since a run
-/// started over elsewhere does its work again (L7's Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was
-/// started over on another, and ended last). Any other failure is the run's, tried again at its next turn. A run passed
-/// by after it began is safe to do again: its rows go in once (`emit:{view}`'s seq and prev), so of two that both
-/// finish, one fails. A member that hangs while it beats holds the turn until the run's own bound (`bounded`).
+/// that is busy or behind (53300: 429), stopping or catching up (503), or not reached is passed by, and so is one past
+/// its bound (`Kept::bound`) that no longer beats (it left the live members); one that still beats is waited for, up to
+/// `WAITS` bounds, since a run started over elsewhere does its work again (L7's Nexmark on GCP, 12-01: q18's first run
+/// on a member took over 30 s, was started over on another, and ended last). Any other failure is the run's, tried
+/// again at its next turn. A run passed by after it began is safe to do again: its rows go in once (`emit:{view}`'s seq
+/// and prev), so of two that both finish, one fails.
 async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
@@ -1363,21 +1367,21 @@ async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
         let (node, began) = (&others[(first + i) % others.len()], crate::clock::Instant::now());
         let hand = crate::tier::hand(lake, node, a.clone());
         tokio::pin!(hand);
-        let mut past = false;
+        let mut waited = 1;
         let ran = loop {
             match tokio::time::timeout(bound, &mut hand).await {
                 Ok(ran) => break Some(ran),
-                Err(_) if app.members.nodes().contains(node) => {
-                    if !past {
+                Err(_) if waited < WAITS && app.members.nodes().contains(node) => {
+                    if waited == 1 {
                         eprintln!("{}'s run on {node} is past {bound:?}: waited for, as the node still beats", a.view);
-                        past = true;
                     }
+                    waited += 1;
                 }
                 Err(_) => break None,
             }
         };
         match ran {
-            None => eprintln!("{}'s run on {node} took over {bound:?} and the node stopped beating: tried elsewhere", a.view),
+            None => eprintln!("{}'s run on {node} took over {:?} (the node stopped beating, or {WAITS} times its bound): tried elsewhere", a.view, bound * waited),
             Some(ran) => {
                 if let Some(ran) = ran? {
                     crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
