@@ -2230,7 +2230,21 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    work(copy).await
+    retried(node, stopped, work(copy).await)
+}
+
+/// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the
+/// pool, ran out of it, the answer is the watch's stop, counted, as when the watch stops the retry itself: which of the two
+/// ended the retry turned on a few milliseconds, and the answer and `pondra_queries_stopped_for_memory_total` turned with
+/// it (harness `scale`'s memory line, red on CI 12-01: the pool's "Failed to allocate …" and a count of 0).
+fn retried<T>(node: &crate::node_state::NodeState, stopped: bool, r: Result<T>) -> Result<T> {
+    match r {
+        Err(e) if stopped && exhausted(&e) => {
+            crate::metrics::add(&node.metrics.stopped_for_memory, 1);
+            Err(anyhow::anyhow!(crate::oom::OOM))
+        }
+        r => r,
+    }
 }
 
 /// Whether the pool refused a sort's merge: a partition's merge of its spilled runs, or the merge of the partitions'
@@ -2999,7 +3013,7 @@ mod tests {
         .await
     }
 
-    use super::{exhausted, frugally, keep, peak_pool, retrying, tails, task_with_peak, Facts, FactsMemo, Tail, Tails, TAILS};
+    use super::{exhausted, frugally, keep, peak_pool, retried, retrying, tails, task_with_peak, Facts, FactsMemo, Tail, Tails, TAILS};
     use crate::store::TableMeta;
     use datafusion::common::DataFusionError;
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
@@ -3127,6 +3141,22 @@ mod tests {
         assert!(!exhausted(&anyhow::Error::new(cap)));
         // The memory watch's stop (`oom::OOM`) says "out of memory", not "Resources exhausted": not retried either.
         assert!(!exhausted(&anyhow::anyhow!("{}", crate::oom::OOM)));
+    }
+
+    /// A retry after the watch stopped the first try answers the watch's stop, counted, whether the watch stops it again or
+    /// the pool (half the room) refuses it (`retried`); a retry after the pool refused the first try answers what it ran into.
+    #[test]
+    fn a_retry_after_the_watchs_stop_answers_the_stop_whoever_ends_it() {
+        let node = crate::node_state::NodeState::unhosted();
+        let pool = || Err::<(), _>(anyhow::Error::new(DataFusionError::ResourcesExhausted("Failed to allocate additional 204.3 MB for FinalHashAggregateStream[3] with 0.0 B already allocated for this reservation - 170.7 MB remain available for the total memory pool".into())));
+        let stops = || node.metrics.stopped_for_memory.load(std::sync::atomic::Ordering::Relaxed);
+        let e = retried(&node, true, pool()).unwrap_err();
+        assert_eq!((format!("{e:#}"), crate::codes::of(&e), stops()), (crate::oom::OOM.to_string(), "53200", 1), "the pool ended it: the watch's stop");
+        let e = retried(&node, false, pool()).unwrap_err();
+        assert!(format!("{e:#}").contains("Failed to allocate") && stops() == 1, "after the pool's refusal: the pool's again, not a stop");
+        let e = retried(&node, true, Err::<(), _>(anyhow::anyhow!("division by zero"))).unwrap_err();
+        assert!(format!("{e:#}") == "division by zero" && stops() == 1, "another error: as it is");
+        assert!(retried(&node, true, Ok(())).is_ok() && stops() == 1, "an answer: as it is");
     }
 
     /// A query whose sort's merge the pool refused runs again frugally on one partition; one refused elsewhere, frugally on
