@@ -7,6 +7,7 @@ concatenation with a null is null, `dayofweek` counts from Sunday = 1, …).
 import csv as _csv_mod
 import inspect
 import itertools
+import json as _json_mod
 import re
 
 from . import Column, UserDefinedFunction, _col, _lit, _value_name
@@ -232,9 +233,19 @@ def to_unix_timestamp(timestamp, format=None):  # noqa: A002 (PySpark's names)
 
 
 def json_tuple(json, *fields):
-    """Refused: one call makes a column for each field (c0, c1…), and a column is one value here."""
-    raise NotImplementedError("json_tuple: one call makes a column per field, and a column is one value here; "
-                              "write get_json_object(col, '$.field') for each field")
+    """PySpark's json_tuple: each field's text of a JSON object, as columns c0, c1, … (a generator: select takes them, and
+    `.alias` names them). A string is its text unquoted, a number or true or false is its text, and NULL where the field is
+    missing or null; a text that isn't an object gives NULLs. The fields are text literals ('f1', 'f2')."""
+    x = _col(json)
+    if not fields or not all(isinstance(f, str) for f in fields):
+        raise NotImplementedError("json_tuple(col, *fields): the fields are text literals, as 'f1', 'f2'")
+    gate = _json_object_gate(x.sql)
+    cols = []
+    for j, f in enumerate(fields):
+        k = _lit(f).sql
+        cols.append(_generated(f"unnest(make_array(CAST((CASE WHEN {gate} THEN {_json_value('string', x.sql, k)} END) AS VARCHAR)))",
+                               f"c{j}", x._name))
+    return _Columns(cols)
 
 
 def array_remove(col, element):
@@ -1046,6 +1057,227 @@ def schema_of_csv(csv, options=None):
     return out
 
 
+# JSON is text here: a value is read from its parent's text by json_get_json (its raw text), and typed as Spark's JSON reader
+# types it. A schema is ("int" | "bigint" | "double" | "boolean" | "string") or ("struct", [(name, type)]) or ("array", type).
+# The node reads a text it can't parse without failing (json_get_* give what is there), so a text is read only where
+# json_length (NULL for a text that isn't JSON) says it parses as the object or array the schema asks for.
+_JSON_TYPES = {"INT": "int", "INTEGER": "int", "BIGINT": "bigint", "LONG": "bigint", "DOUBLE": "double", "BOOLEAN": "boolean",
+               "STRING": "string"}
+_JSON_CASTS = {"int": "INT", "bigint": "BIGINT", "double": "DOUBLE", "boolean": "BOOLEAN"}
+# A number's text as the type reads it (a quoted number, or a float for an int, is NULL, as Spark's reader gives).
+_JSON_TEXT = {"int": r"^-?[0-9]+$", "bigint": r"^-?[0-9]+$", "double": r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$",
+              "boolean": r"^(true|false)$"}
+
+
+def _json_fields(body, name, whole):
+    """The fields of a DDL body (`a INT, b STRUCT<c: STRING>`), as [(name, type)]; a comma inside <…> is no separator."""
+    parts, depth, cur = [], 0, ""
+    for ch in body:
+        depth += (ch == "<") - (ch == ">")
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    fields = []
+    for part in parts:
+        m = re.fullmatch(r"\s*`?([^`:\s<>]+)`?\s*:?\s*(\S.*?)\s*", part, re.S)
+        if m is None:
+            raise NotImplementedError(f"{name}(…, {whole!r}): a field is a name and a type, as 'a INT'")
+        fields.append((m.group(1), _json_type(m.group(2), name, whole)))
+    return fields
+
+
+def _json_type(text, name, whole):
+    """One type of a DDL: a primitive, STRUCT<…> or ARRAY<…>. A MAP is refused by name."""
+    t = text.strip()
+    up = t.upper()
+    if up.startswith("STRUCT<") and t.endswith(">"):
+        return ("struct", _json_fields(t[len("STRUCT<"):-1], name, whole))
+    if up.startswith("ARRAY<") and t.endswith(">"):
+        return ("array", _json_type(t[len("ARRAY<"):-1], name, whole))
+    if up.startswith("MAP<"):
+        raise NotImplementedError(f"{name}(…, {whole!r}): a MAP schema isn't here; read the object's keys with json_object_keys "
+                                  "and each value in spark.sql")
+    if up in _JSON_TYPES:
+        return _JSON_TYPES[up]
+    raise NotImplementedError(f"{name}(…, {whole!r}): the types are INT, BIGINT, DOUBLE, BOOLEAN, STRING, STRUCT<…> and ARRAY<…>; "
+                              f"{t} is written in spark.sql")
+
+
+def _json_ddl(t):
+    """A pondra StructType, ArrayType or a type's simpleString, as its DDL text."""
+    if isinstance(t, str):
+        return t
+    if isinstance(t, type):
+        raise NotImplementedError(f"from_json(…, schema): give the type an instance, as {t.__name__}()")
+    if hasattr(t, "fields"):
+        return "STRUCT<" + ", ".join(f"`{f.name}`: {_json_ddl(f.dataType)}" for f in t.fields) + ">"
+    if hasattr(t, "elementType"):
+        return f"ARRAY<{_json_ddl(t.elementType)}>"
+    if hasattr(t, "keyType"):
+        return f"MAP<{_json_ddl(t.keyType)},{_json_ddl(t.valueType)}>"
+    return t.simpleString()
+
+
+def _json_schema(schema, name):
+    """The type of a from_json schema: a DDL string (`a INT`, or STRUCT<…>/ARRAY<…>), schema_of_json's answer of a literal, or
+    pondra's StructType or ArrayType. A column's values don't give a schema."""
+    if isinstance(schema, Column):
+        text = getattr(schema, "_json_schema", None)
+    elif isinstance(schema, str):
+        text = schema
+    elif hasattr(schema, "fields") or hasattr(schema, "elementType") or hasattr(schema, "keyType"):
+        text = _json_ddl(schema)
+    else:
+        text = None
+    if not isinstance(text, str):
+        raise NotImplementedError(f"{name}(col, schema): the schema is a DDL string (\"a INT\"), a StructType or ArrayType, or "
+                                  "schema_of_json of a literal; a column's values don't give a schema")
+    t = text.strip()
+    if t.upper().startswith(("STRUCT<", "ARRAY<", "MAP<")) and t.endswith(">"):
+        kind = _json_type(t, name, text)
+    else:
+        kind = ("struct", _json_fields(t, name, text))
+    if kind[0] == "struct" and not kind[1]:
+        raise NotImplementedError(f"{name}(col, schema): the schema has no fields")
+    return kind
+
+
+def _json_object_gate(x):
+    """True where the text is a JSON object (json_length is NULL for a text that doesn't parse, and a scalar's is NULL too)."""
+    return f"(json_length({x}) IS NOT NULL AND left(ltrim({x}), 1) = {_lit('{').sql})"
+
+
+def _json_value(kind, parent, key):
+    """The SQL of a value of `kind` at `key` (a field's name, or an array index's SQL) in the JSON text `parent` (SQL), where
+    the parent is an object or an array. A struct or an array is NULL where the value isn't one (not NULL fields)."""
+    raw = f"json_get_json({parent}, {key})"
+    if kind == "string":  # (a string is its text unquoted; a number, true or false is its raw text, an object or an array its
+        # text without the spaces outside its strings, as Spark's reader writes it back)
+        quote = _lit('"').sql  # (Python before 3.12 takes no backslash in an f-string's braces)
+        return (f"(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = {quote} "
+                f"THEN json_get_str({parent}, {key}) WHEN left({raw}, 1) IN ('{{', '[') "
+                f"THEN regexp_replace({raw}, {_lit(_JSON_SPACES).sql}, '${{1}}', 'g') ELSE {raw} END)")
+    if isinstance(kind, tuple) and kind[0] == "struct":
+        fields = ", ".join(f"{_lit(n).sql}, {_json_value(t, raw, _lit(n).sql)}" for n, t in kind[1])
+        return f"(CASE WHEN left({raw}, 1) = {_lit('{').sql} THEN named_struct({fields}) END)"
+    if isinstance(kind, tuple):
+        i = f"i_{next(_LAMBDA_IDS)}"
+        return (f"(CASE WHEN left({raw}, 1) = {_lit('[').sql} THEN "
+                f"array_transform(range(0, json_length({raw})), {i} -> {_json_value(kind[1], raw, i)}) END)")
+    return f"(CASE WHEN regexp_like({raw}, {_lit(_JSON_TEXT[kind]).sql}) THEN TRY_CAST({raw} AS {_JSON_CASTS[kind]}) END)"
+
+
+def _json_top(kind, x):
+    """A whole JSON text as the top-level kind (a struct or an array): NULL where the text is NULL or blank; a struct of NULL
+    fields where the text isn't an object, as Spark's reader gives a malformed record; an array's NULL where it isn't an array."""
+    blank = f"({x} IS NULL OR trim({x}) = '')"
+    if kind[0] == "struct":
+        gate = _json_object_gate(x)
+        fields = ", ".join(f"{_lit(n).sql}, (CASE WHEN {gate} THEN {_json_value(t, x, _lit(n).sql)} END)" for n, t in kind[1])
+        return f"(CASE WHEN {blank} THEN NULL ELSE named_struct({fields}) END)"
+    gate = f"(json_length({x}) IS NOT NULL AND left(ltrim({x}), 1) = {_lit('[').sql})"
+    i = f"i_{next(_LAMBDA_IDS)}"
+    return (f"(CASE WHEN {blank} THEN NULL WHEN {gate} THEN "
+            f"array_transform(range(0, json_length({x})), {i} -> {_json_value(kind[1], x, i)}) END)")
+
+
+def from_json(col, schema, options=None):
+    """PySpark's from_json: a JSON text read as the schema, a DDL string (`"a INT, b STRUCT<c: STRING>"`), a StructType or
+    ArrayType of pondra's types, or schema_of_json's answer. Each field is read as its type: INT, BIGINT, DOUBLE, BOOLEAN, STRING
+    (a number, true or false as its text), a nested STRUCT or ARRAY. A field that is missing or doesn't read as its type is NULL,
+    and a text that isn't an object gives NULL fields. A NULL or blank text is NULL. Options and MAP are refused by name."""
+    if options:
+        raise NotImplementedError("from_json(col, schema, options): the options aren't here (allowUnquotedFieldNames and the rest); "
+                                  "write the JSON in spark.sql")
+    kind = _json_schema(schema, "from_json")
+    x = _col(col)
+    return Column(_json_top(kind, x.sql), f"from_json({x._name})")
+
+
+_JSON_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_JSON_SPACES = r'("(?:[^"\\]|\\.)*")|\s+'  # (a string, kept by the replacement's ${1}, or spaces outside one, dropped)
+_JSON_BARE = re.compile(r'("(?:[^"\\]|\\.)*")|([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)')
+
+
+def _json_no_constant(name):
+    raise NotImplementedError(f"schema_of_json: {name} isn't JSON that Spark infers here; write the schema as a DDL string")
+
+
+def _json_pairs(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise NotImplementedError("schema_of_json: an object with a key twice isn't checked here; write the schema as a DDL string")
+    return dict(pairs)
+
+
+def _json_infer(v):
+    """The DDL type Spark infers for a JSON value: BIGINT and DOUBLE numbers, STRING, BOOLEAN, ARRAY<…> and STRUCT<…> (its fields
+    sorted by name). The cases whose inference isn't checked here (a null, an empty array or object, a number beyond a BIGINT,
+    arrays that mix types) are refused by name."""
+    if v is None:
+        raise NotImplementedError("schema_of_json: a null's type is Spark's inference rule, not checked here; write the schema as a DDL string")
+    if isinstance(v, bool):
+        return "BOOLEAN"
+    if isinstance(v, int):
+        if -2**63 <= v < 2**63:
+            return "BIGINT"
+        raise NotImplementedError(f"schema_of_json: the number {v} is beyond a BIGINT, a DECIMAL in Spark, not here")
+    if isinstance(v, float):
+        if v in (float("inf"), float("-inf")):
+            raise NotImplementedError("schema_of_json: a number beyond a DOUBLE isn't here")
+        return "DOUBLE"
+    if isinstance(v, str):  # (a date's or timestamp's text too: Spark infers them only with inferTimestamp, off by default)
+        return "STRING"
+    if isinstance(v, dict):
+        if not v:
+            raise NotImplementedError("schema_of_json: an empty object's schema is Spark's inference rule, not checked here")
+        for k in v:
+            if not _JSON_KEY.fullmatch(k):
+                raise NotImplementedError(f"schema_of_json: the key {k!r} needs quoting in the DDL, not here")
+        return f"STRUCT<{', '.join(f'{k}: {_json_infer(v[k])}' for k in sorted(v))}>"  # (Spark's inference sorts the fields by name)
+    if not v:
+        raise NotImplementedError("schema_of_json: an empty array's element type is Spark's inference rule, not checked here")
+    ts = {_json_infer(e) for e in v}
+    if len(ts) == 1:
+        return f"ARRAY<{ts.pop()}>"
+    if ts == {"BIGINT", "DOUBLE"}:
+        return "ARRAY<DOUBLE>"
+    raise NotImplementedError(f"schema_of_json: an array of mixed types ({', '.join(sorted(ts))}) isn't inferred here")
+
+
+def schema_of_json(json, options=None):
+    """PySpark's schema_of_json: the DDL Spark infers from a literal JSON text, as `STRUCT<a: BIGINT>` (integers BIGINT, decimals
+    DOUBLE, text STRING, true and false BOOLEAN, an array ARRAY<…>). It takes a literal (F.lit or a str), since the schema is set
+    when the call is made; from_json reads it. Options and the inference's refused cases are refused by name."""
+    lenient = False  # (allowUnquotedFieldNames: a key that is a bare name is quoted before it is read; other options are refused)
+    for k, v in (options or {}).items():
+        if k == "allowUnquotedFieldNames" and v in (True, "true", "True"):
+            lenient = True
+        else:
+            raise NotImplementedError(f"schema_of_json(json, options): the option {k!r} isn't here; allowUnquotedFieldNames is, "
+                                      "and the others are written as a DDL string")
+    c = _lit(json) if isinstance(json, str) else json
+    if not (isinstance(c, Column) and isinstance(c._name, str) and c.sql == _lit(c._name).sql):
+        raise NotImplementedError("schema_of_json(json): the text is a literal (F.lit(…), or a str), as the schema is set when the call "
+                                  "is made; a column's values don't give one")
+    text = c._name
+    if lenient:  # (a bare name after { or , and before a colon, outside a string, is quoted)
+        text = _JSON_BARE.sub(lambda m: m.group(0) if m.group(1) else f'{m.group(2)}"{m.group(3)}"{m.group(4)}', text)
+    try:
+        v = _json_mod.loads(text, object_pairs_hook=_json_pairs, parse_constant=_json_no_constant)
+    except ValueError:
+        raise NotImplementedError(f"schema_of_json({c._name!r}): the text isn't JSON, and Spark's answer for it isn't checked here")
+    if not isinstance(v, (dict, list)):
+        raise NotImplementedError("schema_of_json: a JSON object or array has a schema; a scalar's isn't checked here")
+    ddl = _json_infer(v)
+    out = Column(_lit(ddl).sql, f"schema_of_json({c._name})")
+    out._json_schema = ddl
+    return out
+
+
 # A unit of timestamp_add: its slot in make_interval(years, months, weeks, days, hours, mins, secs), and its factor.
 _INTERVAL = {"year": (0, 1), "quarter": (1, 3), "month": (1, 1), "week": (2, 1), "day": (3, 1), "hour": (4, 1), "minute": (5, 1)}
 
@@ -1170,6 +1402,39 @@ def element_at(col, extraction):
     where PySpark raises."""
     x, e = _col(col), (extraction if isinstance(extraction, Column) else _lit(extraction))
     return Column(f"spark_element_at({x.sql}, {e.sql})", f"element_at({x._name}, {e._name})")
+
+
+def _try_arith(name, left, right):
+    """`try_add` and the other arithmetic of two values, as the node's `spark_<name>`. A string there is a column's name."""
+    cs = [_arg(left), _arg(right)]
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
+def try_add(left, right):
+    """Spark's `left + right`, NULL where it overflows (or a date and days, a date and an interval). `try_add('birth', 'age')`."""
+    return _try_arith("try_add", left, right)
+
+
+def try_subtract(left, right):
+    """Spark's `left - right`, NULL where it overflows (or a date less days, a date less an interval)."""
+    return _try_arith("try_subtract", left, right)
+
+
+def try_multiply(left, right):
+    """Spark's `left * right`, NULL where it overflows (or an interval times a number)."""
+    return _try_arith("try_multiply", left, right)
+
+
+def try_divide(left, right):
+    """Spark's `left / right` (a DOUBLE for numbers), NULL where `right` is 0."""
+    return _try_arith("try_divide", left, right)
+
+
+def try_avg(col):
+    """The average of a column's values: a DOUBLE of numbers, and of a DECIMAL(p, s) a DECIMAL(p + 4, s + 4), NULL where it
+    overflows (the node's `spark_try_avg`)."""
+    c = _col(col)
+    return Column(f"spark_try_avg({c.sql})", f"try_avg({c._name})")
 
 
 def current_catalog():

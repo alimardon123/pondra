@@ -14803,6 +14803,8 @@ def served():
         all(v["s"] < 5 and "--attach" in str(v["said"]) for v in l4.values())
     for n in (A_node, B_node, C_node, M, E, D, X, BK):
         n.kill()
+    sim.kill()  # (its port is the next mode's to take: `guesses` serves on P + 20 too)
+    sim.wait()
     ok = all(checks.values())
     print(json.dumps({"served": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
@@ -19753,6 +19755,17 @@ def ddlgaps():
     info["alias"] = [upd, da_left, dk_left, sa_left, sk_left]
     checks["DELETE / UPDATE with an alias and a correlated EXISTS (append and keyed), and a self-reference"] = \
         upd == [[1, 0, 0], [1, 0, 0]] and da_left == [1] and dk_left == [1] and sa_left == [[1, 7], [2, 3]] and sk_left == [2]
+    # Postgres's storage parameters (pgbench's tables, pg_dump's autovacuum settings): taken over Postgres and HTTP, kept
+    # nowhere; a value Postgres refuses refused as it words it (22023), and so is an option neither has
+    store = [pg_state("CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int, tbalance int, filler char(84)) WITH (fillfactor=100)"),
+             pg_state("ALTER TABLE pgbench_tellers SET (fillfactor = 90, autovacuum_enabled = false)"),
+             pg_state("INSERT INTO pgbench_tellers (tid, bid, tbalance) VALUES (1, 1, 0)"),
+             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)")]
+    low = err("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)")
+    info["storage"] = [store, low, count("pgbench_tellers")]
+    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
+        store[:4] == [None, None, None, "22023"] and store[4] is not None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
+        and count("pgbench_tellers") == 1
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"ddlgaps": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -25441,6 +25454,37 @@ def measures():
     checks["a dimension written e.user (a qualified column, its word a function's too) is named user"] = \
         made_user[0] == 200 and by_user == [{"user": "a", "t": 3}, {"user": "b", "t": 5}]
 
+    # 15b. what a column means (semantic layer S1): set on a view's measure and on a table's column, at the HTTP and the Postgres
+    # doors; written back by SHOW CREATE; kept by CREATE OR REPLACE for the columns still there, and through a column's rename;
+    # RESET takes a key off; a key no one knows, one for later, the wrong kind and a column not there refused by name
+    show = lambda kind, n: q(f"SHOW CREATE {kind} {n}")[0]["definition"]
+    q("CREATE VIEW meant AS SELECT c.region, o.status, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q("ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER VIEW meant ALTER status SET (instructions = 'paid, open or void')")
+    with_status = show("VIEW", "meant")
+    q("CREATE OR REPLACE VIEW meant AS SELECT c.region, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q("CREATE TABLE meant_t (id BIGINT, region VARCHAR)")
+    q("ALTER TABLE meant_t ALTER COLUMN region SET (synonyms = ['area'], label = 'Region')")
+    q("ALTER TABLE meant_t RENAME COLUMN region TO territory")
+    q("ALTER TABLE meant_t ALTER territory RESET (label)")
+    view_def, table_def = show("VIEW", "meant"), show("TABLE", "meant_t")
+    info["meaning"] = [with_status, view_def, table_def]
+    checks["a column's meaning is set at every door, written back by SHOW CREATE, kept by CREATE OR REPLACE and a rename, and RESET takes a key off"] = \
+        "ALTER VIEW meant ALTER COLUMN status SET (instructions = 'paid, open or void')" in with_status \
+        and "ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')" in view_def and "instructions" not in view_def \
+        and "ALTER TABLE meant_t ALTER COLUMN territory SET (synonyms = ['area'])" in table_def and "label" not in table_def
+    meaning_refusals = [
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (over_time = 'last')", "S3"),
+        ("ALTER TABLE meant ALTER COLUMN revenue SET (label = 'x')", "is a view: ALTER VIEW"),
+        ("ALTER VIEW meant ALTER COLUMN nothing SET (label = 'x')", "has no column nothing"),
+    ]
+    meaning_refused = [http(s) for s, _ in meaning_refusals]
+    info["meaning_refused"] = meaning_refused
+    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name"] = \
+        all(st_code >= 400 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
@@ -25979,6 +26023,49 @@ def sparksql():
         and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q""t"'] \
         and gc["from_csv round trip"] == [[1, "x", None], [2, None, "z"]] and gc["from_csv quoted"] == [[1, "x,y", 'q"t']] \
         and gc["to_csv of a column"].startswith("error: ") and "struct" in gc["to_csv of a column"]
+    # (from_json reads a nested struct, a blank text is NULL and an invalid one gives NULL fields; schema_of_json infers a literal's DDL,
+    # and reads an unquoted key with its option; json_tuple makes a column per field; a MAP schema is refused by name)
+    jt = spark.createDataFrame([("1", '{"f1": "value1", "f2": "value2"}'), ("2", '{"f1": "value12"}'), ("3", None)], ["key", "jstring"])
+    jv = spark.createDataFrame([(1, '{"a": 1, "n": {"b": "x", "c": [1, 2]}}'), (2, ""), (3, '{"a": 1')], ["k", "v"])
+    got["json"] = tried(lambda: {
+        "from_json": [str(r[0]) for r in jv.select(F.from_json("v", "a INT, n STRUCT<b: STRING, c: ARRAY<INT>>")).collect()],
+        "schema_of_json": [list(r) for r in spark.range(1).select(F.schema_of_json(F.lit('{"a": 0}')),
+                                                                 F.schema_of_json("{a: 1}", {"allowUnquotedFieldNames": "true"})).collect()],
+        "json_tuple": [list(r) for r in jt.select("key", F.json_tuple("jstring", "f1", "f2")).collect()],
+        "json_tuple names": jt.select("key", F.json_tuple("jstring", "f1", "f2")).columns,
+        "map": tried(lambda: jv.select(F.from_json("v", "a INT, m MAP<STRING, INT>")).collect()),
+        "nested as text": [r[0]["o"] for r in spark.createDataFrame([('{"o": { "k": "a b", "l": [1, 2] }}',)], ["v"]).select(F.from_json("v", "o STRING")).collect()],
+        "sorted": spark.range(1).select(F.schema_of_json('{"b": 1, "a": {"d": "2020-01-01", "c": 1.5}}')).first()[0],
+    })
+    gj = got["json"]
+    checks["from_json reads a nested struct, a blank text is NULL and an invalid one NULL fields; schema_of_json infers a literal's DDL (an unquoted key with its option); json_tuple makes c0, c1 with NULL where a field is missing; a MAP schema is refused by name; an object read as text is compact, as Spark writes it back, and an inferred struct's fields are sorted by name"] = \
+        isinstance(gj, dict) and gj["from_json"] == ["Row(a=1, n=Row(b='x', c=[1, 2]))", "None", "Row(a=None, n=None)"] \
+        and gj["schema_of_json"] == [["STRUCT<a: BIGINT>", "STRUCT<a: BIGINT>"]] \
+        and gj["json_tuple"] == [["1", "value1", "value2"], ["2", "value12", None], ["3", None, None]] and gj["json_tuple names"] == ["key", "c0", "c1"] \
+        and gj["map"].startswith("error: ") and "MAP" in gj["map"] \
+        and gj["nested as text"] == ['{"k":"a b","l":[1,2]}'] and gj["sorted"] == "STRUCT<a: STRUCT<c: DOUBLE, d: STRING>, b: BIGINT>"
+    # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
+    # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
+    # none of the plain names)
+    tries = spark.createDataFrame([(1982, 15, 6000, 0), (1990, 2, 1990, 2)], "birth int, age int, a int, b int")
+    dated_days = spark.createDataFrame([("2015-09-30",)], "d date")
+    got["try arithmetic"] = tried(lambda: {
+        "F": [list(r) for r in tries.select(F.try_add("birth", "age"), F.try_subtract("birth", "age"), F.try_multiply("a", "age"),
+                                             F.try_divide("a", "b"), F.try_divide("a", F.lit(0))).collect()],
+        "avg": tries.select(F.try_avg("age")).collect()[0][0],
+        "date": [str(r[0]) for r in dated_days.select(F.try_add("d", F.lit(1))).collect()],
+        "overflow": [list(r) for r in spark.range(1).select(F.try_add(F.lit(9223372036854775807), F.lit(9223372036854775807)),
+                                                            F.try_multiply(F.lit(9223372036854775807), F.lit(9223372036854775807))).collect()],
+        "spark.sql": [list(r) for r in spark.sql("SELECT try_add(birth, age) AS s, try_divide(a, b) AS d "
+                                                 "FROM VALUES (1982, 15, 6000, 0) AS t(birth, age, a, b)").collect()],
+        "names": tries.select(F.try_add("birth", "age"), F.try_divide("a", "b")).columns,
+        "Pondra's SQL": _raises_text(lambda: q("SELECT try_add(1, 2) AS s")),
+    })
+    tr = got["try arithmetic"]
+    checks["Spark's try_add, try_subtract, try_multiply, try_divide and try_avg, as F and spark.sql read them, are Spark's (the docstring examples, NULL where they overflow or divide by 0); Pondra's SQL has none of the plain names"] = \
+        isinstance(tr, dict) and tr["F"] == [[1997, 1967, 90000, None, None], [1992, 1988, 3980, 995.0, None]] and tr["avg"] == 8.5 \
+        and tr["date"] == ["2015-10-01"] and tr["overflow"] == [[None, None]] and tr["spark.sql"] == [[1997, None]] \
+        and tr["names"] == ["try_add(birth, age)", "try_divide(a, b)"] and "try_add" in tr["Pondra's SQL"]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

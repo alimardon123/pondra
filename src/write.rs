@@ -1046,6 +1046,9 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
         Stmt::SetOptions(_, options) => {
             let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
             for (k, v) in options {
+                if crate::rules::create::storage_parameter(k, v)? {
+                    continue; // (Postgres's own, for its heap: kept nowhere, as CREATE TABLE … WITH takes them)
+                }
                 match k.as_str() {
                     "publish" | "cluster_by" => spec[k] = j!(list(v)),
                     "ttl" | "order_by" | "retention" | "file_format" => spec[k.as_str()] = j!(v),

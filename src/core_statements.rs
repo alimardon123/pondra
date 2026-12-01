@@ -142,6 +142,18 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "VIEW", "*", "ALTER", "COLUMN", "*", "AFTER"], placed, "puts a view's column after another"),
     entry(&["ALTER", "VIEW", "*", "ALTER", "*", "FIRST"], placed, "puts a view's column first in SQL's order"),
     entry(&["ALTER", "VIEW", "*", "ALTER", "*", "AFTER"], placed, "puts a view's column after another"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "COLUMN", "*", "SET", "("], crate::about::read, "what a table's column means: its label, synonyms, format, unit and instructions (semantic layer)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "COLUMN", "*", "RESET", "("], crate::about::read, "takes keys of what a table's column means off"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "*", "SET", "("], crate::about::read, "what a table's column means: its label, synonyms, format, unit and instructions (semantic layer)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "*", "RESET", "("], crate::about::read, "takes keys of what a table's column means off"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "COLUMN", "*", "SET", "("], crate::about::read, "what a view's column means: its label, synonyms, format, unit and instructions (semantic layer)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "COLUMN", "*", "RESET", "("], crate::about::read, "takes keys of what a view's column means off"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "*", "SET", "("], crate::about::read, "what a view's column means: its label, synonyms, format, unit and instructions (semantic layer)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "*", "RESET", "("], crate::about::read, "takes keys of what a view's column means off"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "SET", "("], crate::about::read, "what a materialized view's column means: its label, synonyms, format, unit and instructions (semantic layer)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view's column means off"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "SET", "("], crate::about::read, "what a materialized view's column means: its label, synonyms, format, unit and instructions (semantic layer)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view's column means off"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "FIRST"], placed, "puts a view's column first in SQL's order"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "AFTER"], placed, "puts a view's column after another"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "FIRST"], placed, "puts a view's column first in SQL's order"),
@@ -482,7 +494,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (81, 90), "the core's 81, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (93, 102), "the core's 93, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

@@ -33,6 +33,7 @@ pub struct Metrics {
     pub catalog_reads: AtomicU64,  // catalog records it read (a lookup, there or not, or each a scan gave)…
     pub catalog_writes: AtomicU64, // …and put or deleted (the write-set rule: designs/redesign/redesign.md §4)
     pub spilled: AtomicU64,        // shuffle bytes written to this node's disk (`spill::Spill`, with its job's node's)
+    pub kept_written: AtomicU64,   // of them, kept buckets' rows written when the node's line asked for memory back (`spmd::Kept`)
     pub skew: AtomicU64,           // the worst bucket/average seen in a shuffle, x100
     pub received: AtomicU64,       // shuffle bytes this node's steps read (its share of the work)
     pub wire: AtomicU64,           // bytes other nodes sent this node, compressed as sent (shuffles, gathered results)

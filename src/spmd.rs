@@ -638,6 +638,11 @@ async fn timed<T>(what: impl Into<String>, node: &str, f: impl std::future::Futu
 /// Another node's share, streamed onto this node's disk piece by piece: the plan's shape first,
 /// then how many buckets follow, then each bucket's piece count and its pieces, node `here`'s (this one's).
 async fn remote(node: &str, s: &Slice, here: &NodeState) -> Result<(String, Vec<Spill>)> {
+    while_answers(here, node, ran_by(node, s, here)).await // (a member frozen mid-step fails it: 11.5d)
+}
+
+/// `remote`'s step, asked of `node` and its reply read back.
+async fn ran_by(node: &str, s: &Slice, here: &NodeState) -> Result<(String, Vec<Spill>)> {
     let res = crate::dial::call(here, node, crate::dial::Call::json("/cluster/stage", s)?).await?;
     if !res.ok() {
         // (the node's SQLSTATE is kept, as the leader's is for a follower's write: a step out of disk (53100) is told
@@ -1126,9 +1131,46 @@ async fn lost(lake: &Lake, nodes: &[String], mine: usize, hosts: &[String], fail
 }
 
 /// Whether node `host` answers at all (`/healthz`) within a few seconds: a member gone doesn't. This node (`me`) does.
-async fn answers(lake: &Lake, host: &str, me: &str) -> bool {
-    let ask = get(&lake.node, host, "/healthz".to_string());
-    host == me || tokio::time::timeout(Duration::from_secs(5), ask).await.is_ok_and(|r| r.is_ok_and(|r| r.ok()))
+async fn answers(lake: &Lake, host: &str, me: &str) -> bool { host == me || healthy(&lake.node, host).await }
+
+/// Whether `host` answers `/healthz` within 5 s, asked by node `here`.
+async fn healthy(here: &NodeState, host: &str) -> bool { healthy_within(here, host, Duration::from_secs(5)).await }
+
+/// Whether `host` answers `/healthz` within `within`, asked by node `here`.
+async fn healthy_within(here: &NodeState, host: &str, within: Duration) -> bool {
+    let ask = get(here, host, "/healthz".to_string());
+    tokio::time::timeout(within, ask).await.is_ok_and(|r| r.is_ok_and(|r| r.ok()))
+}
+
+/// How often `while_answers` asks a member's `/healthz`, each ask given as long.
+const ASK_EVERY: Duration = Duration::from_millis(2500);
+
+/// How long a member may answer no `/healthz` before its shuffle work is given up (`while_answers`): two leases (5 s), the
+/// while its leader drops it from the cluster in.
+const GONE_AFTER: Duration = Duration::from_secs(10);
+
+/// `work` with member `host` (a step it runs, the pieces taken from it), given up once `host` stops answering at all: no
+/// `/healthz` answer for `GONE_AFTER`, asked every `ASK_EVERY` while the work lasts. A member frozen (SIGSTOP, a long
+/// pause, a network that drops without a reset) fails no call, so its shuffle waited as long as it was frozen (step 11.5d:
+/// R2 on Google Cloud, 11-30, 20 s frozen, 20 s more for q9 and q18). Given up, the step fails, and its member is found
+/// gone (`answers`) and stood in for (11.5a/b).
+pub(crate) async fn while_answers<T>(here: &NodeState, host: &str, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let stopped = async {
+        let mut heard = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(ASK_EVERY).await;
+            if healthy_within(here, host, ASK_EVERY).await {
+                heard = tokio::time::Instant::now();
+            } else if heard.elapsed() >= GONE_AFTER {
+                return heard.elapsed();
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        out = work => out,
+        quiet = stopped => bail!("{host} stopped answering: no /healthz answer in {:.1} s", quiet.as_secs_f64()),
+    }
 }
 
 /// The live member that stands in for member `d`, gone: the next after it, round robin, of those still on their own part
@@ -1299,7 +1341,7 @@ struct Job {
     cut: Option<Arc<dyn ExecutionPlan>>,     // the first gather on the plan's path down (None: nodes run it all)
     shape: String,
     id: String,
-    buckets: Mutex<HashMap<(usize, usize), Vec<Spill>>>, // (exchange, node) -> its rows for that node, by partition (`pieces::Members`)
+    buckets: Arc<Kept>, // (exchange, node) -> its rows for that node, by partition (`pieces::Members`)
     steps: tokio::sync::watch::Sender<Steps>, // which of its exchanges' steps put their pieces here, or failed: what a streamed take waits on
     pieces: Arc<dyn pieces::Pieces>, // where its pieces wait between steps, as its coordinator chose
     subqueries: Vec<Subquery>, // answered as soon as the exchanges they need are done
@@ -1309,6 +1351,62 @@ struct Job {
     at: crate::clock::Instant,
     done: std::sync::atomic::AtomicBool, // its last step ran here (others may still fetch)
     node: Arc<NodeState>, // its lake's node: its folder (`spill::dir`), and the counters of what its steps spill, take in and wait for
+}
+
+/// A job's kept buckets (`Job::buckets`): each step's output here, by exchange and member, a `Spill` per partition, kept
+/// until the job ends for a step run again or a stand-in (11.5). They are a cache on the node's line (`shuffle`, step
+/// 11.6), which gives back before the others (`Ledger::charge_first`): it is read again only by a rerun or a stand-in, from
+/// this node's disk. Giving back writes their rows held in memory to that disk, biggest first, never drops them; a bucket
+/// read now (`Spill::put_down`) and a disk that refuses (53100) keep theirs.
+#[derive(Default)]
+pub(crate) struct Kept {
+    buckets: Mutex<HashMap<(usize, usize), Vec<Spill>>>,
+    metrics: Arc<crate::metrics::Metrics>, // (its node's: `kept_written`)
+}
+
+impl std::ops::Deref for Kept {
+    type Target = Mutex<HashMap<(usize, usize), Vec<Spill>>>;
+    fn deref(&self) -> &Self::Target { &self.buckets }
+}
+
+impl crate::ledger::Charged for Kept {
+    fn held(&self) -> usize {
+        let buckets = self.buckets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = std::collections::HashSet::new();
+        buckets.values().flatten().filter(|s| s.rows_id().is_some_and(|id| seen.insert(id))).map(Spill::in_memory).sum() // (a bucket's copies, once)
+    }
+
+    fn give_back(&self, bytes: usize) -> usize {
+        let mut buckets = match self.buckets.try_lock() {
+            Ok(b) => b,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return 0, // (a step putting, or a take copying: asked again at the next look)
+        };
+        // (each bucket with its copies, the biggest first: a whole exchange's is written once for all of them)
+        let mut kept: HashMap<usize, Vec<&mut Spill>> = HashMap::new();
+        for s in buckets.values_mut().flatten() {
+            if let Some(id) = s.rows_id() {
+                kept.entry(id).or_default().push(s);
+            }
+        }
+        let mut kept: Vec<Vec<&mut Spill>> = kept.into_values().collect();
+        kept.sort_by_key(|copies| std::cmp::Reverse(copies[0].in_memory()));
+        let mut freed = 0;
+        for mut copies in kept {
+            if freed >= bytes {
+                break;
+            }
+            let (first, others) = copies.split_first_mut().expect("a bucket, then its copies");
+            match first.put_down(others) {
+                Ok(n) => freed += n,
+                Err(_) => break, // (the disk refuses: the rest stay in memory)
+            }
+        }
+        crate::metrics::add(&self.metrics.kept_written, freed as u64);
+        freed
+    }
+
+    fn gives_back(&self) -> bool { true }
 }
 
 /// Which of a job's exchange steps have put their pieces on this member (`Pieces::put`), or failed here, and whether
@@ -1486,7 +1584,11 @@ impl Job {
             if let Some(open) = held.jobs.get(&key) {
                 return Ok(Some(open.clone()));
             }
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, buckets: Default::default(), steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let buckets = Arc::new(Kept { buckets: Default::default(), metrics: lake.node.metrics.clone() });
+            if let Some(line) = lake.node.line.get() {
+                line.charge_first("shuffle", Arc::downgrade(&buckets) as std::sync::Weak<dyn crate::ledger::Charged>); // (it goes with the job)
+            }
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })
@@ -2435,6 +2537,62 @@ mod tests {
         assert_eq!(segments(&[join(2)], 3), vec![0..2, 2..4], "a join in step 2 waits for steps 0 and 1, which run at once");
         assert_eq!(segments(&[join(3), join(1), join(3)], 4), vec![0..1, 1..3, 3..5], "two joins in step 3 cut once; in order");
         assert_eq!(segments(&[join(0)], 1), vec![0..2], "a join in step 0 has nothing below it to wait for");
+    }
+
+    /// A job's kept buckets are a cache on the node's line (step 11.6): what they hold in memory is counted, and giving back
+    /// writes the biggest to disk first, freeing as much as it wrote; a bucket read now keeps its rows, a bucket kept for
+    /// every member at once counts and is written once, and every bucket reads back the same rows after.
+    #[tokio::test]
+    async fn kept_buckets_give_memory_back_by_writing_their_rows_to_disk() {
+        use crate::ledger::Charged;
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use futures::TryStreamExt;
+        let node = NodeState::unhosted();
+        let job = format!("kept-{}", uuid::Uuid::new_v4().simple());
+        let dir = crate::spill::dir(&job, &node).unwrap();
+        let batch = |n: i64| RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let bucket = |name: &str, n: i64| {
+            let mut s = Spill::new(dir.clone(), name.into(), &node.metrics);
+            s.push(batch(n)).unwrap();
+            s
+        };
+        let kept = Kept { buckets: Default::default(), metrics: node.metrics.clone() };
+        let (big, small, read) = (bucket("big", 4000), bucket("small", 100), bucket("read", 2000));
+        let reader = read.clone(); // (a take copying it now)
+        kept.lock().unwrap().insert((0, 0), vec![big, small]);
+        kept.lock().unwrap().insert((0, 1), vec![read]);
+        let held = kept.held();
+        let sizes: Vec<usize> = kept.lock().unwrap().values().flatten().map(Spill::in_memory).collect();
+        assert_eq!(held, sizes.iter().sum::<usize>());
+        let biggest = kept.lock().unwrap()[&(0, 0)][0].in_memory();
+        assert_eq!(kept.give_back(1), biggest, "the biggest bucket, whole");
+        assert_eq!(kept.held(), held - biggest);
+        assert_eq!(node.metrics.kept_written.load(std::sync::atomic::Ordering::Relaxed) as usize, biggest);
+        let freed = kept.give_back(usize::MAX);
+        let read_now = kept.lock().unwrap()[&(0, 1)][0].in_memory();
+        assert_eq!(read_now, kept.held(), "the bucket read now keeps its rows: {freed} freed");
+        assert!(kept.held() > 0);
+        drop(reader);
+        assert!(kept.give_back(usize::MAX) > 0 && kept.held() == 0, "read no more, it is written too");
+        // (a whole exchange's bucket, kept once for every member: its rows count once, and are written once for all)
+        let whole = bucket("whole", 3000);
+        let once = whole.in_memory();
+        kept.lock().unwrap().insert((1, 0), vec![whole.clone()]);
+        kept.lock().unwrap().insert((1, 1), vec![whole]);
+        assert_eq!(kept.held(), once, "a bucket's copies count once");
+        assert_eq!(kept.give_back(1), once, "written once, for every copy");
+        assert_eq!(kept.held(), 0);
+        let written = std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().starts_with("whole-")).count();
+        assert_eq!(written, 1, "one piece on disk, the copies' alike");
+        let (ctx, waits) = (Arc::new(datafusion::execution::TaskContext::default()), crate::spill::Waits::new(&node.metrics));
+        for (key, rows) in [((0, 0), vec![4000, 100]), ((0, 1), vec![2000]), ((1, 0), vec![3000]), ((1, 1), vec![3000])] {
+            let bucket = kept.lock().unwrap()[&key].clone();
+            for (s, n) in bucket.into_iter().zip(rows) {
+                let back: Vec<RecordBatch> = crate::spill::streamed(vec![Fill::whole(s)], batch(0).schema(), waits.clone()).execute(ctx.clone()).try_collect().await.unwrap();
+                assert_eq!(back.iter().map(RecordBatch::num_rows).sum::<usize>(), n as usize, "read back from disk whole");
+            }
+        }
+        crate::spill::clear(&job, &node);
     }
 
     /// What an exchange brought this node (step 11.2): each sender's rows, bytes and wait under a name of its own, so

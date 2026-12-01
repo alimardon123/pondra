@@ -72,6 +72,58 @@ async fn a_frozen_leader_is_fenced_and_rejoins_as_a_follower() {
     }
 }
 
+/// A leader's death drops no query a member is running (step 11, piece 11.11). Member 1 coordinates a query spread over
+/// the three; member 2 is frozen for 12 s as its first step has put its pieces, which holds the query past the takeover (a
+/// lease, 5 s), and the leader, member 0, is killed then. A live member stands in for member 0's part
+/// (`spmd::stand_in`), member 1 claims the next term (member 2 can't), and restarts to lead it: before it does, its
+/// requests answer (`drain::rejoin`). The query answers as on one node while member 1 waits to restart, which it does
+/// once it has. (Before, member 1 restarted under the query. In the program a restart runs the binary again, which
+/// dropped the query: it answered an error on Google Cloud, 11-30. In the sim a halted node's request runs on, so what
+/// this checks is that the restart waited for it: with `PONDRA_REJOIN_DRAIN_SECS=0` member 1 isn't waiting.)
+#[tokio::test(start_paused = true)]
+async fn a_leaders_death_drops_no_query_a_member_is_running() {
+    const FROZEN: Duration = Duration::from_secs(12);
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+        // (member 1 coordinates: it spreads over the members it knows of, which its leader's answers tell it)
+        c.until("member 1 knows all three", Duration::from_secs(30), || async { c.known(1).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let here = c.sql(1, q).await.unwrap();
+        let before = c.node(1).expect("member 1 runs");
+        c.faults(2).freeze_at("after_shuffle_put");
+        let thaw = async {
+            let _ = c.until("member 2 freezes", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+            c.kill(0); // (the query waits on member 2 meanwhile: member 0 dies mid-query)
+            tokio::time::sleep(FROZEN).await;
+            c.faults(2).thaw();
+        };
+        let ask = async {
+            let began = crate::clock::Instant::now();
+            let asked = c.ask(1, "POST", "/sql?spread=1", format!("{q} -- through a leader's death").into_bytes()).await;
+            (asked, began.elapsed(), before.drain.draining())
+        };
+        let ((), (asked, took, waiting)) = tokio::join!(thaw, ask);
+        let (status, spread) = asked.unwrap_or_else(|e| panic!("seed {seed}: no answer after {took:?}: {e}"));
+        assert_eq!(status, 200, "seed {seed}: after {took:?}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the leader's death");
+        assert!(waiting, "seed {seed}: member 1 was waiting to restart when its query answered (after {took:?})");
+        c.until("member 1 restarted to rejoin", Duration::from_secs(60), || async { c.node(1).is_some_and(|n| n.id != before.id) && c.role(1).await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        println!("seed {seed}: the leader killed mid-query, which answered as on one node after {took:?}; member 1 restarted after it");
+    }
+}
+
 /// A new leader whose machine's clock is two minutes behind the last leader's (past SlateDB's 10 s of grace) still writes,
 /// and keeps leading: its term claim read the bucket's clock in its own record's stamp, and its catalog ticks on that
 /// (`terms::read_clock`). On its own clock, its catalog's first write was refused (a tick behind the catalog's last), and
@@ -120,6 +172,28 @@ async fn writers_whose_clocks_are_ahead_never_take_a_live_leaders_lake() {
         assert_eq!(c.role(0).await.as_deref(), Some("leader"), "seed {seed}: the leader still leads\n{}", c.met());
         assert_eq!(c.stats(0).await.map(|s| s["term"].clone()), term, "seed {seed}: in its term: nobody took it\n{}", c.met());
         c.until("it reads both rows", Duration::from_secs(30), || async { count(&c, 0, "t").await == Some(2) }).await.unwrap();
+    }
+}
+
+/// `pondra sql` without the token its cluster's nodes were started with is refused by its leader: its statement says so
+/// (28P01, naming the token), not "still catching up" (57P03), after the statement's wait for its catalog (10 s), which a
+/// follower that just started is refused through until it reads the nodes' key (`copy_into_from_two_members_…`). (A
+/// TPC-H load on Google Cloud failed with 57P03, every statement, for 10 minutes, its cluster healthy: 11-30.)
+#[tokio::test(start_paused = true)]
+async fn a_guest_its_leader_refuses_says_why() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.set_start(|s| s.auth = std::sync::Arc::new(crate::auth::Auth::new(None, None, Some("sim-admin".into()))));
+        c.start(0).await.unwrap();
+        let admin = [("authorization".to_string(), "Bearer sim-admin".to_string())];
+        let (status, _, said) = c.ask_with(0, "POST", "/sql", &admin, b"CREATE TABLE t (k BIGINT)".to_vec()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: the admin's CREATE: {}", String::from_utf8_lossy(&said));
+        let began = crate::clock::Instant::now();
+        let e = c.guest(0, "INSERT INTO t VALUES (1)", "no-token").await.expect_err("a guest without the token is refused");
+        let (took, e) = (began.elapsed(), format!("{e:#}"));
+        assert!(e.contains("refused this node") && e.contains("PONDRA_ADMIN_TOKEN"), "seed {seed}: it says why: {e}");
+        assert_eq!(crate::codes::of(&anyhow::anyhow!("{e}")), "28P01", "seed {seed}: {e}");
+        assert!(took < Duration::from_secs(20), "seed {seed}: its start and one statement's wait for its catalog (10 s): {took:?}");
     }
 }
 
@@ -1140,6 +1214,92 @@ async fn explain_analyze_of_a_spread_join_shows_what_each_members_steps_ran() {
     }
 }
 
+/// A shuffle's kept buckets are a cache on each member's memory line (step 11.6), the first to give back: asked for memory
+/// while a spread join runs one step after another, a member writes kept buckets to its disk before any other cache gives
+/// a byte, and the join answers as it does on one node, its steps reading what was written from that disk. Whether a look
+/// lands between a step and its readers depends on how the members' tasks interleave, so the test asks again once the
+/// join has answered: the members that took part keep their buckets until their sweep, unread, and those give back first
+/// every time.
+#[tokio::test(start_paused = true)]
+async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
+    use crate::ledger::{ByteLru, Charged};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.faults(m).step_shuffles(); // (one step after another: a step's buckets wait, kept, for the next)
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT a.v, count(*) AS n, sum(b.k) AS s FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v";
+        let here = c.sql(0, q).await.unwrap();
+        // (on each member's line, a cache charged before any shuffle's, standing for its hot columns)
+        let (lines, hot): (Vec<_>, Vec<_>) = (0..3).map(|m| {
+            let line = c.node(m).and_then(|n| n.line.get().cloned()).expect("a member's line");
+            let hot = Arc::new(Mutex::new(ByteLru::new(1 << 20)));
+            let _ = hot.lock().unwrap().put(0usize, (), 1000);
+            line.charge("hot", Arc::downgrade(&(hot.clone() as Arc<dyn Charged>)));
+            (line, hot)
+        }).unzip();
+        (0..3).for_each(|m| c.faults(m).far(Duration::from_millis(5))); // (each bucket's trip takes a while: the steps wait for them)
+        let (done, covered) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let ask = async {
+            let out = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await;
+            done.store(true, Relaxed);
+            out
+        };
+        let shuffle = |m: usize| lines[m].held_by_name().into_iter().find(|(kind, _)| *kind == "shuffle").map_or(0, |(_, b)| b);
+        let squeeze = async {
+            while !done.load(Relaxed) {
+                for m in 0..3 {
+                    let (before, hot_before) = (shuffle(m), hot[m].held());
+                    if before == 0 {
+                        continue;
+                    }
+                    lines[m].give_back(1);
+                    if shuffle(m) < before {
+                        assert_eq!(hot[m].held(), hot_before, "seed {seed}: member {m}'s kept buckets covered the ask: its other caches are untouched");
+                        covered.fetch_add(1, Relaxed);
+                    }
+                }
+                tokio::task::yield_now().await; // (a member's steps and its takes run between two looks: the sim's net waits on no clock)
+            }
+        };
+        let ((status, spread), ()) = futures::join!(async { ask.await.unwrap() }, squeeze);
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer, its kept buckets written to disk meanwhile");
+        let while_it_ran = covered.load(Relaxed);
+        // (the coordinator let its job go with the answer; the others keep theirs for a step run again until their sweep,
+        // nothing reading them now: what they still hold in memory is written whole, before a byte of anything else)
+        for m in 1..3 {
+            let (kept, hot_before) = (shuffle(m), hot[m].held());
+            if kept == 0 {
+                continue; // (all of it written while the join ran)
+            }
+            let freed = lines[m].give_back(kept);
+            assert_eq!((freed, shuffle(m), hot[m].held()), (kept, 0, hot_before), "seed {seed}: member {m}'s kept buckets, unread, gave back all they held and its other caches nothing");
+            covered.fetch_add(1, Relaxed);
+        }
+        let mut written = 0.0;
+        for m in 0..3 {
+            let (_, metrics) = c.ask(m, "GET", "/metrics", vec![]).await.unwrap();
+            written += String::from_utf8_lossy(&metrics).lines().find(|l| l.starts_with("pondra_shuffle_kept_written_bytes_total")).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0);
+        }
+        let covered = covered.load(Relaxed);
+        assert!(covered > 0 && written > 0.0, "seed {seed}: kept buckets were asked back ({covered} times) and written ({written} bytes)");
+        println!("seed {seed}: a spread join's kept buckets gave memory back {covered} times ({while_it_ran} while it ran), {written} bytes written, the other caches untouched; answers alike");
+    }
+}
+
 /// A shuffle's pieces wait between its steps with the members that made them, which the others call for them, or in the
 /// lake's store, where each member reads its own (step 11, piece 11.3: `spmd::pieces`). A spread join over three
 /// members answers as it does on one either way; in the store every member wrote its pieces there, and each one is gone
@@ -1275,6 +1435,53 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
             assert_eq!(steps_rerun().await.0, Some(if stepped { 1.0 } else { 3.0 }), "seed {seed}, {way}: the gone member's steps that ran again on the member standing in for it: one after another, the step it died in; at once, all three, as they all ran when it died");
             println!("seed {seed}, {way}: a member killed mid-query, the query answered as on one node over the two left");
         }
+    }
+}
+
+/// A member frozen mid-shuffle (SIGSTOP, a long pause, a network that drops without a reset) fails no call: a shuffle
+/// over it waited as long as it was frozen (Google Cloud, 11-30). Now a member that answers no `/healthz` twice in a row
+/// is given up for its steps and its pieces (`spmd::while_answers`, step 11.5d) and stood in for (11.5a/b): frozen as its
+/// first step has put its pieces, the query answers as on one node long before it thaws, its part run again by a live one.
+#[tokio::test(start_paused = true)]
+async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
+    const FROZEN: Duration = Duration::from_secs(120);
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+        let here = c.sql(0, q).await.unwrap();
+        c.faults(2).freeze_at("after_shuffle_put");
+        let thaw = async {
+            let _ = c.until("member 2 freezes", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+            tokio::time::sleep(FROZEN).await;
+            c.faults(2).thaw();
+        };
+        let ask = async {
+            let began = crate::clock::Instant::now();
+            let asked = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- through a freeze").into_bytes()).await;
+            (asked, began.elapsed(), c.faults(2).is_frozen())
+        };
+        let ((), (asked, took, still)) = tokio::join!(thaw, ask);
+        let (status, spread) = asked.unwrap_or_else(|e| panic!("seed {seed}: no answer after {took:?}: {e}"));
+        assert_eq!(status, 200, "seed {seed}: after {took:?}: {}", String::from_utf8_lossy(&spread));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the freeze");
+        assert!(still, "seed {seed}: answered while member 2 was still frozen ({took:?} in)");
+        let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+        let metrics = String::from_utf8_lossy(&metrics).to_string();
+        let rerun: f64 = metrics.lines().filter(|l| l.starts_with("pondra_shuffle_steps_rerun_total")).filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).sum();
+        assert!(rerun > 0.0, "seed {seed}: the frozen member's part ran again on a live one: {}", metrics.lines().filter(|l| l.contains("shuffle")).collect::<Vec<_>>().join("\n"));
+        println!("seed {seed}: member 2 frozen mid-shuffle, the query answered as on one node after {took:?} ({rerun} steps run again)");
     }
 }
 
