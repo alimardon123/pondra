@@ -172,12 +172,16 @@ class Column:
         return Column(f"spark_divide({o.sql}, {self.sql})", f"({o._name} / {self._name})")
 
     def alias(self, *names, **options):
-        if len(names) != 1:  # (several names are a generator's: inline, stack, with a column each)
+        gen = getattr(self, "_gen", None)
+        if len(names) != 1 and not gen:  # (several names are a generator's: inline, explode of a map, stack, with a column each)
             raise NotImplementedError("alias(a, b): several names are for a generator (inline, stack); name one column, or write the SQL (F.expr or spark.sql)")
         if options:
             raise NotImplementedError(f"alias({', '.join(options)}=…): pondra keeps no column metadata; an alias keeps only the name")
-        out = Column(self.sql, names[0])
+        out = Column(self.sql, names[0] if names else self._name)
         out._named, out._ordered = True, getattr(self, "_ordered", None)
+        _generator(self, out)
+        if gen:  # (a generator's columns, named in order once select knows how many it has)
+            out._gen_names = names
         return out
 
     def outer(self):
@@ -322,9 +326,19 @@ def _bind_col(c, names):
     ordered = getattr(c, "_ordered", None)
     if ordered is not None:
         out._ordered = lambda order: _bind_text(ordered(order), names)
-    if getattr(c, "_explode_of", None) is not None:  # (a generator's source, which select checks for a map)
-        out._explode_of = _bind_text(c._explode_of, names, label=True)
+    _generator(c, out)
+    if out._explode_of is not None:  # (a generator's source, whose type select reads: `_generated`)
+        out._explode_of = _bind_text(out._explode_of, names, label=True)
+    if out._gen:
+        src, kind = out._gen
+        out._gen = (_bind_text(src, names), kind)
     return out
+
+
+def _generator(c, out):
+    """`out` a generator as `c` is (explode and its kin, `functions._generated`): its source and the names `.alias` gave it."""
+    out._explode_of = getattr(c, "_explode_of", None)
+    out._gen, out._gen_names = getattr(c, "_gen", None), getattr(c, "_gen_names", None)
 
 
 def _col(name):
@@ -373,6 +387,11 @@ def _as_col(c):
 
 def _as_val(v):
     return v if isinstance(v, Column) else _lit(v)
+
+
+def _struct_star(c):
+    """`select("s.*")`, as the column is written: a struct's fields, or a table's columns (`t.*`), which the node expands."""
+    return c.sql.startswith('"') and c.sql.endswith('.*"')
 
 
 def _named(c):
@@ -520,9 +539,6 @@ class SparkSession:
         `substring`…), through the node's `spark_sql('…')`; DataFrames by keyword as `{name}`,
         `args` as `:name` or `$name` parameters. Other statements run now, as PySpark's do, in
         Pondra's SQL."""
-        if re.search(r"(?i)\bmap\s*\(\s*\)", query):  # (the node's map takes at least one key and value)
-            raise NotImplementedError("map(): a map with no entries isn't on the node, which takes at least one key and value; "
-                                      "leave the empty map out, or make it from a column that has none")
         names = {k: (v._f if isinstance(v, DataFrame) else v) for k, v in kwargs.items()}
         params = dict(args or {})
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
@@ -1170,31 +1186,57 @@ class DataFrame:
     def printSchema(self):
         print("root\n" + "\n".join(f" |-- {f.name}: {f.type} (nullable = {str(f.nullable).lower()})" for f in self._f.schema))
 
-    def _refuse_maps(self, cs):
-        """Refused by the frame's type of the source column (a name the schema doesn't have is left to the node): explode /
-        posexplode of a map is two columns (key, value) that one column of a select can't be, and `struct.*` (the
-        struct's fields as columns) isn't expanded here."""
-        srcs = [c._explode_of.lower() for c in cs if getattr(c, "_explode_of", None)]
-        stars = [c.sql[1:-3].lower() for c in cs if c.sql.startswith('"') and c.sql.endswith('.*"')]
-        if not srcs and not stars:
-            return
+    def _expand(self, cs):
+        """A select's columns as PySpark gives them, named by the types of this frame: a generator over a map (explode,
+        posexplode and their _outer) its entries' `key` and `value`, inline of an array of structs a column for each field,
+        and `s.*` a struct's fields (`_generated`). The rest are as they are."""
+        if not any(getattr(c, "_gen", None) or _struct_star(c) for c in cs):
+            return cs
+        out = []
+        for c in cs:
+            if getattr(c, "_gen", None):
+                out.extend(self._generated(c))
+            elif _struct_star(c):
+                out.extend(self._fields(c))
+            else:
+                out.append(c)
+        return out
+
+    def _typed(self, sql):
+        """The type of `sql` over this frame's columns: the expression planned, not run."""
+        return self._step(f"{sql} AS x")._f.schema.field(0).type  # (a step of this frame's: its joins' and aliases' names)
+
+    def _generated(self, c):
+        """A generator's columns, each a field of the one `unnest` of `spark_generate(src, kind)` (Spark's rule, in
+        `sparksql/generate.rs`), named by its type: an array's element as it is, a map's `key` and `value`, an array of
+        structs' fields (inline); posexplode's position is the column beside it."""
+        src, kind = c._gen
+        gen = f"spark_generate({src}, {_literal(kind)})"
+        rows = self._typed(gen).value_type
+        names = [rows.field(i).name for i in range(rows.num_fields)][1 if kind.startswith("pos") else 0:]
+        given = getattr(c, "_gen_names", None)
+        if names == ["col"] and not given:
+            return [c]  # (an array's element: the column as it is)
+        if given and len(given) != len(names):
+            raise errors.AnalysisException(f"[UDTF_ALIAS_NUMBER_MISMATCH] {kind} gives {len(names)} columns ({', '.join(names)}), "
+                                           f"and the alias names {len(given)}", "42802")
+        return [Column(f"get_field(unnest({gen}), {_literal(n)})", g) for n, g in zip(names, given or names)]
+
+    def _fields(self, c):
+        """`s.*`: the struct's fields, each a column named as the struct names it."""
+        import pyarrow as pa
+        name = c.sql[1:-3]
         try:
-            types = {f.name.lower(): str(f.type).lower() for f in self.schema}
-        except Exception:
-            return
-        for s in srcs:
-            if "map" in types.get(s, ""):
-                raise NotImplementedError(f"explode of a map ({s}): a map is two columns, key and value, and a select's column is one; "
-                                          "write map_keys and map_values in spark.sql, or LATERAL VIEW explode")
-        for s in stars:
-            if types.get(s, "").startswith("struct"):
-                raise NotImplementedError(f"select({s}.*): the struct's fields as columns aren't expanded here; select each field "
-                                          f"({s}.field), or write the select in spark.sql")
+            t = self._typed(_ident(name))
+        except Exception:  # (not a column: a table's `t.*`, which the node expands)
+            return [c]
+        if not pa.types.is_struct(t):
+            return [c]
+        return [Column(f"get_field({_ident(name)}, {_literal(t.field(i).name)})", t.field(i).name) for i in range(t.num_fields)]
 
     # columns
     def select(self, *cols):
-        cs = self._bound(_cols(cols))
-        self._refuse_maps(cs)
+        cs = self._expand(self._bound(_cols(cols)))
         _distinct(cs, self._names())
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))

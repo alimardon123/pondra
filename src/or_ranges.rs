@@ -51,7 +51,7 @@ impl PhysicalOptimizerRule for RangesOnce {
 }
 
 /// `e` with each OR in it that is one range written as several, as that range.
-fn merged(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+pub(crate) fn merged(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     e.transform_up(|e| {
         Ok(match one_range(&e, schema) {
             Some(range) => Transformed::yes(range),

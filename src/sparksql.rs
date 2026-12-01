@@ -19,6 +19,7 @@ use std::ops::ControlFlow;
 mod arrays;
 mod dates;
 mod functions;
+mod generate;
 mod aes;
 mod hash;
 mod raise;
@@ -225,6 +226,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 }
             }
             match (name.as_str(), &args[..]) {
+                ("map", []) => Some(expr("map(make_array(), make_array())")?), // (Spark's map(): no entries, which Pondra's map takes as two empty lists)
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
                 ("grouping_id", []) => bail!("grouping_id(): a select grouped by columns (GROUP BY, CUBE, ROLLUP, GROUPING SETS) gives them"),
                 ("grouping_id", columns) => Some(expr(&format!("CAST(grouping({}) AS BIGINT)", columns.join(", ")))?), // (Spark's bits, the first column the highest, as a BIGINT)
@@ -405,8 +407,10 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
         let name = crate::text::object(&f.name);
         ensure!(["explode", "explode_outer", "posexplode", "posexplode_outer"].contains(&name.as_str()), "LATERAL VIEW {name}: Pondra takes explode and posexplode (and their _outer) of an array");
         let posexplode = name.starts_with("pos");
-        ensure!(v.lateral_col_alias.len() == if posexplode { 2 } else { 1 }, "LATERAL VIEW {} {} AS …: {} (a map's key and value: not yet)",
-            v.lateral_view, v.lateral_view_name, if posexplode { "two columns, its position and value" } else { "one column" });
+        // (a map's entry is two columns, key and value: one more name than an array's element takes)
+        let map = v.lateral_col_alias.len() == if posexplode { 3 } else { 2 };
+        ensure!(map || v.lateral_col_alias.len() == if posexplode { 2 } else { 1 }, "LATERAL VIEW {} {} AS …: {}",
+            v.lateral_view, v.lateral_view_name, if posexplode { "its position and value (two names), or a map's position, key and value (three)" } else { "one name, or a map's key and value (two)" });
         views.insert(v.lateral_view_name.to_string().to_lowercase(), alias.value.clone());
         let mut call = v.lateral_view.clone();
         if v.outer {
@@ -425,6 +429,14 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             ControlFlow::<()>::Continue(())
         });
         let made = match &call {
+            Expr::Function(f) if map => {
+                let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: {name} of a map") };
+                let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: {name} of one map") };
+                let kind = format!("{}{}", name.trim_end_matches("_outer"), if v.outer || name.ends_with("_outer") { "_outer" } else { "" });
+                let columns = if posexplode { &[generate::POS, generate::KEY, generate::VALUE][..] } else { &[generate::KEY, generate::VALUE][..] };
+                let rows = format!("unnest({}({a}, '{kind}'))", generate::NAME); // (one unnest: its fields paired row by row)
+                columns.iter().zip(&v.lateral_col_alias).map(|(c, name)| format!("get_field({rows}, '{c}') AS {name}")).collect::<Vec<_>>().join(", ")
+            }
             Expr::Function(f) if posexplode => {
                 let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: posexplode of an array") };
                 let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: posexplode of one array") };
@@ -449,6 +461,7 @@ mod tests {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
+        assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
         // (grouping_id(): the GROUP BY's columns, each once, named as Spark names it; decode's CASE form, NULL matching NULL)
         assert_eq!(q("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM t GROUP BY CUBE(c2, c3)"),
@@ -477,6 +490,11 @@ mod tests {
             "SELECT id, p, x FROM (SELECT t.*, unnest(range(0, cardinality(xs))) AS p, unnest(xs) AS x FROM t) AS t");
         let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(xs) v AS p, x");
         assert!(outer.contains("ELSE range(0, cardinality(xs)) END) AS p, unnest(CASE WHEN xs IS NULL OR cardinality(xs) = 0 THEN make_array(NULL) ELSE xs END) AS x"), "{outer}");
+        // (a map's entry, named key and value by the view's two names, or three with its position: `generate.rs`)
+        assert_eq!(q("SELECT id, k, v FROM t LATERAL VIEW explode(m) e AS k, v"),
+            "SELECT id, k, v FROM (SELECT t.*, get_field(unnest(spark_generate(m, 'explode')), 'key') AS k, get_field(unnest(spark_generate(m, 'explode')), 'value') AS v FROM t) AS t");
+        let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(m) e AS p, k, v");
+        assert!(outer.contains("get_field(unnest(spark_generate(m, 'posexplode_outer')), 'pos') AS p") && outer.contains("'value') AS v"), "{outer}");
         for refused in ["SELECT stack(0, a) FROM t", "SELECT stack(n, a) FROM t", "SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
             assert!(super::statements(refused).is_err(), "{refused}");
         }

@@ -585,6 +585,7 @@ pub(crate) mod tests {
                 (Phase::Refuse, "kept.refused"),
                 (Phase::Refuse, "dialect_stmts.refused"),
                 (Phase::Refuse, "pattern.refused"),
+                (Phase::Refuse, "create.toast"),
                 (Phase::Text, "past_names.syntax"),
                 (Phase::Text, "friendly.text"),
                 (Phase::Text, "pattern.text"),
@@ -594,6 +595,7 @@ pub(crate) mod tests {
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
+                (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "pattern.wanted"),
                 (Phase::Wants, "text.names_a_type"),
                 (Phase::Wants, "grouping.regroups"),

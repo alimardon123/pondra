@@ -36,7 +36,13 @@ impl How<'_> {
 pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let sent = req.sql.clone();
     let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
-    crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))
+    let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))?;
+    if crate::set::durable() && !crate::txn::open() && is_write(&sent) {
+        // (a session that asked for durable acks: its write is answered once it is in the bucket, not once the nodes
+        // the node's `--ack` counts hold it; one in a transaction at its COMMIT)
+        app.durable().await.map_err(|e| e.context("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable')"))?;
+    }
+    Ok(answer)
 }
 
 async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
@@ -491,9 +497,12 @@ pub fn notices(heard: &[crate::answer::Notice]) -> Option<String> {
         }
         kept.push(n);
     }
-    let text = serde_json::to_string(&kept).ok()?;
-    let ascii: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect();
-    Some(ascii)
+    Some(ascii_json(&serde_json::to_string(&kept).ok()?))
+}
+
+/// JSON text in ASCII alone, as a header's value holds it: each other character, and each control one, as `\uXXXX`.
+pub fn ascii_json(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect()
 }
 
 /// What one `/sql` request answers, by any door that reads one (the HTTP door, a page): its reply, the notices its
@@ -577,8 +586,7 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
 fn big(batches: &[RecordBatch]) -> bool {
-    let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new(); // (as `query::collect` counts it)
-    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
+    crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
 }
 
 #[cfg(test)]
