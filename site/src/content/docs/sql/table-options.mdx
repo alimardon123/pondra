@@ -48,7 +48,10 @@ Each clause is also an option, for tools that write options: `partition_by = 'da
 Change a table's layout later with `ALTER TABLE t CLUSTER BY (a, b)`, `ALTER TABLE t TTL seen +
 INTERVAL '2 hours'` and `ALTER TABLE t SEQUENCE BY seen`, and its options with `ALTER TABLE t SET
 (publish = iceberg, retention = '30 days')`. Files written from then on follow them, and files
-written before keep their order until they are merged. An append table's `PARTITION BY` changes the
+written before keep their order until they are merged. `ALTER TABLE t RESET (ttl, retention)`, or `SET
+(ttl = '')`, takes an option off: the table has its default again (no TTL, 7 days of past, Parquet for new
+files, not published). A keyed table's `SEQUENCE BY` says which of a key's rows is current, so it changes,
+or comes off, only while the table has no rows; after that, `CREATE OR REPLACE TABLE` or a copy takes a new one. An append table's `PARTITION BY` changes the
 same way: `ALTER TABLE t SET (partition_by = 'month(ts), bucket(16, id)')`, or `''` for none, splits
 the files written from then on, and each file written before keeps the spec it was split by, which
 its reads prune by. Small files of an earlier spec are split by the new one as they merge. A published
