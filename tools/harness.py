@@ -6421,7 +6421,7 @@ def columns():
 
 def fills_big():
     """A view's first fill streams (B1): views over a table several times the node's query memory fill, their queries run
-    over the table where it is and their rows written into the views' files as they come (`views::fill_streamed`), the
+    over the table where it is and their rows written into the views' files as they come (`views::Streamed`), the
     node's peak resident memory well under the table's size; and each view is its query's answer, every row once. A fill
     that collected the table into the leader's memory first (as before) held all of it."""
     lake = new_lake()
@@ -6446,15 +6446,45 @@ def fills_big():
     halves_want = got("SELECT count(*) AS c, sum(id) AS s, sum(length(body)) AS b FROM big WHERE id % 2 = 0")
     per_k = got("SELECT count(*) AS c, sum(n) AS n, sum(s) AS s, min(n) AS lo, max(n) AS hi FROM per_k")
     per_k_want = got("SELECT count(*) AS c, sum(n) AS n, sum(s) AS s, min(n) AS lo, max(n) AS hi FROM (SELECT k, count(*) AS n, sum(id) AS s FROM big GROUP BY k)")
+    # (a filling runs off the leader's loop and outside the lake's lock, which it takes only to record its files: DDL, which
+    # takes the lock, sent every 0.1 s while a view fills, each ends in a moment. One that waited for the lock would wait for
+    # the filling's end. Not CHECKPOINTs back to back: their catalog writes fill its level 0, and a write waits ~10 s then)
+    made = {}
+    def make():
+        s = time.time()
+        q("CREATE MATERIALIZED VIEW thirds AS SELECT id, k, body FROM big WHERE id % 3 = 0")
+        made["s"] = time.time() - s
+    maker = threading.Thread(target=make)
+    maker.start()
+    waits = []
+    while maker.is_alive():
+        s = time.time()
+        q(f"CREATE TABLE side_{len(waits)} (x BIGINT)")
+        waits.append(time.time() - s)
+        time.sleep(0.1)
+    maker.join()
+    thirds = got("SELECT count(*) AS c, sum(id) AS s FROM thirds")
+    thirds_want = got("SELECT count(*) AS c, sum(id) AS s FROM big WHERE id % 3 = 0")
+    # (each filling is a run in pondra.runs: the view its routine, `fill` its caller, what it wrote its notice)
+    want_rows = json.loads(thirds_want)[0]["c"]
+    run, deadline = [], time.time() + 10
+    while not run and time.time() < deadline:  # (the run log is written a moment after the run)
+        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND status <> 'running'")
+        time.sleep(0 if run else 0.3)
     node.kill()
     grown = peak - base
     checks = {
         "the row-by-row view is its query's rows, each once": halves == halves_want,
         "the GROUP BY view is its query's groups": per_k == per_k_want,
         "filling held well under the table: peak resident memory grew less than 1 GB for 1.8 GB of rows": grown < 1 << 30,
+        "a view filled while DDL ran is its query's rows": thirds == thirds_want,
+        "no DDL waited for the filling: the longest took under half of it": len(waits) > 1 and max(waits) < made.get("s", 0) / 2,
+        "the filling is a run in pondra.runs, ok, saying the rows and files it wrote": len(run) == 1 and run[0]["caller"] == "fill" and run[0]["status"] == "ok"
+            and run[0]["job"] == "fill:thirds" and str(run[0]["notices"] or "").startswith(f"{want_rows} rows, ") and " files, " in str(run[0]["notices"]),
     }
     ok = all(checks.values())
-    print(json.dumps({"fills_big": checks, "grown_mb": grown >> 20, "base_mb": base >> 20, "filled_s": filled_s, "halves": halves, "per_k": per_k, "ok": ok}, indent=1))
+    print(json.dumps({"fills_big": checks, "grown_mb": grown >> 20, "base_mb": base >> 20, "filled_s": filled_s, "halves": halves, "per_k": per_k,
+                      "thirds_s": round(made.get("s", 0), 2), "ddl": len(waits), "longest_ddl_s": round(max(waits, default=0), 2), "run": run, "ok": ok}, indent=1))
     return ok
 
 
