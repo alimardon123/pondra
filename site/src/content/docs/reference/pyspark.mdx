@@ -376,6 +376,8 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `F.mode(col, deterministic)` | the most frequent value of the group, NULLs passed over; a tie goes to the smallest of the tied values, which is PySpark's answer with `deterministic=True` and one it may give without |
 | `F.first(col)`, `F.last(col)` | the first and last value, in the order of the rows; after a sort (`orderBy`) in that order. Nulls count (see the caution) |
 | `F.stddev(col)`, `F.variance(col)` | the sample standard deviation and variance |
+| `F.skewness(col)`, `F.kurtosis(col)`, `F.product(col)` | the population's skewness and excess kurtosis, as Spark's (NULL where every value is the same), and the values multiplied, a DOUBLE. Spark SQL's are the same |
+| `F.grouping_id(*cols)` | in a `cube`, `rollup` or `groupingSets`, the bits of which columns a row is not grouped by, the first column the highest, as a BIGINT; with no columns, every column grouped by. Spark SQL's `grouping_id()` is the same |
 | `F.collect_list(col)`, `F.array_agg(col)` | the values of the group, as a list, the nulls left out |
 | `F.string_agg(col, sep)` | the values of the group joined by `sep` (by nothing, without one) |
 | `F.first_value(col)`, `F.last_value(col)`, `F.any_value(col)` | the first, last or any value of the group, nulls included as PySpark counts them; `True` as the second argument skips the nulls |
@@ -434,7 +436,10 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.like(col, pattern)`, `F.ilike(col, pattern)` | the `LIKE` test as a column; `ilike` ignores case |
 | `F.parse_json(col)`, `F.get_json_object(col, path)`, `F.variant_get(col, path, type)` | JSON is text here: `parse_json` keeps the text (and doesn't refuse text that isn't JSON), `get_json_object` gives the text at `path` (`$.a.b`), and `variant_get` the value there as an `int`, `string` or so |
 | `F.substring(col, pos, len)` | `len` characters from `pos`, counted from 1 |
-| `F.concat(*cols)`, `F.concat_ws(sep, *cols)` | joins text, or arrays; a null in any part of `concat` (an array too) gives null. The second puts `sep` between the parts |
+| `F.concat(*cols)`, `F.concat_ws(sep, *cols)` | joins text (a number as its text), bytes, or arrays; a null in any part of `concat` (an array too) gives null. The second puts `sep` between the parts. Spark SQL's `concat` is the same |
+| `F.reverse(col)` | a text's characters in reverse order, or an array's elements. Spark SQL's `reverse` is the same |
+| `F.decode(col, charset)`, `F.validate_utf8(col)`, `F.try_validate_utf8(col)` | bytes as text in a charset (`UTF-8`, `US-ASCII`, `ISO-8859-1`, `UTF-16BE`, `UTF-16LE`, `UTF-16`, `UTF-32`), an error for bytes that aren't the charset's, as Spark 4's; the text where it is UTF-8 (an error, or NULL, where it isn't). Spark SQL's `decode(x, search, result, …, default)` is its `CASE` form |
+| `F.conv(col, fromBase, toBase)` | a number's digits in one base (2 to 36) as digits in another, as Spark's: an unsigned 64-bit number, in capitals, signed where `toBase` is negative |
 | `F.regexp_replace(col, pattern, repl)` | replaces every match of a regular expression |
 | `F.regexp_extract(col, pattern, group)` | the text of a group of the first match; group 0 is the whole match, and an empty text when there is no match or the group took no part |
 | `F.regexp_extract_all(col, pattern, group)` | the text of a group (1 without one) of each match, as an array; an empty text for a group that took no part, and group 0 is the whole match. `pattern` is a column's name, or `F.lit` of the pattern |
@@ -792,12 +797,11 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `percentile_approx` (its answers differ), `to_csv` of a column (its fields aren't known until its frame is: build the struct with `F.struct`), `schema_of_csv` and `schema_of_json` of a column, `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
   node's CSV reader drops a file's empty lines, which PySpark keeps as rows), Spark SQL's `inline` (its columns are named by
-  its type, which `spark.sql`'s text doesn't know: `F.inline` has them), `decode` (the node's cast of bytes to text stops at a byte that isn't UTF-8), and a `select` of two columns of one name.
+  its type, which `spark.sql`'s text doesn't know: `F.inline` has them), and a `select` of two columns of one name.
 - The epoch functions (`from_unixtime`, `unix_timestamp`, `unix_seconds`, `unix_millis`, `unix_micros`) raise while the
   session time zone (`spark.conf.set("spark.sql.session.timeZone", …)`) is another zone than UTC: a timestamp here is UTC. So do
   `make_timestamp`, `try_make_timestamp`, `make_timestamp_ltz` and `try_make_timestamp_ltz`.
-- `reverse` reverses the text of a column, an array included: its text, not its elements. Write `array_reverse` for an
-  array. `string_agg` of binary gives text, where PySpark gives binary.
+- `string_agg` of binary gives text, where PySpark gives binary.
 - A node's errors carry PySpark's names, from `pondra.spark.errors`: `AnalysisException` (a name
   that doesn't resolve, as `spark.table("missing")`), `ParseException` and `IllegalArgumentException`,
   picked by the SQLSTATE's class. `getSqlState()` gives the code, and `getErrorClass()` gives
