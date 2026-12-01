@@ -288,7 +288,9 @@ use Unset::{Is, No, Of};
 
 /// The node's own settings, which the `settings` extension adds (an extension's own are beside its code).
 pub const CORE: &[Setting] = &[
-    node("PONDRA_ACK", Text, No), // (`pondra serve --ack`, auto by default there; unset: PONDRA_REPLICAS decides, `replica::Ack`)
+    // (`pondra serve --ack`, auto by default there; unset: PONDRA_REPLICAS decides, `replica::Ack`. A session may ask for
+    // durable acks alone: `set::durable`)
+    node("PONDRA_ACK", Text, No).session().only(&["durable"], "22023", "a session may ask for durable acks alone, each write acknowledged once it is in the bucket (SET ack = 'durable'); RESET ack leaves it to the node's --ack"),
     node("PONDRA_ADMIN_TOKEN", Secret, No).flag("write-token", ""),
     node("PONDRA_ADMIN_TOKEN_PREVIOUS", Secret, No),
     node("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", Bool, No),
