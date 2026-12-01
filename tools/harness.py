@@ -6603,11 +6603,64 @@ def fills():
     checks["a view made from a plain view: the plain view can't be replaced, renamed or dropped while it reads it (409, naming the view), SHOW CREATE shows the query as written, and both drop after"] = (
         all(r.startswith("409") and "materialized view from_plain" in r for r in refused.values()) and "FROM big_notes" in shown and rows == [{"n": 1}])
     a.kill(); b.kill()
+    spread = fill_spread()
+    checks.update(spread.pop("checks"))
     ok = all(checks.values())
-    print(json.dumps({"fills": checks, "rows": count, "bad_fill": bad_fill, "made_from": made_from, "ok": ok}, indent=1))
+    print(json.dumps({"fills": checks, "rows": count, "bad_fill": bad_fill, "made_from": made_from, "spread": spread, "ok": ok}, indent=1))
     if not ok:
         sys.exit(1)
-    return f"views filled from existing rows while {count:,} rows streamed in, made again, and through a leader restart: all {len(checks)} checks pass"
+    return f"views filled from existing rows while {count:,} rows streamed in, made again, through a leader restart, and by every node of three: all {len(checks)} checks pass"
+
+
+def fill_spread():
+    """A GROUP BY view's first fill on three nodes is written by every node (`views::spread`: `spmd::insert` as of the
+    fill's commit, shuffled; PONDRA_TEST_FILL_SPREAD has the leader spread it however small), recorded in one commit.
+    Rows stream in throughout and are tiered every 0.2 s, and the leader holds the filling 1.5 s after the commit that
+    sets where it ends (PONDRA_TEST_FILL_PAUSE_MS): the rows after that end are in the files the fill reads, and must be
+    left out of it (they reach the view through the log). The view == its query over every row, once."""
+    lake = new_lake()
+    ports = [A.port + 1 + i for i in range(3)]
+    env0 = {"PONDRA_TEST_FILL_SPREAD": "1", "PONDRA_TEST_FILL_PAUSE_MS": "1500"}
+    nodes = [Node(lake, p, tier_secs=0.2, env=env0 if i == 0 else {}).start() for i, p in enumerate(ports)]
+    while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
+        time.sleep(0.1)
+    q = lambda s: call(ports[0], "POST", "/sql", s.encode(), timeout=600)
+    q("CREATE TABLE src (id BIGINT, k BIGINT, v DOUBLE)")
+    for i in range(6):
+        q(f"INSERT INTO src SELECT value + {i * 20000}, value % 50, value * 0.5 FROM generate_series(1, 20000)")
+    stop, sent = threading.Event(), [0]
+    def produce():
+        seq = 0
+        while not stop.is_set():
+            seq += 1
+            body = "".join(json.dumps({"id": 10**7 + seq * 100 + i, "k": (seq + i) % 50, "v": float(i)}) + "\n" for i in range(100)).encode()
+            call(ports[0], "POST", f"/append/src?producer=p&seq={seq}", body, timeout=15)
+            sent[0] += 100
+            time.sleep(0.02)
+    t = threading.Thread(target=produce, daemon=True)
+    t.start()
+    time.sleep(1)
+    shuffled = lambda: metrics_of(ports[0]).get("pondra_shuffled_queries_total", 0)
+    before, started = shuffled(), time.time()
+    q("CREATE MATERIALIZED VIEW by_k AS SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k")
+    made_s = round(time.time() - started, 2)
+    time.sleep(1)
+    stop.set()
+    t.join()
+    want = q("SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k ORDER BY k")
+    got = until(lambda: q("SELECT k, n, v FROM by_k ORDER BY k"), want, secs=30)
+    deadline = time.time() + 10
+    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
+        time.sleep(0.3)
+    log = open(nodes[0].log).read()
+    checks = {
+        "a GROUP BY view filled by every node of three, rows tiered past its end meanwhile: by_k == its query, every row once": got == want and len(want) == 50,
+        "… its filling was shuffled over the nodes, and nothing fell back to one node": shuffled() > before and "across the nodes failed" not in log,
+        "… its run in pondra.runs, ok, saying the files it wrote": len(ran or []) >= 1 and ran[-1]["status"] == "ok" and " files, " in (ran[-1]["notices"] or ""),
+    }
+    for n in nodes:
+        n.kill()
+    return {"checks": checks, "made_s": made_s, "streamed": sent[0], "run": ran}
 
 
 def dedup():
