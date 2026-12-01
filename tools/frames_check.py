@@ -290,6 +290,21 @@ def writes(con):
     spark.createDataFrame([(7, "seven", 7)], "id bigint, user string, qty bigint").write.insertInto("W_Over", overwrite=True)
     checks["an overwrite is one commit: insertInto's and write_table's refused leave the rows; done, only the new ones"] = \
         n > 0 and into and made and kept and con.table("w_over").rows() == [{"id": 7, "user": "seven", "qty": 7}]
+    # A frame that reads the table it overwrites gives the rows it read (12-01 audit H1: the table was emptied), and in a
+    # transaction the overwrite is a part of it: rolled back with it, the caller's COMMIT not spent early
+    ids, inside = lambda: sorted(r["id"] for r in con.table("w_over").rows()), None
+    spark.createDataFrame([(1, "a", 1), (2, "b", 2), (3, "c", 3)], "id bigint, user string, qty bigint").write.insertInto("w_over", overwrite=True)
+    spark.table("w_over").filter("id > 1").write.insertInto("w_over", overwrite=True)
+    self_read = ids()
+    try:
+        with con.transaction():
+            spark.table("w_over").filter("id > 2").write.insertInto("w_over", overwrite=True)
+            inside = ids()
+            raise LookupError("rolled back")
+    except LookupError:
+        pass
+    checks["insertInto(overwrite=True) of a frame that reads the table keeps the rows it read, and in a transaction rolls back with it"] = \
+        self_read == [2, 3] and inside == [3] and ids() == [2, 3]
     return checks
 
 
