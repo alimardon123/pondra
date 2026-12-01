@@ -497,9 +497,12 @@ pub fn notices(heard: &[crate::answer::Notice]) -> Option<String> {
         }
         kept.push(n);
     }
-    let text = serde_json::to_string(&kept).ok()?;
-    let ascii: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect();
-    Some(ascii)
+    Some(ascii_json(&serde_json::to_string(&kept).ok()?))
+}
+
+/// JSON text in ASCII alone, as a header's value holds it: each other character, and each control one, as `\uXXXX`.
+pub fn ascii_json(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect()
 }
 
 /// What one `/sql` request answers, by any door that reads one (the HTTP door, a page): its reply, the notices its
