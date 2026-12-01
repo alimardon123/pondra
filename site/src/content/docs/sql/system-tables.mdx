@@ -288,19 +288,19 @@ SELECT kind, statements FROM pondra.kinds WHERE kind IN ('table', 'task');
 ## Parts and finding things
 
 `pondra.parts` lists what is inside every object you may see: a table's or view's columns (with their
-comments), a table's key, links and checks, a materialized view's expectations, a routine's parameters
-and an enum type's labels. A user granted some columns of a table sees only those columns, no other
+comments), a table's key, links and checks, a materialized view's expectations, a routine's parameters,
+an enum type's labels, and a view's or a schema's verified questions. A user granted some columns of a table sees only those columns, no other
 part of that table, and not its definition.
 
 | Column | Meaning |
 |---|---|
-| `kind` | `column`, `key`, `link`, `check`, `parameter`, `label` or `expectation` |
+| `kind` | `column`, `measure`, `key`, `link`, `check`, `parameter`, `label`, `expectation` or `question` |
 | `lake`, `schema`, `object` | where the object it is inside is |
 | `object_kind` | that object's kind, as `pondra.objects` names it |
 | `name` | the part's name: a column's SQL name, a constraint's name, a parameter's, a label |
 | `type` | a column's or parameter's type, or null |
-| `comment` | a column's comment, or null |
-| `definition` | a key's, link's, check's or expectation's SQL, or a parameter's `DEFAULT`; else null |
+| `comment` | a column's comment, or a question's words; else null |
+| `definition` | a key's, link's, check's or expectation's SQL, a measure's expression, a question's query, or a parameter's `DEFAULT`; else null |
 | `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
 
 `pondra.tags` lists every tag ([measures](/pondra/guides/measures/#tag-it)) of an object you may see, and of

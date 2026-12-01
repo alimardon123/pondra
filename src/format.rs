@@ -75,10 +75,11 @@ pub const FORMATS: u32 = 10;
 /// round a keyed table first keeps its past.
 pub const HISTORY: u32 = 11;
 
-/// The format whose tables, views and schemas keep what they mean on their own entries (`about.rs`): a node from before
-/// reads those entries but drops the meaning when it writes one again, as a leader's tier round writes a table's. A
-/// table's columns' meaning is on their records, which format 6 (`LISTS`) keeps whole. A lake moves to it only by
-/// `require`, when an object's own meaning is first written.
+/// The format whose tables, views and schemas keep what they mean on their own entries (`about.rs`), and views and
+/// schemas their questions (`questions.rs`): a node from before reads those entries but drops them when it writes one
+/// again, as a leader's tier round writes a table's. A table's columns' meaning is on their records, which format 6
+/// (`LISTS`) keeps whole. A lake moves to it only by `require`, when an object's own meaning or a question is first
+/// written.
 pub const MEANING: u32 = 12;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first

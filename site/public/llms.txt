@@ -199,6 +199,8 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means: its label, synonyms, instructions and hierarchy (semantic layer) |
 | `ALTER RECIPIENT` | a recipient's token, rotated |
 | `ALTER ROLE` | a role's superuser, sign-in and limits |
+| `ALTER SCHEMA … ADD QUESTION`, `ALTER VIEW … ADD QUESTION` | a verified question of a schema or a view: its words and the query that answers it, naming its numbers with MEASURE(…) (semantic layer) |
+| `ALTER SCHEMA … DROP QUESTION`, `ALTER VIEW … DROP QUESTION` | drops a schema's or a view's question |
 | `ALTER SCHEMA … RESET (` | takes keys of what a schema means off |
 | `ALTER SCHEMA … SET (` | what a schema means: its label, synonyms and instructions (semantic layer) |
 | `ALTER SCHEMA … SET TAG`, `ALTER SCHEMA … SET TAGS`, `ALTER SCHEMA … UNSET` | tags a schema: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) |

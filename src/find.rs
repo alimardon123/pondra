@@ -74,6 +74,10 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope)
                 routine_parts(&routines[&o.lake], o)
             }
             "type" => type_parts(l, o).await?,
+            "schema" => match l.cat.get::<crate::ddl::Schema>(&crate::ddl::schema_key(&o.name)).await? {
+                Some(s) => question_parts(o, &s.questions, scope),
+                None => vec![],
+            },
             _ => vec![],
         };
         out.extend(more);
@@ -187,7 +191,16 @@ async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here
             out.push(part(o, if link { "link" } else { "key" }, c.name.clone(), None, None, Some(c.def(&ident))));
         }
     }
+    if partial.is_none() {
+        out.extend(question_parts(o, stored.as_ref().map_or(&[][..], |v| &v.questions), scope)); // (a caller granted some columns: none, as they may name others)
+    }
     Ok(out)
+}
+
+/// A schema's or a view's questions (`questions.rs`): each its name, its words as its comment, and its query as its
+/// definition for a caller who may see code (`views::code_for_caller`).
+fn question_parts(o: &Object, questions: &[crate::questions::Question], scope: &crate::rights::Scope) -> Vec<PartRow> {
+    questions.iter().map(|q| part(o, "question", q.name.clone(), None, Some(q.text.clone()), crate::views::code_for_caller(scope, || q.sql.clone()))).collect()
 }
 
 /// The name an object is reached by from this lake: its own name here, `lake.schema.name` in another.
