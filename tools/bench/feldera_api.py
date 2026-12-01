@@ -20,13 +20,14 @@ def call(url, method="GET", body=None, timeout=600, ctype=None):
 
 
 class Pipeline:
-    def __init__(self, api, name, sql, workers, storage=False, compile_timeout=1800):
+    def __init__(self, api, name, sql, workers, storage=False, compile_timeout=1800, udf_rust="", udf_toml=""):
         self.base, self.name = f"{api.rstrip('/')}/v0/pipelines/{name}", name
         try:  # (a pipeline left by an earlier run)
             self.drop()
         except Exception:
             pass
-        cfg = {"name": name, "runtime_config": {"workers": workers, **({"storage": {}} if storage else {})}, "program_config": {}, "program_code": sql}
+        cfg = {"name": name, "runtime_config": {"workers": workers, **({"storage": {}} if storage else {})}, "program_config": {}, "program_code": sql,
+               "udf_rust": udf_rust, "udf_toml": udf_toml}  # (Rust functions the SQL calls, and their crates)
         call(self.base, "PUT", json.dumps(cfg).encode(), ctype="application/json")
         t0 = time.time()
         while True:
@@ -72,9 +73,14 @@ class Pipeline:
         body = call(f"{self.base}/query?" + urllib.parse.urlencode({"sql": sql, "format": "json"}), timeout=timeout)
         return [json.loads(line) for line in body.decode().splitlines() if line.strip()]
 
+    def metrics(self):
+        """The pipeline's own figures (/stats global_metrics): records processed, `pipeline_complete` (every input at its end
+        and processed), memory, CPU."""
+        return json.loads(call(f"{self.base}/stats"))["global_metrics"]
+
     def stats(self):
         """`(cpu seconds, resident MB)` of the pipeline's process so far."""
-        g = json.loads(call(f"{self.base}/stats"))["global_metrics"]
+        g = self.metrics()
         return g.get("cpu_msecs", 0) / 1000, g.get("rss_bytes", 0) / 2**20
 
     def drop(self):

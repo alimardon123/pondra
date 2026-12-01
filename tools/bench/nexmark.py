@@ -23,9 +23,9 @@ and read from there (100M events are about 15 GB).
 Three of Flink's queries are left out, each for a reason other than SQL: q6 (Flink doesn't run
 it), q10 (it writes files), q12 (processing-time windows: answers depend on the machine's clock).
 
-  nexmark.py [--events 10000000] [--engines pondra,flink,feldera] [--only q3,q9] [--alone] [--check] [--flink-state rocksdb|heap]
+  nexmark.py [--events 10000000] [--engines pondra,flink,feldera,feldera-own] [--only q3,q9] [--alone] [--check] [--flink-state rocksdb|heap]
              [--flink-remote HOST:PORT --flink-parallelism P] [--pondra-nodes HOST:PORT,...]
-             [--feldera-api http://127.0.0.1:8080] [--feldera-workers N]
+             [--feldera-api http://127.0.0.1:8080] [--feldera-workers N] [--feldera-storage] [--feldera-own DIR]
   (Flink: PyFlink 2.3 in $FLINK_PYTHON, or /home/claude/venv-flink; its state in RocksDB as Flink's own Nexmark
   setup keeps it, or on the heap, faster alone, which at 10M events on 15 GB failed with all twenty at once)
   On a cluster (tools/cloud/flink.sh's, cluster.sh's): --flink-remote is the JobManager's REST address, P its slots;
@@ -608,6 +608,37 @@ def feldera(n, names, api=FELDERA_API, workers=None, storage=False):
         p.drop()
 
 
+def feldera_own(n, names, src, api=FELDERA_API, workers=None, storage=False):
+    """Feldera's own Nexmark, its best case: its tables and queries (benchmark/feldera-sql/benchmarks/nexmark at the pinned
+    tag, checked out in `src`), the events made by its own generator inside the pipeline (no ingest), timed from the start
+    until the pipeline says every event is processed (`pipeline_complete`), as its runner times them. Its events aren't
+    ours, so its answers aren't checked (`done_s`: processed). (Its runner, run.py, doesn't run against the
+    pipeline-manager of its own tag: /shutdown is gone and /metrics changed shape.)"""
+    import feldera_api
+    w, nx = workers or os.cpu_count(), os.path.join(src, "benchmark", "feldera-sql", "benchmarks", "nexmark")
+    text = lambda path: open(path).read() if os.path.exists(path) else ""
+    tables = text(os.path.join(nx, "table.sql")).format(lateness=FELDERA_LATENESS, events=n, cores=w, batchsize=10000, folder=nx)
+    have = {x: os.path.join(nx, "queries", x) for x in names if os.path.exists(os.path.join(nx, "queries", x + ".sql"))}
+    refused = {x: "not in Feldera's own suite" for x in names if x not in have}
+    p = feldera_api.Pipeline(api, "nexmark-own", tables + "\n".join(text(q + ".sql") for q in have.values()), w, storage=storage,
+                             udf_rust="\n".join(text(q + ".rs") for q in have.values()), udf_toml="\n".join(text(q + ".toml") for q in have.values()))
+    try:
+        peak = procstat.Peak(read=lambda: p.stats()[1], every=0.5)
+        t0 = time.time()
+        p.start()
+        start_s = time.time() - t0
+        while not p.metrics().get("pipeline_complete") and time.time() < t0 + 7200:
+            time.sleep(0.1)
+        g, secs = p.metrics(), time.time() - t0
+        done = {x: round(secs, 2) for x in have} if g.get("pipeline_complete") else {}
+        return {"engine": "feldera-own", "events": n, "processed": g.get("total_processed_records"), "secs": round(secs, 2),
+                "events_per_s": round(n / secs), "start_s": round(start_s, 2), "done_s": done, "wrong": {x: "not processed in 2 h" for x in have if x not in done},
+                "refused": refused, "checked": False, "version": p.version, "workers": w, "storage": storage, "compile_s": p.compile_s,
+                "cpu_s": round(g.get("cpu_msecs", 0) / 1000, 1), "peak_rss_mb": round(peak.stop())}
+    finally:
+        p.drop()
+
+
 def flink(n, names, venv=os.environ.get("FLINK_PYTHON", "/home/claude/venv-flink/bin/python"), check=False, state="rocksdb", remote=None, parallelism=None, alone=False):
     """All the queries over one source (`flink_nexmark.py`), and with `alone` each by itself first. `remote`: a running cluster's REST address
     (`--flink-remote`), whose slots are `parallelism`; else a MiniCluster in this machine's Flink."""
@@ -659,6 +690,8 @@ if __name__ == "__main__":
     ap.add_argument("--flink-parallelism", type=int, help="Flink: the job's parallelism (a local run's default is 2; a cluster's is its slots, required with --flink-remote)")
     ap.add_argument("--feldera-api", default=FELDERA_API, help="Feldera: a running pipeline-manager's address (tools/cloud/feldera.sh)")
     ap.add_argument("--feldera-workers", type=int, help="Feldera: a pipeline's worker threads (default: this machine's cores)")
+    ap.add_argument("--feldera-own", metavar="DIR", default=os.path.expanduser("~/feldera-0.392.0"),
+                    help="feldera-own: a checkout of Feldera at the pinned tag (tools/cloud/feldera.sh src)")
     ap.add_argument("--feldera-storage", action="store_true", help="Feldera: state on disk too (its advice for state bigger than memory)")
     ap.add_argument("--pondra-nodes", metavar="HOST:PORT,...", help="Pondra: a running cluster's HTTP addresses (port 8080), not one local node; PONDRA_ADMIN_TOKEN is sent to each")
     a = ap.parse_args()
@@ -670,6 +703,7 @@ if __name__ == "__main__":
         sys.exit(0)
     run = {"pondra": lambda ns: pondra(a.events, ns, nodes=nodes),
            "feldera": lambda ns: feldera(a.events, ns, a.feldera_api, a.feldera_workers, a.feldera_storage),
+           "feldera-own": lambda ns: feldera_own(a.events, ns, a.feldera_own, a.feldera_api, a.feldera_workers, a.feldera_storage),
            "flink": lambda ns: flink(a.events, ns, state=a.flink_state, remote=a.flink_remote, parallelism=a.flink_parallelism, alone=a.alone)}
 
     def guarded(e, ns):
@@ -681,7 +715,7 @@ if __name__ == "__main__":
 
     for e in a.engines.split(","):
         out = guarded(e, names)
-        if a.alone and e != "flink":  # (Flink runs each alone in its own driver, flink_nexmark.py)
+        if a.alone and e != "flink":  # (Flink runs each alone in its own driver, flink_nexmark.py; Feldera's own suite each in a pipeline)
             each = {k: guarded(e, [k]) for k in names if k not in out["refused"]}
             out["alone_s"] = {k: r["done_s"][k] for k, r in each.items() if k in r["done_s"]}
             out["alone_cpu_s"] = {k: r.get("cpu_s") for k, r in each.items()}
