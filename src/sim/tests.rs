@@ -1701,3 +1701,44 @@ async fn a_member_gone_from_a_volatile_shuffle_is_not_stood_in_for() {
         }
     }
 }
+
+/// Queries that ran on one node, spread over three: a union of a grouped side and the total over all rows (TPC-DS q27's and
+/// q36's rollups written out), the total kept by one node; totals that every node works out alike, met in a cross join
+/// (q28, q61), answered from one node's copy; a scalar subquery grouped by a key (q44), sent to every node. Each answers
+/// as one node does, and its EXPLAIN ANALYZE shows the steps it ran in.
+#[tokio::test(start_paused = true)]
+async fn rollups_totals_and_grouped_subqueries_spread_and_answer_as_one_node() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT, price DOUBLE)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO sales SELECT i, i % 13, i % 5, (i % 7) * 0.1 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "sales").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        for q in [
+            "SELECT store, sum(qty) AS q, avg(price) AS p FROM sales GROUP BY store UNION ALL SELECT NULL AS store, sum(qty) AS q, avg(price) AS p FROM sales ORDER BY store NULLS FIRST",
+            "SELECT a.n, b.s FROM (SELECT count(*) AS n FROM sales WHERE qty < 2) a, (SELECT sum(item) AS s FROM sales WHERE qty >= 2) b",
+            "SELECT store, sum(qty) AS q FROM sales GROUP BY store HAVING sum(qty) > (SELECT avg(qty) * 300 FROM sales WHERE item % 2 = 0 GROUP BY store % 1) ORDER BY store",
+        ] {
+            let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+            let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+            assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {q}: {}", String::from_utf8_lossy(&spread.1));
+            let (one, spread) = (serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap());
+            assert!(!rows(&one).is_empty(), "seed {seed}: {q}: rows to compare");
+            assert_eq!(spread, one, "seed {seed}: {q}");
+            let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: {q}: {}", String::from_utf8_lossy(&answer));
+            let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            let steps = rows(&answer).iter().filter(|r| r["plan_type"].as_str().is_some_and(|t| t.starts_with("step "))).count();
+            assert!(steps >= 3, "seed {seed}: {q}: spread, each member's part of each step shown: {answer:#}");
+        }
+        println!("seed {seed}: a rollup's union, totals met in a cross join and a grouped scalar subquery spread over 3 members, answers as on one node");
+    }
+}
