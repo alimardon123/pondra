@@ -1,0 +1,45 @@
+A KeysExec holds the rows that come before a partitioned join's keys (round 36, 2026-12-01)
+=================================================================================================
+
+Machine: this sandbox, 4 cores, 15 GB. A = #1079's head (32561cb0, "kf6"), B = this branch. Every node hot
+(the hot tier on), each query warmed twice. TPC-H data: DuckDB dbgen, money as DOUBLE, 122,880-row groups.
+TPC-DS: DuckDB dsdgen, SF1 and SF10, same layout.
+
+1. Why: TPC-H q20 at SF10, EXPLAIN ANALYZE on A (5 runs)
+   The lineitem aggregate under the semi join with partsupp is read early (optimize::EarlyProbes), and the
+   join (partitioned: partsupp's build is 8 million rows) builds meanwhile. KeysExec under the aggregate let
+   5.6 to 7.3 million of the 9.1 million rows through before the keys came; the aggregate grouped 4 to 4.8
+   million keys (650 to 790 ms of CPU).
+
+2. Tried first, not kept: no early read on a probe side a KeysExec filters ("kt")
+   q20 SF10 414 -> 294 ms, but TPC-DS SF1 (9 rounds): q31 1.382, q38 1.344, q58 1.350, q75 1.339 (the probe
+   side no longer overlaps the build). Patch kept at /mnt/project-files/l1-wip/keys-no-early-read.patch.
+
+3. Tried second, not kept: hold for every hash join's keys ("kh2")
+   First cut released the held rows when the input ended: q20 SF10 kept 1.8 to 2.9 million (its scan ends
+   before partsupp's build). Waiting for the keys once the input is in: 98.11 K kept, every run.
+   TPC-H SF1 ab_compare (8 rounds, both orders): wall B/A 1.010, q20 0.910.
+   TPC-DS SF1, the 24 queries with a KeysExec, 21 rounds alternated: q01 1.117, q02 1.065, q08 1.063,
+   q38 1.097, q74 1.065, q87 1.077; q39 0.861. Every one of those joins is collected (small build): holding
+   the rows before it only put their work after it.
+
+4. Kept: hold only for joins that build in parts ("kh3")
+   A join builds in parts from a million rows (optimize::SharedBuilds). At SF1 no TPC-H or TPC-DS plan has
+   one under a KeysExec, so nothing changes there. Plans that hold:
+     TPC-H SF10: q20 only.  TPC-DS SF10: q38, q39, q75.
+   q20 SF10 EXPLAIN ANALYZE (3 runs): KeysExec keeps 98.11 K of 9.10 M every run; final aggregate 58.78 K
+   groups, 4-5 ms (A: 1.6 to 2.4 M groups, 150-300 ms).
+   q20 SF10 best of 7, interleaved builds: A 388.4 / 419.2 ms, every-join hold 288.3 / 263.9 ms;
+   again, A against kh3: 393.9 / 414.5 ms against 289.3 / 288.7 ms (0.71x).
+   TPC-DS SF10, ab_ds.py (two nodes, queries alternated):
+     11 rounds: q38 0.978, q39 0.719, q75 1.053, q87 0.966 (q87 holds nothing: the noise)
+     21 rounds: q39 0.713, q75 0.992
+   Every answer the same as A's.
+
+5. A wrong answer found on the way (fixed in #1081)
+   A streaming task's kept plan (fresh.rs) is reset for each run; the reset join makes no filter again, but
+   a KeysExec kept the first run's keys. /mnt/project-files/l1-wip/stale-task-keys.py: a task joining on an
+   aggregate's keys wrote run 1's row only on A; on B (with #1081) all three runs' rows.
+
+6. Unit tests: cargo test --release --lib -- keys_below:: fresh:: or_ranges:: : 9 passed
+   (new: keys_below::tests::rows_wait_for_the_keys; fresh::tests::a_kept_plan_filters_by_its_own_runs_keys).

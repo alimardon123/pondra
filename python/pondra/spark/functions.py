@@ -95,57 +95,65 @@ def array_position(col, value):
                   f"array_position({x._name}, {v._name})")
 
 
-def _generated(sql, name, of):
-    """A generator's column (explode and its kin): `of` is the source column's name, which select looks up in the frame's
-    schema to refuse a map (a map is two columns, key and value, which one column can't be)."""
+def _generated(sql, name, of, src=None, kind=None):
+    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL) and `kind` (the
+    generator, as Spark names it) are for select, which plans `spark_generate(src, kind)` (`sparksql/generate.rs`, Spark's
+    rule) to learn the columns it makes: an array's element, a map's `key` and `value`, an array of structs' fields."""
     c = Column(sql, name)
     c._explode_of = of
+    c._gen = (src, kind) if src is not None else None
     return c
 
 
+def _gen_field(x, kind, name):
+    """One column of `spark_generate(x, kind)`'s rows, as its `unnest` gives them (one unnest, however many columns)."""
+    return f"get_field(unnest(spark_generate({x.sql}, {_lit(kind).sql})), {_lit(name).sql})"
+
+
 def explode(col):
-    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's)."""
+    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's).
+    A map's entries are two columns, `key` and `value`."""
     x = _col(col)
-    return _generated(f"unnest({x.sql})", "col", x._name)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "explode")
 
 
 def explode_outer(col):
-    """As explode, but a NULL or empty array keeps its row, with a NULL element."""
+    """As explode, but a NULL or empty array (or map) keeps its row, with a NULL element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    return _generated(f"unnest({kept})", "col", x._name)
+    return _generated(_gen_field(x, "explode_outer", "col"), "col", x._name, x.sql, "explode_outer")
 
 
 class _Columns(list):
     """A generator's columns (posexplode's `pos` and `col`), as select takes them: `df.select("*", F.posexplode("a"))`, and
-    `.alias("p", "v")` names them, as PySpark's does. Anything else a Column does is refused: they are two columns."""
+    `.alias("p", "v")` names them, as PySpark's does (`.alias("p", "k", "v")` a map's). Anything else a Column does is
+    refused: they are several columns."""
 
     def alias(self, *names):
+        last = self[-1] if self else None
+        if len(names) > len(self) and getattr(last, "_gen", None):  # (the generator's own columns: a map's key and value)
+            return _Columns([c.alias(n) for c, n in zip(self[:-1], names)] + [last.alias(*names[len(self) - 1:])])
         if len(names) != len(self):
             raise ValueError(f"alias: {len(self)} names for {len(self)} columns, not {len(names)}")
-        out = _Columns(c.alias(n) for c, n in zip(self, names))
-        for o, c in zip(out, self):
-            o._explode_of = getattr(c, "_explode_of", None)
-        return out
+        return _Columns(c.alias(n) for c, n in zip(self, names))
 
     def __getattr__(self, name):
         raise NotImplementedError(f"{name}: a generator's columns ({', '.join(c._name for c in self)}) are for select, and alias")
 
 
 def posexplode(col):
-    """The position and element of each element of the array, as two columns (`pos`, `col`), which select takes as its
-    columns (`df.select("*", F.posexplode("a"))`). A NULL or empty array drops its row."""
+    """The position (from 0) and element of each element of the array, as two columns (`pos`, `col`), which select takes as
+    its columns (`df.select("*", F.posexplode("a"))`); a map's entry is two, `key` and `value`. A NULL or empty array drops
+    its row."""
     x = _col(col)
-    return _Columns([_generated(f"unnest(range(0, cardinality({x.sql})))", "pos", x._name),
-                     _generated(f"unnest({x.sql})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
 
 
 def posexplode_outer(col):
     """As posexplode, but a NULL or empty array keeps its row, with NULL position and element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    pos = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE range(0, cardinality({x.sql})) END)"
-    return _Columns([_generated(f"unnest({pos})", "pos", x._name), _generated(f"unnest({kept})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode_outer", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
 
 
 def _int_arg(name, v):
@@ -173,16 +181,17 @@ def stack(n, *cols):
 
 
 def inline(col):
-    """Refused: an array of structs becomes a column per field, named as the struct's fields, which a call doesn't know;
-    explode the array and select the fields (col.field) in spark.sql or with F.expr."""
-    raise NotImplementedError("inline(col): one column per struct field, named as the struct's fields, and a call doesn't know "
-                              "those names; explode the array, then select the fields in spark.sql or F.expr")
+    """A row for each struct of an array of structs, a column for each of its fields, named as the struct names them (select
+    reads the names from the array's type); a NULL or empty array drops its row. It goes in a select, and `.alias(…)` names
+    its columns."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline")
 
 
 def inline_outer(col):
-    """Refused, as inline."""
-    raise NotImplementedError("inline_outer(col): one column per struct field, named as the struct's fields, and a call doesn't "
-                              "know those names; explode_outer the array, then select the fields in spark.sql or F.expr")
+    """As inline, but a NULL or empty array keeps its row, with NULL in each field's column."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline_outer")
 
 
 def sequence(start, stop, step=None):
@@ -1768,8 +1777,9 @@ def map_concat(*cols):
     if not ms:
         raise NotImplementedError("map_concat(): at least one map")
     nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
-    entries = ", ".join(f"map_entries({m.sql})" for m in ms)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map_from_entries(array_concat({entries})) END)",
+    # (the keys and the values each in one list: an empty map's, map(), are of no type, which a list of its entries can't be cast from)
+    keys, values = (", ".join(f"{part}({m.sql})" for m in ms) for part in ("map_keys", "map_values"))
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map(array_concat({keys}), array_concat({values})) END)",
                   f"map_concat({', '.join(m._name for m in ms)})")
 
 
@@ -2022,8 +2032,10 @@ def create_map(*cols):
     if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
         cols = tuple(cols[0])
     cs = [_arg(c) for c in cols]
-    if not cs or len(cs) % 2:
-        raise NotImplementedError("create_map: its arguments are keys and values in pairs, and at least one pair")
+    if not cs:  # (no entries: an empty map, as Spark's)
+        return Column("map(make_array(), make_array())", "map()")
+    if len(cs) % 2:
+        raise NotImplementedError("create_map: its arguments are keys and values in pairs")
     keys = ", ".join(c.sql for c in cs[0::2])
     values = ", ".join(c.sql for c in cs[1::2])
     return Column(f"map(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")
