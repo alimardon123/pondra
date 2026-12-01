@@ -14,10 +14,11 @@ use crate::registry::Section;
 use crate::store::{table_key, About, Lake, TableMeta};
 use crate::words::Words;
 use crate::write::Stmt;
-use anyhow::{bail, ensure, Result};
-use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser, tokenizer::Token};
+use anyhow::{bail, ensure, Context, Result};
+use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, keywords::Keyword, parser::{Parser, ParserError}, tokenizer::Token};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
+use std::ops::ControlFlow;
 
 /// One key of what a thing means: its name, what it holds, what it is for, and what it may be said of (`on`).
 /// `later`: refused by name until then.
@@ -566,6 +567,191 @@ pub async fn carry(lake: &Lake, name: &str, (own, columns): (About, Vec<(String,
     Ok(())
 }
 
+// Inline (S1-4): `expr AS name WITH (key = value, …)` after an output of a view's definition, and the measures' `AS
+// MEASURE name WITH (…)`. The fallback dialect's hook reads it into the output's alias, `"name pondra_about:{…}"`, which
+// the front prints and CREATE VIEW takes apart (`inline`) before anything keeps the view; `placed` refuses it anywhere
+// else. So it never reaches a view's stored text: what it says is kept where `ALTER VIEW v ALTER COLUMN c SET (…)` keeps
+// it, and SHOW CREATE writes it back so.
+
+/// Where an output's alias carries what it says inline: after its name, before the JSON of `Said`.
+pub(crate) const INLINE: &str = " pondra_about:";
+
+/// What an output says inline, as its alias carries it: its view's column, whether its name was quoted, and its list.
+#[derive(Serialize, Deserialize)]
+struct Said {
+    column: String,
+    quoted: bool,
+    list: String,
+}
+
+/// The fallback dialect's hook (`dialect.rs`) for `AS name WITH (`: only a text GenericDialect refuses meets it.
+pub(crate) fn pass() -> crate::passes::Pass {
+    use crate::passes::{Hook, Parse, Pass, Run};
+    Pass {
+        name: "about.inline",
+        order: 49, // (before `AS MEASURE name`'s, `measures::passes`, which reads its own WITH with `listed`)
+        words: vec!["with"],
+        marks: vec![],
+        run: Run::Parse(Parse {
+            claims: "as name with",
+            reads: &["CREATE VIEW v AS SELECT region AS area WITH (label = 'Area') FROM t", "CREATE VIEW v AS SELECT d AS \"Day\" WITH (comment = 'the day it was ordered', synonyms = ['date']), x FROM t"],
+            hook: Hook::Infix { next: |p| named_with(p).map(|_| 1), read: named, settle: |s| aliased(s, |n| n.contains(INLINE)) },
+        }),
+    }
+}
+
+/// The alias ahead, if the tokens are `AS name WITH (`.
+fn named_with(parser: &Parser) -> Option<ast::Ident> {
+    let [a, n, w, l] = parser.peek_tokens_ref::<4>().map(|t| &t.token);
+    let plain = |t: &Token, s: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(s));
+    match n {
+        Token::Word(n) if plain(a, "as") && plain(w, "with") && *l == Token::LParen => Some(match n.quote_style {
+            Some(q) => ast::Ident::with_quote(q, n.value.clone()),
+            None => ast::Ident::new(n.value.clone()),
+        }),
+        _ => None,
+    }
+}
+
+/// `expr AS name WITH (…)`, after `expr`: the expression named as `listed` names it.
+fn named(parser: &mut Parser, expr: &ast::Expr) -> Option<Result<ast::Expr, ParserError>> {
+    let alias = named_with(parser)?;
+    parser.next_token();
+    parser.next_token();
+    let column = crate::text::ident(&alias);
+    Some(listed(parser, alias, column).map(|name| ast::Expr::Named { expr: Box::new(expr.clone()), name }))
+}
+
+/// `alias`, with the `WITH (key = value, …)` ahead read into it when there is one: `"alias pondra_about:{…}"`, which
+/// `inline` takes apart. `column`: the view's column the output is (a measure's is its name).
+pub(crate) fn listed(parser: &mut Parser, alias: ast::Ident, column: String) -> Result<ast::Ident, ParserError> {
+    let [w, l] = parser.peek_tokens_ref::<2>().map(|t| &t.token);
+    if !(matches!(w, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case("with")) && *l == Token::LParen) {
+        return Ok(alias);
+    }
+    let options = parser.parse_options(Keyword::WITH)?;
+    let list = format!("({})", options.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+    let said = serde_json::to_string(&Said { column, quoted: alias.quote_style.is_some(), list }).map_err(|e| ParserError::ParserError(e.to_string()))?;
+    Ok(ast::Ident::with_quote('"', format!("{}{INLINE}{said}", alias.value)))
+}
+
+/// Each select item an infix hook read as a named expression whose name `ours` says is its form's, made the alias generic
+/// reads its printed text as (`expr AS "name"`), so the printed text and the tree are one. The measures' settle too.
+pub(crate) fn aliased(s: &mut ast::Statement, ours: fn(&str) -> bool) {
+    struct Aliased(fn(&str) -> bool);
+    impl ast::VisitorMut for Aliased {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
+            for item in &mut select.projection {
+                let ast::SelectItem::UnnamedExpr(ast::Expr::Named { expr, name }) = item else { continue };
+                if (self.0)(&name.value) {
+                    let (expr, alias) = ((**expr).clone(), name.clone());
+                    *item = ast::SelectItem::ExprWithAlias { expr, alias };
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = crate::walk::visit_mut(s, &mut Aliased(ours));
+}
+
+/// What a view's outputs say inline, taken out of its query `q`: each such output's alias given back as written, and
+/// one change of its column's meaning each, read against the keys as `ALTER VIEW v ALTER COLUMN c SET (…)` reads its
+/// list. Only its own SELECT's outputs say it: one anywhere else in it is refused (`placed` refuses it before this).
+pub(crate) fn inline(view: &str, q: &mut ast::Query) -> Result<Vec<Change>> {
+    inline_in(keys(), view, q)
+}
+
+fn inline_in(keys: &[&Key], view: &str, q: &mut ast::Query) -> Result<Vec<Change>> {
+    let mut out = vec![];
+    if let ast::SetExpr::Select(s) = &mut *q.body {
+        for item in &mut s.projection {
+            let ast::SelectItem::ExprWithAlias { alias, .. } = item else { continue };
+            let Some((value, said)) = alias.value.split_once(INLINE).map(|(v, s)| (v.to_string(), s.to_string())) else { continue };
+            let said: Said = serde_json::from_str(&said).context("what an output says")?;
+            let mut c = Change { on: On::View, name: view.to_string(), column: Some(said.column), set: vec![], reset: vec![] };
+            for (key, value) in options(&said.list)? {
+                let k = key_named(keys, &key, &c)?;
+                c.set.push((key, valued(k, value)?));
+            }
+            twice(&c)?;
+            *alias = if said.quoted { ast::Ident::with_quote('"', value) } else { ast::Ident::new(value) };
+            out.push(c);
+        }
+    }
+    if q.to_string().contains(INLINE) {
+        return Err(crate::codes::coded("42601", ELSEWHERE));
+    }
+    Ok(out)
+}
+
+const ELSEWHERE: &str = "WITH (…) after an output's name says what the output means in a view's definition only: CREATE VIEW v AS SELECT x AS name WITH (label = '…'), … FROM …";
+
+/// Refuses `WITH (…)` after an output anywhere but where `inline` takes it, a view's own SELECT. A materialized view's
+/// and a temporary view's aren't taken, nor a view's that names its columns in a list after its name.
+pub(crate) fn placed(stmts: &[ast::Statement]) -> Result<()> {
+    for s in stmts {
+        let text = s.to_string();
+        if !text.contains(INLINE) {
+            continue;
+        }
+        let ast::Statement::CreateView(v) = s else { return Err(crate::codes::coded("42601", ELSEWHERE)) };
+        if v.materialized {
+            return Err(crate::codes::coded("0A000", "WITH (…) after a materialized view's output isn't taken yet: ALTER MATERIALIZED VIEW m ALTER COLUMN c SET (…) once it is made"));
+        }
+        if v.temporary {
+            return Err(crate::codes::coded("0A000", "a temporary view's outputs can't say what they mean: nothing keeps what a session's view says, so make it a view (CREATE VIEW) to say it"));
+        }
+        if !v.columns.is_empty() {
+            return Err(crate::codes::coded("42601", "a view that names its columns in a list after its name says what they mean with ALTER VIEW v ALTER COLUMN c SET (…), or names them in its SELECT: … AS name WITH (…)"));
+        }
+        let own = match &*v.query.body {
+            ast::SetExpr::Select(s) => s.projection.iter().filter(|i| matches!(i, ast::SelectItem::ExprWithAlias { alias, .. } if alias.value.contains(INLINE))).count(),
+            _ => 0,
+        };
+        if text.matches(INLINE).count() > own {
+            return Err(crate::codes::coded("42601", ELSEWHERE));
+        }
+    }
+    Ok(())
+}
+
+/// The front's tree pass (`front::Trees`): `placed`, on a tree the fallback dialect read (only its hook writes the mark).
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "about.placed", order: 15, looks: &[], run: placed_tree } }
+
+fn placed_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        if facts.read_apart {
+            placed(stmts)?;
+        }
+        Ok(false)
+    })
+}
+
+/// Leader, as CREATE VIEW keeps a view: what its outputs say inline (`inline`) put on what its columns mean, `about` (kept
+/// by OR REPLACE, `ddl::create_view`), and the comments they say as the catalog's puts and deletes. `has`: a column of
+/// the view's (42703 for one it hasn't).
+pub(crate) fn said_inline(view: &str, about: &mut std::collections::BTreeMap<String, About>, inline: Vec<Change>, has: &dyn Fn(&str) -> bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut puts, mut gone) = (vec![], vec![]);
+    for mut c in inline {
+        let Some(col) = c.column.clone() else { continue };
+        if !has(&col) {
+            return Err(crate::codes::coded("42703", crate::rules::alter::no_column(view, &col)));
+        }
+        let noted = crate::objects::comment_key("column", &format!("{view}/{col}"));
+        match comment_of(&mut c) {
+            Some(Some(text)) => puts.push((noted, crate::store::json(&text))),
+            Some(None) => gone.push(noted),
+            None => {}
+        }
+        let said = changed(about.remove(&col).unwrap_or_default(), &c);
+        if !said.is_empty() {
+            about.insert(col, said);
+        }
+    }
+    Ok((puts, gone))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +763,40 @@ mod tests {
         &Key { name: "hierarchy", holds: Holds::Levels, about: "", on: &[Part::Table, Part::View], later: None },
         &Key { name: "over_time", holds: Holds::Text, about: "", on: &[Part::Column], later: Some("later") },
     ];
+
+    /// `x AS name WITH (…)` and `AS MEASURE m WITH (…)` in a view's definition: the hook reads the list into the alias,
+    /// CREATE VIEW takes it back out (`inline`) and reads it against the keys; anywhere else it is refused (`placed`).
+    #[test]
+    fn an_output_says_what_it_means_inline() {
+        let parsed = |sql: &str| crate::dialect::parse(sql).0.unwrap();
+        let taken = |sql: &str| {
+            let mut stmts = parsed(sql);
+            placed(&stmts).unwrap();
+            let ast::Statement::CreateView(v) = &mut stmts[0] else { panic!("a view") };
+            let said = inline_in(KEYS, "v", &mut v.query).map_err(|e| format!("{e:#}"));
+            (v.query.to_string(), said)
+        };
+        let (q, said) = taken("CREATE VIEW v AS SELECT region AS Area WITH (label = 'Area', synonyms = ['zone']), d AS \"Day\" WITH (unit = 'day'), x FROM t");
+        assert_eq!(q, "SELECT region AS Area, d AS \"Day\", x FROM t", "its aliases as written, and nothing else of the list");
+        let said = said.unwrap();
+        assert_eq!(said.iter().map(|c| (c.on, c.name.as_str(), c.column.as_deref().unwrap())).collect::<Vec<_>>(), [(On::View, "v", "area"), (On::View, "v", "Day")]);
+        assert_eq!(said[0].set, vec![("label".to_string(), j!("Area")), ("synonyms".to_string(), j!(["zone"]))]);
+        assert_eq!(said[1].set, vec![("unit".to_string(), j!("day"))]);
+        let (q, said) = taken("CREATE VIEW v AS SELECT d, sum(x) AS MEASURE Revenue WITH (label = 'Net revenue') FROM t");
+        assert_eq!((q.as_str(), said.unwrap()[0].column.as_deref()), ("SELECT d, sum(x) AS \"pondra_measure:revenue\" FROM t", Some("revenue")), "a measure's, by its name");
+        assert_eq!(taken("CREATE VIEW v AS SELECT x AS a WITH (labl = 'x') FROM t").1.unwrap_err(), "labl: a column's meaning takes label, synonyms and unit");
+        assert_eq!(taken("CREATE VIEW v AS SELECT x AS a WITH (hierarchy = 'a > b') FROM t").1.unwrap_err(), "hierarchy: a column's meaning takes label, synonyms and unit");
+        assert_eq!(taken("CREATE VIEW v AS SELECT x AS a WITH (over_time = 'last') FROM t").1.unwrap_err(), "over_time: later");
+        assert_eq!(taken("CREATE VIEW v AS SELECT x AS a WITH (label = 'a', label = 'b') FROM t").1.unwrap_err(), "label is given twice");
+        let refused = |sql: &str| placed(&parsed(sql)).map_err(|e| (crate::codes::of(&e), format!("{e:#}"))).unwrap_err();
+        for sql in ["SELECT x AS a WITH (label = 'x') FROM t", "SELECT sum(x) AS MEASURE m WITH (label = 'x') FROM t", "CREATE VIEW v AS SELECT * FROM (SELECT x AS a WITH (label = 'x') FROM t) s"] {
+            assert_eq!(refused(sql), ("42601", ELSEWHERE.to_string()), "{sql}");
+        }
+        assert_eq!(refused("CREATE MATERIALIZED VIEW m AS SELECT x AS a WITH (label = 'x') FROM t").0, "0A000");
+        assert_eq!(refused("CREATE TEMP VIEW v AS SELECT x AS a WITH (label = 'x') FROM t").0, "0A000");
+        assert!(refused("CREATE VIEW v (b) AS SELECT x AS a WITH (label = 'x') FROM t").1.starts_with("a view that names its columns in a list"));
+        assert!(placed(&parsed("CREATE VIEW v AS WITH w AS (SELECT 1 AS a) SELECT a FROM w")).is_ok(), "a WITH of its own is no meaning");
+    }
 
     fn read(sql: &str) -> Result<Change> { read_in(&mut Words::of(sql).unwrap(), KEYS) }
     fn said(sql: &str) -> String { read(sql).map(|_| String::new()).unwrap_or_else(|e| format!("{e:#}")) }

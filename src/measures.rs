@@ -94,8 +94,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         marks: vec![],
         run: Run::Parse(Parse {
             claims: "as measure",
-            reads: &["SELECT sum(x) AS MEASURE revenue FROM t", "SELECT region, sum(x) / count(*) AS MEASURE \"Per Order\" FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m FROM t"],
-            hook: Hook::Infix { next: |p| measure_name(p).map(|_| 1), read: as_measure, settle: aliased },
+            reads: &["SELECT sum(x) AS MEASURE revenue FROM t", "SELECT region, sum(x) / count(*) AS MEASURE \"Per Order\" FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m WITH (label = 'Revenue', synonyms = ['sales']) FROM t"],
+            hook: Hook::Infix { next: |p| measure_name(p).map(|_| 1), read: as_measure, settle: |s| crate::about::aliased(s, |n| n.starts_with(MARK)) },
         }),
     }]
 }
@@ -115,34 +115,16 @@ fn measure_name(parser: &Parser) -> Option<String> {
     }
 }
 
-/// `expr AS MEASURE name`, after `expr`: the expression named `"pondra_measure:name"`, which `aliased` makes the select
-/// item's alias.
+/// `expr AS MEASURE name [WITH (…)]`, after `expr`: the expression named `"pondra_measure:name"`, which the settle
+/// (`about::aliased`) makes the select item's alias, so the stored text (`expr AS "pondra_measure:name"`) and the tree
+/// kept for it are one. A `WITH (…)` after it says what the measure means (`about::listed`).
 fn as_measure(parser: &mut Parser, expr: &Expr) -> Option<Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
     let name = measure_name(parser)?;
     for _ in 0..3 {
         parser.next_token();
     }
-    Some(Ok(Expr::Named { expr: Box::new(expr.clone()), name: ast::Ident::with_quote('"', format!("{MARK}{name}")) }))
-}
-
-/// Each select item `expr AS MEASURE name`, read as a named expression, made the alias generic reads its stored text as
-/// (`expr AS "pondra_measure:name"`), so the stored text and the tree kept for it are one.
-fn aliased(s: &mut Statement) {
-    struct Aliased;
-    impl VisitorMut for Aliased {
-        type Break = ();
-        fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
-            for item in &mut select.projection {
-                let SelectItem::UnnamedExpr(Expr::Named { expr, name }) = item else { continue };
-                if name.value.starts_with(MARK) {
-                    let (expr, alias) = ((**expr).clone(), name.clone());
-                    *item = SelectItem::ExprWithAlias { expr, alias };
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let _ = crate::walk::visit_mut(s, &mut Aliased);
+    let alias = crate::about::listed(parser, ast::Ident::with_quote('"', format!("{MARK}{name}")), name);
+    Some(alias.map(|name| Expr::Named { expr: Box::new(expr.clone()), name }))
 }
 
 /// Does a statement hold a measure, an alias `"pondra_measure:…"` in a SELECT?
