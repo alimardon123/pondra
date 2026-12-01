@@ -8,6 +8,18 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
+/// A text as an SQL literal, as Postgres's quote_literal writes it: single quotes with `'` doubled. A backslash anywhere
+/// makes it the E'...' form, with each backslash doubled too (Pondra's dialect reads both, and keeps a backslash in a
+/// plain one as it is).
+pub fn literal(s: &str) -> String {
+    let doubled = s.replace('\'', "''");
+    if s.contains('\\') {
+        format!("E'{}'", doubled.replace('\\', "\\\\"))
+    } else {
+        format!("'{doubled}'")
+    }
+}
+
 /// A name as SQL resolves it: its parts, unquoted ones in lower case, joined by dots.
 pub fn object(n: &ast::ObjectName) -> String {
     let part = |p: &ast::ObjectNamePart| p.as_ident().map(ident).unwrap_or_else(|| p.to_string());
