@@ -11,6 +11,25 @@ pub fn asked(sql: &str) -> bool {
     crate::text::first_word(sql).get(..7).is_some_and(|w| w.eq_ignore_ascii_case("explain"))
 }
 
+/// The query of a plain `EXPLAIN ANALYZE <query>` (no VERBOSE, FORMAT or options): the one an EXPLAIN ANALYZE spreads
+/// over the members as the query alone would, answering what each member's steps ran (`spmd::query`, step 11.2). None
+/// for anything else, which runs here as it always has.
+pub fn analyzed(sql: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::{DescribeAlias, Statement};
+    if !crate::text::begins(&crate::text::first_words(sql, 2), &["EXPLAIN", "ANALYZE"]) {
+        return None;
+    }
+    let stmts = crate::parsed::read(sql).ok()?; // (as the front reads it: our own forms and the dialects' hooks too)
+    let [Statement::Explain { describe_alias: DescribeAlias::Explain, analyze: true, verbose: false, query_plan: false, estimate: false, statement, format: None, options: None }] = &stmts[..] else { return None };
+    if !matches!(**statement, Statement::Query(_)) {
+        return None;
+    }
+    // (past its two words, each whole as `first_words` read them: `EXPLAIN` and `ANALYZE` are seven letters each)
+    let inner = crate::text::first_word(&crate::text::first_word(sql)[7..]);
+    let inner = crate::text::first_word(&inner[7..]).trim_end().trim_end_matches(';').trim_end();
+    Some(inner.to_string())
+}
+
 /// When `sql` is an EXPLAIN, asks DataFusion for each operator's statistics, which `expected` makes readable. Postgres's
 /// JSON has no place for them, so it is left as DataFusion gives it.
 pub fn prepare(ctx: &SessionContext, sql: &str) {
@@ -81,6 +100,17 @@ mod tests {
         let Statement::Query(q) = stmts.remove(0) else { panic!("a query") };
         let SetExpr::Select(s) = *q.body else { panic!("a select") };
         crate::ext_names::table(&s.from[0].relation).unwrap().unwrap()
+    }
+
+    /// A plain EXPLAIN ANALYZE of a query gives its query, which spreads as it would alone (step 11.2); any other EXPLAIN
+    /// runs here as it did.
+    #[test]
+    fn a_plain_explain_analyze_gives_its_query() {
+        assert_eq!(analyzed("EXPLAIN ANALYZE SELECT count(*) FROM t").as_deref(), Some("SELECT count(*) FROM t"));
+        assert_eq!(analyzed("  -- a note\n explain  analyze\n  /* why */ SELECT 1 ; ").as_deref(), Some("SELECT 1"));
+        for other in ["EXPLAIN SELECT 1", "EXPLAIN ANALYZE VERBOSE SELECT 1", "EXPLAIN ANALYZE FORMAT JSON SELECT 1", "EXPLAIN ANALYZE INSERT INTO t VALUES (1)", "SELECT 1", "EXPLAIN ANALYZE"] {
+            assert_eq!(analyzed(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //!   the token (what ADBC and pyarrow's `authenticate_basic_token` send).
 use crate::auth::Role;
 use crate::app::App;
-use crate::statement::{self, Answer, How, Wire};
+use crate::statement::{self, How};
 use crate::store::table_key;
 use crate::tls::Peer;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -38,7 +38,6 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use serde::Deserialize;
-use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use tonic::{Request, Response, Status, Streaming};
@@ -326,25 +325,33 @@ fn messages(ipc: Bytes) -> anyhow::Result<Vec<FlightData>> {
 /// The schema a statement's batches are announced with: `answer::arrow_schema` of the first batch's, or no columns.
 fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_schema(&batches.first().map_or_else(|| Arc::new(Schema::empty()), |b| b.schema())) }
 
-/// Run a query as every door runs a statement (`statement::run`, with `FlightWire`): its `$name`s, its macros, a script,
-/// and its answer kept for the next asker of the same query. It is armed as HTTP arms one (`FlightWire::pieces`), so an
-/// answer big enough goes to the stream in pieces as its plan makes them: then no rows come back here, and `answered`
-/// takes the pieces. A kept answer is not decoded: it comes back as its bytes (`kept_bytes`), which carry their own
-/// schema. Rows are announced with the first batch's schema: a query's answer always has one, typed by its plan, even
-/// with no rows (`engine::kept`, and a spread one's `spmd::finish`); a script with no rows answers no columns.
+/// Run a query as every door runs a statement (`statement::run`), its answer taken in Arrow (`ARROW`) as HTTP's
+/// `?format=arrow` takes it: its `$name`s, its macros, a script, and its answer kept for the next asker of the same query,
+/// under HTTP's key. An answer big enough goes to the stream in pieces as its plan makes them: then nothing comes back
+/// here, and `answered` takes the pieces. Else its bytes come written whole (`render`, or as the results cache kept
+/// them), which carry their own schema and are sent as their messages are, never decoded; or, past `stream_bytes`
+/// collected (an EXPLAIN's, a script's), in pieces (`query::hand_out`). A statement that isn't a query answers one row
+/// of `rows` 0, as a CALL's answer is.
 async fn query(app: &App, sql: &str, who: crate::routines::Who) -> anyhow::Result<crate::answer::Answer> {
     reads_only(sql)?;
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None };
-    let got = crate::auth::reading(statement::run(app, req, how, who, &FlightWire)).await?; // (nothing it runs moves a sequence: a view's nextval neither)
-    if matches!(got, Answer::Sent) {
-        return Ok(crate::answer::Answer::rows(vec![])); // (its answer went to the stream in pieces: `answered` takes those)
-    }
-    if let Answer::Kept(bytes) | Answer::Own(Encoded::Kept(bytes)) = got {
-        return Ok(kept_bytes(bytes));
-    }
-    let batches = rows_of(got)?;
-    Ok(rows_answer(Arc::new(first_announced(&batches)), batches))
+    let got = crate::auth::reading(statement::run(app, req, how, who, ARROW)).await?; // (nothing it runs moves a sequence: a view's nextval neither)
+    let Some(answer) = got else { return Ok(crate::answer::Answer::rows(vec![])) }; // (its answer went to the stream in pieces: `answered` takes those)
+    Ok(match answer.settled().await? {
+        crate::answer::Settled::Whole(bytes) => kept_bytes(bytes),
+        crate::answer::Settled::Pieces(answer) => answer,
+        crate::answer::Settled::Said(_) => rows_answer(Arc::new(crate::answer::arrow_schema(&rows_schema())), vec![rows_done()?]),
+        crate::answer::Settled::Sent => crate::answer::Answer::rows(vec![]),
+    })
+}
+
+/// What Flight takes of a query's answer: Arrow, as HTTP's `?format=arrow` does (`statement::written`).
+const ARROW: crate::answer::Takes<'static> = crate::answer::Takes::Format { format: Some("arrow"), rows: None };
+
+/// A statement with no rows, as Flight answers it: one row, `rows` 0.
+fn rows_done() -> anyhow::Result<RecordBatch> {
+    Ok(RecordBatch::try_from_iter([("rows", Arc::new(datafusion::arrow::array::Int64Array::from(vec![0])) as _)])?)
 }
 
 /// A ticket's statement, and a JSON ticket's info: it reads only. One that changes data, the lake or a transaction is
@@ -373,40 +380,13 @@ fn kept_bytes(bytes: Bytes) -> crate::answer::Answer {
     crate::answer::Answer { schema: Arc::new(Schema::empty()), parts: Box::pin(futures::stream::iter(parts)) }
 }
 
-/// What `FlightWire::encode` gives its door: the bytes it kept (an answer up to `Results::BIGGEST`), or the rows.
-enum Encoded {
-    Kept(Bytes),
-    Rows(Vec<RecordBatch>),
-}
-
-/// Flight's wire. A query's answer is kept under `arrow`, HTTP's `?format=arrow` key, as the bytes HTTP's render makes for
-/// it (`answer::render`), so either door reads back what its own render writes. Kept only when it has rows and is up to
-/// `Results::BIGGEST`, and the kept bytes are also what Flight streams for it, as they are (`kept_bytes`). It is armed as
-/// HTTP's arrow is: an answer big enough goes in pieces, except an EXPLAIN's.
-struct FlightWire;
-
-impl Wire for FlightWire {
-    type Own = Encoded;
-    fn kept_as(&self) -> Option<Cow<'_, str>> { Some(Cow::Borrowed("arrow")) }
-    fn encode(&self, rows: Vec<RecordBatch>) -> anyhow::Result<(Option<bytes::Bytes>, Encoded)> {
-        let small = !rows.is_empty() && rows.iter().map(|b| b.get_array_memory_size()).sum::<usize>() <= crate::app::Results::BIGGEST;
-        let keep = small.then(|| crate::answer::render(&rows, Some("arrow"), &|_| None)).transpose()?; // (Arrow keeps nothing for pages: only a typed answer does)
-        Ok(match keep {
-            Some(bytes) => (Some(bytes.clone()), Encoded::Kept(bytes)),
-            None => (None, Encoded::Rows(rows)),
-        })
-    }
-    fn pieces(&self, query: &str) -> Option<Option<&str>> { (!crate::explain::asked(query)).then_some(Some("arrow")) }
-}
-
-/// A statement's answer as the batches Flight streams: a query's rows, a kept answer read back, or, for a statement
-/// with no rows (`Done`), one row of `rows` 0, as a CALL's answer is.
-fn rows_of(got: Answer<Encoded>) -> anyhow::Result<Vec<RecordBatch>> {
-    match got {
-        Answer::Own(Encoded::Rows(batches)) | Answer::Rows(batches) => Ok(batches),
-        Answer::Kept(bytes) | Answer::Own(Encoded::Kept(bytes)) => crate::query::read_ipc(&bytes),
-        Answer::Done(_) => Ok(vec![RecordBatch::try_from_iter([("rows", Arc::new(datafusion::arrow::array::Int64Array::from(vec![0])) as _)])?]),
-        Answer::Sent => Err(crate::codes::coded("XX000", "an answer handed over in pieces where Flight keeps it whole (a script's)")),
+/// A statement's answer as the batches Flight keeps (`Takes::Rows`): a query's rows, or, for a statement with no rows,
+/// one row of `rows` 0, as a CALL's answer is.
+async fn rows_of(got: Option<crate::answer::Answer>) -> anyhow::Result<Vec<RecordBatch>> {
+    let whole = statement::whole(got).await?;
+    match whole.status.said {
+        Some(_) => Ok(vec![rows_done()?]),
+        None => Ok(whole.rows),
     }
 }
 
@@ -420,7 +400,7 @@ async fn kept(app: &App, sql: &str, who: crate::routines::Who, txn: Option<Strin
     let batches = worked(w, lake.clone(), crate::temp::named(&app.lake, txn), async move {
         let req = crate::routines::Request { sql, ..Default::default() };
         let how = How { job: None, spread: None, after: None, stale: None };
-        rows_of(statement::run(&app, req, how, who, &FlightWire).await.map_err(w.err())?).map_err(w.err())
+        rows_of(statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?).await.map_err(w.err())
     })
     .await?;
     let schema = first_announced(&batches);
@@ -607,11 +587,13 @@ async fn write(app: &App, who: crate::routines::Who, sql: &str) -> Result<i64, S
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None };
     let (returning, w) = (crate::returning::of(sql).is_some(), Worded::of(&who.scope));
-    Ok(match statement::run(app, req, how, who, &FlightWire).await.map_err(w.err())? {
-        Answer::Done(v) => v["rows"].as_i64().unwrap_or(0),
+    let got = statement::run(app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?;
+    let whole = statement::whole(got).await.map_err(w.err())?;
+    Ok(match whole.status.said {
+        Some(v) => v["rows"].as_i64().unwrap_or(0),
         // (sent as an update, a write with RETURNING answers how many rows it wrote; a CALL's rows are its own)
-        got if returning => rows_of(got).map_err(w.err())?.iter().map(|b| b.num_rows() as i64).sum(),
-        _ => 0,
+        None if returning => whole.rows.iter().map(|b| b.num_rows() as i64).sum(),
+        None => 0,
     })
 }
 
@@ -686,7 +668,7 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
         let worded = |who: &Option<crate::auth::Principal>| who.as_ref().map_or(PLAIN, |w| Worded::of(&w.scope));
         let denied_as = |who: &Option<crate::auth::Principal>, e: anyhow::Error| worded(who).denied(e);
         // (a keyed table's rows replace their keys', and rows marked _deleted delete them: S11)
-        let opened = |who: Option<crate::auth::Principal>| crate::writer::Writer::open(&app, who, &table, crate::rules::How::Load, false);
+        let opened = |who: Option<crate::auth::Principal>| crate::writer::Writer::open(&app, who, &table, crate::rules::How::Load, crate::writer::Ask::Load { deletes: false });
         let opened_or = |who: &Option<crate::auth::Principal>, w: Result<crate::writer::Writer, crate::writer::Refused>| match w {
             Ok(w) => Ok(w),
             Err(crate::writer::Refused::Rights(e)) => Err(denied_as(who, e)),
@@ -797,36 +779,25 @@ async fn log_stream(w: Worded, app: App, table: String, after: Option<u64>, colu
     };
     let schema = Arc::new(full.project(&pick).map_err(w.err())?);
     let after = after.unwrap_or_else(|| app.lake.visible());
-    let hwm = app.lake.hwm.subscribe();
     let first = FlightDataEncoderBuilder::new().with_schema(schema.clone()).build(futures::stream::empty()).map_err(move |e| w.stream(e));
-    let chunks = futures::stream::unfold((app, hwm, after, false), move |(app, mut hwm, mut after, done)| {
-        let (table, schema, pick) = (table.clone(), schema.clone(), pick.clone());
-        async move {
-            loop {
-                if done {
-                    return None;
-                }
-                hwm.borrow_and_update();
-                let now = app.lake.visible();
-                if now > after || !follow {
-                    let rows = crate::query::tail(&app.lake, &table, after, Some(now), false).await.map_err(w.err());
-                    if follow && rows.as_ref().is_ok_and(|r| r.iter().all(|b| b.num_rows() == 0)) {
-                        after = now; // (commits to other tables: nothing to send while following)
-                        continue;
-                    }
-                    let chunk = rows.and_then(|rows| {
-                        let rows = rows.iter().map(|b| b.project(&pick).map(crate::answer::compact)).collect::<Result<Vec<_>, _>>().map_err(w.err())?;
-                        let mut data: Vec<Result<FlightData, Status>> = arrow_flight::utils::batches_to_flight_data(&schema, rows).map_err(w.err())?.into_iter().skip(1).map(Ok).collect(); // (the schema went first)
-                        data.push(Ok(FlightData { app_metadata: format!("{{\"after\":{now}}}").into_bytes().into(), ..Default::default() }));
-                        Ok(data)
-                    });
-                    let chunk = chunk.unwrap_or_else(|e| vec![Err(e)]);
-                    return Some((futures::stream::iter(chunk), (app, hwm, now, !follow)));
-                }
-                hwm.changed().await.ok()?;
-            }
-        }
-    });
+    let encode = move |rows: Vec<RecordBatch>, now: u64| -> Vec<Result<FlightData, Status>> {
+        let data = rows.iter().map(|b| b.project(&pick).map(crate::answer::compact)).collect::<Result<Vec<_>, _>>().map_err(w.err()).and_then(|rows| {
+            let mut data: Vec<Result<FlightData, Status>> = arrow_flight::utils::batches_to_flight_data(&schema, rows).map_err(w.err())?.into_iter().skip(1).map(Ok).collect(); // (the schema went first)
+            data.push(Ok(FlightData { app_metadata: format!("{{\"after\":{now}}}").into_bytes().into(), ..Default::default() }));
+            Ok(data)
+        });
+        data.unwrap_or_else(|e| vec![Err(e)])
+    };
+    let (lake, kind) = (app.lake.clone(), crate::follow::Kind::Rows);
+    let steps = match follow {
+        true => crate::follow::rows(lake, table, after, kind).boxed(), // (each commit's rows as it lands: `follow::rows`)
+        false => futures::stream::once(async move {
+            let now = lake.visible();
+            crate::follow::read(&lake, &table, after, now, kind).await.map(|rows| (rows, now)) // (what is there now, once)
+        })
+        .boxed(),
+    };
+    let chunks = steps.map(move |step| futures::stream::iter(step.map_err(w.err()).map_or_else(|e| vec![Err(e)], |(rows, now)| encode(rows, now))));
     // (ended for its sign-in, the client is told why: a stream that just stops reads as the node's going away)
     let (ended, why) = tokio::sync::oneshot::channel();
     let revoked = async move {

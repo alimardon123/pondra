@@ -14,7 +14,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use datafusion::arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -49,13 +48,16 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
                 let _ = at.with(&crate::temp::id(&who.name, &raw), false, |_| Ok(())); // (held from now: idle ends it, `reap`)
             }
             minted = Some(raw);
+            // (then what the lake's owners wrote of it, `COMMENT ON DATABASE`: the domain an agent is about to read, A2)
+            let mut instructions = INSTRUCTIONS.to_string();
+            if let Some(about) = crate::objects::own_comment(&app.lake).await.ok().flatten() {
+                instructions.push_str(&format!("\n\nAbout this database, from its owners: {about}"));
+            }
             json!({
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "pondra", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Pondra is a streaming lakehouse: tables that take appends, upserts and deletes and \
-                    are queryable within milliseconds, in SQL: PostgreSQL's, with DuckDB's forms and Pondra's own. \
-                    Start with list_tables."})
+                "instructions": instructions})
         }
         "ping" => json!({}),
         "tools/list" => {
@@ -120,6 +122,10 @@ fn gone(id: &Value) -> Response {
         "message": "Mcp-Session-Id: no such session (it ended, went idle, or was never made here): send initialize again"}}))).into_response()
 }
 
+/// What `initialize` tells every agent first (`instructions`), before the database's own comment.
+const INSTRUCTIONS: &str = "Pondra is a streaming lakehouse: tables that take appends, upserts and deletes and \
+    are queryable within milliseconds, in SQL: PostgreSQL's, with DuckDB's forms and Pondra's own. Start with list_tables.";
+
 fn tools() -> Value {
     let args = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
     let sql = json!({"sql": {"type": "string"}});
@@ -128,7 +134,11 @@ fn tools() -> Value {
          "description": "Every table and view, as SQL names it (schema.table in a schema other than public; attached lakes' as lake.table or lake.schema.table): \
              its columns; its kind — append, upsert (a primary key: the newest row per key wins), merge (rows per key combine, e.g. sum) \
              or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner \
-             wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row."},
+             wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row. \
+             A table, a view and a column may also say what they mean: a label, synonyms (other words people use for it) and \
+             instructions, a column its format and unit, a table or view its hierarchy (drill levels, coarsest first); a \
+             view lists only the columns that do. `schemas` gives what the schemas of these tables say, their instructions \
+             among it: read them before you query."},
         {"name": "query", "annotations": {"readOnlyHint": true}, "inputSchema": args(sql.clone(), &["sql"]),
          "description": format!("Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' \
              order, `total`, and `next`, the first row left out, when the answer was cut at agent_answer_bytes ({} bytes; SET \
@@ -253,19 +263,43 @@ fn sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_
 /// (`ddl::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
 async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
     let here = crate::ddl::lake_name(&app.lake);
-    let mut tables = vec![];
+    let (mut tables, mut schemas) = (vec![], std::collections::HashSet::new());
     for o in crate::ddl::listed_for(&app.lake, scope).await? {
+        if o.lake == here {
+            schemas.insert(o.schema.clone());
+        }
         let table = o.named(&here);
+        // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name)
+        let meant = |mut column: Value, about: Option<&crate::store::About>| {
+            about.into_iter().flatten().for_each(|(k, v)| column[k] = v.clone());
+            column
+        };
         let Some(m) = &o.meta else {
-            tables.push(json!({"table": table, "kind": "view", "view": o.sql, "about": o.about})); // (CREATE VIEW: run when read)
+            // (CREATE VIEW: run when read, so its columns are planned, not listed; those that say what they mean are)
+            let columns: Vec<Value> = o.columns_about.iter().filter(|(c, _)| o.reads(c)).map(|(c, a)| meant(json!({"name": c}), Some(a))).collect();
+            let mut view = json!({"table": table, "kind": "view", "view": o.sql, "about": o.about});
+            if !columns.is_empty() {
+                view["columns"] = json!(columns); // (none, and no `columns` at all: a list is never null)
+            }
+            tables.push(meant(view, Some(&o.own)));
             continue;
         };
         let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
-        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| json!({"name": c, "type": sql_type(m, c, t)})).collect();
+        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| meant(json!({"name": c, "type": sql_type(m, c, t)}), m.col(c).and_then(|c| c.about.as_deref()))).collect();
         // (a key it may not read all of: no kind, key or merge either, which would say there is one: `Listed::keyed`)
-        tables.push(json!({"table": table, "kind": o.keyed().then_some(kind), "key": o.key(), "merge": o.merge(), "columns": columns, "view": o.sql, "about": o.about}));
+        tables.push(meant(json!({"table": table, "kind": o.keyed().then_some(kind), "key": o.key(), "merge": o.merge(), "columns": columns, "view": o.sql, "about": o.about}), Some(&o.own)));
     }
-    Ok(json!({"tables": tables}))
+    // (what the schemas of the tables listed mean: their instructions are an agent's to read before it asks)
+    let mut meant_schemas = vec![];
+    for (k, s) in app.lake.cat.scan::<crate::ddl::Schema>("ns/", "ns0").await? {
+        let name = &k["ns/".len()..];
+        if !s.about.is_empty() && schemas.contains(name) {
+            let mut said = json!({"schema": name});
+            s.about.into_iter().for_each(|(k, v)| said[k] = v);
+            meant_schemas.push(said);
+        }
+    }
+    Ok(json!({"tables": tables, "schemas": (!meant_schemas.is_empty()).then_some(meant_schemas)}))
 }
 
 /// A query's rows as JSON. Never a write (the write tool's, and BEGIN, COMMIT and ROLLBACK too). Run as every door runs a
@@ -279,12 +313,15 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    let (out, heard) = crate::routines::with_notices(crate::auth::reading(crate::statement::run(app, req, how, who, &McpWire))).await; // (nothing it runs moves a sequence: a view's nextval neither)
+    // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
+    // what it printed is known)
+    let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
+    let (out, heard) = crate::routines::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
     let with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
-    match out? {
-        crate::statement::Answer::Own(batches) | crate::statement::Answer::Rows(batches) => crate::answer::agent_answer(&batches, &|b| crate::pages::keep(&app.lake, b), &with),
-        crate::statement::Answer::Done(v) => Ok(done(v, with).to_string()),
-        _ => anyhow::bail!("an answer no tool asks for"), // (MCP keeps no answer and streams none)
+    let whole = out?;
+    match whole.status.said {
+        Some(v) => Ok(done(v, with).to_string()),
+        None => crate::answer::agent_answer(&whole.rows, &|b| crate::pages::keep(&app.lake, b), &with),
     }
 }
 
@@ -313,16 +350,6 @@ fn done(mut v: Value, with: Vec<(&str, Value)>) -> Value {
     v
 }
 
-/// MCP's wire: a query's rows, written as an agent reads them once what it printed is known (`query`), and kept nowhere
-/// (`kept_as` None: no results cache for a tool's answer).
-struct McpWire;
-
-impl crate::statement::Wire for McpWire {
-    type Own = Vec<RecordBatch>;
-    fn kept_as(&self) -> Option<std::borrow::Cow<'_, str>> { None }
-    fn encode(&self, rows: Vec<RecordBatch>) -> Result<(Option<Bytes>, Vec<RecordBatch>)> { Ok((None, rows)) }
-}
-
 /// The write tool's SQL, run as POST /sql runs it (`run`): one statement or several, a
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
@@ -342,7 +369,7 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None };
     let who = crate::routines::Who::signed(who.clone(), who.role, false);
-    crate::statement::run(app, req, how, who, &crate::statement::Rows).await?.whole()
+    crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await
 }
 
 /// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`). Its `CALL` is the tool's own
@@ -365,7 +392,7 @@ fn answer(app: &App, whole: Result<crate::answer::Whole>, heard: Vec<crate::answ
     }
 }
 
-/// Rows committed after `after`, in steps of doubling size until about `ROWS` are in hand.
+/// Rows committed after `after`, about `ROWS` of them (`follow::some`), and the position to ask from next.
 async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Option<u64>) -> Result<String> {
     let found = lakes(app).into_iter().rev().find_map(|(p, l)| Some((table.strip_prefix(p.as_str())?.to_string(), p, l)));
     let (name, prefix, lake) = found.ok_or_else(|| crate::codes::coded("42P01", format!("no table {table}")))?;
@@ -376,12 +403,6 @@ async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Op
     if lake.cat.meta(&crate::store::table_key(&name)).await?.is_none() {
         return Err(crate::codes::coded("42P01", format!("no table {table}")));
     }
-    let now = lake.visible();
-    let (mut at, mut step, mut got) = (after.unwrap_or(now).min(now), 16, vec![]);
-    while at < now && got.iter().map(RecordBatch::num_rows).sum::<usize>() < ROWS {
-        let upto = now.min(at + step);
-        got.extend(crate::change::feed(&lake, &name, at, Some(upto)).await?);
-        (at, step) = (upto, step * 2);
-    }
+    let (got, at) = crate::follow::some(&lake, &name, after, crate::follow::Kind::Changes, ROWS).await?;
     crate::answer::agent_cut(&got, usize::MAX, &[("position", json!(at))]) // (all of them, no budget: `position` is past every one)
 }

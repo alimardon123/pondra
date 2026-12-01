@@ -276,6 +276,8 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
             Some((0..n).map(|_| r.str()).collect::<Result<_>>()?)
         }
     };
+    // (every topic the client `knows`, by any privilege on its table: not `ddl::listed_for`'s, which lists what it may
+    // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table.)
     let tables: std::collections::BTreeSet<String> = app.lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| !crate::sys::hidden(t) && who.scope.knows(t)).collect();
     let topics: Vec<(String, bool)> = match asked {
         None => tables.into_iter().map(|t| (t, true)).collect(),
@@ -500,7 +502,7 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
     };
     // (a keyed topic's records replace their keys', a tombstone deletes: S11; asked again for each batch, `Writer::put`)
     let denied = |e: anyhow::Error| ready((TOPIC_AUTHORIZATION_FAILED, -1, Some(crate::ext::said(&e))));
-    let writer = match crate::writer::Writer::with(app, Some(who.clone()), table, meta.clone(), rules.clone(), crate::rules::How::Load, false) {
+    let writer = match crate::writer::Writer::with(app, Some(who.clone()), table, meta.clone(), rules.clone(), crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }) {
         Ok(w) => w,
         Err(crate::writer::Refused::Rights(e)) => return denied(e),
         Err(e) => return invalid(e.into()),
@@ -1085,13 +1087,26 @@ impl FetchReq {
     }
 }
 
+/// One topic's fetch from `offset` on, waiting up to `wait`, as a client's Fetch v4 asks it (a test's, beside the node:
+/// `node::tests`).
+#[cfg(test)]
+pub(crate) async fn fetch_one(app: &App, who: &crate::auth::Principal, topic: &str, offset: u64, wait: Duration) -> Result<Vec<u8>> {
+    fetch(app, 4, FetchReq { max_wait: wait, max_bytes: 1 << 20, topics: vec![(topic.to_string(), vec![(0, offset, 1 << 20)])] }, who).await
+}
+
 /// Records from each asked offset on, one batch per log segment. With nothing new yet, it waits
-/// up to the client's max wait for the next commit.
+/// up to the client's max wait for the next commit, or until a commit moves the lake's rights or its credential ends
+/// (`rights::moved_or_ended`): answered then with what it has, nothing, its next request signs in again (`conn`), so
+/// rows written after a REVOKE never reach its long poll.
 async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal) -> Result<Vec<u8>> {
-    let mut hwm = app.lake.hwm.subscribe();
+    let (mut hwm, mut moved) = (app.lake.hwm.subscribe(), app.lake.cat.rights_changed());
+    if who.stale(&app.lake) {
+        moved.mark_changed(); // (moved since its request was let in, `conn`'s `again`: answered with nothing)
+    }
     let deadline = tokio::time::Instant::now() + req.max_wait;
     let answers = loop {
         hwm.borrow_and_update();
+        let moved_now = moved.has_changed().unwrap_or(true); // (moved since it was let in: no rows read, answered now)
         let (visible, first) = (app.lake.visible(), first_segment(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
         for (name, parts) in &req.topics {
@@ -1105,6 +1120,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
                 let (error, records) = match &meta {
                     Some(_) if !who.scope.knows(&crate::auth::catalog_name(name)) => (UNKNOWN_TOPIC, vec![]), // (as one that isn't there: `metadata`)
                     Some(_) if crate::rights::may(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).is_err() => (TOPIC_AUTHORIZATION_FAILED, vec![]),
+                    Some(_) if index == 0 && offset <= end && moved_now => (0, vec![]),
                     Some(meta) if index == 0 && offset <= end => (0, read(app, name, meta, offset, visible, limit.min(budget)).await?),
                     Some(_) if index == 0 => (OFFSET_OUT_OF_RANGE, vec![]),
                     _ => (UNKNOWN_TOPIC, vec![]),
@@ -1115,8 +1131,13 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
             }
             answers.push((name.clone(), out));
         }
-        if any || tokio::time::timeout_at(deadline, hwm.changed()).await.is_err() {
+        if any || moved_now {
             break answers;
+        }
+        tokio::select! {
+            biased; // (the rights first: a revoke and a new row at once answer nothing)
+            _ = crate::rights::moved_or_ended(&mut moved, who) => break answers,
+            more = tokio::time::timeout_at(deadline, hwm.changed()) => if more.is_err() { break answers },
         }
     };
     let mut w = vec![];

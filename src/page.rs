@@ -262,7 +262,7 @@ fn lake_principal() -> crate::auth::Principal {
     crate::auth::Principal::token(crate::auth::Role::Admin).at("page", None)
 }
 
-/// An answer `statement::sql` handed in pieces (`Rendered::Pieces`), as one body: its bytes in order (`Answer::encoded`).
+/// An answer `statement::sql` handed in pieces (`Settled::Pieces`), as one body: its bytes in order (`Answer::encoded`).
 /// One that fails, or stops before its `End`, fails the answer.
 async fn collected(answer: crate::answer::Answer, content: &'static str) -> Answer {
     let body = futures::TryStreamExt::try_fold(answer.encoded(), Vec::new(), |mut body, piece| async move {
@@ -646,10 +646,10 @@ impl Page {
         };
         let content = crate::answer::content_type(format.as_deref());
         let mut answer = match said.reply {
-            Ok(crate::statement::Reply::Rendered(crate::statement::Rendered::Whole(b))) => Answer::ok(content, b),
-            Ok(crate::statement::Reply::Rendered(crate::statement::Rendered::Pieces(h))) => collected(h, content).await,
-            Ok(crate::statement::Reply::Rendered(crate::statement::Rendered::Sent)) => Answer { status: 204, headers: vec![], body: bytes::Bytes::new() },
-            Ok(crate::statement::Reply::Done(v)) => match serde_json::to_vec(&v) {
+            Ok(crate::answer::Settled::Whole(b)) => Answer::ok(content, b),
+            Ok(crate::answer::Settled::Pieces(h)) => collected(h, content).await,
+            Ok(crate::answer::Settled::Sent) => Answer { status: 204, headers: vec![], body: bytes::Bytes::new() },
+            Ok(crate::answer::Settled::Said(v)) => match serde_json::to_vec(&v) {
                 Ok(b) => Answer::ok(JSON, b),
                 Err(e) => failed(e.into()),
             },

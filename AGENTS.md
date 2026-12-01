@@ -803,7 +803,11 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    flush with rows of a table views follow carries a part for each (empty if none derived), and no
    part for a view the table doesn't have; otherwise it goes back to be packed again. A view's
    filling ends at the first commit that holds flushes to it, written in that commit
-   (`views::bound`); the fill covers `_version ≤ upto`, as of `upto`. `harness.py fills`: with the
+   (`views::bound`); the fill covers `_version ≤ upto`, as of `upto`. A row-by-row or GROUP BY view's fill streams its
+   query over the source into the view's files, recorded in one file commit under `fill:{view}` (`views::Streamed`):
+   its rows never go through the log, so they are never held in memory whole. It runs off the leader's loop and
+   outside the lake's lock, taken again only to record, once the view is still the one it began for.
+   `harness.py fills`: with the
    check off, all 12 checks fail. Making a view waits for its fill, which commits: a crash there
    drops the call, and asking again (the same view) is the answer — `harness.py crash`'s setup
    does, or CI fails now and then. The log names no view: the views are a commit hook
@@ -1334,7 +1338,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    leader's own) runs as the node. A door that can't tell who it is refuses (no principal is never
    "everything"). Every stream that goes on (the commit feed, `/watch`, `/live`, Flight's follow) ends
    through `rights::follow_until`: asked again as each commit that moves the lake's rights is applied,
-   on every node, and at its credential's end; none polls. `harness.py users`.
+   on every node, and at its credential's end; none polls. A wait inside one request (Kafka's long-poll
+   fetch) ends on the same (`rights::moved_or_ended`) and answers what it has, so its next request signs
+   in again. `harness.py users`.
 177. **A password is kept as SCRAM's verifier, a token as its hash, a secret sealed by a key the master
    key wraps** (`users.rs`, `ext.rs`): the catalog gives none of them away, and nothing is written in
    the clear. `harness.py users`, `harness.py secrets`.
@@ -2207,14 +2213,15 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    batches come, each buffer once (`RecordBatchMemoryCounter`: a page's batches share their
    strings' buffers), and one that would pass it is refused (53200) instead of growing the node
    past it. Over HTTP the count is held (`query::HELD`) until the body's last byte is sent. An
-   answer of `PONDRA_STREAM_MB` (8) or more as Arrow goes as JSON, CSV, TSV, NDJSON or Arrow in
+   answer bigger than the results cache keeps (1 MB of Arrow, or `PONDRA_STREAM_MB` when lower;
+   `statement::big`) goes as JSON, CSV, TSV, NDJSON or Arrow, at every door that takes a format, in
    pieces of about 1 MB, written on the queries' runtime a piece or two ahead of the client, never
    rendered whole. Only a whole body is remembered (`Results`) or handed to the requests that
    waited for the same query; those a streamed run covered run on their own. The Postgres port,
    Flight and MCP let the count go when the answer is made. `harness.py answers_big`: every
    format's pieces == the whole answer; a text table bigger than a 0.25 GB node's memory refused
-   (53200), the node answering after; 3M rows' peak at least half their JSON under rendering them
-   whole (442 MB against 715 when written). A door's own query sends its answer from its plan
+   (53200), the node answering after; 3M rows' peak at least half their JSON under holding them
+   whole before the first piece (259 MB against 439 when written). A door's own query sends its answer from its plan
    (invariant 421).
 289. **A node runs at most `PONDRA_QUERIES` queries at once** (`app::TURNS`: four a core, 16 at
    least), the rest in the order they asked, and one that waits `PONDRA_QUEUE_SECS` (60) is

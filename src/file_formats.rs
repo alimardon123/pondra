@@ -79,6 +79,16 @@ pub trait BlockIndex: Send + Sync {
     fn holding(&self, column: &str, key: &ScalarValue) -> Result<Vec<usize>>;
     /// Block `b`'s rows, decoded.
     fn read<'a>(&'a self, file: &'a Stored, b: usize) -> BoxFuture<'a, Result<RecordBatch>>;
+    /// About the bytes block `b`'s rows decode to, where the index says (None: it doesn't). A lookup keeps a small block
+    /// whole, and of a big one only its key, reading the row it finds by its place (`serve::block`).
+    fn decoded(&self, _b: usize) -> Option<u64> { None }
+    /// Block `b`'s columns `columns` alone, decoded: a lookup's key. Without a way to read some columns: every column.
+    fn read_columns<'a>(&'a self, file: &'a Stored, b: usize, _columns: &'a [&'a str]) -> BoxFuture<'a, Result<RecordBatch>> { self.read(file, b) }
+    /// Block `b`'s row at place `row`, every column: where the format can, only what holds it (Parquet: its pages).
+    /// Without a way to: the block read whole, and the row taken from it.
+    fn read_row<'a>(&'a self, file: &'a Stored, b: usize, row: usize) -> BoxFuture<'a, Result<RecordBatch>> {
+        Box::pin(async move { Ok(self.read(file, b).await?.slice(row, 1)) })
+    }
 }
 
 /// A file's columns decoded from its bytes (`hot.rs`: a file's columns kept in memory, decoded one at a time).
@@ -145,7 +155,11 @@ pub trait TableWriter: Send {
     fn write(&mut self, b: &RecordBatch) -> Result<()>;
     /// Its size so far, encoded (a file is cut by it).
     fn bytes(&self) -> usize;
-    /// The file's bytes, finished, and what its format kept of its columns.
+    /// The file's bytes so far that nothing written later changes, taken out of it once it holds `at_least` of them
+    /// (else none): what may go to storage before the file ends (`tier::Encoding::send`), so a big file isn't held whole.
+    /// `finish` then gives the rest. A format that holds its bytes until it finishes gives none.
+    fn written(&mut self, _at_least: usize) -> Vec<u8> { Vec::new() }
+    /// The file's bytes, finished (those `written` didn't give), and what its format kept of its columns.
     fn finish(self: Box<Self>) -> Result<Finished>;
 }
 
