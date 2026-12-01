@@ -228,11 +228,14 @@ impl Tasks {
     /// round's sort and merge of a million rows): on the node's runtime it held back every request it serves, a key
     /// lookup 20-560 ms for the 3 s after a 2M-row upsert (p99 140-280 ms on GCP), 0.7 ms with tiering off.
     pub async fn apart<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> T {
+        #[cfg(not(target_arch = "wasm32"))]
         match self.aside(Node, f).await {
             Ok(v) => v,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(_) => std::future::pending().await, // (ended with its node, as the caller is: `abort_all`)
         }
+        #[cfg(target_arch = "wasm32")]
+        as_node(f).await // (a page has one loop, and no queries' runtime: the work runs in place)
     }
 
     /// Starts what `start` spawns, kept to end with the node, unless the list has ended (`abort_all`): then nothing is spawned,
