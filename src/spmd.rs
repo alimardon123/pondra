@@ -966,7 +966,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
                 forget(lake, &job.id);
                 return Ok(refused("its plan does more on its coordinator than gather what its members wrote"));
             }
-            if guard.is_some_and(|(link, read)| !job.pays(lake, sql, link, read, nodes.len())) {
+            if guard.is_some_and(|(link, read)| !job.pays(lake, sql, link, read, nodes.len(), write.is_some())) {
                 forget(lake, &job.id);
                 return Ok(refused("it wouldn't pay"));
             }
@@ -1715,15 +1715,23 @@ impl Job {
     /// Does running it across `n` nodes pay (`guard.rs`), for a query reading `read` bytes? What
     /// its exchanges move — a hash exchange's rows but the share each node keeps, an all-gather's
     /// to every other node, a whole table's own keys nothing — and what reaches the coordinator.
-    fn pays(&self, lake: &Lake, sql: &str, link: crate::guard::Link, read: u64, n: usize) -> bool {
+    /// Where its members write its last step's rows (`writes`: `shuffled_insert`), none reach it,
+    /// and the writing is shared out as the reading is: here it costs at least as long as reading
+    /// as many bytes, so they count with what it reads (a view's first fill of 1 GB on 3 nodes:
+    /// 0.55 GB counted as gathered and its 0.8 GB written left out kept it on one node).
+    fn pays(&self, lake: &Lake, sql: &str, link: crate::guard::Link, read: u64, n: usize, writes: bool) -> bool {
         let (n, out) = (n as u64, |p: &Arc<dyn ExecutionPlan>| crate::guard::bytes_out(p).unwrap_or(3 * read));
         let moved: u64 = self.exchanges.iter().map(|x| match (x.own, x.whole) {
             (true, _) => 0,
             (_, true) => out(&x.plan) * (n - 1),
             _ => out(&x.plan) * (n - 1) / n,
         }).sum();
-        let last = self.cut.as_ref().map_or(self.plan.clone(), |c| c.children()[0].clone());
-        crate::guard::pays(lake, sql, link, moved + out(&last) * (n - 1) / n, self.exchanges.len(), read, n as usize)
+        let last = out(&self.cut.as_ref().map_or(self.plan.clone(), |c| c.children()[0].clone()));
+        let (gathered, written) = match writes {
+            true => (0, last),
+            false => (last * (n - 1) / n, 0),
+        };
+        crate::guard::pays(lake, sql, link, moved + gathered, self.exchanges.len(), read + written, n as usize)
     }
 
     /// Done here for half a minute (the others have fetched what they need), or given up on ten
