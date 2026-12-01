@@ -1677,6 +1677,13 @@ impl Job {
         if !matches!(spread(&region, &mut exchanges), Some(Spread::Split | Spread::Keyed | Spread::Ranged)) {
             return Ok(None); // (no exchanges is fine: every node runs its share, the coordinator merges)
         }
+        // A step run again (a stand-in's, 11.5) makes what may answer otherwise anew (`random()`, `uuid()`, a sequence's
+        // `nextval`: `reuse::answers_otherwise`) and sends rows by it elsewhere than its first run did, while the other
+        // members keep what they took of the first: rows counted twice or not at all (12-01 audit M5). Such a plan runs
+        // on one node.
+        if exchanges.iter().any(|x| crate::reuse::answers_otherwise(&x.plan).unwrap_or(true)) {
+            return Ok(refused("a volatile expression (random(), uuid()) below an exchange: a step run again would send its rows elsewhere"));
+        }
         let (id, key, in_store) = s.shuffle.as_ref().map(|sh| (sh.id.clone(), sh.key(), sh.in_store)).expect("a shuffle");
         let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
         let joins = crate::skew::joins(&region, &which, exchanges.len());

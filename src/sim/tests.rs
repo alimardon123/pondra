@@ -1618,3 +1618,40 @@ async fn a_member_gone_mid_shuffle_is_stood_in_for_and_only_its_part_runs_again(
         }
     }
 }
+
+/// A query with a volatile expression below an exchange (`uuid()`) isn't shuffled: a stand-in's step run again would make
+/// its values anew and send its rows elsewhere than its first run did, while the live members keep what they took of the
+/// first, so a row would be counted twice or not at all (12-01 audit M5). It runs on its node, member 2's stop armed for a
+/// shuffle that never comes, and counts every row once; the same query over a column's values (not its files' narrow
+/// ranges, which need no exchange) is shuffled, and member 2 stops.
+#[tokio::test(start_paused = true)]
+async fn a_volatile_expression_below_an_exchange_keeps_its_query_on_one_node() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        c.faults(2).stop_at("after_shuffle_put", 1.0);
+        let counted = |q: &'static str| {
+            let c = &c;
+            async move {
+                let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+                assert_eq!(status, 200, "seed {seed}: {q}: {}", String::from_utf8_lossy(&body));
+                rows(&serde_json::from_slice(&body).unwrap())[0]["n"].as_i64()
+            }
+        };
+        assert_eq!(counted("SELECT count(*) AS n FROM (SELECT DISTINCT uuid() AS u FROM t)").await, Some(4000), "seed {seed}: every row's uuid once");
+        assert!(c.up(2), "seed {seed}: the volatile query ran on its node: member 2 never reached its stop");
+        assert_eq!(counted("SELECT count(*) AS n FROM (SELECT DISTINCT k % 1000 AS u FROM t)").await, Some(1000), "seed {seed}: every key once");
+        assert!(!c.up(2), "seed {seed}: the same query over a column was shuffled: member 2 stopped at its put");
+    }
+}
