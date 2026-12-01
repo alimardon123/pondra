@@ -272,8 +272,8 @@ impl std::error::Error for Unreached {}
 /// The replicas' record in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "m", owner: "replica", holds: "the followers whose copies count towards a commit" }];
 
-/// Leader, replicated mode: keep the list of followers whose copies count ("m") in step with
-/// the live ones. A follower is listed — in the bucket — before its acks count, and stops counting
+/// Leader, replicated mode (and `--ack auto`): keep the list of followers whose copies count ("m") in step with
+/// the live ones (`Catalog::counted`: under auto, none until two). A follower is listed — in the bucket — before its acks count, and stops counting
 /// (with everything it helped commit in the bucket) before it leaves the list, so a new leader
 /// always knows everyone it has to ask.
 pub fn members(lake: Arc<Lake>, members: Arc<dyn Members>) {
@@ -281,7 +281,7 @@ pub fn members(lake: Arc<Lake>, members: Arc<dyn Members>) {
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let live: Vec<String> = members.nodes().into_iter().filter(|n| *n != members.me()).collect();
+            let live: Vec<String> = lake.cat.counted(members.nodes().into_iter().filter(|n| *n != members.me()).collect());
             let listed: Vec<String> = lake.cat.get("m").await.ok().flatten().unwrap_or_default();
             if live == listed {
                 continue;

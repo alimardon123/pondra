@@ -503,7 +503,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    - A follower acks only a run of *consecutive* changes it holds, and never for a term older
      than the newest it has heard of (a new leader's `/cluster/replica` fetch raises that mark).
    - Only members listed in the catalog (`m`), durably, count. A follower is listed before it
-     counts; it stops counting, and everything is made durable, before it leaves the list.
+     counts; it stops counting, and everything is made durable, before it leaves the list. Under
+     `--ack auto` none is listed until two are live (`Catalog::counted`), so the next leader of a
+     2-node lake waits for nobody.
    - A new leader recovers before it takes writes (`replica::recover`, before `Sequencer::start`
      and before its HTTP server): it asks every member (20 s), re-commits the longest chain
      (terms never going down), and waits until it's durable.
