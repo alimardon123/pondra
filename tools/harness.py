@@ -1942,7 +1942,9 @@ def memory():
     minute to the fourth); jemalloc, the program's allocator on Linux (`main.rs`), gives it back and
     levels off at 120–130 MB by the third, and mimalloc fails the memory check. Its own memory is
     RssAnon less what its bounded caches hold (`pondra_hot_bytes`, `pondra_cache_bytes`). And jemalloc
-    keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit."""
+    keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit.
+    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::apart`),
+    so that one is made here too, though no query runs, and each keeps to the cap."""
     SECS_RUN = 240  # how long the producers run; the node's memory is sampled every 10 s meanwhile
     lake = new_lake()
     node = Node(lake, A.port, env={"PONDRA_HOT_GB": "0"}).start()
@@ -1963,13 +1965,22 @@ def memory():
             seq += 1
 
     def own():
-        """A node's own memory in MB and its threads, or None where there is no /proc (Linux only)."""
+        """A node's own memory in MB and its threads, those of the queries' runtime (`pondra-query`) apart, or None where
+        there is no /proc (Linux only)."""
         try:
             with open(f"/proc/{node.p.pid}/status") as f:
                 status = {l.split(":")[0]: l.split()[1] for l in f if ":" in l and len(l.split()) > 1}
             g = metrics_of(A.port)
             caches = sum(v for k, v in g.items() if k.startswith("pondra_cache_bytes"))
-            return (int(status["RssAnon"]) * 1024 - g.get("pondra_hot_bytes", 0) - caches) / 2**20, int(status["Threads"])
+            names = []
+            for t in os.listdir(f"/proc/{node.p.pid}/task"):
+                try:
+                    with open(f"/proc/{node.p.pid}/task/{t}/comm") as f:
+                        names.append(f.read().strip())
+                except OSError:
+                    pass  # (a thread gone meanwhile)
+            queries = sum(n.startswith("pondra-query") for n in names)
+            return (int(status["RssAnon"]) * 1024 - g.get("pondra_hot_bytes", 0) - caches) / 2**20, (int(status["Threads"]) - queries, queries)
         except Exception:
             return None
 
@@ -1990,14 +2001,15 @@ def memory():
     median = lambda xs: sorted(xs)[len(xs) // 2]
     early = median([m for t, (m, _) in samples if 60 <= t <= 120])  # the second minute, after the warm-up
     late = median([m for t, (m, _) in samples if t >= SECS_RUN - 60])
-    most = max(n for _, (_, n) in samples)
+    most, most_queries = max(n for _, (_, (n, _)) in samples), max(q for _, (_, (_, q)) in samples)
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    allowed = max(16, 4 * cores) + cores + 12  # the blocking threads, the workers, and the node's own few
+    pool = max(16, 4 * cores) + cores  # a runtime's blocking threads and its workers
+    allowed = pool + 12  # the node's runtime's, and the node's own few
     commits = sum(acked)
     rate = commits / SECS_RUN
     checks = {
         "the producers' commits went in (at least 100 a second)": rate >= 100,
-        f"a node under small commits keeps at most four blocking threads a core, 16 at least ({allowed} threads in all)": most <= allowed,
+        f"a node under small commits keeps at most four blocking threads a core, 16 at least ({allowed} threads besides the queries' runtime, {pool} in it)": most <= allowed and most_queries <= pool,
         "its own memory levels off: its last minute at most 48 MB over its second": late <= early + 48,
     }
     if os.uname().sysname == "Linux" and os.confstr("CS_GNU_LIBC_VERSION"):  # (jemalloc's, built in: `.cargo/config.toml`)
@@ -2005,7 +2017,7 @@ def memory():
         checks['jemalloc keeps its pages off huge pages (opt.thp "never"), whatever the system does'] = 'opt.thp: "never"' in said.stdout + said.stderr
     for name, good in checks.items():
         print(f"memory: {name}: {'OK' if good else 'FAIL'}")
-    print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")
+    print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed) and {most_queries} of the queries' runtime ({pool} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")
     if not all(checks.values()):
         sys.exit(1)
     return f"own memory under {rate:.0f} small commits a second: {early:.0f} MB early, {late:.0f} MB at {SECS_RUN // 60} minutes"
