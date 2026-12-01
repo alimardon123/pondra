@@ -800,10 +800,15 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         Statement::CreateView(v) if v.or_replace && v.if_not_exists => Stmt::Invalid("CREATE OR REPLACE VIEW … IF NOT EXISTS: one or the other".into()),
         Statement::CreateView(v) if v.temporary => Stmt::TempView(object(&v.name), view_sql(&v), v.or_replace, v.if_not_exists), // (the session's: `temp.rs`)
-        Statement::CreateView(v) => {
-            let (name, sql) = (object(&v.name), view_sql(&v));
+        Statement::CreateView(mut v) => {
+            let name = object(&v.name);
+            let about = match crate::about::inline(&name, &mut v.query) { // (what its outputs say inline, `x AS name WITH (…)`)
+                Ok(about) => about,
+                Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+            };
+            let sql = view_sql(&v);
             let text = crate::authored::candidate(&name, false, &sql); // (its query as written: `authored.rs`)
-            Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts: None, text })])
+            Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts: None, text, about })])
         }
         Statement::CreateDatabase { db_name, if_not_exists, location, clone, .. } => {
             let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None });

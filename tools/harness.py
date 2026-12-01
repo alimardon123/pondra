@@ -25646,6 +25646,45 @@ def measures():
         and {"schema": "meant_s", "instructions": "The fiscal year starts on 1 April."} in (listed.get("schemas") or []) \
         and '"meant_t.territory"' in json.dumps(commented)
 
+    # 15e. what a view's outputs mean, said inline where it is made (S1-4): `x AS name WITH (…)` and `AS MEASURE m WITH (…)`
+    # at both doors, kept where ALTER VIEW … ALTER COLUMN keeps it and written back so by SHOW CREATE, `comment` COMMENT ON's
+    # field; CREATE OR REPLACE sets what it says over what was kept; anywhere else, or a key not said of a column, refused
+    q("CREATE VIEW said AS SELECT c.region AS area WITH (synonyms = ['territory', 'zone'], comment = 'where the customer is'), "
+      "sum(o.amount) AS MEASURE revenue WITH (label = 'Revenue', unit = 'USD') FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute('CREATE VIEW said_pg AS SELECT status AS "Status" WITH (label = \'Order status\'), count(*) AS n FROM orders GROUP BY status')
+    said_def = show("VIEW", "said")
+    q("ALTER VIEW said ALTER COLUMN revenue SET (synonyms = ['sales'])")
+    q("CREATE OR REPLACE VIEW said AS SELECT c.region AS area, sum(o.amount) AS MEASURE revenue WITH (label = 'Net revenue') "
+      "FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    replaced_def, pg_def = show("VIEW", "said"), show("VIEW", "said_pg")
+    pg_columns = list(q("SELECT * FROM said_pg LIMIT 1")[0].keys())
+    info["inline_meaning"] = [said_def, replaced_def, pg_def, pg_columns]
+    checks["a view's outputs say what they mean inline at every door: kept as ALTER VIEW … ALTER COLUMN keeps it, comment is COMMENT ON's, OR REPLACE sets over what was kept"] = \
+        "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in said_def \
+        and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Revenue', unit = 'USD')" in said_def \
+        and "COMMENT ON COLUMN said.area IS 'where the customer is'" in said_def and "pondra_about" not in said_def \
+        and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales'], unit = 'USD')" in replaced_def \
+        and "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in replaced_def \
+        and 'ALTER VIEW said_pg ALTER COLUMN "Status" SET (label = \'Order status\')' in pg_def and pg_columns == ["Status", "n"]
+    inline_refusals = [
+        ("SELECT status AS s WITH (label = 'x') FROM orders", "in a view's definition only"),
+        ("SELECT sum(amount) AS MEASURE m WITH (label = 'x') FROM orders", "in a view's definition only"),
+        ("CREATE VIEW said_n AS SELECT * FROM (SELECT status AS s WITH (label = 'x') FROM orders) o", "in a view's definition only"),
+        ("CREATE MATERIALIZED VIEW said_mv AS SELECT status AS s WITH (label = 'x') FROM orders", "isn't taken yet"),
+        ("CREATE TEMP VIEW said_t AS SELECT status AS s WITH (label = 'x') FROM orders", "temporary view"),
+        ("CREATE VIEW said_l (s) AS SELECT status AS st WITH (label = 'x') FROM orders", "in a list after its name"),
+        ("CREATE VIEW said_k AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
+        ("CREATE VIEW said_h AS SELECT status AS s WITH (hierarchy = 's') FROM orders", "a column's meaning takes"),
+        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (over_time = 'last') FROM orders", "S3"),
+    ]
+    inline_refused = [http(s) for s, _ in inline_refusals]
+    none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mv', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
+    info["inline_meaning_refused"] = [inline_refused, none_made]
+    checks["inline meaning: outside a view's own SELECT, in a materialized, temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(inline_refused, inline_refusals)) \
+        and none_made == [{"n": 0}]
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
