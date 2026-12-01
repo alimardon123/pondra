@@ -80,6 +80,6 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 ## Formats
 
-**mermaid**, written by `SHOW CREATE … WITH (format = 'mermaid')` of a schema: a schema's tables and views as one Mermaid entity-relationship diagram: at level conceptual (the default) the keyed and linked ones with their links, at level logical every one with its columns, keys and measures. Other products call it ER diagram, entity-relationship diagram, erDiagram.
+**mermaid**, written by `SHOW CREATE … WITH (format = 'mermaid')` of a schema: a schema's tables and views as one Mermaid entity-relationship diagram; at level conceptual (the default) the keyed and linked ones with their links, at level logical every one with its columns, keys and measures. Other products call it ER diagram, entity-relationship diagram, erDiagram.
 
-**ossie**, written by `SHOW CREATE … WITH (format = 'ossie')` of a schema or a view: a schema, or one view, as an Apache Ossie semantic model in YAML: datasets, fields, metrics and relationships, with the statements that make each one here; pondra.from_ossie reads one in. Other products call it semantic model, semantic layer file.
+**ossie**, written by `SHOW CREATE … WITH (format = 'ossie')` of a schema or a view: a schema, or one view, as an Apache Ossie semantic model in YAML (datasets, fields, metrics and relationships, with the statements that make each one here); `pondra.from_ossie` reads one in. Other products call it semantic model, semantic layer file.
