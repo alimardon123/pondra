@@ -1101,6 +1101,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                     // (out of room, or nobody gone to stand in for: given up, as the step's first error says)
                     return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
                 };
+                gone_whole(&job, &lost)?;
                 for &d in &lost {
                     hosts[d] = nodes[stand_in(nodes, &hosts, &lost, d)].clone();
                     ends.stood_in(d);
@@ -1243,6 +1244,17 @@ async fn once(lake: &Lake, nodes: &[String], mine: usize, i: usize, hosts: &[Str
     out
 }
 
+/// A member gone from a job with a volatile expression below an exchange gives its run up (`Dead`: the shuffle runs again
+/// whole without it, or here) instead of being stood in for. A stand-in's steps run again would make those values anew
+/// and send rows by them elsewhere than its first run did, while the live members keep what they took of the first:
+/// rows counted twice or not at all (12-01 audit M5). Run whole again, every value is drawn once.
+fn gone_whole(job: &Job, gone: &[usize]) -> Result<()> {
+    match gone.first().filter(|_| job.volatile) {
+        Some(&node) => Err(Dead { node, why: "gone; not stood in for, as a volatile expression below an exchange would draw its values again".into() }.into()),
+        None => Ok(()),
+    }
+}
+
 /// Member `i`'s part of step `step`. A step is the same work every time (the buckets it reads are kept until the job
 /// ends), so a part that stumbles (a timeout, a restart mid-step) gets one more try before it is given up on (`Dead`).
 #[allow(clippy::too_many_arguments)]
@@ -1378,6 +1390,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             let Some(gone) = lost(lake, nodes, mine, &hosts, &parts, room).await else {
                 return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
             };
+            gone_whole(job, &gone)?;
             for &d in &gone {
                 hosts[d] = nodes[stand_in(nodes, &hosts, &gone, d)].clone();
                 ends.stood_in(d);
@@ -1512,6 +1525,9 @@ struct Job {
     cut: Option<Arc<dyn ExecutionPlan>>,     // the first gather on the plan's path down (None: nodes run it all)
     shape: String,
     id: String,
+    // What may answer otherwise below an exchange (`random()`, `uuid()`, a sequence's `nextval`, a volatile user function:
+    // `reuse::answers_otherwise`): a member gone isn't stood in for (`gone_whole`).
+    volatile: bool,
     buckets: Arc<Kept>, // (exchange, node) -> its rows for that node, by partition (`pieces::Members`)
     steps: tokio::sync::watch::Sender<Steps>, // which of its exchanges' steps put their pieces here, or failed: what a streamed take waits on
     pieces: Arc<dyn pieces::Pieces>, // where its pieces wait between steps, as its coordinator chose
@@ -1759,7 +1775,8 @@ impl Job {
             if let Some(line) = lake.node.line.get() {
                 line.charge_first("shuffle", Arc::downgrade(&buckets) as std::sync::Weak<dyn crate::ledger::Charged>); // (it goes with the job)
             }
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let volatile = exchanges.iter().any(|x| crate::reuse::answers_otherwise(&x.plan).unwrap_or(true));
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })

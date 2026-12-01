@@ -1618,3 +1618,41 @@ async fn a_member_gone_mid_shuffle_is_stood_in_for_and_only_its_part_runs_again(
         }
     }
 }
+
+/// A member gone from a shuffle with a volatile expression below an exchange (`uuid()`) isn't stood in for: a stand-in's
+/// steps run again would draw its values anew and send its rows elsewhere than its first run did, while the live members
+/// keep what they took of the first, so a row would be counted twice or not at all (12-01 audit M5). The shuffle is given
+/// up and runs again whole without it, and counts every row once; no step of its part ran again on a stand-in.
+#[tokio::test(start_paused = true)]
+async fn a_member_gone_from_a_volatile_shuffle_is_not_stood_in_for() {
+    for seed in seeds() {
+        for stepped in [true, false] {
+            let c = Cluster::new(seed, 3);
+            for m in 0..3 {
+                if stepped {
+                    c.faults(m).step_shuffles();
+                }
+                c.start(m).await.unwrap();
+            }
+            c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+            for i in 0..4 {
+                c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+            }
+            for m in 1..3 {
+                c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            }
+            c.faults(2).stop_at("after_shuffle_put", 1.0);
+            let q = "SELECT count(*) AS n FROM (SELECT DISTINCT uuid() AS u FROM t)";
+            let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}, stepped {stepped}: {}", String::from_utf8_lossy(&body));
+            assert_eq!(rows(&serde_json::from_slice(&body).unwrap())[0]["n"].as_i64(), Some(4000), "seed {seed}, stepped {stepped}: every row's uuid once");
+            assert!(!c.up(2), "seed {seed}, stepped {stepped}: the query was shuffled: member 2 stopped at its put");
+            let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+            let metrics = String::from_utf8_lossy(&metrics).to_string();
+            let lost = metrics.lines().find(|l| l.starts_with("pondra_shuffle_steps_rerun_total") && l.contains("reason=\"lost\"")).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
+            assert_eq!(lost.unwrap_or(0.0), 0.0, "seed {seed}, stepped {stepped}: no step of member 2's part ran again on a stand-in");
+        }
+    }
+}
