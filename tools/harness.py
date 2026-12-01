@@ -26615,6 +26615,44 @@ def sparksql():
     got["range"] = tried(lambda: {"spark": [list(r) for r in spark.sql("SELECT id FROM RANGE(1, 7, 2, 3)").collect()], "Pondra's SQL": q("SELECT value FROM range(2)")})
     checks["Spark SQL's range(…) in a FROM, RANGE too, is its rows as id (a fourth argument, the partitions, says nothing here); Pondra's range keeps value"] = \
         got["range"] == {"spark": [[1], [3], [5]], "Pondra's SQL": [{"value": 0}, {"value": 1}]}
+    # (Spark's reverse, concat, skewness, kurtosis, product, conv, grouping_id, decode and validate_utf8: F's and spark.sql's
+    # are one each, the node's spark_<name> (PySpark's docstring examples); Pondra's own concat skips a NULL, as before)
+    ones = spark.createDataFrame([(1,), (1,), (2,)], ["c"])
+    cubed = spark.createDataFrame([(1, "a", "a"), (3, "a", "a"), (4, "b", "c")], ["c1", "c2", "c3"])
+    got["small functions"] = tried(lambda: {
+        "reverse": [list(r) for r in spark.createDataFrame([("Spark SQL", [2, 1, 3])], ["s", "a"]).select(F.reverse("s"), F.reverse("a")).collect()]
+                   + [list(r) for r in spark.sql("SELECT reverse('abc') AS s, reverse(array(1, 2)) AS a").collect()],
+        "concat": [list(r) for r in spark.createDataFrame([(1, 2, [1, 2], None)], "a bigint, b bigint, x array<bigint>, n array<bigint>").select(
+                       F.concat("a", "b"), F.concat("x", "x"), F.concat("x", "n")).collect()]
+                  + [list(r) for r in spark.sql("SELECT concat(array(1), array(2, 3)) AS a, concat('a', NULL) AS b").collect()],
+        "moments": [list(r) for r in ones.select(F.skewness("c"), F.kurtosis("c")).collect()]
+                   + [list(r) for r in spark.sql("SELECT kurtosis(c) AS k, skewness(c) AS s FROM VALUES (1), (1), (2) AS t(c)").collect()],
+        "product": [list(r) for r in spark.createDataFrame([(1,), (4,), (7,), (None,)], "v bigint").agg(F.product("v")).collect()]
+                   + [list(r) for r in spark.sql("SELECT product(v) AS p FROM VALUES (2), (5), (8) AS t(v)").collect()],
+        "conv": [list(r) for r in spark.createDataFrame([("010101",)], ["n"]).select(F.conv("n", 2, 16), F.conv(F.lit("-1"), 10, 16)).collect()]
+                + [list(r) for r in spark.sql("SELECT conv('ff', 16, 10) AS a, conv('-10', 16, -10) AS b").collect()],
+        "grouping_id": [list(r) for r in cubed.cube("c2", "c3").agg(F.grouping_id(), F.sum("c1")).orderBy("c2", "c3").collect()]
+                       + [list(r) for r in spark.sql("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM VALUES (1, 'a', 'a') AS t(c1, c2, c3) "
+                                                     "GROUP BY CUBE(c2, c3) ORDER BY 2").collect()],
+        "names": ones.select(F.skewness("c"), F.kurtosis("c")).columns + cubed.cube("c2", "c3").agg(F.grouping_id()).columns
+                 + spark.sql("SELECT grouping_id() FROM VALUES (1) AS t(a) GROUP BY CUBE(a)").columns,
+        "decode": [list(r) for r in spark.createDataFrame([(b"abcd",)], ["a"]).select(F.decode("a", "UTF-8"), F.validate_utf8(F.lit("SparkSQL")), F.try_validate_utf8(F.lit("x"))).collect()]
+                  + [list(r) for r in spark.sql("SELECT decode(X'E9', 'ISO-8859-1') AS a, decode(2, 1, 'one', 2, 'two') AS b, decode(NULL, 6, 'x', NULL, 'nul') AS c, "
+                                                "decode(5, 1, 'one', 'other') AS d, try_validate_utf8(X'FF') AS e").collect()],
+        "bad bytes": _raises_text(lambda: spark.sql("SELECT decode(X'FF', 'UTF-8') AS a").collect()),
+        "Pondra's SQL": q("SELECT concat('a', NULL) AS c, spark_reverse(make_array(1, 2)) AS r"),
+    })
+    sm = got["small functions"]
+    checks["Spark's reverse of text and arrays, concat of numbers and arrays (NULL in any part is NULL), skewness and kurtosis (Spark's -1.5), product, conv, grouping_id (of a cube's columns, a BIGINT), decode by charset (refusing bad bytes) and its CASE form, validate_utf8: F's and spark.sql's are Spark's; Pondra's concat skips a NULL"] = \
+        isinstance(sm, dict) and sm["reverse"] == [["LQS krapS", [3, 1, 2]], ["cba", [2, 1]]] \
+        and sm["concat"] == [["12", [1, 2, 1, 2], None], [[1, 2, 3], None]] \
+        and [[round(v, 12) for v in r] for r in sm["moments"]] == [[0.707106781187, -1.5], [-1.5, 0.707106781187]] and sm["moments"][0][1] == -1.5 \
+        and sm["product"] == [[28.0], [80.0]] and sm["conv"] == [["15", "FFFFFFFFFFFFFFFF"], ["255", "-16"]] \
+        and sm["grouping_id"][:4] == [[None, None, 3, 8], [None, "a", 2, 4], [None, "c", 2, 4], ["a", None, 1, 4]] \
+        and sm["grouping_id"][7:] == [["a", 0, 0], ["a", 1, 1], [None, 2, 0], [None, 3, 1]] \
+        and sm["names"] == ["skewness(c)", "kurtosis(c)", "c2", "c3", "grouping_id()", "grouping_id()"] \
+        and sm["decode"] == [["abcd", "SparkSQL", "x"], ["é", "two", "nul", "other", None]] and "UTF-8" in sm["bad bytes"] \
+        and sm["Pondra's SQL"] == [{"c": "a", "r": [2, 1]}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

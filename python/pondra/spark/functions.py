@@ -638,10 +638,16 @@ def substring(c, pos, length):
 
 
 def concat(*cols):
-    """Null if any part is (PySpark's), unlike SQL's concat(): an array too (the node's || skips a NULL array)."""
+    """Texts (a number as its text), bytes or arrays joined, NULL where any part is: the node's `spark_concat`, which Spark
+    SQL's concat is too (SQL's concat skips a NULL)."""
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
-    nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE ({' || '.join(c.sql for c in cs)}) END)", f"concat({', '.join(c._name for c in cs)})")
+    return Column(f"spark_concat({', '.join(c.sql for c in cs)})", f"concat({', '.join(c._name for c in cs)})")
+
+
+def reverse(col):
+    """A text's characters in reverse order, or an array's elements: the node's `spark_reverse`, Spark SQL's reverse."""
+    x = _col(col)
+    return Column(f"spark_reverse({x.sql})", f"reverse({x._name})")
 
 
 def concat_ws(sep, *cols):
@@ -745,9 +751,23 @@ def encode(col, charset):
 
 
 def decode(col, charset):
-    """Refused: the node's cast of bytes to text stops at a byte that isn't UTF-8 (where Spark writes U+FFFD)."""
-    raise NotImplementedError(f"decode(col, {charset!r}): the node's cast of bytes to text stops at a byte that isn't UTF-8, where Spark "
-                              "writes U+FFFD; write CAST(col AS VARCHAR) in spark.sql where every value is UTF-8")
+    """Bytes as text in `charset` (UTF-8, US-ASCII, ISO-8859-1, UTF-16BE, UTF-16LE, UTF-16 or UTF-32): the node's
+    `spark_decode`, which refuses bytes that aren't the charset's, as Spark 4's decode does."""
+    x = _col(col)
+    return Column(f"spark_decode({x.sql}, {_lit(charset).sql})", f"decode({x._name}, {charset})")
+
+
+def _utf8_valid(name):
+    """`validate_utf8` and `try_validate_utf8`: the text where it is UTF-8 (an error, or NULL, where it isn't), the
+    node's `spark_<name>`."""
+    def go(str):  # noqa: A002 (PySpark's name)
+        x = _col(str)
+        return Column(f"spark_{name}({x.sql})", f"{name}({x._name})")
+    go.__name__ = name
+    return go
+
+
+validate_utf8, try_validate_utf8 = _utf8_valid("validate_utf8"), _utf8_valid("try_validate_utf8")
 
 
 # A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
@@ -2199,7 +2219,7 @@ FALLBACK.update({"shuffle", "to_json", "flatten", "from_unixtime", "unix_timesta
 
 # PySpark's names for functions it names unlike their SQL: the math ones in upper case, the arguments a call
 # leaves out (`make_interval(…, 0)`, `overlay(…, -1)`), the one it hides (shuffle's seed), and an alias.
-_UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "hypot",
+_UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "expm1", "hypot",
           "pi", "radians", "regexp_like", "sec", "signum", "sin", "sinh", "tan", "tanh"}
 _FILL = {"make_dt_interval": ("0",) * 4, "make_interval": ("0",) * 7, "overlay": (None, None, None, "-1"),
          "regexp_instr": (None, None, "0"), "str_to_map": (None, ",", ":"),
@@ -2211,6 +2231,40 @@ _SHOWN = {"shuffle": 1}
 _LITS = {"array_join": (1, 2), "collate": (1,), "date_format": (1,), "format_string": (0,),
          "from_unixtime": (1,), "instr": (1,), "lpad": (2,), "rpad": (2,), "substring_index": (1,), "translate": (1, 2),
          "unix_timestamp": (1,)}
+
+
+def skewness(col):
+    """The population's skewness, as Spark's: the node's `spark_skewness` (NULL where every value is the same)."""
+    x = _col(col)
+    return Column(f"spark_skewness({x.sql})", f"skewness({x._name})")
+
+
+def kurtosis(col):
+    """The population's excess kurtosis, as Spark's: the node's `spark_kurtosis` (NULL where every value is the same)."""
+    x = _col(col)
+    return Column(f"spark_kurtosis({x.sql})", f"kurtosis({x._name})")
+
+
+def product(col):
+    """The values multiplied, as a DOUBLE (NULLs passed over), as Spark's: the node's `spark_product`."""
+    x = _col(col)
+    return Column(f"spark_product({x.sql})", f"product({x._name})")
+
+
+def conv(col, fromBase, toBase):
+    """A number's digits in base `fromBase` as digits in base `toBase` (a negative one writes it signed), as Spark's:
+    the node's `spark_conv`."""
+    x = _col(col)
+    return Column(f"spark_conv({x.sql}, {int(fromBase)}, {int(toBase)})", f"conv({x._name}, {int(fromBase)}, {int(toBase)})")
+
+
+def grouping_id(*cols):
+    """The grouping bits of `cols`, the first the highest, as a BIGINT; with none, of every column the group (a cube, a
+    rollup, grouping sets) is by, which `agg` puts in for `grouping_id()`."""
+    cs = [_col(c) for c in cols]
+    if not cs:
+        return Column("grouping_id()", "grouping_id()")
+    return Column(f"CAST(grouping({', '.join(c.sql for c in cs)}) AS BIGINT)", f"grouping_id({', '.join(c._name for c in cs)})")
 
 
 def __getattr__(name):
