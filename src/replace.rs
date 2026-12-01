@@ -108,7 +108,7 @@ where
     if m.live().any(|(_, n, _)| n == "_deleted") {
         return Err(crate::codes::coded("42701", format!("{name} has a column _deleted, which a keyed table keeps its deletes in: rename it (ALTER TABLE {name} RENAME COLUMN _deleted TO …), then add the key")));
     }
-    if let Some((s, _)) = crate::shares::shares(lake).await?.into_iter().find(|(_, s)| s.tables.iter().any(|x| x.table == name)) {
+    if let Some(s) = crate::ddl::share_of(lake, name).await? {
         return Err(crate::codes::coded("0A000", format!("{name} is in share {s}, whose recipients read its files: take it out of the share (ALTER SHARE {s} REMOVE TABLE {name}), add the key, and add it to the share again")));
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one followed: refused before any row is read)
@@ -183,7 +183,7 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()>
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
     let short = name.rsplit('.').next().unwrap_or(name);
     let rows = |sql: String| async move {
-        let ctx = crate::query::session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope).await?;
+        let ctx = crate::constraints::every_row(lake, &sql, at).await?;
         anyhow::Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
     };
     let nulls = key.iter().map(|c| format!("{} IS NULL", q(c))).collect::<Vec<_>>();
@@ -232,7 +232,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
     let given: Vec<String> = writer.rules().order.iter().filter(|c| *c != "_deleted").cloned().collect();
     let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
     let sql = format!("SELECT {} FROM {}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
-    let ctx = crate::query::session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope).await?;
+    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
     let mut stream = crate::engine::sql(&ctx, &sql).await?.execute_stream().await?;
     let schema = stream.schema();
     let (mut set, mut bytes, mut seq, mut rows) = (vec![], 0, 0, 0);

@@ -1773,6 +1773,12 @@ async fn swap(lake: &Lake, name: &str, with: &str) -> Result<Value> {
     Ok(j!({"table": a, "swapped": b}))
 }
 
+/// The share that hands table `n` out, if one does: its recipients read its files by name, so a swap or a rewrite
+/// (`replace::add_key`) of it is refused.
+pub(crate) async fn share_of(lake: &Lake, n: &str) -> Result<Option<String>> {
+    Ok(crate::shares::shares(lake).await?.into_iter().find(|(_, s)| s.tables.iter().any(|x| x.table == n)).map(|(s, _)| s))
+}
+
 /// What a swap needs of one of its tables: a table, not a view or part of a materialized view,
 /// that nothing keeps rows derived from, and that no other engine reads or a share hands out.
 async fn swappable(lake: &Lake, n: &str) -> Result<()> {
@@ -1783,7 +1789,7 @@ async fn swappable(lake: &Lake, n: &str) -> Result<()> {
     // (a stored view reads by name, so it keeps working after a swap; what keeps rows derived from the table does not)
     no_followers(lake, n, "they keep rows derived from what it holds").await?;
     // (a share publishes its table as Delta, so its share is named before its publishing)
-    if let Some((s, _)) = crate::shares::shares(lake).await?.into_iter().find(|(_, s)| s.tables.iter().any(|x| x.table == n)) {
+    if let Some(s) = share_of(lake, n).await? {
         bail!("{n} is in share {s}: its recipients read its files by name");
     }
     ensure!(meta.publish.is_empty(), "{n} is published ({}): other engines read its folder, which a swap doesn't move", meta.publish.join(", "));
