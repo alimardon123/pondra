@@ -117,7 +117,7 @@ alone. An argument Pondra doesn't have, a call with no measure, a `limit` under 
 doesn't have is refused by name.
 
 MCP's `measures` tool writes the same query, and its answer gives the rows and the `sql` it wrote, so an
-agent can read how a number was asked.
+agent can read how a number was asked. The shell's [`pondra measures`](/pondra/reference/cli/#pondra-measures), Python's and JavaScript's `db.measures(…)` ask the same, and the shell prints the query before its answer.
 
 A view can keep the call. This one answers with the revenue of each region every time it is read:
 
