@@ -42,6 +42,10 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
+    ctx.register_udaf(super::round::SparkMode::udaf());
     ctx
 }
 
@@ -71,6 +75,8 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
     names.extend(["array_insert", "months_between"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `dates::SparkMonthsBetween`)
+    names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
+    names.extend(["bround", "mode"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
@@ -944,7 +950,7 @@ impl datafusion::logical_expr::Accumulator for DecimalMean {
 
 /// A type's name as Spark writes it (`DataType.simpleString`), as `pondra.spark`'s `_spark_type` writes a column's: a
 /// timestamp is Spark's `timestamp`, with a zone or without. A type Spark has no name for is Arrow's.
-fn spark_type(t: &DataType) -> String {
+pub(super) fn spark_type(t: &DataType) -> String {
     use DataType::*;
     match t {
         Null => "void".into(),

@@ -800,10 +800,15 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         Statement::CreateView(v) if v.or_replace && v.if_not_exists => Stmt::Invalid("CREATE OR REPLACE VIEW … IF NOT EXISTS: one or the other".into()),
         Statement::CreateView(v) if v.temporary => Stmt::TempView(object(&v.name), view_sql(&v), v.or_replace, v.if_not_exists), // (the session's: `temp.rs`)
-        Statement::CreateView(v) => {
-            let (name, sql) = (object(&v.name), view_sql(&v));
+        Statement::CreateView(mut v) => {
+            let name = object(&v.name);
+            let about = match crate::about::inline(&name, &mut v.query) { // (what its outputs say inline, `x AS name WITH (…)`)
+                Ok(about) => about,
+                Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+            };
+            let sql = view_sql(&v);
             let text = crate::authored::candidate(&name, false, &sql); // (its query as written: `authored.rs`)
-            Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts: None, text })])
+            Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts: None, text, about })])
         }
         Statement::CreateDatabase { db_name, if_not_exists, location, clone, .. } => {
             let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None });
@@ -1484,14 +1489,14 @@ pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: data
     let given_n = given.len();
     let df = df.select(picks)?;
     let columns = target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect();
-    let (partition, spec) = meta.as_ref().map(|m| (m.partition.clone(), m.spec)).unwrap_or_default();
+    let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
     let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| cast_given(rows, schema.clone(), given_n)).map(|rows| checked_stream(rows, rules.clone(), table)).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
         None => Ok(rows),
     });
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
-    let writes = streams.collect::<Result<Vec<_>>>()?.into_iter().map(|rows| crate::tier::write_stream(lake, table, rows, 4_000_000, &[], partition.as_deref()));
+    let writes = streams.collect::<Result<Vec<_>>>()?.into_iter().map(|rows| crate::tier::write_stream(lake, table, rows, 4_000_000, &key, partition.as_deref()));
     let mut files = futures::future::try_join_all(writes).await?.concat();
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
     Ok((columns, files))
@@ -1862,7 +1867,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
         }
         return Ok(out);
     }
-    if let Some(out) = Box::pin(crate::txn::statement(app, &stmt, files, &by.scope)).await? {
+    if let Some(out) = Box::pin(crate::txn::statement(app, &stmt, files, by)).await? {
         return Ok(out); // (in a transaction: kept until COMMIT, ADR-036 §5)
     }
     run_listed(app, stmt, job, files, by).await
@@ -2034,7 +2039,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let keyed = meta.as_ref().is_some_and(|m| !m.key.is_empty());
     let key_insert = matches!(stmt, Stmt::Insert(..)) && stored.as_ref().is_some_and(|m| m.key_checked());
     if (keyed && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) || key_insert {
-        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, &job, &by.scope))).await;
+        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, &job, by))).await;
     }
     // (an INSERT a filter on the rows its writer may insert holds: its rows are worked out here, so each is checked, `rows_of`:
     // never written as files, kept as a file's row groups, or spread over the nodes unread)

@@ -255,6 +255,7 @@ class Column:
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
 # that name means, whatever its case (PySpark's names don't mind case; the node's do, for a name it finds unquoted).
 _MO, _MC = "\x1e", "\x1f"
+_EVERY = f"{_MO}*{_MC}"  # (every column of the frame, as `hash("*")` names them: `_bind_text`)
 _MARKED = re.compile(r'''("(?:[^"]|"")*")|('(?:[^']|'')*')|\x1e([A-Za-z_][A-Za-z0-9_]*)\x1f''')
 
 
@@ -286,6 +287,8 @@ def _bind_text(text, names, label=False):
     the column's name as it is; SQL takes the column as SQL names it. A string literal's text is data: its marks just go."""
     if not _marked(text):
         return text
+    if _EVERY in text:  # (every column: `hash("*")`; with no frame, `*` as it was)
+        text = text.replace(_EVERY, ", ".join(names if label else map(_ident, names)) if names else "*")
 
     def resolve(m):
         if m.group(1) is not None:  # (a quoted name is as it is)

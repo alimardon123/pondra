@@ -451,6 +451,7 @@ pub const CORE: &[Setting] = &[
     test("PONDRA_SIM_TRIPS", Switch, No),
     test("PONDRA_TEST_AUTOCOMMIT_PAUSE_MS", Ms, No),
     test("PONDRA_TEST_FILL_PAUSE_MS", Ms, No),
+    test("PONDRA_TEST_FILL_SPREAD", Switch, No),
     test("PONDRA_TEST_FORMAT", Int, No),
     test("PONDRA_TEST_NO_GATE", Switch, No),
     test("PONDRA_TEST_CHECKS", Switch, No),
