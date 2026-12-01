@@ -73,6 +73,7 @@ PROCESS = {
     "console.rs:SERVER": "the server's page, built into the binary",
     "constraints.rs:TURN": LOCK,
     "defaults.rs:BASE": "the functions every session has, with no tables, for CHECK, DEFAULT and expectation expressions: nothing of a lake (what registers one gets a copy)",
+    "defaults.rs:KEPT": "a DEFAULT's text parsed and analyzed in BASE, by its text: what BASE gives for it, which no lake or node changes (bounded at 1,024 texts)",
     "ledger.rs:ROOTS": "the process's memory, every node's budget held on it (redesign step 2, review change 4): one root for the sizes its machine and settings gave, so one in any process but a test's",
     "library.rs:OPEN": "whether a library's node is open in the process: one at a time, since the machine and network its first start installs are the process's",
     "library.rs:R": "a library's runtime, kept for the next open: its threads are the process's, as the queries' runtime's are",
