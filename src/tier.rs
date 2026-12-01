@@ -1707,12 +1707,18 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// SELECT, a merge), a batch at a time as the rows come. A partitioned table's rows are split a
 /// million at a time instead (each part held whole until it is written), so each file holds one
 /// partition's (invariant 26).
-pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+    write_until(lake, table, stream, max_rows, keys, partition, &Default::default()).await
+}
+
+/// `write_stream`, ended (`Stopped`) at the next batch once `stop` is set: with no put under way, so every file it put is
+/// in its `Putting` and goes with it (a put dropped half way may still land: a store's blocking write runs to its end).
+async fn write_until(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     if let Some(spec) = partition {
-        return write_parts_of(lake, table, stream, max_rows.min(1_000_000), keys, spec).await;
+        return write_parts_of(lake, table, stream, max_rows.min(1_000_000), keys, spec, stop).await;
     }
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    let (mut files, mut open) = (vec![], None::<Encoding>);
+    let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
     let mut writing = None;
@@ -1734,11 +1740,14 @@ pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBa
         if let Some(mut file) = written {
             file.send(lake, table, meta.as_ref()).await?;
             match file.rows >= max_rows || file.bytes() >= FILE_BYTES {
-                true => files.push(file.put(lake, table, meta.as_ref()).await?),
+                true => files.add([file.put(lake, table, meta.as_ref()).await?]),
                 false => open = Some(file),
             }
         }
         let Some(b) = next else { break };
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Stopped.into());
+        }
         if b.num_rows() == 0 {
             continue;
         }
@@ -1753,9 +1762,70 @@ pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBa
         writing = Some(blocking(move || file.write(&b).map(|_| file)));
     }
     if let Some(file) = open {
-        files.push(file.put(lake, table, meta.as_ref()).await?);
+        files.add([file.put(lake, table, meta.as_ref()).await?]);
     }
-    Ok(files)
+    Ok(files.kept())
+}
+
+/// Each of `streams` written as `write_stream` writes it, at once (a plan's partitions): the files of all of them, or of
+/// none. A stream that fails stops the others at their next batch (`write_until`: none is dropped half way through a
+/// put, whose object could land after its delete), and every file any of them put is deleted (`Putting`); its error is
+/// the write's.
+pub async fn write_streams(lake: &Lake, table: &str, streams: impl IntoIterator<Item = SendableRecordBatchStream>, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+    let (put, stop) = (Putting::new(lake), std::sync::atomic::AtomicBool::new(false));
+    let (files, stop) = (&put, &stop);
+    let writes = streams.into_iter().map(move |rows| async move {
+        let wrote = write_until(lake, table, rows, max_rows, keys, partition, stop).await;
+        match wrote {
+            Ok(wrote) => Ok(files.add(wrote)),
+            Err(e) => {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    });
+    let ended = futures::future::join_all(writes).await;
+    match ended.into_iter().filter_map(Result::err).min_by_key(|e| e.is::<Stopped>()) {
+        Some(e) => Err(e), // (the one that failed, not the ones it stopped)
+        None => Ok(put.kept()),
+    }
+}
+
+/// A write of several streams that one of the others ended (`write_streams`).
+#[derive(Debug)]
+struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("stopped: another stream of the write failed") }
+}
+
+impl std::error::Error for Stopped {}
+
+/// The files a write put so far, handed over when it ends well (`kept`). Dropped before that (a stream that failed, or a
+/// partition of a fill whose other partition failed: `write_streams` drops the rest), they are deleted and their columns
+/// let go of: no commit names them, and each retry of a large fill left a whole copy of it until the sweep a day later
+/// (12-01 audit L17). A file still being sent goes with its own drop (`store::Sending` aborts its upload).
+struct Putting<'a> {
+    lake: &'a Lake,
+    files: std::sync::Mutex<Vec<DataFile>>,
+}
+
+impl<'a> Putting<'a> {
+    fn new(lake: &'a Lake) -> Self { Putting { lake, files: Default::default() } }
+
+    fn add(&self, files: impl IntoIterator<Item = DataFile>) { self.files.lock().unwrap().extend(files) }
+
+    fn kept(self) -> Vec<DataFile> { std::mem::take(&mut *self.files.lock().unwrap()) }
+}
+
+impl Drop for Putting<'_> {
+    fn drop(&mut self) {
+        let gone: Vec<(String, u64)> = std::mem::take(&mut *self.files.lock().unwrap()).into_iter().map(|f| (f.path, f.bytes)).collect();
+        if !gone.is_empty() {
+            self.lake.hot().forget(&gone);
+            self.lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
+        }
+    }
 }
 
 /// `batches` with each column of a type whose storage isn't its text marked as that type (`column_types::parsing`), so
@@ -1770,11 +1840,14 @@ fn held(meta: Option<&TableMeta>, batches: Vec<RecordBatch>) -> Result<Vec<Recor
 }
 
 /// `write_stream` for a partitioned table: `chunk` rows at a time, split by partition value.
-async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, chunk: usize, keys: &[String], spec: &str) -> Result<Vec<DataFile>> {
+async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, chunk: usize, keys: &[String], spec: &str, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?; // (its held types: `held`)
-    let (mut files, mut pending, mut n) = (vec![], vec![], 0);
+    let (files, mut pending, mut n) = (Putting::new(lake), vec![], 0);
     loop {
         let batch = stream.next().await.transpose()?;
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Stopped.into());
+        }
         let end = batch.is_none();
         if let Some(b) = batch {
             n += b.num_rows();
@@ -1782,12 +1855,12 @@ async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatc
         }
         if n >= chunk || (end && n > 0) {
             for (part, batches) in crate::partition::split(spec, held(meta.as_ref(), std::mem::take(&mut pending))?).await? {
-                files.extend(write_file(lake, table, &batches, keys).await?.map(|f| DataFile { part, ..f }));
+                files.add(write_file(lake, table, &batches, keys).await?.map(|f| DataFile { part, ..f }));
             }
             n = 0;
         }
         if end {
-            return Ok(files);
+            return Ok(files.kept());
         }
     }
 }
@@ -2125,8 +2198,9 @@ mod tests {
     }
 
     /// A streamed write's batches go to its files in order, each file put once it holds `max_rows`, while the next batch
-    /// is worked out as one is encoded. A stream that fails is the write's error, once the encode under way is done, and
-    /// the file it was filling is never put (those put before it are in no version: the statement fails).
+    /// is worked out as one is encoded. A stream that fails is the write's error, once the encode under way is done: the
+    /// file it was filling is never put, and those put before it, in no version, are deleted (`Putting`). Streams written
+    /// together (`write_streams`) give the files of all of them, or leave none when one fails.
     #[tokio::test]
     async fn a_streamed_write_keeps_its_order_and_ends_at_a_failed_stream() -> Result<()> {
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -2152,7 +2226,24 @@ mod tests {
         assert_eq!(before, 4);
         let Err(err) = write_stream(&lake, "u", stream(true), 2500, &[], None).await else { panic!("the stream's error") };
         assert!(format!("{err:#}").contains("the query stopped"), "{err:#}");
-        assert_eq!(parquet(&dir), before + 3, "the files filled before the error are put; the one under way is not");
+        // (deleted by a task of their own: `Lake::delete_later`)
+        let settled = |want: usize| {
+            let dir = dir.clone();
+            async move {
+                for _ in 0..200 {
+                    if parquet(&dir) == want {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        assert!(settled(before).await, "the files put before the error are deleted: {} files", parquet(&dir));
+        let files = write_streams(&lake, "v", [stream(false), stream(false)], 2500, &[], None).await?;
+        assert_eq!((files.len(), files.iter().map(|f| f.rows).sum::<u64>()), (8, 20_000), "two streams' files");
+        let Err(_) = write_streams(&lake, "w", [stream(false), stream(true), stream(false)], 2500, &[], None).await else { panic!("a stream's error") };
+        assert!(settled(before + 8).await, "a failed stream leaves none of the others' files either: {} files", parquet(&dir));
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
