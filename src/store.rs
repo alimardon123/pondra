@@ -953,6 +953,12 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// Its own name for its door producers' marks (`log::mark_name`), new with each table made, a clone too: a producer's
+    /// sequence starts over in it. None: a table made before 12-01, whose producers' marks are the lake's, by name alone.
+    /// (A node from before that writes the entry again drops it, and the table's producers go back to the lake's marks: in
+    /// a rolling upgrade's mix, a batch sent again then may be taken once more.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<String>,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3068,10 +3074,24 @@ impl Lake {
     }
 
     pub async fn delete(&self, path: &str) {
-        if path.starts_with("_base/") {
-            return; // a branch never deletes its base's files (ADR-047): the base lets them go
+        if ours(path) {
+            self.store.delete(&Path::from(path)).await.ok();
         }
-        self.store.delete(&Path::from(path)).await.ok();
+    }
+
+    /// `delete` of each path, in a task of its own: for a drop, which can't wait (`tier::Putting`). None outside a runtime.
+    pub fn delete_later(&self, paths: Vec<String>) {
+        let paths: Vec<String> = paths.into_iter().filter(|p| ours(p)).collect();
+        if paths.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let store = self.store.clone();
+        // (untracked: a stop that cut it midway would leave the files for the sweep, as before)
+        crate::spawns::untracked(async move {
+            for p in paths {
+                store.delete(&Path::from(p)).await.ok();
+            }
+        });
     }
 }
 
@@ -4607,6 +4627,9 @@ pub fn node_partitions(node: &NodeState) -> usize { partitions_of(node_memory(no
 
 /// What `Sending` holds before it sends a part: S3's and GCS's parts are 5 MiB at least (but the last).
 const PART: usize = 8 << 20;
+
+/// Is the object at `path` this lake's to delete? A branch never deletes its base's files (ADR-047): the base lets them go.
+fn ours(path: &str) -> bool { !path.starts_with("_base/") }
 
 /// A lake object on its way in parts (`Lake::send`): two parts at most in flight beside the one it is filling, so what it
 /// holds stays about `3 * PART`. Each part is sent on a task of its own while the file goes on being encoded. Dropped

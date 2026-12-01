@@ -788,7 +788,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     } else {
         Default::default()
     };
-    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.history = history; entry.finish = finish.clone(); entry };
+    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::delta::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `delta::left_out`)
     if !expect.is_empty() {
         expectations(lake, name, &source, &planned, &meta, &expect, scope).await?;
@@ -1146,8 +1146,8 @@ impl Kept {
         run.after = (run.failed.failures > 0).then(|| crate::clock::Instant::now() + run.failed.backoff());
     }
 
-    /// How long `view`'s run on a member may take before the leader tries it elsewhere (`placed`): twice its last
-    /// there, at least 30 s. A member that took it and stalled (a starved runtime) then holds the turn no longer.
+    /// How long `view`'s run on a member may take before the leader asks whether the member still beats, and tries it
+    /// elsewhere if not (`placed`): twice its last there, at least 30 s. Up to `WAITS` of them while it beats.
     fn bound(&self, view: &str) -> std::time::Duration {
         run_bound(self.runs.lock().unwrap().get(view).map(|run| run.took).unwrap_or_default())
     }
@@ -1213,6 +1213,10 @@ pub(crate) async fn slot(lake: &Lake) -> tokio::sync::OwnedSemaphorePermit { slo
 
 /// A slot for a run the leader hands this node (`taken`), if one is free now: none, and the leader asks another node.
 fn free_slot(lake: &Lake) -> Option<tokio::sync::OwnedSemaphorePermit> { slots(lake).try_acquire_owned().ok() }
+
+/// The bounds a view's run on a member that still beats is waited for, at most (`placed`): past them it is taken to be
+/// stuck (a deadlock, a bucket call that never returns) and tried elsewhere, 5 min at the 30 s floor (L7's review, 12-01).
+const WAITS: u32 = 10;
 
 fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
     let made = || std::sync::Arc::new(tokio::sync::Semaphore::new(crate::env::value::<usize>("PONDRA_VIEW_RUNS").max(1)));
@@ -1366,10 +1370,12 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
 
 /// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else None
 /// and the caller runs it here once a slot of its own is free (the leader also takes every write and commit, so its
-/// members go first). A member that is busy or behind (53300: 429), stopping or catching up (503), not reached, or past
-/// `bound` (`Kept::bound`), is passed by; any other failure is the run's, tried again at its next turn. A run passed by
-/// after it began is safe to do again: its rows go in once (its producer's seq and prev), so of two that both finish, one
-/// fails.
+/// members go first). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
+/// passed by, and so is one past `bound` (`Kept::bound`) that no longer beats (it left the live members); one that
+/// still beats is waited for, up to `WAITS` bounds, since a run started over elsewhere does its work again (L7's
+/// Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was started over on another, and ended last). Any
+/// other failure is the run's, tried again at its next turn. A run passed by after it began is safe to do again: its
+/// rows go in once (its producer's seq and prev), so of two that both finish, one fails.
 pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Duration) -> Result<Option<Ran>> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
@@ -1378,9 +1384,24 @@ pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Du
     let first = kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for i in 0..others.len() {
         let (node, began) = (&others[(first + i) % others.len()], crate::clock::Instant::now());
-        match tokio::time::timeout(bound, crate::tier::hand(lake, node, a.clone())).await {
-            Err(_) => eprintln!("{}'s run on {node} took over {bound:?}: tried elsewhere", a.view),
-            Ok(ran) => {
+        let hand = crate::tier::hand(lake, node, a.clone());
+        tokio::pin!(hand);
+        let mut waited = 1;
+        let ran = loop {
+            match tokio::time::timeout(bound, &mut hand).await {
+                Ok(ran) => break Some(ran),
+                Err(_) if waited < WAITS && app.members.nodes().contains(node) => {
+                    if waited == 1 {
+                        eprintln!("{}'s run on {node} is past {bound:?}: waited for, as the node still beats", a.view);
+                    }
+                    waited += 1;
+                }
+                Err(_) => break None,
+            }
+        };
+        match ran {
+            None => eprintln!("{}'s run on {node} took over {:?} (the node stopped beating, or {WAITS} times its bound): tried elsewhere", a.view, bound * waited),
+            Some(ran) => {
                 if let Some(ran) = ran? {
                     crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
                     if let Some(run) = kept.runs.lock().unwrap().get_mut(&a.view) {
@@ -1563,7 +1584,7 @@ async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, e: &Emit, upto: i6
     };
     let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
     let n = rows.iter().map(RecordBatch::num_rows).sum();
-    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done) }, rows).await?;
+    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done), door: false }, rows).await?;
     Ok(n)
 }
 
@@ -1610,7 +1631,7 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
     let with = sessionized(&v.sql)?;
     let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, extended(&src, &s.time)?, closed, &with, &crate::auth::Principal::node().scope).await?, &with).await?.collect().await?;
     let n = out.iter().map(RecordBatch::num_rows).sum();
-    append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done) }, out).await?;
+    append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, out).await?;
     // Read from a gap before the earliest open session: a row that comes later, behind the
     // watermark, still belongs to a session that ends after it (its own, or an open one it reaches
     // back to), as Flink's rule has it. From the open session's start, a new key's such row was
@@ -2036,15 +2057,15 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
     let run = v.fill.as_ref().map_or(String::new(), |f| format!("fill:{}", f.id)); // (the rows already there, brought by the view's filling)
     let (out, failed, rejected) = expected(name, v, out, true, &run)?;
     if let Some(failed) = failed {
-        log.append(EXPECTED.into(), crate::log::Src { producer: format!("{producer}:expect"), seq: 1, prev: None }, failed).await?; // (once, as the filling is)
+        log.append(EXPECTED.into(), crate::log::Src { producer: format!("{producer}:expect"), seq: 1, prev: None, door: false }, failed).await?; // (once, as the filling is)
     }
     if let Some(rejected) = rejected.filter(|r| r.num_rows() > 0) {
         if let Some(with_id) = crate::rejects::takes(lake).await? {
-            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None }, crate::rejects::as_taken(rejected, with_id)?).await?;
+            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false }, crate::rejects::as_taken(rejected, with_id)?).await?;
         }
     }
     let rows = out.num_rows() as u64;
-    log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None }, out).await?;
+    log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None, door: false }, out).await?;
     Ok(Filling::Done(Filled { rows, ..Default::default() }))
 }
 
@@ -2098,11 +2119,11 @@ impl Streamed {
         ensure!(table.is_some_and(|t| t.to_columns() == meta.to_columns()), "{name}'s columns changed while it was filled: it is filled again");
         if let Some(first) = failed.first() {
             let all = datafusion::arrow::compute::concat_batches(&first.schema(), &failed)?; // (a row per expectation that failed, a batch: summed as read)
-            log.append(EXPECTED.into(), crate::log::Src { producer: format!("{producer}:expect"), seq: 1, prev: None }, all).await?;
+            log.append(EXPECTED.into(), crate::log::Src { producer: format!("{producer}:expect"), seq: 1, prev: None, door: false }, all).await?;
         }
         if let (Some(first), Some(with_id)) = (rejected.first(), crate::rejects::takes(lake).await?) {
             let all = datafusion::arrow::compute::concat_batches(&first.schema(), &rejected)?;
-            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None }, crate::rejects::as_taken(all, with_id)?).await?;
+            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false }, crate::rejects::as_taken(all, with_id)?).await?;
         }
         let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
         let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
@@ -2153,8 +2174,7 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
         });
         Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(out, kept)) as datafusion::execution::SendableRecordBatchStream
     });
-    let writes = streams.map(|rows| crate::tier::write_stream(lake, name, rows, 4_000_000, &meta.key, meta.partition.as_deref()));
-    let mut files = futures::future::try_join_all(writes).await?.concat();
+    let mut files = crate::tier::write_streams(lake, name, streams, 4_000_000, &meta.key, meta.partition.as_deref()).await?;
     files.iter_mut().for_each(|f| f.spec = meta.spec);
     let failed = std::mem::take(&mut *failed.lock().unwrap());
     let rejected = std::mem::take(&mut *rejected.lock().unwrap());
@@ -2499,7 +2519,7 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
     let meta: TableMeta = lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?;
     let s = meta.schema()?;
     let out = out.iter().map(|b| crate::query::cast_as(b, &s)).collect::<Result<Vec<_>>>()?;
-    append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done) }, out).await
+    append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done), door: false }, out).await
 }
 
 /// Table `t`'s rows (in `ctx`, with system columns) written by commits (after, upto].
