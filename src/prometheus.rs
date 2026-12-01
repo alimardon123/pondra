@@ -39,7 +39,7 @@ pub async fn render(app: &App, process: bool) -> anyhow::Result<String> {
     }
     let held: Vec<(String, f64)> = allocator().into_iter().filter(|_| process).map(|(k, b)| (format!("{{kind=\"{k}\"}}"), b as f64)).collect();
     if !held.is_empty() {
-        metric("allocator_bytes", "gauge", "jemalloc's own count: allocated (what the node holds), active (its pages), resident (those, its free pages not yet given back and its metadata), metadata, retained (address space kept, not resident)", &held);
+        metric("allocator_bytes", "gauge", "jemalloc's own count: allocated (what the node holds), active (its pages), resident (those, its free pages not yet given back and its metadata), metadata, retained (address space kept, not resident); and in every build free (its free pages not yet given back to the OS, which the memory watch's purge hands back)", &held);
     }
     if let Some(seq) = &app.seq {
         metric("untiered_rows", "gauge", "rows in the log waiting to become Parquet", &one(app.lake.backlog.load(Relaxed) as f64));
