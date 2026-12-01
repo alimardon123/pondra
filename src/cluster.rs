@@ -25,7 +25,7 @@ use crate::members::{self, Members};
 use crate::lifecycle::Guest;
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
-use crate::terms::{alive, claim, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Holder, Term, LEASE};
+use crate::terms::{alive, claim, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -273,7 +273,7 @@ impl Cluster {
             let mut missed = false; // (the last beat went unanswered)
             let mut slow = false; // (…and wasn't refused at once: the leader may be there, slow to reach: `still_there`)
             let mut there_since: Option<Instant> = None; // (since when the leader, past its lease, is still there by its bell's answer)
-            let mut ear: Option<crate::terms::Ear> = None; // (its bell, rung at the first slow beat: `still_there`)
+            let mut ear: Option<Ear> = None; // (its bell, rung at the first slow beat: `still_there`)
             loop {
                 // A drained leader closes its door, then steps down (`node::run::Held::stop`): its followers take over
                 // then, not at their next beat up to a second on (invariant 210). So a beat unanswered is asked again
@@ -295,7 +295,7 @@ impl Cluster {
                 if slow && ear.is_none() && self.may_lead {
                     // (rung now, not at the lease: its answer, a mark in `HEARD`, is in by then or soon after, so a
                     // frozen leader is passed about as soon as before)
-                    ear = crate::terms::Ear::ring_slow(&store, &self.leader).await;
+                    ear = Ear::ring_slow(&store, &self.leader).await;
                 }
                 if self.may_lead && answer.as_ref().is_ok_and(|r| r.headers.contains_key(CUT_OFF_HEADER)) {
                     // The leader says it can't reach the bucket: no lease to wait out, no peer to
@@ -404,7 +404,7 @@ impl Cluster {
     /// file can't tell: a frozen process holds it as a busy one does. One no follower reaches for longer than `THERE` is
     /// passed all the same, so writes through them don't stall for good; one that doesn't answer its bell (an older
     /// release's, a replicating one's: no `ear`) is passed at its lease, as before.
-    async fn still_there(&self, store: &Store, ear: Option<&crate::terms::Ear>, since: &mut Option<Instant>) -> bool {
+    async fn still_there(&self, store: &Store, ear: Option<&Ear>, since: &mut Option<Instant>) -> bool {
         let Some(ear) = ear else { return false };
         let first = since.is_none();
         if since.get_or_insert_with(Instant::now).elapsed() >= THERE {
