@@ -783,7 +783,7 @@ mod duck {
         fn signature(&self) -> &Signature { &self.0 }
         fn return_type(&self, args: &[DataType]) -> Result<DataType> {
             match args {
-                [t] if listed(t) || crate::pg_json::is_text(t) || t.is_null() => Ok(DataType::Int64),
+                [t] if listed(t) || matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8) || t.is_null() => Ok(DataType::Int64),
                 [t] => plan_err!("len takes a list (its number of values) or text (its number of characters), not {t}"),
                 _ => plan_err!("len takes one value"),
             }
