@@ -947,6 +947,7 @@ pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Val
             create_table(&app.lake, name, spec).await?
         }
     };
+    crate::query::mark("a table defined");
     if let Some(n) = out["notice"].as_str() {
         crate::routines::heard(crate::answer::Notice::notice(n)); // (told through the door the statement came in by)
     }
@@ -1598,7 +1599,9 @@ pub fn on_node_as<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
     Box::pin(async move {
         app.lake.caught_up().await?; // (a node that just started: not against an older catalog than its leader's)
         let out = crate::ext::listing(on_node_listed(app, stmt, job, files, by)).await?; // (files outside the lake: listed once a statement)
+        crate::query::mark("written");
         seen_here(app).await;
+        crate::query::mark("seen here");
         Ok(out)
     })
 }
@@ -1651,6 +1654,7 @@ where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
     let spec = made_by_job(create_spec(c, lake, files, scope).await?, job)?; // (the table is this statement's: its `made_by`)
+    crate::query::mark("CREATE TABLE … AS: its columns");
     let defined = run(Stmt::Define(name.to_string(), spec)).await;
     if defined.is_err() {
         return raced(c.if_not_exists, name, defined); // (nothing was made here: no table to drop)
@@ -2058,7 +2062,10 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
                 }
             };
             let Some(f) = f else { return Ok(j!({"duplicate": true})) };
-            return match app.record_files(f).await {
+            crate::query::mark("INSERT: files written");
+            let recorded = app.record_files(f).await;
+            crate::query::mark("INSERT: files recorded");
+            return match recorded {
                 Err(e) if format!("{e:#}").contains(AGAIN) => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (this node sees the view by then: without them)
                     Box::pin(on_node_as(app, Stmt::Insert(table, query.clone()), Some(format!("{job}-again")), files, by)).await
