@@ -1,22 +1,25 @@
 //! The rows behind a number (semantic layer S1-9; review li1201b R1): the rows one cell of a measure is made of, written
-//! on ask from the view's definition, with nothing stored. `pondra.rows_behind('sales', 'revenue', cell => {'region':
-//! 'north'})` becomes
+//! on ask from the view's definition, with nothing stored. `SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region =
+//! 'north'` reads
 //!
 //! `SELECT * FROM (SELECT 'revenue' AS _measure, <the view's dimensions>, <the columns the measure reads>, 'orders' AS
 //! _table, o._row_id AS _row_id, o._version AS _version FROM <the view's FROM> WHERE <the view's WHERE> [AND <the
-//! measure's FILTER>]) AS behind WHERE region = 'north' [AND (<where>)] [LIMIT n]`
+//! measure's FILTER>]) AS behind`
 //!
-//! Each row carries its table, its `_row_id` and its `_version` (the commit that wrote it), so it can be read again as it
-//! was: `SELECT * FROM orders AT (VERSION => v) WHERE _row_id = r`. A measure of measures (a ratio) gives the rows behind
-//! each aggregate it is made of, a set of rows for each FILTER, `_measure` naming the measures that read it: an aggregate
-//! of one set is the measure. The caller reads the view's tables as any query does, so its rights there hold.
+//! and the query's own WHERE and LIMIT filter and cut those rows as any table's: the cell is the WHERE on the columns the
+//! measure is grouped by. Each row carries its table, its `_row_id` and its `_version` (the commit that wrote it), so it
+//! can be read again as it was: `SELECT * FROM orders AT (VERSION => v) WHERE _row_id = r`. A measure of measures (a
+//! ratio) gives the rows behind each aggregate it is made of, a set of rows for each FILTER, `_measure` naming the
+//! measures that read it: an aggregate of one set is the measure. `rows_behind(sales.*)` gives each measure's. The caller
+//! reads the view's tables as any query does, so its rights there hold.
 //!
 //! What a query can't take apart is refused by name: a measure of more than one table's rows, or of a FROM item that is
 //! not a table (a view, a subquery), has no one `_version` to carry.
 //!
-//! Any query that only selects, filters, joins and groups is taken apart the same way (`query => 'SELECT region,
-//! sum(o.amount) AS revenue FROM … GROUP BY region'`): the columns it groups by are its dimensions, each column holding
-//! an aggregate a measure (`definition_of`). Anything else is refused by name, saying what it holds.
+//! Any query that only selects, filters, joins and groups is taken apart the same way, named with WITH (`WITH q AS
+//! (SELECT region, sum(o.amount) AS revenue FROM … GROUP BY region) SELECT * FROM pondra.rows_behind(q.revenue)`): the
+//! columns it groups by are its dimensions, each column holding an aggregate a measure (`definition_of`). Anything else
+//! is refused by name, saying what it holds. A WITH query over a view with measures is that view's measures (`asked`).
 
 use crate::codes::coded;
 use crate::measure_query::{ident, Behind};
@@ -39,17 +42,22 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
         Some(_) => ("the query".to_string(), "columns with an aggregate"),
         None => (a.view.clone(), "measures"),
     };
-    let asked: Vec<&String> = match a.measure.as_str() {
-        "" if a.query.is_some() => d.measures.iter().map(|(n, _)| n).collect(),
-        m => {
-            let found = d.measures.iter().map(|(n, _)| n).find(|n| *n == m).or_else(|| d.measures.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(m)));
-            let Some(found) = found else {
-                let names = d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-                return Err(coded("42703", format!("pondra.rows_behind: {what} has no measure {m} (its {of}: {names})")));
-            };
-            vec![found]
+    let mut asked: Vec<&String> = vec![];
+    match a.measure.trim() {
+        "" => asked.extend(d.measures.iter().map(|(n, _)| n)),
+        list => {
+            for m in list.split(',').map(str::trim) {
+                let found = d.measures.iter().map(|(n, _)| n).find(|n| *n == m).or_else(|| d.measures.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(m)));
+                let Some(found) = found else {
+                    let names = d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+                    return Err(coded("42703", format!("pondra.rows_behind: {what} has no measure {m} (its {of}: {names})")));
+                };
+                if !asked.contains(&found) {
+                    asked.push(found);
+                }
+            }
         }
-    };
+    }
     let measure = asked.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ");
     let mut parts = vec![];
     for m in &asked {
@@ -112,7 +120,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
         let dimension = d.dimensions.iter().map(|(n, _)| n).find(|n| *n == key).or_else(|| d.dimensions.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(key)));
         let Some(dimension) = dimension else {
             let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-            return Err(coded("42703", format!("pondra.rows_behind: a cell names the columns it is grouped by, and {what} has no column {key} to group by (its columns: {names})")));
+            return Err(coded("42703", format!("pondra.rows_behind: {what} has no column {key} to group by (its columns: {names})")));
         };
         conditions.push(match value {
             Some(v) => format!("{} = {v}", ident(dimension)),
@@ -133,11 +141,89 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     Ok(out)
 }
 
+/// What `pondra.rows_behind(name)` names, and the definition its rows are written from. As a column's name, the last part
+/// is the measure and the parts before it the view's name as FROM writes it: `sales.revenue`, `crm.sales.revenue`,
+/// `shop.crm.sales.revenue`; `.*` in its place is each measure (`crm.sales.*`, as `SELECT sales.*` is each column). One
+/// name alone is a whole view or WITH query, since a measure is always named after its view. The view is a WITH query in
+/// scope (`q.revenue`, one aggregate column; `q.*`, each), as any query reads a WITH name before a table's, or a view
+/// with measures. A WITH query that reads a view with measures (`SELECT region, MEASURE(revenue) AS r FROM sales WHERE
+/// … GROUP BY region`) is that view's measures, with its WHERE. `cte` finds a WITH query by name; `view` a view with
+/// measures by its name as SQL writes it. So no name is read two ways: `crm.sales` is the measure `sales` of `crm`, and a
+/// miss where the whole name is a view says to write `crm.sales.*`.
+pub fn asked(parts: &[String], cte: &dyn Fn(&str) -> Option<ast::Query>, view: &dyn Fn(&str) -> Option<std::sync::Arc<Definition>>) -> Result<(std::sync::Arc<Definition>, Behind)> {
+    let written = |ps: &[String]| ps.iter().map(|p| ident(p)).collect::<Vec<_>>().join(".");
+    let each = parts.last().is_some_and(|p| p == "*");
+    let name = if each { &parts[..parts.len() - 1] } else { parts };
+    let (head, measure) = match name {
+        [] => return Err(coded("42601", format!("pondra.rows_behind takes one name: {}", crate::measure_query::BEHIND))),
+        [_] => (name, String::new()),
+        _ if each => (name, String::new()),
+        [head @ .., last] => (head, last.clone()),
+    };
+    if let [q] = head {
+        if let Some(c) = cte(q) {
+            if let Some(asked) = over_view(&c, &measure, view)? {
+                return Ok(asked);
+            }
+            let text = c.to_string();
+            let d = definition_of(&text)?;
+            return Ok((std::sync::Arc::new(d), Behind { query: Some(text), measure, ..Behind::default() }));
+        }
+    }
+    let shown = written(head);
+    if let Some(d) = view(&shown) {
+        return Ok((d, Behind { view: shown, measure, ..Behind::default() }));
+    }
+    let whole = written(name);
+    let also = if !each && name.len() > 1 && view(&whole).is_some() {
+        format!(" ({whole} is a view with measures: pondra.rows_behind({whole}.*) gives the rows behind each of its measures, as the last part of a name is the measure)")
+    } else {
+        String::new()
+    };
+    Err(coded("42P01", format!("pondra.rows_behind: no view with measures or WITH query named {shown} that you may see{also} (pondra.find('…') looks for one): {}", crate::measure_query::BEHIND)))
+}
+
+/// A WITH query over one view with measures, as that view's measures: the measure its column `column` holds (or each
+/// measure it shows), and its WHERE as the condition.
+fn over_view(q: &ast::Query, column: &str, view: &dyn Fn(&str) -> Option<std::sync::Arc<Definition>>) -> Result<Option<(std::sync::Arc<Definition>, Behind)>> {
+    let SetExpr::Select(s) = &*q.body else { return Ok(None) };
+    let [from] = &s.from[..] else { return Ok(None) };
+    let TableFactor::Table { name, alias, args: None, .. } = &from.relation else { return Ok(None) };
+    if !from.joins.is_empty() {
+        return Ok(None);
+    }
+    let shown = text::object(name);
+    let Some(d) = view(&shown) else { return Ok(None) };
+    let alias = alias.as_ref().map(|a| text::ident(&a.name)).unwrap_or_else(|| name.0.last().and_then(|p| p.as_ident()).map(text::ident).unwrap_or_default());
+    let routine = |_: &str| false;
+    let uses = crate::measures::Uses::new(&d, &alias, None, &routine);
+    let mut measures = vec![];
+    for item in &s.projection {
+        let (expr, named) = match item {
+            SelectItem::ExprWithAlias { expr, alias } => (expr, text::ident(alias)),
+            SelectItem::UnnamedExpr(expr) => (expr, String::new()),
+            _ => continue,
+        };
+        if let Some(m) = uses.use_of(expr)? {
+            let named = if named.is_empty() { m.clone() } else { named };
+            if column.is_empty() || named == column || named.eq_ignore_ascii_case(column) {
+                measures.push(m);
+            }
+        }
+    }
+    if measures.is_empty() {
+        let what = if column.is_empty() { "no measure".to_string() } else { format!("no column {column} holding a measure") };
+        return Err(coded("42703", format!("pondra.rows_behind: the WITH query over {shown} shows {what}")));
+    }
+    let filter = s.selection.as_ref().map(|w| w.to_string());
+    Ok(Some((d, Behind { view: shown, measure: measures.join(", "), filter, ..Behind::default() })))
+}
+
 /// A query that selects, filters, joins and groups, as a definition: each column it groups by a dimension, each column
 /// holding an aggregate a measure. What else it holds is refused by name (0A000).
 pub fn definition_of(sql: &str) -> Result<Definition> {
     let refused = |what: &str| coded("0A000", format!("pondra.rows_behind: the query has {what}: rows behind are given for a query that selects, filters, joins and groups"));
-    let query = crate::expander::parse_query(sql).map_err(|e| coded("42601", format!("pondra.rows_behind: query => is one query, as SQL ({e:#})")))?;
+    let query = crate::expander::parse_query(sql).map_err(|e| coded("42601", format!("pondra.rows_behind: the WITH query is one query, as SQL ({e:#})")))?;
     if query.with.is_some() {
         return Err(refused("a WITH"));
     }
@@ -236,7 +322,7 @@ pub fn definition_of(sql: &str) -> Result<Definition> {
 
 /// A condition, read whole: one expression, nothing after it.
 fn condition(w: &str) -> Result<Expr> {
-    let refused = |e: &dyn std::fmt::Display| coded("42601", format!("pondra.rows_behind: where => is one condition on the view's columns, as SQL ({e})"));
+    let refused = |e: &dyn std::fmt::Display| coded("42601", format!("pondra.rows_behind: the condition is one condition on the view's columns, as SQL ({e})"));
     let mut parser = Parser::new(&GenericDialect {}).try_with_sql(w).map_err(|e| refused(&e))?;
     let expr = parser.parse_expr().map_err(|e| refused(&e))?;
     match parser.peek_token().token {
@@ -483,6 +569,42 @@ mod tests {
         }
     }
 
+    /// SQL's call names a view's measure (`sales.revenue`), each of a view's measures (`sales.*`), or a WITH query's column in
+    /// scope (`q.revenue`); a WITH query over the view is the view's measure with its WHERE. The call becomes its rows, and
+    /// the query's own WHERE filters them.
+    #[test]
+    fn the_name_a_call_gives() {
+        let d = std::sync::Arc::new(view("SELECT c.region, o.day, sum(o.amount) AS MEASURE revenue@, count(*) AS MEASURE n@ FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void'"));
+        let found = d.clone();
+        let views = move |n: &str| (n == "sales" || n == "crm.sales").then(|| found.clone());
+        let run = |sql: &str| -> Result<String> {
+            let mut stmts = crate::parsed::read(sql)?;
+            crate::measures::calls_in(&mut stmts, &views, &tables())?;
+            Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+        };
+        let one = run("SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' LIMIT 5").unwrap();
+        assert!(one.starts_with("SELECT * FROM (SELECT * FROM (SELECT 'revenue' AS _measure, c.region AS region") && one.ends_with(") AS rows_behind WHERE region = 'north' LIMIT 5"), "{one}");
+        let quoted = run("SELECT * FROM pondra.rows_behind('crm.sales.revenue')").unwrap();
+        assert!(quoted.contains("SELECT 'revenue' AS _measure"), "{quoted}");
+        let each = run("SELECT * FROM pondra.rows_behind(sales.*)").unwrap();
+        assert!(each.contains("SELECT 'revenue, n' AS _measure"), "{each}");
+        assert_eq!(run("SELECT * FROM pondra.rows_behind(sales)").unwrap(), each, "one name alone is the whole view");
+        assert_eq!(run("SELECT * FROM pondra.rows_behind(crm.sales.*)").unwrap(), each);
+        let q = run("WITH q AS (SELECT c.region, sum(o.amount) AS revenue FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY 1) \
+                     SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north'").unwrap();
+        assert!(q.contains("SELECT 'revenue' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table") && q.ends_with("AS rows_behind WHERE region = 'north'"), "{q}");
+        let over = run("WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE day > DATE '2026-11-01' GROUP BY region) SELECT * FROM pondra.rows_behind(q.r)").unwrap();
+        assert!(over.contains("SELECT 'revenue' AS _measure") && over.contains("AS behind WHERE (day > DATE '2026-11-01')"), "{over}");
+        let refused = |sql: &str| run(sql).unwrap_err().to_string();
+        assert!(refused("SELECT * FROM pondra.rows_behind(nope.revenue)").contains("no view with measures or WITH query named nope that"));
+        // the last part is the measure: crm.sales is the measure sales of a view crm, never read two ways
+        let whole = refused("SELECT * FROM pondra.rows_behind(crm.sales)");
+        assert!(whole.contains("named crm that") && whole.contains("crm.sales is a view with measures: pondra.rows_behind(crm.sales.*) gives"), "{whole}");
+        assert!(refused("SELECT * FROM (WITH q AS (SELECT region, sum(amount) AS r FROM orders GROUP BY 1) SELECT 1) t, pondra.rows_behind(q.r)").contains("no view with measures or WITH query named q that"), "a WITH query is in scope in its own query only");
+        assert!(refused("WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales GROUP BY region) SELECT * FROM pondra.rows_behind(q.x)").contains("shows no column x holding a measure"));
+        assert!(refused("SELECT * FROM pondra.rows_behind(sales.revenue, cell => {'region': 'north'})").contains("no argument cell"));
+    }
+
     /// Refused by name: no such measure or column, two tables' rows, a FROM item that is no table, a bad condition.
     #[test]
     fn refused_by_name() {
@@ -491,7 +613,7 @@ mod tests {
         assert!(err(ask("nope", &[])).contains("sales has no measure nope (its measures: odd, n, revenue)"));
         assert!(err(ask("revenue", &[("nope", Some("1"))])).contains("has no column nope to group by (its columns: region)"));
         assert!(err(ask("odd", &[])).contains("reads the rows of orders and customers"));
-        assert!(err(Behind { filter: Some("region = 'x' UNION SELECT 1".into()), ..ask("revenue", &[]) }).contains("where => is one condition"));
+        assert!(err(Behind { filter: Some("region = 'x' UNION SELECT 1".into()), ..ask("revenue", &[]) }).contains("the condition is one condition"));
         assert!(err(Behind { limit: Some(0), ..ask("revenue", &[]) }).contains("limit is 1 or more"));
         let without = HashMap::from([("customers".to_string(), vec!["id".into(), "region".into()])]);
         assert!(sql(&d, &ask("n", &[]), &without).unwrap_err().to_string().contains("reads orders, which is not a table of this lake"));

@@ -40,8 +40,11 @@ pub struct Term {
 /// Is a claim's silence when rung its end (`Term::bell`)? Not a node's that replicates (`--ack replicated`): its followers
 /// hold acknowledged changes the bucket doesn't have yet, and only a leader that reaches them may commit past them
 /// (`replica::recover`). A writer that can't reach them waits for its mark to go stale, as its followers take over in a
-/// lease (invariant 17).
-fn answers_bell(addr: &str, replicas: usize) -> bool { addr.is_empty() || replicas <= 1 }
+/// lease (invariant 17). `--ack auto` answers: alone, or with one follower, it acknowledges once durable, and a lone node
+/// that died is passed in 5 s, not 30 (`wait_for`); in a lake of 3 or more, a writer that takes its term over still
+/// recovers what the followers hold first, and lets the term go when it can't reach them while the mark is fresh
+/// (`replica::Unreached`).
+fn answers_bell(addr: &str, ack: crate::replica::Ack) -> bool { addr.is_empty() || !matches!(ack, crate::replica::Ack::Replicated { .. }) }
 
 /// How long ago the newest claimer of a term before `n` marked itself, on the bucket's time as `node` reckons it (`age`)
 /// (None: no mark is left, every one let its term go): what `replica::recover` gives the members it can't reach.
@@ -84,7 +87,7 @@ pub async fn claim(store: &Store, n: u64, addr: &str, node: At<'_>) -> Result<Op
     let claims = &node.claims;
     // (its id goes into the record: a process here can tell when we're gone; none reaches a lake in our memory)
     let lock = if crate::memory_lake::held_in_memory(store) { None } else { new_lock() };
-    let bell = answers_bell(addr, crate::env::value("PONDRA_REPLICAS"));
+    let bell = answers_bell(addr, crate::replica::Ack::given());
     let term = Term { n, addr: addr.into(), lock: lock.as_ref().map(|(id, ..)| id.clone()).unwrap_or_default(), bell };
     let lock = lock.map(|(_, path, f)| (path, f));
     let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
@@ -367,6 +370,19 @@ impl Ear {
         Some(Ear { key, mark, before, rang: tokio::time::Instant::now() })
     }
 
+    /// Ring term `t`'s claimer for a follower whose beats it stopped answering, though they weren't refused (`Cluster`'s
+    /// `still_there`): on this machine too, where its lock file says only that its process lives, not that it runs
+    /// (frozen, or busy). None when its claimer doesn't answer the bell (an older release's, a replicating one's) or the
+    /// ring or its mark can't be read: it can't tell then.
+    pub async fn ring_slow(store: &Store, t: &Term) -> Option<Ear> {
+        if !t.bell {
+            return None;
+        }
+        let mark = mark_of(t.n);
+        let m = store.head(&mark).await.ok()?;
+        crate::inbox::ring(store, &uuid::Uuid::new_v4().to_string()).await.then(|| Ear { key: rung_key(store, t), mark, before: (m.last_modified, m.e_tag), rang: tokio::time::Instant::now() })
+    }
+
     async fn before(store: &Store, t: &Term, claims: Option<&Claims>) -> Option<((String, u64, String), Path, (chrono::DateTime<chrono::Utc>, Option<String>))> {
         // (its own claim, or one made on this machine by this user: the lock file decides, `gone_here`. A lake in this
         // process's memory has no claimer elsewhere)
@@ -622,9 +638,11 @@ mod tests {
 
     #[test]
     fn a_replicating_node_s_silence_isnt_its_end() {
-        assert!(answers_bell("", 1) && answers_bell("", 2), "a one-off writer has no followers");
-        assert!(answers_bell("10.0.0.1:8080", 1));
-        assert!(!answers_bell("10.0.0.1:8080", 2), "its followers hold acknowledged changes: its mark alone decides");
+        use crate::replica::Ack::{Auto, Durable, Replicated};
+        assert!(answers_bell("", Durable) && answers_bell("", Replicated { copies: 2 }), "a one-off writer has no followers");
+        assert!(answers_bell("10.0.0.1:8080", Durable));
+        assert!(!answers_bell("10.0.0.1:8080", Replicated { copies: 2 }), "its followers hold acknowledged changes: its mark alone decides");
+        assert!(answers_bell("10.0.0.1:8080", Auto { copies: 2 }), "a lone node acknowledges once durable, and is passed in 5 s when it dies");
     }
 
     #[tokio::test(start_paused = true)] // (on paused time: its waits pass at once, on the clock `alive` and `deaf` read)
