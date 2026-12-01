@@ -1280,11 +1280,15 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
 /// columns left out at the end given their DEFAULT, held forms, the checks, and for `How::Insert` no key twice. `home` is the
 /// table's own lake: the one a DEFAULT's `nextval` takes its values from.
 async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How) -> Result<crate::rules::Shaped> {
-    let rows = match all {
+    crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node(home)).await
+}
+
+/// A query's rows as `rules::shape` takes them: by position, or none (`all` None), in the table's columns already.
+pub fn positional(t: &crate::rules::Table, all: Option<RecordBatch>) -> crate::rules::Rows {
+    match all {
         Some(all) => crate::rules::Rows::Positional(all),
-        None => crate::rules::Rows::Whole(RecordBatch::new_empty(t.schema.clone())), // (no rows: in the table's columns already)
-    };
-    crate::rules::shape(t, name, rows, how, &crate::defaults::Node(home)).await
+        None => crate::rules::Rows::Whole(RecordBatch::new_empty(t.schema.clone())),
+    }
 }
 
 /// An INSERT's rows into `t`'s table `name`, from `sql` (its rows' query), shaped once for `t` (`shaped`). A `VALUES` of
@@ -1298,18 +1302,23 @@ async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Opti
 /// are checked so, whether or not they are inserted, as Postgres checks them. A table of another lake keeps that lake's
 /// rules (`on_node_listed` refuses a filter here on one).
 pub async fn rows_of(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, name: &str, sql: &str, upto: Option<u64>, files: bool, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
-    let rows = match crate::literals::literal_rows(sql, &t.schema) {
-        Some(all) => shaped(home, t, name, Some(all), how).await?,
-        None => {
-            let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
-            let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-            shaped(home, t, name, planned(&ctx, &t.schema, sql).await?, how).await?
-        }
-    };
+    let rows = shaped(home, t, name, rows_raw(lake, t, sql, upto, files, scope).await?, how).await?;
     if std::ptr::eq(lake, home) {
         held(lake, name, rows.rows(), scope).await?;
     }
     Ok(rows)
+}
+
+/// An INSERT's rows from `sql`, before they fit `t` (`positional`; None: it gave none): a `VALUES` of literals built here
+/// as DataFusion would plan it, with no session (`literals.rs`); anything else planned in a session of `lake` as of `upto`
+/// (`files`: this machine's files too).
+pub async fn rows_raw(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Option<u64>, files: bool, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
+    if let Some(all) = crate::literals::literal_rows(sql, &t.schema) {
+        return Ok(Some(all));
+    }
+    let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
+    let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
+    planned(&ctx, &t.schema, sql).await
 }
 
 /// Rows a writer a grant's filter on `name`'s rows for INSERT holds may insert: each must meet it, or the write is refused,
@@ -2058,14 +2067,19 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         (None, _) => bail!("no table {table}"),
         _ => bail!("UPDATE and DELETE need a keyed table (append tables only take INSERTs)"),
     };
-    // (shaped once, each jsonb in its own form, so `RETURNING` answers what is held; the log doesn't check the rows again
-    // while the table is the one they were shaped for)
-    let rules = stored.as_ref().expect("a table").rules()?;
+    // Through the one write path (`Writer`, step 9 piece 2a): the statement's rights, its rows shaped once (each jsonb in
+    // its own form, so `RETURNING` answers what is held) and held by its writer's INSERT filter, then the log, which doesn't
+    // check them again while the table is the one they were shaped for.
+    let stored = stored.expect("a table");
+    let rules = stored.rules()?;
     let how = if matches!(stmt, Stmt::Insert(..)) { crate::rules::How::Insert } else { crate::rules::How::Change };
-    let rows = rows_of(lake, lake, &rules, &table, &sql, None, files, how, &by.scope).await?;
+    let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
+    let writer = crate::writer::Writer::with(app, Some(by.clone()), &table, stored, rules, how, ask)?;
+    let raw = rows_raw(lake, writer.rules(), &sql, None, files, &by.scope).await?;
+    let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
-    let ack = app.log()?.append_shaped(table, Src { producer: format!("sql:{job}"), seq: 1, prev: None }, rows).await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
