@@ -76,6 +76,90 @@ mod native {
         Ok(plain)
     }
 
+    /// An AES-GCM key of 16, 24 or 32 bytes (AES-128, -192 or -256).
+    fn gcm(key: &[u8]) -> Result<aws_lc_rs::aead::LessSafeKey> {
+        let algorithm = match key.len() {
+            16 => &aws_lc_rs::aead::AES_128_GCM,
+            24 => &aws_lc_rs::aead::AES_192_GCM,
+            32 => &aws_lc_rs::aead::AES_256_GCM,
+            n => return Err(anyhow!("an AES key is 16, 24 or 32 bytes, not {n}")),
+        };
+        Ok(aws_lc_rs::aead::LessSafeKey::new(aws_lc_rs::aead::UnboundKey::new(algorithm, key).map_err(|_| anyhow!("key"))?))
+    }
+
+    /// `data` encrypted in place with AES-GCM under `key` (16, 24 or 32 bytes), `nonce` and `aad`: its 16-byte tag appended
+    /// (Spark's `aes_encrypt`; a secret is `seal`'s).
+    pub fn aes_gcm_seal(key: &[u8], nonce: [u8; 12], aad: &[u8], data: &mut Vec<u8>) -> Result<()> {
+        gcm(key)?
+            .seal_in_place_append_tag(aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce), aws_lc_rs::aead::Aad::from(aad), data)
+            .map_err(|_| anyhow!("encryption failed"))
+    }
+
+    /// `data` (as `aes_gcm_seal` writes it, tag last) decrypted in place: the plain text, or an error where it doesn't open
+    /// under `key`, `nonce` and `aad`.
+    pub fn aes_gcm_open<'a>(key: &[u8], nonce: [u8; 12], aad: &[u8], data: &'a mut [u8]) -> Result<&'a [u8]> {
+        let plain = gcm(key)?
+            .open_in_place(aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce), aws_lc_rs::aead::Aad::from(aad), data)
+            .map_err(|_| anyhow!("the text doesn't decrypt under this key, IV and aad"))?;
+        Ok(plain)
+    }
+
+    /// An AES block key of 16, 24 or 32 bytes.
+    fn block_key(key: &[u8]) -> Result<aws_lc_rs::cipher::UnboundCipherKey> {
+        let algorithm = match key.len() {
+            16 => &aws_lc_rs::cipher::AES_128,
+            24 => &aws_lc_rs::cipher::AES_192,
+            32 => &aws_lc_rs::cipher::AES_256,
+            n => return Err(anyhow!("an AES key is 16, 24 or 32 bytes, not {n}")),
+        };
+        aws_lc_rs::cipher::UnboundCipherKey::new(algorithm, key).map_err(|_| anyhow!("key"))
+    }
+
+    /// `data` padded (PKCS #7) and encrypted in place with AES under `key`: in CBC from `iv`, or in ECB without one (Spark's
+    /// `aes_encrypt`).
+    pub fn aes_pkcs7_encrypt(key: &[u8], iv: Option<[u8; 16]>, data: &mut Vec<u8>) -> Result<()> {
+        use aws_lc_rs::cipher::{EncryptionContext, PaddedBlockEncryptingKey};
+        let (k, context) = match iv {
+            Some(iv) => (PaddedBlockEncryptingKey::cbc_pkcs7(block_key(key)?), EncryptionContext::Iv128(iv.into())),
+            None => (PaddedBlockEncryptingKey::ecb_pkcs7(block_key(key)?), EncryptionContext::None),
+        };
+        k.map_err(|_| anyhow!("key"))?.less_safe_encrypt(data, context).map_err(|_| anyhow!("encryption failed"))?;
+        Ok(())
+    }
+
+    /// `data` (as `aes_pkcs7_encrypt` writes it) decrypted in place and its padding taken off: the plain text, or an error
+    /// where it doesn't decrypt under `key` (and `iv`, for CBC).
+    pub fn aes_pkcs7_decrypt<'a>(key: &[u8], iv: Option<[u8; 16]>, data: &'a mut [u8]) -> Result<&'a [u8]> {
+        use aws_lc_rs::cipher::{DecryptionContext, PaddedBlockDecryptingKey};
+        let (k, context) = match iv {
+            Some(iv) => (PaddedBlockDecryptingKey::cbc_pkcs7(block_key(key)?), DecryptionContext::Iv128(iv.into())),
+            None => (PaddedBlockDecryptingKey::ecb_pkcs7(block_key(key)?), DecryptionContext::None),
+        };
+        let plain = k.map_err(|_| anyhow!("key"))?.decrypt(data, context).map_err(|_| anyhow!("the text doesn't decrypt under this key"))?;
+        Ok(plain)
+    }
+
+    /// The process's AES (`cipher::Cipher`): aws-lc-rs's, which a node's start installs (`node::run`). A page has none.
+    pub struct Aes;
+
+    impl crate::cipher::Cipher for Aes {
+        fn gcm_seal(&self, key: &[u8], nonce: [u8; 12], aad: &[u8], data: &mut Vec<u8>) -> anyhow::Result<()> {
+            aes_gcm_seal(key, nonce, aad, data)
+        }
+        fn gcm_open<'a>(&self, key: &[u8], nonce: [u8; 12], aad: &[u8], data: &'a mut [u8]) -> anyhow::Result<&'a [u8]> {
+            aes_gcm_open(key, nonce, aad, data)
+        }
+        fn pkcs7_encrypt(&self, key: &[u8], iv: Option<[u8; 16]>, data: &mut Vec<u8>) -> anyhow::Result<()> {
+            aes_pkcs7_encrypt(key, iv, data)
+        }
+        fn pkcs7_decrypt<'a>(&self, key: &[u8], iv: Option<[u8; 16]>, data: &'a mut [u8]) -> anyhow::Result<&'a [u8]> {
+            aes_pkcs7_decrypt(key, iv, data)
+        }
+        fn random(&self, buf: &mut [u8]) -> anyhow::Result<()> {
+            random(buf)
+        }
+    }
+
     /// Is `signature` the RS256 signature (RSASSA-PKCS1-v1_5, SHA-256) of `message` by the RSA key (`n`, `e`)? A 2048- to 8192-bit key.
     pub fn verify_rs256(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> bool {
         verify_rsa(&aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256, n, e, message, signature)
@@ -301,6 +385,31 @@ mod tests {
                 page::pbkdf2_sha512(iterations, salt, secret, &mut a);
                 native::pbkdf2_sha512(iterations, salt, secret, &mut b);
                 assert_eq!(a, b);
+            }
+        }
+    }
+
+    /// AES as Spark's `aes_encrypt` takes it: PySpark's docstring GCM bytes under a 32-byte key and a zero IV (base64
+    /// AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4 with its AAD, the IV first), and CBC and ECB under each key length
+    /// decrypting what they encrypt, a wrong key or AAD refused.
+    #[test]
+    fn aes_is_spark_s() {
+        let key = b"abcdefghijklmnop12345678ABCDEFGH";
+        let aad = b"This is an AAD mixed into the input";
+        let mut sealed = b"Spark".to_vec();
+        native::aes_gcm_seal(key, [0; 12], aad, &mut sealed).unwrap();
+        assert_eq!(sealed, hex("422622fac4cb9bb283f54719da79517580defcf5f8"));
+        assert_eq!(native::aes_gcm_open(key, [0; 12], aad, &mut sealed.clone()).unwrap(), b"Spark");
+        assert!(native::aes_gcm_open(key, [0; 12], b"another", &mut sealed.clone()).is_err());
+        assert!(native::aes_gcm_seal(b"short", [0; 12], aad, &mut vec![]).is_err());
+        for key in [&key[..16], &key[..24], &key[..]] {
+            for iv in [Some([5; 16]), None] {
+                let mut text = b"Spark SQL".to_vec();
+                native::aes_pkcs7_encrypt(key, iv, &mut text).unwrap();
+                assert_eq!(text.len(), 16, "padded to a block");
+                assert_eq!(native::aes_pkcs7_decrypt(key, iv, &mut text.clone()).unwrap(), b"Spark SQL");
+                let other = vec![b'z'; key.len()];
+                assert_ne!(native::aes_pkcs7_decrypt(&other, iv, &mut text.clone()).ok(), Some(&b"Spark SQL"[..]));
             }
         }
     }

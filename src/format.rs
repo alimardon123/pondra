@@ -41,7 +41,10 @@ use std::time::Duration;
 /// Parquet (`FORMATS`).
 /// 11: a keyed table's history files (`DataFile::until`, `TableMeta::versions`, step 5 I2), which a node from before takes
 /// for the table's own files, its old versions and deletes back in its rows (`HISTORY`, 11-30 audit H1).
-pub const FORMAT: u32 = 11;
+/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Schema::about`, `StoredView::own`,
+/// `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry again (`MEANING`, 12-01
+/// audit M8).
+pub const FORMAT: u32 = 12;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -71,6 +74,12 @@ pub const FORMATS: u32 = 10;
 /// (`tier::keeps_past`), which a node from before takes for the table's files. A lake moves to it only by `require`, at the
 /// round a keyed table first keeps its past.
 pub const HISTORY: u32 = 11;
+
+/// The format whose tables, views and schemas keep what they mean on their own entries (`about.rs`): a node from before
+/// reads those entries but drops the meaning when it writes one again, as a leader's tier round writes a table's. A
+/// table's columns' meaning is on their records, which format 6 (`LISTS`) keeps whole. A lake moves to it only by
+/// `require`, when an object's own meaning is first written.
+pub const MEANING: u32 = 12;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
