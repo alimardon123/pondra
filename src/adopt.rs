@@ -166,7 +166,7 @@ pub struct FileCommit {
     pub deleted: Vec<(String, crate::scan::Delete, u64)>,
     pub new: Option<TableMeta>,
     /// The producer its commit is recorded under, once: `job:{job}` if None (a view's filling names its own, `fill:{view}`,
-    /// which says the view is filled: `views::fill_streamed`).
+    /// which says the view is filled: `views::Streamed`).
     pub producer: Option<String>,
 }
 

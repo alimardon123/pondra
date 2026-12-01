@@ -804,8 +804,10 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    part for a view the table doesn't have; otherwise it goes back to be packed again. A view's
    filling ends at the first commit that holds flushes to it, written in that commit
    (`views::bound`); the fill covers `_version ≤ upto`, as of `upto`. A row-by-row or GROUP BY view's fill streams its
-   query over the source into the view's files, recorded in one file commit under `fill:{view}` (`views::fill_streamed`):
-   its rows never go through the log, so they are never held in memory whole. `harness.py fills`: with the
+   query over the source into the view's files, recorded in one file commit under `fill:{view}` (`views::Streamed`):
+   its rows never go through the log, so they are never held in memory whole. It runs off the leader's loop and
+   outside the lake's lock, taken again only to record, once the view is still the one it began for.
+   `harness.py fills`: with the
    check off, all 12 checks fail. Making a view waits for its fill, which commits: a crash there
    drops the call, and asking again (the same view) is the answer — `harness.py crash`'s setup
    does, or CI fails now and then. The log names no view: the views are a commit hook
