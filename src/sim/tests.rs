@@ -1214,6 +1214,51 @@ async fn explain_analyze_of_a_spread_join_shows_what_each_members_steps_ran() {
     }
 }
 
+/// A join within a shuffled job's step filters that step's scans by its build side's keys, as on one node (`StepFilters`):
+/// the sales of four files, each a range of items, met by the few items of one file's range in the step that reads them,
+/// read only that file — and answer as one node does. (Planned whole, a join's filter is off: it could reach a scan of an
+/// earlier step; TPC-DS q37 at SF10, 12-01, read all of inventory on every member.)
+#[tokio::test(start_paused = true)]
+async fn a_join_in_a_spread_step_prunes_the_scans_below_it_as_on_one_node() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE item (id BIGINT, color VARCHAR)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO sales SELECT i, i % 13, i % 5 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each, a range of items each)
+        }
+        c.sql(0, "INSERT INTO item SELECT i, CASE WHEN i IN (17, 230, 911) THEN 'red' ELSE 'blue' END FROM generate_series(0, 3999) AS s(i)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "sales").await == Some(4000) && count(&c, m, "item").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s.store, count(*) AS n, sum(s.qty) AS q FROM sales s JOIN item i ON s.item = i.id WHERE i.color = 'red' GROUP BY s.store ORDER BY s.store";
+        let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+        let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+        assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let steps: Vec<String> = rows(&answer).iter().filter(|r| r["plan_type"].as_str().is_some_and(|t| t.starts_with("step "))).map(|r| r["plan"].as_str().unwrap().to_string()).collect();
+        assert!(steps.iter().any(|p| p.contains("ExchangeExec")), "seed {seed}: a shuffled job: {steps:#?}");
+        let scans: Vec<&str> = steps.iter().flat_map(|p| p.lines()).filter(|l| l.contains("DataSourceExec") && l.contains("/sales/")).collect();
+        assert!(!scans.is_empty() && scans.iter().all(|l| l.contains("DynamicFilter [")), "seed {seed}: the join's filter on every scan of sales: {scans:#?}");
+        // (a count as EXPLAIN ANALYZE shows it: `1234` or `1.23 K`)
+        let counted = |l: &str| -> f64 {
+            let v = l.split("output_rows=").nth(1).and_then(|v| v.split([',', ']']).next()).unwrap_or_else(|| panic!("seed {seed}: no rows counted: {l}")).trim();
+            [(" K", 1e3), (" M", 1e6)].iter().find_map(|(unit, by)| v.strip_suffix(unit).map(|n| n.parse::<f64>().unwrap() * by)).unwrap_or_else(|| v.parse().unwrap())
+        };
+        let read: f64 = scans.iter().map(|l| counted(l)).sum();
+        assert!(read <= 1000.0, "seed {seed}: the file of the red items' range, not all four: {read} rows read");
+        println!("seed {seed}: a join in a spread step filtered its scans of sales: {read} of 4000 rows read");
+    }
+}
+
 /// A shuffle's kept buckets are a cache on each member's memory line (step 11.6), the first to give back: asked for memory
 /// while a spread join runs one step after another, a member writes kept buckets to its disk before any other cache gives
 /// a byte, and the join answers as it does on one node, its steps reading what was written from that disk. Whether a look
