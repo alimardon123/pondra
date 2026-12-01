@@ -1078,6 +1078,7 @@ struct Runs {
     running: bool,
     after: Option<crate::clock::Instant>, // (a page's clock too: std's Instant has none there)
     failed: Failures,
+    took: std::time::Duration, // (its last run a member took: how long the next one there may take, `placed`)
 }
 
 /// What a lake's views keep (its state, `lake_state.rs`): each view's runs here (`turn`), the slots their background runs
@@ -1143,6 +1144,13 @@ impl Kept {
         run.running = false;
         run.failed.note(&format!("{what} {view}"), error);
         run.after = (run.failed.failures > 0).then(|| crate::clock::Instant::now() + run.failed.backoff());
+    }
+
+    /// How long `view`'s run on a member may take before the leader tries it elsewhere (`placed`): twice its last
+    /// there, at least 30 s. A member that took it and stalled (a starved runtime) then holds the turn no longer.
+    fn bound(&self, view: &str) -> std::time::Duration {
+        let took = self.runs.lock().unwrap().get(view).map(|run| run.took).unwrap_or_default();
+        (took * 2).max(std::time::Duration::from_secs(30))
     }
 
     /// Why `view`'s runs keep failing, if they do (two in a row), for the view `of`.
@@ -1339,17 +1347,28 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
 
 /// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else here
 /// once a slot of its own is free (the leader also takes every write and commit, so its members go first). A member
-/// that is busy or behind (53300: 429), stopping or catching up (503), or not reached, is passed by; any other failure is
-/// the run's, tried again at its next turn.
+/// that is busy or behind (53300: 429), stopping or catching up (503), not reached, or past its bound (`Kept::bound`), is
+/// passed by; any other failure is the run's, tried again at its next turn. A run passed by after it began is safe to do
+/// again: its rows go in once (`emit:{view}`'s seq and prev), so of two that both finish, one fails.
 async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
     let others: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
-    let first = lake.state::<Kept>()?.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let kept = lake.state::<Kept>()?;
+    let (first, bound) = (kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kept.bound(&a.view));
     for i in 0..others.len() {
-        if let Some(ran) = crate::tier::hand(lake, &others[(first + i) % others.len()], a.clone()).await? {
-            crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
-            return Ok(ran);
+        let (node, began) = (&others[(first + i) % others.len()], crate::clock::Instant::now());
+        match tokio::time::timeout(bound, crate::tier::hand(lake, node, a.clone())).await {
+            Err(_) => eprintln!("{}'s run on {node} took over {bound:?}: tried elsewhere", a.view),
+            Ok(ran) => {
+                if let Some(ran) = ran? {
+                    crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
+                    if let Some(run) = kept.runs.lock().unwrap().get_mut(&a.view) {
+                        run.took = began.elapsed();
+                    }
+                    return Ok(ran);
+                }
+            }
         }
     }
     let _slot = slot(lake).await;
