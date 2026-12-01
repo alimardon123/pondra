@@ -34,6 +34,11 @@
 //! `KeysUnused`, just after it, takes away each `KeysExec` that no filter came down to, so other plans are as before.
 //! Neither runs on a spread query's slices (as `EarlyProbes`): `KeysExec` is no operator their analysis knows.
 //!
+//! A plan reset to run again (`reset_plan_states`: `fresh` keeps a streaming task's plan over a run's new rows, and
+//! runs it over the next run's) has joins that make no filter again, DataFusion's. A `KeysExec` kept the filters it
+//! had, holding the last run's keys, so a task joining on an aggregate's keys dropped every group whose key the first
+//! run's build side hadn't held, from the second run on. A reset `KeysExec` takes none: its rows pass as they are.
+//!
 //! DataFusion's filter keeps a probe row whose key is NULL, under NULL-equals-NULL (INTERSECT, EXCEPT, IS NOT DISTINCT
 //! FROM), only when its build side's keys hold a NULL, and it asks each key array's `null_count`, which is 0 for an
 //! array of type Null: its nulls aren't stored. So a key that was a bare NULL on both sides dropped every probe row
@@ -137,6 +142,11 @@ impl ExecutionPlan for KeysExec {
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|c: Vec<_>| DataFusionError::Internal(format!("KeysExec has one input, not {}", c.len())))?;
         Ok(Arc::new(KeysExec::new(input, self.filters.clone())))
+    }
+
+    // (with none: the filters here would keep the last run's keys, the module's doc)
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(KeysExec::new(self.input.clone(), vec![])))
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {

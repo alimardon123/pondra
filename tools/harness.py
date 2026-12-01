@@ -26629,6 +26629,8 @@ def sparksql():
         "array_insert": [list(r[0]) for r in spark.createDataFrame([(["a", "b", "c"],)], ["data"]).select(F.array_insert("data", 2, "d")).collect()],
         "array_insert past the ends": [list(r[0]) for r in spark.createDataFrame([([5, 3, 2, 1],)], ["a"]).select(F.array_insert("a", -6, 9)).collect()]
             + [list(r[0]) for r in spark.sql("SELECT array_insert(array(5, 3, 2, 1), 6, 9) AS a").collect()],
+        "sequence in spark.sql": tried(lambda: [list(r[0]) for r in spark.sql("SELECT sequence(1, 10, 4) UNION ALL SELECT sequence(5, 1)").collect()]),
+        "sequence the wrong way": tried(lambda: spark.sql("SELECT sequence(1, 5, -1)").collect()),
         "generators in spark.sql": tried(lambda: [[list(r) for r in spark.sql(q).collect()] for q in (
             "SELECT posexplode(array(10, 20))", "SELECT stack(2, 1, 2, 3)",
             "SELECT i, p, x FROM VALUES (1, array(7, 8)), (2, array()) AS t(i, a) LATERAL VIEW OUTER posexplode(a) v AS p, x ORDER BY i, p")]),
@@ -26636,12 +26638,14 @@ def sparksql():
         "inline": tried(lambda: arrs.select(F.inline("a")).collect()),
     })
     gn = got["generators"]
-    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop, array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; a map and inline are refused"] = \
+    checks["explode and explode_outer drop or keep a NULL or empty array's row, posexplode names pos and col, sequence includes its stop and steps down when start is above stop (spark.sql's too, and a step away from stop raises), array_insert places the value at a 1-based or negative position, past either end too, as PySpark's docstrings; spark.sql's posexplode, stack and LATERAL VIEW OUTER posexplode are F's; a map and inline are refused"] = \
         isinstance(gn, dict) and gn["explode"] == [[1, 1], [1, 2], [1, 3], [1, None]] and gn["explode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["posexplode alias"] == [[0, 1], [1, 2], [2, 3], [3, None]] \
         and gn["posexplode"] == ["i", "a", "pos", "col"] and gn["posexplode_outer"] == [1, 1, 1, 1, 2, 3] \
         and gn["sequence"] == [[-2, -1, 0, 1, 2], [5, 4, 3, 2, 1]] and gn["array_insert"] == [["a", "d", "b", "c"]] \
         and gn["array_insert past the ends"] == [[9, None, 5, 3, 2, 1], [5, 3, 2, 1, None, 9]] \
+        and sorted(gn["sequence in spark.sql"]) == [[1, 5, 9], [5, 4, 3, 2, 1]] \
+        and isinstance(gn["sequence the wrong way"], str) and "Illegal sequence boundaries" in gn["sequence the wrong way"] \
         and gn["generators in spark.sql"] == [[[0, 10], [1, 20]], [[1, 2], [3, None]], [[1, 0, 7], [1, 1, 8], [2, None, None]]] \
         and gn["map"].startswith("error: ") and "map" in gn["map"] and gn["inline"].startswith("error: ")
     # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
@@ -26725,11 +26729,17 @@ def sparksql():
         "try": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp("y", "m", "d", "h", "mi", "s")).collect()],
         "count_distinct": [list(r) for r in cd.select(F.count_distinct("a", "b")).collect()],
         "ntz": [None if r[0] is None else str(r[0]) for r in tm.select(F.try_make_timestamp_ntz("y", "m", "d", "h", "mi", "s")).collect()],
+        "zoned": [str(r[0]) for r in tm.where("m = 12 AND s < 60").select(F.make_timestamp("y", "m", "d", "h", "mi", "s", F.lit("CET"))).collect()],
+        "spark.sql": [[None if v is None else str(v) for v in r] for r in spark.sql(
+            "SELECT make_timestamp(2014, 12, 28, 6, 30, 45.887, 'CET'), try_make_timestamp(2014, 13, 28, 6, 30, 1), make_timestamp_ntz(2019, 6, 30, 23, 59, 60)").collect()],
+        "raises": tried(lambda: tm.select(F.make_timestamp("y", "m", "d", "h", "mi", "s")).collect()),
     })
     nw = got["new functions"]
-    checks["try_make_interval is NULL on overflow; make_timestamp keeps a fraction of a second, and try_make_timestamp (and its _ntz) is NULL where the parts make no timestamp (a month 13, a second 60.5); count_distinct of two columns counts the rows with no NULL"] = \
+    checks["try_make_interval is NULL on overflow; make_timestamp keeps a fraction of a second, reads the parts in a time zone given, and raises where they make no timestamp, and try_make_timestamp (and its _ntz) is NULL there (a month 13, a second 60.5); spark.sql's are the same; count_distinct of two columns counts the rows with no NULL"] = \
         isinstance(nw, dict) and nw["interval"] == [[None]] and nw["timestamp"] == ["2014-12-28 06:30:45.887000"] \
-        and nw["try"] == ["2014-12-28 06:30:45.887000", None, None] and nw["ntz"] == nw["try"] and nw["count_distinct"] == [[2]]
+        and nw["try"] == ["2014-12-28 06:30:45.887000", None, None] and nw["ntz"] == nw["try"] and nw["count_distinct"] == [[2]] \
+        and nw["zoned"] == ["2014-12-28 05:30:45.887000"] and nw["spark.sql"] == [["2014-12-28 05:30:45.887000", None, "2019-07-01 00:00:00"]] \
+        and isinstance(nw["raises"], str) and "DATETIME_FIELD_OUT_OF_BOUNDS" in nw["raises"]
     # (Spark's try_add, try_subtract, try_multiply, try_divide and try_avg: F's and spark.sql's are the node's spark_<name>, Spark's
     # answers (PySpark's docstring examples; NULL where they overflow or divide by 0, and a date plus days); Pondra's own SQL has
     # none of the plain names)
@@ -26848,6 +26858,22 @@ def sparksql():
         and "My error msg" in rc["fails"] and "'(a > b)' is not true!" in rc["default"] and "My error message" in rc["raise"] \
         and "nope" in rc["spark.sql"] and rc["call"] == [[1.0], [0]] and rc["call names"] == ["avg(b)", "abs(a)"] \
         and rc["Pondra's SQL"] == [{"t": True}]
+    # (Spark's sentences: each sentence an array of its words, as Java's breaks find them)
+    st = spark.createDataFrame([("Hi there! How are you? I'm fine.",), ("It cost 1,000.50 dollars. e.g. this runs on",), (None,)], ["s"])
+    got["sentences"] = tried(lambda: {
+        "rows": [r[0] for r in st.select(F.sentences(st.s)).collect()],
+        "names": st.select(F.sentences(st.s), F.sentences(st.s, F.lit("en"), F.lit("US"))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT sentences('One. Two!') AS t").collect()],
+        "Pondra's SQL": q("SELECT spark_sentences('One two.') AS t"),
+    })
+    sn = got["sentences"]
+    checks["Spark's sentences cuts a text into its sentences' words (after ! and ?, and a . not followed by a lowercase word; 1,000.50 and I'm one word each), NULL for NULL; Pondra's SQL has spark_sentences"] = \
+        isinstance(sn, dict) and sn["rows"] == [[["Hi", "there"], ["How", "are", "you"], ["I'm", "fine"]], [["It", "cost", "1,000.50", "dollars", "e.g", "this", "runs", "on"]], None] \
+        and sn["names"] == ["sentences(s, , )", "sentences(s, en, US)"] and sn["spark.sql"] == [[[["One"], ["Two"]]]] \
+        and sn["Pondra's SQL"] == [{"t": [["One", "two"]]}]
+    got["range"] = tried(lambda: {"spark": [list(r) for r in spark.sql("SELECT id FROM RANGE(1, 7, 2, 3)").collect()], "Pondra's SQL": q("SELECT value FROM range(2)")})
+    checks["Spark SQL's range(…) in a FROM, RANGE too, is its rows as id (a fourth argument, the partitions, says nothing here); Pondra's range keeps value"] = \
+        got["range"] == {"spark": [[1], [3], [5]], "Pondra's SQL": [{"value": 0}, {"value": 1}]}
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

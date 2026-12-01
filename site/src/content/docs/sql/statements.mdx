@@ -593,6 +593,10 @@ one script's (statements sent together over HTTP).
   (`memory_limit`, `max_memory`, `temp_directory`), saying how a node is given it (`55P02`).
 - Any other name without a dot is Postgres's (`extra_float_digits`, `application_name`, …): kept,
   and shown by `SHOW`, since clients set many as they connect.
+- `ack = 'durable'` answers each of the session's writes once it is in the bucket, where its nodes acknowledge a
+  write once 2 of them hold it (`--ack auto` in a cluster of 3 or more, `--ack replicated`); a transaction's at its
+  `COMMIT`. It is the one value a session may ask for (`22023` for another); `SHOW ack` says what an ack promises in
+  the session, and `RESET ack` leaves it to the node's `--ack`.
 - `default_table_format` and `default_file_format` are what a new table is made in when its `CREATE TABLE`
   names none: today `pondra` and `parquet`. The session's comes first, then its node's
   (`--default-table-format`, `--default-file-format`), then Pondra's own; `RESET default_table_format` leaves
