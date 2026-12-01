@@ -25,11 +25,13 @@ use crate::clock::Instant;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-/// Small flushes ride inside the commit; big ones (high volume) are objects. With replicated
-/// acks up to 1 MB rides inside: an object write first would cost the latency they save.
-fn inline_bytes() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| crate::env::value::<usize>("PONDRA_INLINE_KB") << 10)
+/// Small flushes ride inside the commit; big ones (high volume) are objects. While acks count followers' copies
+/// (`Kept::copies`) up to 1 MB rides inside: an object write first would cost the latency they save. `PONDRA_INLINE_KB`
+/// given is the line whatever the acks.
+fn inline_bytes(lake: &Lake) -> usize {
+    static GIVEN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let given = *GIVEN.get_or_init(|| crate::env::parse::<usize>("PONDRA_INLINE_KB").map(|kb| kb << 10));
+    given.unwrap_or(if lake.log.copies() > 1 { 1 << 20 } else { 64 << 10 })
 }
 const FLUSHES_IN_FLIGHT: usize = 4; // per node: object-store latency overlaps instead of adding up
 const COMMITS_IN_FLIGHT: usize = 4; // leader: catalog writes not yet committed
@@ -627,7 +629,7 @@ pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<Strin
         add(&table, &batch, None, None)?;
     }
     let mut f = Flush { parts, ..Default::default() };
-    if data.len() > inline_bytes() {
+    if data.len() > inline_bytes(lake) {
         f.path = format!("log/{}-{:015}.seg", uuid::Uuid::new_v4().simple(), now_ms()); // (a random first part: every node's flushes spread over the key range, C5; the catalog holds each path)
         lake.put(&f.path, data).await?;
         maybe_crash("after_seg_put", &lake.node);
@@ -836,6 +838,29 @@ pub struct Kept {
     /// leader's door is closing, and it steps down a moment later). Its follow loop (`cluster.rs`) asks it again at once, then
     /// every tenth of a second (`To::outcome`, `send`).
     pub(crate) untaken: Arc<tokio::sync::Notify>,
+    /// The copies of a write its ack waits for now, the leader's among them (1: the bucket's alone; 0: none said yet, the
+    /// mode's own, `Ack`): its leader's commits say it (`acked_on`), a follower's beats (`Ack::copies_with` the lake's live
+    /// nodes, `Cluster::follow`). What its flushes pack for (`inline_bytes`), and what `SHOW ack` and `/stats` say.
+    copies: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Kept {
+    /// The copies of a write its ack waits for now (1: the bucket's alone).
+    pub fn copies(&self) -> usize {
+        match self.copies.load(Ordering::Relaxed) {
+            0 => crate::replica::Ack::given().copies_with(1),
+            n => n,
+        }
+    }
+
+    /// Leader: its commits now wait for `n` copies (the leader's own among them).
+    pub(crate) fn acked_on(&self, n: usize) { self.copies.store(n, Ordering::Relaxed); }
+}
+
+/// Follower: what its beats tell it of the lake's live nodes sets the copies its leader's acks wait for (`Cluster::follow`).
+pub fn heard(kept: &Kept) -> Box<dyn Fn(usize) + Send + Sync> {
+    let copies = kept.copies.clone();
+    Box::new(move |nodes| copies.store(crate::replica::Ack::given().copies_with(nodes), Ordering::Relaxed))
 }
 
 pub fn forget_producers(lake: &Lake, names: impl IntoIterator<Item = String>) { lake.log.forgotten.lock().unwrap().extend(names); }

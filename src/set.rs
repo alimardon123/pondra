@@ -599,8 +599,22 @@ pub fn show(sql: &str) -> Option<String> {
     if name(&n).contains('.') {
         return None;
     }
+    if n == "ack" {
+        return Some(ack()); // (the node's, now: `replica::Ack`, from `pondra.metrics`, which reads the lake)
+    }
     let v = now(&n)?;
     Some(format!("SELECT '{}' AS {n}", v.replace('\'', "''")))
+}
+
+/// `SHOW ack`: what a write's acknowledgement promises on this node now, in `replica::Ack::promise`'s words (which `/stats`
+/// says), from its `ack_copies` metric: the copies an ack waits for, and the node's `--ack`.
+fn ack() -> String {
+    use crate::replica::{AUTO, DURABLE, REPLICATED};
+    let q = |s: &str| s.replace('\'', "''");
+    format!(
+        "SELECT CASE WHEN value > 1 THEN '{}' || CAST(CAST(value AS BIGINT) AS VARCHAR) || '{}' ELSE '{}' END || CASE WHEN labels = 'ack=auto' THEN '{}' ELSE '' END AS ack FROM pondra.metrics WHERE name = 'ack_copies'",
+        q(REPLICATED.0), q(REPLICATED.1), q(DURABLE), q(AUTO)
+    )
 }
 
 /// The byte budget an `agent` answer is cut to in the current session (`agent_answer_bytes`), if the session sets one.

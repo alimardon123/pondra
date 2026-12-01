@@ -131,8 +131,9 @@ runs — the `pondra sql` INSERT itself, for a moment.
 
 Useful `serve` flags (give every node the same ones: any of them may lead):
 
-- `--ack durable|replicated`: when a write is acknowledged.
-  - `durable` (default): once it is in the bucket. That is one object-store write: a millisecond
+- `--ack auto|durable|replicated`: when a write is acknowledged.
+  - `auto` (default): `replicated` once the lake has 3 or more nodes, `durable` until then.
+  - `durable`: once it is in the bucket. That is one object-store write: a millisecond
     on local disk, 0.25–0.7 s on S3/R2.
   - `replicated`: once `--replicas` nodes hold it (default 2: the leader in memory, a follower
     on local disk). That takes **~4 ms on any storage, no S3 Express needed**; the bucket gets
@@ -174,7 +175,7 @@ Useful `serve` flags (give every node the same ones: any of them may lead):
 - `PONDRA_LINK=ms,MB/s`: the network between the nodes, if known (else measured): a query spreads
   only when what it would move costs less than the work it shares out. `PONDRA_PURGE_ROWS`
   (100,000): changed rows waiting before their files are rewritten without them.
-- `--fsync` (with `--ack replicated`): followers flush each copy to disk before acknowledging.
+- `--fsync` (with `--ack replicated`, or `auto` in 3+ nodes): followers flush each copy to disk before acknowledging.
 - `--python /usr/bin/python3`: run Python functions and procedures (`LANGUAGE python`) with this
   Python, which has the `pondra` package and pyarrow, on warm workers beside the node (one per
   core at most, gone after `PONDRA_WORKER_IDLE_SECS`, 60, idle; `PONDRA_WORKER_MB` 2048 each;
@@ -537,7 +538,8 @@ bucket to its newest lakes.
   looks up a table's rows, so a keyed table, which keeps only its latest row per key, gives the
   latest, not the one of that moment — keep a table's history as rows for that.
 - On object storage a *durable* ack costs one PUT; `--ack replicated` trades a small window
-  (the leader and every holder dying before that PUT) for milliseconds.
+  (the leader and every holder dying before that PUT) for milliseconds. Clusters of 3+ nodes get
+  replicated acks by default (`--ack auto`); a lone node stays durable.
 - A one-off `pondra sql` on far-away object storage spends 1–3 s opening the catalog; join
   (`pondra serve --reader`) for millisecond reads.
 

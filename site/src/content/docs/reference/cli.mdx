@@ -172,9 +172,9 @@ each database's node, on this machine only, doesn't.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--ack durable\|replicated` | `durable` | when a write is acknowledged. `durable`: once it is in the bucket (a millisecond on local disk, hundreds on S3 or R2). `replicated`: once `--replicas` nodes hold it, which takes milliseconds on any storage. Give every node the same setting |
-| `--replicas N` | `2` | with `--ack replicated`: how many nodes hold a write before it is acknowledged (the leader is one). Until enough followers are up, writes are acknowledged once durable |
-| `--fsync` | off | with `--ack replicated`: followers flush each copy to disk before acknowledging it, so an acknowledged write survives a power loss of a follower too. It costs a disk flush per change |
+| `--ack auto\|durable\|replicated` | `auto` | when a write is acknowledged. `auto`: `replicated` once the lake has 3 or more nodes, `durable` until then. `durable`: once it is in the bucket (a millisecond on local disk, hundreds on S3 or R2). `replicated`: once `--replicas` nodes hold it, which takes milliseconds on any storage. Give every node the same setting |
+| `--replicas N` | `2` | with `--ack replicated` (or `auto` in a lake of 3 or more nodes): how many nodes hold a write before it is acknowledged (the leader is one). Until enough followers are up, writes are acknowledged once durable |
+| `--fsync` | off | with `--ack replicated` (or `auto` in a lake of 3 or more nodes): followers flush each copy to disk before acknowledging it, so an acknowledged write survives a power loss of a follower too. It costs a disk flush per change |
 | `--flush-ms N` | `0` | the least number of milliseconds between a node's flushes. `0` flushes as soon as the last flush is committed, and what queued up meanwhile goes together: the lowest latency |
 | `--backlog N` | `10000000` | rows allowed to wait in the log for tiering before commits pause. Lower it for less memory, raise it to absorb longer bursts |
 

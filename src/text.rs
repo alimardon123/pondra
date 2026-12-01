@@ -315,6 +315,13 @@ pub fn hex(bytes: &[u8]) -> String {
 pub const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", "json_build_object", "jsonb_build_object", "json_build_array",
     "jsonb_build_array", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
+/// A `MEASURE(`, `AGG(` or `AGGREGATE(` call in a text, looked for before any view is read (`measures::wanted`) and in a
+/// question's query (`questions`): the semantic layer's words, read here so the engine needs nothing of the extension.
+pub fn calls_measure(sql: &str) -> bool {
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:measure|agg|aggregate)\s*\(").expect("a regex"));
+    CALL.is_match(sql)
+}
+
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
 pub fn makes_json(sql: &str) -> bool {
     static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
