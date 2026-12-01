@@ -2728,7 +2728,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -25837,6 +25837,58 @@ def measures():
         and told["tag_t"].get("tags") == {"certified": None} and told["tag_v"].get("tags") == {"deprecated": None} \
         and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
         and (told_s or {}).get("tags") == {"certified": None}
+
+    # 15i. verified questions (S1-6): ADD QUESTION on a view and a schema at both doors, IF NOT EXISTS keeping the one there;
+    # pondra.parts lists each (its words as its comment, its query as its definition) and find finds it by its words; SHOW
+    # CREATE writes them back and CREATE OR REPLACE VIEW keeps them; refused by name: a name taken, a query naming no
+    # measure or what isn't there, a table, a materialized view, public, a schema or a question not there; DROP QUESTION
+    by_area = "SELECT area, MEASURE(revenue) AS revenue FROM meant GROUP BY area ORDER BY revenue DESC"
+    q(f"ALTER VIEW meant ADD QUESTION by_area 'Which areas sell most?' AS {by_area}")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER SCHEMA meant_s ADD QUESTION IF NOT EXISTS revenue_total 'What is revenue in all?' AS SELECT MEASURE(revenue) AS revenue FROM meant")
+        c.execute("ALTER SCHEMA meant_s ADD QUESTION IF NOT EXISTS revenue_total 'Again?' AS SELECT MEASURE(revenue) FROM meant")
+    q_parts = q("SELECT object, name, comment, definition FROM pondra.parts WHERE kind = 'question' ORDER BY object, name")
+    found_q = q("SELECT kind, object, name, matched FROM pondra.find('areas sell') WHERE kind = 'question'")
+    q_defs = [show("VIEW", "meant"), show("SCHEMA", "meant_s")]
+    q("CREATE OR REPLACE VIEW meant AS SELECT c.region AS area, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q_kept = show("VIEW", "meant")
+    question_refusals = [
+        ("ALTER VIEW meant ADD QUESTION by_area 'Again?' AS SELECT MEASURE(revenue) FROM meant", "question by_area is already on meant"),
+        ("ALTER VIEW meant ADD QUESTION q2 'Total?' AS SELECT sum(amount) FROM orders", "names its numbers with MEASURE"),
+        ("ALTER VIEW meant ADD QUESTION q3 'Profit?' AS SELECT MEASURE(profit) FROM meant", "question q3: "),
+        ("ALTER VIEW meant ADD QUESTION q4 'Where?' AS SELECT MEASURE(revenue) FROM nothing_here", "question q4: "),
+        ("ALTER VIEW meant_t ADD QUESTION q5 'What?' AS SELECT MEASURE(revenue) FROM meant", "meant_t is a table"),
+        ("ALTER VIEW meant_mv ADD QUESTION q6 'What?' AS SELECT MEASURE(revenue) FROM meant", "meant_mv is a materialized view"),
+        ("ALTER SCHEMA public ADD QUESTION q7 'What?' AS SELECT MEASURE(revenue) FROM meant", "public is the database's own schema"),
+        ("ALTER SCHEMA nope_s ADD QUESTION q8 'What?' AS SELECT MEASURE(revenue) FROM meant", "nope_s"),
+        ("ALTER VIEW meant DROP QUESTION q9", "no question q9 on meant (its questions: by_area)"),
+        ("ALTER VIEW meant ADD QUESTION q10 AS SELECT MEASURE(revenue) FROM meant", "the question in words comes next"),
+    ]
+    question_refused = [http(s) for s, _ in question_refusals]
+    q_after_refusals = q("SELECT count(*) AS n FROM pondra.parts WHERE kind = 'question'")
+    mcp_questions = lambda arguments: call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "questions", "arguments": arguments}}).encode(),
+                                           headers={"content-type": "application/json"})["result"]
+    one_reply, all_reply = mcp_questions({"object": "meant"}), mcp_questions({})
+    mcp_one = [] if one_reply["isError"] else mcp_dicts(json.loads(one_reply["content"][0]["text"]))["rows"]
+    mcp_all = [] if all_reply["isError"] else mcp_dicts(json.loads(all_reply["content"][0]["text"]))["rows"]
+    info["questions_mcp"] = [mcp_one, mcp_all]
+    checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
+        [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
+        and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
+    q("ALTER VIEW meant DROP QUESTION by_area")
+    q("ALTER VIEW meant DROP QUESTION IF EXISTS by_area")
+    q_dropped = show("VIEW", "meant")
+    info["questions"] = [q_parts, found_q, q_defs, q_kept, question_refused, q_after_refusals, q_dropped]
+    checks["verified questions: added on a view and a schema at both doors, listed in pondra.parts, found by their words, written back by SHOW CREATE, kept by OR REPLACE, dropped"] = \
+        q_parts == [{"object": "meant", "name": "by_area", "comment": "Which areas sell most?", "definition": by_area},
+                    {"object": "meant_s", "name": "revenue_total", "comment": "What is revenue in all?", "definition": "SELECT MEASURE(revenue) AS revenue FROM meant"}] \
+        and found_q == [{"kind": "question", "object": "meant", "name": "by_area", "matched": "comment"}] \
+        and f"ALTER VIEW meant ADD QUESTION by_area 'Which areas sell most?' AS {by_area}" in q_defs[0] \
+        and "ALTER SCHEMA meant_s ADD QUESTION revenue_total 'What is revenue in all?' AS SELECT MEASURE(revenue) AS revenue FROM meant" in q_defs[1] \
+        and f"ALTER VIEW meant ADD QUESTION by_area 'Which areas sell most?' AS {by_area}" in q_kept and "ADD QUESTION" not in q_dropped
+    checks["verified questions: a name taken, a query naming no measure or what isn't there, a table, a materialized view, public, a schema or question not there refused by name, never a server error, nothing added"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(question_refused, question_refusals)) \
+        and q_after_refusals == [{"n": 2}]
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
