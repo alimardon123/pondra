@@ -45,9 +45,6 @@ static BARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[a-z
 /// A measure's stored alias, as sqlparser writes it.
 static STORED: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(&format!(r#""{}((?:[^"]|"")*)""#, regex::escape(MARK))).expect("a regex"));
-/// A `MEASURE(`, `AGG(` or `AGGREGATE(` call in a text, looked for before any view is read.
-pub(crate) static CALL_TEXT: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:measure|agg|aggregate)\s*\(").expect("a regex"));
 
 // The text: `AS MEASURE name`, read by the fallback dialect as the alias `AS "pondra_measure:name"` (step 8, PR 3d), and
 // back again for display.
@@ -529,7 +526,7 @@ impl<'a> Uses<'a> {
         let arg = single_arg(f);
         if measure_call(f, self.routine) {
             let Some(arg) = arg else { bail!("{name}() takes one measure of {}", self.alias) };
-            return self.measure_ref(arg).map(Some).ok_or_else(|| anyhow!("no measure {arg} in {} (its measures: {})", self.alias, self.names()));
+            return self.measure_ref(arg).map(Some).ok_or_else(|| crate::codes::coded("42703", format!("no measure {arg} in {} (its measures: {})", self.alias, self.names())));
         }
         let plain = listed_in(PLAIN_USES, &name) && f.filter.is_none() && f.over.is_none();
         Ok(arg.filter(|_| plain).and_then(|a| self.measure_ref(a)))
@@ -1001,7 +998,7 @@ pub fn rewrite_with(stmts: &mut [Statement], view: &dyn Fn(&ObjectName) -> Optio
 /// Whether `sql` may need the measure rewrite: it names a measure (`MARK`, a `MEASURE(…)` call), or names one of
 /// `views` (every name a view with measures can be read by).
 pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> bool {
-    sql.contains(MARK) || CALL_TEXT.is_match(sql) || views.keys().any(|n| text::mentions(sql, n))
+    sql.contains(MARK) || text::calls_measure(sql) || views.keys().any(|n| text::mentions(sql, n))
 }
 
 /// The names a view may be found under for a name a statement gives: with `public.` and this lake's own name optional.

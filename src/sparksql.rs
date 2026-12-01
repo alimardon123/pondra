@@ -21,6 +21,7 @@ mod functions;
 mod generate;
 mod aes;
 mod hash;
+mod raise;
 mod round;
 pub use functions::{spark_functions, SPARK};
 

@@ -274,6 +274,35 @@ def pandas_udf(f=None, returnType=None, functionType=None):
     return UserDefinedFunction(f, returnType, pandas=True)
 
 
+def raise_error(errMsg):
+    """PySpark's `raise_error`: the query fails with `errMsg` (a text, or a column's)."""
+    m = errMsg if isinstance(errMsg, Column) else _lit(errMsg)
+    return Column(f"spark_raise_error(CAST({m.sql} AS VARCHAR))", f"raise_error({m._name})")
+
+
+def assert_true(col, errMsg=None):
+    """PySpark's `assert_true`: NULL where `col` is true, and the query fails where it is false or NULL, with `errMsg`
+    (a text or a column), else Spark's `'<condition>' is not true!`."""
+    c = _col(col)
+    m = _lit(f"'{c._name}' is not true!") if errMsg is None else errMsg if isinstance(errMsg, Column) else _lit(errMsg)
+    return Column(f"spark_assert_true({c.sql}, CAST({m.sql} AS VARCHAR))", f"assert_true({c._name}, {m._name})")
+
+
+def call_udf(udfName, *cols):
+    """PySpark's `call_udf`: the function `spark.udf.register` made as `udfName` (the lake's function of that name), on
+    `cols`, named `udfName(col)`."""
+    return __getattr__(udfName)(*cols)
+
+
+def call_function(funcName, *cols):
+    """PySpark's `call_function`: the function named `funcName` on `cols`, one of PySpark's (as `F.<name>` is: `avg(id)`)
+    or one `spark.udf.register` made."""
+    own = globals().get(funcName)
+    if callable(own) and not funcName.startswith("_") and getattr(own, "__module__", None) == __name__:
+        return own(*cols)
+    return __getattr__(funcName)(*cols)
+
+
 def when(condition, value):
     return Column._case([(condition, value)])
 

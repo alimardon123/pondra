@@ -181,7 +181,7 @@ fn worth(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
 /// (`random()`, `uuidv7()`, `clock_timestamp()`, an extension's or a user's), an aggregate one, or an async one (a
 /// sequence's `nextval`, a file's read, Python, AI), which DataFusion runs in its own node and its expression tree
 /// doesn't show? Postgres runs a view named twice twice, so two uses draw two values; held once, they'd draw one.
-fn answers_otherwise(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+pub(crate) fn answers_otherwise(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     use datafusion::logical_expr::Volatility;
     p.exists(|n| {
         if n.is::<AsyncFuncExec>() {
