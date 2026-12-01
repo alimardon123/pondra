@@ -51,6 +51,9 @@ pub struct Schema {
     /// What the schema means (`ALTER SCHEMA s SET (instructions = …)`, `about.rs`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub about: crate::store::About,
+    /// Its questions (`ALTER SCHEMA s ADD QUESTION …`, `questions.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -71,6 +74,9 @@ pub struct StoredView {
     /// What the view itself means (`ALTER VIEW v SET (label = …)`, `about.rs`): kept by CREATE OR REPLACE.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub own: crate::store::About,
+    /// Its questions (`ALTER VIEW v ADD QUESTION …`, `questions.rs`): kept by CREATE OR REPLACE.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 /// Another lake, attached in SQL (`ATTACH 'dir' AS name`): every node attaches it.
@@ -388,6 +394,7 @@ pub enum Ddl {
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
     About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW | SCHEMA x [ALTER [COLUMN] c] SET (label = …) | RESET (…): what it means (`about.rs`)
+    Question(crate::questions::Change), // ALTER SCHEMA | VIEW x ADD QUESTION … | DROP QUESTION …: its verified questions (`questions.rs`)
     ViewFacts { view: String, #[serde(default)] if_exists: bool, change: crate::constraints::Change }, // ALTER [MATERIALIZED] VIEW [IF EXISTS] v ADD | DROP CONSTRAINT: a view's key facts (ADR-065 §2, `facts.rs`)
     PlaceViewColumn { view: String, column: String, place: Place, #[serde(default)] materialized: bool }, // ALTER [MATERIALIZED] VIEW v ALTER COLUMN c FIRST | AFTER b
     Object(crate::objects::Op),                              // the registry's: COMMENT ON, CREATE OR ALTER TABLE (`objects.rs`)
@@ -551,6 +558,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         }
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
         Ddl::About(c) => crate::about::apply(lake, c).await,
+        Ddl::Question(c) => crate::questions::apply(lake, c).await,
         Ddl::PlaceViewColumn { view, column, place, materialized } => {
             let name = local(lake, &view).ok_or_else(|| anyhow::anyhow!("{view} is an attached lake's: ALTER it from a node of that lake"))?;
             match materialized {
@@ -1339,13 +1347,13 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         None => (None, false),
     };
     let has = |c: &str| df.schema().fields().iter().any(|f| f.name() == c);
-    let (mut about, own) = match before {
-        Some(b) => (b.about.into_iter().filter(|(c, _)| has(c)).collect(), crate::about::kept(b.own, &has)), // (what it and its columns still there mean)
+    let (mut about, own, questions) = match before {
+        Some(b) => (b.about.into_iter().filter(|(c, _)| has(c)).collect(), crate::about::kept(b.own, &has), b.questions), // (what it and its columns still there mean, and its questions)
         None => Default::default(),
     };
     let (mut puts, gone) = crate::about::said_inline(&name, &mut about, inline, &has)?; // (and what its outputs say inline)
-    crate::about::kept_on_entry(lake, !about.is_empty() || !own.is_empty()).await?;
-    puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own })));
+    crate::about::kept_on_entry(lake, !about.is_empty() || !own.is_empty() || !questions.is_empty()).await?;
+    puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own, questions })));
     lake.cat.commit(puts, &gone).await?;
     Ok(match (external, unkept) {
         (true, _) => j!({"table": name, "files": true}),
@@ -1642,6 +1650,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.garbage_deletes.clear();
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
+        m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
         }

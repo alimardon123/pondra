@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -291,20 +291,35 @@ SELECT kind, statements FROM pondra.kinds WHERE kind IN ('table', 'task');
 ## Parts and finding things
 
 `pondra.parts` lists what is inside every object you may see: a table's or view's columns (with their
-comments), a table's key, links and checks, a materialized view's expectations, a routine's parameters
-and an enum type's labels. A user granted some columns of a table sees only those columns, no other
+comments), a table's key, links and checks, a materialized view's expectations, a routine's parameters,
+an enum type's labels, and a view's or a schema's verified questions. A user granted some columns of a table sees only those columns, no other
 part of that table, and not its definition.
 
 | Column | Meaning |
 |---|---|
-| `kind` | `column`, `key`, `link`, `check`, `parameter`, `label` or `expectation` |
+| `kind` | `column`, `measure`, `key`, `link`, `check`, `parameter`, `label`, `expectation` or `question` |
 | `lake`, `schema`, `object` | where the object it is inside is |
 | `object_kind` | that object's kind, as `pondra.objects` names it |
 | `name` | the part's name: a column's SQL name, a constraint's name, a parameter's, a label |
 | `type` | a column's or parameter's type, or null |
-| `comment` | a column's comment, or null |
-| `definition` | a key's, link's, check's or expectation's SQL, or a parameter's `DEFAULT`; else null |
+| `comment` | a column's comment, or a question's words; else null |
+| `definition` | a key's, link's, check's or expectation's SQL, a measure's expression, a question's query, or a parameter's `DEFAULT`; else null |
 | `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
+
+`pondra.tags` lists every tag ([measures](/pondra/guides/measures/#tag-it)) of an object you may see, and of
+a column of one you may read, a row a tag:
+
+| Column | Meaning |
+|---|---|
+| `kind` | the object's kind, as `pondra.objects` names it |
+| `lake`, `schema`, `object` | where the object is |
+| `column_name` | the column or measure the tag is on, or null for the object itself |
+| `tag` | its name |
+| `value` | its value, or null when it has none |
+
+```sql
+SELECT kind, object, column_name, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object, column_name;
+```
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when
 every word is in one of its fields: its name, a column's label and synonyms, its comment, its definition, or for a concept the names

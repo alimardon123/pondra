@@ -25,7 +25,7 @@ json, toml, yaml, …) are never run.
 A `<Ways sql={`…`} />` component is one more `sql` block: its SQL runs as one statement. Its five
 ways (site/src/ways.json) are checked once a run, by ways_check.
 """
-import argparse, json, os, re, shutil, socket, subprocess, sys, tempfile, textwrap, threading, time, urllib.request
+import argparse, difflib, json, os, re, shutil, socket, subprocess, sys, tempfile, textwrap, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -514,6 +514,14 @@ def unnamed(text, statements):
     return [s for s in statements if not any(names_statement(r, s.split()) for r in readings)]
 
 
+def changed_lines(was, now, most=20):
+    """What a page's generated tables would change, as a diff's changed lines (at most `most`), for a report: a table
+    that differs only on one run (a list read as the node starts) shows which rows did."""
+    lines = [l.rstrip("\n") for l in difflib.unified_diff(was.splitlines(True), now.splitlines(True), n=0) if l[:1] in "+-" and l[:3] not in ("+++", "---")]
+    more = f"\n       … and {len(lines) - most} more" if len(lines) > most else ""
+    return "".join(f"\n       {l[:2000]}" for l in lines[:most]) + more
+
+
 def generated_checks(paths):
     """Each page's generated tables as its report: out of date when they aren't what the lists say now."""
     try:
@@ -524,7 +532,8 @@ def generated_checks(paths):
     for path in paths:
         text = open(path, encoding="utf-8").read()
         try:
-            ok, error = generated_page(path, text, rows) == text, "out of date: python3 tools/docs_check.py --write-tables"
+            now = generated_page(path, text, rows)
+            ok, error = now == text, "out of date: python3 tools/docs_check.py --write-tables" + changed_lines(text, now)
         except RuntimeError as e:
             ok, error = False, str(e)
         missing = unnamed(text, [r["statement"] for r in rows.get(path, [])])
