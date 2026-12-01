@@ -142,9 +142,10 @@ def closing():
 
 # The queries, after Flink's suite (github.com/nexmark/nexmark), as each engine takes them:
 # `flink` (a SELECT into a blackhole sink), `pondra` (the views that keep it; `read` the one to read),
+# `feldera` (its views in Feldera's SQL; written by a Haiku worker, each checked against DuckDB at 1M events),
 # `duck` (the same answer from all the rows; `regular`: over the stream without its closing events,
-# as windows and sessions are emitted only once closed), and `fp`, what is compared (both engines
-# run it over their answer).
+# as windows and sessions are emitted only once closed), and `fp`, what is compared (every engine
+# runs it over its answer).
 CHANNEL_ID = "(&|^)channel_id=([^&]*)"
 QUERIES = {
     "q0": dict(  # pass through
@@ -156,11 +157,13 @@ QUERIES = {
     "q1": dict(  # currency conversion
         flink="SELECT auction, bidder, 0.908 * price AS price, date_time, extra FROM bid",
         pondra=["CREATE MATERIALIZED VIEW q1 AS SELECT auction, bidder, 0.908 * price AS price, date_time, extra FROM bid"],
+        feldera=["CREATE MATERIALIZED VIEW q1 AS SELECT auction, bidder, 0.908 * price AS price, date_time, extra FROM bid"],
         duck="SELECT auction, bidder, 0.908 * price AS price, date_time, extra FROM bid",
         fp="count(*) AS n, sum(CAST(price * 1000 AS BIGINT)) AS p"),
     "q2": dict(  # selection
         flink="SELECT auction, price FROM bid WHERE MOD(auction, 123) = 0",
         pondra=["CREATE MATERIALIZED VIEW q2 AS SELECT auction, price FROM bid WHERE auction % 123 = 0"],
+        feldera=["CREATE MATERIALIZED VIEW q2 AS SELECT auction, price FROM bid WHERE MOD(auction, 123) = 0"],
         duck="SELECT auction, price FROM bid WHERE auction % 123 = 0",
         fp="count(*) AS n, sum(auction) AS a, sum(price) AS p"),
     "q3": dict(  # local item suggestion: a join of two streams
@@ -168,6 +171,8 @@ QUERIES = {
               "WHERE A.category = 10 AND (P.state = 'OR' OR P.state = 'ID' OR P.state = 'CA')",
         pondra=["CREATE MATERIALIZED VIEW q3 WITH (join = 'streams') AS SELECT p.name, p.city, p.state, a.id FROM auction a JOIN person p ON a.seller = p.id "
                 "WHERE a.category = 10 AND p.state IN ('OR', 'ID', 'CA')"],
+        feldera=["CREATE MATERIALIZED VIEW q3 AS SELECT p.name, p.city, p.state, a.id FROM auction a JOIN person p ON a.seller = p.id "
+                 "WHERE a.category = 10 AND p.state IN ('OR', 'ID', 'CA')"],
         duck="SELECT p.name, p.city, p.state, a.id FROM auction a JOIN person p ON a.seller = p.id WHERE a.category = 10 AND p.state IN ('OR', 'ID', 'CA')",
         fp="count(*) AS n, sum(id) AS i, sum(length(name)) AS l"),
     "q4": dict(  # average price for a category: an aggregate of an aggregate of a join
@@ -175,6 +180,8 @@ QUERIES = {
               "WHERE A.id = B.auction AND B.date_time BETWEEN A.date_time AND A.expires GROUP BY A.id, A.category) Q GROUP BY Q.category",
         pondra=["CREATE MATERIALIZED VIEW q4 AS SELECT q.category, avg(q.final) AS avg_final FROM (SELECT max(b.price) AS final, a.category "
                 "FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires GROUP BY a.id, a.category) q GROUP BY q.category"],
+        feldera=["CREATE MATERIALIZED VIEW q4 AS SELECT q.category, AVG(CAST(q.final AS DOUBLE)) AS avg_final FROM (SELECT max(b.price) AS final, a.category "
+                 "FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires GROUP BY a.id, a.category) q GROUP BY q.category"],
         duck="SELECT q.category, avg(q.final) AS avg_final FROM (SELECT max(b.price) AS final, a.category "
              "FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires GROUP BY a.id, a.category) q GROUP BY q.category",
         fp="count(*) AS n, sum(category) AS c, round(sum(avg_final), 3) AS f"),
@@ -189,6 +196,12 @@ QUERIES = {
                 "SELECT date_bin(INTERVAL '2 seconds', date_time) AS w, auction, count(*) AS num FROM bid GROUP BY 1, 2",
                 "CREATE MATERIALIZED VIEW q5 AS SELECT c.w, c.auction, c.num FROM q5_counts_final c "
                 "JOIN (SELECT w, max(num) AS maxn FROM q5_counts_final GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn"],
+        feldera=["CREATE MATERIALIZED VIEW q5 AS SELECT AuctionBids.auction, AuctionBids.num FROM (SELECT B1.auction, count(*) AS num, window_start AS starttime, window_end AS endtime "
+                 "FROM TABLE(HOP(TABLE bid, DESCRIPTOR(date_time), INTERVAL 2 SECOND, INTERVAL 10 SECOND)) AS B1 GROUP BY B1.auction, window_start, window_end) AS AuctionBids "
+                 "JOIN (SELECT max(CountBids.num) AS maxn, CountBids.starttime, CountBids.endtime FROM (SELECT count(*) AS num, window_start AS starttime, window_end AS endtime "
+                 "FROM TABLE(HOP(TABLE bid, DESCRIPTOR(date_time), INTERVAL 2 SECOND, INTERVAL 10 SECOND)) AS B2 GROUP BY B2.auction, window_start, window_end) AS CountBids "
+                 "GROUP BY CountBids.starttime, CountBids.endtime) AS MaxBids "
+                 "ON AuctionBids.starttime = MaxBids.starttime AND AuctionBids.endtime = MaxBids.endtime AND AuctionBids.num >= MaxBids.maxn"],
         regular=True,
         duck="WITH c AS (SELECT p - INTERVAL (k * 2) SECOND AS w, auction, count(*) AS num "
              "FROM (SELECT time_bucket(INTERVAL 2 SECOND, date_time, TIMESTAMP '1970-01-01') AS p, auction FROM bid), range(5) r(k) GROUP BY 1, 2) "
@@ -201,6 +214,9 @@ QUERIES = {
         pondra=["CREATE MATERIALIZED VIEW q7_top AS SELECT date_bin(INTERVAL '10 seconds', date_time) AS w, max(price) AS maxprice FROM bid GROUP BY 1 EMIT FINAL",
                 "CREATE MATERIALIZED VIEW q7 WITH (join = 'streams') AS SELECT b.auction, b.price, b.bidder, b.date_time, b.extra FROM bid b JOIN q7_top m "
                 "ON b.price = m.maxprice AND b.date_time BETWEEN m.w AND m.w + INTERVAL '10 seconds'"],
+        feldera=["CREATE VIEW q7_top AS SELECT window_start AS w, max(price) AS maxprice FROM TABLE(TUMBLE(TABLE bid, DESCRIPTOR(date_time), INTERVAL 10 SECOND)) GROUP BY window_start",
+                 "CREATE MATERIALIZED VIEW q7 AS SELECT b.auction, b.price, b.bidder, b.date_time, b.extra FROM bid b JOIN q7_top m "
+                 "ON b.price = m.maxprice AND b.date_time BETWEEN m.w AND m.w + INTERVAL 10 SECOND"],
         duck="SELECT b.auction, b.price, b.bidder, b.date_time, b.extra FROM bid b JOIN (SELECT time_bucket(INTERVAL 10 SECOND, date_time, TIMESTAMP '1970-01-01') AS w, "
              "max(price) AS maxprice FROM bid GROUP BY 1) m ON b.price = m.maxprice AND b.date_time BETWEEN m.w AND m.w + INTERVAL 10 SECOND",
         regular=True,
@@ -213,6 +229,9 @@ QUERIES = {
         pondra=["CREATE MATERIALIZED VIEW q8 AS SELECT p.id, p.name, p.w AS starttime FROM "
                 "(SELECT id, name, date_bin(INTERVAL '10 seconds', date_time) AS w FROM person GROUP BY 1, 2, 3) p JOIN "
                 "(SELECT seller, date_bin(INTERVAL '10 seconds', date_time) AS w FROM auction GROUP BY 1, 2) a ON p.id = a.seller AND p.w = a.w"],
+        feldera=["CREATE VIEW q8_people AS SELECT id, name, window_start AS starttime FROM TABLE(TUMBLE(TABLE person, DESCRIPTOR(date_time), INTERVAL 10 SECOND)) GROUP BY id, name, window_start",
+                 "CREATE VIEW q8_sellers AS SELECT seller, window_start AS starttime FROM TABLE(TUMBLE(TABLE auction, DESCRIPTOR(date_time), INTERVAL 10 SECOND)) GROUP BY seller, window_start",
+                 "CREATE MATERIALIZED VIEW q8 AS SELECT p.id, p.name, p.starttime FROM q8_people p JOIN q8_sellers a ON p.id = a.seller AND p.starttime = a.starttime"],
         duck="SELECT p.id, p.name, p.w AS starttime FROM (SELECT id, name, time_bucket(INTERVAL 10 SECOND, date_time, TIMESTAMP '1970-01-01') AS w FROM person GROUP BY 1, 2, 3) p "
              "JOIN (SELECT seller, time_bucket(INTERVAL 10 SECOND, date_time, TIMESTAMP '1970-01-01') AS w FROM auction GROUP BY 1, 2) a ON p.id = a.seller AND p.w = a.w",
         fp="count(*) AS n, sum(id) AS i, sum(length(name)) AS l"),
@@ -225,6 +244,10 @@ QUERIES = {
                 "(SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, "
                 "row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum "
                 "FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1"],
+        feldera=["CREATE MATERIALIZED VIEW q9 AS SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM "
+                 "(SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, "
+                 "ROW_NUMBER() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum "
+                 "FROM auction a, bid b WHERE a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1"],
         duck="SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM "
              "(SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, "
              "row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum "
@@ -234,6 +257,8 @@ QUERIES = {
         flink="SELECT B.bidder, count(*) AS bid_count, SESSION_START(B.date_time, INTERVAL '10' SECOND) AS starttime, "
               "SESSION_END(B.date_time, INTERVAL '10' SECOND) AS endtime FROM bid B GROUP BY B.bidder, SESSION(B.date_time, INTERVAL '10' SECOND)",
         pondra=["CREATE MATERIALIZED VIEW q11 AS SELECT bidder, count(*) AS bid_count FROM bid GROUP BY bidder, SESSION(date_time, INTERVAL '10 seconds') EMIT FINAL"],
+        feldera=["CREATE VIEW q11_gaps AS SELECT bidder, date_time, CASE WHEN LAG(date_time) OVER (PARTITION BY bidder ORDER BY date_time) + INTERVAL 10 SECOND >= date_time THEN 0 ELSE 1 END AS fresh FROM bid",
+                 "CREATE MATERIALIZED VIEW q11 AS SELECT bidder, count(*) AS bid_count FROM (SELECT bidder, SUM(fresh) OVER (PARTITION BY bidder ORDER BY date_time) AS s FROM q11_gaps) GROUP BY bidder, s"],
         regular=True,
         duck="SELECT bidder, s, count(*) AS bid_count FROM (SELECT bidder, sum(new) OVER (PARTITION BY bidder ORDER BY date_time) AS s FROM "
              "(SELECT bidder, date_time, CASE WHEN date_time - lag(date_time) OVER (PARTITION BY bidder ORDER BY date_time) <= INTERVAL 10 SECOND THEN 0 ELSE 1 END AS new FROM bid)) "
@@ -244,6 +269,7 @@ QUERIES = {
         # source, and Flink 2.3's filesystem source isn't one.)
         flink="SELECT B.auction, B.bidder, B.price, B.date_time, S.label FROM bid B JOIN side_input S ON MOD(B.auction, 10000) = S.id",
         pondra=["CREATE MATERIALIZED VIEW q13 AS SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON b.auction % 10000 = s.id"],
+        feldera=["CREATE MATERIALIZED VIEW q13 AS SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON MOD(b.auction, 10000) = s.id"],
         duck="SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON b.auction % 10000 = s.id",
         fp="count(*) AS n, sum(auction) AS a, sum(length(label)) AS l"),
     "q14": dict(  # calculation: a filter, a CASE and a count of characters
@@ -253,6 +279,9 @@ QUERIES = {
         pondra=["CREATE MATERIALIZED VIEW q14 AS SELECT auction, bidder, 0.908 * price AS price, CASE WHEN extract(hour FROM date_time) >= 8 AND extract(hour FROM date_time) <= 18 "
                 "THEN 'dayTime' WHEN extract(hour FROM date_time) <= 6 OR extract(hour FROM date_time) >= 20 THEN 'nightTime' ELSE 'otherTime' END AS bid_time_type, "
                 "date_time, extra, char_length(extra) - char_length(replace(extra, 'c', '')) AS c_counts FROM bid WHERE 0.908 * price > 1000000 AND 0.908 * price < 50000000"],
+        feldera=["CREATE MATERIALIZED VIEW q14 AS SELECT auction, bidder, 0.908 * price AS price, CASE WHEN EXTRACT(HOUR FROM date_time) >= 8 AND EXTRACT(HOUR FROM date_time) <= 18 THEN 'dayTime' "
+                 "WHEN EXTRACT(HOUR FROM date_time) <= 6 OR EXTRACT(HOUR FROM date_time) >= 20 THEN 'nightTime' ELSE 'otherTime' END AS bid_time_type, date_time, extra, "
+                 "CHAR_LENGTH(extra) - CHAR_LENGTH(REPLACE(extra, 'c', '')) AS c_counts FROM bid WHERE 0.908 * price > 1000000 AND 0.908 * price < 50000000"],
         duck="SELECT auction, bidder, 0.908 * price AS price, CASE WHEN hour(date_time) >= 8 AND hour(date_time) <= 18 THEN 'dayTime' "
              "WHEN hour(date_time) <= 6 OR hour(date_time) >= 20 THEN 'nightTime' ELSE 'otherTime' END AS bid_time_type, date_time, extra, "
              "length(extra) - length(replace(extra, 'c', '')) AS c_counts FROM bid WHERE 0.908 * price > 1000000 AND 0.908 * price < 50000000",
@@ -280,11 +309,13 @@ QUERIES.update({
     "q15": dict(  # bidding statistics a day: distinct counts, filtered
         flink=f"SELECT {stats(FLINK_DAY)} FROM bid GROUP BY {FLINK_DAY}",
         pondra=[f"CREATE MATERIALIZED VIEW q15 AS SELECT {stats(DAY)} FROM bid GROUP BY 1"],
+        feldera=[f"CREATE MATERIALIZED VIEW q15 AS SELECT {stats(DAY)} FROM bid GROUP BY {DAY}"],
         duck=f"SELECT {stats(DAY)} FROM bid GROUP BY 1",
         fp=STATS_FP),
     "q16": dict(  # channel statistics a day
         flink=f"SELECT channel, {stats(FLINK_DAY, MINUTE['flink'])} FROM bid GROUP BY channel, {FLINK_DAY}",
         pondra=[f"CREATE MATERIALIZED VIEW q16 AS SELECT channel, {stats(DAY, MINUTE['pondra'])} FROM bid GROUP BY 1, 2"],
+        feldera=[f"CREATE MATERIALIZED VIEW q16 AS SELECT channel, {stats(DAY, ', max(SUBSTRING(CAST(date_time AS VARCHAR) FROM 12 FOR 5)) AS bid_minute')} FROM bid GROUP BY channel, {DAY}"],
         duck=f"SELECT channel, {stats(DAY, MINUTE['duck'])} FROM bid GROUP BY 1, 2",
         fp=STATS_FP + ", sum(length(channel)) AS ch"),
     "q17": dict(  # auction statistics a day
@@ -294,6 +325,8 @@ QUERIES.update({
         pondra=["CREATE MATERIALIZED VIEW q17 AS SELECT auction, CAST(date_time AS DATE) AS bid_day, count(*) AS total_bids, "
                 + ", ".join(f"count(*) FILTER (WHERE {w}) AS {r}_bids" for r, w in RANKS)
                 + ", min(price) AS min_price, max(price) AS max_price, avg(price) AS avg_price, sum(price) AS sum_price FROM bid GROUP BY 1, 2"],
+        feldera=["CREATE MATERIALIZED VIEW q17 AS SELECT auction, CAST(date_time AS DATE) AS bid_day, count(*) AS total_bids, " + ", ".join(f"count(*) FILTER (WHERE {w}) AS {r}_bids" for r, w in RANKS)
+                 + ", min(price) AS min_price, max(price) AS max_price, AVG(CAST(price AS DOUBLE)) AS avg_price, sum(price) AS sum_price FROM bid GROUP BY auction, CAST(date_time AS DATE)"],
         duck="SELECT auction, CAST(date_time AS DATE) AS bid_day, count(*) AS total_bids, " + ", ".join(f"count(*) FILTER (WHERE {w}) AS {r}_bids" for r, w in RANKS)
              + ", min(price) AS min_price, max(price) AS max_price, avg(price) AS avg_price, sum(price) AS sum_price FROM bid GROUP BY 1, 2",
         fp="count(*) AS n, sum(total_bids) AS t, sum(rank1_bids) AS r1, sum(rank2_bids) AS r2, sum(rank3_bids) AS r3, sum(min_price) AS lo, "
@@ -303,6 +336,9 @@ QUERIES.update({
               "FROM bid) WHERE rank_number <= 1",
         pondra=["CREATE MATERIALIZED VIEW q18 AS SELECT auction, bidder, price, channel, url, date_time, extra FROM "
                 "(SELECT *, row_number() OVER (PARTITION BY bidder, auction ORDER BY date_time DESC) AS rank_number FROM bid) WHERE rank_number <= 1"],
+        feldera=["CREATE MATERIALIZED VIEW q18 AS SELECT auction, bidder, price, channel, url, date_time, extra FROM "
+                 "(SELECT auction, bidder, price, channel, url, date_time, extra, ROW_NUMBER() OVER (PARTITION BY bidder, auction ORDER BY date_time DESC) AS rank_number FROM bid) "
+                 "WHERE rank_number <= 1"],
         duck="SELECT auction, bidder, price, channel, url, date_time, extra FROM "
              "(SELECT *, row_number() OVER (PARTITION BY bidder, auction ORDER BY date_time DESC) AS rank_number FROM bid) WHERE rank_number <= 1",
         fp="count(*) AS n, sum(auction) AS a, sum(price) AS p, sum(bidder) AS b"),
@@ -310,6 +346,8 @@ QUERIES.update({
         flink="SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY auction ORDER BY price DESC) AS rank_number FROM bid) WHERE rank_number <= 10",
         pondra=["CREATE MATERIALIZED VIEW q19 AS SELECT * FROM (SELECT auction, bidder, price, channel, url, date_time, extra, "
                 "row_number() OVER (PARTITION BY auction ORDER BY price DESC) AS rank_number FROM bid) WHERE rank_number <= 10"],
+        feldera=["CREATE MATERIALIZED VIEW q19 AS SELECT * FROM (SELECT auction, bidder, price, channel, url, date_time, extra, "
+                 "ROW_NUMBER() OVER (PARTITION BY auction ORDER BY price DESC) AS rank_number FROM bid) WHERE rank_number <= 10"],
         duck="SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY auction ORDER BY price DESC) AS rank_number FROM bid) WHERE rank_number <= 10",
         fp="count(*) AS n, sum(auction) AS a, sum(price) AS p"),
     "q20": dict(  # each bid with its auction, for one category: a join of two streams
@@ -318,6 +356,9 @@ QUERIES.update({
         pondra=["CREATE MATERIALIZED VIEW q20 WITH (join = 'streams') AS SELECT b.auction, b.bidder, b.price, b.channel, b.url, b.date_time, b.extra, a.item_name, "
                 "a.description, a.initial_bid, a.reserve, a.date_time AS a_date_time, a.expires, a.seller, a.category, a.extra AS a_extra "
                 "FROM bid b JOIN auction a ON b.auction = a.id WHERE a.category = 10"],
+        feldera=["CREATE MATERIALIZED VIEW q20 AS SELECT b.auction, b.bidder, b.price, b.channel, b.url, b.date_time, b.extra, a.item_name, "
+                 "a.description, a.initial_bid, a.reserve, a.date_time AS a_date_time, a.expires, a.seller, a.category, a.extra AS a_extra "
+                 "FROM bid b JOIN auction a ON b.auction = a.id WHERE a.category = 10"],
         duck="SELECT b.auction, b.bidder, b.price, b.channel, b.url, b.date_time, b.extra, a.item_name, a.description, a.initial_bid, a.reserve, "
              "a.date_time AS a_date_time, a.expires, a.seller, a.category, a.extra AS a_extra FROM bid b JOIN auction a ON b.auction = a.id WHERE a.category = 10",
         fp="count(*) AS n, sum(auction) AS a, sum(price) AS p, sum(initial_bid) AS i"),
@@ -330,6 +371,12 @@ QUERIES.update({
                 "WHEN lower(channel) = 'facebook' THEN '2' WHEN lower(channel) = 'baidu' THEN '3' "
                 f"ELSE regexp_match(url, '{CHANNEL_ID}')[2] END AS channel_id FROM bid "
                 f"WHERE regexp_match(url, '{CHANNEL_ID}')[2] IS NOT NULL OR lower(channel) IN ('apple', 'google', 'facebook', 'baidu')"],
+        # (Feldera: no regexp_extract; a LIKE guard and REGEXP_REPLACE give the same id here, where `channel_id=` always follows `&`)
+        feldera=["CREATE VIEW q21_candidates AS SELECT auction, bidder, price, channel, url, lower(channel) AS lower_channel FROM bid",
+                 "CREATE MATERIALIZED VIEW q21 AS SELECT auction, bidder, price, channel, CASE WHEN lower_channel = 'apple' THEN '0' WHEN lower_channel = 'google' THEN '1' "
+                 "WHEN lower_channel = 'facebook' THEN '2' WHEN lower_channel = 'baidu' THEN '3' "
+                 "ELSE CASE WHEN url LIKE '%channel_id=%' THEN REGEXP_REPLACE(url, '.*(&|^)channel_id=([^&]*).*', '$2') END END AS channel_id "
+                 "FROM q21_candidates WHERE lower_channel IN ('apple', 'google', 'facebook', 'baidu') OR url LIKE '%channel_id=%'"],
         duck="SELECT auction, bidder, price, channel, CASE WHEN lower(channel) = 'apple' THEN '0' WHEN lower(channel) = 'google' THEN '1' "
              "WHEN lower(channel) = 'facebook' THEN '2' WHEN lower(channel) = 'baidu' THEN '3' "
              f"ELSE nullif(regexp_extract(url, '{CHANNEL_ID}', 2), '') END AS channel_id FROM bid "
@@ -339,6 +386,8 @@ QUERIES.update({
         flink="SELECT auction, bidder, price, channel, SPLIT_INDEX(url, '/', 3) AS dir1, SPLIT_INDEX(url, '/', 4) AS dir2, SPLIT_INDEX(url, '/', 5) AS dir3 FROM bid",
         pondra=["CREATE MATERIALIZED VIEW q22 AS SELECT auction, bidder, price, channel, split_part(url, '/', 4) AS dir1, split_part(url, '/', 5) AS dir2, "
                 "split_part(url, '/', 6) AS dir3 FROM bid"],
+        feldera=["CREATE MATERIALIZED VIEW q22 AS SELECT auction, bidder, price, channel, split_part(url, '/', 4) AS dir1, split_part(url, '/', 5) AS dir2, "
+                 "split_part(url, '/', 6) AS dir3 FROM bid"],
         duck="SELECT auction, bidder, price, channel, split_part(url, '/', 4) AS dir1, split_part(url, '/', 5) AS dir2, split_part(url, '/', 6) AS dir3 FROM bid",
         fp="count(*) AS n, sum(auction) AS a, sum(length(dir1) + length(dir2) + length(dir3)) AS d"),
 })
