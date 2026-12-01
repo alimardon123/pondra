@@ -185,6 +185,15 @@ pub struct Col {
 /// entry written in that shape (a new one, a `logical()` copy) leaves it out.
 pub type About = BTreeMap<String, serde_json::Value>;
 
+/// The key of an `About` that holds its tags (`ALTER … SET TAG`, semantic layer S1-5): each tag's name to its value, null
+/// for none. Reserved: no `SET (…)` key takes it. `tags` is its one reader and `about::changed` its one writer.
+pub const TAGS: &str = "tags";
+
+/// An `About`'s tags (`TAGS`): each name, and its value if it has one, in name order.
+pub fn tags(about: &About) -> impl Iterator<Item = (&str, Option<&str>)> {
+    about.get(TAGS).and_then(|t| t.as_object()).into_iter().flatten().map(|(name, value)| (name.as_str(), value.as_str()))
+}
+
 /// A table's columns as its entry stores them from lake format 6: every column, dropped ones too, in field-id order, and
 /// SQL's order of them by id when it isn't the stored one (before format 6, `shown`). Written as `[columns]`, or
 /// `[columns, order]` when a column was moved; a column's id only where it isn't its place + 1.
@@ -1240,6 +1249,12 @@ impl TableMeta {
 
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
+
+    /// The live columns that carry `tag` (`tags`), by their names in SQL: what step 6's rules draw a principal's masks
+    /// from (a rule on the columns tagged `pii`), from the entry already loaded.
+    pub fn tagged(&self, tag: &str) -> Vec<String> {
+        self.live().filter(|(s, _, _)| self.col(s).and_then(|c| c.about.as_deref()).is_some_and(|a| tags(a).any(|(t, _)| t == tag))).map(|(_, n, _)| n.to_string()).collect()
+    }
 
     /// A column's *about* (`About`; `about.rs`), none where it is empty.
     pub fn set_about(&mut self, stored: &str, about: About) {
@@ -4783,7 +4798,8 @@ pub(crate) mod tests {
     }
 
     /// A commit that changes who may do what moves the rights version (`moves_rights`): users, roles, grants and tokens,
-    /// identity providers, the lake's keys and its signed mark, put or deleted. A table's rows or entry don't.
+    /// identity providers, the lake's keys and its signed mark, put or deleted, and a change of tags (`about::TAGGED`). A
+    /// table's rows or entry don't.
     #[test]
     fn rights_move_with_users_providers_and_keys() {
         let d = |puts: &[&str], deletes: &[&str]| Delta { id: 9, puts: puts.iter().map(|k| (k.to_string(), Bytes::new())).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
@@ -4796,6 +4812,7 @@ pub(crate) mod tests {
             (&["t/orders", "d/3", "s/3", "c", "n"], &[], false),
             (&["c"], &["p/sql:1"], false),
             (&["e/stripe", "v/u_view"], &[], false),
+            (&["t/orders", "tg/at"], &[], true),
         ] {
             assert_eq!(moves_rights(crate::registry::get().find::<crate::records::Rights>(), &d(puts, deletes)), moves, "{puts:?} {deletes:?}");
         }
@@ -6009,6 +6026,24 @@ pub(crate) mod tests {
         let mut five = t.clone();
         five.record.listed = false;
         assert!(!String::from_utf8(json(&five)).unwrap().contains("synonyms"), "format 5's fields leave it out");
+    }
+
+    /// `tagged` names the live columns that carry a tag (`tags`), by their names in SQL: a renamed one by its new name, a
+    /// dropped one never.
+    #[test]
+    fn tagged_names_the_columns_that_carry_a_tag() {
+        let tagged = |t: &[(&str, Option<&str>)]| -> About {
+            [(TAGS.to_string(), serde_json::Value::Object(t.iter().map(|(n, v)| (n.to_string(), v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)))).collect()))].into()
+        };
+        let mut t = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into()), ("c".into(), "Utf8".into())]).as_list();
+        t.set_about("a", tagged(&[("pii", None)]));
+        t.set_about("b", tagged(&[("domain", Some("sales")), ("pii", None)]));
+        t.set_about("c", tagged(&[("pii", None)]));
+        t.rename_column("b", "email");
+        t.drop_column("c");
+        assert_eq!((t.tagged("pii"), t.tagged("domain")), (vec!["a".to_string(), "email".into()], vec!["email".to_string()]));
+        assert!(t.tagged("certified").is_empty());
+        assert_eq!(tags(t.col("b").unwrap().about.as_deref().unwrap()).collect::<Vec<_>>(), [("domain", Some("sales")), ("pii", None)]);
     }
 
     /// A list's `order` names columns by id, and an id is its place + 1 only as lists are written so far (the format writes
