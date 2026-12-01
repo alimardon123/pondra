@@ -36,6 +36,15 @@ def _type(t):
     return TYPES.get(t.lower(), t.upper())
 
 
+_HEADER_TYPES = {"integer": "INT", "long": "BIGINT", "short": "SMALLINT", "byte": "TINYINT", "bool": "BOOLEAN", "decimal": "DECIMAL(10,0)"}
+
+
+def _header_type(t):
+    """A PySpark type as Spark writes it in a header (`CAST(x AS STRING)`): its SQL name, a decimal's with no space."""
+    t = (t.simpleString() if hasattr(t, "simpleString") else str(t)).lower()
+    return _HEADER_TYPES.get(t, t.upper().replace(" ", ""))
+
+
 _LIST_ITEMS = {"int": "Int32", "integer": "Int32", "bigint": "Int64", "long": "Int64", "double": "Float64", "string": "Utf8",
                "boolean": "Boolean", "bool": "Boolean"}  # (an element type's Arrow name, for a list's cast)
 
@@ -179,7 +188,9 @@ class Column:
     name_ = alias
 
     def cast(self, t):
-        return Column(_cast_sql(self.sql, _type(t)), self._name)
+        # (Spark names a cast of a column or an alias after it, and any other's `CAST(x AS STRING)`)
+        # (in a struct it is `colN` either way: a cast isn't a named value there)
+        return Column(_cast_sql(self.sql, _type(t)), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
 
     astype = cast
 
@@ -255,6 +266,7 @@ class Column:
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
 # that name means, whatever its case (PySpark's names don't mind case; the node's do, for a name it finds unquoted).
 _MO, _MC = "\x1e", "\x1f"
+_EVERY = f"{_MO}*{_MC}"  # (every column of the frame, as `hash("*")` names them: `_bind_text`)
 _MARKED = re.compile(r'''("(?:[^"]|"")*")|('(?:[^']|'')*')|\x1e([A-Za-z_][A-Za-z0-9_]*)\x1f''')
 
 
@@ -286,6 +298,8 @@ def _bind_text(text, names, label=False):
     the column's name as it is; SQL takes the column as SQL names it. A string literal's text is data: its marks just go."""
     if not _marked(text):
         return text
+    if _EVERY in text:  # (every column: `hash("*")`; with no frame, `*` as it was)
+        text = text.replace(_EVERY, ", ".join(names if label else map(_ident, names)) if names else "*")
 
     def resolve(m):
         if m.group(1) is not None:  # (a quoted name is as it is)
@@ -1848,17 +1862,17 @@ class _Writer:
         f = self.df._f
         if not overwrite:
             return f.write_table(name, "append")
-        # (the table kept, its rows replaced in one commit, as PySpark's overwrite is: an insert that fails leaves the rows as
-        # they were, and no reader sees the table empty)
-        t, con = _table_name(name), self.df.spark.con
-        try:
-            return con._run(f"BEGIN; DELETE FROM {t}; INSERT INTO {t} {f.sql}; COMMIT", f._params, f._sent)
-        except Exception:
-            try:
-                con._run("ROLLBACK")  # (a session's transaction ends with the failure, not left open and aborted)
-            except Exception:
-                pass
-            raise
+        # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
+        # every row of the frame and deletes every row it had. One statement reads the frame as of its start, so a frame
+        # that reads the table itself (`spark.table("t").filter(…)`) gives the rows it had (BEGIN; DELETE; INSERT read the
+        # emptied table and committed none: 12-01 audit H1), and it is one commit of its own, or a part of the caller's
+        # transaction (`with con.transaction():`), whose COMMIT stays the caller's. One that fails leaves the rows.
+        # (its columns by place, as insertInto takes them, each named: a MERGE's `*` from its own target names the target's
+        # row ids too)
+        t, cols = _table_name(name), ['"' + c.replace('"', '""') + '"' for c in f.columns]
+        return self.df.spark.con._run(
+            f"MERGE INTO {t} USING (SELECT {', '.join(cols)} FROM ({f.sql}) AS _f) AS _s ON false "
+            f"WHEN NOT MATCHED THEN INSERT VALUES ({', '.join('_s.' + c for c in cols)}) WHEN NOT MATCHED BY SOURCE THEN DELETE", f._params, f._sent)
 
     def save(self, path=None, format=None, mode=None, partitionBy=None, **options):
         if format:

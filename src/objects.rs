@@ -230,6 +230,8 @@ pub struct Object {
     pub name: String,
     pub comment: Option<String>,
     pub definition: Option<String>,
+    /// What it means (`about.rs`): a table's, a view's or a schema's label, synonyms, instructions and hierarchy.
+    pub about: Option<About>,
 }
 
 impl Object {
@@ -238,7 +240,7 @@ impl Object {
             Some("relation" | "routine" | "task" | "type") => split(name),
             _ => ("", name),
         };
-        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition }
+        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None }
     }
     /// Its name in its lake's catalog: `schema.name`, or `name` in public.
     pub(crate) fn local(&self) -> String { self.schema.as_deref().map_or_else(|| self.name.clone(), |s| join(s, &self.name)) }
@@ -294,10 +296,18 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
+        let prefix = kind("schema").map_or("ns/", |k| k.prefix);
         for (name, l) in lakes(lake, scope).await {
+            // (what each means, on its entry: `about.rs`)
+            let mut meant: HashMap<String, About> = HashMap::new();
+            for (k, e) in l.cat.scan::<Value>(prefix, &format!("{}0", prefix.trim_end_matches('/'))).await? {
+                if let Some(a) = serde_json::from_value::<About>(e["about"].clone()).ok().filter(|a| !a.is_empty()) {
+                    meant.insert(k[prefix.len()..].to_string(), a);
+                }
+            }
             for s in crate::ddl::schemas(&l).await? {
                 let def = (s != PUBLIC && name == here).then(|| format!("CREATE SCHEMA {}", ident(&s)));
-                all.push(Object::new("schema", &name, &s, def));
+                all.push(Object { about: meant.remove(&s), ..Object::new("schema", &name, &s, def) });
             }
         }
         Ok(all)
@@ -336,7 +346,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             };
             let def = def.filter(|_| !partial);
             let kind = all_kinds().find(|k| k.name == o.kind).map_or("table", |k| k.name);
-            Object::new(kind, &o.lake, &local, def)
+            Object { about: Some(o.own).filter(|a| !a.is_empty()), ..Object::new(kind, &o.lake, &local, def) }
         }).collect())
     })
 }
@@ -927,6 +937,10 @@ async fn there(lake: &Lake, key: &str) -> Result<bool> {
     })
 }
 
+/// Where a comment is kept: `cm/{family}/{name}`, a column's `cm/column/{table}/{column}` (a table's column by its stored
+/// name). `COMMENT ON` writes it, and `SET (comment = …)` (`about.rs`).
+pub(crate) fn comment_key(family: &str, name: &str) -> String { format!("cm/{family}/{name}") }
+
 async fn comment(lake: &Lake, word: &str, name: &str, text: Option<String>, if_exists: bool, scope: &Scope) -> Result<Value> {
     let key = match word {
         "column" => {
@@ -953,9 +967,10 @@ async fn comment(lake: &Lake, word: &str, name: &str, text: Option<String>, if_e
             key
         }
     };
+    let (family, rest) = key.split_once('/').context("a comment's key")?;
     match &text {
-        Some(t) => lake.cat.commit(vec![(format!("cm/{key}"), json(t))], &[]).await?,
-        None => lake.cat.commit(vec![], &[format!("cm/{key}")]).await?,
+        Some(t) => lake.cat.commit(vec![(comment_key(family, rest), json(t))], &[]).await?,
+        None => lake.cat.commit(vec![], &[comment_key(family, rest)]).await?,
     };
     Ok(j!({word: name, "comment": text}))
 }
@@ -1195,9 +1210,7 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
             None => None,
         };
         let own: About = entry.and_then(|e| serde_json::from_value(e["about"].clone()).ok()).unwrap_or_default();
-        if !own.is_empty() {
-            script.push(format!("ALTER SCHEMA {} SET ({})", ident(&o.name), about_sql(&own))); // (what it means: `about.rs`)
-        }
+        script.extend(said_as(&format!("ALTER SCHEMA {}", ident(&o.name)), &own)); // (what it means: `about.rs`)
     }
     if o.family() == "relation" && o.lake == here {
         let meta = lake.cat.meta(&table_key(&o.local())).await?;
@@ -1223,9 +1236,7 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
             (Some(m), _) => m.about.clone(),
             (None, e) => e.as_ref().and_then(|v| serde_json::from_value(v["own"].clone()).ok()).unwrap_or_default(),
         };
-        if !own.is_empty() {
-            script.push(format!("ALTER {word} {named} SET ({})", about_sql(&own)));
-        }
+        script.extend(said_as(&format!("ALTER {word} {named}"), &own));
         let about: Vec<(String, About)> = match &meta {
             Some(m) => {
                 let d = m.described();
@@ -1234,13 +1245,22 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
             None => entry.and_then(|v| serde_json::from_value(v["about"].clone()).ok()).map(|m: BTreeMap<String, About>| m.into_iter().collect()).unwrap_or_default(),
         };
         for (column, about) in about {
-            script.push(format!("ALTER {word} {named} ALTER COLUMN {} SET ({})", ident(&column), about_sql(&about)));
+            script.extend(said_as(&format!("ALTER {word} {named} ALTER COLUMN {}", ident(&column)), &about));
         }
     }
     Ok(Some(format!("SELECT {} AS definition", literal(&format!("{};", script.join(";\n"))))))
 }
 
-/// What a column or an object means as `SET (…)`'s options, written back: `label = 'Net revenue', synonyms = ['sales', 'turnover']`.
+/// What a column or an object means, as the statements that say it after `head` (`ALTER TABLE t ALTER COLUMN c`): `SET
+/// (…)` for its keys and `SET TAG …` for its tags (`store::tags`), each where it has one.
+fn said_as(head: &str, about: &About) -> Vec<String> {
+    let keys = about_sql(about);
+    let tags: Vec<String> = crate::store::tags(about).map(|(t, v)| v.map_or(ident(t), |v| format!("{} = {}", ident(t), literal(v)))).collect();
+    [(!keys.is_empty()).then(|| format!("{head} SET ({keys})")), (!tags.is_empty()).then(|| format!("{head} SET TAG {}", tags.join(", ")))].into_iter().flatten().collect()
+}
+
+/// What a column or an object means as `SET (…)`'s options, written back: `label = 'Net revenue', synonyms = ['sales',
+/// 'turnover']`. Its tags are `SET TAG`'s (`said_as`).
 pub fn about_sql(about: &About) -> String {
     fn value(v: &Value) -> String {
         match v {
@@ -1250,7 +1270,7 @@ pub fn about_sql(about: &About) -> String {
             v => v.to_string(), // (a number or a boolean, bare, so it reads back as itself)
         }
     }
-    about.iter().map(|(k, v)| format!("{k} = {}", value(v))).collect::<Vec<_>>().join(", ")
+    about.iter().filter(|(k, _)| *k != crate::store::TAGS).map(|(k, v)| format!("{k} = {}", value(v))).collect::<Vec<_>>().join(", ")
 }
 
 /// Does `sql` read `pondra.objects` or `pondra.parts`?
@@ -1262,27 +1282,16 @@ pub fn mentioned(sql: &str) -> bool {
 /// `pondra.objects`, as it is now (when `text` reads it). `pondra.parts` is listed only when a query names it: its views
 /// are planned to find their columns. (`pondra.kinds` is a list: `crate::lists`.)
 pub async fn tables(lake: &Lake, text: &str, scope: &Scope) -> Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
-    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    use datafusion::arrow::array::RecordBatch;
     use datafusion::datasource::MemTable;
     if !mentioned(text) {
         return Ok(vec![]);
     }
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     let all = list(lake, scope).await?;
-    let o = |f: &dyn Fn(&Object) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
-    let objects = RecordBatch::try_from_iter(vec![
-        ("kind", o(&|o| Some(o.kind.to_string()))),
-        ("lake", o(&|o| Some(o.lake.clone()))),
-        ("schema", o(&|o| o.schema.clone())),
-        ("name", o(&|o| Some(o.name.clone()))),
-        ("comment", o(&|o| o.comment.clone())),
-        ("definition", o(&|o| o.definition.clone())),
-    ])?;
-    let mut out = vec![("objects", mem(objects)?)];
-    if text.to_lowercase().contains("pondra.parts") {
-        out.push(("parts", mem(crate::find::parts_batch(&crate::find::parts(lake, &all, scope).await?)?)?));
-    }
-    Ok(out)
+    // (each object's row, what it means beside it, `about.rs`; its parts' when a query names them)
+    let parts = text.to_lowercase().contains("pondra.parts");
+    crate::find::batches(lake, &all, parts, scope).await?.into_iter().map(|(name, b)| Ok((name, mem(b)?))).collect()
 }
 
 /// `pondra.kinds`' columns: a list's cell is its words joined with ", ".

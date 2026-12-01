@@ -39,7 +39,7 @@ pub async fn render(app: &App, process: bool) -> anyhow::Result<String> {
     }
     let held: Vec<(String, f64)> = allocator().into_iter().filter(|_| process).map(|(k, b)| (format!("{{kind=\"{k}\"}}"), b as f64)).collect();
     if !held.is_empty() {
-        metric("allocator_bytes", "gauge", "jemalloc's own count: allocated (what the node holds), active (its pages), resident (those, its free pages not yet given back and its metadata), metadata, retained (address space kept, not resident)", &held);
+        metric("allocator_bytes", "gauge", "jemalloc's own count: allocated (what the node holds), active (its pages), resident (those, its free pages not yet given back and its metadata), metadata, retained (address space kept, not resident); and in every build free (its free pages not yet given back to the OS, which the memory watch's purge hands back)", &held);
     }
     if let Some(seq) = &app.seq {
         metric("untiered_rows", "gauge", "rows in the log waiting to become Parquet", &one(app.lake.backlog.load(Relaxed) as f64));
@@ -67,15 +67,43 @@ pub async fn render(app: &App, process: bool) -> anyhow::Result<String> {
     Ok(out)
 }
 
+/// The `table` label value at the start of `labels` (`{table="…",…}`), still escaped as `label` escapes it.
+fn table_label(labels: &str) -> Option<&str> {
+    let rest = labels.strip_prefix("{table=\"")?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(&rest[..i]),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// `GET /metrics/tables`: `render`'s table lines for each table, labelled `table` (as `/metrics` gave them before it
 /// gave the lake's totals), and what publishing each table in an open format keeps. One scrape is five lines a table,
 /// so it is an endpoint of its own, scraped by whoever wants each table's numbers. They come from the same map
-/// (`tier::refresh`), except the published state, which reads each published table's record.
-pub async fn tables(app: &App) -> anyhow::Result<String> {
+/// (`tier::refresh`), except the published state, which reads each published table's record. A reader gets only the
+/// tables it may list (12-01 audit M10).
+pub async fn tables(app: &App, scope: &crate::rights::Scope) -> anyhow::Result<String> {
     let mut out = String::new();
+    // (the tables the reader may list, escaped as their labels are; every table for a reader who sees the whole lake)
+    let listed: Option<std::collections::HashSet<String>> = match scope.whole() {
+        true => None,
+        false => {
+            let here = crate::ddl::lake_name(&app.lake);
+            let all = crate::ddl::listed_for(&app.lake, scope).await?;
+            Some(all.iter().filter(|o| o.lake == here && matches!(o.kind, "table" | "materialized view")).map(|o| label(&o.named(&here))).collect())
+        }
+    };
     let mut metric = |name: &str, help: &str, samples: &[(String, f64)]| {
         let _ = writeln!(out, "# HELP pondra_{name} {help}\n# TYPE pondra_{name} gauge");
-        for (labels, v) in samples {
+        for (labels, v) in samples.iter().filter(|(labels, _)| match &listed {
+            None => true,
+            Some(names) => table_label(labels).is_some_and(|t| names.contains(t)),
+        }) {
             let _ = writeln!(out, "pondra_{name}{labels} {v}");
         }
     };
