@@ -8,6 +8,18 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
+/// A text as an SQL literal, as Postgres's quote_literal writes it: single quotes with `'` doubled. A backslash anywhere
+/// makes it the E'...' form, with each backslash doubled too (Pondra's dialect reads both, and keeps a backslash in a
+/// plain one as it is).
+pub fn literal(s: &str) -> String {
+    let doubled = s.replace('\'', "''");
+    if s.contains('\\') {
+        format!("E'{}'", doubled.replace('\\', "\\\\"))
+    } else {
+        format!("'{doubled}'")
+    }
+}
+
 /// A name as SQL resolves it: its parts, unquoted ones in lower case, joined by dots.
 pub fn object(n: &ast::ObjectName) -> String {
     let part = |p: &ast::ObjectNamePart| p.as_ident().map(ident).unwrap_or_else(|| p.to_string());
@@ -314,6 +326,13 @@ pub fn hex(bytes: &[u8]) -> String {
 /// whole-row argument is written as JSON.
 pub const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", "json_build_object", "jsonb_build_object", "json_build_array",
     "jsonb_build_array", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
+
+/// A `MEASURE(`, `AGG(` or `AGGREGATE(` call in a text, looked for before any view is read (`measures::wanted`) and in a
+/// question's query (`questions`): the semantic layer's words, read here so the engine needs nothing of the extension.
+pub fn calls_measure(sql: &str) -> bool {
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:measure|agg|aggregate)\s*\(").expect("a regex"));
+    CALL.is_match(sql)
+}
 
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
 pub fn makes_json(sql: &str) -> bool {

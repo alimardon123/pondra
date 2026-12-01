@@ -3,7 +3,8 @@
 //! SQL as they come in (`statement::in_language`, `languages::inline`), so what is built on them (a frame's steps, a join, a view)
 //! is Pondra's SQL as everywhere else, and one text answers the same either way. What it turns: `"text"` (a string in
 //! Spark), `a / b` (always fractional, `spark_divide`), `a DIV b`, `<=>`, `!`, `RLIKE`, `LATERAL VIEW [OUTER] explode(…)` and
-//! `posexplode(…)`, those and `stack(n, …)` in a select's list, and the functions both have with Spark's answers (`floor` a BIGINT, `substring`, `round`, …): Spark's
+//! `posexplode(…)`, those and `stack(n, …)` in a select's list, `range(…)` in a FROM (its column `id`, `RANGE` too), and the
+//! functions both have with Spark's answers (`floor` a BIGINT, `substring`, `round`, …): Spark's
 //! own, registered in every session as `spark_floor`, … (`SPARK`), so DataFusion's answers never change outside it
 //! (invariant 190). A cast to an integer cuts its fraction toward zero, as Spark does (`pondra_truncate`: Pondra's own
 //! casts round it), and so does a cast written as its type's name (`int(x)`, `float(x)`: `CASTS`). Backticks are names in
@@ -18,8 +19,11 @@ use std::ops::ControlFlow;
 mod arrays;
 mod dates;
 mod functions;
+mod generate;
 mod aes;
 mod hash;
+mod raise;
+mod sentences;
 mod round;
 pub use functions::{spark_functions, SPARK};
 
@@ -113,6 +117,27 @@ impl VisitorMut for Turn<'_> {
         ControlFlow::Continue(())
     }
 
+    /// Spark's `range(…)`, its name in any case, is its rows as `id`: a BIGINT from `start` (0) up to `end` by `step`, as
+    /// DataFusion's `range` is with its column `value`. A fourth argument, the partitions, says nothing here.
+    fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
+        let TableFactor::Table { name, args: Some(args), alias, .. } = &*t else { return ControlFlow::Continue(()) };
+        if crate::text::object(name) != "range" || args.args.is_empty() || args.args.len() > 4 {
+            return ControlFlow::Continue(());
+        }
+        let given = args.args.iter().take(3).map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+        let named = alias.clone(); // (its own alias, else `range`, as Spark names it)
+        match Parser::new(&GenericDialect {}).try_with_sql(&format!("(SELECT value AS id FROM range({given})) AS range")).and_then(|mut p| p.parse_table_factor()) {
+            Ok(mut rows) => {
+                if let (TableFactor::Derived { alias, .. }, Some(named)) = (&mut rows, named) {
+                    *alias = Some(named);
+                }
+                *t = rows
+            }
+            Err(e) => return ControlFlow::Break(e.into()),
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
         match turn(e, self.names) {
             Ok(Some(to)) => *e = to,
@@ -181,6 +206,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 }
             }
             match (name.as_str(), &args[..]) {
+                ("map", []) => Some(expr("map(make_array(), make_array())")?), // (Spark's map(): no entries, which Pondra's map takes as two empty lists)
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
                 ("explode_outer", [a]) => Some(expr(&format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"))?), // (…and a NULL for those)
                 ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "stack", _) => {
@@ -309,8 +335,10 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
         let name = crate::text::object(&f.name);
         ensure!(["explode", "explode_outer", "posexplode", "posexplode_outer"].contains(&name.as_str()), "LATERAL VIEW {name}: Pondra takes explode and posexplode (and their _outer) of an array");
         let posexplode = name.starts_with("pos");
-        ensure!(v.lateral_col_alias.len() == if posexplode { 2 } else { 1 }, "LATERAL VIEW {} {} AS …: {} (a map's key and value: not yet)",
-            v.lateral_view, v.lateral_view_name, if posexplode { "two columns, its position and value" } else { "one column" });
+        // (a map's entry is two columns, key and value: one more name than an array's element takes)
+        let map = v.lateral_col_alias.len() == if posexplode { 3 } else { 2 };
+        ensure!(map || v.lateral_col_alias.len() == if posexplode { 2 } else { 1 }, "LATERAL VIEW {} {} AS …: {}",
+            v.lateral_view, v.lateral_view_name, if posexplode { "its position and value (two names), or a map's position, key and value (three)" } else { "one name, or a map's key and value (two)" });
         views.insert(v.lateral_view_name.to_string().to_lowercase(), alias.value.clone());
         let mut call = v.lateral_view.clone();
         if v.outer {
@@ -329,6 +357,14 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             ControlFlow::<()>::Continue(())
         });
         let made = match &call {
+            Expr::Function(f) if map => {
+                let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: {name} of a map") };
+                let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: {name} of one map") };
+                let kind = format!("{}{}", name.trim_end_matches("_outer"), if v.outer || name.ends_with("_outer") { "_outer" } else { "" });
+                let columns = if posexplode { &[generate::POS, generate::KEY, generate::VALUE][..] } else { &[generate::KEY, generate::VALUE][..] };
+                let rows = format!("unnest({}({a}, '{kind}'))", generate::NAME); // (one unnest: its fields paired row by row)
+                columns.iter().zip(&v.lateral_col_alias).map(|(c, name)| format!("get_field({rows}, '{c}') AS {name}")).collect::<Vec<_>>().join(", ")
+            }
             Expr::Function(f) if posexplode => {
                 let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: posexplode of an array") };
                 let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: posexplode of one array") };
@@ -353,6 +389,9 @@ mod tests {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
+        assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
+        assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
+        assert_eq!(q("SELECT r.id FROM range(0, 10, 2, 4) AS r JOIN my.range(3) ON true"), "SELECT r.id FROM (SELECT value AS id FROM range(0, 10, 2)) AS r JOIN my.range(3) ON true");
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_divide(a, 2) AS VARCHAR) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
@@ -373,6 +412,11 @@ mod tests {
             "SELECT id, p, x FROM (SELECT t.*, unnest(range(0, cardinality(xs))) AS p, unnest(xs) AS x FROM t) AS t");
         let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(xs) v AS p, x");
         assert!(outer.contains("ELSE range(0, cardinality(xs)) END) AS p, unnest(CASE WHEN xs IS NULL OR cardinality(xs) = 0 THEN make_array(NULL) ELSE xs END) AS x"), "{outer}");
+        // (a map's entry, named key and value by the view's two names, or three with its position: `generate.rs`)
+        assert_eq!(q("SELECT id, k, v FROM t LATERAL VIEW explode(m) e AS k, v"),
+            "SELECT id, k, v FROM (SELECT t.*, get_field(unnest(spark_generate(m, 'explode')), 'key') AS k, get_field(unnest(spark_generate(m, 'explode')), 'value') AS v FROM t) AS t");
+        let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(m) e AS p, k, v");
+        assert!(outer.contains("get_field(unnest(spark_generate(m, 'posexplode_outer')), 'pos') AS p") && outer.contains("'value') AS v"), "{outer}");
         for refused in ["SELECT stack(0, a) FROM t", "SELECT stack(n, a) FROM t", "SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
             assert!(super::statements(refused).is_err(), "{refused}");
         }

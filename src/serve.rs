@@ -39,7 +39,9 @@ impl Charged for Groups {
 }
 
 impl Groups {
-    pub fn new(max: usize) -> Self { Groups { rows: Mutex::new(ByteLru::new(max)), found: Mutex::new(ByteLru::new(max / 4)), indexes: Default::default() } }
+    /// At most `max` bytes in all: a quarter of it in rows found, the rest in blocks (each its own LRU: given `max`, the
+    /// blocks held their whole budget beside the rows' quarter, 1.25 times it, 12-01 audit L15).
+    pub fn new(max: usize) -> Self { Groups { rows: Mutex::new(ByteLru::new(max - max / 4)), found: Mutex::new(ByteLru::new(max / 4)), indexes: Default::default() } }
 }
 
 /// A lake's row groups for lookups, made as it opens (`lake_state::Registered::add_at_open`): its caches give memory back
