@@ -1708,16 +1708,16 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// million at a time instead (each part held whole until it is written), so each file holds one
 /// partition's (invariant 26).
 pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
-    write_until(lake, table, stream, max_rows, keys, partition, &Default::default()).await
+    let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
+    write_until(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default()).await
 }
 
 /// `write_stream`, ended (`Stopped`) at the next batch once `stop` is set: with no put under way, so every file it put is
 /// in its `Putting` and goes with it (a put dropped half way may still land: a store's blocking write runs to its end).
-async fn write_until(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
+async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     if let Some(spec) = partition {
         return write_parts_of(lake, table, stream, max_rows.min(1_000_000), keys, spec, stop).await;
     }
-    let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
     let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
@@ -1738,9 +1738,9 @@ async fn write_until(lake: &Lake, table: &str, mut stream: SendableRecordBatchSt
         // (a stream that failed: the file the last batch went to is dropped, never put)
         let next = next.transpose()?;
         if let Some(mut file) = written {
-            file.send(lake, table, meta.as_ref()).await?;
+            file.send(lake, table, meta).await?;
             match file.rows >= max_rows || file.bytes() >= FILE_BYTES {
-                true => files.add([file.put(lake, table, meta.as_ref()).await?]),
+                true => files.add([file.put(lake, table, meta).await?]),
                 false => open = Some(file),
             }
         }
@@ -1755,14 +1755,14 @@ async fn write_until(lake: &Lake, table: &str, mut stream: SendableRecordBatchSt
             Some(file) => file,
             None => {
                 // (a file's hot columns are the table's held ones when it is opened)
-                let hot = lake.hot().columns(meta.as_ref().map_or(table, |m| m.folder(table)), &b.schema());
-                Encoding::new(meta.as_ref(), &b, keys, hot)?
+                let hot = lake.hot().columns(meta.map_or(table, |m| m.folder(table)), &b.schema());
+                Encoding::new(meta, &b, keys, hot)?
             }
         };
         writing = Some(blocking(move || file.write(&b).map(|_| file)));
     }
     if let Some(file) = open {
-        files.add([file.put(lake, table, meta.as_ref()).await?]);
+        files.add([file.put(lake, table, meta).await?]);
     }
     Ok(files.kept())
 }
@@ -1772,10 +1772,17 @@ async fn write_until(lake: &Lake, table: &str, mut stream: SendableRecordBatchSt
 /// put, whose object could land after its delete), and every file any of them put is deleted (`Putting`); its error is
 /// the write's.
 pub async fn write_streams(lake: &Lake, table: &str, streams: impl IntoIterator<Item = SendableRecordBatchStream>, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+    let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
+    write_streams_as(lake, table, meta.as_ref(), streams, max_rows, keys, partition).await
+}
+
+/// `write_streams` of a table as `meta` has it (a CREATE TABLE … AS's table, written with its files: `write::in_one_commit`),
+/// or None: a table not made yet, whose folder is its name.
+pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>, streams: impl IntoIterator<Item = SendableRecordBatchStream>, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     let (put, stop) = (Putting::new(lake), std::sync::atomic::AtomicBool::new(false));
     let (files, stop) = (&put, &stop);
     let writes = streams.into_iter().map(move |rows| async move {
-        let wrote = write_until(lake, table, rows, max_rows, keys, partition, stop).await;
+        let wrote = write_until(lake, table, meta, rows, max_rows, keys, partition, stop).await;
         match wrote {
             Ok(wrote) => Ok(files.add(wrote)),
             Err(e) => {
