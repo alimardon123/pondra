@@ -124,7 +124,8 @@ pub struct Part {
 
 /// One node's flush: its parts, whose bytes are at `path` (written by the node) or in `data`. Or,
 /// with `reserve` or `block`, no rows: a request for that many commit numbers, whose rows a writer
-/// stamps itself (the number as their `_version`), and for a block of row ids (`sys.rs`).
+/// stamps itself (the number as their `_version`), and for a block of row ids (`sys.rs`). Or none of these: a barrier
+/// (`barrier`), answered once every flush sequenced before it is committed.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Flush {
     pub path: String,
@@ -150,6 +151,14 @@ pub struct Flush {
     /// never checked.
     #[serde(skip)]
     pub checked: bool,
+}
+
+impl Flush {
+    /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
+    /// writes no commit: it is answered once the commit before it is (`commit`).
+    fn barrier(&self) -> bool {
+        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none()
+    }
 }
 
 /// One table's part of a file commit: the table as it is to be, the files it takes out already
@@ -702,6 +711,7 @@ impl Sequencer {
         let node = lake.node.clone();
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             let mut sequences = crate::seq::Held::default(); // (the counters it moved: it alone writes them)
+            let mut written = Written::default();
             let in_flight = Arc::new(tokio::sync::Semaphore::new(COMMITS_IN_FLIGHT));
             let disk = (!lake.url.contains("://")).then(|| std::path::PathBuf::from(&lake.url)); // (a lake on local disk)
             loop {
@@ -745,7 +755,7 @@ impl Sequencer {
                 while let Ok(f) = rx.try_recv() {
                     batch.push(f);
                 }
-                if let Err(e) = commit(&lake, &mut next, &mut block, &mut producers, &mut sequences, &holds, batch, &ms, slot).await {
+                if let Err(e) = commit(&lake, &mut next, &mut block, &mut producers, &mut sequences, &holds, &mut written, batch, &ms, slot).await {
                     // Committed or not, we can't tell: restart and reload the state from the catalog.
                     eprintln!("sequencer failed: {e:#}");
                     lake.node.life.restart("the sequencer failed", &[]);
@@ -774,7 +784,10 @@ impl Sequencer {
             let mut held = self.held.lock().unwrap();
             tables.iter().for_each(|t| *held.entry(t.clone()).or_default() += 1);
         }
-        self.number().await?; // (a flush of its own: those before it are in)
+        // (a barrier: those before it are in. Alone, it writes no commit of its own: a RENAME or DROP made two, 11-30 dbt bench)
+        if let Outcome::Refused(e) = self.submit(Flush::default()).await? {
+            return Err(anyhow!("{e}"));
+        }
         Ok(hold)
     }
 
@@ -1011,10 +1024,25 @@ async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<oneshot::
     Ok(Some(durable))
 }
 
+/// The sequencer's commits, counted: those it wrote (`issued`), and, shared with their acks, the last whose acks went out
+/// and the barriers waiting for one (`Flush::barrier`).
+#[derive(Default)]
+struct Written {
+    issued: u64,
+    acked: Arc<Mutex<Acked>>,
+}
+
+/// The last commit whose acks went out, and the barriers each waiting for a commit to (the commit, its answer).
+#[derive(Default)]
+struct Acked {
+    upto: u64,
+    barriers: Vec<(u64, oneshot::Sender<Outcome>)>,
+}
+
 /// Sequence a batch of flushes and write them as one catalog commit. Without waiting for it to
 /// be committed, the next batch can follow; acks go out once this one is.
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::seq::Held, held: &Held, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::seq::Held, held: &Held, written: &mut Written, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
     let start = Instant::now();
     if crate::frozen::frozen(lake) {
         // (a backup takes no rows, blocks or sequences' values: only its runs write it, ADR-070)
@@ -1024,6 +1052,20 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         }
         return Ok(());
     }
+    if batch.iter().all(|(f, _)| f.barrier()) {
+        // (nothing to write: answered once the last commit before it is, whose ack comes after every one before it; its
+        // acks answer it, or it is answered now if they went out already)
+        let mut acked = written.acked.lock().unwrap();
+        for (_, reply) in batch {
+            match acked.upto >= written.issued {
+                true => drop(reply.send(Outcome::Acks(vec![]))),
+                false => acked.barriers.push((written.issued, reply)),
+            }
+        }
+        return Ok(());
+    }
+    written.issued += 1;
+    let (this, acked) = (written.issued, written.acked.clone());
     let (mut puts, mut seqs, mut replies) = (vec![], HashMap::<String, u64>::new(), vec![]);
     let mut lost: Vec<String> = vec![]; // (keys the filings of this commit delete: `Filing::gone`)
     let (mut inline, mut inline_parts) = (vec![], BTreeMap::<String, Vec<(u64, u64, u64)>>::new()); // all inline flushes: one segment
@@ -1207,6 +1249,17 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             for (reply, outcome) in replies {
                 let _ = reply.send(outcome);
             }
+            let mut acked = acked.lock().unwrap();
+            acked.upto = acked.upto.max(this);
+            let upto = acked.upto;
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut acked.barriers).into_iter().partition(|(at, _)| *at <= upto);
+            acked.barriers = later;
+            for (_, reply) in now {
+                let _ = reply.send(Outcome::Acks(vec![]));
+            }
+        } else {
+            // (not committed: the barriers waiting for it are dropped, an error to their holds, as its own flushes' replies are)
+            acked.lock().unwrap().barriers.retain(|(at, _)| *at > this);
         }
         drop(slot);
     });
@@ -1411,6 +1464,24 @@ mod tests {
         Ok(())
     }
 
+    /// A RENAME's or a DROP's hold (`Sequencer::hold`) is answered once the flushes before it are committed, and makes no
+    /// commit of its own when nothing else is in its batch: it made one, and dbt sends two RENAMEs and a DROP a model.
+    #[tokio::test]
+    async fn a_hold_alone_writes_no_commit() -> Result<()> {
+        let lake = crate::store::Lake::open(&format!("memory://hold-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        seq.number().await?;
+        let (n, at) = (lake.cat.get::<u64>("n").await?, lake.cat.committed());
+        drop(seq.hold(&["t".to_string()]).await?);
+        assert_eq!((lake.cat.get::<u64>("n").await?, lake.cat.committed()), (n, at), "no commit");
+        let before = seq.enqueue(Flush { reserve: 1, ..Default::default() }).await?;
+        let mut before = std::pin::pin!(before);
+        drop(seq.hold(&["t".to_string()]).await?);
+        assert!(futures::poll!(before.as_mut()).is_ready(), "the flush before the hold is answered first");
+        assert!(lake.cat.committed() > at, "and committed");
+        Ok(())
+    }
+
     #[test]
     fn a_row_or_two_is_written_plain_and_more_compressed() {
         let rows = |n: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef), ("s", Arc::new(StringArray::from_iter_values((0..n).map(|_| "x".repeat(22)))) as ArrayRef)]).unwrap();
@@ -1586,6 +1657,7 @@ mod tests {
         producers: Producers,
         sequences: crate::seq::Held,
         held: Held,
+        written: Written,
         ms: Arc<Mutex<Vec<f64>>>,
     }
 
@@ -1593,7 +1665,7 @@ mod tests {
         async fn start(lake: &Arc<Lake>, now: u64) -> Result<Seq> {
             at(now);
             let producers = Producers::start(lake, clock).await?;
-            Ok(Seq { lake: lake.clone(), next: 1, block: 1, producers, sequences: Default::default(), held: Default::default(), ms: Default::default() })
+            Ok(Seq { lake: lake.clone(), next: 1, block: 1, producers, sequences: Default::default(), held: Default::default(), written: Default::default(), ms: Default::default() })
         }
 
         /// One commit at `now`: each of `marks` is a producer's batch with no rows, at its seq.
@@ -1602,7 +1674,7 @@ mod tests {
             let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None }), placed: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
-            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
+            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
             answer.await.expect("its answer")
         }
 
