@@ -2728,7 +2728,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -25910,6 +25910,44 @@ def measures():
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(describe_refused, describe_names)) and len(meant_object) == 1
     checks["describe: MCP's describe tool answers what SQL does, the same (is, kind, name) rows for a measure"] = \
         trio(describe_mcp) == trio(measure_rows) and len(describe_mcp) == 4
+
+    # 19. pondra.measures (L6): the call writes the query a person would write by hand, the refusals are by name, MCP's
+    # measures tool answers the query it wrote, and a view keeps the call (sales is made again at 13)
+    def answer_or_error(s):
+        """The rows of `s`, or its refusal's text (so a failed check says what happened)."""
+        try:
+            return q(s)
+        except Exception as e:
+            return f"error: {str(e)[:300]}"
+    HAND_1 = "SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region ORDER BY region"
+    CALL_1 = "SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'], order => ['region'])"
+    HAND_2 = "SELECT region, MEASURE(revenue) AS revenue, MEASURE(orders_n) AS orders_n FROM sales WHERE status = 'paid' GROUP BY region ORDER BY region LIMIT 2"
+    CALL_2 = "SELECT * FROM pondra.measures('sales', ['revenue', 'orders_n'], by => ['region'], where => 'status = ''paid''', order => ['region'], limit => 2)"
+    by_hand, call_rows = answer_or_error(HAND_1), answer_or_error(CALL_1)
+    hand_two, call_two = answer_or_error(HAND_2), answer_or_error(CALL_2)
+    checks["pondra.measures: SQL's call gives what MEASURE(…) written by hand gives"] = \
+        isinstance(by_hand, list) and by_hand == call_rows and isinstance(hand_two, list) and len(hand_two) == 2 and hand_two == call_two
+    refused_measures = [(s, http(s)) for s in [
+        "SELECT * FROM pondra.measures('sales', ['revenue'], nope => 1)",
+        "SELECT * FROM pondra.measures('sales', ['revenue'], limit => 0)",
+        "SELECT * FROM pondra.measures('sales', [])",
+        "SELECT * FROM pondra.measures('sales', ['nothing'], by => ['region'])"]]
+    measures_phrases = ["pondra.measures has no argument nope", "limit is 1 or more", "name at least one measure", "no measure nothing"]
+    checks["pondra.measures: refused by name (an unknown argument, limit 0, no measure, an unknown measure), never a server error"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (_, (st_code, text)), phrase in zip(refused_measures, measures_phrases))
+    mcp_reply = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "measures", "arguments": {
+        "view": "sales", "measures": ["revenue"], "by": ["region"], "order": ["region"]}}}).encode(), headers={"content-type": "application/json"})["result"]
+    mcp_answer = {} if mcp_reply["isError"] else mcp_dicts(json.loads(mcp_reply["content"][0]["text"]))
+    mcp_rows, mcp_sql = mcp_answer.get("rows", []), mcp_answer.get("sql")
+    filled = lambda rows: [{k: r.get(k) for k in ("region", "revenue")} for r in rows] if isinstance(rows, list) else rows  # (HTTP's rows leave a NULL out; MCP's say it)
+    checks["MCP's measures tool answers the query it wrote and its rows"] = \
+        isinstance(by_hand, list) and len(by_hand) > 0 and filled(mcp_rows) == filled(by_hand) and mcp_sql == HAND_1
+    top_made = http("CREATE VIEW top_regions AS SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])")
+    top_rows = answer_or_error("SELECT * FROM top_regions ORDER BY region") if top_made[0] == 200 else top_made
+    _try(lambda: q("DROP VIEW top_regions"))
+    info["measures_call"] = [by_hand, call_rows, hand_two, call_two, refused_measures, [mcp_answer, mcp_sql], top_made, top_rows]
+    checks["pondra.measures in a view: the view keeps its call and answers when read"] = \
+        top_made[0] == 200 and isinstance(top_rows, list) and top_rows == by_hand
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]

@@ -399,7 +399,7 @@ fn found_rows(all: &[Found]) -> String {
     format!("(SELECT * FROM (VALUES {values}) AS find(\"rank\", \"is\", kind, lake, schema, object, name, about, matched){only})")
 }
 
-/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values` and `describe` now.
+/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values`, `describe` and `measures` now.
 pub fn mcp_tools() -> Vec<Value> {
     vec![j!({"name": "find", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "words to look for"},
@@ -422,11 +422,21 @@ pub fn mcp_tools() -> Vec<Value> {
         "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "a table or view as SQL names it (sales, crm.sales), or one of its parts: a measure or a column (crm.sales.revenue)"}}, "required": ["name"]},
         "description": "Everything known of one table, view, measure or column, in one answer: what it means, how it is worked out, whether it is certified, which tables it reads and how current it is. \
             Each row: is (object, part, or reads: a table it reads), kind, lake, schema, object, name, type, comment, definition, what it means (label, synonyms, instructions, …), tags, \
-            row_count, min_value, max_value and distinct_count (estimates from the files' records, read without a scan; null where unknown), fresh (how current a view is). It runs SELECT * FROM pondra.describe('name')."})]
+            row_count, min_value, max_value and distinct_count (estimates from the files' records, read without a scan; null where unknown), fresh (how current a view is). It runs SELECT * FROM pondra.describe('name')."}),
+        j!({"name": "measures", "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "properties": {"view": {"type": "string", "description": "the view with measures, as SQL names it (sales, crm.sales)"},
+            "measures": {"type": "array", "items": {"type": "string"}, "description": "the measures to work out, each by its name (revenue)"},
+            "by": {"type": "array", "items": {"type": "string"}, "description": "the view's columns to break them down by (region)"},
+            "where": {"type": "string", "description": "a condition on the view's columns, as SQL (status = 'paid')"},
+            "order": {"type": "array", "items": {"type": "string"}, "description": "name or 'name DESC', each a measure or a column above"},
+            "limit": {"type": "integer", "description": "at most this many rows"}}, "required": ["view", "measures"]},
+        "description": "A view's measures, broken down by its columns: the numbers as their owners defined them, never written out again. \
+            Answers sql, the query it ran (SELECT region, MEASURE(revenue) AS revenue FROM sales WHERE … GROUP BY region ORDER BY … LIMIT n), and its rows. \
+            In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."})]
 }
 
 /// Is `name` one of the catalog's tools?
-pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe") }
+pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe" | "measures") }
 
 /// The SQL a catalog tool runs, from its arguments.
 pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
@@ -435,6 +445,7 @@ pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
         "questions" => questions_call(args),
         "values" => values_call(args),
         "describe" => describe_call(args),
+        "measures" => crate::measure_query::Ask::of_json(args).and_then(|a| crate::measure_query::sql(&a)),
         other => bail!("no catalog tool {other}"),
     }
 }

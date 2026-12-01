@@ -35,6 +35,7 @@ Over MCP, at `POST /mcp` on the node's HTTP port. These are its tools:
 | `questions` | The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. Each row: schema, object, name, question (in words), sql (the query that answers it; run it with query). |
 | `values` | The distinct values of a column that contain the text (any case), to find how a value is written before filtering on it ('acme' finds 'ACME Corp.'). Each row: value. It runs SELECT DISTINCT column … ILIKE '%text%' as your query does, so it shows only what you may read. |
 | `describe` | Everything known of one table, view, measure or column, in one answer: what it means, how it is worked out, whether it is certified, which tables it reads and how current it is. Each row: is (object, part, or reads: a table it reads), kind, lake, schema, object, name, type, comment, definition, what it means (label, synonyms, instructions, …), tags, row_count, min_value, max_value and distinct_count (estimates from the files' records, read without a scan; null where unknown), fresh (how current a view is). It runs SELECT * FROM pondra.describe('name'). |
+| `measures` | A view's measures, broken down by its columns: the numbers as their owners defined them, never written out again. Answers sql, the query it ran (SELECT region, MEASURE(revenue) AS revenue FROM sales WHERE … GROUP BY region ORDER BY … LIMIT n), and its rows. In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region']). |
 
 Each procedure the lake's owner wrote is a tool too, under its own name, with its own arguments. Over HTTP, send SQL as
 the body of `POST /sql`; the answer is JSON rows. Over the Postgres port, any Postgres client or driver works.
@@ -56,6 +57,7 @@ Before you write a query, look at what is there, and read what the owners wrote 
 - `DESCRIBE t` gives a table's columns and their types.
 - `values` (MCP) shows how a value is written. Give it a column and some of the value's text, and it lists the values that match, in any case: 'acme' finds 'ACME Corp.'. Use it before you filter on a value.
 - Before you use a number, describe it: `describe` (MCP), or `SELECT * FROM pondra.describe('sales.revenue')`. It gives the measure's expression and what it means, its view's tags, the tables the view reads, and how current the view is.
+- To get a business number, ask `measures` (MCP), or `SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])`, rather than writing the sum yourself. It writes the `GROUP BY` query the measure needs. Read its `sql` to learn how it was asked.
 - A view often holds a business rule (what "active" means, what counts as revenue). When one exists, use it rather than
   writing the rule again yourself.
 
