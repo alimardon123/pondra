@@ -2693,7 +2693,12 @@ pub fn tables(sql: &str) -> Option<Vec<String>> {
 /// A node's share of a sliced table: its scan, with 2+ partitions (so aggregations plan as
 /// partial + final everywhere), reporting the whole table's size, so every node plans its query
 /// (join order, build sides) as for the whole table, whatever its share holds. `whole`
-/// (`WholeExec`): a table every node reads in full, reporting its size from the catalog.
+/// (`WholeExec`): a table every node reads in full, reporting its size from the catalog. The
+/// query's filters above it go in, on every node, whatever its scan there takes of them (a share
+/// sliced by ranges filters in a filter of its own, which takes them; a node's scan in memory
+/// takes none; what isn't taken is filtered just above the scan), and it reports what they leave
+/// of the whole table, as one node's filter above the table does (`filtered`): every node plans
+/// alike from that.
 #[derive(Debug)]
 pub struct ShareExec {
     input: Arc<dyn ExecutionPlan>,
@@ -2787,8 +2792,30 @@ impl ExecutionPlan for ShareExec {
     fn gather_filters_for_pushdown(&self, _: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase, parent_filters: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<datafusion::physical_plan::filter_pushdown::FilterDescription> {
         datafusion::physical_plan::filter_pushdown::FilterDescription::from_children(parent_filters, &self.children())
     }
-    fn handle_child_pushdown_result(&self, _: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase, result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        Ok(datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation::if_all(result))
+    fn handle_child_pushdown_result(&self, phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase, result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        use datafusion::physical_plan::filter_pushdown::{FilterPushdownPhase, FilterPushdownPropagation, PushedDown};
+        // (a join's filter, learned as the query runs, comes down after: it is no estimate's, and its join goes on either way)
+        if !matches!(phase, FilterPushdownPhase::Pre) || result.parent_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::if_all(result));
+        }
+        let filters: Vec<_> = result.parent_filters.iter().map(|f| f.filter.clone()).collect();
+        let left: Vec<_> = result.parent_filters.iter().filter(|f| !matches!(f.all(), PushedDown::Yes)).map(|f| f.filter.clone()).collect();
+        let input = match left.is_empty() {
+            true => self.input.clone(),
+            false => Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(datafusion::physical_expr::utils::conjunction(left), self.input.clone())?) as Arc<dyn ExecutionPlan>,
+        };
+        let stats = self.filtered(datafusion::physical_expr::utils::conjunction(filters.clone()))?;
+        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), whole: self.whole, range: self.range.clone() };
+        Ok(FilterPushdownPropagation { filters: vec![PushedDown::Yes; filters.len()], updated_node: Some(Arc::new(share) as Arc<dyn ExecutionPlan>) })
+    }
+}
+
+impl ShareExec {
+    /// The size it reports, after `filter`, which came down through it from the query: as `FilterExec` works it out
+    /// above the whole table on one node, from the whole table's size and columns.
+    fn filtered(&self, filter: Arc<dyn datafusion::physical_plan::PhysicalExpr>) -> datafusion::error::Result<Arc<datafusion::common::Statistics>> {
+        let filter = datafusion::physical_plan::filter::FilterExec::try_new(filter, self.input.clone())?;
+        filter.statistics_from_inputs(&[self.stats.clone()], &datafusion::physical_plan::statistics::StatisticsArgs::new())
     }
 }
 
@@ -2982,6 +3009,46 @@ mod tests {
         let (small, double) = (shaped("SELECT g, avg(i) FROM t GROUP BY g").await?, shaped("SELECT g, avg(d) FROM t GROUP BY g").await?);
         assert!(small.contains("states=[Int64 Decimal128(38, 0)]"), "small integers' exact sum: {small}");
         assert!(double.contains("states=[Int64 Float64 Float64]"), "a DOUBLE's sum and its error: {double}");
+        Ok(())
+    }
+
+    /// The query's filter above a share goes into it on every node, whatever that node's scan takes of it, and the share
+    /// then reports what the filter leaves of the whole table, as one node's filter above the table does. A share sliced by
+    /// ranges filters in a filter of its own, which takes the query's (and the filter above was gone); the leader's share
+    /// read from memory takes none (and the filter above stayed). The share reported the whole table's rows where the
+    /// filter went in, so its joins planned from those, and a CTE named twice was never held on a member (`reuse::worth`:
+    /// TPC-DS q27 and q36 read `store_sales` three times spread); and the nodes must plan alike.
+    #[tokio::test]
+    async fn a_filter_above_a_share_goes_in_on_every_node_and_leaves_its_size_as_on_one_node() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{col, lit, BinaryExpr};
+        use datafusion::physical_optimizer::{filter_pushdown::FilterPushdown, PhysicalOptimizerRule};
+        use datafusion::physical_plan::filter::FilterExec;
+        let schema = Arc::new(Schema::new(vec![Field::new("item", DataType::Int64, false), Field::new("qty", DataType::Int64, false)]));
+        let below = |c: &str, n: i64| -> Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> { Ok(Arc::new(BinaryExpr::new(col(c, &schema)?, Operator::Lt, lit(n)))) };
+        let rows: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..2000)), Arc::new(Int64Array::from_iter_values((0..2000).map(|i| i % 100)))];
+        let batch = RecordBatch::try_new(schema.clone(), rows)?;
+        let scan = |parts: usize| datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&vec![vec![batch.clone()]; parts], schema.clone(), None);
+        let qty = ColumnStatistics { distinct_count: Precision::Inexact(100), min_value: Precision::Inexact(ScalarValue::Int64(Some(0))), max_value: Precision::Inexact(ScalarValue::Int64(Some(99))), ..Default::default() };
+        let estimate = |p: &Arc<dyn ExecutionPlan>| datafusion::physical_plan::statistics::StatisticsContext::new().compute(p.as_ref(), &datafusion::physical_plan::statistics::StatisticsArgs::new()).map(|s| s.num_rows);
+        let ranged: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("item", 1000)?, scan(2)?)?); // (a member's slice: 1000 rows a part)
+        let mut planned = vec![];
+        for (input, kept) in [(ranged, 2 * 100), (scan(1)? as Arc<dyn ExecutionPlan>, 200)] {
+            let share = ShareExec::new(input, "sales", 10_000, 1 << 20, Some("item".into()), Some(vec![ColumnStatistics::new_unknown(), qty.clone()]))?;
+            let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("qty", 10)?, Arc::new(share))?);
+            let one_node = estimate(&query)?;
+            assert!(matches!(one_node, Precision::Inexact(n) if n < 2000), "the filter's estimate above the whole table: {one_node:?}");
+            let pushed = FilterPushdown::new().optimize(query, &Default::default())?;
+            assert_eq!(pushed.name(), "ShareExec", "the query's filter went into the share");
+            assert_eq!(estimate(&pushed)?, one_node, "the share reports what the filter leaves of the whole table");
+            let got: usize = datafusion::physical_plan::collect(pushed.clone(), Arc::new(datafusion::execution::TaskContext::default())).await?.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(got, kept, "and its rows are filtered by it, taken by its scan or not");
+            planned.push(estimate(&pushed)?);
+        }
+        assert_eq!(planned[0], planned[1], "every node plans from the same size");
         Ok(())
     }
 
