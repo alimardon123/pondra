@@ -1712,8 +1712,9 @@ def map_concat(*cols):
     if not ms:
         raise NotImplementedError("map_concat(): at least one map")
     nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
-    entries = ", ".join(f"map_entries({m.sql})" for m in ms)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map_from_entries(array_concat({entries})) END)",
+    # (the keys and the values each in one list: an empty map's, map(), are of no type, which a list of its entries can't be cast from)
+    keys, values = (", ".join(f"{part}({m.sql})" for m in ms) for part in ("map_keys", "map_values"))
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map(array_concat({keys}), array_concat({values})) END)",
                   f"map_concat({', '.join(m._name for m in ms)})")
 
 

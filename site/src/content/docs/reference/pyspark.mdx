@@ -566,7 +566,7 @@ print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp
 | `F.array_prepend(arr, value)` | the list with `value` first; NULL for a NULL list |
 | `F.asc_nulls_first(col)`, `F.asc_nulls_last(col)`, `F.desc_nulls_first(col)`, `F.desc_nulls_last(col)` | a sort key with the nulls where the name says |
 | `F.get(arr, index)` | the element at a 0-based index; NULL past the end, or below 0 |
-| `F.create_map(k1, v1, …)`, `F.map_contains_key(map, key)` | a map from keys and values in pairs; whether a map holds the key |
+| `F.create_map(k1, v1, …)`, `F.map_contains_key(map, key)` | a map from keys and values in pairs (`F.create_map()`, and Spark SQL's `map()`, a map with no entries); whether a map holds the key |
 
 ```python
 o = spark.table("orders")
