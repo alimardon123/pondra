@@ -927,7 +927,7 @@ async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, scop
         _ => query,
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-    match crate::write::write_files(&app.lake, &ctx, &name, &query, &p.job, None).await? { // (a lineage when recorded, as SQL's INSERT: `write::run_listed`)
+    match crate::write::write_files(&app.lake, &ctx, &name, &query, &p.job, crate::write::stamp(&app.lake, &name, Some(&app.to())).await?).await? {
         Some(f) => Ok(Json(app.record_files(f).await?)),
         None => Ok(Json(j!({"duplicate": true}))),
     }
