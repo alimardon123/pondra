@@ -493,9 +493,14 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
         let (since, mut said) = (tokio::time::Instant::now(), 0);
         // (its last commit; a leader older than this one tells only its log's end, which a table's commit doesn't move)
         let ask = |path: &'static str| {
-            let (node, leader) = (lake.node.clone(), leader.addr.clone());
+            let (node, leader, lake) = (lake.node.clone(), leader.addr.clone(), lake.clone());
             async move {
                 let r = crate::dial::call(&node, &leader, Call::get(path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
+                if let status @ (401 | 403) = r.status {
+                    refused(&lake, &leader, status, r.text().await.unwrap_or_default());
+                    return Err(Some(status));
+                }
+                lake.heard_from_leader(); // (it answers us now)
                 match r.ok() {
                     true => r.json::<u64>().await.map_err(|_| None),
                     false => Err(Some(r.status)),
@@ -555,6 +560,15 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
         }
         lake.caught.send_replace(true);
     });
+}
+
+/// The leader refuses this node's calls (`catch_up`): its statements are told why, not "still catching up"
+/// (`Lake::caught_up`), and once it has refused for a statement's wait, at once. Kept from its first refusal on, and said
+/// on this node's stderr once it has stood that long. A `pondra sql` on a cluster whose nodes were started with a token,
+/// run without it, waited, and every statement failed 57P03 (11-30, Google Cloud).
+fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
+    let why = format!("the leader at {leader} refused this node ({status}: {}): a node calls its leader with the token its cluster's nodes were started with (PONDRA_ADMIN_TOKEN or --admin-token), or with the nodes' key, which it reads with the lake's master key (PONDRA_SECRET_KEY, the one its nodes have); without the token, or with a wrong token or master key, it can't catch up", words.trim());
+    lake.refused_by_leader(why);
 }
 
 /// Follower or read-only node: follow the leader's commit stream (see `store.rs`). If it breaks,

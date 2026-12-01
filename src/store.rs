@@ -180,7 +180,7 @@ pub struct Col {
 /// What a column means, beside what it is, by key: the semantic layer plan's *about* (a label, synonyms, a format, a
 /// unit, instructions, tags; designs/semantic-layer-plan.md §5), each key's value as JSON. It is kept on the column
 /// record, so a rename, a drop, a clone, a `logical()` copy and a description keep it, and no side map by name can lose
-/// it. Nothing sets it yet: its keys come with the plan's phase S1. Format 6's list writes it with the column's facts.
+/// it. `ALTER TABLE t ALTER COLUMN c SET (…)` sets it (`about.rs`, S1). Format 6's list writes it with the column's facts.
 /// Format 5's fields have no place for it, so a lake below format 6 never holds one (S1 refuses to set it there), and an
 /// entry written in that shape (a new one, a `logical()` copy) leaves it out.
 pub type About = BTreeMap<String, serde_json::Value>;
@@ -1238,6 +1238,15 @@ impl TableMeta {
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
 
+    /// A column's *about* (`About`; `about.rs`), none where it is empty.
+    pub fn set_about(&mut self, stored: &str, about: About) {
+        self.edit(|l| {
+            if let Some(c) = l.at(stored) {
+                c.about = (!about.is_empty()).then(|| Box::new(about));
+            }
+        })
+    }
+
     /// An enum type changed (ALTER TYPE … ADD VALUE or RENAME, `types.rs`): every column of this table of that type
     /// takes it, in the same commit.
     pub fn edit_enums(&mut self, of: &str, mut g: impl FnMut(&mut Enum)) {
@@ -1952,6 +1961,17 @@ impl Ids {
     pub fn refill(&self, block: u64) { *self.0.lock().unwrap() = Some((block, 0)); }
 }
 
+/// How long a statement on a node that just started waits for it to hold what its leader had committed (`Lake::caught_up`).
+const CAUGHT_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A node's leader refusing its calls (401 or 403) while it catches up (`cluster::catch_up`): since its first refusal in a
+/// row, why, and whether its stderr was told.
+struct Refused {
+    since: crate::clock::Instant,
+    why: String,
+    said: bool,
+}
+
 pub struct Lake {
     pub url: String, // absolute local dir or "s3://bucket/prefix" (gs://, az://, abfss:// too; memory://id in this process)
     pub store: Store,
@@ -1970,6 +1990,7 @@ pub struct Lake {
     cached: Option<Arc<crate::cache::CachedStore>>, // what DataFusion reads the bucket through
     pub ids: Ids, // the row ids this process stamps rows with (a block reserved from the leader)
     pub caught: watch::Sender<bool>, // false while a node that just started catches up with its leader (`caught_up`)
+    refused: std::sync::Mutex<Option<Refused>>, // its leader refusing it while it catches up (`refused_by_leader`)
     pub to: std::sync::OnceLock<crate::log::To>, // where this process's flushes and sequences' values go: its sequencer, or the leader's
     pub owner_key: std::sync::OnceLock<String>, // the key of the program that started this process's node on the lake (`Auth::owner_key`): what its owner's tasks are signed with (`runs::signed`)
     bases: std::sync::RwLock<BTreeMap<String, (String, Option<Store>)>>, // a branch's bases (ADR-047): id -> place, and its store once read
@@ -2481,7 +2502,7 @@ impl Lake {
         let format = crate::format::check(&cat, &url, writer).await?; // (a lake a newer Pondra wrote: refused before its tables are read, ADR-039)
         let hwm = watch::Sender::new(cat.get::<u64>("n").await?.unwrap_or(1) - 1);
         cat.frozen.store(cat.get::<serde_json::Value>(crate::frozen::KEY).await?.is_some(), Relaxed); // (a backup: ADR-070)
-        let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
+        let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, refused: Default::default(), to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
         lake.states.open(crate::registry::get(), &crate::lake_state::Opening { memory, ram: lake.node.machine.ram(), queries: node_memory(&lake.node) }); // (the caches every query reads, charged next among the lake's own)
         for (name, cache) in lake.caches() {
             ledger.charge(name, Arc::downgrade(&cache)); // (they give memory back when the node needs it: the one watch takes it, `oom.rs`)
@@ -2647,14 +2668,44 @@ impl Lake {
         Ok(())
     }
 
+    /// Its leader refused its call while it catches up (`cluster::catch_up`), saying `why`: kept since its first refusal in
+    /// a row, which ends a statement's wait once it has stood that long (`caught_up`), and said on this node's stderr then,
+    /// once. Not at once: a follower that just started is refused a moment, until it reads the nodes' key.
+    pub fn refused_by_leader(&self, why: String) {
+        let mut held = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let r = held.get_or_insert_with(|| Refused { since: crate::clock::now(), why: String::new(), said: false });
+        r.why = why;
+        if !r.said && r.since.elapsed() >= CAUGHT_UP_WAIT {
+            r.said = true;
+            eprintln!("{}", r.why);
+        }
+        drop(held);
+        self.caught.send_modify(|_| {}); // (its statements waiting to catch up hear it now)
+    }
+
+    /// Its leader answered it: no refusal stands (`refused_by_leader`).
+    pub fn heard_from_leader(&self) {
+        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
     /// Wait, 10 s at most, until this node holds what its leader had committed when it started
     /// (`cluster::catch_up`), and refuse (57P03) if it doesn't yet. A node restarted after a
     /// failover would otherwise answer from an older catalog than it did before: its view reads no
     /// WAL, and the new leader flushes what it took over a moment after it leads (a table just
-    /// made was "not found").
+    /// made was "not found"). A node its leader refuses (a `pondra sql` without the cluster's token) is told why, not that
+    /// it is still catching up: after the same wait, or at once when the leader has refused it for that long already. Not
+    /// at its first refusal: a follower that just started is refused until the loop that reads the nodes' key has it
+    /// (`dial::signed`), and its statements wait for that as before (`cluster::catch_up`).
     pub async fn caught_up(&self) -> Result<()> {
+        let refused = |stood: std::time::Duration| {
+            let held = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.as_ref().filter(|r| r.since.elapsed() >= stood).map(|r| r.why.clone())
+        };
         if !*self.caught.borrow() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), self.caught.subscribe().wait_for(|c| *c)).await;
+            let _ = tokio::time::timeout(CAUGHT_UP_WAIT, self.caught.subscribe().wait_for(|c| *c || refused(CAUGHT_UP_WAIT).is_some())).await;
+        }
+        if let Some(why) = refused(std::time::Duration::ZERO).filter(|_| !*self.caught.borrow()) {
+            anyhow::bail!("{why}");
         }
         anyhow::ensure!(*self.caught.borrow(), "{CATCHING_UP}");
         Ok(())

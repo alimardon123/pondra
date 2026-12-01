@@ -121,6 +121,36 @@ impl Spill {
         self.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>() + self.bytes as u64
     }
 
+    /// The bytes of rows it holds in memory (what giving back a kept bucket can write: `spmd::Kept`, step 11.6).
+    pub fn in_memory(&self) -> usize { if self.rows.is_empty() { 0 } else { self.bytes } }
+
+    /// Which rows it holds in memory, as an address: the same for each of a bucket's copies (a whole exchange's bucket is
+    /// kept once for every member, `vec![..; n]`: one set of rows under n entries), so a bucket's rows count once. None
+    /// when it holds none in memory.
+    pub fn rows_id(&self) -> Option<usize> { self.rows.first()?.columns().first().map(|c| Arc::as_ptr(c) as *const () as usize) }
+
+    /// Writes the rows it holds in memory to its disk, as its next piece (its pieces stay in order: the files, then
+    /// these), and says how many bytes of memory that let go. `copies` are its clones kept beside it (the same rows,
+    /// name and pieces: `rows_id`): the rows are written once, and each copy takes the written piece in place of them.
+    /// None are written while anything else holds them too (a step or another member's take reading this bucket now):
+    /// that would free nothing.
+    pub fn put_down(&mut self, copies: &mut [&mut Spill]) -> Result<usize> {
+        let holders = 1 + copies.len();
+        let read_now = self.rows.iter().any(|b| b.columns().iter().any(|c| Arc::strong_count(c) > holders));
+        let alike = copies.iter().all(|c| c.rows_id() == self.rows_id() && c.name == self.name && c.files == self.files);
+        if self.rows.is_empty() || read_now || !alike {
+            return Ok(0);
+        }
+        let bytes = self.bytes;
+        self.write()?;
+        let piece = self.files.last().cloned().expect("the piece just written");
+        for c in copies {
+            (c.rows, c.bytes) = (vec![], 0);
+            c.files.push(piece.clone());
+        }
+        Ok(bytes)
+    }
+
     /// The rows' schema, once something has been put in (None while it is empty).
     pub fn schema(&self) -> Option<SchemaRef> { self.schema.clone() }
 

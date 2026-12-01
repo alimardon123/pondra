@@ -60,7 +60,26 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         passes().into_iter().for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
         r.section_mut::<crate::front::Trees>().add(tree_pass());
+        ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "about_options", columns: crate::about::COLUMNS, rows: crate::lists::Rows::Built(crate::about::rows) });
     },
+};
+
+/// What a column may say it means (`ALTER … ALTER COLUMN c SET (…)`, `about.rs`): semantic-layer-plan §5's keys. A
+/// measure's keys for S3 are refused by name until then, never ignored.
+static ABOUT: &[&crate::about::Key] = {
+    use crate::about::{Holds, Key};
+    const S3: Option<&str> = Some("comes in a later step of the semantic layer (S3): today a measure adds over every row it reads");
+    &[
+        &Key { name: "label", holds: Holds::Text, about: "the name people see (Net revenue)", later: None },
+        &Key { name: "synonyms", holds: Holds::Texts, about: "other words people use for it", later: None },
+        &Key { name: "format", holds: Holds::Text, about: "how a value is shown (currency, percent, accounting)", later: None },
+        &Key { name: "unit", holds: Holds::Text, about: "what a number counts (USD, ms, orders)", later: None },
+        &Key { name: "instructions", holds: Holds::Text, about: "guidance for agents (only paid orders count)", later: None },
+        &Key { name: "over_time", holds: Holds::Text, about: "how a measure adds up over time", later: S3 },
+        &Key { name: "private", holds: Holds::Text, about: "a measure only other measures read", later: S3 },
+        &Key { name: "time", holds: Holds::Text, about: "the time column a measure is semi-additive over", later: S3 },
+    ]
 };
 
 /// The passes measures add: `expr AS MEASURE name`, a hook of the fallback dialect (`dialect.rs`), so only a text
