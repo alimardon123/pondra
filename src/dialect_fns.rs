@@ -425,20 +425,23 @@ fn java_field(c: char, n: usize) -> Result<&'static str> {
 /// and every expression planned alone (a CHECK, a DEFAULT).
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(divide::safe_divide());
+    ctx.register_udf(duck::len());
     ctx.register_udf(duck::epoch_ms());
     ctx.register_udf(duck::split_regex());
     ctx.register_udaf(duck::product());
 }
 
-/// DuckDB's functions that its arguments' types decide (`epoch_ms`, both ways), or that DataFusion hasn't:
+/// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
 /// `string_split_regex` (Postgres's `regexp_split_to_array`) and the aggregate `product`.
 mod duck {
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListBuilder, StringBuilder};
+    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, StringBuilder};
     use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, TimeUnit};
     use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
     use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
     use std::sync::Arc;
+
+    pub(super) fn len() -> ScalarUDF { ScalarUDF::new_from_impl(Len(Signature::any(1, Volatility::Immutable))) }
 
     pub(super) fn epoch_ms() -> ScalarUDF { ScalarUDF::new_from_impl(EpochMs(Signature::any(1, Volatility::Immutable))) }
 
@@ -563,6 +566,43 @@ mod duck {
         fn state(&mut self) -> Result<Vec<ScalarValue>> { Ok(vec![ScalarValue::Float64(self.0)]) }
         fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.0)) }
         fn size(&self) -> usize { size_of::<Self>() }
+    }
+
+    /// `len(x)`: a list's number of values, or a string's number of characters, as DuckDB has both.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Len(Signature);
+
+    fn listed(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) }
+
+    impl ScalarUDFImpl for Len {
+        fn name(&self) -> &str { "len" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+            match args {
+                [t] if listed(t) || crate::pg_json::is_text(t) || t.is_null() => Ok(DataType::Int64),
+                [t] => plan_err!("len takes a list (its number of values) or text (its number of characters), not {t}"),
+                _ => plan_err!("len takes one value"),
+            }
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let [x] = &args.args[..] else { return exec_err!("len takes one value") };
+            let one_row = matches!(x, ColumnarValue::Scalar(_));
+            let a = x.to_array(args.number_rows)?;
+            let n: Int64Array = match a.data_type() {
+                DataType::List(_) => a.as_list::<i32>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
+                DataType::LargeList(_) => a.as_list::<i64>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
+                DataType::FixedSizeList(..) => a.as_fixed_size_list().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
+                DataType::Null => Int64Array::new_null(a.len()),
+                _ => {
+                    let s = datafusion::arrow::compute::cast(&a, &DataType::Utf8)?;
+                    s.as_string::<i32>().iter().map(|s| s.map(|s| s.chars().count() as i64)).collect()
+                }
+            };
+            Ok(match one_row {
+                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&n, 0)?),
+                false => ColumnarValue::Array(Arc::new(n)),
+            })
+        }
     }
 }
 
