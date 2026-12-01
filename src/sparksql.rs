@@ -24,7 +24,9 @@ mod aes;
 mod hash;
 mod raise;
 mod sentences;
+mod moments;
 mod round;
+mod text;
 mod zones;
 pub use functions::{spark_functions, SPARK};
 
@@ -92,6 +94,9 @@ impl VisitorMut for Turn<'_> {
             });
         }
         if let Err(e) = selects(&mut q.body, &mut generators) {
+            return ControlFlow::Break(e);
+        }
+        if let Err(e) = selects(&mut q.body, &mut grouping_ids) {
             return ControlFlow::Break(e);
         }
         let names = self.names;
@@ -209,6 +214,15 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             match (name.as_str(), &args[..]) {
                 ("map", []) => Some(expr("map(make_array(), make_array())")?), // (Spark's map(): no entries, which Pondra's map takes as two empty lists)
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
+                ("grouping_id", []) => bail!("grouping_id(): a select grouped by columns (GROUP BY, CUBE, ROLLUP, GROUPING SETS) gives them"),
+                ("grouping_id", columns) => Some(expr(&format!("CAST(grouping({}) AS BIGINT)", columns.join(", ")))?), // (Spark's bits, the first column the highest, as a BIGINT)
+                // (`decode(x, search, result, …[, default])`: the first result whose search is x, NULL matching NULL; the
+                // two-argument form is `decode(bytes, charset)`, Spark's own, `text::SparkDecode`)
+                ("decode", [x, rest @ ..]) if plain && rest.len() >= 2 => {
+                    let pairs = rest.chunks_exact(2).map(|p| format!(" WHEN ({x}) IS NOT DISTINCT FROM ({}) THEN {}", p[0], p[1])).collect::<String>();
+                    let default = if rest.len() % 2 == 1 { format!(" ELSE {}", rest[rest.len() - 1]) } else { String::new() };
+                    Some(expr(&format!("CASE{pairs}{default} END"))?)
+                }
                 ("explode_outer", [a]) => Some(expr(&format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"))?), // (…and a NULL for those)
                 ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "stack", _) => {
                     bail!("{name}({}): Pondra takes explode and posexplode (and their _outer) of an array, and stack(n, …), each alone in a select's list", args.join(", "))
@@ -223,6 +237,49 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         }
         _ => None,
     })
+}
+
+/// Spark's `grouping_id()` in a grouped select: `grouping_id(c1, c2, …)` of its GROUP BY's columns (a cube's, a rollup's,
+/// grouping sets', in their order, each once), which the turn writes as `grouping(c1, c2, …)`. A select item that holds
+/// it keeps the name Spark gives it (`grouping_id()`).
+fn grouping_ids(s: &mut ast::Select) -> Result<()> {
+    let ast::GroupByExpr::Expressions(by, _) = &s.group_by else { return Ok(()) };
+    let mut columns: Vec<String> = vec![];
+    for e in by {
+        let each: Vec<&Expr> = match e {
+            Expr::Cube(sets) | Expr::Rollup(sets) | Expr::GroupingSets(sets) => sets.iter().flatten().collect(),
+            e => vec![e],
+        };
+        for c in each.into_iter().map(Expr::to_string) {
+            if !columns.contains(&c) {
+                columns.push(c);
+            }
+        }
+    }
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let bare = |e: &Expr| matches!(e, Expr::Function(f) if crate::text::object(&f.name) == "grouping_id" && matches!(&f.args, FunctionArguments::List(l) if l.args.is_empty()));
+    let holds = |e: &Expr| crate::walk::visit_expressions(e, |x| if bare(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+    for item in s.projection.iter_mut() {
+        if let SelectItem::UnnamedExpr(e) = item {
+            if holds(e) {
+                *item = SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::with_quote('"', e.to_string()) };
+            }
+        }
+    }
+    let filled = expr(&format!("grouping_id({})", columns.join(", ")))?;
+    let fill = |e: &mut Expr| {
+        if bare(e) {
+            *e = filled.clone();
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    let _ = crate::walk::visit_expressions_mut(&mut s.projection, fill);
+    if let Some(h) = &mut s.having {
+        let _ = crate::walk::visit_expressions_mut(h, fill);
+    }
+    Ok(())
 }
 
 /// Spark's casts named by their type (`int(x)`, `float(x)`: its `castAlias` functions), each type as Pondra names it.
@@ -392,6 +449,12 @@ mod tests {
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
+        // (grouping_id(): the GROUP BY's columns, each once, named as Spark names it; decode's CASE form, NULL matching NULL)
+        assert_eq!(q("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM t GROUP BY CUBE(c2, c3)"),
+            r#"SELECT c2, CAST(grouping(c2, c3) AS BIGINT) AS "grouping_id()", CAST(grouping(c3) AS BIGINT) AS g FROM t GROUP BY CUBE (c2, c3)"#);
+        assert_eq!(q("SELECT decode(x, 1, 'one', NULL, 'none', 'other') AS d, decode(b, 'UTF-8') AS s FROM t"),
+            "SELECT CASE WHEN (x) IS NOT DISTINCT FROM (1) THEN 'one' WHEN (x) IS NOT DISTINCT FROM (NULL) THEN 'none' ELSE 'other' END AS d, spark_decode(b, 'UTF-8') AS s FROM t");
+        assert!(super::statements("SELECT grouping_id() FROM t").unwrap_err().to_string().contains("GROUP BY"));
         assert_eq!(q("SELECT r.id FROM range(0, 10, 2, 4) AS r JOIN my.range(3) ON true"), "SELECT r.id FROM (SELECT value AS id FROM range(0, 10, 2)) AS r JOIN my.range(3) ON true");
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)

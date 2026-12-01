@@ -12,6 +12,7 @@ raises `NotImplementedError` with the way round it (usually `spark.sql`), never 
 RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
 """
 import collections.abc
+import copy
 import inspect
 import itertools
 import math
@@ -1839,6 +1840,13 @@ class _Na:
         return self.df.filter(Column(f"({cond})", cond))  # (the node's SQL, not Spark's: its names are in double quotes)
 
 
+def _resql(c, sql):
+    """`c` with its SQL written anew, as it is otherwise (its name, an alias's mark)."""
+    out = copy.copy(c)
+    out.sql = sql
+    return out
+
+
 class GroupedData:
     def __init__(self, df, keys, by=None):
         self.df, self.keys, self.by = df, keys, by  # (by: the GROUP BY's text, for rollup, cube and grouping sets)
@@ -1848,6 +1856,9 @@ class GroupedData:
             from . import functions as F
             exprs = [getattr(F, {"mean": "avg"}.get(fn, fn))(c) for c, fn in exprs[0].items()]
         cols = [*self.keys, *self.df._bound(_cols(exprs))]
+        if any("grouping_id()" in c.sql for c in cols):  # (F.grouping_id(): the bits of every column grouped by)
+            bits = f"CAST(grouping({', '.join(self.df._group_sql(k) for k in self.keys)}) AS BIGINT)"
+            cols = [_resql(c, c.sql.replace("grouping_id()", bits)) for c in cols]
         _distinct(cols, self.df._names())
         order = None if self.df._join else self.df._f._kept()  # (after a sort, first and last are in its order)
         if order:

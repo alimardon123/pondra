@@ -682,6 +682,9 @@ pub async fn stage(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Resu
 fn stage_ctx(ctx: &SessionContext) -> Arc<datafusion::execution::TaskContext> {
     let task = datafusion::execution::TaskContext::from(ctx);
     let mut config = task.session_config().clone();
+    if let Some(f) = config.get_extension::<StepFilters>() {
+        config.options_mut().optimizer.enable_join_dynamic_filter_pushdown = f.0; // (a step's joins fill the filters `filtered` gave them)
+    }
     let e = &mut config.options_mut().execution;
     if e.skip_partial_aggregation_probe_ratio_threshold == crate::optimize::SKIP_PARTIAL {
         e.skip_partial_aggregation_probe_ratio_threshold = 0.8;
@@ -813,6 +816,10 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
     {
         let state = ctx.state_ref();
         let mut state = state.write();
+        if s.shuffle.is_some() {
+            let joins = state.config().options().optimizer.enable_join_dynamic_filter_pushdown;
+            state.config_mut().set_extension(Arc::new(StepFilters(joins)));
+        }
         let o = state.config_mut().options_mut();
         if s.partitions > 0 {
             o.execution.target_partitions = s.partitions;
@@ -821,7 +828,9 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
         // raw rows through (DataFusion's shortcut for high-cardinality groups) would ship the table.
         o.execution.skip_partial_aggregation_probe_rows_threshold = usize::MAX;
         if let Some(sh) = &s.shuffle {
-            o.set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false")?; // (a join's filter would reach a scan of an earlier step; `set`: the join's own switch too)
+            // (a join's filter would reach a scan of an earlier step; `set`: the join's own switch too. Each step offers its own
+            // joins' filters to its own scans when it runs: `StepFilters`)
+            o.set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false")?;
             if !matches!(sh.how, How::Ranged | How::Broadcast) {
                 // Every join shuffles both sides (a broadcast side, if sliced, would be partial).
                 (o.optimizer.hash_join_single_partition_threshold, o.optimizer.hash_join_single_partition_threshold_rows) = (0, 0);
@@ -2229,15 +2238,31 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// (`join_filters`, step 11.8): the merged build keys it was given. One after another, a step that runs before them (a
 /// probe side's step below its build side's) lets every row pass, its filter complete. At once (11.8b), the keys may
 /// come while it runs (`told`): what its scans have not read yet is pruned by them, and its rows not yet sent dropped.
+///
+/// And each of the step's own joins offers its filter to the scans of its probe side within the step, as on one node
+/// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    let Some(filter) = job.probes.get(&sh.step) else { return Ok(top) };
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    let state = job.ctx.state();
+    let mut config = datafusion::common::config::ConfigOptions::clone(state.config_options());
+    config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
+    let Some(filter) = job.probes.get(&sh.step) else {
+        return Ok(datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?);
+    };
     match sh.filters.iter().find(|(k, _)| *k == sh.step) {
         Some((_, sent)) => give(job, sh.step, Some(sent))?,
         None if !sh.streamed => filter.mark_complete(),
         None => {}
     }
-    crate::join_filters::offered(top, filter.clone(), job.ctx.state().config_options())
+    crate::join_filters::offered(top, filter.clone(), &config)
 }
+
+/// A shuffled job's session's switch for joins' filters (`enable_join_dynamic_filter_pushdown`), which its planning turns
+/// off: planned whole, a join's filter would reach a scan of an earlier step, whose rows it never sees. Its steps turn it
+/// back as the session had it, each for its own joins and scans (`filtered`, `stage_ctx`). TPC-DS q37 at SF10, 12-01: one
+/// node read 38 of inventory's 180 row groups, the item and date joins' filters pruning the rest; spread, every member
+/// read all of its share.
+struct StepFilters(bool);
 
 /// Probe step `step`'s filter made the merged build keys `keys`, and complete (None: every row passes).
 fn give(job: &Job, step: usize, keys: Option<&crate::join_filters::Sent>) -> Result<()> {

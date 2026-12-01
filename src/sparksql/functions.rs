@@ -53,6 +53,13 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::generate::SparkGenerate::new())); // (spark_generate: explode's and inline's rows, `generate.rs`)
     super::raise::SparkRaise::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::sentences::SparkSentences::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkReverse::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConcat::new())); // (in place of datafusion_spark's, renamed: arrays too)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkDecode::new()));
+    [false, true].into_iter().for_each(|lenient| { ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkValidateUtf8::new(lenient))); });
+    ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
+    super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
+    ctx.register_udaf(super::moments::SparkProduct::udaf());
     ctx
 }
 
@@ -87,6 +94,9 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
+    names.extend(["reverse", "decode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
+    names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
+    names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
