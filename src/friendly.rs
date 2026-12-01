@@ -66,7 +66,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     vec![
         Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top", "positional", "materialized", "filter", "struct"], marks: vec![&["@@"], &["^"]], run: Run::Text(text) },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
-        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"]], run: Run::Wants(wants_forms) },
+        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"]], run: Run::Wants(wants_forms) },
         Pass {
             name: "friendly.marked",
             order: 20,
@@ -138,7 +138,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -903,6 +903,8 @@ struct Column {
     numeric: bool,
     sql_type: String,
     nullable: bool,
+    /// A STRUCT's fields' names, in order (none for any other type).
+    fields: Vec<String>,
 }
 
 enum Asks {
@@ -1034,13 +1036,17 @@ async fn answered<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<
     };
     let df = host.ask(&sql).await?;
     if !values {
-        return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: sql_type(f.data_type()), nullable: f.is_nullable() }).collect());
+        let fields = |t: &datafusion::arrow::datatypes::DataType| match t {
+            datafusion::arrow::datatypes::DataType::Struct(fs) => fs.iter().map(|f| f.name().clone()).collect(),
+            _ => Vec::new(),
+        };
+        return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: sql_type(f.data_type()), nullable: f.is_nullable(), fields: fields(f.data_type()) }).collect());
     }
     let mut out = Vec::new();
     for b in host.collect(df).await? {
         let col = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?;
         let col = col.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().context("a pivot's values as text")?;
-        out.extend(col.iter().flatten().map(|v| Column { table: None, name: v.to_string(), numeric: false, sql_type: String::new(), nullable: true }));
+        out.extend(col.iter().flatten().map(|v| Column { table: None, name: v.to_string(), numeric: false, sql_type: String::new(), nullable: true, fields: Vec::new() }));
         ensure!(out.len() <= 1000, "PIVOT: more than 1,000 values; name them with IN (…)");
     }
     Ok(out)
@@ -1176,7 +1182,7 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s);
+        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty();
         let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
         let cols = match wanted && !from.is_empty() {
             true => {
@@ -1207,6 +1213,7 @@ impl VisitorMut for Friendly {
                 lateral(s, &cols);
                 with_aliases(s, &cols)?;
                 expand_columns(s, &cols)?;
+                star_fields(s, &cols)?;
                 rename(s, &cols)?;
             }
             sample(s)
@@ -2499,6 +2506,50 @@ fn reference(c: &Column, cols: &[Column]) -> String {
     }
 }
 
+/// The names of a select's `x.*` items where `x` is no table of its FROM: DuckDB's STRUCT column's fields (`s.*`).
+fn struct_stars(s: &Select) -> Vec<String> {
+    let alias = |a: &Option<TableAlias>| a.as_ref().map(|a| a.name.value.to_lowercase());
+    let named = |t: &TableFactor| match t {
+        TableFactor::Table { name, alias: a, .. } => alias(a).or_else(|| name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_lowercase())),
+        TableFactor::Derived { alias: a, .. } | TableFactor::TableFunction { alias: a, .. } | TableFactor::Function { alias: a, .. } | TableFactor::UNNEST { alias: a, .. } | TableFactor::NestedJoin { alias: a, .. } => alias(a),
+        _ => None,
+    };
+    let tables: Vec<String> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(named).collect();
+    s.projection.iter().filter_map(|i| match i {
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => n.0[0].as_ident().map(|i| i.value.clone()),
+        _ => None,
+    }).filter(|n| !tables.contains(&n.to_lowercase())).collect()
+}
+
+/// Each `s.*` of `struct_stars` as its STRUCT's fields, `s['a'] AS a, s['b'] AS b`; one that names no STRUCT column is
+/// left as written (DataFusion then says there's no table of that name).
+fn star_fields(s: &mut Select, cols: &[Column]) -> Result<()> {
+    let stars = struct_stars(s);
+    if stars.is_empty() {
+        return Ok(());
+    }
+    let mut out = Vec::with_capacity(s.projection.len());
+    for item in std::mem::take(&mut s.projection) {
+        let col = match &item {
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => {
+                let star = n.0[0].as_ident().map(|i| i.value.clone()).unwrap_or_default();
+                stars.contains(&star).then(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&star) && !c.fields.is_empty())).flatten()
+            }
+            _ => None,
+        };
+        match col {
+            Some(c) => {
+                for f in &c.fields {
+                    out.push(SelectItem::ExprWithAlias { expr: expr(&format!("{}[{}]", name(&c.name), quote(f)))?, alias: Ident::with_quote('"', f.clone()) });
+                }
+            }
+            None => out.push(item),
+        }
+    }
+    s.projection = out;
+    Ok(())
+}
+
 fn has_columns(s: &Select) -> bool {
     let found = |e: &Expr| crate::walk::visit_expressions(e, |e| match columns_call(e) {
         Some(_) => ControlFlow::Break(()),
@@ -3140,6 +3191,14 @@ mod tests {
         assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "(array_max(l))");
         assert_eq!(crate::codes::of(&call("list_aggregate(l, 'median')").unwrap_err()), "42883");
         assert!(wanted("SELECT l[:2] FROM t") && wanted("SELECT l[2:] FROM t") && wanted("SELECT time_bucket(i, ts) FROM t") && wanted("SELECT fsum(x) FROM t"));
+        // (`s.*` of a STRUCT column: a qualifier that names no table of the FROM)
+        let select = |sql: &str| match *crate::expander::parse_query(sql).unwrap().body {
+            SetExpr::Select(s) => *s,
+            _ => unreachable!(),
+        };
+        assert_eq!(struct_stars(&select("SELECT s.*, t.*, x.*, T.* FROM t JOIN u AS x ON true")), vec!["s".to_string()]);
+        assert!(struct_stars(&select("SELECT d.* FROM (SELECT 1 AS a) AS d")).is_empty());
+        assert!(wanted("SELECT s.* FROM t"));
     }
 
     #[test]
@@ -3167,7 +3226,7 @@ mod tests {
     #[test]
     fn a_select_reads_an_alias_of_its_own_list_unless_a_column_has_the_name() {
         // (DuckDB's lateral column alias, scales1201/D1)
-        let col = |name: &str| Column { table: None, name: name.into(), numeric: true, sql_type: "INTEGER".into(), nullable: true };
+        let col = |name: &str| Column { table: None, name: name.into(), numeric: true, sql_type: "INTEGER".into(), nullable: true, fields: Vec::new() };
         let select = |sql: &str| match *query(sql).unwrap().body {
             SetExpr::Select(s) => *s,
             _ => unreachable!(),

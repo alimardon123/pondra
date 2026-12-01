@@ -148,6 +148,7 @@ FORMS = {
     "epoch_ms both ways, make_date, date parts": "SELECT epoch_ms(0) AS a, make_date(2026, 1, 2) AS b, dayofweek(DATE '2026-12-01') AS c, last_day(DATE '2026-02-03') AS d, epoch_ms(TIMESTAMP '2026-03-17 10:00:00.123') AS e, epoch_ms(1700000000123) AS f",
     "time_bucket": "SELECT time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-01-01 10:35:00') AS a, time_bucket(INTERVAL '1 week', TIMESTAMP '2026-03-17 10:00:00') AS b, time_bucket(INTERVAL '1 month', TIMESTAMP '2026-03-17 10:00:00') AS c, time_bucket(INTERVAL '1 week', DATE '2026-03-17') AS d, time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-03-17 10:35:00', INTERVAL '15 minutes') AS e",
     "COLUMNS(* EXCLUDE (…)) in an aggregate": "SELECT max(COLUMNS(* EXCLUDE (l, s, g))) FROM t UNION ALL SELECT min(COLUMNS(* EXCLUDE (l, s, g))) FROM t",
+    "struct star s.*": "SELECT s.*, id FROM t",
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
 }
 
@@ -160,7 +161,6 @@ GAPS = {
     "prefix alias in FROM": ("SELECT v.id FROM v: u", "2026-12-15", "refused", "DuckDB 1.2's `name: table` in a FROM"),
     "positional column #1": ("SELECT #1, #2 FROM u", "2027-01-15", "refused", "`#n` for the n-th column"),
     "list_reduce": ("SELECT list_reduce([1,2,3], (a, b) -> a + b) AS d", "2027-01-15", "refused", "list_reduce: DataFusion's lambdas take one value"),
-    "struct star s.*": ("SELECT s.* FROM t", "2026-12-15", "refused", "a struct column's fields as columns"),
     "IN a list": ("SELECT 2 IN [1, 2] AS a", "2027-01-15", "refused", "x IN [list]"),
     "TRY(expr)": ("SELECT TRY(CAST('x' AS INTEGER)) AS a", "2027-01-15", "refused", "TRY(expression): NULL where it fails"),
     "MAP(VARCHAR, INTEGER) column type": (["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1})", "SELECT m['a'] AS a FROM mt"], "2027-01-15", "refused", "DuckDB's MAP(k, v) as a column's type: DataFusion's SQL reads no MAP type, so it waits for Pondra's own type names (STRUCT(…) is read as STRUCT<…>)"),
