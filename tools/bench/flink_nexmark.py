@@ -1,23 +1,37 @@
-"""Flink's side of `nexmark.py` (PyFlink, a local MiniCluster, streaming mode): the three streams
-from bounded datagen sources (in Flink's own process: no ingest cost), each query alone into a
-blackhole sink, then all of them over one set of sources. Prints one JSON line.
+"""Flink's side of `nexmark.py` (PyFlink, streaming mode): the three streams from bounded datagen
+sources (in Flink's own process: no ingest cost), each query alone into a blackhole sink, then all of
+them over one set of sources. Prints one JSON line. Where it runs: a local MiniCluster, or with
+`remote` (nexmark.py --flink-remote, flink.sh's cluster) the cluster, its slots `parallelism`.
 `check`: instead, each stream's counts and sums, in batch mode, to compare with DuckDB's rows.
   flink_nexmark.py SPEC_JSON"""
 import json, os, sys, tempfile, time
 t0 = time.time()
+from pyflink.common import Configuration
 from pyflink.table import EnvironmentSettings, TableEnvironment
 spec = json.load(open(sys.argv[1]))
-batch = spec["check"]
-env = TableEnvironment.create(EnvironmentSettings.in_batch_mode() if batch else EnvironmentSettings.in_streaming_mode())
+batch, remote = spec["check"], spec.get("remote")
+if remote:  # (the executor is chosen when the environment is made: the cluster's REST API is its address, and no MiniCluster starts)
+    host, port = remote.rsplit(":", 1)
+    cluster = Configuration()
+    cluster.set_string("execution.target", "remote")
+    cluster.set_string("rest.address", host)
+    cluster.set_integer("rest.port", int(port))
+    settings = EnvironmentSettings.new_instance().with_configuration(cluster)
+    settings = (settings.in_batch_mode() if batch else settings.in_streaming_mode()).build()
+else:
+    settings = EnvironmentSettings.in_batch_mode() if batch else EnvironmentSettings.in_streaming_mode()
+env = TableEnvironment.create(settings)
 conf = env.get_config()
-conf.set("parallelism.default", "2")
+conf.set("parallelism.default", str(spec.get("parallelism") or 2))
 # (Memory: in a local MiniCluster Flink runs inside PyFlink's gateway JVM and ignores taskmanager.memory.process.size;
 # its heap is JVM_ARGS's -Xmx, which nexmark.py sets. At the JVM's default, a quarter of RAM, q9's state on the heap
 # stalled garbage collection until the job's heartbeat timed out at 10M events, and with 10 GB all twenty queries
-# at once did. `state` rocksdb keeps state in RocksDB, off the heap, as Flink's own Nexmark setup does.)
+# at once did. `state` rocksdb keeps state in RocksDB, off the heap, as Flink's own Nexmark setup does. A cluster's
+# memory is its own config (flink.sh), so the local settings below are not set for it.)
 if spec.get("state") == "rocksdb":
     conf.set("state.backend.type", "rocksdb")
-    conf.set("taskmanager.memory.managed.size", spec["managed"])  # (RocksDB's memory: local execution keeps a size it is given)
+    if not remote:
+        conf.set("taskmanager.memory.managed.size", spec["managed"])  # (RocksDB's memory: local execution keeps a size it is given)
 conf.set("table.local-time-zone", "UTC")
 conf.set("table.exec.mini-batch.enabled", "true")  # (Flink's advice for aggregations)
 conf.set("table.exec.mini-batch.allow-latency", "200 ms")
@@ -29,10 +43,14 @@ for s, cols in spec["streams"].items():
     env.execute_sql(f"""CREATE TABLE {s} (k BIGINT, {computed}{'' if batch else ', WATERMARK FOR date_time AS date_time'})
         WITH ('connector'='datagen', 'fields.k.kind'='sequence', 'fields.k.start'='0', 'fields.k.end'='{max(n - 1, 0)}', 'number-of-rows'='{n}',
               'rows-per-second'='1000000000')""")
-side = tempfile.mkdtemp(prefix="flink-side-")
-with open(os.path.join(side, "side.csv"), "w") as f:
-    f.writelines(f"{i},{label}\n" for i, label in spec["side_input"])
-env.execute_sql(f"CREATE TABLE side_input (id BIGINT, label STRING) WITH ('connector'='filesystem', 'path'='{side}', 'format'='csv')")
+if remote:  # (a cluster's TaskManagers can't read this machine's files: the same 10,000 rows, a bounded datagen table)
+    env.execute_sql("CREATE TABLE side_input (k BIGINT, id AS k, label AS CONCAT('label-', CAST(MOD(k, 97) AS STRING))) WITH ('connector'='datagen', "
+                    "'fields.k.kind'='sequence', 'fields.k.start'='0', 'fields.k.end'='9999', 'number-of-rows'='10000')")
+else:
+    side = tempfile.mkdtemp(prefix="flink-side-")
+    with open(os.path.join(side, "side.csv"), "w") as f:
+        f.writelines(f"{i},{label}\n" for i, label in spec["side_input"])
+    env.execute_sql(f"CREATE TABLE side_input (id BIGINT, label STRING) WITH ('connector'='filesystem', 'path'='{side}', 'format'='csv')")
 
 if batch:
     out = {"engine": "flink", "check": {}}
