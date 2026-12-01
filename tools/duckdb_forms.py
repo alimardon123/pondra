@@ -133,6 +133,7 @@ FORMS = {
     "range table function": "SELECT * FROM range(3)",
     "generate_series table function": "SELECT * FROM generate_series(1, 3)",
     "a series named by its alias (Postgres's too)": "SELECT bid, r FROM generate_series(1, 2) AS bid, range(2) AS r",
+    "mode and quantile_cont": "SELECT mode(k) AS m, quantile_cont(x, 0.5) AS q, median(x) AS me FROM t",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -160,7 +161,6 @@ GAPS = {
     "list_aggregate and list_has": ("SELECT list_aggregate([1, 2, 3], 'sum') AS a, list_has_any([1, 2], [2, 3]) AS b, list_contains([1, 2], 2) AS c", "2026-12-15", "refused", "list_aggregate"),
     "struct_insert": ("SELECT struct_insert({'a': 1}, b := 2) AS b", "2026-12-15", "refused", "struct_insert: a field added to a struct"),
     "histogram": ("SELECT histogram(k) AS h FROM t", "2026-12-15", "refused", "histogram(x)"),
-    "mode and quantile_cont": ("SELECT mode(k) AS m, quantile_cont(x, 0.5) AS q, median(x) AS me FROM t", "2026-12-15", "refused", "mode(x)"),
     "product, fsum, favg": ("SELECT product(k + 1) AS a, fsum(x) AS b, favg(x) AS c FROM t", "2026-12-15", "refused", "product, fsum, favg"),
     "kurtosis, skewness, entropy": ("SELECT kurtosis(x) AS a, skewness(x) AS b, entropy(k) AS c FROM t", "2027-01-15", "refused", "kurtosis, skewness, entropy"),
     "epoch_ms, make_date, date parts": ("SELECT epoch_ms(0) AS a, make_date(2026, 1, 2) AS b, dayofweek(DATE '2026-12-01') AS c, last_day(DATE '2026-02-03') AS d", "2026-12-15", "refused", "epoch_ms"),
