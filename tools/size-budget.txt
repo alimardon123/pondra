@@ -9,7 +9,12 @@
 # passed this line already on 11-14, at 160,004,688 and 57,527,392 (16d7a4b8, run 43604524256), its growth since 11-03
 # (3.7 MB, 2.3%), which only a pull request that changes the lock file measures against this line. #831 adds a struct.
 # Again about 2% for growth.
-linux-x64 163500000 58700000
+# 12-01, #1074 (12-01 audit M3 and L8: COPY in 32 MB sets, HTTP trailers; it names http-body, so the lock file changes and
+# its own build is held to this line): the program 163,620,192 bytes, its download 58,609,822 (run 46645593375), 120 KB past
+# the line. Main's last measure was 162,315,280 and 58,336,184 (4f2cd54, 11-30 16:25, run 46461671617), and main took about
+# 280 commits since, none measured here: most of the 1.3 MB is main's own growth. This PR's own bytes are COPY's chunking,
+# the trailers' body and the notices kept for a portal; http-body was already in the program through axum. Again about 2%.
+linux-x64 166900000 59800000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the
@@ -27,4 +32,5 @@ linux-x64 163500000 58700000
 # with 11.8a and 11.8b on top (run 46473052934) was 96,424,348, so main itself grew at least 104 KB since then: most of the
 # bytes over are main's own growth since 11-09. 11.7's own are its rule in skew.rs and the two sides' takes in spmd.rs.
 # Again about 2% for growth.
-linux-x64-release 339300000 98500000
+# 12-01, #1074: raised with linux-x64 above, by twice its bytes (3.4 MB there, 6.8 MB here).
+linux-x64-release 346100000 100700000
