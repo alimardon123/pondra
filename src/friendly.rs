@@ -58,7 +58,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "object_construct", "isnull", "charindex", "convert", "try_convert", "getdate", "sysdatetime", "eomonth", "datepart", "curdate", "unix_timestamp", "unix_seconds", "timestamp_seconds",
         "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
-        "timestamp_ntz", "time", "vector",
+        "timestamp_ntz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
+        "regexp_full_match", "make_timestamp",
     ];
     forms.extend(tables);
     vec![
@@ -125,7 +126,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -1833,7 +1834,36 @@ fn expression(e: &mut Expr) -> Result<()> {
                     };
                     *e = grouped(expr(&format!("first_value({x} ORDER BY {by} {} NULLS LAST) FILTER (WHERE {only})", if desc { "DESC" } else { "ASC" }))?);
                 }
+                // (DuckDB's n greatest or least: `max(x, n)`, `arg_max(arg, val, n)`, a list of them, the first first)
+                ("max" | "min", 2) | ("max_by" | "arg_max" | "min_by" | "arg_min", 3) => {
+                    ensure!(f.over.is_none(), "{n}(…, n) OVER (…): the n greatest or least are an aggregate's, not a window's");
+                    let desc = n.starts_with("max") || n == "arg_max";
+                    let (x, by, many) = match a.len() {
+                        2 => (a[0].to_string(), a[0].to_string(), a[1].to_string()),
+                        _ => (a[0].to_string(), a[1].to_string(), a[2].to_string()),
+                    };
+                    let only = match &f.filter {
+                        Some(w) => format!("({w}) AND ({by}) IS NOT NULL"),
+                        None => format!("({by}) IS NOT NULL"),
+                    };
+                    *e = grouped(expr(&format!("array_slice(array_agg({x} ORDER BY {by} {}) FILTER (WHERE {only}), 1, {many})", if desc { "DESC" } else { "ASC" }))?);
+                }
                 ("string_split" | "str_split" | "split", 2) => f.name = ObjectName::from(vec![Ident::new("string_to_array")]),
+                // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
+                ("first", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
+                ("last", 1) => f.name = ObjectName::from(vec![Ident::new("last_value")]),
+                ("approx_count_distinct", 1) => f.name = ObjectName::from(vec![Ident::new("approx_distinct")]),
+                ("list_value" | "list_pack", _) => f.name = ObjectName::from(vec![Ident::new("make_array")]),
+                // (DuckDB's `struct_pack(a := 1, b := 'x')`, each field a named argument: named_struct('a', 1, 'b', 'x'))
+                ("struct_pack", _) => {
+                    let FunctionArguments::List(l) = &f.args else { bail!("struct_pack(name := value, …): each field is a named argument") };
+                    let fields = l.args.iter().map(|x| match x {
+                        FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. } => Ok(format!("{}, {v}", quote(&name.value))),
+                        _ => Err(crate::codes::coded("42601", "struct_pack(name := value, …): each field is a named argument, as struct_pack(a := 1, b := 'x')")),
+                    }).collect::<Result<Vec<_>>>()?;
+                    ensure!(!fields.is_empty(), "struct_pack(name := value, …): a struct has at least one field");
+                    *e = grouped(expr(&format!("named_struct({})", fields.join(", ")))?);
+                }
                 // (DuckDB's dates and patterns, and the part-first DATEDIFF and DATEADD of Snowflake and SQL Server: `dates`)
                 ("strftime" | "strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "timestampadd" | "timeadd", _) => {
                     if let Some(text) = dates(&n, &a)? {
@@ -2641,6 +2671,30 @@ mod tests {
         let mut q = query("SELECT TOP 2 id FROM t LIMIT 3").unwrap();
         assert_eq!(crate::codes::of(&top(&mut q).unwrap_err()), "42601");
         assert!(wanted("SELECT TOP 3 id FROM t") && wanted("SELECT CAST(x AS INT64)") && wanted("SELECT GROUP_CONCAT(s) FROM t") && !wanted("SELECT topping FROM t"));
+    }
+
+    #[test]
+    fn duckdbs_function_names_are_pondras() {
+        // (scales1201/D1: each against DuckDB in `harness.py duckdb_forms`)
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| e.to_string())
+        };
+        assert_eq!(call("max(x, 2)").unwrap(), "array_slice(array_agg(x ORDER BY x DESC) FILTER (WHERE (x) IS NOT NULL), 1, 2)");
+        assert_eq!(call("arg_min(y, x, 3) FILTER (WHERE k > 1)").unwrap(), "array_slice(array_agg(y ORDER BY x ASC) FILTER (WHERE (k > 1) AND (x) IS NOT NULL), 1, 3)");
+        assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("not a window's"));
+        assert_eq!(call("max(x)").unwrap(), "max(x)");
+        assert_eq!(call("first(id ORDER BY id)").unwrap(), "first_value(id ORDER BY id)");
+        assert_eq!(call("last(x) OVER (ORDER BY id)").unwrap(), "last_value(x) OVER (ORDER BY id)");
+        assert_eq!(call("approx_count_distinct(k)").unwrap(), "approx_distinct(k)");
+        assert_eq!(call("list_value(1, 2)").unwrap(), "make_array(1, 2)");
+        assert_eq!(call("struct_pack(a := 1, b := 'x')").unwrap(), "named_struct('a', 1, 'b', 'x')");
+        assert_eq!(crate::codes::of(&call("struct_pack(1, b := 'x')").unwrap_err()), "42601");
+        assert_eq!(call("count_if(k = 1)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END)");
+        assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
+        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('^(?:', '[pq]', ')$'))");
+        assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
+        assert!(wanted("SELECT max(x, 2) FROM t") && wanted("SELECT first(x) FROM t") && !wanted("SELECT max(x), min(y) FROM t") && !wanted("SELECT x FROM t ORDER BY x NULLS FIRST"));
     }
 
     #[test]

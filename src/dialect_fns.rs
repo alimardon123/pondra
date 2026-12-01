@@ -132,7 +132,17 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("timestampdiff", 3) => {
             return Err(crate::codes::coded("42883", format!("TIMESTAMPDIFF counts whole units in MySQL and part boundaries in Snowflake, so it isn't taken: date_diff('{}', {}, {}) counts the boundaries, as DuckDB does", a[0].to_string().to_lowercase(), a[1], a[2])));
         }
-        ("countif", 1) => format!("count(CASE WHEN {} THEN 1 END)", a[0]),
+        ("countif" | "count_if", 1) => format!("count(CASE WHEN {} THEN 1 END)", a[0]),
+        // (DuckDB's: ISO's day of the week, Monday 1 to Sunday 7; a whole match of a pattern; a moment from its parts,
+        // the seconds with a fraction, or from microseconds since 1970)
+        ("isodow", 1) => format!("CAST((CAST(date_part('dow', {}) AS BIGINT) + 6) % 7 + 1 AS BIGINT)", a[0]),
+        ("regexp_full_match", 2) => format!("regexp_like({}, concat('^(?:', {}, ')$'))", a[0], a[1]),
+        ("regexp_full_match", 3) => format!("regexp_like({}, concat('^(?:', {}, ')$'), {})", a[0], a[1], a[2]),
+        ("make_timestamp", 1) => format!("to_timestamp_micros({})", a[0]),
+        ("make_timestamp", 6) => format!(
+            "(CAST(make_date({}, {}, {}) AS TIMESTAMP) + CAST({} AS BIGINT) * INTERVAL '1 hour' + CAST({} AS BIGINT) * INTERVAL '1 minute' + CAST(round(CAST({} AS DOUBLE) * 1000000) AS BIGINT) * INTERVAL '1 microsecond')",
+            a[0], a[1], a[2], a[3], a[4], a[5]
+        ),
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
         // (BigQuery's order, the part a word after the value; `date_trunc('month', d)` is Pondra's own)
