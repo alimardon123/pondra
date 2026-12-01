@@ -66,7 +66,7 @@ pub const EVERY: &[Part] = &[Part::Column, Part::Table, Part::View, Part::Schema
 
 /// The names a key may not take: `pondra.parts`' own columns, and the fields MCP's `list_tables` writes beside a
 /// column's and an object's meaning (`find::parts_batch`, `mcp::list`), so a key never stands in for one.
-const TAKEN: &[&str] = &["kind", "lake", "schema", "object", "object_kind", "name", "type", "comment", "definition", "columns", "sql", "about"];
+const TAKEN: &[&str] = &["kind", "lake", "schema", "object", "object_kind", "name", "type", "comment", "definition", "columns", "sql", "about", "table", "view", "key", "merge"];
 
 /// The registry's keys of what things mean, each name once.
 #[derive(Default)]
@@ -289,16 +289,16 @@ fn options(rest: &str) -> Result<Vec<(String, ast::Expr)>> {
 /// A table's own options (`ALTER TABLE t SET (…)`): its RESET takes off what it means, not these (yet).
 const TABLE_OPTIONS: &[&str] = &["publish", "cluster_by", "ttl", "order_by", "retention", "partition_by", "file_format"];
 
+/// `comment`: the core's own key, of every part, with or without the semantic extension. It writes the field `COMMENT ON`
+/// writes (`objects::comment_key`), never the meaning's map.
+const COMMENT: Key = Key { name: "comment", holds: Holds::Text, about: "what COMMENT ON says of it", on: EVERY, later: None };
+
 /// The key of this name for `c`'s part, or why there is none: one for later is refused saying when; one that isn't
 /// said of this part, or an unknown one, names the keys that are.
 fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     let part = c.part();
-    if name == "comment" {
-        let on = match &c.column {
-            Some(col) => format!("COLUMN {}.{}", c.name, crate::objects::ident(col)),
-            None => format!("{} {}", c.on.sql(), c.name),
-        };
-        return Err(crate::codes::coded("0A000", format!("comment: COMMENT ON {on} IS '…' writes a {}'s comment", part.word())));
+    if name == COMMENT.name {
+        return Ok(&COMMENT);
     }
     if c.on == On::Table && c.column.is_none() && (TABLE_OPTIONS.contains(&name) || name.contains('.')) {
         return Err(crate::codes::coded("0A000", format!("{name} is one of {}'s options: ALTER TABLE {} SET ({name} = …) changes it, and RESET takes off what the table means (label, …)", c.name, c.name)));
@@ -419,9 +419,10 @@ fn changed(mut about: About, c: &Change) -> About {
 }
 
 /// Leader, under the lake's lock: one change of what a column, a table, a view or a schema means.
-pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
+pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
+    let comment = comment_of(&mut c);
     if c.on == On::Schema {
-        return schema(lake, c).await;
+        return schema(lake, c, comment).await;
     }
     let (other, name) = crate::ddl::resolve(lake, &c.name).await?;
     ensure!(other.is_none(), "{name} is an attached lake's: describe it from a node of that lake");
@@ -444,7 +445,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         };
         let has = |col: &str| outputs.iter().any(|n| n == col);
         levels_there(&c, &name, &has)?;
-        let about = match &c.column {
+        let (about, noted) = match &c.column {
             Some(col) => {
                 if !has(col) {
                     return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col)));
@@ -453,15 +454,15 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 if !about.is_empty() {
                     v.about.insert(col.clone(), about.clone());
                 }
-                about
+                (about, crate::objects::comment_key("column", &format!("{name}/{col}"))) // (a view's columns by their names)
             }
             None => {
                 v.own = changed(std::mem::take(&mut v.own), &c);
-                v.own.clone()
+                (v.own.clone(), crate::objects::comment_key("relation", &name))
             }
         };
-        lake.cat.commit(vec![(crate::ddl::query_key(&name), crate::store::json(&v))], &[]).await?;
-        return Ok(answer(&c, &name, &about));
+        commit(lake, (crate::ddl::query_key(&name), crate::store::json(&v)), (noted, &comment)).await?;
+        return Ok(answer(&c, &name, &about, &comment));
     }
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else {
         return Err(crate::codes::coded("42P01", format!("no {} {name}", c.on.sql().to_lowercase())));
@@ -470,26 +471,49 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     if format < crate::format::LISTS {
         return Err(crate::codes::coded("0A000", format!("what a table means is kept from lake format {}, and this lake is format {format}: it rises once every node runs this release", crate::format::LISTS)));
     }
-    let about = match &c.column {
+    let (about, noted) = match &c.column {
         Some(col) => {
             let Some(stored) = m.stored(col).map(str::to_string) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
             let about = changed(m.col(&stored).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default(), &c);
             m.set_about(&stored, about.clone());
-            about
+            (about, crate::objects::comment_key("column", &format!("{name}/{stored}"))) // (a table's columns by their stored names)
         }
         None => {
             levels_there(&c, &name, &|col| m.stored(col).is_some())?;
             m.about = changed(std::mem::take(&mut m.about), &c);
-            m.about.clone()
+            (m.about.clone(), crate::objects::comment_key("relation", &name))
         }
     };
-    lake.cat.commit(vec![(table_key(&name), crate::store::json(&m))], &[]).await?;
-    Ok(answer(&c, &name, &about))
+    commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment)).await?;
+    Ok(answer(&c, &name, &about, &comment))
+}
+
+/// `c`'s `comment` key, taken out of its change (it is never a key of the meaning's map): Some(Some(text)) sets the
+/// comment, Some(None) takes it off (RESET, or `''`), None leaves it.
+fn comment_of(c: &mut Change) -> Option<Option<String>> {
+    let set = c.set.iter().position(|(k, _)| k == COMMENT.name).map(|i| c.set.remove(i).1);
+    let reset = c.reset.iter().position(|k| k == COMMENT.name).map(|i| c.reset.remove(i));
+    match (set, reset) {
+        (Some(v), _) => Some(v.as_str().filter(|s| !s.is_empty()).map(String::from)),
+        (None, Some(_)) => Some(None),
+        (None, None) => None,
+    }
+}
+
+/// The entry, and its comment as `comment_of` says under its key (`objects::comment_key`), in one commit.
+async fn commit(lake: &Lake, entry: (String, Vec<u8>), (noted, comment): (String, &Option<Option<String>>)) -> Result<()> {
+    let (mut puts, mut gone) = (vec![entry], vec![]);
+    match comment {
+        Some(Some(text)) => puts.push((noted, crate::store::json(text))),
+        Some(None) => gone.push(noted),
+        None => {}
+    }
+    lake.cat.commit(puts, &gone).await
 }
 
 /// A schema's meaning, on its entry (`ddl::Schema`). public has none: it is the database's own, and COMMENT ON
 /// DATABASE says what the database is for.
-async fn schema(lake: &Lake, c: Change) -> Result<Value> {
+async fn schema(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Result<Value> {
     let name = c.name.clone();
     if name == crate::text::PUBLIC {
         return Err(crate::codes::coded("0A000", "public is the database's own schema: COMMENT ON DATABASE says what the database is for, and a schema of its own (CREATE SCHEMA) can say more"));
@@ -499,12 +523,12 @@ async fn schema(lake: &Lake, c: Change) -> Result<Value> {
         return Err(crate::codes::coded("3F000", crate::ddl::no_schema(&name)));
     };
     s.about = changed(std::mem::take(&mut s.about), &c);
-    lake.cat.commit(vec![(key, crate::store::json(&s))], &[]).await?;
-    Ok(answer(&c, &name, &s.about))
+    commit(lake, (key, crate::store::json(&s)), (crate::objects::comment_key("schema", &name), &comment)).await?;
+    Ok(answer(&c, &name, &s.about, &comment))
 }
 
-/// The answer: the object, the column if one, and what it means now.
-fn answer(c: &Change, name: &str, about: &About) -> Value {
+/// The answer: the object, the column if one, what it means now, and its comment if the change said one.
+fn answer(c: &Change, name: &str, about: &About, comment: &Option<Option<String>>) -> Value {
     let mut a = match c.on {
         On::Schema => j!({"schema": name}),
         _ => j!({"table": name}),
@@ -513,6 +537,9 @@ fn answer(c: &Change, name: &str, about: &About) -> Value {
         a["column"] = j!(col);
     }
     a["about"] = j!(about);
+    if let Some(said) = comment {
+        a["comment"] = j!(said);
+    }
     a
 }
 
@@ -566,7 +593,6 @@ mod tests {
         assert_eq!(read("ALTER TABLE t ALTER COLUMN c SET (label = '')").unwrap().set[0].1, j!(""), "an empty one takes it off");
         assert_eq!(said("ALTER TABLE t ALTER COLUMN c SET (labl = 'x')"), "labl: a column's meaning takes label, synonyms and unit");
         assert_eq!(said("ALTER TABLE t ALTER COLUMN c SET (over_time = 'last')"), "over_time: later");
-        assert_eq!(said("ALTER TABLE t ALTER COLUMN c SET (comment = 'x')"), "comment: COMMENT ON COLUMN t.c IS '…' writes a column's comment");
         assert_eq!(said("ALTER TABLE t ALTER COLUMN c SET (label = 1)"), "label takes a quoted string, not 1");
         assert_eq!(said("ALTER TABLE t ALTER COLUMN c SET (synonyms = [1])"), "synonyms takes a list of quoted strings (['a', 'b']), not [1]");
         assert_eq!(said("ALTER TABLE t ALTER COLUMN c SET (label = 'a', label = 'b')"), "label is given twice");
@@ -588,7 +614,10 @@ mod tests {
         assert_eq!(read("ALTER MATERIALIZED VIEW m RESET (label)").unwrap().on, On::MaterializedView);
         assert_eq!(said("ALTER SCHEMA crm SET (unit = 'USD')"), "unit: a schema's meaning takes label and synonyms");
         assert_eq!(said("ALTER SCHEMA crm SET (hierarchy = 'a > b')"), "hierarchy: a schema's meaning takes label and synonyms");
-        assert_eq!(said("ALTER VIEW v SET (comment = 'x')"), "comment: COMMENT ON VIEW v IS '…' writes a view's comment");
+        let mut c = read("ALTER VIEW v SET (comment = 'Orders, one a row', label = 'Orders')").unwrap();
+        assert_eq!((comment_of(&mut c), c.set.len()), (Some(Some("Orders, one a row".to_string())), 1), "a comment is COMMENT ON's, never the map's");
+        let mut c = read_in(&mut Words::of("ALTER TABLE t ALTER COLUMN c RESET (comment)").unwrap(), &[]).unwrap();
+        assert_eq!((comment_of(&mut c), c.reset.len()), (Some(None), 0), "the core's own key, without the semantic extension too");
         assert_eq!(said("ALTER TABLE t RESET (ttl)"), "ttl is one of t's options: ALTER TABLE t SET (ttl = …) changes it, and RESET takes off what the table means (label, …)");
         assert_eq!(said("ALTER VIEW v SET (hierarchy = 'a >> b')"), "hierarchy: a level is a column's name, with > between levels and ; between hierarchies ('category > product; region > country'), not 'a >> b'");
         assert_eq!(levels("a > b; c"), vec![vec!["a", "b"], vec!["c"]]);
