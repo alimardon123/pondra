@@ -393,23 +393,28 @@ fn found_rows(all: &[Found]) -> String {
     format!("(SELECT * FROM (VALUES {values}) AS find(\"rank\", \"is\", kind, lake, schema, object, name, about, matched){only})")
 }
 
-/// The catalog's tools for agents (MCP), each a query: `find` now.
+/// The catalog's tools for agents (MCP), each a query: `find` and `questions` now.
 pub fn mcp_tools() -> Vec<Value> {
     vec![j!({"name": "find", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "words to look for"},
             "kind": {"type": "string", "description": "only this kind: table, view, column, key, link, …"}}, "required": ["text"]},
         "description": "Find tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, \
             and the concepts Pondra has under other products' names (\"field\" finds column, \"relationship\" finds link). \
-            Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."})]
+            Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
+        j!({"name": "questions", "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema"}}, "required": []},
+        "description": "The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. \
+            Each row: schema, object, name, question (in words), sql (the query that answers it; run it with query)."})]
 }
 
 /// Is `name` one of the catalog's tools?
-pub fn is_tool(name: &str) -> bool { name == "find" }
+pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions") }
 
 /// The SQL a catalog tool runs, from its arguments.
 pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
     match name {
         "find" => find_call(args),
+        "questions" => questions_call(args),
         other => bail!("no catalog tool {other}"),
     }
 }
@@ -420,6 +425,13 @@ fn find_call(args: &Value) -> Result<String> {
     let text = args["text"].as_str().context("find takes text: the words to look for")?;
     let kind = args["kind"].as_str().map(|k| format!(", kind => {}", quote(k))).unwrap_or_default();
     Ok(format!("SELECT * FROM pondra.find({}{kind})", quote(text)))
+}
+
+/// `questions`' arguments as its call: the verified questions (`pondra.parts`, `kind = 'question'`), one object's when named.
+fn questions_call(args: &Value) -> Result<String> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let object = args["object"].as_str().map(|o| format!(" AND object = {}", quote(o))).unwrap_or_default();
+    Ok(format!("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question'{object} ORDER BY schema, object, name"))
 }
 
 /// `pondra.objects` and, when `parts` (a query names it), `pondra.parts`, as batches of `all`'s rows.
@@ -595,5 +607,13 @@ mod tests {
         assert_eq!(sql(j!({"text": "it's", "kind": "column"})), Ok("SELECT * FROM pondra.find('it''s', kind => 'column')".to_string()));
         assert!(sql(j!({})).is_err());
         assert!(is_tool("find") && !is_tool("query"));
+    }
+
+    #[test]
+    fn the_questions_tool_reads_the_parts() {
+        let sql = |args: Value| mcp_sql("questions", &args).map_err(|e| e.to_string());
+        assert_eq!(sql(j!({})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' ORDER BY schema, object, name".to_string()));
+        assert_eq!(sql(j!({"object": "o'k"})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' AND object = 'o''k' ORDER BY schema, object, name".to_string()));
+        assert!(is_tool("questions"));
     }
 }

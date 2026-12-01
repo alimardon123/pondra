@@ -225,6 +225,8 @@ drop. [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things) list
 `question`, its words as its comment and its query as its definition, and `pondra.find` finds it by its
 words. Only a view and a schema of its own keep questions; `public` has none.
 
+An agent over [MCP](/pondra/reference/mcp/) gets them with the `questions` tool, each with its query.
+
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says

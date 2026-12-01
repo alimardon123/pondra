@@ -20,6 +20,7 @@ read [AI agents (MCP)](/pondra/guides/agents/).
 | `write` | `sql`, `job` (optional) | runs `INSERT`, `UPDATE`, `DELETE` (on any table) and `CALL`, `CREATE`, `ALTER` or `DROP` of tables, views, materialized views and schemas, and `BEGIN`, `COMMIT` and `ROLLBACK`. Outside a transaction, a write is committed and durable when it answers. `job` is an id for the write: sent again with the same id, it is applied once. Inside a session's transaction, it is committed at `COMMIT` ([below](#sessions-and-transactions)) |
 | `changes` | `table`, `after` (optional) | what was committed to a table after a position: every insert, update and delete, about 1000 rows at a time, in the format `query` answers (`columns` once, `rows` as arrays), and the `position` to ask from next |
 | `find` | `text`, `kind` (optional) | finds tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, and Pondra's concepts by other products' names: the rows `pondra.find(text)` gives in SQL |
+| `questions` | `object` (optional) | the verified questions, each with the query that answers it: `schema`, `object`, `name`, `question` (in words) and `sql` (run it with `query`). `object` gives only the questions on that view or schema. In SQL, they are the rows of `pondra.parts` whose `kind` is `question` |
 
 `list_tables` names column types as Arrow does (`Int64`, `Utf8`). `write` answers what the same
 statement answers over [HTTP](/pondra/reference/http/#run-sql): `{"rows": 1}` for an `INSERT`, or
@@ -92,7 +93,7 @@ mcp '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query","arg
 
 ```text
 2025-06-18 pondra ['capabilities', 'instructions', 'protocolVersion', 'serverInfo']
-['list_tables', 'query', 'write', 'changes', 'find', 'add_note']
+['list_tables', 'query', 'write', 'changes', 'find', 'questions', 'add_note']
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"rows\":1}"}],"isError":false}}
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"rows\":1}"}],"isError":false}}
 {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"id\",\"type\":\"BIGINT\"},{\"name\":\"body\",\"type\":\"VARCHAR\"}],\"rows\":[[1,\"hello agent\"],[2,\"none\"]],\"total\":2}"}],"isError":false}}
