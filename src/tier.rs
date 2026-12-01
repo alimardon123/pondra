@@ -1524,6 +1524,10 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T>
 /// out at 63.8, and were merged.
 pub(crate) const FILE_BYTES: usize = 128 << 20;
 
+/// A streamed file's bytes go to its object as they are encoded from this much on (`Encoding::send`); a smaller file is
+/// one put.
+const SEND_FROM: usize = 16 << 20;
+
 /// Most of a file's hot columns kept while it is written (`Encoding::keep`): a bulk INSERT's partitions
 /// write their files at once, and these copies sit outside the cache's budget until the file is put.
 /// A bigger file is read from Parquet as before, and loaded for its next reads.
@@ -1544,6 +1548,7 @@ struct Encoding {
     hot: Vec<(usize, FieldRef)>,
     kept: Vec<Vec<ArrayRef>>,
     kept_bytes: usize,
+    sending: Option<crate::store::Sending>, // (a file past `SEND_FROM`: on its way as it is encoded, `send`)
 }
 
 impl Encoding {
@@ -1558,7 +1563,7 @@ impl Encoding {
         let hot: Vec<(usize, FieldRef)> = hot.into_iter().map(at).collect::<Option<_>>().unwrap_or_default();
         let kept = vec![vec![]; hot.len()];
         let format = meta.map_or(Ok(crate::file_formats::default()), |m| crate::file_formats::table(&m.file_format))?;
-        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, kept, kept_bytes: 0 })
+        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, kept, kept_bytes: 0, sending: None })
     }
 
     fn write(&mut self, b: &RecordBatch) -> Result<()> {
@@ -1592,6 +1597,24 @@ impl Encoding {
     /// Its size so far, encoded.
     fn bytes(&self) -> usize { self.w.bytes() }
 
+    /// What it has encoded so far sent to its object, once that is `SEND_FROM` (then each time it has more): a file of a
+    /// stream (`write_stream`) is cut at `FILE_BYTES`, and held whole it was that much a stream, the row group being
+    /// encoded besides, and its buffer's growing copies (a view's fill on four cores: 640 of its 890 MB at its peak).
+    /// A smaller file is put whole when it ends (`put`), as before.
+    async fn send(&mut self, lake: &Lake, table: &str, meta: Option<&TableMeta>) -> Result<()> {
+        let bytes = self.w.written(if self.sending.is_some() { 1 } else { SEND_FROM });
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.sending.is_none() {
+            self.sending = Some(lake.send(&self.path(table, meta)).await?);
+        }
+        self.sending.as_mut().expect("just made").write(bytes).await
+    }
+
+    /// A new object's name in the table's folder.
+    fn path(&self, table: &str, meta: Option<&TableMeta>) -> String { format!("data/{}/{}.{}", meta.map_or(table, |m| m.folder(table)), uuid::Uuid::new_v4(), self.format.ending()) }
+
     /// The file's bytes, finished, and its entry but for where it goes: its ranges typed in a lake of format 8 (`typed`).
     fn finish(self, typed: bool) -> Result<(Vec<u8>, DataFile)> {
         let Encoding { w, rows, sys, mut seen, sketches, format, .. } = self;
@@ -1607,17 +1630,25 @@ impl Encoding {
     async fn put(mut self, lake: &Lake, table: &str, meta: Option<&TableMeta>) -> Result<DataFile> {
         let hot: Vec<FieldRef> = self.hot.iter().map(|(_, f)| f.clone()).collect();
         let kept = std::mem::take(&mut self.kept);
-        let (typed, ending) = (crate::format::typed(lake).await?, self.format.ending());
+        let typed = crate::format::typed(lake).await?;
+        let sending = self.sending.take();
+        let path = sending.as_ref().map_or_else(|| self.path(table, meta), |s| s.path().to_string());
         let (buf, file) = blocking(move || self.finish(typed)).await?;
-        let path = format!("data/{}/{}.{ending}", meta.map_or(table, |m| m.folder(table)), uuid::Uuid::new_v4());
-        lake.put(&path, buf).await?;
+        let bytes = match sending {
+            Some(sending) => sending.finish(buf).await?, // (the whole object's size: `finish` counted the rest alone)
+            None => {
+                let bytes = buf.len() as u64;
+                lake.put(&path, buf).await?;
+                bytes
+            }
+        };
         maybe_crash("after_parquet_put", &lake.node);
         if !hot.is_empty() {
             let cache = lake.hot();
             let (room, held) = (cache.room_for(lake), path.clone());
             blocking(move || Ok(cache.put(&held, &hot, kept, room))).await?;
         }
-        Ok(DataFile { path, ..file })
+        Ok(DataFile { path, bytes, ..file })
     }
 }
 
@@ -1704,7 +1735,8 @@ pub async fn write_stream_as(lake: &Lake, table: &str, meta: Option<&TableMeta>,
         };
         // (a stream that failed: the file the last batch went to is dropped, never put)
         let next = next.transpose()?;
-        if let Some(file) = written {
+        if let Some(mut file) = written {
+            file.send(lake, table, meta).await?;
             match file.rows >= max_rows || file.bytes() >= FILE_BYTES {
                 true => files.push(file.put(lake, table, meta).await?),
                 false => open = Some(file),
@@ -2100,6 +2132,57 @@ mod tests {
         let Err(err) = write_stream(&lake, "u", stream(true), 2500, &[], None).await else { panic!("the stream's error") };
         assert!(format!("{err:#}").contains("the query stopped"), "{err:#}");
         assert_eq!(parquet(&dir), before + 3, "the files filled before the error are put; the one under way is not");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A streamed file past `SEND_FROM` goes to its object in parts as it is encoded (`Encoding::send`, `store::Sending`):
+    /// the object is the file whole, its entry's size its size, its rows all there; and an upload dropped before its end
+    /// (its statement failed) leaves no object.
+    #[tokio::test]
+    async fn a_big_streamed_file_goes_out_in_parts_as_it_is_encoded() -> Result<()> {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("body", DataType::Utf8, false)]));
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut hex = move || {
+            (0..6).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                format!("{x:016x}")
+            }).collect::<String>()
+        };
+        let batches: Vec<datafusion::error::Result<RecordBatch>> = (0..80i64)
+            .map(|k| {
+                let ids = Int64Array::from_iter_values(k * 10_000..(k + 1) * 10_000);
+                let body = StringArray::from_iter_values((0..10_000).map(|_| hex()));
+                Ok(RecordBatch::try_new(schema.clone(), vec![Arc::new(ids) as ArrayRef, Arc::new(body)]).unwrap())
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("pondra-sent-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        // (keyed: row groups of 256k rows, ~13 MB each, so the file's bytes pass `SEND_FROM` long before its end)
+        let stream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter(batches)));
+        let files = write_stream(&lake, "t", stream, 4_000_000, &["id".to_string()], None).await?;
+        let [file] = &files[..] else { panic!("one file, not {}", files.len()) };
+        let on_disk = std::fs::read(dir.join(&file.path))?;
+        assert!(file.bytes > SEND_FROM as u64 * 2, "{}", file.bytes);
+        assert_eq!((on_disk.len() as u64, file.rows), (file.bytes, 800_000));
+        let read = datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(on_disk))?.build()?;
+        let (mut rows, mut sum) = (0, 0i64);
+        for b in read {
+            let b = b?;
+            rows += b.num_rows();
+            sum += b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().sum::<i64>();
+        }
+        assert_eq!((rows, sum), (800_000, (0..800_000i64).sum()));
+        let mut gone = lake.send("data/t/gone.parquet").await?;
+        gone.write(vec![7; 20 << 20]).await?;
+        drop(gone);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let left: Vec<_> = std::fs::read_dir(dir.join("data/t"))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<_>>()?;
+        assert_eq!(left.len(), 1, "an upload dropped before its end leaves nothing, its parts neither: {left:?}");
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

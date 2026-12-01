@@ -31,7 +31,7 @@ while read -r login ip; do
         echo "clock of $login moved by $env s"
       fi ;;
     start)
-      scp -q "$bin" "$env" "$login":/tmp/
+      scp -pq "$bin" "$env" "$login":/tmp/  # (-p: env.sh keeps its 0600 mode on the node; it is only sourced there)
       ssh -n "$login" "chmod +x /tmp/pondra; . /tmp/$(basename "$env"); nohup /tmp/pondra serve --dir \$LAKE --addr $ip:8080 \
         --flight 0.0.0.0:8815 --kafka 0.0.0.0:9092 --kafka-advertise $ip:9092 $* > /tmp/pondra.log 2>&1 &"
       echo "started $login ($ip)" ;;
