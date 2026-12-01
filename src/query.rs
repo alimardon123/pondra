@@ -1321,11 +1321,20 @@ pub fn capped(plan: datafusion::logical_expr::LogicalPlan, cap: Option<u64>) -> 
     }
 }
 
-/// The size from which a query's answer goes to its door in pieces (`PONDRA_STREAM_MB`, 8 MB of Arrow), read
-/// once. 0 sends every answer in pieces (the tests compare the two ways).
+/// The size from which a query's answer goes to its door in pieces (`PONDRA_STREAM_MB`, 1 MB of Arrow: what `Results` keeps
+/// at most, so an answer too big to keep goes from its plan, not held whole first), read once. 0 sends every answer in
+/// pieces (the tests compare the two ways). Measured by `answer_bytes`.
 pub fn stream_bytes() -> usize {
     static MB: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::value("PONDRA_STREAM_MB"));
     *MB << 20
+}
+
+/// An answer's bytes as the query memory counts them (`collect_or_send`: each buffer once, where a page's batches share
+/// their strings' buffers): the one measure of whether it goes in pieces (`statement::big`) and whether the results cache
+/// keeps it (`Results::BIGGEST`), at every door (12-01 audit L9).
+pub fn answer_bytes(batches: &[RecordBatch]) -> usize {
+    let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new();
+    batches.iter().map(|b| counted.count_batch(b)).sum()
 }
 
 /// An answer's batches, collected from a plan's partitions. They are counted in the query memory

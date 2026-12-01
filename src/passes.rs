@@ -585,6 +585,7 @@ pub(crate) mod tests {
                 (Phase::Refuse, "kept.refused"),
                 (Phase::Refuse, "dialect_stmts.refused"),
                 (Phase::Refuse, "pattern.refused"),
+                (Phase::Refuse, "create.toast"),
                 (Phase::Text, "past_names.syntax"),
                 (Phase::Text, "friendly.text"),
                 (Phase::Text, "pattern.text"),
