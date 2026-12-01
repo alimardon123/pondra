@@ -3361,7 +3361,10 @@ def sessions():
 def finals_on_three():
     """`finals`' cluster part: rows appended to three nodes, exactly once, while the leader is
     killed twice; each group kept once, equal to the ad hoc query, on every node; each session
-    once, every row in one; and the members ran some of the views' runs (`views::placed`)."""
+    once, every row in one; and the members ran some of the views' runs (`views::placed`). A
+    node's count of those is its process's, from 0 again once it is killed or rejoins under a new
+    leader (`run::exec_again`), so it is read as the rows go in: at the end alone, the members'
+    counts held only the runs after the second kill, none on some runs (#1103's CI, 12-01)."""
     import datetime
     lake, at = new_lake(), A.port + 1
     nodes = [Node(lake, at + i, tier_secs=1).start() for i in range(3)]
@@ -3370,7 +3373,7 @@ def finals_on_three():
     q("CREATE MATERIALIZED VIEW per_minute WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, visitor, count(*) AS n, sum(amount) AS total FROM clicks GROUP BY 1, 2 EMIT FINAL")
     # (each visitor's rows of one append are 4 s apart at most, and 6 s or more from its next append's: a session each)
     q("CREATE MATERIALIZED VIEW visits WITH (lateness = '2 seconds') AS SELECT visitor, count(*) AS n FROM clicks GROUP BY visitor, SESSION(ts, INTERVAL '5 seconds') EMIT FINAL")
-    base, seqs, killed = 1_790_000_000 // 60 * 60, {}, 0
+    base, seqs, killed, taken = 1_790_000_000 // 60 * 60, {}, 0, 0
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
     def append(rows, k):
@@ -3387,6 +3390,8 @@ def finals_on_three():
 
     for k in range(120):  # 20 minutes of event time
         append([{"visitor": f"v{(k + j) % 4}", "ts": iso(base + k * 10 + j), "amount": k * 10 + j} for j in range(5)], k)
+        if k % 10 == 9:
+            taken = max(taken, _taken(at + i for i in range(3)))
         if k in (40, 80):
             lead = next(i for i in range(3) if call(at + i, "GET", "/stats", timeout=5)["role"] == "leader")
             nodes[lead].kill()
@@ -3400,7 +3405,7 @@ def finals_on_three():
     every = {"s": 480, "d": 480, "n": 600}  # (120 appends, a session for each of 4 visitors in each; 600 rows)
     seen = lambda i: q(f"SELECT count(*) AS s, count(DISTINCT (visitor, session_start)) AS d, sum(n) AS n FROM visits WHERE session_start < '{iso(base + 1200)}'", i)[0]
     sessions = [until(lambda i=i: seen(i), every, 60) for i in range(3)]
-    taken = _taken(at + i for i in range(3))
+    taken = max(taken, _taken(at + i for i in range(3)))
     for n in nodes:
         n.kill()
     ok = killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got) and all(s == every for s in sessions) and taken > 0
@@ -3722,18 +3727,20 @@ def bykey_on_three():
                 if time.time() > deadline:
                     raise
                 time.sleep(0.3)
+    taken = 0
     for k in range(12):
         port = A.port + 1 + k % 2
         retry("INSERT INTO orders " + ORDER_ROWS.format(1000 + k * 50, 1049 + k * 50), port)
         retry(f"UPDATE orders SET amount = amount + 1 WHERE customer = 'c{k % 11}' AND region = 'east'", port)
         if k in (3, 8):
             retry(f"UPDATE managers SET manager = 'm{k}' WHERE region = 'north'" if k == 3 else "INSERT INTO managers VALUES ('east', 'ed')", port)
+        taken = max(taken, _taken(A.port + i for i in range(3)))
         if k == 5:
             nodes[0].kill(); nodes[0].start()  # (the leader, between runs)
     retry("DELETE FROM orders WHERE region = 'north' AND customer = 'c2'", A.port + 2)
     # (read through `retry` too: a follower that finds a new leader restarts to rejoin, and its port is closed meanwhile)
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by) for name, (query, by) in BYKEY_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
-    taken = _taken(A.port + i for i in range(3))
+    taken = max(taken, _taken(A.port + i for i in range(3)))
     for n in nodes:
         n.kill()
     if not taken:
@@ -3742,8 +3749,17 @@ def bykey_on_three():
 
 
 def _taken(ports):
-    """How many views' runs the nodes at `ports` ran for their leader (`views::taken`)."""
-    return sum(metrics_of(p).get('pondra_view_runs_away_total{side="taken"}', 0) for p in ports)
+    """How many views' runs the nodes at `ports` ran for their leader (`views::taken`), as their
+    processes count them now. A count is its process's, from 0 again once the node is killed or
+    rejoins under a new leader (`run::exec_again`), so a test that kills its leader reads it as it
+    goes and keeps the most it saw (`finals_on_three`); a node down as it is read counts 0."""
+    n = 0
+    for p in ports:
+        try:
+            n += metrics_of(p).get('pondra_view_runs_away_total{side="taken"}', 0)
+        except Exception:
+            pass
+    return n
 
 
 FULL_VIEWS = {
@@ -3780,16 +3796,18 @@ def full_on_three():
                 if time.time() > deadline:
                     raise
                 time.sleep(0.3)
+    taken = 0
     for k in range(10):
         port = A.port + 1 + k % 2
         retry("INSERT INTO orders " + ORDER_ROWS.format(1000 + k * 50, 1049 + k * 50), port)
         retry(f"INSERT INTO prices VALUES ({k}, {k * 1.5}), ({k + 100}, {k * 2.5})", port)
         retry(f"UPDATE tiers SET tier = 'gold' WHERE customer = 'c{k % 11}'", port)
+        taken = max(taken, _taken(A.port + i for i in range(3)))
         if k == 4:
             nodes[0].kill(); nodes[0].start()  # (the leader, between runs)
     # (read through `retry` too: a follower that finds a new leader restarts to rejoin, and its port is closed meanwhile)
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by, secs=60) for name, (query, by) in FULL_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
-    taken = _taken(A.port + i for i in range(3))
+    taken = max(taken, _taken(A.port + i for i in range(3)))
     for n in nodes:
         n.kill()
     if not taken:
