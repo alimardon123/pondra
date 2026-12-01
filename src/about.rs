@@ -185,7 +185,10 @@ impl Change {
 /// (`Keys`), and `SET TAG …` and `UNSET TAG …` on each of them (`tagged`). A table's own `SET (…)` is sqlparser's,
 /// beside its options (`table_set`).
 pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
-    let c = read_in(w, keys())?;
+    let c = read_in(w, keys()).map_err(|e| match e.chain().any(|c| c.is::<crate::codes::Coded>()) {
+        true => e,
+        false => crate::codes::coded("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)
+    })?;
     if c.on == On::Table && c.column.is_none() && !c.reset.is_empty() && c.reset.iter().all(|k| option(k)) {
         return Ok(Stmt::SetOptions(c.name, c.reset.into_iter().map(|k| (k, String::new())).collect())); // (`ALTER TABLE t RESET (ttl)`: `SET (ttl = '')`, `write::alter_spec`)
     }
@@ -288,7 +291,10 @@ fn tagged(w: &mut Words, c: &mut Change) -> Result<()> {
         };
         if set {
             let value = match w.sym('=') {
-                true => Some(w.string().map_err(|_| crate::codes::coded("42601", format!("tag {name}: its value is a quoted string ('…'), {}", w.near())))?),
+                true => {
+                    let near = w.near();
+                    Some(w.string().map_err(|_| crate::codes::coded("42601", format!("tag {name}: its value is a quoted string ('…'), {near}")))?)
+                }
                 false => None,
             };
             c.tag.push((name, value));
@@ -999,7 +1005,9 @@ mod tests {
         assert_eq!(read("ALTER SCHEMA crm UNSET TAG certified, Domain").unwrap().untag, ["certified", "domain"]);
         assert_eq!(read("ALTER MATERIALIZED VIEW m ALTER c UNSET TAGS ('pii')").unwrap().untag, ["pii"]);
         assert_eq!(said("ALTER TABLE t SET TAG pii, PII = 'x'"), "tag pii is given twice");
-        assert!(said("ALTER TABLE t SET TAG level = 3").starts_with("tag level: its value is a quoted string ('…')"));
+        assert!(said("ALTER TABLE t SET TAG level = 3").starts_with("tag level: its value is a quoted string ('…'), near 3"));
+        let code = |sql: &str| super::read(&mut Words::of(sql).unwrap()).map(|_| ()).map_err(|e| crate::codes::of(&e)).unwrap_err();
+        assert_eq!(code("ALTER TABLE t UNSET TBLPROPERTIES ('a')"), "42601", "words it doesn't take: a syntax error");
         assert_eq!(said("ALTER VIEW v ALTER COLUMN c SET (tags = 'pii')"), "tags are set with SET TAG: ALTER VIEW v ALTER COLUMN c SET TAG certified, domain = 'sales'");
         assert!(meant(KEYS, TAGS), "a table's SET (tags = …) is refused as a meaning, not taken for an option");
         let tag = Change { on: On::Table, name: "t".into(), tag: vec![("pii".into(), None), ("domain".into(), Some("sales".into()))], ..Default::default() };
