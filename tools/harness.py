@@ -6640,7 +6640,9 @@ def fill_spread():
     t = threading.Thread(target=produce, daemon=True)
     t.start()
     time.sleep(1)
-    shuffled = lambda: metrics_of(ports[0]).get("pondra_shuffled_queries_total", 0)
+    # (spread either way: shuffled, or sliced by ranges of its key, which needs no exchange when the files are cut by k
+    # (`spmd::spread_once`'s How::Ranged: one file holding most rows makes that as cheap as any cut, so it is chosen then)
+    shuffled = lambda: (lambda m: m.get("pondra_shuffled_queries_total", 0) + m.get("pondra_ranged_queries_total", 0))(metrics_of(ports[0]))
     before, started = shuffled(), time.time()
     q("CREATE MATERIALIZED VIEW by_k AS SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k")
     made_s = round(time.time() - started, 2)
@@ -6655,7 +6657,7 @@ def fill_spread():
     log, after = open(nodes[0].log).read(), shuffled()
     checks = {
         "a GROUP BY view filled by every node of three, rows tiered past its end meanwhile: by_k == its query, every row once": got == want and len(want) == 50,
-        "… its filling was shuffled over the nodes, and nothing fell back to one node": after > before and "across the nodes failed" not in log,
+        "… its filling was spread over the nodes (shuffled, or sliced by ranges of k), and nothing fell back to one node": after > before and "across the nodes failed" not in log,
         "… its run in pondra.runs, ok, saying the files it wrote": len(ran or []) >= 1 and ran[-1]["status"] == "ok" and " files, " in (ran[-1]["notices"] or ""),
     }
     for n in nodes:
