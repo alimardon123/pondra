@@ -1075,7 +1075,7 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::syn
 /// anything came out different. Under the lake's lock.
 async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, meta: &Arc<TableMeta>, old: RecordBatch, new: RecordBatch, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
     let producer = producer(view);
-    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false).await?; // (a view's rows: upserts)
+    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
     if pending.is_empty() {
         // (nothing came out different: only its progress moves, both parts' together)
         let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None };

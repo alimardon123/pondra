@@ -161,6 +161,11 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view means off"),
     entry(&["ALTER", "SCHEMA", "*", "SET", "("], crate::about::read, "what a schema means: its label, synonyms and instructions (semantic layer)"),
     entry(&["ALTER", "SCHEMA", "*", "RESET", "("], crate::about::read, "takes keys of what a schema means off"),
+    // (verified questions, semantic layer S1-6)
+    entry(&["ALTER", "SCHEMA", "*", "ADD", "QUESTION"], crate::questions::read, "a verified question of a schema or a view: its words and the query that answers it, naming its numbers with MEASURE(…) (semantic layer)"),
+    entry(&["ALTER", "SCHEMA", "*", "DROP", "QUESTION"], crate::questions::read, "drops a schema's or a view's question"),
+    entry(&["ALTER", "VIEW", "*", "ADD", "QUESTION"], crate::questions::read, "a verified question of a schema or a view: its words and the query that answers it, naming its numbers with MEASURE(…) (semantic layer)"),
+    entry(&["ALTER", "VIEW", "*", "DROP", "QUESTION"], crate::questions::read, "drops a schema's or a view's question"),
     // (tags, semantic layer S1-5: `SET TAG`, Databricks' `SET TAGS`, and `UNSET` for both)
     entry(&["ALTER", "TABLE", "*", "SET", "TAG"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
     entry(&["ALTER", "TABLE", "*", "SET", "TAGS"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
@@ -532,7 +537,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (130, 139), "the core's 130, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (134, 143), "the core's 134, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

@@ -93,6 +93,9 @@ const fn of_process(m: Metric) -> Metric { Metric { process: true, ..m } }
 /// The core's metrics: the node's counters (`metrics::Metrics`), its queries' turns, its memory, hot columns and caches.
 static CORE: &[Metric] = &[
     gauge("visible_segment", "newest log segment readable here", |l| one(l.visible() as f64)),
+    gauge("ack_copies", "the copies of a write its acknowledgement waits for now, the leader's among them: 1 is the bucket's alone (`--ack durable`, or `auto` in a lake of fewer than 3 nodes), 2 or more that many nodes, the bucket a moment later (`replicated`); its label is the node's `--ack`", |l| {
+        by("ack", [(crate::replica::Ack::given().word(), l.log.copies() as f64)])
+    }),
     counter("rows_in_total", "rows taken into the log here", |l| one(get(&l.node.metrics.rows_in))),
     counter("queries_total", "SQL queries run here", |l| one(get(&l.node.metrics.queries))),
     counter("query_errors_total", "SQL queries that failed", |l| one(get(&l.node.metrics.query_errors))),

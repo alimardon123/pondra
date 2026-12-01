@@ -53,16 +53,8 @@ fn plain_ident(s: &str) -> bool {
         && !QUOTED_KEYWORDS.contains(&s)
 }
 
-/// quote_literal: single quotes with `'` doubled. A backslash anywhere makes it
-/// the E'...' form, with each backslash doubled too.
-pub fn quote_literal(s: &str) -> String {
-    let doubled = s.replace('\'', "''");
-    if s.contains('\\') {
-        format!("E'{}'", doubled.replace('\\', "\\\\"))
-    } else {
-        format!("'{doubled}'")
-    }
-}
+/// quote_literal: `text::literal`, the one way a text is written as an SQL literal.
+pub fn quote_literal(s: &str) -> String { crate::text::literal(s) }
 
 /// format(formatstr, args...): %s, %I and %L, %% for a percent sign, `N$` for an
 /// argument's position, `-` and a width (a number or `*` / `*N$` from an argument).

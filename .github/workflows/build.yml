@@ -600,6 +600,7 @@ jobs:
           python3 tools/console_check.py
           python3 tools/docs_check.py   # (every example on the website runs)
           python3 tools/cluster.py failover --secs 30
+          python3 tools/cluster.py isolate   # (a leader no follower hears but that is there keeps its term; a dead one is passed)
       - name: The nodes' logs, when a check failed
         if: failure()
         uses: actions/upload-artifact@v6

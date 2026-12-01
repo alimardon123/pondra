@@ -38,6 +38,7 @@ pub fn router(app: App) -> Router {
             let (table, src, batch) = crate::constraints::decode(body)?;
             Ok::<_, E>(Json(crate::constraints::leader(app.lake.clone(), seq, table, src, batch).await?))
         }))
+        .route("/cluster/durable", post(|State(app): State<App>| async move { Ok::<_, E>(Json(app.durable().await?)) })) // (a follower's session that asked for durable acks: `App::durable`)
         .route("/cluster/lock", post(|State(app): State<App>, Json(r): Json<crate::locks::Req>| async move {
             Ok::<_, E>(Json(crate::locks::serve(&app.lake, r).await?))
         }))
@@ -1161,12 +1162,13 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 /// was sent may be answered from `Results`.
 async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
+    let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
     let sessions = crate::temp::sessions(&app.lake); // (the node's: whether the session holds anything here, `held_session`)
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let mut r = match said.reply {
         Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
-        Ok(r) => respond(r, format.as_deref(), &node),
+        Ok(r) => respond(r, format.as_deref(), &node, trailers),
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, said.session.as_deref(), sessions.as_deref());
@@ -1221,15 +1223,62 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
 
 /// An answer as the HTTP door sends it, in `format`'s content type: its bytes, or its pieces (`pieces`), or no body for
 /// `Sent` (its answer went to the door in pieces as its plan made them, `query::collect_or_send`, and the door has it).
-fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState, trailers: bool) -> Response {
     use crate::answer::Settled;
     let body = match r {
         Settled::Whole(bytes) => Body::from(bytes),
+        Settled::Pieces(h) if trailers => {
+            return ([("content-type", crate::answer::content_type(format)), ("trailer", TRAILERS)], pieces_with_trailers(h, node)).into_response();
+        }
         Settled::Pieces(h) => pieces(h, node),
         Settled::Said(v) => return Json(v).into_response(),
         Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
     };
     ([("content-type", crate::answer::content_type(format))], body).into_response()
+}
+
+/// The trailers an answer in pieces ends with, for a client that takes them (`pieces_with_trailers`).
+const TRAILERS: &str = "x-pondra-sqlstate, x-pondra-error, x-pondra-notices";
+
+/// Does the request take trailers (`TE: trailers`)? HTTP/1.1 sends them only then.
+fn takes_trailers(headers: &HeaderMap) -> bool {
+    headers.get_all("te").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case("trailers"))
+}
+
+/// `pieces`, for a client that takes trailers (`TE: trailers`): the body ends whole either way, and its trailers say how
+/// the answer did, as Postgres's door and Flight's tell it. `x-pondra-sqlstate` is `00000` for a whole answer, with what its
+/// statement said after its first piece in `x-pondra-notices`; or an error's code, with its words in `x-pondra-error` (JSON),
+/// for one that stopped after its first piece, whose rows before it were sent (12-01 audit L8). A client that doesn't take
+/// trailers has its body fail instead (`pieces`), so it never takes a cut answer for a whole one.
+fn pieces_with_trailers(answer: crate::answer::Answer, node: &crate::node_state::NodeState) -> Body {
+    use http_body::Frame;
+    let busy = node.drain.carried(); // (as `pieces`)
+    let ended = crate::answer::Ended::default();
+    let header = |v: String| axum::http::HeaderValue::from_str(&v).ok();
+    let frames = futures::stream::unfold(Some((answer.encoded_then(ended.clone()), busy, ended)), move |state| async move {
+        let (mut bytes, busy, ended) = state?;
+        let mut trailers = HeaderMap::new();
+        match bytes.next().await {
+            Some(Ok(piece)) => return Some((Ok::<_, std::io::Error>(Frame::data(piece)), Some((bytes, busy, ended)))),
+            Some(Err(e)) => {
+                let (_, code, words) = crate::codes::answer(&e, false);
+                trailers.insert("x-pondra-sqlstate", axum::http::HeaderValue::from_static(code));
+                if let Some(v) = header(crate::statement::ascii_json(&serde_json::to_string(&words).unwrap_or_default())) {
+                    trailers.insert("x-pondra-error", v);
+                }
+            }
+            None => {
+                trailers.insert("x-pondra-sqlstate", axum::http::HeaderValue::from_static("00000"));
+                let said = ended.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.notices).unwrap_or_default();
+                if let Some(v) = crate::statement::notices(&said).and_then(header) {
+                    trailers.insert("x-pondra-notices", v);
+                }
+            }
+        }
+        drop(busy); // (the count goes with the last frame)
+        Some((Ok(Frame::trailers(trailers)), None))
+    });
+    Body::new(http_body_util::StreamBody::new(frames))
 }
 
 /// The body of an answer in pieces (`query::Pieces`): its bytes as they are written (`Answer::encoded`). One that stops
@@ -1359,6 +1408,8 @@ async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     s["background_failures"] = j!(app.lake.node.metrics.failures().into_iter().filter(|(_, n)| *n > 0).collect::<std::collections::BTreeMap<_, _>>());
     s["signed"] = j!(crate::users::signed(&app.lake).await); // (served with tokens once: a node without them answers no one unsigned)
     s["move_failed"] = j!(app.lake.node.move_failed.get()); // (a move that failed: the lake stays in memory, and why)
+    let (ack, copies) = (crate::replica::Ack::given(), app.lake.log.copies());
+    s["ack"] = j!({"mode": ack.word(), "copies": copies, "promise": ack.promise(copies)}); // (what an ack promises now: `SHOW ack`)
     if let (true, Some(node)) = (members.is_leader(), crate::cluster::of(&app)) {
         s["releases"] = j!(node.releases()); // (each live node's: a rolling upgrade's progress)
     }
