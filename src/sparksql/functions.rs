@@ -41,6 +41,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
     ctx
 }
@@ -70,7 +71,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
     names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
-    names.extend(["array_insert", "months_between"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `dates::SparkMonthsBetween`)
+    names.extend(["array_insert", "sequence", "months_between"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),

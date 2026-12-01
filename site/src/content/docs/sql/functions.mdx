@@ -52,7 +52,8 @@ Spark's `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_avg` ar
 `spark_try_subtract`, `spark_try_multiply`, `spark_try_divide` and `spark_try_avg`, so Pondra's SQL has none of the plain names.
 Spark's `array_insert(arr, pos, value)` is `spark_array_insert`: a negative `pos` counts from the end (-1 after the last
 element), and past either end the array is padded with NULLs. Spark's `months_between(t1, t2[, roundOff])` is
-`spark_months_between`, as Spark answers it in UTC.
+`spark_months_between`, as Spark answers it in UTC, and its `sequence(start, stop[, step])` of whole numbers is
+`spark_sequence`.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 

@@ -186,15 +186,14 @@ def inline_outer(col):
 
 
 def sequence(start, stop, step=None):
-    """The integers from `start` to `stop` (both included) by `step`; by 1 when start is at most stop, else by -1. NULL where
-    an argument is. (The node's generate_series, which includes its stop; a date sequence isn't matched here.)"""
+    """Spark's (`spark_sequence`, which Spark SQL's `sequence` is too): the whole numbers from `start` to `stop`, both included,
+    by `step`; by 1 when start is at most stop, else by -1. NULL where an argument is. A step away from stop, or 0 between two
+    different numbers, raises as Spark's does; a sequence of dates or timestamps is refused (Spark's interval steps)."""
     s, e = _col(start), _col(stop)
     if step is None:
-        by, label = f"(CASE WHEN {s.sql} <= {e.sql} THEN 1 ELSE -1 END)", f"sequence({s._name}, {e._name})"
-    else:
-        t = _col(step)
-        by, label = t.sql, f"sequence({s._name}, {e._name}, {t._name})"
-    return Column(f"(CASE WHEN {s.sql} IS NULL OR {e.sql} IS NULL THEN NULL ELSE generate_series({s.sql}, {e.sql}, {by}) END)", label)
+        return Column(f"spark_sequence({s.sql}, {e.sql})", f"sequence({s._name}, {e._name})")
+    t = _col(step)
+    return Column(f"spark_sequence({s.sql}, {e.sql}, {t.sql})", f"sequence({s._name}, {e._name}, {t._name})")
 
 
 def array_insert(arr, pos, value):
