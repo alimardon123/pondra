@@ -1140,9 +1140,11 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
         // (files written from now on follow them; the ones before keep their order until merged)
         Stmt::SetOptions(_, options) => {
             let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
+            let mut taken = vec![];
             let mut off: Vec<String> = vec![];
             for (k, v) in options {
                 if crate::rules::create::storage_parameter(k, v)? {
+                    taken.push(k.as_str());
                     continue; // (Postgres's own, for its heap: kept nowhere, as CREATE TABLE … WITH takes them)
                 }
                 match k.as_str() {
@@ -1157,6 +1159,7 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
                     other => return Err(crate::codes::coded("42601", format!("{other}: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by, retention and file_format, other engines' properties (write.delete.mode = 'merge-on-read'){}", crate::about::table_keys_said()))),
                 }
             }
+            crate::rules::create::kept_nowhere(&taken);
             spec["off"] = j!(off);
         }
         _ => bail!("not an ALTER TABLE"),

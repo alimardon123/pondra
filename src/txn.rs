@@ -44,12 +44,43 @@ use std::time::Duration;
 /// A table's changes in a transaction: rows it adds (new rows, whose `_row_id` is negative until the commit stamps
 /// them, and new versions, which keep theirs), and the snapshot's rows it replaces or deletes. Under SQL's names. `placed`:
 /// the orders of the table's columns its INSERTs without a column list put their values by (`log::placed_for`), which the
-/// leader checks at COMMIT (`write_changes`).
+/// leader checks at COMMIT (`write_changes`). `made_for`: the rules its statements shaped the new rows for (`MadeFor`).
 #[derive(Default, Clone)]
 struct Changes {
     new: Vec<RecordBatch>,
     old: Vec<RecordBatch>,
     placed: BTreeSet<u64>,
+    made_for: MadeFor,
+}
+
+/// The table's rules a transaction's new rows of it were shaped for, statement by statement (`Writer::shape`): one set of
+/// rules (`For`), which its COMMIT doesn't check the rows against again while the table's rules are still those
+/// (`change::appends`, as the log's queue skips them: `Writer::queue`), or not one (`Mixed`: the table changed between
+/// statements), which it does.
+#[derive(Default, Clone)]
+enum MadeFor {
+    #[default]
+    Nothing,
+    For(Arc<crate::rules::Table>),
+    Mixed,
+}
+
+impl MadeFor {
+    /// After a statement whose rows were shaped for `rules`.
+    fn and(&mut self, rules: &Arc<crate::rules::Table>) {
+        *self = match std::mem::take(self) {
+            MadeFor::Nothing => MadeFor::For(rules.clone()),
+            MadeFor::For(t) if crate::rules::Table::same(&t, rules) => MadeFor::For(t),
+            _ => MadeFor::Mixed,
+        };
+    }
+
+    fn rules(&self) -> Option<Arc<crate::rules::Table>> {
+        match self {
+            MadeFor::For(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// A keyed table's kept rows by key, as text (`key_texts`): how many of the transaction's own rows hold each key (`live`, over
@@ -1268,7 +1299,7 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
     };
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
-    keep(&name, &meta.key, old, new, at, keys, &id)?;
+    keep(&name, &meta.key, old, new, writer.rules(), at, keys, &id)?;
     Ok(Some(out))
 }
 
@@ -1428,7 +1459,9 @@ fn drop_rows(new: &mut [RecordBatch], mine: &HashSet<i64>, mut by: Option<&mut B
 
 /// Keeps a statement's writes in its transaction. A statement that outlived its transaction (the id it captured is not the
 /// open one's) is refused (25000), never written into the next one (ADR-067 §1).
-fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch>, at: u64, keys: Option<Keys>, id: &str) -> Result<()> {
+/// `made_for`: the rules `new` was shaped for.
+#[allow(clippy::too_many_arguments)]
+fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch>, made_for: &Arc<crate::rules::Table>, at: u64, keys: Option<Keys>, id: &str) -> Result<()> {
     let n = crate::temp::here().context(NO_SESSION)?; // (the request's node's sessions: its transactions)
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
@@ -1476,6 +1509,7 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
             by.added(&kept)?;
         }
         c.new.push(kept);
+        c.made_for.and(made_for);
     }
     note(t.reads.entry(table.to_string()).or_default(), keys, at);
     t.used = Instant::now();
@@ -1779,6 +1813,9 @@ pub struct Commit {
     /// are, with nothing encoded to send or read back (`commit`). Empty when the commit came over HTTP.
     #[serde(skip)]
     pub rows: Vec<(Vec<RecordBatch>, Vec<RecordBatch>)>,
+    /// With `rows`, table by table: the rules the new rows were shaped for, if one set (`MadeFor`).
+    #[serde(skip)]
+    pub made_for: Vec<Option<Arc<crate::rules::Table>>>,
     /// The tables the transaction made, in order (`Made`): each name and its CREATE TABLE's definition, which the leader
     /// makes again under the lake's lock and writes in the commit that appends their rows (`write_changes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1837,18 +1874,19 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         return Ok(("COMMIT", None, j!({})));
     }
     let local = app.seq.is_some(); // (this node leads: its rows go to `commit_here` as they are)
-    let (mut tables, mut rows) = (vec![], vec![]);
+    let (mut tables, mut rows, mut made_for) = (vec![], vec![], vec![]);
     for (n, c) in &t.tables {
         if local {
             tables.push((n.clone(), String::new(), String::new()));
             rows.push((unified(&fresh(c.new.clone())?)?, unified(&c.old)?));
+            made_for.push(c.made_for.rules());
         } else {
             tables.push((n.clone(), ipc(&fresh(c.new.clone())?)?, ipc(&c.old)?));
         }
     }
     let placed = t.tables.iter().filter(|(_, c)| !c.placed.is_empty()).map(|(n, c)| (n.clone(), c.placed.clone())).collect();
     let made = t.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made_for, made };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
@@ -2018,8 +2056,10 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         }
         conflicts(lake, name, &meta, &reads, &mine).await?;
         let producer = format!("txn:{}:{name}", c.job.as_ref().unwrap_or(&c.id));
-        // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them)
-        let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, true, false)).await?;
+        // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them,
+        // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows are checked again)
+        let made_for = c.made_for.get(i).cloned().flatten();
+        let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, true, false, made_for.as_ref())).await?;
         pending.extend(p);
     }
     if pending.is_empty() && defined.is_empty() {
@@ -2400,6 +2440,23 @@ mod tests {
         assert!(!held(&a, "ann~t") && held(&b, "ann~t"), "ended at a, b's stays");
     }
 
+    /// A transaction's rows of a table were shaped for one set of its rules while every statement's were (an equal set
+    /// made apart counts as the same); a statement shaping for other rules makes them `Mixed`, and COMMIT checks them again.
+    #[test]
+    fn a_transactions_rows_are_made_for_one_set_of_rules_or_mixed() {
+        let rules = |t: &str| Arc::new(TableMeta::with_columns(vec![("a".into(), t.into())])).rules().expect("rules");
+        let (a, b) = (rules("Int64"), rules("Utf8"));
+        let mut made = MadeFor::default();
+        assert!(made.rules().is_none(), "no rows: no rules");
+        made.and(&a);
+        made.and(&rules("Int64"));
+        assert!(made.rules().is_some_and(|t| crate::rules::Table::same(&t, &a)), "one set, made twice");
+        made.and(&b);
+        assert!(made.rules().is_none(), "another set: checked again at COMMIT");
+        made.and(&a);
+        assert!(made.rules().is_none(), "mixed stays mixed");
+    }
+
     /// A statement still running when another of its transaction fails (an older one whose lock wait it took over, as when
     /// its client sent it again) keeps no rows: it is refused with 25P02 where its rows would be kept.
     #[test]
@@ -2412,7 +2469,8 @@ mod tests {
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });
-        let kept = || crate::temp::SESSION.sync_scope(here.clone(), || keep("held", &[], vec![], vec![], 0, None, "t"));
+        let rules = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into())])).rules().expect("rules");
+        let kept = || crate::temp::SESSION.sync_scope(here.clone(), || keep("held", &[], vec![], vec![], &rules, 0, None, "t"));
         assert!(kept().is_ok(), "an open transaction keeps a statement's rows");
         crate::temp::SESSION.sync_scope(here.clone(), || failed("lock on held: its place ended without a grant"));
         let refused = kept().expect_err("a failed one keeps none");

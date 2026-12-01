@@ -595,11 +595,11 @@ pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rul
 const NARROWED: usize = 1024;
 
 /// An upsert's target narrowed to the keys it proposes (`rows`' values of its conflict columns `on`), for its join's ON:
-/// `"t"."id" IN ('a', 'b')` for each column. A target row that matches a proposed row holds one of those values in each, so
-/// the join keeps every match; and the condition reaches the table's reads below their newest-per-key step
-/// (`query::upsert_view`: the log tail's and the files'), so an upsert reads its keys' rows, not the whole tail and table
-/// (L6's P1: 100 keys' upsert cost grew with the unfolded log). None past `NARROWED` keys, for a column of another type than
-/// text or an integer, or with no key that isn't NULL (a NULL key never matches).
+/// `"t"."id" IN ('a', 'b')` for each column, text quoted as `text::literal` quotes it. A target row that matches a
+/// proposed row holds one of those values in each, so the join keeps every match; and the condition reaches the table's
+/// reads below their newest-per-key step (`query::upsert_view`: the log tail's and the files'), so an upsert reads its keys'
+/// rows, not the whole tail and table (L6's P1: 100 keys' upsert cost grew with the unfolded log). None past `NARROWED`
+/// keys, for a column of another type than text or an integer, or with no key that isn't NULL (a NULL key never matches).
 fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
     use datafusion::arrow::util::display::array_value_to_string;
     let mut each = vec![];
@@ -613,7 +613,7 @@ fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
         let mut keys = std::collections::BTreeSet::new();
         for i in (0..column.len()).filter(|i| column.is_valid(*i)) {
             let v = array_value_to_string(column, i).ok()?;
-            keys.insert(if text { format!("'{}'", v.replace('\'', "''")) } else { v });
+            keys.insert(if text { crate::text::literal(&v) } else { v });
             if keys.len() > NARROWED {
                 return None;
             }
@@ -1232,7 +1232,7 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
     if !shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
         return Ok(j!({"duplicate": true}));
     }
-    let (pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &format!("sql:{job}"), plain, shaped).await?;
+    let (pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &format!("sql:{job}"), plain, shaped, None).await?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
@@ -1262,9 +1262,10 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// `plain`: the new rows are a plain INSERT's (their keys must be new: `constraints::check`); a
 /// loader's, a view's or a transaction's own changes are not. `shaped`: the new rows are a plain INSERT's that `run`
 /// shaped for `meta` under this same lock (`How::Insert`): they aren't checked again, and no key is looked for twice
-/// among them again.
+/// among them again. `made_for`: the rules a writer shaped the new rows for (`Writer::shape`, a transaction's statements):
+/// they aren't checked again while `meta`'s rules are those, as the log's queue doesn't (`Writer::queue`).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool) -> Result<(Vec<Append>, (usize, usize, usize))> {
+pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool, made_for: Option<&Arc<crate::rules::Table>>) -> Result<(Vec<Append>, (usize, usize, usize))> {
     let rows = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let (replaced, added) = (rows(&old), rows(&new));
     if replaced + added == 0 {
@@ -1285,7 +1286,10 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let new = match one(new, ids.clone())? {
         Some(n) if !shaped => {
             let rules = meta.rules()?;
-            Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?) // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+            match made_for.is_some_and(|t| crate::rules::Table::same(t, &rules)) {
+                true => Some(n),
+                false => Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?), // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+            }
         }
         n => n,
     };
@@ -1631,20 +1635,34 @@ mod tests {
     const SOURCE: &str = "USING (SELECT 1 AS id, 'a' AS v) s";
 
     /// An upsert's target read is narrowed to the keys it proposes (`narrowed`): each conflict column's values once, text
-    /// quoted, NULLs left out; none for another type, for keys all NULL, or past `NARROWED` keys.
+    /// quoted as `text::literal` quotes it, NULLs left out; none for another type, for keys all NULL, or past `NARROWED` keys.
     #[test]
     fn an_upserts_target_is_narrowed_to_its_keys() {
         use datafusion::arrow::array::{Float64Array, Int64Array, StringArray, StringViewArray};
         let batch = |columns: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter(columns).unwrap();
         let rows = batch(vec![
-            ("id", Arc::new(StringViewArray::from(vec![Some("b"), Some("o'k"), None, Some("b")])) as ArrayRef),
-            ("n", Arc::new(Int64Array::from(vec![Some(2), Some(-1), Some(2), None])) as ArrayRef),
-            ("x", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])) as ArrayRef),
-            ("gone", Arc::new(StringArray::from(vec![None::<&str>; 4])) as ArrayRef),
+            ("id", Arc::new(StringViewArray::from(vec![Some("b"), Some("o'k"), None, Some("b"), Some(r"a\b")])) as ArrayRef),
+            ("n", Arc::new(Int64Array::from(vec![Some(2), Some(-1), Some(2), None, Some(2)])) as ArrayRef),
+            ("x", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0])) as ArrayRef),
+            ("gone", Arc::new(StringArray::from(vec![None::<&str>; 5])) as ArrayRef),
         ]);
         let on = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<Vec<_>>();
-        assert_eq!(narrowed(&rows, &on(&["id"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k')"#));
-        assert_eq!(narrowed(&rows, &on(&["id", "n"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k') AND "t"."n" IN (-1, 2)"#));
+        assert_eq!(narrowed(&rows, &on(&["id"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k', E'a\\b')"#));
+        assert_eq!(narrowed(&rows, &on(&["id", "n"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k', E'a\\b') AND "t"."n" IN (-1, 2)"#));
+        // (each key reads back as itself: a quote doubled, a backslash in an E'' string)
+        use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+        for key in ["o'k", r"a\b", r"back\'s"] {
+            let lit = crate::text::literal(key);
+            let mut parsed = Parser::new(&GenericDialect {}).try_with_sql(&lit).unwrap();
+            let read = match parsed.parse_expr().unwrap() {
+                ast::Expr::Value(v) => match v.value {
+                    ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => s,
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(read, key, "{lit}");
+        }
         assert_eq!(narrowed(&rows, &on(&["x"]), "\"t\""), None, "a float key: not narrowed");
         assert_eq!(narrowed(&rows, &on(&["gone"]), "\"t\""), None, "every key NULL: not narrowed");
         let many = batch(vec![("id", Arc::new(Int64Array::from_iter_values(0..=NARROWED as i64)) as ArrayRef)]);
