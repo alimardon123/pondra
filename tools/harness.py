@@ -25899,7 +25899,7 @@ def sparksql():
     got["view"] = q("SELECT sum(f) AS s FROM floors")
     refused.update({
         "a statement that isn't a query": _raises_text(lambda: q("SELECT * FROM spark_sql('INSERT INTO people SELECT * FROM people')")),
-        "posexplode": _raises_text(lambda: q("SELECT * FROM spark_sql('SELECT id, p, x FROM people LATERAL VIEW posexplode(xs) v AS p, x')")),
+        "inline": _raises_text(lambda: q("SELECT * FROM spark_sql('SELECT id, x FROM people LATERAL VIEW inline(xs) v AS x')")),
         "a lateral view over a join": _raises_text(lambda: q("SELECT * FROM spark_sql('SELECT * FROM people a JOIN people b ON a.id = b.id LATERAL VIEW explode(a.xs) v AS x')")),
     })
     info.update(got=got, refused=refused)
@@ -25920,7 +25920,7 @@ def sparksql():
         got["composed"] == [{"id": 1, "f": 2}, {"id": 4, "f": 7}] and got["sorted"] == [4, 3, 2, 1] \
         and got["sorted out"] == ["dee", "ann", "cy", "bob", "bob", "cy", "ann", "dee"] and got["args"] == [3, 4] and got["frame"] == [{"n": 3}]
     checks["spark_sql('…') from any door, and a view over it"] = got["door"] == [{"f": 2, "t": "Int64"}] and got["view"] == [{"s": 6}]
-    checks["refused by name: " + ", ".join(refused)] = "takes a query" in refused["a statement that isn't a query"] and "posexplode" in refused["posexplode"] \
+    checks["refused by name: " + ", ".join(refused)] = "takes a query" in refused["a statement that isn't a query"] and "LATERAL VIEW inline" in refused["inline"] \
         and "over a join" in refused["a lateral view over a join"] \
         and refused["a language there is none of"].startswith("22023 ") and "pondra (Pondra's SQL) or spark (Spark SQL)" in refused["a language there is none of"] \
         and refused["a text Spark's grammar refuses"].startswith("42601 ") and "Spark SQL: " in refused["a text Spark's grammar refuses"]
