@@ -1266,7 +1266,7 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             (Some(w), _) => w.files.clone(),
             (None, _) => vec![],
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;

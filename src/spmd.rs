@@ -173,6 +173,25 @@ pub struct Shuffle {
     /// its job here is kept apart from that node's own (`key`).
     #[serde(default)]
     pub stands_in: bool,
+    /// Its last step writes its rows into a table's folder, not to its coordinator: an `INSERT … SELECT` whose plan takes
+    /// exchanges (`insert`, B1c). None: a query's.
+    #[serde(default)]
+    pub write: Option<Write>,
+}
+
+/// A shuffled `INSERT`'s last step, as one member's part writes it (`Shuffle::write`): the table, and the row ids its rows
+/// take, a block of the commit's reserved for this part (`shuffled_insert`).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Write {
+    pub table: String,
+    pub stamp: Option<crate::log::Reserved>,
+}
+
+/// What a shuffle's coordinator ends with (`run`): the answer's rows, or for a write (`Shuffle::write`), the columns and
+/// files every member wrote, for one commit.
+enum Out {
+    Rows(Vec<RecordBatch>),
+    Written(Columns, Vec<DataFile>),
 }
 
 impl Shuffle {
@@ -249,8 +268,9 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, a
         !hashed(c) && spread(&c.children()[0], &mut exchanges) == Some(Spread::Split) && exchanges.is_empty()
     });
     let Some(cut) = cut else {
-        return match shuffle(lake, nodes, me, sql, analyze, &tables, &main, guard, scope).await? {
-            Some(rows) => Ok(Some(rows)),
+        return match shuffle(lake, nodes, me, sql, analyze, &tables, &main, guard, None, None, scope).await? {
+            Some(Out::Rows(rows)) => Ok(Some(rows)),
+            Some(Out::Written(..)) => bail!("a query's shuffle wrote files"),
             None => Ok(refused("no split of its plan is correct, or pays")),
         };
     };
@@ -334,7 +354,7 @@ async fn sliced(lake: &Lake, nodes: usize, sql: &str, force: bool, scope: &crate
 /// nothing to combine or order: each node writes its own share, this one its share and the log
 /// tail. Every node writing pays however slow the links are: only counts and files' entries cross
 /// them. None: it is written from here.
-async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Vec<(&'a str, Slice)>>> {
+async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Vec<(&'a str, Slice)>>> {
     if over.live < 2 {
         return Ok(refused("one node"));
     }
@@ -346,7 +366,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, scope: &c
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let id = uuid::Uuid::new_v4().to_string();
     let learned = crate::learned::of(&tables); // (the facts this plan uses, sent to every node: `learned.rs`)
-    let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, lake.visible());
+    let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, as_of.unwrap_or_else(|| lake.visible()));
     let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze: false };
     let mut shares: Vec<(&str, Slice)> = nodes.iter().map(String::as_str).zip(deal(lake, &meta, &main, nodes.len()).await?.into_iter().map(|p| slice(vec![p]))).collect();
     let (_, plan) = plan(lake, &shares[mine].1, scope).await?;
@@ -371,7 +391,7 @@ async fn ask<A: Serialize, R: serde::de::DeserializeOwned>(from: &NodeState, nod
 /// runs to its end, whatever happens to the others: a failed COPY's files are then all written,
 /// and can be taken away. None: it is written from here.
 pub async fn copy(lake: &Lake, over: &Over, me: &str, sql: &str, target: &crate::copy::Target, scope: &crate::rights::Scope) -> Result<Option<u64>> {
-    let Some(shares) = writers(lake, over, me, sql, scope).await? else { return Ok(None) };
+    let Some(shares) = writers(lake, over, me, sql, None, scope).await? else { return Ok(None) };
     let runs = shares.iter().map(|(node, s)| async move {
         match *node == me {
             true => copy_share(lake, s, target, scope).await,
@@ -395,8 +415,17 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
 /// writes its share's Parquet files into the table's folder, under the one commit `stamp` reserved
 /// and a block of row ids of its own, and the leader records them all in one commit. None: it is
 /// written from here.
-pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, scope: &crate::rights::Scope) -> Result<Option<(Columns, Vec<DataFile>)>> {
-    let Some(shares) = writers(lake, over, me, sql, scope).await? else { return Ok(None) };
+///
+/// A query whose rows don't split so (a GROUP BY, a join of two big tables) is shuffled instead, where it pays or the
+/// statement asks to spread (`SPREAD`), and its members write its last step's rows (`shuffled_insert`, B1c).
+///
+/// `as_of`: the commit every node reads its tables as of (`Slice::upto`: their logs up to it, and the changes made up to
+/// it, so a DELETE after it takes no row away), as a view's filling reads its source (`views::Fill::upto`). None: the
+/// latest this node sees. Rows tiered into files after it are in them still: the query keeps them out itself (`WHERE
+/// _version <= …`), as a filling's does.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<(Columns, Vec<DataFile>)>> {
+    let Some(shares) = writers(lake, over, me, sql, as_of, scope).await? else { return shuffled_insert(lake, over, me, sql, table, stamp, as_of, scope).await };
     let mut stamps = vec![];
     for i in 0..shares.len() {
         stamps.push(match stamp {
@@ -414,6 +443,49 @@ pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, 
     ensure!(written.windows(2).all(|w| w[0].0 == w[1].0), "nodes wrote {table} with different columns");
     let columns = written.first().map(|w| w.0.clone()).unwrap_or_default();
     Ok(Some((columns, written.into_iter().flat_map(|w| w.1).collect())))
+}
+
+tokio::task_local! {
+    /// The statement asked to run across the cluster even where it may not pay (`/sql?spread=1`, `statement::run`): an
+    /// `INSERT … SELECT` it runs is shuffled then too (`shuffled_insert`), as its query alone would be (`query`'s `force`).
+    pub static SPREAD: bool;
+}
+
+/// `insert`'s query shuffled (`shuffle`), its members writing its last step's rows into `table`'s folder (`write_last`),
+/// each part with a block of row ids of its own: their columns and files, for the leader to record in one commit. None:
+/// it is written from here: one node, nothing to split, a plan whose coordinator does more than gather what its members
+/// wrote (a final ORDER BY, LIMIT or aggregate: `writable`), or it wouldn't pay (`guard`, as for a query) unless the
+/// statement asked to spread.
+#[allow(clippy::too_many_arguments)]
+async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<(Columns, Vec<DataFile>)>> {
+    if over.live < 2 {
+        return Ok(None);
+    }
+    let forced = SPREAD.try_with(|forced| *forced).unwrap_or(false);
+    let Some(Main { tables, main, .. }) = sliced(lake, over.live, sql, forced, scope).await? else { return Ok(None) };
+    let nodes = &over.nodes[..];
+    if over.fewer(lake) && nodes.len() < 2 {
+        return Ok(refused("every other member runs another release"));
+    }
+    let guard = match forced {
+        true => None,
+        false => match crate::guard::slowest(lake, nodes, me).await {
+            Some(link) => Some((link, reads(lake, &tables, scope).await?)),
+            None => return Ok(refused("a node's link can't be measured")),
+        },
+    };
+    match shuffle(lake, nodes, me, sql, false, &tables, &main, guard, Some((table, stamp)), as_of, scope).await? {
+        Some(Out::Written(columns, files)) => Ok(Some((columns, files))),
+        Some(Out::Rows(_)) => bail!("an INSERT's shuffle answered rows"),
+        None => Ok(None),
+    }
+}
+
+/// Whether a shuffled `INSERT`'s members may write its last step's rows themselves (`Shuffle::write`): its coordinator only
+/// gathers them (no cut: its members run all of it; or a merge of their partitions at its top), so the rows they write
+/// are its rows. A final ORDER BY, LIMIT or aggregate on the coordinator: no.
+fn writable(job: &Job) -> bool {
+    job.cut.as_ref().is_none_or(|c| Arc::ptr_eq(c, &job.plan) && c.name() == "CoalescePartitionsExec")
 }
 
 /// A table's columns as written: stored names and types.
@@ -796,13 +868,14 @@ fn hashed(p: &Arc<dyn ExecutionPlan>) -> bool { p.name() == "RepartitionExec" &&
 
 /// Run `sql` as a shuffle, or None if its plan can't be split that way. A node that drops out is
 /// left out and the shuffle runs again (its buckets went with it, so there is nothing to resume);
-/// with too few nodes left for that, the query runs here instead.
+/// with too few nodes left for that, the query runs here instead. With `write`, its members write its rows into that
+/// table's folder (`shuffled_insert`).
 #[allow(clippy::too_many_arguments)]
-async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut live: Vec<String> = nodes.to_vec();
     for _ in 0..3 {
         let mine = live.iter().position(|n| n == me).context("not a member")?;
-        let out = spread_once(lake, &live, mine, sql, analyze, tables, main, guard, scope).await;
+        let out = spread_once(lake, &live, mine, sql, analyze, tables, main, guard, write, as_of, scope).await;
         let Err(e) = out else { return out };
         // (this node failing its own step, or too few nodes left: the query runs here instead)
         let Some(dead) = e.downcast_ref::<Dead>().map(|d| d.node).filter(|&d| live.len() > 2 && d != mine) else {
@@ -831,11 +904,22 @@ async fn abandon(lake: &Lake, nodes: &[String], me: &str, id: &str) {
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
-async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let ext = crate::ext::of(lake, tables, scope).await?;
     let learned = crate::learned::of(tables);
+    // (a write's: what each member's part writes, with a block of row ids of its own, as a split INSERT's shares take them)
+    let mut writes: Vec<Option<Write>> = vec![None; nodes.len()];
+    if let Some((table, stamp)) = write {
+        for (i, w) in writes.iter_mut().enumerate() {
+            let stamp = match stamp {
+                Some((r, to)) => Some(crate::log::Reserved { block: if i == 0 { r.block } else { to.block().await? }, ..r }),
+                None => None,
+            };
+            *w = Some(Write { table: table.to_string(), stamp });
+        }
+    }
     for how in [How::Ranged, How::Broadcast, How::Partitioned, How::Sliced] {
-        let upto = lake.visible();
+        let upto = as_of.unwrap_or_else(|| lake.visible()); // (each try as of the latest, unless `insert` names a commit)
         // Its append tables (the biggest first), as of now.
         let mut appends: Vec<(String, TableMeta)> = vec![];
         for t in tables {
@@ -858,7 +942,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         let cut = |t: &String, meta: &TableMeta| how == How::Sliced || t == main || size(meta).1 >= broadcast_bytes() || scheme.as_ref().is_some_and(|s| s.columns.contains_key(t));
         let big: Vec<(String, TableMeta)> = appends.into_iter().filter(|(t, m)| cut(t, m)).collect();
         let id = uuid::Uuid::new_v4().to_string();
-        let shuffle = |me| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false });
+        let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false, write: writes[me].clone() });
         let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
@@ -873,6 +957,10 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         let whole = whole(lake, tables, &sliced, scope).await?;
         slices.iter_mut().for_each(|s| s.whole = whole.clone());
         if let Some(job) = Job::open(lake, &slices[mine], scope).await? {
+            if write.is_some() && !writable(&job) {
+                forget(lake, &job.id);
+                return Ok(refused("its plan does more on its coordinator than gather what its members wrote"));
+            }
             if guard.is_some_and(|(link, read)| !job.pays(lake, sql, link, read, nodes.len())) {
                 forget(lake, &job.id);
                 return Ok(refused("it wouldn't pay"));
@@ -912,15 +1000,28 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
     Ok(None)
 }
 
-/// Every step of a shuffle on every node, then the coordinator's finish.
-async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: Arc<Job>, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+/// A shuffle's last step as its members answered it: each one's reply (its shape, and a write's files) and its parts.
+type Last = Vec<(String, Vec<Spill>)>;
+
+/// Every step of a shuffle on every node, then the coordinator's finish: a query's rows, or a write's files.
+async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: Arc<Job>, scope: &crate::rights::Scope) -> Result<Out> {
     let id = slices[mine].shuffle.as_ref().expect("a shuffle").id.clone();
     let streamed = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.streamed);
+    let write = slices[mine].shuffle.as_ref().and_then(|sh| sh.write.as_ref()).map(|w| w.table.clone());
+    // (the last step's replies and parts: a query's finish runs over the parts, a write's files are in the replies)
+    let end = async |last: Last| match &write {
+        Some(table) => written(last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
+        None => {
+            let parts = last.into_iter().flat_map(|(_, parts)| parts).collect();
+            let (rows, finish) = timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), parts)).await?;
+            Ok((Out::Rows(rows), Some(finish)))
+        }
+    };
     let run = async {
-        let (mut last, mut sizes): (Vec<Spill>, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
+        let (mut last, mut sizes): (Last, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
         if streamed {
             let last = at_once(lake, nodes, mine, slices, &job, scope).await?;
-            return timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), last)).await;
+            return end(last).await;
         }
         // Each member's part, where it runs: on the member, or once the member is gone, on a live one that stands in for
         // it (step 11.5: `Shuffle::hosts`), which every later step's takes from it are sent to.
@@ -961,6 +1062,9 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 }
             }
             let outs = outs.into_iter().collect::<Result<Vec<_>>>()?;
+            if step == job.exchanges.len() {
+                last = outs.iter().map(|(reply, parts)| (reply.clone(), parts.clone())).collect();
+            }
             // (an exchange's step also says how much each node sent to each node's partitions)
             let outs: Vec<(&str, &str, &str, Vec<Spill>)> = outs.iter().map(|(reply, parts)| {
                 let (shape, sent, keys) = answered(reply);
@@ -980,17 +1084,16 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                     keyed.insert(f.probe, merged);
                 }
             }
-            last = outs.into_iter().flat_map(|(.., parts)| parts).collect();
         }
-        timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), last)).await
+        end(last).await
     };
     let out = run.await;
     // (EXPLAIN ANALYZE: the finish, then what every part ran, steps in order, members in order, as each came)
     let mut ran_by = held(lake, |h| h.ran.remove(&id)).ok().flatten().unwrap_or_default();
     ran_by.sort_by_key(|(step, member, ..)| (*step, *member));
-    let out = out.and_then(|(rows, finish)| match slices[mine].analyze {
-        true => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()),
-        false => Ok(rows),
+    let out = out.and_then(|(out, finish)| match (out, finish) {
+        (Out::Rows(_), Some(finish)) if slices[mine].analyze => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()).map(Out::Rows),
+        (out, _) => Ok(out),
     });
     if out.is_err() {
         abandon(lake, nodes, &nodes[mine], &id).await; // (the nodes that kept buckets for it let them go now)
@@ -1002,6 +1105,15 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     crate::spill::clear(&id, &lake.node);
     job.pieces.gone(&id).await;
     out
+}
+
+/// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
+/// member's columns alike, as a split INSERT's (`insert`).
+fn written(last: Last, table: &str) -> Result<(Columns, Vec<DataFile>)> {
+    let wrote = last.iter().map(|(reply, _)| Ok(serde_json::from_str::<(Columns, Vec<DataFile>)>(answered(reply).1)?)).collect::<Result<Vec<_>>>()?;
+    ensure!(wrote.windows(2).all(|w| w[0].0 == w[1].0), "nodes wrote {table} with different columns");
+    let columns = wrote.first().map(|w| w.0.clone()).unwrap_or_default();
+    Ok((columns, wrote.into_iter().flat_map(|w| w.1).collect()))
 }
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
@@ -1184,10 +1296,10 @@ fn stand_in(nodes: &[String], hosts: &[String], gone: &[usize], d: usize) -> usi
 /// partition (`skew::joins`) starts once the steps below it have answered, so that their sizes say which partitions it
 /// shares out, or whether it goes broadcast after all (`skew::adapt`), as the stepped run's do. The steps between two adapt points run at once. A member gone
 /// is stood in for, and what failed runs again (piece 11.5b); any other failure fails the run, and `spread_once` runs it
-/// again one step after another. The last step's parts, in member order, as the stepped run gives them.
-async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Vec<Spill>> {
+/// again one step after another. The last step's replies and parts, in member order, as the stepped run gives them.
+async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Last> {
     let (n, in_store) = (job.exchanges.len(), slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
-    let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Vec<Spill>) = (HashMap::new(), vec![]);
+    let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Last) = (HashMap::new(), vec![]);
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
     let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (a join's build keys, for its probe step in a later run of steps)
     for steps in segments(&job.joins, n) {
@@ -1251,7 +1363,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
                 return Err(Apart.into());
             }
             match step == n {
-                true => last.extend(parts),
+                true => last.push((reply.clone(), parts)),
                 false => sizes.entry(step).or_default().push(serde_json::from_str(sent).unwrap_or_default()),
             }
         }
@@ -2019,7 +2131,7 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
         (None, 0) => opens().await?,
         (None, _) => bail!("shuffle expired"),
     };
-    let out = exchange_step(&job, sh, s.analyze).await;
+    let out = exchange_step(lake, &job, sh, s.analyze).await;
     if let (Err(e), true) = (&out, sh.step < job.exchanges.len()) {
         // (a take of this step's pieces waiting for them ends with its error: `pieces::kept_when`; pieces a try put
         // stay put, since a step is the same work every time)
@@ -2087,7 +2199,7 @@ async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize,
 }
 
 /// What `step` runs once its job is open here: the subqueries its exchanges allow, then its stage.
-async fn exchange_step(job: &Arc<Job>, sh: &Shuffle, analyze: bool) -> Result<(String, Vec<Spill>)> {
+async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool) -> Result<(String, Vec<Spill>)> {
     // The subqueries whose exchanges are done are answered first, here as on every node: each once, by the first step
     // that may (a streamed job's run at once), the others waiting for its answer.
     for q in job.subqueries.iter().filter(|q| sh.step >= q.from) {
@@ -2112,6 +2224,14 @@ async fn exchange_step(job: &Arc<Job>, sh: &Shuffle, analyze: bool) -> Result<(S
     // A second try's pieces take names of their own: a first try still finishing on this node must not
     // write over them (the step's number with an `r` after it).
     let tag = format!("{}{}", sh.step, sh.tried());
+    if let (true, Some(w)) = (last, &sh.write) {
+        // (a write's last step: its rows into the table's folder, what it wrote on its reply's second line, `written`)
+        let wrote = write_last(lake, job, &top, w).await?;
+        maybe_crash("after_shuffle_write", &job.node); // (a member gone with its files written, not recorded: the sim's)
+        fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
+        job.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok((with_shown(format!("{}\n{}", job.shape, serde_json::to_string(&wrote)?), analyze, &top)?, vec![]));
+    }
     if last {
         let out = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("out-{tag}"), &job.node).await?;
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
@@ -2153,6 +2273,44 @@ async fn exchange_step(job: &Arc<Job>, sh: &Shuffle, analyze: bool) -> Result<(S
     }
     fails_once(sh, "PONDRA_DEBUG_FAIL_STEP_AFTER")?;
     Ok((with_shown(format!("{}\n{}\n{}", job.shape, serde_json::to_string(&sent)?, serde_json::to_string(&keys)?), analyze, &top)?, vec![]))
+}
+
+/// A shuffled `INSERT`'s last step on this member (`Shuffle::write`): `top`'s rows, each of its partitions as it comes,
+/// written into the table's folder as a share of a split INSERT is (`insert_share`, `write::write_rows`: its casts,
+/// defaults, rules and row ids): its columns and files, for its coordinator to record with every member's in one commit.
+/// A hash exchange's partition below it holds each of its keys whole, so a GROUP BY's group is in one partition and one
+/// file (B1c).
+async fn write_last(lake: &Lake, job: &Job, top: &Arc<dyn ExecutionPlan>, w: &Write) -> Result<(Columns, Vec<DataFile>)> {
+    let ctx = SessionContext::new_with_state(job.ctx.state());
+    crate::write::in_order(&ctx); // (each of `top`'s partitions written as it comes, not dealt out again)
+    let task = stage_ctx(&job.ctx);
+    let parts = (0..top.output_partitioning().partition_count()).map(|p| Arc::new(Made { plan: top.clone(), p, task: task.clone(), schema: top.schema() }) as Arc<dyn datafusion::physical_plan::streaming::PartitionStream>).collect();
+    let rows = datafusion::catalog::streaming::StreamingTable::try_new(top.schema(), parts)?;
+    let df = ctx.read_table(Arc::new(rows))?;
+    crate::write::write_rows(lake, &ctx, &w.table, df, w.stamp).await
+}
+
+/// Partition `p` of a stage's plan, run as the step runs it (`stage_ctx`): what a write's last step reads (`write_last`).
+struct Made {
+    plan: Arc<dyn ExecutionPlan>,
+    p: usize,
+    task: Arc<datafusion::execution::TaskContext>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+}
+
+impl std::fmt::Debug for Made {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Made({})", self.p) }
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for Made {
+    fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef { &self.schema }
+
+    fn execute(&self, _: Arc<datafusion::execution::TaskContext>) -> datafusion::execution::SendableRecordBatchStream {
+        match self.plan.execute(self.p, self.task.clone()) {
+            Ok(rows) => rows,
+            Err(e) => Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.schema.clone(), futures::stream::once(async move { Err(e) }))),
+        }
+    }
 }
 
 /// `top` with the exchanges right below it replaced by what they bring this node: every node's

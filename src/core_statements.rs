@@ -154,6 +154,13 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view's column means off"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "SET", "("], crate::about::read, "what a materialized view's column means: its label, synonyms, format, unit and instructions (semantic layer)"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view's column means off"),
+    entry(&["ALTER", "TABLE", "*", "RESET", "("], crate::about::read, "takes keys of what a table means off (its SET (label = …) is read with its options)"),
+    entry(&["ALTER", "VIEW", "*", "SET", "("], crate::about::read, "what a view means: its label, synonyms, instructions and hierarchy (semantic layer)"),
+    entry(&["ALTER", "VIEW", "*", "RESET", "("], crate::about::read, "takes keys of what a view means off"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SET", "("], crate::about::read, "what a materialized view means: its label, synonyms, instructions and hierarchy (semantic layer)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view means off"),
+    entry(&["ALTER", "SCHEMA", "*", "SET", "("], crate::about::read, "what a schema means: its label, synonyms and instructions (semantic layer)"),
+    entry(&["ALTER", "SCHEMA", "*", "RESET", "("], crate::about::read, "takes keys of what a schema means off"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "FIRST"], placed, "puts a view's column first in SQL's order"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "AFTER"], placed, "puts a view's column after another"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "FIRST"], placed, "puts a view's column first in SQL's order"),
@@ -494,7 +501,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (93, 102), "the core's 93, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (100, 109), "the core's 100, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

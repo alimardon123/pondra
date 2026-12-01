@@ -35,7 +35,8 @@ impl How<'_> {
 /// every caller's inside the node: no other runs SQL from its start (step 8, l6/step8-run-plan.md; `only_run_starts_sql`).
 pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let sent = req.sql.clone();
-    crate::context::scope(run_in(app, req, how, who, takes)).await.map_err(|e| crate::parsed::located(&sent, e))
+    let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
+    crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))
 }
 
 async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {

@@ -1106,6 +1106,7 @@ impl crate::lake_state::LakeState for Kept {
 struct Turn {
     runs: std::sync::Arc<Kept>,
     view: String,
+    of: String, // (which view of the name: a run that ends after its view was made again leaves the new one's be)
     what: &'static str,
     done: bool,
 }
@@ -1125,7 +1126,7 @@ fn turn_of(kept: &std::sync::Arc<Kept>, view: &str, of: &str, what: &'static str
         return None;
     }
     run.running = true;
-    Some(Turn { runs: kept.clone(), view: view.to_string(), what, done: false })
+    Some(Turn { runs: kept.clone(), view: view.to_string(), of: of.to_string(), what, done: false })
 }
 
 /// The turn of view `view` on `lake` to run, as `turn_of`.
@@ -1134,10 +1135,10 @@ fn turn(lake: &Lake, view: &str, of: &str, what: &'static str) -> Option<Turn> {
 }
 
 impl Kept {
-    /// Ends `view`'s run: its failures noted (`what` starts the log line), and the next run not before its backoff.
-    fn record(&self, view: &str, what: &str, error: Option<String>) {
+    /// Ends the run of `view` (the view `of`): its failures noted (`what` starts the log line), and the next run not before its backoff.
+    fn record(&self, view: &str, of: &str, what: &str, error: Option<String>) {
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner()); // (it runs in a Drop: a poisoned lock is used as it is)
-        let Some(run) = runs.get_mut(view) else { return }; // (the view was dropped meanwhile: its runs are forgotten)
+        let Some(run) = runs.get_mut(view).filter(|run| run.of == of) else { return }; // (the view was dropped, or made again, meanwhile: its runs are forgotten)
         run.running = false;
         run.failed.note(&format!("{what} {view}"), error);
         run.after = (run.failed.failures > 0).then(|| crate::clock::Instant::now() + run.failed.backoff());
@@ -1153,14 +1154,14 @@ impl Turn {
     /// The run ended with `out`.
     fn ended(mut self, out: &Result<()>) {
         self.done = true;
-        self.runs.record(&self.view, self.what, out.as_ref().err().map(|e| format!("{e:#}")));
+        self.runs.record(&self.view, &self.of, self.what, out.as_ref().err().map(|e| format!("{e:#}")));
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
         if !self.done {
-            self.runs.record(&self.view, self.what, Some("its run stopped unfinished (a panic, or its node stopped)".into()));
+            self.runs.record(&self.view, &self.of, self.what, Some("its run stopped unfinished (a panic, or its node stopped)".into()));
         }
     }
 }
@@ -1231,17 +1232,23 @@ where
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
     let Some(turn) = turn(lake, name, of, what) else { return };
-    let (lake, name) = (lake.clone(), name.to_string());
-    // (a view's run is the node's own work, as its refresh is, whoever reads it after: `auth::as_node`)
-    let node = lake.node.clone();
-    node.tasks.aside(crate::spawns::Node, async move {
-        let _slot = slot(&lake).await;
-        let out = match lake.cat.get::<View>(&view_key(&name)).await {
-            Ok(Some(v)) => bounded(run(lake.clone(), name.clone(), v)).await,
+    let (held, name) = (lake.clone(), name.to_string());
+    aside(lake, turn, async move {
+        match held.cat.get::<View>(&view_key(&name)).await {
+            Ok(Some(v)) => bounded(run(held.clone(), name.clone(), v)).await,
             Ok(None) => Ok(()),
             Err(e) => Err(e),
-        };
-        turn.ended(&out);
+        }
+    });
+}
+
+/// A view's run (its `turn`) in a task of its own on the queries' runtime, once a slot is free; how it went noted as it ends.
+fn aside(lake: &Arc<Lake>, turn: Turn, run: impl std::future::Future<Output = Result<()>> + Send + 'static) {
+    let held = lake.clone();
+    // (a view's run is the node's own work, as its refresh is, whoever reads it after: `auth::as_node`)
+    lake.node.tasks.aside(crate::spawns::Node, async move {
+        let _slot = slot(&held).await;
+        turn.ended(&run.await);
     });
 }
 
@@ -1768,8 +1775,13 @@ static FILL_PAUSE: std::sync::LazyLock<Option<std::time::Duration>> = std::sync:
 
 /// Leader: fill the views made since, from their sources' rows up to where their filling ends,
 /// once each (producer `fill:{view}`, seq 1). One whose end isn't set yet gets a commit to set it.
-/// Under the lake's lock: a view dropped (and made again) meanwhile would get another's rows.
-pub async fn fill_all(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Log, lock: &tokio::sync::Mutex<()>) -> Result<()> {
+/// Under the lake's lock: a view dropped (and made again) meanwhile would get another's rows. A filling that streams
+/// (`Streamed`) runs on its own, off this loop and outside the lock, which it takes again only to record its files. Each
+/// filling is a run in `pondra.runs` (`runs::Run::job`): the view its routine, `fill` its caller, `fill:{view}` its job,
+/// what it wrote its notice (rows, files, bytes), or its error.
+pub async fn fill_all(app: &crate::app::App) -> Result<()> {
+    let (lake, lock) = (&app.lake, &app.lock);
+    let (Some(seq), Some(log)) = (&app.seq, &app.log) else { return Ok(()) }; // (the leader's)
     let (mut waiting, mut ended) = (vec![], false);
     for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
         if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", &key[2..]))).await?.is_none() {
@@ -1795,15 +1807,57 @@ pub async fn fill_all(lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log
         // (a filling that fails is tried again after its backoff, and its error is the view's in `pondra.flows`, and
         // `ddl::settle`'s: CREATE says so instead of waiting for it; the views after it are filled meanwhile)
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
-        let out = fill_one(lake, log, name, &v, upto, producer).await;
-        turn.ended(&out);
+        let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}));
+        match fill_one(lake, log, name, &v, upto, producer).await {
+            // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
+            // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
+            Ok(Filling::Streams(filling)) => {
+                let (app, lake) = (app.clone(), app.lake.clone());
+                aside(&lake, turn, async move {
+                    let (seq, log) = (app.seq.as_ref().expect("the leader's"), app.log.as_ref().expect("the leader's"));
+                    let out = filling.run(&app.lake, seq, log, &app.lock).await;
+                    let ended = out.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}"));
+                    run.finish(&app, out.map(|f| f.map_or_else(|| vec!["nothing recorded: its view was dropped, made again or filled meanwhile".into()], |f| f.said())));
+                    ended
+                });
+            }
+            out => {
+                turn.ended(&out.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}")));
+                run.finish(app, out.map(|f| match f { Filling::Done(f) => f.said(), Filling::Streams(_) => vec![] }));
+            }
+        }
     }
     Ok(())
 }
 
+/// What a filling wrote: its rows, and the files and bytes it wrote them into (none, through the log).
+#[derive(Default)]
+struct Filled {
+    rows: u64,
+    files: usize,
+    bytes: u64,
+}
+
+impl Filled {
+    /// Its run's notice (`pondra.runs`).
+    fn said(&self) -> Vec<String> {
+        vec![match self.files {
+            0 => format!("{} rows, through the log", self.rows),
+            n => format!("{} rows, {n} files, {} bytes", self.rows, self.bytes),
+        }]
+    }
+}
+
+/// A filling done (through the log, `fill_one`), or one that streams, to run (`Streamed::run`).
+enum Filling {
+    Done(Filled),
+    Streams(Streamed),
+}
+
 /// Fills view `name` (`v`) from its source's rows up to `upto`, once: its rows appended under `producer` (`fill:{name}`),
 /// seq 1, the counts of the rows its expectations refused under `{producer}:expect`, and those rows under `{producer}:rejects`.
-async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto: u64, producer: String) -> Result<()> {
+/// One that streams (`streams`) is given back to run (`Streamed::run`).
+async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto: u64, producer: String) -> Result<Filling> {
     // The source as it was at `upto`: its rows (and changes) from then, none from after.
     // (with each row's `_version`: a row-by-row view's row keeps its source row's, so a change
     // of that row later takes this one back — `{view}$deleted` names the source's version)
@@ -1815,8 +1869,12 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
         bail!("{} was tiered past where {name}'s filling ends while the filling failed: its rows from before that end are folded with later ones now, so DROP {name} and make it again", v.source);
     }
     let sql = format!("SELECT *, \"{}\", \"{}\", \"{v2}\" FROM {} WHERE \"{v2}\" <= {upto}", crate::text::ROW_ID, crate::text::CREATED, crate::write::sql_name(&v.source), v2 = crate::text::VERSION);
-    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &crate::auth::Principal::node().scope).await?, &crate::sys::planned(&sql)?).await?.collect().await?;
     let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
+    let node = crate::auth::Principal::node().scope; // (the view's own work: its source read whoever wrote it)
+    if streams(lake, name, v, &meta).await? {
+        return Ok(Filling::Streams(Streamed { name: name.to_string(), v: v.clone(), meta, sql, upto, producer, node }));
+    }
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), &node).await?, &crate::sys::planned(&sql)?).await?.collect().await?;
     let out = match rows.iter().any(|b| b.num_rows() > 0) {
         true => view_rows(lake, v, &meta, &rows, false).await?,
         false => RecordBatch::new_empty(meta.schema()?),
@@ -1831,8 +1889,118 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
             log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None }, crate::rejects::as_taken(rejected, with_id)?).await?;
         }
     }
+    let rows = out.num_rows() as u64;
     log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None }, out).await?;
-    Ok(())
+    Ok(Filling::Done(Filled { rows, ..Default::default() }))
+}
+
+/// Whether view `name` (its table `meta`) is filled by streaming its query into files (`Streamed`) rather than
+/// through the log in one batch: a GROUP BY view's table (keyed, its rows combined as read: each file may hold any of its
+/// groups) or one without a key (row by row), with nothing following it (whatever follows a table derives from the rows
+/// a file commit gives it, read whole: `adopt::file`), no history (its versions are kept by key as they come) and no
+/// windows emitted once (`emit_all`; they keep the log until `harness.py windows` and `finals` run them this way too).
+async fn streams(lake: &Lake, name: &str, v: &View, meta: &TableMeta) -> Result<bool> {
+    let kind = meta.key.is_empty() || !meta.merge.is_empty();
+    Ok(kind && meta.history.is_none() && v.emit.is_none() && !crate::write::follows(lake, name).await?)
+}
+
+/// A view's filling that streams (`streams`), as `fill_one` gives it to run: the view, its table, the source's rows to
+/// read (`sql`, to `upto`) and the producer its record goes under (`fill:{name}`).
+struct Streamed {
+    name: String,
+    v: View,
+    meta: TableMeta,
+    sql: String,
+    upto: u64,
+    producer: String,
+    node: crate::rights::Scope,
+}
+
+impl Streamed {
+    /// Fills the view from `sql` as a stream: the view's query runs over the source read where it is (not collected), its
+    /// rows are checked by the view's expectations a batch at a time and written into the view's files by each partition
+    /// as they come (`tier::write_stream`), outside the lake's lock. Then, under it: if the view is still the one this
+    /// filling began for and not filled meanwhile, the expectations' counts and rejects are appended (once each) and the
+    /// files recorded in one commit under `producer`, which says the view is filled. A filling that fails, or whose view
+    /// was dropped or made again meanwhile, leaves files no commit names (the sweep takes them, a day on: `tier.rs`);
+    /// one that fails is tried again. The source holds still meanwhile: a keyed one's log isn't folded past `upto`
+    /// (`fill_end`), changes of it wait (`filling`), and the files it lists stay while it is read (`readings.rs`).
+    /// Memory: the query's (it spills) and a file being written per partition; the rows the expectations drop are held
+    /// until the end (`{producer}:rejects`, once).
+    async fn run(self, lake: &Lake, seq: &crate::log::Sequencer, log: &crate::log::Log, lock: &tokio::sync::Mutex<()>) -> Result<Option<Filled>> {
+        let Streamed { name, v, meta, sql, upto, producer, node } = self;
+        let (files, failed, rejected) = written(lake, &name, &v, &meta, &sql, upto, &node).await?;
+        let _guard = lock.lock().await;
+        let now: Option<View> = lake.cat.get(&view_key(&name)).await?;
+        let id = |v: &View| v.fill.as_ref().map(|f| f.id.clone());
+        if now.is_none_or(|now| id(&now) != id(&v)) || lake.cat.get::<u64>(&producer_key(&producer)).await?.is_some() {
+            return Ok(None); // (dropped, made again or filled meanwhile: this filling's files are no one's)
+        }
+        let table: Option<TableMeta> = lake.cat.get(&table_key(&name)).await?;
+        ensure!(table.is_some_and(|t| t.to_columns() == meta.to_columns()), "{name}'s columns changed while it was filled: it is filled again");
+        if let Some(first) = failed.first() {
+            let all = datafusion::arrow::compute::concat_batches(&first.schema(), &failed)?; // (a row per expectation that failed, a batch: summed as read)
+            log.append(EXPECTED.into(), crate::log::Src { producer: format!("{producer}:expect"), seq: 1, prev: None }, all).await?;
+        }
+        if let (Some(first), Some(with_id)) = (rejected.first(), crate::rejects::takes(lake).await?) {
+            let all = datafusion::arrow::compute::concat_batches(&first.schema(), &rejected)?;
+            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None }, crate::rejects::as_taken(all, with_id)?).await?;
+        }
+        let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
+        let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
+        let commit = crate::adopt::FileCommit { table: name, job, added: files, producer: Some(producer), ..Default::default() };
+        crate::adopt::file(lake, seq, &[commit]).await?;
+        Ok(Some(filled))
+    }
+}
+
+/// `Streamed::run`'s files, written from `sql` (the source's rows to `upto`): the view's query over them, a stream per
+/// partition, each into files; and the rows of the expectations that failed (counts) and of those that refused (rejects).
+#[allow(clippy::type_complexity)]
+async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str, upto: u64, node: &crate::rights::Scope) -> Result<(Vec<crate::store::DataFile>, Vec<RecordBatch>, Vec<RecordBatch>)> {
+    use futures::StreamExt;
+    // (the source as `fill_one` reads it, at `upto`; a view that isn't row by row reads it without its system columns, as
+    // `over` gives them. The view's query itself is planned as `fresh::run` plans it: the other tables it reads as they are)
+    let sql = match v.ids {
+        true => sql.to_string(),
+        false => format!("SELECT * FROM {} WHERE \"{}\" <= {upto}", crate::write::sql_name(&v.source), crate::text::VERSION),
+    };
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", Some(upto), node).await?, &crate::sys::planned(&sql)?).await?;
+    let ctx = session_for(lake, &v.sql, &v.source, None, node).await?;
+    ctx.register_table(crate::query::table_ref(&v.source), rows.into_view())?;
+    let df = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?;
+    let (df, target) = match v.ids {
+        false => (df, meta.schema()?),
+        true => {
+            let ids = vec![(crate::text::ROW_ID.to_string(), "Int64".to_string()), crate::sys::columns()[2].clone(), (crate::text::VERSION.into(), "Int64".into())];
+            let names: Vec<&str> = ids.iter().map(|(c, _)| c.as_str()).collect();
+            let (state, plan) = df.into_parts();
+            let df = datafusion::prelude::DataFrame::new(state, carry(plan, &names)?);
+            let target = crate::answer::schema(&[meta.to_columns(), ids.clone()].concat())?;
+            (df.select_columns(&target.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>())?, target)
+        }
+    };
+    let run = v.fill.as_ref().map_or(String::new(), |f| format!("fill:{}", f.id));
+    let (failed, rejected) = (Arc::new(std::sync::Mutex::new(vec![])), Arc::new(std::sync::Mutex::new(vec![])));
+    let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| {
+        let (v, name, run, target, out) = (v.clone(), name.to_string(), run.clone(), target.clone(), target.clone());
+        let (failed, rejected) = (failed.clone(), rejected.clone());
+        let kept = rows.map(move |b| -> datafusion::error::Result<RecordBatch> {
+            let to = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
+            let b = crate::query::cast_as(&b?, &target).map_err(to)?;
+            let (b, f, r) = expected(&name, &v, b, true, &run).map_err(to)?;
+            failed.lock().unwrap().extend(f);
+            rejected.lock().unwrap().extend(r.filter(|r| r.num_rows() > 0));
+            Ok(b)
+        });
+        Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(out, kept)) as datafusion::execution::SendableRecordBatchStream
+    });
+    let writes = streams.map(|rows| crate::tier::write_stream(lake, name, rows, 4_000_000, &meta.key, meta.partition.as_deref()));
+    let mut files = futures::future::try_join_all(writes).await?.concat();
+    files.iter_mut().for_each(|f| f.spec = meta.spec);
+    let failed = std::mem::take(&mut *failed.lock().unwrap());
+    let rejected = std::mem::take(&mut *rejected.lock().unwrap());
+    Ok((files, failed, rejected))
 }
 
 /// A view's rows of `rows`, in its table's columns; a row-by-row view's with their source rows'
@@ -2254,7 +2422,7 @@ mod tests {
     async fn a_views_ctes_and_plain_views_are_written_in() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-written-in-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let view = |sql: &str| json(&crate::ddl::StoredView { sql: sql.into(), external: false, facts: vec![], authored: None, about: Default::default() });
+        let view = |sql: &str| json(&crate::ddl::StoredView { sql: sql.into(), external: false, facts: vec![], authored: None, about: Default::default(), own: Default::default() });
         lake.cat.commit(vec![(crate::ddl::query_key("vx"), view("SELECT x FROM a WHERE x > 1")), (crate::ddl::query_key("vy"), view("SELECT x FROM vx"))], &[]).await?;
         let node = crate::auth::Principal::node().scope;
         let w = |sql: &'static str| written_in(&lake, sql, &node);
@@ -2364,6 +2532,14 @@ mod tests {
         let t = turn_of(&kept, key, "b", "emission of").expect("b's first turn: no backoff of a's");
         assert_eq!(kept.failing(key, "a"), None, "a is gone: its failures went with it");
         t.ended(&Ok(()));
+        // (a's run still going as a is dropped and its runs forgotten (`forget_runs`), and b made: a's run ending leaves b's be)
+        let old = turn_of(&kept, key, "a", "filling materialized view").expect("a's turn");
+        kept.runs.lock().unwrap().clear();
+        let new = turn_of(&kept, key, "b", "filling materialized view").expect("b's turn");
+        old.ended(&Err(anyhow::anyhow!("a was dropped")));
+        assert!(turn_of(&kept, key, "b", "filling materialized view").is_none(), "b's run is still going");
+        assert_eq!(kept.failing(key, "b"), None, "and a's failure is not b's");
+        new.ended(&Ok(()));
     }
 
     #[test]
