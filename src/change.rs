@@ -1243,9 +1243,13 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 }
 
 /// Appends as one flush, packed again while the views change under it.
-pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> {
+pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[]).await }
+
+/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new tables, `txn::write_changes`).
+pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)]) -> Result<Outcome> {
     loop {
-        let flush = crate::log::Flush { checked: true, ..pack(lake, pending).await? }; // (its rows met the UNIQUE constraints: `appends`)
+        // (its rows met the UNIQUE constraints: `appends`)
+        let flush = crate::log::Flush { checked: true, defined: defined.to_vec(), ..pack(lake, pending).await? };
         match seq.submit(flush).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),

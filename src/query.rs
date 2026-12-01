@@ -1780,6 +1780,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
         let stmt = crate::engine::kept_query(&state, sql).map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?; // (the statement's own parse: `engine::kept_query`)
         crate::mentioned::Mentioned::of(sql, &stmt, normalize)
     };
+    let made = crate::txn::made_tables_in(lake); // (the tables this session's transaction made: its own entries, `txn::made_in`)
     'tries: for _ in 0..3 {
         let (mut named, mut asked) = (Named::default(), std::collections::BTreeSet::new());
         let mut pending: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
@@ -1807,6 +1808,11 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                 continue 'tries; // (a commit between the rounds changed what an earlier one read)
             }
             for (key, raw) in round.iter().zip(got) {
+                // (a table this session's transaction made is its own entry, read by `session_reading`)
+                if let Some(t) = key.strip_prefix("t/").filter(|t| made.iter().any(|m| m == t)) {
+                    named.tables.insert(crate::store::table_key(t), bytes::Bytes::new());
+                    continue;
+                }
                 let Some(raw) = raw else { continue };
                 match key.split_once('/') {
                     Some(("t", _)) => {
@@ -1952,9 +1958,14 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         default.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
     }
     let named_only = found.is_some(); // (each entry is a table it names)
+    let made = crate::txn::made_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`)
     let entries = match found {
         Some((tables, _)) => tables,
-        None => lake.cat.scan_raw("t/", "t0").await?,
+        None => {
+            let mut every = lake.cat.scan_raw("t/", "t0").await?;
+            every.extend(made.iter().map(|t| (table_key(t), bytes::Bytes::new())));
+            every
+        }
     };
     lake.cat.settle().await?; // (the log read as far as these entries: `Catalog::settle`)
     let upto = upto.or_else(|| Some(lake.visible())); // (one end for every table it reads, fixed once their entries are read: a table read twice, or two a transaction wrote, read one commit)
@@ -1968,7 +1979,10 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         };
         let target = target.as_ref().filter(|(t, ..)| t == name);
         if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
-            let meta = lake.cat.parsed(&key, &raw)?; // (only the tables it names: decoding every one was half of a small query's time)
+            let meta = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
+                Some(m) => m, // (a table this session's transaction made: nobody else's yet)
+                None => lake.cat.parsed(&key, &raw)?, // (only the tables it names: decoding every one was half of a small query's time)
+            };
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
