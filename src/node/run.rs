@@ -111,7 +111,9 @@ impl Held {
         if let (Some(_), Some(l)) = (term, lake.filter(|l| !crate::memory_lake::in_memory(&l.url))) {
             // (what it committed in the bucket, with replicated acks too; the catalog's
             // memtable written out: the next leader replays no WAL, C5)
-            let _ = tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await;
+            if tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await.is_ok() {
+                crate::replica::let_go(l).await; // (all in the bucket: no follower's copy counts, and the next leader asks none)
+            }
             tr("durable");
             let _ = tokio::time::timeout(Duration::from_secs(5), l.cat.checkpoint()).await;
             tr("checkpoint");

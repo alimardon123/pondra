@@ -3591,6 +3591,17 @@ impl Catalog {
     /// "m", so a new leader knows whom to ask for them; see `replica::recover`).
     pub fn set_members(&self, members: Vec<String>) { self.acks.lock().unwrap().1 = members; }
 
+    /// Leader: of its live followers, those whose copies count, as "m" lists them (`replica::members`): every one; under
+    /// `--ack auto` none until there are two (`need`). A lake of 2 nodes then lists none, and a leader that follows it
+    /// waits for no follower's copies (`replica::recover`): a leader that ran beside one follower, then went, was waited
+    /// for 20 s by the next (12-01, CI's upgrade check).
+    pub fn counted(&self, live: Vec<String>) -> Vec<String> {
+        match self.auto && live.len() < 2 {
+            true => vec![],
+            false => live,
+        }
+    }
+
     /// Leader: the followers' copies a commit waits for before it's acknowledged (0: the bucket's alone). `--ack auto`
     /// waits for none until two followers count: a lake of 3 or more nodes. (Waiting for the bucket is always safe, so a
     /// follower leaving mid-commit only makes that commit wait for it.)
@@ -4986,9 +4997,12 @@ pub(crate) mod tests {
         (cat.replicas, cat.auto) = (2, true);
         let auto: Vec<usize> = (0..4).map(|n| { cat.set_members(members(n)); cat.need() }).collect();
         assert_eq!(auto, [0, 0, 1, 1], "the bucket's alone below 3 nodes, a follower's copy from 3");
+        let listed: Vec<usize> = (0..4).map(|n| cat.counted(members(n)).len()).collect();
+        assert_eq!(listed, [0, 0, 2, 3], "\"m\" lists no follower below 3 nodes, so a next leader waits for none");
         (cat.replicas, cat.auto) = (2, false);
         let replicated: Vec<usize> = (0..3).map(|n| { cat.set_members(members(n)); cat.need() }).collect();
         assert_eq!(replicated, [1, 1, 1], "a follower's copy, or the bucket while none holds it");
+        assert_eq!(cat.counted(members(1)), members(1), "replicated: every live follower is listed");
         cat.replicas = 1;
         assert_eq!(cat.need(), 0);
         Ok(())

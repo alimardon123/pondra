@@ -253,6 +253,10 @@ pub async fn recover(lake: &Lake, me: &str, term: u64, own: Option<&ReplicaLog>)
     lake.cat.wait_durable(lake.cat.committed()).await; // in the bucket before anything new
     let n = next - in_bucket - 1;
     if n > 0 {
+        // (the log segments they wrote are read from now on, as a follower's commit makes them read: the read mark was
+        // the bucket's, set as the lake opened, and reads on a new leader went back by what it recovered until its next
+        // write moved it. Resilience's `flight`, 12-01, the first CI run of `--ack auto`)
+        lake.advance(lake.cat.visible_n() - 1);
         eprintln!("recovered {n} commits that followers held but the bucket didn't have yet");
     }
     Ok(n)
@@ -272,8 +276,8 @@ impl std::error::Error for Unreached {}
 /// The replicas' record in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "m", owner: "replica", holds: "the followers whose copies count towards a commit" }];
 
-/// Leader, replicated mode: keep the list of followers whose copies count ("m") in step with
-/// the live ones. A follower is listed — in the bucket — before its acks count, and stops counting
+/// Leader, replicated mode (and `--ack auto`): keep the list of followers whose copies count ("m") in step with
+/// the live ones (`Catalog::counted`: under auto, none until two). A follower is listed — in the bucket — before its acks count, and stops counting
 /// (with everything it helped commit in the bucket) before it leaves the list, so a new leader
 /// always knows everyone it has to ask.
 pub fn members(lake: Arc<Lake>, members: Arc<dyn Members>) {
@@ -281,7 +285,10 @@ pub fn members(lake: Arc<Lake>, members: Arc<dyn Members>) {
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let live: Vec<String> = members.nodes().into_iter().filter(|n| *n != members.me()).collect();
+            if lake.node.drain.draining() {
+                continue; // (stopping: `let_go` lists none, and none is listed again)
+            }
+            let live: Vec<String> = lake.cat.counted(members.nodes().into_iter().filter(|n| *n != members.me()).collect());
             let listed: Vec<String> = lake.cat.get("m").await.ok().flatten().unwrap_or_default();
             if live == listed {
                 continue;
@@ -298,6 +305,19 @@ pub fn members(lake: Arc<Lake>, members: Arc<dyn Members>) {
     });
 }
 
+/// A leader stopping cleanly, all it committed in the bucket (`Held::stop`): no follower's copy counts any more, and "m"
+/// says so, so the next leader asks none of them (`recover`). The next leader after a clean stop asked each stopped
+/// follower in "m" for 20 s before it led.
+pub async fn let_go(lake: &Lake) {
+    if lake.cat.replicas <= 1 || !lake.cat.is_writer() || lake.cat.get::<Vec<String>>("m").await.ok().flatten().is_none_or(|m| m.is_empty()) {
+        return;
+    }
+    lake.cat.set_members(vec![]);
+    if lake.cat.commit(vec![("m".into(), json(&Vec::<String>::new()))], &[]).await.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), lake.cat.wait_durable(lake.cat.committed())).await;
+    }
+}
+
 /// Where this node keeps its replica files: next to its SSD tier (`store::cache_base`), per lake and per node.
 pub fn dir(lake_url: &str, addr: &str) -> std::io::Result<PathBuf> {
     let base = crate::store::cache_base()?;
@@ -307,7 +327,26 @@ pub fn dir(lake_url: &str, addr: &str) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::Ack;
+    use super::{recover, Ack, ReplicaLog};
+    use crate::store::{Delta, Lake};
+    use std::sync::Arc;
+
+    /// A new leader reads what it recovered at once: the log segments the old leader's followers held are under its read
+    /// mark (`Lake::visible`) as `recover` ends, as a follower's commit puts them there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_leader_reads_what_it_recovered() -> anyhow::Result<()> {
+        let url = format!("memory://recovered-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let (at, n, before) = (lake.cat.committed(), lake.cat.get::<u64>("n").await?.unwrap_or(1), lake.visible());
+        let held = ReplicaLog::open(std::env::temp_dir().join(format!("pondra-recovered-{}", uuid::Uuid::new_v4().simple())))?;
+        for i in 1..=3 {
+            held.hold(6, &Arc::new(Delta { id: at + i, puts: vec![("n".into(), serde_json::to_vec(&(n + i))?.into())], deletes: vec![] }))?;
+        }
+        assert_eq!(recover(&lake, "me", 7, Some(&held)).await?, 3, "the three commits the bucket lacked");
+        assert_eq!(lake.visible(), before + 3, "their log segments are read at once");
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
 
     #[test]
     fn auto_acks_on_copies_from_three_nodes() {

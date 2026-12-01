@@ -4,7 +4,8 @@
   cluster.py users    --users 64 --readers 16 --nodes 3   many independent writers + readers at once
   cluster.py race     --nodes 5                           all nodes start together: exactly one leads
   cluster.py failover --nodes 3                           sharded stateful task; the leader is killed
-                                                          twice mid-run; exactly-once + state vs a model
+                                                          twice mid-run; exactly-once + state vs a model;
+                                                          then all killed, one node back alone
   cluster.py latency  --secs 20 [--load 4]                event -> view row pushed to a watcher on another
                                                           node; optionally with background producers
   cluster.py split    --secs 20                           Arrow producers write through the followers only:
@@ -270,8 +271,17 @@ def failover():
     print(f"  events exactly once: {ev['n'] == sent[0]} ({ev['n']} rows); for {len(model)} users, task state == model: "
           f"{state == dict(model)}, inline view == model: {view == dict(model)}")
     print(f"  shard runs per node (since each node's last start): {runs}")
+    # The whole cluster killed at once, and only one node back: its followers' acknowledged copies are on disks it can't
+    # reach, so it leaves them the next term first (`replica::Unreached`), then leads without them when none took it,
+    # every event there. (12-01: it let its term go forever, its own marks through the wait keeping that term fresh.)
     [nd.kill() for nd in nodes]
-    return ok
+    t = time.time()
+    back = nodes[0].start()
+    alone = time.time() - t
+    kept = sql(back.port, "SELECT count(*) AS n FROM events")[0]["n"]
+    print(f"  the whole cluster killed, one node back alone: it leads after {alone:.1f}s, {kept} of {sent[0]} events there")
+    back.kill()
+    return ok and kept == sent[0] and alone < 100
 
 
 def latency():
