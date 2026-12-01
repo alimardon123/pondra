@@ -13,6 +13,11 @@ the machines falls on both; and once on one node (`?spread=0`), the answer both 
 waits until the lake is settled. TPC-DS's files and queries are DuckDB's: `tools/tpcds_check.py prepare --data DIR --sf
 10` writes both. The verdict: no query slower at once than one after another, beyond --slack (10% and 0.2 s: a
 query's time moves that much from run to run on these machines), and every answer the same as one node's.
+
+How it scales (DuckDB Scales review, S1): each query's speedup over one node (one node's time over at once's) and its
+efficiency (the speedup over the nodes), and the suite's, from the sums. The bar after step 11.4: the suite at least
+--bar-suite (2x) on 3 nodes and no query under --bar-query (1.2x). `steps_gate.py --report gate-tpch.json` prints them
+for a run already made.
 """
 import argparse, json, os, re, subprocess, sys, time
 
@@ -58,8 +63,35 @@ def best(runs):
     return min(ok, key=lambda r: r["s"]) if ok else runs[-1]
 
 
+def scaling(results, nodes):
+    """Speedup and efficiency over one node, each query's (into its row) and the suite's, against the bar."""
+    ok = {k: r for k, r in results.items() if "error" not in r and r["at_once_s"] > 0}
+    for r in ok.values():
+        r["speedup"] = round(r["one_node_s"] / r["at_once_s"], 2)
+        r["efficiency"] = round(r["speedup"] / nodes, 2)
+    one, spread = sum(r["one_node_s"] for r in ok.values()), sum(r["at_once_s"] for r in ok.values())
+    speedup = round(one / spread, 2) if spread else None
+    under = sorted((k for k, r in ok.items() if r["speedup"] < A.bar_query), key=lambda k: ok[k]["speedup"])
+    return {"speedup": speedup, "efficiency": speedup and round(speedup / nodes, 2), "under_bar": {k: ok[k]["speedup"] for k in under},
+            "scales": bool(speedup and speedup >= A.bar_suite and not under), "bar": {"suite": A.bar_suite, "query": A.bar_query}}
+
+
+def report(path):
+    out = json.load(open(path))
+    s = scaling(out["queries"], out["nodes"])
+    for k, r in out["queries"].items():
+        if "speedup" in r:
+            print(f"{k:<5} one node {r['one_node_s']:>8.2f}s  {out['nodes']} nodes {r['at_once_s']:>8.2f}s  x{r['speedup']:<5} efficiency {r['efficiency']:.2f}"
+                  f"{'  UNDER ' + str(A.bar_query) + 'x' if k in s['under_bar'] else ''}")
+    print(json.dumps({"suite": out["suite"], "nodes": out["nodes"]} | s))
+
+
 def main():
     global NODES
+    if A.report:
+        return report(A.report)
+    if not A.nodes:
+        sys.exit("--nodes, or --report")
     NODES = A.nodes.split(",")
     head, stepped = NODES[0], NODES[A.stepped_at]
     deadline = time.time() + 600
@@ -95,8 +127,9 @@ def main():
                              "at_once_runs": [x["s"] for x in at_once], "stepped_runs": [x["s"] for x in steps]}
         if err:
             r["error"] = err
+        over = f"  x{one['s'] / a['s']:.2f} over one node" if err is None and a["s"] else ""
         print(f"{name:<4} one node {one['s']:>8.2f}s  at once {a['s']:>8.2f}s {a.get('how', '-'):<9} one after another {s['s']:>8.2f}s {s.get('how', '-'):<9} "
-              f"x{r['at_once_over_stepped']:<5} same={same}{'  SLOWER' if slower else ''}{'  ' + err[:120] if err else ''}", flush=True)
+              f"x{r['at_once_over_stepped']:<5} same={same}{over}{'  SLOWER' if slower else ''}{'  ' + err[:120] if err else ''}", flush=True)
         json.dump(out | {"queries": results}, open(A.out, "w"), indent=1)  # (as it goes: a run cut short keeps what it had)
     ok = {k: r for k, r in results.items() if "error" not in r}
     total = lambda key: round(sum(r[key] for r in ok.values()), 2)
@@ -104,13 +137,17 @@ def main():
             "shuffled": sum(r["how"] == "shuffled" for r in ok.values()), "slower": [k for k, r in ok.items() if r["slower"]],
             "not_same": [k for k, r in ok.items() if not r["same"]], "errors": {k: r["error"] for k, r in results.items() if "error" in r},
             "metrics": {n: driver.metrics(n) for n in NODES}}
+    out["scaling"] = scaling(results, len(NODES))
     json.dump(out, open(A.out, "w"), indent=1)
     print(json.dumps({k: v for k, v in out.items() if k not in ("queries", "metrics")}))
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--nodes", required=True, help="host:port of every node, comma-separated; node 0 runs its shuffles' steps at once")
+    ap.add_argument("--nodes", help="host:port of every node, comma-separated; node 0 runs its shuffles' steps at once")
+    ap.add_argument("--report", help="print how a run already made scales (its gate.json), and run nothing")
+    ap.add_argument("--bar-suite", type=float, default=2.0, help="the suite's speedup over one node to reach")
+    ap.add_argument("--bar-query", type=float, default=1.2, help="the speedup over one node no query may be under")
     ap.add_argument("--stepped-at", type=int, default=1, help="the node (its index in --nodes) started with PONDRA_DEBUG_STEPPED=1")
     ap.add_argument("--suite", choices=sorted(TABLES), default="tpch")
     ap.add_argument("--queries", default=os.path.join(HERE, "..", "bench", "tpch-queries"))
