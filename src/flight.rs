@@ -668,7 +668,7 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
         let worded = |who: &Option<crate::auth::Principal>| who.as_ref().map_or(PLAIN, |w| Worded::of(&w.scope));
         let denied_as = |who: &Option<crate::auth::Principal>, e: anyhow::Error| worded(who).denied(e);
         // (a keyed table's rows replace their keys', and rows marked _deleted delete them: S11)
-        let opened = |who: Option<crate::auth::Principal>| crate::writer::Writer::open(&app, who, &table, crate::rules::How::Load, false);
+        let opened = |who: Option<crate::auth::Principal>| crate::writer::Writer::open(&app, who, &table, crate::rules::How::Load, crate::writer::Ask::Load { deletes: false });
         let opened_or = |who: &Option<crate::auth::Principal>, w: Result<crate::writer::Writer, crate::writer::Refused>| match w {
             Ok(w) => Ok(w),
             Err(crate::writer::Refused::Rights(e)) => Err(denied_as(who, e)),

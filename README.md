@@ -502,7 +502,9 @@ bucket to its newest lakes.
   which aren't out yet. delta-rs's `to_pyarrow_table` refuses a table with deletion vectors (its
   `QueryBuilder` reads it).
 - A materialized view that is a session window or a stream join starts from its creation; others
-  are filled from the rows already there, in one go on the leader. Narrowing a type,
+  are filled from the rows already there by the leader: a row-by-row or GROUP BY view streams its
+  query into its files, the rest (windows emitted once, history views, a view something follows)
+  in one go in memory. Narrowing a type,
   `search_path` and grants per schema.
 - The owner has installed the Windows wheel from PyPI on a real machine; the macOS packages, and
   the installers on anything but CI's machines, haven't run elsewhere yet. No winget or Homebrew

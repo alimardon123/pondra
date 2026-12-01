@@ -75,6 +75,15 @@ impl Disk {
         }
     }
 
+    /// A file of the tier written as its bytes come (`store::Sending`): into a temporary file, put in place and counted by
+    /// `DiskWrite::done`. None: the temporary file can't be made (the object is the bucket's alone, as after a `put` that fails).
+    pub fn writer(self: &Arc<Self>, key: &str) -> Option<DiskWrite> {
+        let tmp = self.dir.join(format!("{key}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        tmp.parent().map_or(Ok(()), std::fs::create_dir_all).ok()?;
+        let file = std::fs::File::create(&tmp).ok()?;
+        Some(DiskWrite { disk: self.clone(), key: key.into(), tmp, file: Some(file), len: 0 })
+    }
+
     fn index_put(&self, key: String, len: u64) {
         // What leaves is deleted: the least recently used past the tier's size, or this file itself when it alone is past
         // it (the rest of the tier stays). Under the lock, so a put of the same key waits for the delete.
@@ -484,6 +493,41 @@ impl ObjectStore for CachedStore {
         Ok(r)
     }
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> { unsupported() }
+}
+
+/// A file of the SSD tier being written (`Disk::writer`). Dropped before `done`, its temporary file goes.
+pub struct DiskWrite {
+    disk: Arc<Disk>,
+    key: String,
+    tmp: PathBuf,
+    file: Option<std::fs::File>,
+    len: u64,
+}
+
+impl DiskWrite {
+    /// More of the file. One that fails leaves the tier without it.
+    pub fn write(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        if let Some(file) = &mut self.file {
+            match file.write_all(bytes) {
+                Ok(()) => self.len += bytes.len() as u64,
+                Err(_) => self.file = None,
+            }
+        }
+    }
+
+    /// The file whole: in the tier under its key, and counted.
+    pub fn done(mut self) {
+        if self.file.take().is_some() && std::fs::rename(&self.tmp, self.disk.dir.join(&self.key)).is_ok() {
+            self.disk.index_put(self.key.clone(), self.len);
+        }
+    }
+}
+
+impl Drop for DiskWrite {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.tmp).ok(); // (once it is in place, there is none)
+    }
 }
 
 #[cfg(test)]
