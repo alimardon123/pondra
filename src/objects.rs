@@ -967,10 +967,10 @@ async fn comment(lake: &Lake, word: &str, name: &str, text: Option<String>, if_e
             key
         }
     };
-    let (family, name) = key.split_once('/').context("a comment's key")?;
+    let (family, rest) = key.split_once('/').context("a comment's key")?;
     match &text {
-        Some(t) => lake.cat.commit(vec![(comment_key(family, name), json(t))], &[]).await?,
-        None => lake.cat.commit(vec![], &[comment_key(family, name)]).await?,
+        Some(t) => lake.cat.commit(vec![(comment_key(family, rest), json(t))], &[]).await?,
+        None => lake.cat.commit(vec![], &[comment_key(family, rest)]).await?,
     };
     Ok(j!({word: name, "comment": text}))
 }

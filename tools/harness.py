@@ -25468,6 +25468,7 @@ def measures():
     # column for each key, MCP's list_tables puts the keys beside a table's name and gives what its tables' schemas say;
     # `comment` as a key writes COMMENT ON's field, in the same statement
     q("ALTER TABLE meant_t SET (comment = 'one row per territory', label = 'Territories')")
+    commented = q("COMMENT ON COLUMN meant_t.territory IS 'its sales territory'")
     q("CREATE TABLE meant_s.leads (id BIGINT)")
     found_object = q("SELECT kind, name, matched FROM pondra.find('territories') WHERE kind = 'table'")
     in_objects = q("SELECT kind, name, label, synonyms, instructions, comment FROM pondra.objects WHERE name IN ('meant', 'meant_t', 'meant_s') ORDER BY kind, name")
@@ -25475,7 +25476,7 @@ def measures():
                   headers={"content-type": "application/json"})
     listed = json.loads(listed["result"]["content"][0]["text"])
     told = {t["table"]: t for t in listed["tables"]}
-    info["object_meaning_read"] = [found_object, in_objects, told.get("meant_t"), listed.get("schemas")]
+    info["object_meaning_read"] = [found_object, in_objects, told.get("meant_t"), listed.get("schemas"), commented]
     checks["agents read what a table, a view and a schema mean: find, pondra.objects and MCP's list_tables, and comment is COMMENT ON's field"] = \
         found_object == [{"kind": "table", "name": "meant_t", "matched": "label"}] \
         and in_objects == [{"kind": "schema", "name": "meant_s", "instructions": "The fiscal year starts on 1 April."},
@@ -25483,7 +25484,8 @@ def measures():
                            {"kind": "view", "name": "meant", "label": "Sales by region"}] \
         and (told["meant_t"].get("label"), told["meant_t"].get("synonyms"), told["meant_t"].get("about")) == ("Territories", ["territories"], "one row per territory") \
         and told["meant"].get("label") == "Sales by region" \
-        and {"schema": "meant_s", "instructions": "The fiscal year starts on 1 April."} in (listed.get("schemas") or [])
+        and {"schema": "meant_s", "instructions": "The fiscal year starts on 1 April."} in (listed.get("schemas") or []) \
+        and '"meant_t.territory"' in json.dumps(commented)
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
