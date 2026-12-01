@@ -1833,7 +1833,13 @@ mod tests {
                     format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND (SELECT random()) < 2 THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DELETE"),
                     // (a source that draws one, read by each clause in turn: 12-01 audit M1)
                     format!("MERGE INTO {t} USING (SELECT id, random() AS r FROM (VALUES (2), (3)) AS v(id)) AS s ON {t}.id = s.id WHEN MATCHED AND s.r < 0.5 THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'kept' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    // (one no WHEN MATCHED looks at twice, and one in a view, its query inlined as the MERGE is planned)
+                    format!("MERGE INTO {t} USING (SELECT id, random() AS r FROM (VALUES (2), (12)) AS v(id)) AS s ON {t}.id = s.id WHEN NOT MATCHED AND s.r < 0.5 THEN INSERT VALUES (s.id, 0, 'x') WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    format!("MERGE INTO {t} USING {t}rv AS s ON {t}.id = s.id WHEN MATCHED AND s.r < 0.5 THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'kept' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
                 ] {
+                    if sql.contains(&format!("{t}rv")) {
+                        run(format!("CREATE VIEW {t}rv AS SELECT id, random() AS r FROM (VALUES (2), (3)) AS v(id)")).await.unwrap();
+                    }
                     let (got, why) = run(sql.clone()).await.expect_err("volatile");
                     assert!(got == "0A000" && why.contains("volatile function"), "{sql}: {got} {why}");
                 }

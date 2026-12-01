@@ -910,14 +910,24 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         let takes: Vec<String> = m.clauses.iter().filter(|c| c.kind == Kind::Matched).map(|c| format!("WHEN coalesce(({}), false) THEN 1", c.when.as_deref().unwrap_or("true"))).collect();
         // (the source is read again by each clause, and by the check below: one that draws a volatile function, `random()` in a
         // subquery or a view, could give a row other values each time, so it could take two clauses or none: 12-01 audit M1)
-        if m.clauses.len() + usize::from(twice && !takes.is_empty()) > 1 && drawn(lake, s, upto, scope).await? {
-            return Err(crate::codes::coded("0A000", format!("{what}: a source with a volatile function (random()) isn't taken here: its clauses read it one by one, so a row could be drawn differently for each and take two clauses or none. Work it out into a table first (CREATE TEMPORARY TABLE … AS SELECT …, random() AS r) and merge from that")));
-        }
+        let drawn_here = || crate::codes::coded("0A000", format!("{what}: a source with a volatile function (random()) isn't taken here: its clauses read it one by one, so a row could be drawn differently for each and take two clauses or none. Work it out into a table first (CREATE TEMPORARY TABLE … AS SELECT …, random() AS r) and merge from that"));
         if twice && !takes.is_empty() {
             let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE WHEN NOT coalesce(({on}), false) THEN 0 {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
             let ctx = session(lake, &twice, upto, scope).await?;
-            if ctx.sql(&twice).await?.count().await? > 0 {
+            let check = ctx.sql(&twice).await?;
+            // (this check reads the source too, so its plan tells whether the source draws: no session of its own; ON and the
+            // WHENs draw nothing by now, `steady`)
+            if drawn(check.logical_plan())? {
+                return Err(drawn_here());
+            }
+            if check.count().await? > 0 {
                 return Err(matched_twice());
+            }
+        } else if m.clauses.len() > 1 && !upsert {
+            // (an upsert's source is its proposed rows, worked out once: `proposed_rows`)
+            let sql = format!("SELECT * FROM {s}");
+            if drawn(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &crate::asof::as_of(&sql)?).await?.logical_plan())? {
+                return Err(drawn_here());
             }
         }
         let (mut old, mut new) = (vec![], vec![]);
@@ -990,12 +1000,10 @@ fn read_as(source: &str) -> Option<String> {
     }
 }
 
-/// Does a MERGE's source draw a volatile function where it is planned (a subquery's `random()`, or a view's)?
-async fn drawn(lake: &Lake, source: &str, upto: u64, scope: &crate::rights::Scope) -> Result<bool> {
+/// Does a plan draw a volatile function anywhere, its subqueries' and its views' included (a view's query is inlined as
+/// the statement is planned: `LogicalPlanBuilder::scan`)? For a MERGE's source (`merge`).
+fn drawn(plan: &datafusion::logical_expr::LogicalPlan) -> Result<bool> {
     use datafusion::common::tree_node::TreeNodeRecursion;
-    let sql = format!("SELECT * FROM {source}");
-    let ctx = session(lake, &sql, upto, scope).await?;
-    let plan = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?.into_optimized_plan()?; // (a view's query inlined)
     let mut found = false;
     plan.apply_with_subqueries(|p| {
         found = p.expressions().iter().any(|e| e.is_volatile());
