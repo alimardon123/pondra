@@ -3196,9 +3196,9 @@ mod tests {
         assert_eq!(call("fsum(x) FILTER (WHERE k > 1)").unwrap(), "sum(CAST(x AS DOUBLE)) FILTER (WHERE k > 1)");
         assert_eq!(call("favg(x)").unwrap(), "avg(CAST(x AS DOUBLE))");
         assert_eq!(call("list_min(l)").unwrap(), "array_min(l)");
-        assert_eq!(call("time_bucket(INTERVAL '1 week', ts)").unwrap(), "(date_bin(INTERVAL '1 week', ts, TIMESTAMP '2000-01-03 00:00:00'))");
-        assert_eq!(call("time_bucket(INTERVAL '1 month', DATE '2026-03-17')").unwrap(), "(CAST(date_bin(INTERVAL '1 month', CAST(DATE '2026-03-17' AS TIMESTAMP), TIMESTAMP '2000-01-01 00:00:00') AS DATE))");
-        assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "(array_max(l))");
+        assert_eq!(call("time_bucket(INTERVAL '1 week', ts)").unwrap(), "date_bin(INTERVAL '1 week', ts, TIMESTAMP '2000-01-03 00:00:00')");
+        assert_eq!(call("time_bucket(INTERVAL '1 month', DATE '2026-03-17')").unwrap(), "CAST(date_bin(INTERVAL '1 month', CAST(DATE '2026-03-17' AS TIMESTAMP), TIMESTAMP '2000-01-01 00:00:00') AS DATE)");
+        assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "array_max(l)");
         assert_eq!(crate::codes::of(&call("list_aggregate(l, 'median')").unwrap_err()), "42883");
         assert!(wanted("SELECT l[:2] FROM t") && wanted("SELECT l[2:] FROM t") && wanted("SELECT time_bucket(i, ts) FROM t") && wanted("SELECT fsum(x) FROM t"));
         // (`s.*` of a STRUCT column: a qualifier that names no table of the FROM)
