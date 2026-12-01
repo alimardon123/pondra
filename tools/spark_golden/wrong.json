@@ -1,5 +1,4 @@
 {
- "DataFrame.createGlobalTempView:444": "pondra raises: AnalysisException: 404: table 'lake.global_temp.people' not found",
  "DataFrame.drop:5869": "the node names a join's second column name:1 (PySpark: name)",
  "functions.concat:18287": "pondra raises: PondraError: 500: Cannot infer common string type for string concat operation Int64 || Int64",
  "functions.cot:2813": "the node has no Spark SQL function float; the example uses Spark's own SQL",

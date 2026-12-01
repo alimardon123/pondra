@@ -359,6 +359,11 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // guest starts over through them, as `write::deliver` does: audit 10-31 L11)
         Some(Err(e)) if e.downcast_ref::<replica::Unreached>().is_some() => {
             eprintln!("{e:#}");
+            // (the term's marks end here, before the wait, and its mark goes again after them: a mark through the wait kept
+            // the let-go term fresh, so the next claim, this node's again, found the members' leader alive and let go
+            // again, forever, whatever was left of the cluster after all its nodes were killed. 12-01, #1069's CI)
+            lake.node.tasks.abort_all();
+            crate::terms::release(&lake.store, term, &lake.node.claims).await;
             crate::terms::newer_claimed(&lake.store, term).await;
             lake.node.life.restart("not leading past members this node can't reach", &[])
         }
@@ -575,13 +580,15 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         // statements' history commits every second while anyone queries, and the round each
         // one woke set a pace that held the lake's next write back up to `tier_secs`
         // (freshness.py: Delta and Iceberg 1 s after the ack instead of 30 ms). So did the
-        // round's own commit, so what it waits past is the version the round left.
+        // round's own commit, so what it waits past is the version the round left. Each round runs on the queries'
+        // runtime (`Tasks::apart`): its sorts and merges keep cores busy, and the requests this one serves don't wait.
         if s.tier_secs > 0.0 {
             let (a, mut hwm, period) = (app.clone(), lake.hwm.subscribe(), Duration::from_secs_f64(s.tier_secs));
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
                 loop {
                     let (start, before) = (tokio::time::Instant::now(), *hwm.borrow_and_update());
-                    let failed = a.tier_all(0).await.inspect_err(|e| eprintln!("background job failed: {e:#}")).is_err();
+                    let round = { let a = a.clone(); async move { a.tier_all(0).await } };
+                    let failed = a.lake.node.tasks.apart(round).await.inspect_err(|e| eprintln!("background job failed: {e:#}")).is_err();
                     // (rows that came while it ran may be loud ones it didn't take: they go at
                     // the round's pace, as any commit did)
                     let seen = (*hwm.borrow() == before).then(|| a.lake.cat.version()).flatten();
@@ -597,7 +604,10 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         }
         // …and any table as soon as a million rows wait in the log (bounds memory and read cost).
         let a = app.clone();
-        every(&app.lake.node, if s.tier_secs == 0.0 { Duration::ZERO } else { Duration::from_secs(1) }, move || { let a = a.clone(); async move { a.tier_all(1_000_000).await.map(|_| ()) } });
+        every(&app.lake.node, if s.tier_secs == 0.0 { Duration::ZERO } else { Duration::from_secs(1) }, move || {
+            let a = a.clone();
+            async move { a.lake.node.tasks.apart({ let a = a.clone(); async move { a.tier_all(1_000_000).await } }).await.map(|_| ()) }
+        });
         // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
         // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
         // of the catalog's WAL files. Looked at each second.
@@ -1881,7 +1891,15 @@ mod tests {
                     format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND random() < 2 THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, 'r')"),
                     format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id AND random() < 2 WHEN MATCHED THEN UPDATE SET v = s.x"),
                     format!("MERGE INTO {t} USING (VALUES (11, 3)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND (SELECT random()) < 2 THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DELETE"),
+                    // (a source that draws one, read by each clause in turn: 12-01 audit M1)
+                    format!("MERGE INTO {t} USING (SELECT id, random() AS r FROM (VALUES (2), (3)) AS v(id)) AS s ON {t}.id = s.id WHEN MATCHED AND s.r < 0.5 THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'kept' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    // (one no WHEN MATCHED looks at twice, and one in a view, its query inlined as the MERGE is planned)
+                    format!("MERGE INTO {t} USING (SELECT id, random() AS r FROM (VALUES (2), (12)) AS v(id)) AS s ON {t}.id = s.id WHEN NOT MATCHED AND s.r < 0.5 THEN INSERT VALUES (s.id, 0, 'x') WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
+                    format!("MERGE INTO {t} USING {t}rv AS s ON {t}.id = s.id WHEN MATCHED AND s.r < 0.5 THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'kept' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
                 ] {
+                    if sql.contains(&format!("{t}rv")) {
+                        run(format!("CREATE VIEW {t}rv AS SELECT id, random() AS r FROM (VALUES (2), (3)) AS v(id)")).await.unwrap();
+                    }
                     let (got, why) = run(sql.clone()).await.expect_err("volatile");
                     assert!(got == "0A000" && why.contains("volatile function"), "{sql}: {got} {why}");
                 }
@@ -1892,14 +1910,28 @@ mod tests {
                     format!("MERGE INTO {t} USING (VALUES (1, 0), (12, 2)) AS s(id, d) ON {t}.id = s.id WHEN NOT MATCHED AND 10 / s.d > 1 THEN INSERT VALUES (s.id, s.d, 'p') WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
                     format!("MERGE INTO {t} USING (VALUES (1, 5), (13, 0)) AS s(id, d) ON {t}.id = s.id WHEN MATCHED AND 10 / s.d > 1 THEN UPDATE SET s = 'q' WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
                     format!("MERGE INTO {t} USING (VALUES (2)) AS s(id) ON {t}.id = s.id WHEN NOT MATCHED BY SOURCE AND 100 / ({t}.v - 5) < -50 THEN DELETE"),
+                    // (and from a table with no alias, its names bare or with its schema: 12-01 audit M1)
+                    format!("MERGE INTO {t} USING {t}s.src ON {t}.id = {t}s.src.id WHEN NOT MATCHED AND 10 / d > 1 THEN INSERT VALUES ({t}s.src.id, {t}s.src.d, 'u') WHEN NOT MATCHED BY SOURCE AND {t}.id = 99 THEN DELETE"),
                 ] {
+                    if sql.contains(&format!("{t}s.src")) {
+                        run(format!("CREATE SCHEMA {t}s")).await.unwrap();
+                        run(format!("CREATE TABLE {t}s.src (id BIGINT, d BIGINT)")).await.unwrap();
+                        run(format!("INSERT INTO {t}s.src VALUES (2, 0), (14, 2)")).await.unwrap();
+                    }
                     run(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
                 }
-                assert_eq!(rows(t).await, ["2:5:five", "3:41:big", "11:2:n", "12:2:p"], "{t}: one by one");
+                assert_eq!(rows(t).await, ["2:5:five", "3:41:big", "11:2:n", "12:2:p", "14:2:u"], "{t}: one by one");
                 run(format!("CREATE TABLE {t}b (id BIGINT{key}, v BIGINT, s BOOLEAN)")).await.unwrap();
                 run(format!("INSERT INTO {t}b VALUES (1, 4, NULL), (2, 6, NULL)")).await.unwrap();
                 run(format!("MERGE INTO {t}b USING (VALUES (1), (2), (7)) AS s(id) ON {t}b.id = s.id WHEN MATCHED AND {t}b.v <> 4 THEN UPDATE SET s = (100 / ({t}b.v - 4) > 0) WHEN NOT MATCHED THEN INSERT VALUES (s.id, 0, false)")).await.unwrap_or_else(|e| panic!("{t}b: {e:?}"));
                 assert_eq!(rows(&format!("{t}b")).await, ["1:4:-", "2:6:true", "7:0:false"], "{t}b");
+                // (a source that reads the target with `*`: the table's columns, not the system columns its queries name for
+                // the target, in one pass and one by one: L1's 12-01 report)
+                for (id, by_source) in [(107, ""), (108, &*format!(" WHEN NOT MATCHED BY SOURCE AND {t}b.id = 99 THEN DELETE"))] {
+                    let sql = format!("MERGE INTO {t}b USING (SELECT * FROM {t}b WHERE id = 7) AS c(i, w, x) ON false WHEN NOT MATCHED THEN INSERT VALUES (c.i + {}, c.w, c.x){by_source}", id - 7);
+                    run(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                }
+                assert_eq!(rows(&format!("{t}b")).await, ["1:4:-", "2:6:true", "7:0:false", "107:0:false", "108:0:false"], "{t}b: *");
                 let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
                 assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
             }
