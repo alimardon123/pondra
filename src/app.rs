@@ -387,7 +387,8 @@ impl App {
     /// (`/cluster/durable`), whose commits its own writes are.
     pub async fn durable(&self) -> anyhow::Result<()> {
         if self.seq.is_none() {
-            let r = crate::dial::call(&self.lake.node, &self.members.leader().addr, crate::dial::Call::post("/cluster/durable", bytes::Bytes::new())).await?;
+            let node = &self.lake.node; // (through the node's own dial, `calls::Dial`, as `dial::call` is)
+            let r = node.dial.call(node, &self.members.leader().addr, crate::calls::Call::post("/cluster/durable", bytes::Bytes::new())).await?;
             anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
             return Ok(());
         }
