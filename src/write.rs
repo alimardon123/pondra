@@ -748,6 +748,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 Some(Err(e)) => Stmt::Invalid(format!("{e:#}")),
                 None => return None,
             },
+            // (a list that says what the table means: its label, synonyms, … (`about.rs`), beside its options)
+            [ast::AlterTableOperation::SetOptionsParens { options }] if crate::about::says_meaning(options) => crate::about::table_set(object(&a.name), options),
             [ast::AlterTableOperation::SetOptionsParens { options } | ast::AlterTableOperation::SetTblProperties { table_properties: options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
                 ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
                 _ => None,
@@ -945,6 +947,7 @@ pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Val
             create_table(&app.lake, name, spec).await?
         }
     };
+    crate::query::mark("a table defined");
     if let Some(n) = out["notice"].as_str() {
         crate::routines::heard(crate::answer::Notice::notice(n)); // (told through the door the statement came in by)
     }
@@ -1057,7 +1060,7 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
                     // for them (Iceberg's table properties); '' takes one out.
                     p if p.contains('.') && v.is_empty() => drop(spec["properties"].as_object_mut().map(|o| o.remove(p))),
                     p if p.contains('.') => spec["properties"][p] = j!(v),
-                    other => bail!("{other}: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by, retention and file_format, and other engines' properties (write.delete.mode = 'merge-on-read')"),
+                    other => return Err(crate::codes::coded("42601", format!("{other}: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by, retention and file_format, other engines' properties (write.delete.mode = 'merge-on-read'){}", crate::about::table_keys_said()))),
                 }
             }
         }
@@ -1596,7 +1599,9 @@ pub fn on_node_as<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
     Box::pin(async move {
         app.lake.caught_up().await?; // (a node that just started: not against an older catalog than its leader's)
         let out = crate::ext::listing(on_node_listed(app, stmt, job, files, by)).await?; // (files outside the lake: listed once a statement)
+        crate::query::mark("written");
         seen_here(app).await;
+        crate::query::mark("seen here");
         Ok(out)
     })
 }
@@ -1649,6 +1654,7 @@ where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
     let spec = made_by_job(create_spec(c, lake, files, scope).await?, job)?; // (the table is this statement's: its `made_by`)
+    crate::query::mark("CREATE TABLE … AS: its columns");
     let defined = run(Stmt::Define(name.to_string(), spec)).await;
     if defined.is_err() {
         return raced(c.if_not_exists, name, defined); // (nothing was made here: no table to drop)
@@ -2056,7 +2062,10 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
                 }
             };
             let Some(f) = f else { return Ok(j!({"duplicate": true})) };
-            return match app.record_files(f).await {
+            crate::query::mark("INSERT: files written");
+            let recorded = app.record_files(f).await;
+            crate::query::mark("INSERT: files recorded");
+            return match recorded {
                 Err(e) if format!("{e:#}").contains(AGAIN) => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (this node sees the view by then: without them)
                     Box::pin(on_node_as(app, Stmt::Insert(table, query.clone()), Some(format!("{job}-again")), files, by)).await
@@ -2262,7 +2271,7 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
     if recorded(&app.lake, job).await? {
         return Ok(Some(None));
     }
-    match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), scope).await {
+    match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
         Ok(Some((columns, files))) => Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }))),
         Ok(None) => Ok(None),
         Err(e) => {

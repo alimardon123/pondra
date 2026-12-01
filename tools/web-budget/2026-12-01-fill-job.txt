@@ -1,0 +1,7 @@
++25_000
+
+A view's streamed fill run off the leader's loop, and each fill a run in pondra.runs (#1033, B1b), measured on CI's
+modules at brotli 11 as web_check.mjs runs it. This PR's module (with #1029 under it): wasm 60,528,947 B, 23,971 B over
+main's 60,504,976 (46098c76's run) and 11,294 B over #1029's; brotli 9,646,473 against main's 9,574,103 and #1029's
+9,574,718: 71.8 KB over for 11 KB of wasm, mostly code order, as #958's and #899's were. The budget was 9,624,600, so
+this is the 21.9 KB over it plus 3 KB of room.
