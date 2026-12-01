@@ -36,6 +36,15 @@ def _type(t):
     return TYPES.get(t.lower(), t.upper())
 
 
+_HEADER_TYPES = {"integer": "INT", "long": "BIGINT", "short": "SMALLINT", "byte": "TINYINT", "bool": "BOOLEAN", "decimal": "DECIMAL(10,0)"}
+
+
+def _header_type(t):
+    """A PySpark type as Spark writes it in a header (`CAST(x AS STRING)`): its SQL name, a decimal's with no space."""
+    t = (t.simpleString() if hasattr(t, "simpleString") else str(t)).lower()
+    return _HEADER_TYPES.get(t, t.upper().replace(" ", ""))
+
+
 _LIST_ITEMS = {"int": "Int32", "integer": "Int32", "bigint": "Int64", "long": "Int64", "double": "Float64", "string": "Utf8",
                "boolean": "Boolean", "bool": "Boolean"}  # (an element type's Arrow name, for a list's cast)
 
@@ -179,7 +188,9 @@ class Column:
     name_ = alias
 
     def cast(self, t):
-        return Column(_cast_sql(self.sql, _type(t)), self._name)
+        # (Spark names a cast of a column or an alias after it, and any other's `CAST(x AS STRING)`)
+        # (in a struct it is `colN` either way: a cast isn't a named value there)
+        return Column(_cast_sql(self.sql, _type(t)), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
 
     astype = cast
 

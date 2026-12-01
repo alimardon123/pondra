@@ -15,6 +15,7 @@ grouping base
 lifecycle base
 machine base
 clock base
+cipher base
 net base
 scratch base
 node_state base

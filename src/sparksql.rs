@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 mod functions;
+mod aes;
 mod hash;
 mod round;
 pub use functions::{spark_functions, SPARK};
