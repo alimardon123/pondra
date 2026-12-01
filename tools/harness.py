@@ -25558,6 +25558,54 @@ def measures():
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(sequence_refused, sequence_refusals)) \
         and "SEQUENCE BY ts" in still
 
+    # 15g. tags (S1-5): SET TAG and UNSET TAG on a table, a view, a materialized view, a schema and a column of each, at both
+    # doors, and Databricks' SET TAGS (…) and UNSET TAGS (…); SHOW CREATE writes them back as SET TAG, and its script run
+    # again after a DROP makes the same; `tags` is no key of SET (…), and a column not there, a tag given twice or a value
+    # not a string is refused by name
+    q("CREATE TABLE tag_t (id BIGINT, email VARCHAR, region VARCHAR)")
+    q("ALTER TABLE tag_t SET (label = 'Leads')")
+    q("ALTER TABLE tag_t ALTER COLUMN email SET TAG PII, domain = 'sales'")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER TABLE tag_t SET TAG certified")
+        c.execute("ALTER TABLE tag_t ALTER region SET TAGS ('Geo' = 'country', 'deprecated')")
+        c.execute("ALTER TABLE tag_t ALTER COLUMN region UNSET TAGS ('deprecated')")
+    q("CREATE VIEW tag_v AS SELECT email, region FROM tag_t")
+    q("ALTER VIEW tag_v ALTER COLUMN email SET TAG pii")
+    q("ALTER VIEW tag_v SET TAG deprecated, owner = 'growth'")
+    q("ALTER VIEW tag_v UNSET TAG owner")
+    q("ALTER MATERIALIZED VIEW meant_mv ALTER COLUMN amount SET TAG finance")
+    q("ALTER SCHEMA meant_s SET TAG certified")
+    tag_defs = [show("TABLE", "tag_t"), show("VIEW", "tag_v"), show("MATERIALIZED VIEW", "meant_mv"), show("SCHEMA", "meant_s")]
+    q("DROP VIEW tag_v")
+    q("DROP TABLE tag_t")
+    call(A.port, "POST", "/sql", f"{tag_defs[0]}\n{tag_defs[1]}".encode(), timeout=120)
+    tags_again = [show("TABLE", "tag_t"), show("VIEW", "tag_v")]
+    info["tags"] = [tag_defs, tags_again]
+    checks["tags are set and taken off at both doors, Databricks' SET TAGS too, on every object and column, written back by SHOW CREATE as SET TAG, and made again so"] = \
+        "ALTER TABLE tag_t SET (label = 'Leads');\nALTER TABLE tag_t SET TAG certified" in tag_defs[0] \
+        and "ALTER TABLE tag_t ALTER COLUMN email SET TAG domain = 'sales', pii" in tag_defs[0] \
+        and "ALTER TABLE tag_t ALTER COLUMN region SET TAG \"Geo\" = 'country'" in tag_defs[0] and "deprecated" not in tag_defs[0] \
+        and "ALTER VIEW tag_v SET TAG deprecated" in tag_defs[1] and "ALTER VIEW tag_v ALTER COLUMN email SET TAG pii" in tag_defs[1] and "owner" not in tag_defs[1] \
+        and "ALTER MATERIALIZED VIEW meant_mv ALTER COLUMN amount SET TAG finance" in tag_defs[2] \
+        and "ALTER SCHEMA meant_s SET (instructions = 'The fiscal year starts on 1 April.');\nALTER SCHEMA meant_s SET TAG certified" in tag_defs[3] \
+        and tags_again == tag_defs[:2] and "tags" not in "".join(tag_defs)
+    tag_refusals = [
+        ("ALTER TABLE tag_t SET (tags = 'pii')", "tags are set with SET TAG"),
+        ("ALTER TABLE tag_t ALTER COLUMN email SET (tags = ['pii'])", "tags are set with SET TAG"),
+        ("ALTER TABLE tag_t ALTER COLUMN nothing SET TAG pii", "has no column nothing"),
+        ("ALTER VIEW tag_v ALTER COLUMN nothing UNSET TAG pii", "has no column nothing"),
+        ("ALTER TABLE tag_nope SET TAG pii", "no table tag_nope"),
+        ("ALTER TABLE tag_t SET TAG pii, PII = 'x'", "tag pii is given twice"),
+        ("ALTER TABLE tag_t SET TAG level = 3", "its value is a quoted string"),
+        ("ALTER TABLE tag_t UNSET TBLPROPERTIES ('a')", "expected TAG"),
+    ]
+    tag_refused = [http(s) for s, _ in tag_refusals]
+    tags_kept = show("TABLE", "tag_t")
+    info["tags_refused"] = [tag_refused, tags_kept]
+    checks["tags: SET (tags = …), a column or table not there, a tag given twice and a value not a string refused by name, never a server error, nothing changed"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(tag_refused, tag_refusals)) \
+        and tags_kept == tag_defs[0]
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")

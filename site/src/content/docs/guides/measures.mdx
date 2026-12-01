@@ -171,6 +171,26 @@ SELECT kind, name, matched FROM pondra.find('turnover', kind => 'measure');
 SELECT kind, name, label, instructions FROM pondra.objects WHERE label IS NOT NULL OR instructions IS NOT NULL;
 ```
 
+## Tag it
+
+A tag marks a table, a view, a materialized view, a schema or a column of one as one of a kind: `certified`,
+`deprecated`, `pii`. It is a name, and a value where one helps. There is nothing to make first: a tag is there
+once something carries it.
+
+```sql
+ALTER TABLE customers ALTER COLUMN name SET TAG pii;
+ALTER VIEW sales SET TAG certified, domain = 'sales';
+ALTER SCHEMA crm SET TAG owner = 'growth';
+ALTER VIEW sales UNSET TAG domain;
+SHOW CREATE VIEW sales;
+```
+
+A tag's name is written as a column's is: `PII` and `pii` are one tag, `"PII"` another. Databricks'
+`SET TAGS ('pii', 'domain' = 'sales')` and `UNSET TAGS ('pii')` read the same, each name as written. `SHOW CREATE`
+writes them back as `SET TAG`, after what the thing means, and they go wherever what it means goes. Who may tag a
+thing is who may say what it means. `tags` is no key of `SET (…)`: it is refused there, pointing at `SET TAG`, and
+so is a tag given twice in one statement or a value that isn't a quoted string.
+
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says
