@@ -409,6 +409,21 @@ pub fn register(ctx: &SessionContext, text: &str, sys: bool) -> Result<()> {
     Ok(())
 }
 
+/// The session's temporary table `name`, if it has one, as `as_name` in `ctx`, with its system columns: a MERGE's target
+/// (`query::TARGET`), over a lake table of its name.
+pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()> {
+    let Some(n) = here() else { return Ok(()) };
+    let mut all = n.at.all.lock().unwrap();
+    let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
+    x.used = Some(Instant::now());
+    let Some(t) = x.tables.get(name) else { return Ok(()) };
+    let keep: Vec<usize> = (0..t.meta.columns().len() + crate::text::NAMES.len()).collect();
+    let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
+    ctx.deregister_table(as_name)?;
+    ctx.register_table(as_name, Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
+    Ok(())
+}
+
 /// The session's temporary views `sql` names, and those they name. They are copied out of the sessions and looked for after
 /// it is let go, so one session's query never holds every other session's statements up.
 pub fn views(sql: &str) -> Vec<(String, String)> {

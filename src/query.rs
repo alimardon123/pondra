@@ -1160,10 +1160,11 @@ pub fn sent() -> bool { SENT.try_with(|t| !t.is_empty()).unwrap_or(false) }
 
 tokio::task_local! {
     /// The table a MERGE's queries change (`change::merge`, as its SQL name), which they read as `TARGET_NAME` with its system
-    /// columns; with whether the MERGE's own text names a system column (`.1`) and reads the table itself (`.2`). Each other
-    /// table, and that one by its own name, is read as the MERGE names it: a `*` in its source is the table's columns alone,
-    /// not the system columns its queries name (L1's 12-01 report: `USING (SELECT * FROM t) AS s(a, b)` was 6 columns).
-    pub static TARGET: (String, bool, bool);
+    /// columns; with whether the MERGE's own text names a system column and `_deleted` (`.1`, as `mentioned::columns`), and
+    /// whether it reads the table itself (`.2`). Each other table, and that one by its own name, is read as the MERGE names it:
+    /// a `*` in its source is the table's columns alone, not the system columns or a keyed table's `_deleted` its queries name
+    /// (L1's 12-01 report: `USING (SELECT * FROM t) AS s(a, b)` was 6 columns).
+    pub static TARGET: (String, (bool, bool), bool);
 }
 
 /// The name a MERGE's queries read its target by (`TARGET`).
@@ -1942,7 +1943,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(m) => (m.system_columns, m.deleted),
         None => crate::mentioned::columns(&text),
     };
-    let named_sys = target.as_ref().map_or(named_sys, |(_, own, _)| *own); // (a MERGE's queries name them for its target alone)
+    // (a MERGE's queries name them for its target alone: the other tables are read as its own text names them)
+    let (target_deleted, (named_sys, deleted)) = (deleted, target.as_ref().map_or((named_sys, deleted), |(_, own, _)| *own));
     let (catalog, normalize) = (ctx.state().config().options().catalog.clone(), ctx.state().config().options().sql_parser.enable_ident_normalization);
     let quoted: std::collections::BTreeSet<String> = mentioned.iter().flat_map(|m| local(&catalog, &m.quoted)).collect();
     let default = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog"); // (`lake.schema.table`)
@@ -1970,7 +1972,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
-                let mut t = named(&ctx, table_view(lake, &ctx, name, &meta, true, upto, scope).await?, &meta, deleted)?;
+                let mut t = named(&ctx, table_view(lake, &ctx, name, &meta, true, upto, scope).await?, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -2136,6 +2138,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         }
     }
     crate::temp::register(&ctx, &text, named_sys)?; // (the session's temporary tables, over the lake's)
+    if let Some((t, ..)) = &target {
+        crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
+    }
     // A listing leaves out a table its user may not read, but a view over it is planned against it: the table is there
     // for the views' planning and taken out again after, unless the session has a table of that name already.
     let mut planned_only = vec![];

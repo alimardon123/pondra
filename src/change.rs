@@ -747,7 +747,7 @@ pub async fn rows_of(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<cra
         }
         crate::write::Stmt::Delete(_, cond) => (select(lake, table, meta, &[], &format!("FROM {} {}", from(table), filter(cond)), upto, &scope.writing(&Privilege::Delete, table)).await?.0, vec![]),
         // (its queries read the target as `query::TARGET_NAME`, with its system columns, and the tables it names as it names them)
-        crate::write::Stmt::Merge(m) => crate::query::TARGET.scope((table.to_string(), names_system_columns(m), reads_itself(m, table)), merge(lake, table, meta, rules, m, upto, scope)).await?,
+        crate::write::Stmt::Merge(m) => crate::query::TARGET.scope((table.to_string(), columns_named(m), reads_itself(m, table)), merge(lake, table, meta, rules, m, upto, scope)).await?,
         _ => bail!("not an UPDATE, DELETE or MERGE"),
     };
     // (its new versions: UPDATE's, and SELECT's too, so no UPDATE, MERGE or upsert moves a row out of what its writer may
@@ -839,9 +839,9 @@ fn texts(m: &Merge) -> impl Iterator<Item = &str> {
     [m.source.as_str(), m.on.as_str()].into_iter().chain(clauses)
 }
 
-/// Does a MERGE name a system column itself (`USING (SELECT _row_id AS r, … FROM s)`)? Then its tables are read with them,
-/// as any statement that names one reads them (`query::TARGET`).
-fn names_system_columns(m: &Merge) -> bool { texts(m).any(|t| crate::mentioned::columns(t).0) }
+/// Does a MERGE name a system column itself (`USING (SELECT _row_id AS r, … FROM s)`), and `_deleted`? Then its tables are read
+/// with them, as any statement that names one reads them (`query::TARGET`, `mentioned::columns`).
+fn columns_named(m: &Merge) -> (bool, bool) { texts(m).map(crate::mentioned::columns).fold((false, false), |(s, d), (s2, d2)| (s || s2, d || d2)) }
 
 /// Does a MERGE read its target by its own name, past its target: in its source (`USING (SELECT * FROM t WHERE …)`), or in
 /// a subquery of its ON or a clause's? Then its queries read the table by that name too (`query::TARGET`).
