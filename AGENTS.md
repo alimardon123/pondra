@@ -120,7 +120,7 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
           counts in the query memory: invariant 414); keys_below.rs (a join's keys cut the rows an aggregate under it
           groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); or_ranges.rs (an OR of ranges of one column that meet as one
-          range: invariant 438); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
+          range: invariant 438); in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
           pondra://host:port, ADR-072 §8, invariant 299); replace.rs (CREATE OR REPLACE TABLE: a staged table filled, then put
           in the old one's place in one commit: invariant 425); round 36 statement.rs (one statement's
           path behind every door: a door reads its wire into a request and writes the answer back in
@@ -3270,6 +3270,20 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
    `cargo test --lib undrop::`
+480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only
+   the columns it reads, as DuckDB's selection vectors do. DataFusion works an AND out a level at a time and copies a
+   batch, all its columns, for the next level only where one condition alone keeps a fifth of the rows or fewer;
+   otherwise every condition runs on every row. `InTurn` runs the conditions on the whole batch while they keep more
+   than a fifth of its rows (a mask, ANDed), then on the rows left (their indices, each condition's own columns taken).
+   A row's answer is the same, no condition runs on a row it didn't before (no error the written order hid shows up),
+   and the conditions keep their written order. `Turns`, last of the physical rules, wraps each filter of two or more
+   conditions in an `InTurnExec`, which is that filter to everything that looks at a plan (its downcasts through
+   `downcast_delegate`, its name, its EXPLAIN text, its properties and estimates) and runs it with `InTurn` for its
+   predicate. It replaces `AndsOnce`'s right-deep ANDs. q6's five conditions: 14.2-17.8 ns a row as DataFusion plans
+   them, 8.5-10.0 right-deep, 4.9-5.6 in turn. In a node, hot, TPC-H SF10: q6 0.65x, q12 0.64x, q19 0.82x, the other
+   12 it touches level; TPC-DS SF1 0.98x in all (q28 0.53x); SF10 the same within the noise (the 34 that swung, cold:
+   0.97x, 0.87x to 1.03x each); every answer the same (`logs/round36/in-turn-2026-12-01.txt`).
+   `cargo test --lib in_turn::`
 
 ```bash
 cargo build --release
