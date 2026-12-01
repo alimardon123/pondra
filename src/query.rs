@@ -1159,6 +1159,17 @@ tokio::task_local! {
 pub fn sent() -> bool { SENT.try_with(|t| !t.is_empty()).unwrap_or(false) }
 
 tokio::task_local! {
+    /// The table a MERGE's queries change (`change::merge`, as its SQL name), which they read as `TARGET_NAME` with its system
+    /// columns; with whether the MERGE's own text names a system column (`.1`) and reads the table itself (`.2`). Each other
+    /// table, and that one by its own name, is read as the MERGE names it: a `*` in its source is the table's columns alone,
+    /// not the system columns its queries name (L1's 12-01 report: `USING (SELECT * FROM t) AS s(a, b)` was 6 columns).
+    pub static TARGET: (String, bool, bool);
+}
+
+/// The name a MERGE's queries read its target by (`TARGET`).
+pub const TARGET_NAME: &str = "__pondra_target";
+
+tokio::task_local! {
     /// The memory of the last answer a request collected (`collect`), counted until the request's body
     /// is sent: an answer sent in pieces (`answer::Settled::Pieces`) takes it over. Only the last one is kept:
     /// an earlier statement's batches were dropped when that statement ended.
@@ -1882,7 +1893,10 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let seen = temps.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (the tables and views it names, and theirs, read at one commit; a listing, or a statement the parser doesn't take,
     // reads every table and view as before)
-    let texts: Vec<&str> = std::iter::once(sql).chain(temps.iter().map(|(_, s)| s.as_str())).collect();
+    // (a MERGE's query reads its target as `TARGET_NAME`: the table's record is read with the ones its text names)
+    let target = TARGET.try_with(|t| t.clone()).ok().filter(|_| crate::text::contains_ci(sql, TARGET_NAME));
+    let target_text = target.as_ref().map(|(t, ..)| format!("SELECT 1 FROM {}", crate::write::sql_name(t)));
+    let texts: Vec<&str> = std::iter::once(sql).chain(temps.iter().map(|(_, s)| s.as_str())).chain(target_text.as_deref()).collect();
     let records = if scan { None } else { named_records(lake, &ctx, &texts, scope).await? };
     // (a listing reads every table; a text the parser doesn't take reads the tables its words name, as before)
     let listing = match &records {
@@ -1928,6 +1942,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(m) => (m.system_columns, m.deleted),
         None => crate::mentioned::columns(&text),
     };
+    let named_sys = target.as_ref().map_or(named_sys, |(_, own, _)| *own); // (a MERGE's queries name them for its target alone)
     let (catalog, normalize) = (ctx.state().config().options().catalog.clone(), ctx.state().config().options().sql_parser.enable_ident_normalization);
     let quoted: std::collections::BTreeSet<String> = mentioned.iter().flat_map(|m| local(&catalog, &m.quoted)).collect();
     let default = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog"); // (`lake.schema.table`)
@@ -1949,9 +1964,26 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             Some(_) => quoted.contains(name),
             None => text.contains(&format!("\"{name}\"")),
         };
-        if name != except && (staged || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
+        let target = target.as_ref().filter(|(t, ..)| t == name);
+        if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
             let meta = lake.cat.parsed(&key, &raw)?; // (only the tables it names: decoding every one was half of a small query's time)
             let touched = crate::txn::touched(name);
+            if let Some((_, _, reads_itself)) = target {
+                // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
+                let mut t = named(&ctx, table_view(lake, &ctx, name, &meta, true, upto, scope).await?, &meta, deleted)?;
+                if touched {
+                    t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
+                }
+                if let Some(h) = &meta.history {
+                    t = crate::views::history_view(&ctx, t, h, true).await?;
+                }
+                if let Some(t) = guarded(scope, name, t, listing, &asked) {
+                    ctx.register_table(TARGET_NAME, t)?;
+                }
+                if !reads_itself {
+                    continue;
+                }
+            }
             let view = table_view(lake, &ctx, name, &meta, touched || named_sys, upto, scope).await?;
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
