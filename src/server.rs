@@ -1359,6 +1359,8 @@ async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     s["background_failures"] = j!(app.lake.node.metrics.failures().into_iter().filter(|(_, n)| *n > 0).collect::<std::collections::BTreeMap<_, _>>());
     s["signed"] = j!(crate::users::signed(&app.lake).await); // (served with tokens once: a node without them answers no one unsigned)
     s["move_failed"] = j!(app.lake.node.move_failed.get()); // (a move that failed: the lake stays in memory, and why)
+    let (ack, copies) = (crate::replica::Ack::given(), app.lake.log.copies());
+    s["ack"] = j!({"mode": ack.word(), "copies": copies, "promise": ack.promise(copies)}); // (what an ack promises now: `SHOW ack`)
     if let (true, Some(node)) = (members.is_leader(), crate::cluster::of(&app)) {
         s["releases"] = j!(node.releases()); // (each live node's: a rolling upgrade's progress)
     }
