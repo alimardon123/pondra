@@ -117,7 +117,8 @@ coarsest down, which dashboards and agents break a number down along. Each level
 ```sql
 ALTER VIEW sales SET (label = 'Sales', instructions = 'One row per order; void orders never count.');
 ALTER TABLE customers SET (synonyms = ['accounts', 'clients'], hierarchy = 'region > name');
-ALTER TABLE customers RESET (synonyms);
+ALTER TABLE orders SET (label = 'Orders', comment = 'One row per order, as the shop sent it');
+ALTER TABLE orders RESET (label);
 CREATE SCHEMA crm;
 ALTER SCHEMA crm SET (instructions = 'The fiscal year starts on 1 April. A customer is a paying account.');
 ```
@@ -141,16 +142,19 @@ lists the keys:
 | `time` | text | columns and views | the time column a measure is semi-additive over; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
 {/* /about:options */}
 
-A column's comment stays `COMMENT ON COLUMN`'s.
+`comment` is a key of every one of them too: `SET (comment = '…')` writes what `COMMENT ON` writes, so
+the two are one field, and `SHOW CREATE` gives it back as `COMMENT ON`.
 
-Agents and tools read it where they read the columns. MCP's `list_tables` puts each key beside the column's name
-(a view lists the columns that say what they mean), `find` matches a label and synonyms, so an agent asked
-about turnover finds `revenue`, and [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things)
-has a column for each key:
+Agents and tools read it where they read the tables and columns. MCP's `list_tables` puts each key beside
+the table's or the column's name (a view lists the columns that say what they mean) and gives what the schemas
+of those tables say under `schemas`. `find` matches a label and synonyms, so an agent asked about turnover finds
+`revenue` and one asked about clients finds `customers`. [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things)
+and `pondra.objects` have a column for each key:
 
 ```sql
 SELECT name, label, synonyms, unit FROM pondra.parts WHERE object = 'sales' AND name = 'revenue';
 SELECT kind, name, matched FROM pondra.find('turnover', kind => 'measure');
+SELECT kind, name, label, instructions FROM pondra.objects WHERE label IS NOT NULL OR instructions IS NOT NULL;
 ```
 
 ## What is refused
