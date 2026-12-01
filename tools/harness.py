@@ -26337,13 +26337,14 @@ def measures():
     cal_pairs = {
         "a running total over every day, the days with no rows too": (
             "SELECT day, MEASURE(revenue) AS r, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM cal_v GROUP BY day",
-            f"SELECT c.day, (SELECT sum(amount) FROM cal_o WHERE ordered_at::date = c.day) AS r, "
-            f"(SELECT sum(amount) FROM cal_o WHERE ordered_at::date <= c.day) AS running FROM {CAL} c"),
+            f"SELECT c.day, d.r, sum(o.amount) AS running FROM {CAL} c "
+            f"LEFT JOIN (SELECT ordered_at::date AS day, sum(amount) AS r FROM cal_o GROUP BY 1) d ON d.day = c.day "
+            f"LEFT JOIN cal_o o ON o.ordered_at::date <= c.day GROUP BY c.day, d.r"),
         "a rolling three days by region, each region over every day": (
             "SELECT region, day, MEASURE(revenue) AT (WHERE region = CURRENT region AND day BETWEEN CURRENT day - INTERVAL '2 days' AND CURRENT day) AS r3 "
             "FROM cal_v GROUP BY region, day",
-            f"SELECT g.region, c.day, (SELECT sum(amount) FROM cal_o WHERE region = g.region AND ordered_at::date BETWEEN c.day - INTERVAL '2 days' AND c.day) AS r3 "
-            f"FROM {CAL} c CROSS JOIN (SELECT DISTINCT region FROM cal_o) g"),
+            f"SELECT g.region, c.day, sum(o.amount) AS r3 FROM {CAL} c CROSS JOIN (SELECT DISTINCT region FROM cal_o) g "
+            f"LEFT JOIN cal_o o ON o.region = g.region AND o.ordered_at::date BETWEEN c.day - INTERVAL '2 days' AND c.day GROUP BY g.region, c.day"),
     }
     cal_got = {k: (answer_or_error(m), q(h)) for k, (m, h) in cal_pairs.items()}
     calendar_rows = answer_or_error("SELECT day FROM pondra.calendar(cal_v) ORDER BY day")

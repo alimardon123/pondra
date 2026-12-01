@@ -1146,12 +1146,14 @@ mod tests {
         for (query, by_hand) in [
             // every day from the first to the last, the NULL day too: 06 and 07 carry 14
             ("SELECT day, MEASURE(revenue) AS r, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM daily GROUP BY day",
-             format!("SELECT c.day, (SELECT sum(amount) FROM g WHERE g.day IS NOT DISTINCT FROM c.day), (SELECT sum(amount) FROM g WHERE g.day <= c.day) FROM {days} c")),
+             format!("SELECT c.day, d.r, sum(g.amount) AS running FROM {days} c LEFT JOIN (SELECT day, sum(amount) AS r FROM g GROUP BY day) d \
+                      ON d.day IS NOT DISTINCT FROM c.day LEFT JOIN g ON g.day <= c.day GROUP BY c.day, d.r")),
             // by region: each region over every day, a region's days before its first row NULL
             ("SELECT region, day, MEASURE(revenue) AT (WHERE region = CURRENT region AND day <= CURRENT day) AS running FROM daily GROUP BY region, day",
-             "SELECT r.region, c.day, (SELECT sum(amount) FROM g WHERE g.region = r.region AND g.day <= c.day) \
+             "SELECT r.region, c.day, sum(g.amount) AS running \
               FROM (SELECT CAST(unnest(generate_series(DATE '2026-01-05', DATE '2026-01-08', INTERVAL '1 day')) AS DATE) AS day) c \
-              CROSS JOIN (SELECT DISTINCT region FROM g) r UNION ALL SELECT 'north', NULL, NULL".to_string()),
+              CROSS JOIN (SELECT DISTINCT region FROM g) r LEFT JOIN g ON g.region = r.region AND g.day <= c.day GROUP BY r.region, c.day \
+              UNION ALL SELECT 'north', NULL, NULL".to_string()),
             // a query's WHERE keeps its range: south's one day
             ("SELECT day, MEASURE(revenue) AT (WHERE day <= CURRENT day VISIBLE) AS running FROM daily WHERE region = 'south' GROUP BY day",
              "SELECT DATE '2026-01-05', 4.0".to_string()),
