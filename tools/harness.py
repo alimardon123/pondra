@@ -30543,6 +30543,8 @@ def duckdb_forms():
             return v
         if isinstance(v, (int, float, decimal.Decimal)):
             return round(float(v), 6)
+        if type(v).__name__ == "MonthDayNano":  # (an interval as DuckDB's Python gives one: a month as 30 days)
+            return str(datetime.timedelta(days=v.months * 30 + v.days, microseconds=v.nanoseconds // 1000))
         if isinstance(v, (list, tuple)):
             return tuple(norm(x) for x in v)
         if isinstance(v, dict):

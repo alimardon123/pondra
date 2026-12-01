@@ -149,6 +149,7 @@ FORMS = {
     "time_bucket": "SELECT time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-01-01 10:35:00') AS a, time_bucket(INTERVAL '1 week', TIMESTAMP '2026-03-17 10:00:00') AS b, time_bucket(INTERVAL '1 month', TIMESTAMP '2026-03-17 10:00:00') AS c, time_bucket(INTERVAL '1 week', DATE '2026-03-17') AS d, time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-03-17 10:35:00', INTERVAL '15 minutes') AS e",
     "COLUMNS(* EXCLUDE (…)) in an aggregate": "SELECT max(COLUMNS(* EXCLUDE (l, s, g))) FROM t UNION ALL SELECT min(COLUMNS(* EXCLUDE (l, s, g))) FROM t",
     "struct star s.*": "SELECT s.*, id FROM t",
+    "age, Postgres's too": "SELECT age(TIMESTAMP '2026-12-01', TIMESTAMP '2026-01-01') AS a, age(TIMESTAMP '2026-12-01 10:00', TIMESTAMP '2026-01-15 12:00') AS b, age(DATE '2026-01-15', DATE '2026-03-01') AS c",
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
 }
 
@@ -170,7 +171,6 @@ GAPS = {
     "struct_insert": ("SELECT struct_insert({'a': 1}, b := 2) AS b", "2026-12-15", "refused", "struct_insert: a field added to a struct"),
     "histogram": ("SELECT histogram(k) AS h FROM t", "2026-12-15", "refused", "histogram(x)"),
     "kurtosis, skewness, entropy": ("SELECT kurtosis(x) AS a, skewness(x) AS b, entropy(k) AS c FROM t", "2027-01-15", "refused", "kurtosis, skewness, entropy"),
-    "age and interval math": ("SELECT age(TIMESTAMP '2026-12-01', TIMESTAMP '2026-01-01') AS a", "2026-12-15", "refused", "age(a, b) (Postgres's too)"),
     "COLUMNS lambda": ("SELECT COLUMNS(c -> c LIKE 'i%') FROM u", "2027-01-15", "refused", "COLUMNS(c -> …)"),
     "list_transform with index": ("SELECT list_transform([7, 8], (x, i) -> x + i) AS a", "2027-01-15", "refused", "a lambda's second parameter, the index"),
     "struct to VARCHAR": ("SELECT {'a': 1}::VARCHAR AS a", "2027-01-15", "refused", "a struct cast to VARCHAR"),

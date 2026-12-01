@@ -182,6 +182,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             }
         }
         ("list_count", 1) => count_of(a[0]),
+        ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP), {})", a[0]), // (Postgres's: from today's midnight)
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
         // (BigQuery's order, the part a word after the value; `date_trunc('month', d)` is Pondra's own)
@@ -428,6 +429,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::len());
     ctx.register_udf(duck::epoch_ms());
     ctx.register_udf(duck::split_regex());
+    ctx.register_udf(duck::age());
     ctx.register_udaf(duck::product());
 }
 
@@ -435,7 +437,8 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// `string_split_regex` (Postgres's `regexp_split_to_array`) and the aggregate `product`.
 mod duck {
     use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, StringBuilder};
-    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, TimeUnit};
+    use datafusion::arrow::array::IntervalMonthDayNanoArray;
+    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
     use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
     use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -448,6 +451,8 @@ mod duck {
     pub(super) fn split_regex() -> ScalarUDF {
         ScalarUDF::new_from_impl(SplitRegex(Signature::string(2, Volatility::Immutable), vec!["regexp_split_to_array".into(), "str_split_regex".into()]))
     }
+
+    pub(super) fn age() -> ScalarUDF { ScalarUDF::new_from_impl(Age(Signature::any(2, Volatility::Immutable))) }
 
     pub(super) fn product() -> AggregateUDF { AggregateUDF::from(Product(Signature::numeric(1, Volatility::Immutable))) }
 
@@ -533,6 +538,70 @@ mod duck {
         }
         out.push(&s[from..]);
         out
+    }
+
+    /// Postgres's `age(a, b)`, DuckDB's too: `a - b` in years, months and days and a time, as the two moments' calendar
+    /// fields differ (`age(ts)` is from today's midnight, `dialect_fns::call`).
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Age(Signature);
+
+    impl ScalarUDFImpl for Age {
+        fn name(&self) -> &str { "age" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+            match args {
+                [a, b] if [a, b].iter().all(|t| moment(t) || t.is_null()) => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
+                _ => plan_err!("age takes two moments, TIMESTAMPs or DATEs: age(a, b) is a - b in years, months, days and a time"),
+            }
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+            let [a, b] = &args.args[..] else { return exec_err!("age takes two moments") };
+            let us = DataType::Timestamp(TimeUnit::Microsecond, None);
+            let (a, b) = (a.cast_to(&us, None)?.into_array(args.number_rows)?, b.cast_to(&us, None)?.into_array(args.number_rows)?);
+            let (a, b) = (a.as_primitive::<TimestampMicrosecondType>(), b.as_primitive::<TimestampMicrosecondType>());
+            let out: IntervalMonthDayNanoArray = a.iter().zip(b.iter()).map(|(a, b)| between(a?, b?)).collect();
+            Ok(match one_row {
+                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+                false => ColumnarValue::Array(Arc::new(out)),
+            })
+        }
+    }
+
+    /// `a - b` as Postgres's age counts it (`timestamp_age`): field by field, each short field borrowing from the next, a
+    /// borrowed month the earlier moment's month's days; negative when `a` is before `b`. None past chrono's years.
+    pub(super) fn between(a: i64, b: i64) -> Option<IntervalMonthDayNano> {
+        use chrono::{Datelike, NaiveDate, Timelike};
+        let at = |us: i64| chrono::DateTime::from_timestamp_micros(us).map(|d| d.naive_utc());
+        let (sign, late, early) = if a >= b { (1, at(a)?, at(b)?) } else { (-1, at(b)?, at(a)?) };
+        let field = |l: u32, e: u32| l as i64 - e as i64;
+        let mut micros = field(late.nanosecond() / 1000, early.nanosecond() / 1000);
+        let (mut sec, mut min, mut hour) = (field(late.second(), early.second()), field(late.minute(), early.minute()), field(late.hour(), early.hour()));
+        let (mut day, mut month, mut year) = (field(late.day(), early.day()), field(late.month(), early.month()), (late.year() - early.year()) as i64);
+        let days_in = |d: chrono::NaiveDateTime| {
+            let first = NaiveDate::from_ymd_opt(d.year(), d.month(), 1)?;
+            Some(first.checked_add_months(chrono::Months::new(1))?.signed_duration_since(first).num_days())
+        };
+        if micros < 0 {
+            (micros, sec) = (micros + 1_000_000, sec - 1);
+        }
+        if sec < 0 {
+            (sec, min) = (sec + 60, min - 1);
+        }
+        if min < 0 {
+            (min, hour) = (min + 60, hour - 1);
+        }
+        if hour < 0 {
+            (hour, day) = (hour + 24, day - 1);
+        }
+        if day < 0 {
+            (day, month) = (day + days_in(early)?, month - 1);
+        }
+        if month < 0 {
+            (month, year) = (month + 12, year - 1);
+        }
+        let nanos = ((hour * 3600 + min * 60 + sec) * 1_000_000 + micros) * 1000;
+        Some(IntervalMonthDayNano::new((sign * (year * 12 + month)) as i32, (sign * day) as i32, sign * nanos))
     }
 
     /// DuckDB's `product(x)`: the values multiplied, a DOUBLE; NULL over none.
@@ -704,6 +773,20 @@ mod tests {
             _ => vec![],
         };
         call(&name, &args)
+    }
+
+    #[test]
+    fn age_is_postgres_fields_apart() {
+        let us = |s: &str| {
+            let n: Vec<u32> = s.split(['-', ' ', ':']).map(|p| p.parse().unwrap()).collect();
+            chrono::NaiveDate::from_ymd_opt(n[0] as i32, n[1], n[2]).unwrap().and_hms_opt(n[3], n[4], n[5]).unwrap().and_utc().timestamp_micros()
+        };
+        let age = |a: &str, b: &str| super::duck::between(us(a), us(b)).map(|i| (i.months, i.days, i.nanoseconds / 1_000_000_000));
+        assert_eq!(age("2026-12-01 00:00:00", "2026-01-01 00:00:00"), Some((11, 0, 0)));
+        assert_eq!(age("2026-12-01 10:00:00", "2026-01-15 12:00:00"), Some((10, 16, 22 * 3600))); // (January's 31 days borrowed)
+        assert_eq!(age("2026-01-15 12:00:00", "2026-12-01 10:00:00"), Some((-10, -16, -22 * 3600)));
+        assert_eq!(age("2024-03-01 00:00:00", "2024-02-29 00:00:00"), Some((0, 1, 0)));
+        assert_eq!(age("2024-03-30 00:00:00", "2024-02-29 01:00:00"), Some((1, 0, 23 * 3600)));
     }
 
     #[test]
