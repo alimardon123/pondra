@@ -1215,7 +1215,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
         return Ok(if upsert { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) });
     };
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None };
+    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {
@@ -1258,7 +1258,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, t
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None };
+    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {

@@ -373,6 +373,7 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `F.sum`, `F.avg`, `F.mean`, `F.min`, `F.max` | the aggregate of a column |
 | `F.count(col)`, `F.countDistinct(col)`, `F.count_distinct(col)` | the rows, or the distinct values; with several columns, the distinct combinations of the rows where none of them is NULL |
 | `F.approx_count_distinct(col)` | the distinct values, estimated by the node. An `rsd` raises `NotImplementedError`: the node's estimate takes no error to aim at |
+| `F.mode(col, deterministic)` | the most frequent value of the group, NULLs passed over; a tie goes to the smallest of the tied values, which is PySpark's answer with `deterministic=True` and one it may give without |
 | `F.first(col)`, `F.last(col)` | the first and last value, in the order of the rows; after a sort (`orderBy`) in that order. Nulls count (see the caution) |
 | `F.stddev(col)`, `F.variance(col)` | the sample standard deviation and variance |
 | `F.collect_list(col)`, `F.array_agg(col)` | the values of the group, as a list, the nulls left out |
@@ -422,6 +423,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 |---|---|
 | `F.abs`, `F.sqrt`, `F.exp`, `F.floor`, `F.ceil` | the absolute value, square root, e to the power, and the whole number below or above |
 | `F.round(col, scale)` | rounds half up to `scale` decimals |
+| `F.bround(col, scale)` | rounds half even (2.5 is 2, 3.5 is 4, -2.5 is -2) to `scale` decimals, a negative one to tens, hundreds, …; a whole number and a float keep their type, and a float rounds on its shortest decimal, as Spark's (2.675 is 2.68 to 2 places). A DECIMAL(p, s) gives DECIMAL(p - s + 1 + min(s, scale), min(s, scale)), Spark's type |
 | `F.pow(a, b)` | `a` to the power `b` |
 | `F.log(col)` | the natural logarithm of one column |
 | `F.greatest(*cols)`, `F.least(*cols)` | the largest and smallest of the columns in each row |
@@ -435,6 +437,8 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.concat(*cols)`, `F.concat_ws(sep, *cols)` | joins text, or arrays; a null in any part of `concat` (an array too) gives null. The second puts `sep` between the parts |
 | `F.regexp_replace(col, pattern, repl)` | replaces every match of a regular expression |
 | `F.regexp_extract(col, pattern, group)` | the text of a group of the first match; group 0 is the whole match, and an empty text when there is no match or the group took no part |
+| `F.regexp_extract_all(col, pattern, group)` | the text of a group (1 without one) of each match, as an array; an empty text for a group that took no part, and group 0 is the whole match. `pattern` is a column's name, or `F.lit` of the pattern |
+| `F.hash(*cols)`, `F.xxhash64(*cols)` | Spark's Murmur3 hash of the columns as an INT, and its xxHash64 as a BIGINT, both with seed 42: the same numbers as Spark's, so a key hashes here as it does there. A NULL is passed over. `'*'` is every column of the frame. A whole-number literal is a BIGINT here, where Spark's is an INT when it fits, so `hash(1)` and `F.hash(F.lit(1))` hash a BIGINT: write `CAST(1 AS INT)` for Spark's number |
 | `F.split(col, sep)` | the text cut at each `sep`, as a list (see the caution) |
 | `F.e()`, `F.log1p(col)`, `F.sign(col)`, `F.positive(col)`, `F.ceiling(col)` | Euler's number; the natural log of 1 + x, NULL at -1 and below; the sign as a double; the value; the whole number at or above (`ceiling(col, scale)` is `ceil` at a scale) |
 | `F.lcase(col)`, `F.ucase(col)`, `F.startswith(col, text)`, `F.endswith(col, text)`, `F.contains(col, text)` | as `lower`, `upper`, and whether the text is at the start, at the end or anywhere; of binary, the bytes |
@@ -442,6 +446,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.try_mod(a, b)` | the remainder, NULL where `b` is 0. `F.isnotnull(col)`, `F.equal_null(a, b)` (`<=>`), `F.nullifzero(col)` take the NULLs as PySpark does |
 | `F.mask(col, upper, lower, digit, other)` | each capital letter as `upper` (`X` without one), each small one as `lower` (`x`), each digit as `digit` (`n`) and each other character as `other` (kept without one, or where it is NULL) |
 | `F.to_binary(col, fmt)`, `F.try_to_binary(col, fmt)` | the bytes of the text read as `fmt`: `hex` (without one), `utf-8` or `base64`; text that isn't that raises, or is NULL from `try_to_binary` |
+| `F.aes_encrypt(input, key, mode, padding, iv, aad)`, `F.aes_decrypt(input, key, mode, padding, aad)`, `F.try_aes_decrypt(…)` | Spark's AES under a 16, 24 or 32-byte key, the bytes Spark writes: GCM by default (no padding; a 12-byte IV, the cipher text and a 16-byte tag), or CBC (a 16-byte IV first) or ECB, both with PKCS padding. An empty IV is a random one, and the AAD is GCM's alone. `try_aes_decrypt` is NULL where the text doesn't decrypt (a wrong key, another AAD). A node's: a page has no AES |
 | `F.element_at(col, at)`, `F.try_element_at(col, at)` | an array's element at a place counted from 1 (from the end below 0), or a map's value at a key; NULL where there is none. `element_at` takes a string as the key, `try_element_at` as a column's name, as PySpark does |
 | `F.explode(col)`, `F.explode_outer(col)` | one row per element, the element as `col`; a NULL or empty array drops its row (`explode_outer` keeps it, with NULL). A map is refused: write `map_keys` and `map_values` in `spark.sql` |
 | `F.posexplode(col)`, `F.posexplode_outer(col)` | as explode, with the 0-based position as `pos`. It is two columns, so it goes in a `select` as one of its arguments (`select("*", F.posexplode("a"))`), and `.alias("p", "v")` names both |
@@ -782,7 +787,7 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   `Column.outer` (a correlated subquery), `udtf` and `spark.udtf`, `aggregate` and `reduce` (the node has no fold), `rand(seed)`
   and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `percentile_approx` (its answers differ), `to_csv` of a column (its fields aren't known until its frame is: build the struct with `F.struct`), `schema_of_csv` and `schema_of_json` of a column, `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
-  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), `inline`/`inline_outer` (one column for each field), `regexp_extract_all` (the node has no all-matches regex),
+  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), `inline`/`inline_outer` (one column for each field),
   `select` of `struct.*` (a struct's fields as columns), `explode` of a map (two columns),
   `decode` (the node's cast of bytes to text stops at a byte that isn't UTF-8), and a `select` of two columns of one name.
 - The epoch functions (`from_unixtime`, `unix_timestamp`, `unix_seconds`, `unix_millis`, `unix_micros`) raise while the

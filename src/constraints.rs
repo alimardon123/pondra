@@ -427,7 +427,7 @@ pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Sr
 async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch) -> Result<Ack> {
     let meta = lake.cat.meta(&crate::store::table_key(table)).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
     if !src.producer.is_empty() {
-        let last = lake.cat.get::<u64>(&crate::store::producer_key(&src.producer)).await?.unwrap_or(0);
+        let last = lake.cat.get::<u64>(&crate::store::producer_key(&crate::log::mark_name(&src, &meta))).await?.unwrap_or(0);
         if src.seq <= last {
             return Ok(Ack { duplicate: true, ..Default::default() });
         }
@@ -539,7 +539,7 @@ mod tests {
     fn a_checked_append_sent_in_slices_reaches_the_leader_whole() -> Result<()> {
         // (audit 10-31 H2: a big batch goes in row slices, `log::encode_ipc`, and the leader took the first only)
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef)])?;
-        let src = Src { producer: "p".into(), seq: 1, prev: None };
+        let src = Src { producer: "p".into(), seq: 1, prev: None, door: false };
         for k in [1, 3] {
             let body = framed("s.t", &src, &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
             let (table, back, rows) = decode(body.into())?;

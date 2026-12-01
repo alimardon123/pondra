@@ -168,7 +168,8 @@ EOF
   echo "$user@$(at "$name-client" "$ext") $int" > client.txt
   # (the nodes listen on the network, so they answer only a token, the same on every node: cluster.sh sources
   # env.sh on each, and the kit's scripts send it; a new one each `up`)
-  printf 'LAKE=gs://%s/lake\nBUCKET=gs://%s\nexport PONDRA_ADMIN_TOKEN=%s\n' "$bucket" "$bucket" "$(openssl rand -hex 24)" > env.sh
+  (umask 077; printf 'LAKE=gs://%s/lake\nBUCKET=gs://%s\nexport PONDRA_ADMIN_TOKEN=%s\n' "$bucket" "$bucket" "$(openssl rand -hex 24)" > env.sh)
+  chmod 600 env.sh  # (0600: it holds the nodes' token; an env.sh from an older run keeps its 0644 otherwise)
   # The first ssh to each VM also puts its key in known_hosts (cluster.sh's ssh can't ask). Through
   # IAP the timeout covers gcloud's start and the tunnel's too.
   if [ $iap = 1 ]; then wait_s=30; else wait_s=5; fi
@@ -195,7 +196,7 @@ sync() {  # what the client VM needs to run scale.py: it runs inside the VPC, th
   run scp $(cfg) -rq "$here" "$login:pondra/tools/"
   run scp $(cfg) -rq "$root/tools/bench/tpch-queries" "$login:pondra/tools/bench/"
   run scp $(cfg) -q "$bin" "$login:pondra/target/dist/pondra"
-  run scp $(cfg) -q hosts.txt hosts.internal.txt env.sh "$login:pondra/"
+  run scp $(cfg) -pq hosts.txt hosts.internal.txt env.sh "$login:pondra/"  # (-p: env.sh stays 0600 there)
   # (the client's ssh to the nodes over private addresses: its key, and their host keys asked for once)
   run ssh $(cfg) "$login" 'chmod 600 ~/.ssh/id_ed25519; ssh-keyscan -H $(cut -d" " -f2 pondra/hosts.txt) >> ~/.ssh/known_hosts 2>/dev/null'
   }

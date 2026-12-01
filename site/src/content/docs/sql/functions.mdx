@@ -50,6 +50,12 @@ date, a timestamp or text of one; and so are `spark_mask`, `spark_to_binary`, `s
 `spark_try_element_at`, and `spark_startswith`, `spark_endswith` and `spark_contains`, which take bytes as well as text.
 Spark's `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_avg` are there too, as `spark_try_add`,
 `spark_try_subtract`, `spark_try_multiply`, `spark_try_divide` and `spark_try_avg`, so Pondra's SQL has none of the plain names.
+So are Spark's Murmur3 `hash`, as `spark_hash` (an INT, seed 42, the same number Spark gives), and `regexp_extract_all`,
+as `spark_regexp_extract_all(text, pattern, group)`: the group of each match, as an array.
+Spark's `bround` and `mode` are `spark_bround(x, scale)`, rounding half even with Spark's types, and the aggregate
+`spark_mode(x)`, the most frequent value (the smallest of a tie).
+Spark's AES functions are `spark_aes_encrypt(input, key[, mode[, padding[, iv[, aad]]]])`, `spark_aes_decrypt(input, key[, mode[, padding[, aad]]])`
+and `spark_try_aes_decrypt`, with Spark's bytes (GCM by default, CBC and ECB with PKCS padding), on a node.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 
