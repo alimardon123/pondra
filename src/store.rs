@@ -2920,6 +2920,18 @@ impl Lake {
         Ok(())
     }
 
+    /// An object written as it is made (`tier::Encoding::send`): its bytes go to the bucket in parts while the rest is
+    /// still being encoded, and to the SSD tier as they come, so a big file is never held whole (`Sending`). A
+    /// multipart upload has no `PutMode::Create`: its name is a new uuid's, as a `put` file's is.
+    pub async fn send(&self, path: &str) -> Result<Sending> {
+        if self.cat.frozen.load(Relaxed) {
+            return Err(crate::frozen::refused(Some(&self.url)));
+        }
+        let up = self.store.put_multipart(&Path::from(path)).await?;
+        let disk = self.disk.as_ref().filter(|_| !(published(path) || replaceable(path))).and_then(|d| d.writer(path));
+        Ok(Sending { path: path.into(), up: Some(up), held: vec![], parts: VecDeque::new(), disk, sent: 0 })
+    }
+
     /// A whole lake object: from the SSD tier if it's there, else from the bucket (and kept). A
     /// user's file (`files/`) may be replaced, so it is always the bucket's (ADR-034).
     pub async fn object(&self, path: &str) -> Result<Bytes> {
@@ -4577,6 +4589,88 @@ pub fn partitions_of(memory: usize) -> usize {
 
 /// A node's partitions: `partitions_of` its memory for queries (`node_memory`).
 pub fn node_partitions(node: &NodeState) -> usize { partitions_of(node_memory(node)) }
+
+/// What `Sending` holds before it sends a part: S3's and GCS's parts are 5 MiB at least (but the last).
+const PART: usize = 8 << 20;
+
+/// A lake object on its way in parts (`Lake::send`): two parts at most in flight beside the one it is filling, so what it
+/// holds stays about `3 * PART`. Each part is sent on a task of its own while the file goes on being encoded. Dropped
+/// before `finish` (its statement failed, or its node stopped), the upload is taken back once its parts have ended, and
+/// the SSD tier's file with it.
+pub struct Sending {
+    path: String,
+    up: Option<Box<dyn object_store::MultipartUpload>>,
+    held: Vec<u8>,
+    parts: VecDeque<tokio::task::JoinHandle<object_store::Result<()>>>,
+    disk: Option<crate::cache::DiskWrite>,
+    sent: u64,
+}
+
+impl Sending {
+    /// Where it goes.
+    pub fn path(&self) -> &str { &self.path }
+
+    /// `bytes`, after those before.
+    pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if let Some(disk) = &mut self.disk {
+            disk.write(&bytes);
+        }
+        self.sent += bytes.len() as u64;
+        match self.held.is_empty() {
+            true => self.held = bytes,
+            false => self.held.extend_from_slice(&bytes),
+        }
+        while self.held.len() >= PART {
+            let rest = self.held.split_off(PART);
+            let part = std::mem::replace(&mut self.held, rest);
+            self.part(part).await?;
+        }
+        Ok(())
+    }
+
+    async fn part(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let up = self.up.as_mut().context("an upload already ended")?;
+        let sent = up.put_part(object_store::PutPayload::from(bytes));
+        self.parts.push_back(crate::spawns::untracked(sent)); // (it ends by itself, soon: a node's stop drops this, whose `Drop` waits for it)
+        while self.parts.len() > 2 {
+            let first = self.parts.pop_front().expect("three");
+            first.await.context("a part's upload")??;
+        }
+        Ok(())
+    }
+
+    /// The last of its bytes sent and the object made whole: its size.
+    pub async fn finish(mut self, last: Vec<u8>) -> Result<u64> {
+        self.write(last).await?;
+        let rest = std::mem::take(&mut self.held);
+        if !rest.is_empty() || self.parts.is_empty() {
+            self.part(rest).await?;
+        }
+        while let Some(part) = self.parts.pop_front() {
+            part.await.context("a part's upload")??;
+        }
+        self.up.take().context("an upload already ended")?.complete().await?;
+        if let Some(disk) = self.disk.take() {
+            disk.done();
+        }
+        Ok(self.sent)
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        if let Some(mut up) = self.up.take() {
+            let parts = std::mem::take(&mut self.parts);
+            // (untracked: a stop that cut it midway would leave the upload's parts kept, unseen, for ever)
+            crate::spawns::untracked(async move {
+                for part in parts {
+                    let _ = part.await;
+                }
+                let _ = up.abort().await;
+            });
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

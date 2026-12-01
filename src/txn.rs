@@ -887,12 +887,14 @@ fn conflict(table: &str) -> anyhow::Error {
 /// An INSERT's rows, worked out as of a read point and, under READ COMMITTED, with the keys they write locked (ADR-067 §3).
 /// The query may have read a key another transaction changed while the lock waited (a counter's `n + 1`, an upsert's
 /// `ON CONFLICT`): then the rows are worked out again as of the commit the locks were granted at (`passes`). The rows are
-/// shaped once, by `rules::shape` (`Load`: their keys are looked at after the locks, as before: R8).
-async fn insert_rows(l: &Locks<'_>, stored: &Arc<TableMeta>, query: &str, snapshot: u64, files: bool) -> Result<(crate::rules::Shaped, u64, Option<Keys>)> {
+/// shaped once, by its writer (`Writer::shape`, `Load`: their keys are looked at after the locks, as before: R8), which
+/// checks them against the caller's filter on the rows it may insert.
+async fn insert_rows(l: &Locks<'_>, writer: &crate::writer::Writer, query: &str, snapshot: u64, files: bool) -> Result<(crate::rules::Shaped, u64, Option<Keys>)> {
     let lake = &l.app.lake;
     passes(l, snapshot, |at| async move {
         // (`Load`: the rows' keys are looked at after the locks, `key_check` and `key_check_over`, as before: R8)
-        let rows = crate::write::rows_of(lake, lake, &stored.rules()?, l.name, query, Some(at), files, crate::rules::How::Load, l.scope).await?;
+        let raw = crate::write::rows_raw(lake, writer.rules(), query, Some(at), files, l.scope).await?;
+        let rows = writer.shape(crate::write::positional(writer.rules(), raw)).await?;
         // (over `LOCK_MAX` rows nothing is locked, `passes`, so their keys' text would be made for nothing)
         let keys = if rows.rows().num_rows() > LOCK_MAX { vec![] } else { write_keys(l.meta, &[], std::slice::from_ref(rows.rows()))? };
         Ok((rows, keys))
@@ -943,7 +945,8 @@ async fn point(l: &Locks<'_>, key: &[String], set_to: &[(String, String)], snaps
 /// holds takes the inserted row. Its new rows come back shaped, each once: the inserted row by `proposed_rows`, and a DO
 /// UPDATE's new version by `shape_new` once the passes are done (its CHECKs meet the row read under the lock, as Postgres's
 /// do). None: SQL works the upsert out (`change`'s planned MERGE).
-async fn upsert_point(l: &Locks<'_>, stored: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, m: &crate::change::Merge, p: &crate::change::PointUpsert, snapshot: u64) -> Result<Option<Changed>> {
+async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<TableMeta>, m: &crate::change::Merge, p: &crate::change::PointUpsert, snapshot: u64) -> Result<Option<Changed>> {
+    let rules = writer.rules();
     let (lake, name, meta) = (&l.app.lake, l.name, l.meta);
     let Some(query) = m.upsert_query() else { return Ok(None) };
     let proposed = crate::change::proposed_rows(lake, name, stored, rules, &p.given, query, snapshot, l.scope).await?;
@@ -959,7 +962,7 @@ async fn upsert_point(l: &Locks<'_>, stored: &Arc<TableMeta>, rules: &Arc<crate:
     .await?;
     let Some((old, mut new)) = done else { return Ok(None) };
     if !old.is_empty() {
-        shape_new(l, rules, &mut new).await?; // (a held row's new version, by the SET: a row no one holds takes `inserted`, shaped)
+        shape_new(writer, &mut new).await?; // (a held row's new version, by the SET: a row no one holds takes `inserted`, shaped)
     }
     Ok(Some((old, new, at, keys)))
 }
@@ -993,14 +996,14 @@ fn inserted_row(meta: &TableMeta, proposed: &RecordBatch) -> Result<RecordBatch>
 /// The rows an UPDATE, DELETE or MERGE changes, with the commit they were read at and the keys they lock: one key's by the
 /// serving path's point read when the statement is an UPDATE of one key (`point`), else by planning (`changing`). The new
 /// versions meet the table's NOT NULL and DEFAULT (invariant 130).
-async fn change(l: &Locks<'_>, stored: &Arc<TableMeta>, stmt: &Stmt, snapshot: u64, scope: &crate::rights::Scope) -> Result<Changed> {
-    let rules = stored.rules()?;
+async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<TableMeta>, stmt: &Stmt, snapshot: u64, scope: &crate::rights::Scope) -> Result<Changed> {
+    let rules = writer.rules();
     // (one key's read without planning: not for a writer a filter on the table's rows holds, whose rows are planned so the
     // filter reads them)
     let whole = !scope.filtered(l.name);
     if let (Stmt::Merge(m), true) = (stmt, whole) {
         if let Some(p) = m.point_upsert(l.name, stored, scope) {
-            if let Some(c) = upsert_point(l, stored, &rules, m, &p, snapshot).await? {
+            if let Some(c) = upsert_point(l, writer, stored, m, &p, snapshot).await? {
                 return Ok(c); // (its new rows come shaped: `upsert_point`)
             }
         }
@@ -1014,19 +1017,27 @@ async fn change(l: &Locks<'_>, stored: &Arc<TableMeta>, stmt: &Stmt, snapshot: u
     };
     let mut changed = match hit {
         Some(c) => c,
-        None => changing(l, &rules, stmt, snapshot).await?,
+        None => changing(l, rules, stmt, snapshot).await?,
     };
-    shape_new(l, &rules, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
+    shape_new(writer, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
     Ok(changed)
 }
 
-/// A change's new rows as the table holds them: each batch with rows through `rules::shape` (`Change`), once.
-async fn shape_new(l: &Locks<'_>, rules: &Arc<crate::rules::Table>, new: &mut [RecordBatch]) -> Result<()> {
-    let host = crate::defaults::Node(&l.app.lake);
+/// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once.
+async fn shape_new(writer: &crate::writer::Writer, new: &mut [RecordBatch]) -> Result<()> {
     for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
-        *b = crate::rules::shape(rules, l.name, crate::rules::Rows::Whole(b.clone()), crate::rules::How::Change, &host).await?.into_rows();
+        *b = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_rows();
     }
     Ok(())
+}
+
+/// A statement's writer of `name` (`stored`), as `by` (SQL's own write: its statement's actions, `Ask::Sql`): an INSERT's
+/// rows (`Load`: their keys are looked at after the locks, R8), or a change's new versions (`Change`). One per statement:
+/// it does no I/O, and a transaction's DDL would leave one held across statements stale.
+fn statement_writer(app: &crate::app::App, by: &crate::auth::Principal, name: &str, stored: &Arc<TableMeta>, stmt: &Stmt, inserts: bool) -> Result<crate::writer::Writer> {
+    let how = if inserts { crate::rules::How::Load } else { crate::rules::How::Change };
+    let ask = crate::writer::Ask::Sql(crate::rights::asks(stmt).1);
+    Ok(crate::writer::Writer::with(app, Some(by.clone()), name, stored.clone(), stored.rules()?, how, ask)?)
 }
 
 /// The answer of a write: the rows it replaced and added, as SQL's counts say them.
@@ -1077,7 +1088,8 @@ pub fn merges_unseen(name: &str, meta: &TableMeta, scope: &crate::rights::Scope)
 
 /// A statement's kept writes of a transaction: an INSERT's rows, an UPDATE's or DELETE's changes, all under the transaction's
 /// own locks. Outside a transaction (none open) they are None: the statement goes to the leader.
-pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, scope: &crate::rights::Scope) -> Result<Option<Value>> {
+pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
+    let scope = &by.scope;
     // (every write comes here, whatever its text: a comment or a `WITH` in front of it doesn't get it past READ ONLY)
     // (the snapshot and the id are read together: a statement that outlives its transaction is refused at `keep`, ADR-067 §1)
     let began = began_id();
@@ -1115,9 +1127,10 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, scope: &
     let locking = rc && !crate::constraints::checked(&stored);
     let taken = AtomicBool::new(false);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, wait: lock_wait(), taken: &taken, scope };
+    let writer = statement_writer(app, by, &name, &stored, stmt, insert.is_some())?;
     let (old, new, at, keys) = match insert {
         Some(query) => {
-            let (rows, at, keys) = insert_rows(&l, &stored, &query, snapshot, files).await?;
+            let (rows, at, keys) = insert_rows(&l, &writer, &query, snapshot, files).await?;
             if stored.key_checked() {
                 // A plain INSERT's keys are checked at the statement, where Postgres checks them, so a SAVEPOINT can roll the
                 // refusal back: a key this transaction's own rows hold is refused, one it took away is free (`ByKey`), and the
@@ -1128,7 +1141,7 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, scope: &
             }
             (vec![], vec![rows.into_rows()], at, keys)
         }
-        None => change(&l, &stored, stmt, snapshot, scope).await?,
+        None => change(&l, &writer, &stored, stmt, snapshot, scope).await?,
     };
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
@@ -1144,20 +1157,21 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, scope: &
 /// takes no lake lock and no session state. The producer is the job's (`sql:{job}`), so a retried one is a duplicate. MERGE and
 /// a MERGE comes here only as a one-row upsert of one key (`change::Merge::point_upsert`), and tables with an enforced UNIQUE
 /// don't (`write::changes`, `write::run_listed`).
-pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: &str, by: &crate::auth::Principal) -> Result<Value> {
     let owner = format!("auto-{}", uuid::Uuid::new_v4().simple());
     let taken = AtomicBool::new(false);
     let mut hold = Hold::new((Arc::downgrade(&app.lake), leader_of(app), owner.clone()));
-    let out = autocommit_as(app, stmt, job, &owner, &taken, &mut hold, scope).await;
+    let out = autocommit_as(app, stmt, job, &owner, &taken, &mut hold, by).await;
     // (after its append's answer, or its refusal: its locks go only if it took any, and a dropped statement's went on the drop)
     hold.finish(taken.load(Ordering::SeqCst));
     out
 }
 
-async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, scope: &crate::rights::Scope) -> Result<Value> {
+async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
     if matches!(stmt, Stmt::Insert(..)) {
-        return insert_as(app, stmt, job, owner, taken, hold, scope).await;
+        return insert_as(app, stmt, job, owner, taken, hold, by).await;
     }
+    let scope = &by.scope;
     let lake = &app.lake;
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
@@ -1178,7 +1192,8 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
         }
     }
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
-    let (old, new, _, _) = change(&l, &stored, stmt, lake.visible(), scope).await?;
+    let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
+    let (old, new, _, _) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
     if upsert {
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, &name, false).await?;
@@ -1201,9 +1216,9 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     };
     pause_for_tests().await;
     let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None };
-    let log = app.log()?;
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
-    let ack = match log.append_shaped(name.clone(), src, rows).await {
+    let sent = async { writer.queue(rows, src).await?.ack.await };
+    let ack = match sent.await {
         Ok(ack) => ack,
         Err(e) => {
             if crate::log::unanswered(&e) {
@@ -1221,8 +1236,8 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
 /// keys. An INSERT takes rows back from no one, so none of an UPDATE's or DELETE's checks apply (`refuse_change`,
 /// `views::can_follow`, `views::filling`). `key_check` runs under the locks; over `LOCK_MAX` keys no lock is taken, and the check
 /// still runs (the documented limit).
-async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, scope: &crate::rights::Scope) -> Result<Value> {
-    let lake = &app.lake;
+async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
+    let (lake, scope) = (&app.lake, &by.scope);
     if crate::write::sent(lake, job).await? {
         return Ok(j!({"duplicate": true}));
     }
@@ -1232,7 +1247,8 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, t
     let sql = crate::write::rows_sql(&meta, stmt)?;
     let files = crate::change::FILES.try_with(|f| *f).unwrap_or(false);
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
-    let (rows, _, _) = insert_rows(&l, &stored, &sql, lake.visible(), files).await?;
+    let writer = statement_writer(app, by, &name, &stored, stmt, true)?;
+    let (rows, _, _) = insert_rows(&l, &writer, &sql, lake.visible(), files).await?;
     // (the lock's grant brought this node up to its leader's commit, so a retry whose append landed while it waited is seen
     // here: the check before the locks can't see it, and the key check would meet the job's own rows)
     if crate::write::sent(lake, job).await? {
@@ -1243,9 +1259,9 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, t
     let n = rows.rows().num_rows();
     pause_for_tests().await;
     let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None };
-    let log = app.log()?;
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
-    let ack = match log.append_shaped(name.clone(), src, rows).await {
+    let sent = async { writer.queue(rows, src).await?.ack.await };
+    let ack = match sent.await {
         Ok(ack) => ack,
         Err(e) => {
             if crate::log::unanswered(&e) {
