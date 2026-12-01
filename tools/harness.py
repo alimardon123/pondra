@@ -6620,7 +6620,7 @@ def fill_spread():
     left out of it (they reach the view through the log). The view == its query over every row, once."""
     lake = new_lake()
     ports = [A.port + 1 + i for i in range(3)]
-    env0 = {"PONDRA_TEST_FILL_SPREAD": "1", "PONDRA_TEST_FILL_PAUSE_MS": "1500"}
+    env0 = {"PONDRA_TEST_FILL_SPREAD": "1", "PONDRA_TEST_FILL_PAUSE_MS": "1500", "PONDRA_DEBUG_SPREAD": "1"}  # (its refusals in the log: what a failed check shows)
     nodes = [Node(lake, p, tier_secs=0.2, env=env0 if i == 0 else {}).start() for i, p in enumerate(ports)]
     while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
         time.sleep(0.1)
@@ -6640,7 +6640,9 @@ def fill_spread():
     t = threading.Thread(target=produce, daemon=True)
     t.start()
     time.sleep(1)
-    shuffled = lambda: metrics_of(ports[0]).get("pondra_shuffled_queries_total", 0)
+    # (spread either way: shuffled, or sliced by ranges of its key, which needs no exchange when the files are cut by k
+    # (`spmd::spread_once`'s How::Ranged: one file holding most rows makes that as cheap as any cut, so it is chosen then)
+    shuffled = lambda: (lambda m: m.get("pondra_shuffled_queries_total", 0) + m.get("pondra_ranged_queries_total", 0))(metrics_of(ports[0]))
     before, started = shuffled(), time.time()
     q("CREATE MATERIALIZED VIEW by_k AS SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k")
     made_s = round(time.time() - started, 2)
@@ -6652,15 +6654,17 @@ def fill_spread():
     deadline = time.time() + 10
     while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
         time.sleep(0.3)
-    log = open(nodes[0].log).read()
+    log, after = open(nodes[0].log).read(), shuffled()
     checks = {
         "a GROUP BY view filled by every node of three, rows tiered past its end meanwhile: by_k == its query, every row once": got == want and len(want) == 50,
-        "… its filling was shuffled over the nodes, and nothing fell back to one node": shuffled() > before and "across the nodes failed" not in log,
+        "… its filling was spread over the nodes (shuffled, or sliced by ranges of k), and nothing fell back to one node": after > before and "across the nodes failed" not in log,
         "… its run in pondra.runs, ok, saying the files it wrote": len(ran or []) >= 1 and ran[-1]["status"] == "ok" and " files, " in (ran[-1]["notices"] or ""),
     }
     for n in nodes:
         n.kill()
-    return {"checks": checks, "made_s": made_s, "streamed": sent[0], "run": ran}
+    # (the leader's shuffles before and after, and its last spread lines: why a fill wasn't shuffled, when one isn't)
+    said = [l for l in log.splitlines() if l.startswith(("spread:", "shuffle:", "filling "))][-6:]
+    return {"checks": checks, "made_s": made_s, "streamed": sent[0], "run": ran, "shuffled": [before, after], "said": said}
 
 
 def dedup():
