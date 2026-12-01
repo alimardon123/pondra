@@ -166,6 +166,9 @@ pub struct Definition {
 }
 
 impl Definition {
+    /// Might a view's stored entry, as its bytes are, hold a measure? Not without the mark: its entry is never parsed.
+    pub fn marked(entry: &[u8]) -> bool { entry.windows(MARK.len()).any(|w| w == MARK.as_bytes()) }
+
     /// The definition in a view's stored SQL, or None when it has no measure (a plain view's columns are not read).
     pub fn parse(sql: &str) -> Result<Option<Definition>> {
         if !sql.contains(MARK) {
