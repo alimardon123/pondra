@@ -109,6 +109,19 @@ says otherwise. To check the kit without a cloud, `tools/cloud/scale.py --local 
 the same steps on this machine (nodes on 127.0.0.1, a small stand-in for the data; the binary
 at `target/release/pondra`): it checks the plumbing, it is not a benchmark.
 
+## Other engines on the same VMs
+
+Each runs alone on the same hosts file, so every engine gets the same machines (the 12-01 report:
+three e2-highmem-2 nodes). `--spark-cache` on `scale.py` (`spark_tpch.py --cache`) times Spark
+with its tables cached first, the cache time apart. `clickhouse_cluster.sh up|load|run|down` is a
+ClickHouse shard a node, Distributed tables over MergeTree, TPC-H into `ch_cluster.json`.
+`flink.sh install|up|down` is a Flink standalone cluster (JobManager on the first host, REST on
+7121) for `tools/bench/nexmark.py --flink-remote`; `fluss.sh install|up|down` a Fluss cluster
+(ZooKeeper and coordinator on the first host, a tablet server on each) for
+`tools/bench/fluss_bench.py --fluss-bootstrap`. Both bench scripts take `--pondra-nodes` for
+Pondra's side on `cluster.sh`'s nodes. `round2.sh <phase>` is the order the report ran them in.
+Their ports sit in 7100-7399, which `gcp.sh`'s firewall opens between the VMs.
+
 ## Failures on real machines (chaos.py)
 
 `chaos.py` runs TPC-H queries on three nodes and, partway through each one, kills a member,
@@ -133,6 +146,25 @@ To move clocks, `cluster.sh` does it over ssh: `tools/cloud/cluster.sh clock hos
 every listed host's clock 120 s ahead (`-120` behind), with time sync stopped, and
 `tools/cloud/cluster.sh clock hosts.txt sync` starts time sync again and steps the clock right. A
 one-line hosts file shifts one host. `chaos.py` does not move clocks; run the shift between runs.
+
+## A view's first fill, bigger than memory (fills.py)
+
+B1's proof (li1130): a materialized view's first fill over a source far bigger than any node's
+memory, on one node and spread over the cluster. On the client VM, with the same files as
+scale.py:
+
+```
+tools/cloud/fills.py --hosts hosts.internal.txt --env env.sh --tb 1     # fills.json
+tools/cloud/fills.py --local --gb 2                                    # the kit's plumbing, here
+```
+
+It makes `big` (208 bytes a row as rows, mostly md5 text) in chunks, every node at once, each chunk
+an INSERT of its own job, so a run started again skips the chunks already in. Then for k = 3 and
+k = 1 it times two first fills, a GROUP BY of 4M groups (spread at k > 1) and every other row
+(streamed from the leader), with every node's peak resident memory (VmHWM over ssh) and each view
+checked against its query. It passes when every fill ends `ok`, every view equals its query, no
+query was stopped for memory, and the GROUP BY spread. A smaller `--tb` shows whether the peaks
+stay flat as the source grows. The source stays in the bucket until `gcp.sh down --bucket`.
 
 ## On a Google Cloud free trial, from a Claude session
 
