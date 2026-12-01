@@ -693,6 +693,12 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
         q_items.push(named(measures::count_star(), "__pondra_n")); // (one row in all, as an aggregate over no groups)
     }
     let q = grouped_select(q_base, alias, q_items, and(s.selection.clone(), kept.clone()), group.len());
+    // The calendar's groups, when a context ranges over the time column (running, rolling): `q` is over them.
+    let groups = calendar(d, &group_text, &sides, &q)?;
+    let q = match &groups {
+        Some(g) => over_groups(g.clone(), q, group.len(), atoms.len()),
+        None => q,
+    };
     // A side query for each context.
     let pinned = pins(&wheres, alias, d);
     let not_a_dimension = |dim: &str, form: &str| -> anyhow::Error {
@@ -817,7 +823,10 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
             let (s_base, s_over) = measures::base(d, &s_dims, &side.measures, alias)?;
             let (k_base, _) = measures::base(d, &q_dims, &[], alias)?;
             let k_items = group.iter().enumerate().map(|(i, g)| named(g.clone(), &format!("__k{i}"))).collect();
-            let k = grouped_select(k_base, alias, k_items, and(s.selection.clone(), kept.clone()), group.len());
+            let k = match &groups {
+                Some(g) => g.clone(),
+                None => grouped_select(k_base, alias, k_items, and(s.selection.clone(), kept.clone()), group.len()),
+            };
             let joined_on = kept_keys.iter().map(|&i| Expr::IsNotDistinctFrom(Box::new(group[i].clone()), Box::new(k_key(i))))
                 .chain(kept_wheres).chain(kept.clone()).chain(terms)
                 .fold(None, |acc, e| and(acc, Some(e)))
@@ -855,6 +864,104 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
         }
     }
     Ok(())
+}
+
+// The calendar (S3-3): a time column's periods, so a period with no rows is a group of its own.
+
+/// The step between a time column's periods, as its dimension's expression says: `x::date`, `CAST(x AS DATE)`, `date(x)`
+/// and `to_date(x)` are days; `date_trunc('week' | 'month' | 'quarter' | 'year', x)` that unit. None for anything else
+/// (a plain column's type isn't known here): no calendar, the groups the rows give.
+pub(crate) fn grain(d: &Definition, t: &str) -> Option<&'static str> {
+    let mut e: &Expr = &d.dimensions.iter().find(|(n, _)| n == t)?.1;
+    while let Expr::Nested(x) = e {
+        e = &**x;
+    }
+    match e {
+        Expr::Cast { data_type: ast::DataType::Date, .. } => Some("1 day"),
+        Expr::Function(f) => {
+            let args: Vec<&Expr> = match &f.args {
+                ast::FunctionArguments::List(l) => l.args.iter().filter_map(|a| match a {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                }).collect(),
+                _ => vec![],
+            };
+            match text::object(&f.name).to_lowercase().as_str() {
+                "date" | "to_date" if args.len() == 1 => Some("1 day"),
+                "date_trunc" | "datetrunc" => match args.first() {
+                    Some(Expr::Value(v)) => match &v.value {
+                        ast::Value::SingleQuotedString(u) => step_of(u),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The step between periods of a unit: `day`, `week`, `month`, `quarter` or `year`.
+pub(crate) fn step_of(unit: &str) -> Option<&'static str> {
+    match unit.trim().to_lowercase().as_str() {
+        "day" => Some("1 day"),
+        "week" => Some("7 days"),
+        "month" => Some("1 month"),
+        "quarter" => Some("3 months"),
+        "year" => Some("1 year"),
+        _ => None,
+    }
+}
+
+/// The periods from `lo` to `hi` (expressions over `from`), a step apart, as one column `name`: the calendar.
+pub(crate) fn periods(lo: &str, hi: &str, step: &str, name: &str, from: &str) -> String {
+    format!("SELECT unnest(generate_series(__pondra_lo, __pondra_hi, INTERVAL '{step}')) AS {name} FROM (SELECT {lo} AS __pondra_lo, {hi} AS __pondra_hi {from}) AS __pondra_range")
+}
+
+/// Does `e` read `CURRENT t`?
+fn reads_current(e: &Expr, t: &str) -> bool {
+    crate::walk::visit_expressions(e, |x| match ours(x) {
+        Some((n, args)) if n == CURRENT && matches!(args.as_slice(), [Expr::Identifier(i)] if text::ident(i) == t) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }).is_break()
+}
+
+/// The query's groups from the calendar: when the view has a time column with a grain (`grain`), the query groups by it
+/// plainly, and a context's WHERE reads `CURRENT` of it. Its periods from the first group's to the last's, crossed with
+/// the other keys' groups, and the groups the rows give (a NULL time among them), as `__k0, __k1, …`.
+fn calendar(d: &Definition, group_text: &[String], sides: &[Side], q: &ast::Query) -> Result<Option<ast::Query>> {
+    let Some(t) = d.time.as_deref() else { return Ok(None) };
+    let Some(ti) = group_text.iter().position(|g| *g == format!("dimension {t}")) else { return Ok(None) };
+    if !sides.iter().any(|s| s.mods.iter().any(|m| matches!(m, Modifier::Where(p) if reads_current(p, t)))) {
+        return Ok(None);
+    }
+    let Some(step) = grain(d, t) else { return Ok(None) };
+    let keys = (0..group_text.len()).map(|i| format!("__k{i}")).collect::<Vec<_>>().join(", ");
+    let periods = periods(&format!("min(__k{ti})"), &format!("max(__k{ti})"), step, &format!("__k{ti}"), &format!("FROM ({q}) AS __pondra_r"));
+    let others: Vec<String> = (0..group_text.len()).filter(|&i| i != ti).map(|i| format!("__k{i}")).collect();
+    let crossed = match others.is_empty() {
+        true => format!("SELECT {keys} FROM ({periods}) AS __pondra_c"),
+        false => format!("SELECT {keys} FROM ({periods}) AS __pondra_c CROSS JOIN (SELECT DISTINCT {} FROM ({q}) AS __pondra_r) AS __pondra_o", others.join(", ")),
+    };
+    Ok(Some(crate::expander::parse_query(&format!("{crossed} UNION SELECT {keys} FROM ({q}) AS __pondra_r"))?))
+}
+
+/// `q` over the calendar's groups: each group, with `q`'s parts where it has a row (NULL where none).
+fn over_groups(groups: ast::Query, q: ast::Query, keys: usize, parts: usize) -> ast::Query {
+    let mut select = measures::empty_select();
+    select.projection = (0..keys).map(|i| named(column("__pondra_g", &format!("__k{i}")), &format!("__k{i}")))
+        .chain((0..parts).map(|n| named(column("__pondra_i", &format!("__u{n}")), &format!("__u{n}"))))
+        .collect();
+    let on = (0..keys)
+        .map(|i| Expr::IsNotDistinctFrom(Box::new(column("__pondra_g", &format!("__k{i}"))), Box::new(column("__pondra_i", &format!("__k{i}")))))
+        .fold(None, |acc, e| and(acc, Some(e)))
+        .unwrap_or_else(|| Expr::value(ast::Value::Boolean(true)));
+    select.from = vec![ast::TableWithJoins {
+        relation: derived(groups, "__pondra_g"),
+        joins: vec![ast::Join { relation: derived(q, "__pondra_i"), global: false, join_operator: ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(on)) }],
+    }];
+    measures::query_of(select)
 }
 
 /// A GROUP BY expression as the item it names: a position, or an item's own name when no dimension has that name.
@@ -1016,6 +1123,73 @@ mod tests {
         let mut lines: Vec<String> = text.lines().skip(3).filter(|l| !l.starts_with('+')).map(|l| l.split('|').map(str::trim).collect::<Vec<_>>().join("|")).collect();
         lines.sort();
         lines
+    }
+
+    /// The calendar (S3-3): a view whose time column is a day (`day::date`) with days missing from its rows. A running or
+    /// rolling total takes its groups from the calendar, so a day with no rows is a row; anything else is as it was.
+    #[tokio::test]
+    async fn a_running_total_takes_its_days_from_the_calendar() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE g AS SELECT * FROM (VALUES (DATE '2026-01-05', 'north', 10.0), (DATE '2026-01-05', 'south', 4.0), \
+            (DATE '2026-01-08', 'north', 30.0), (NULL, 'north', 1.0)) AS t(day, region, amount)").await.expect("made").collect().await.expect("made");
+        let mut d = Definition::parse(&stored("SELECT day::date AS day, region, sum(amount) AS MEASURE revenue FROM g")).expect("parses").expect("has measures");
+        assert_eq!(grain(&d, "day"), Some("1 day"));
+        d.time = Some("day".into());
+        let d = Arc::new(d);
+        let run = |sql: &str| -> String {
+            let mut stmts = crate::parsed::read(sql).expect("reads");
+            let view = |name: &ast::ObjectName| -> Option<Arc<Definition>> { (text::object(name) == "daily").then(|| d.clone()) };
+            measures::rewrite_with(&mut stmts, &view, &|_: &str| false).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ")
+        };
+        let days = "(SELECT CAST(unnest(generate_series(DATE '2026-01-05', DATE '2026-01-08', INTERVAL '1 day')) AS DATE) AS day UNION SELECT NULL)";
+        for (query, by_hand) in [
+            // every day from the first to the last, the NULL day too: 06 and 07 carry 14
+            ("SELECT day, MEASURE(revenue) AS r, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM daily GROUP BY day",
+             format!("SELECT c.day, (SELECT sum(amount) FROM g WHERE g.day IS NOT DISTINCT FROM c.day), (SELECT sum(amount) FROM g WHERE g.day <= c.day) FROM {days} c")),
+            // by region: each region over every day, a region's days before its first row NULL
+            ("SELECT region, day, MEASURE(revenue) AT (WHERE region = CURRENT region AND day <= CURRENT day) AS running FROM daily GROUP BY region, day",
+             "SELECT r.region, c.day, (SELECT sum(amount) FROM g WHERE g.region = r.region AND g.day <= c.day) \
+              FROM (SELECT CAST(unnest(generate_series(DATE '2026-01-05', DATE '2026-01-08', INTERVAL '1 day')) AS DATE) AS day) c \
+              CROSS JOIN (SELECT DISTINCT region FROM g) r UNION ALL SELECT 'north', NULL, NULL".to_string()),
+            // a query's WHERE keeps its range: south's one day
+            ("SELECT day, MEASURE(revenue) AT (WHERE day <= CURRENT day VISIBLE) AS running FROM daily WHERE region = 'south' GROUP BY day",
+             "SELECT DATE '2026-01-05', 4.0".to_string()),
+        ] {
+            let sql = run(query);
+            assert_eq!(rows(&ctx, &sql).await, rows(&ctx, &by_hand).await, "{query}\n{sql}");
+        }
+        // no CURRENT of the time column, or no grain: the groups the rows give, as before
+        let plain = run("SELECT day, MEASURE(revenue) AT (ALL) AS total FROM daily GROUP BY day");
+        assert_eq!(rows(&ctx, &plain).await.len(), 3, "{plain}");
+        let mut no_grain = Definition::parse(&stored("SELECT day, region, sum(amount) AS MEASURE revenue FROM g")).expect("parses").expect("has measures");
+        no_grain.time = Some("day".into());
+        assert_eq!(grain(&no_grain, "day"), None);
+        // pondra.calendar: the same days, named after the time column; a grain of its own; refused by name
+        let no_grain = Arc::new(no_grain);
+        let listed = |sql: &str| -> Result<String> {
+            let mut stmts = crate::parsed::read(sql)?;
+            let views = |n: &str| match n {
+                "daily" => Some(d.clone()),
+                "plain" => Some(no_grain.clone()),
+                _ => None,
+            };
+            measures::calls_in(&mut stmts, &views, &std::collections::HashMap::new())?;
+            Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+        };
+        let cal = listed("SELECT day FROM pondra.calendar(daily)").expect("a calendar");
+        assert_eq!(rows(&ctx, &cal).await, rows(&ctx, "SELECT CAST(unnest(generate_series(DATE '2026-01-05', DATE '2026-01-08', INTERVAL '1 day')) AS DATE)").await, "{cal}");
+        let months = listed("SELECT * FROM pondra.calendar(daily, 'month')").expect("a calendar");
+        assert_eq!(rows(&ctx, &months).await.len(), 1, "{months}");
+        let refused = |sql: &str| listed(sql).expect_err("refused").to_string();
+        assert!(refused("SELECT * FROM pondra.calendar(daily, 'fortnight')").contains("no grain 'fortnight'"));
+        assert!(refused("SELECT * FROM pondra.calendar(plain)").contains("says no grain: name one, pondra.calendar(plain, 'day')"));
+        assert!(listed("SELECT * FROM pondra.calendar(plain, 'day')").is_ok());
+        assert!(refused("SELECT * FROM pondra.calendar(nope)").contains("no view with measures named nope"));
+        for (dim, step) in [("date_trunc('month', day)", Some("1 month")), ("CAST(day AS DATE)", Some("1 day")), ("date_trunc('hour', day)", None)] {
+            let d = Definition::parse(&stored(&format!("SELECT {dim} AS t, sum(amount) AS MEASURE revenue FROM g"))).expect("parses").expect("has measures");
+            assert_eq!(grain(&d, "t"), step, "{dim}");
+        }
     }
 
     /// Each query with `AT` gives the hand-written query's rows.

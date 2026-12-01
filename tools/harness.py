@@ -26325,6 +26325,50 @@ def measures():
     info["at_timing_ms"] = {"at": round(median(a_ms), 2), "hand": round(median(b_ms), 2)}
     checks["AT: share of the total costs what the query written by hand costs"] = median(a_ms) <= median(b_ms) * 1.5 + 5
 
+    # 21. the time column and its calendar (S3-3): a view whose day has gaps in its rows. With `time = 'day'`, a running
+    # and a rolling total take their days from the calendar, so a day with no rows is a row; pondra.calendar lists them.
+    q("CREATE TABLE cal_o (ordered_at TIMESTAMP, region VARCHAR, amount DOUBLE)")
+    q("INSERT INTO cal_o VALUES ('2026-02-01 09:00', 'north', 10), ('2026-02-01 18:00', 'south', 4), ('2026-02-04 10:00', 'north', 30), "
+      "('2026-02-07 11:00', 'south', 6), ('2026-02-07 12:00', 'north', 1)")
+    q("CREATE VIEW cal_v AS SELECT ordered_at::date AS day, region, sum(amount) AS MEASURE revenue FROM cal_o")
+    no_time_yet = answer_or_error("SELECT count(*) AS n FROM (SELECT day, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS r FROM cal_v GROUP BY day)")
+    time_set = http("ALTER VIEW cal_v SET (time = 'day')")
+    CAL = "(SELECT CAST(unnest(generate_series(DATE '2026-02-01', DATE '2026-02-07', INTERVAL '1 day')) AS DATE) AS day)"
+    cal_pairs = {
+        "a running total over every day, the days with no rows too": (
+            "SELECT day, MEASURE(revenue) AS r, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM cal_v GROUP BY day",
+            f"SELECT c.day, (SELECT sum(amount) FROM cal_o WHERE ordered_at::date = c.day) AS r, "
+            f"(SELECT sum(amount) FROM cal_o WHERE ordered_at::date <= c.day) AS running FROM {CAL} c"),
+        "a rolling three days by region, each region over every day": (
+            "SELECT region, day, MEASURE(revenue) AT (WHERE region = CURRENT region AND day BETWEEN CURRENT day - INTERVAL '2 days' AND CURRENT day) AS r3 "
+            "FROM cal_v GROUP BY region, day",
+            f"SELECT g.region, c.day, (SELECT sum(amount) FROM cal_o WHERE region = g.region AND ordered_at::date BETWEEN c.day - INTERVAL '2 days' AND c.day) AS r3 "
+            f"FROM {CAL} c CROSS JOIN (SELECT DISTINCT region FROM cal_o) g"),
+    }
+    cal_got = {k: (answer_or_error(m), q(h)) for k, (m, h) in cal_pairs.items()}
+    calendar_rows = answer_or_error("SELECT day FROM pondra.calendar(cal_v) ORDER BY day")
+    calendar_months = answer_or_error("SELECT * FROM pondra.calendar(cal_v, 'month')")
+    cal_shown = definition("SHOW CREATE VIEW cal_v")
+    cal_refusals = [
+        ("ALTER VIEW cal_v SET (time = 'week')", "week"),
+        ("SELECT * FROM pondra.calendar(sales)", "has no time column: ALTER VIEW sales SET (time = 'day')"),
+        ("SELECT * FROM pondra.calendar(cal_v, 'fortnight')", "no grain 'fortnight'"),
+    ]
+    cal_refused = [http(s) for s, _ in cal_refusals]
+    info["calendar"] = {"before": no_time_yet, "set": time_set, "got": {k: [m if isinstance(m, str) else m[:4], h[:4]] for k, (m, h) in cal_got.items()},
+                        "rows": calendar_rows, "months": calendar_months, "shown": cal_shown, "refused": [[c, t[:200]] for c, t in cal_refused]}
+    checks["calendar: before a time column, a running total's days are the rows' (3)"] = isinstance(no_time_yet, list) and no_time_yet[0]["n"] == 3
+    cal_keys = {"a running total over every day, the days with no rows too": ["day", "r", "running"],
+                "a rolling three days by region, each region over every day": ["region", "day", "r3"]}
+    for k, (m, h) in cal_got.items():
+        checks[f"calendar: {k}, as written by hand"] = isinstance(m, list) and len(m) == len(h) > 0 and same(m, h, cal_keys[k])
+    checks["calendar: pondra.calendar lists each day from the first row's to the last's, and a grain of its own"] = \
+        time_set[0] == 200 and isinstance(calendar_rows, list) and [str(r["day"])[:10] for r in calendar_rows] == [f"2026-02-0{i}" for i in range(1, 8)] \
+        and isinstance(calendar_months, list) and len(calendar_months) == 1
+    checks["calendar: SHOW CREATE VIEW writes the time column back"] = isinstance(cal_shown, str) and "time = 'day'" in cal_shown
+    checks["calendar: a time column that isn't the view's, a view without one, a grain that isn't one: refused by name"] = \
+        all(400 <= st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(cal_refused, cal_refusals))
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")

@@ -127,7 +127,9 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         }
         let view: ddl::StoredView = serde_json::from_slice(&raw)?;
         // A stored view that won't parse can't be read either way: it is skipped, not a failure of every query.
-        if let Ok(Some(d)) = Definition::parse(&view.sql) {
+        if let Ok(Some(mut d)) = Definition::parse(&view.sql) {
+            // (its time column is what its entry says: `ALTER VIEW v SET (time = 'day')`)
+            d.time = view.own.get("time").and_then(|t| t.as_str()).map(str::to_string);
             out.insert(local.to_string(), Arc::new(d));
         }
     }

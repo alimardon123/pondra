@@ -317,7 +317,7 @@ pub fn definition_of(sql: &str) -> Result<Definition> {
             }
         }
     }
-    Ok(Definition { select: (**s).clone(), dimensions, measures })
+    Ok(Definition { select: (**s).clone(), dimensions, measures, time: None })
 }
 
 /// A condition, read whole: one expression, nothing after it.

@@ -172,6 +172,40 @@ view's rows, joined to the query's groups on their keys. A `WHERE` that reads `C
 rows it keeps, so its cost grows with the groups times their rows. So a measure such as `count(DISTINCT …)` stays
 exact at any context, and a query with no `AT` costs what it did before.
 
+## A calendar for running totals
+
+A running total by day has one row for each day that has rows. Name the view's time column, and a running or
+rolling total takes its days from a calendar instead, so a day with no rows is still a row:
+
+```sql
+CREATE TABLE page_views (seen_at TIMESTAMP, page VARCHAR);
+INSERT INTO page_views VALUES ('2026-03-01 10:00', 'home'), ('2026-03-01 11:00', 'home'), ('2026-03-03 09:00', 'docs');
+CREATE VIEW traffic AS SELECT seen_at::date AS day, page, count(*) AS MEASURE views FROM page_views;
+ALTER VIEW traffic SET (time = 'day');
+```
+
+<Ways sql={`SELECT day, MEASURE(views) AS views, MEASURE(views) AT (WHERE day <= CURRENT day) AS so_far FROM traffic GROUP BY day ORDER BY day`} />
+
+```text
+[{"day":"2026-03-01","views":2,"so_far":2},{"day":"2026-03-02","views":null,"so_far":2},{"day":"2026-03-03","views":1,"so_far":3}]
+```
+
+The calendar runs from the first day the query's rows have to the last, crossed with the other columns it
+groups by. It is on when the query groups by the time column and a measure's `AT (WHERE …)` reads
+`CURRENT` of it. Its step is read from the time column's expression: `x::date` is a day, and
+`date_trunc('month', x)` is a month (also `week`, `quarter` and `year`). For a column whose expression doesn't
+say, such as a `DATE` column as it is, write `x::date` in the view, or there is no calendar and the rows'
+days are the groups. `pondra.calendar` lists the days, so a dashboard can use the same ones:
+
+<Ways sql={`SELECT * FROM pondra.calendar(traffic)`} />
+
+```text
+[{"day":"2026-03-01"},{"day":"2026-03-02"},{"day":"2026-03-03"}]
+```
+
+`pondra.calendar(traffic, 'month')` gives the months instead. `SHOW CREATE VIEW` writes the time column back,
+and `CREATE OR REPLACE VIEW` keeps it while the view still has the column.
+
 ## Ask for measures by name
 
 `pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
