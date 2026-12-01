@@ -66,6 +66,8 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 **parameter**, inside a function, macro, table function, procedure: an argument a routine takes, with its type and default. Other products call it argument.
 
+**question**, inside a schema, view: a question in words and the query that answers it, naming its numbers with MEASURE(…): what agents learn from. Other products call it verified query, sample question, example query.
+
 ## Patterns
 
 **branch**: a database cloned from another with no data copied, and refreshed from it; listed by `pondra.databases`. Other products call it zero-copy clone, fork, dev environment.

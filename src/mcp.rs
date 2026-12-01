@@ -171,8 +171,9 @@ fn tools() -> Value {
              or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner \
              wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row. \
              A table, a view and a column may also say what they mean: a label, synonyms (other words people use for it) and \
-             instructions, a column its format and unit, a table or view its hierarchy (drill levels, coarsest first); a \
-             view lists only the columns that do. `schemas` gives what the schemas of these tables say, their instructions \
+             instructions, a column its format and unit, a table or view its hierarchy (drill levels, coarsest first), and \
+             any of them its `tags`, each with its value or null (prefer what is tagged certified, avoid what is tagged \
+             deprecated); a view lists only the columns that do. `schemas` gives what the schemas of these tables say, their instructions \
              among it: read them before you query."},
         {"name": "query", "annotations": {"readOnlyHint": true}, "inputSchema": args(sql.clone(), &["sql"]),
          "description": format!("Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' \
@@ -275,7 +276,7 @@ async fn procedures(app: &App, scope: &crate::rights::Scope) -> Vec<Value> {
 /// A procedure's name as a tool's (letters, digits, `_`, `-`; not one of the four).
 fn tool(name: &str) -> String {
     let t = name.replace('.', "__");
-    if ["list_tables", "query", "write", "changes"].contains(&t.as_str()) || crate::find::is_tool(&t) { format!("call_{t}") } else { t }
+    if ["list_tables", "query", "page", "write", "changes"].contains(&t.as_str()) || crate::find::is_tool(&t) { format!("call_{t}") } else { t }
 }
 
 /// The procedure a tool stands for.
@@ -304,7 +305,8 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
             schemas.insert(o.schema.clone());
         }
         let table = o.named(&here);
-        // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name)
+        // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name, and
+        // its tags under `tags` (`store::TAGS`) as they are kept, each with its value or null: given on purpose, S1-5b)
         let meant = |mut column: Value, about: Option<&crate::store::About>| {
             about.into_iter().flatten().for_each(|(k, v)| column[k] = v.clone());
             column

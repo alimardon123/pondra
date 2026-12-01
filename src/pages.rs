@@ -50,10 +50,11 @@ const IDLE: Duration = Duration::from_secs(20 * 60);
 
 fn budget() -> usize { crate::env::value::<usize>("PONDRA_PAGES_MB") << 20 }
 
-/// Keep an answer of `lake`'s: its id, or none when it alone is bigger than the budget.
+/// Keep an answer of `lake`'s: its id, or none when it alone is bigger than the budget, or its node ends with its
+/// statement (`pondra sql`'s guest: nobody could come back to it for a page, so an `agent` answer names no `pages`).
 pub fn keep(lake: &Lake, batches: &[RecordBatch]) -> Option<String> {
     let (bytes, budget) = (batches.iter().map(|b| b.get_array_memory_size()).sum::<usize>(), budget());
-    if bytes > budget {
+    if bytes > budget || lake.node.life.one_off() {
         return None;
     }
     let id = uuid::Uuid::new_v4().simple().to_string(); // (random: an id is known only to whoever was sent the answer)

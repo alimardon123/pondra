@@ -264,8 +264,9 @@ impl Cluster {
     }
 
     /// Follower loop: heartbeat the leader; if it's gone for `LEASE`, claim the next term. `untaken`: its lake's bell for a
-    /// flush the leader didn't take (`log::Kept::untaken`). Each beat says `said`'s headers too.
-    pub fn follow(self: Arc<Self>, store: Store, lake: &str, untaken: Arc<tokio::sync::Notify>, said: Said, node: &crate::node_state::NodeState) {
+    /// flush the leader didn't take (`log::Kept::untaken`); `heard`: told the lake's live nodes at each beat answered (what its
+    /// acks wait for: `log::Kept::copies`). Each beat says `said`'s headers too.
+    pub fn follow(self: Arc<Self>, store: Store, lake: &str, untaken: Arc<tokio::sync::Notify>, heard: Box<dyn Fn(usize) + Send + Sync>, said: Said, node: &crate::node_state::NodeState) {
         let lake = lake.to_string(); // (its bucket's clock judges the leader's mark: `NodeState::at`)
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             let mut reached: Option<Instant> = None; // (since when we reach the bucket the leader says it can't)
@@ -320,6 +321,7 @@ impl Cluster {
                         if !self.may_lead && !self.leader_ok() {
                             self.node.life.restart("its holder answers again after the lease: it may hold another lake now (a lake in memory started again)", &[]);
                         }
+                        heard(nodes.len());
                         *self.view.lock().unwrap() = nodes;
                         *self.view_releases.lock().unwrap() = releases;
                         *self.last_ok.lock().unwrap() = Instant::now();
