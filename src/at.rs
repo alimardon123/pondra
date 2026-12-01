@@ -1,0 +1,948 @@
+//! Measures at a changed context (semantic-layer-plan §4.1, N1; `l6/s3-plan.md`): `MEASURE(m) AT (ALL | ALL d, … |
+//! VISIBLE | SET d = e | WHERE p)`, the four modifiers of Hyde and Fremlin's "Measures in SQL" (SIGMOD 2024).
+//!
+//! A use of a measure is worked out over its context: the group's keys (a term for each GROUP BY item) and the query's
+//! WHERE (a term for each of its conjuncts), as Pondra reads every measure. A term is on each dimension it reads. The
+//! modifiers change that context, left to right: `ALL` takes every term away (the view's own WHERE stays: it is the
+//! view), `ALL d` the terms on `d`, `VISIBLE` puts the query's WHERE back.
+//!
+//! The parser's hooks keep the form as calls, `pondra_at(MEASURE(m), pondra_all(d), pondra_visible())`, so a view's
+//! stored text is still SQL; `shown` writes `AT (…)` back. The rewrite works each context out as one side query over
+//! the view's base rows, grouped by the keys it keeps and LEFT JOINed to the query's own groups on them: one more scan
+//! of the rows for each context, never the groups times the rows.
+use anyhow::{bail, Result};
+use datafusion::sql::sqlparser::{
+    ast::{self, Expr, Ident, OrderBy, SelectItem, TableFactor},
+    parser::{Parser, ParserError},
+    tokenizer::Token,
+};
+use std::ops::ControlFlow;
+
+use crate::measures::{self, Definition, Uses};
+use crate::text;
+
+/// The call a measure at a changed context is kept as, and its modifiers' calls.
+pub(crate) const AT: &str = "pondra_at";
+const ALL: &str = "pondra_all";
+const VISIBLE: &str = "pondra_visible";
+const SET: &str = "pondra_set";
+const WHERE: &str = "pondra_where";
+/// `CURRENT d`, inside `SET` and `WHERE`.
+pub(crate) const CURRENT: &str = "pondra_current";
+
+/// What the rewrite answers a measure use at a changed context with: the error code and its words.
+fn refused(code: &'static str, words: impl Into<String>) -> anyhow::Error { crate::codes::coded(code, words.into()) }
+
+// The text: `AT (…)` after an expression, read by a hook of the fallback dialect.
+
+/// The passes `AT` adds: the infix hook after an expression, and `CURRENT d` where an expression starts.
+pub(crate) fn passes() -> Vec<crate::passes::Pass> {
+    use crate::passes::{Hook, Parse, Pass, Run};
+    vec![
+        Pass {
+            name: "at.at",
+            order: 51,
+            words: vec!["at"],
+            marks: vec![],
+            run: Run::Parse(Parse {
+                claims: "at (",
+                reads: &[
+                    "SELECT MEASURE(revenue) AT (ALL) FROM sales",
+                    "SELECT region, MEASURE(revenue) / MEASURE(revenue) AT (ALL region) FROM sales GROUP BY region",
+                    "SELECT MEASURE(revenue) AT (ALL region, day VISIBLE) FROM sales",
+                    "CREATE VIEW v AS SELECT region, sum(x) AS MEASURE revenue, revenue AT (ALL region) AS MEASURE total FROM t",
+                ],
+                hook: Hook::Infix { next: at_next, read: at_read, settle: |_| {} },
+            }),
+        },
+        Pass {
+            name: "at.current",
+            order: 52,
+            words: vec!["current"],
+            marks: vec![],
+            run: Run::Parse(Parse {
+                claims: "current",
+                reads: &["SELECT MEASURE(revenue) AT (SET year = CURRENT year - 1) FROM sales GROUP BY year"],
+                hook: Hook::Prefix(current_read),
+            }),
+        },
+    ]
+}
+
+fn word(t: &Token, w: &str) -> bool {
+    matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w))
+}
+
+/// `AT (` ahead: it binds as `AT TIME ZONE` does, tighter than `*` and `/`, so `a / b AT (ALL)` is `a / (b AT (ALL))`.
+fn at_next(p: &Parser) -> Option<u8> {
+    let [a, b] = p.peek_tokens_ref::<2>().map(|t| &t.token);
+    (word(a, "at") && matches!(b, Token::LParen)).then_some(41)
+}
+
+/// A call of one of ours, with these arguments.
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    let args = args.into_iter().map(|e| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))).collect();
+    Expr::Function(ast::Function {
+        name: ast::ObjectName::from(vec![Ident::new(name)]),
+        uses_odbc_syntax: false,
+        parameters: ast::FunctionArguments::None,
+        args: ast::FunctionArguments::List(ast::FunctionArgumentList { duplicate_treatment: None, args, clauses: vec![] }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
+}
+
+/// `AT (modifier …)` after `expr`: `pondra_at(expr, <a call for each modifier>)`.
+fn at_read(p: &mut Parser, expr: &Expr) -> Option<Result<Expr, ParserError>> {
+    at_next(p)?;
+    p.next_token();
+    p.next_token();
+    Some(modifiers(p).map(|mods| call(AT, std::iter::once(expr.clone()).chain(mods).collect())))
+}
+
+/// The modifiers up to the `)` that closes `AT (`, each as its call.
+fn modifiers(p: &mut Parser) -> Result<Vec<Expr>, ParserError> {
+    let starts = |t: &Token| ["all", "visible", "set", "where"].iter().any(|w| word(t, w));
+    let mut mods = vec![];
+    loop {
+        let t = p.peek_token_ref().token.clone();
+        if matches!(t, Token::RParen) {
+            p.next_token();
+            break;
+        }
+        if word(&t, "all") {
+            p.next_token();
+            let mut dims = vec![];
+            while !matches!(p.peek_token_ref().token, Token::RParen) && !starts(&p.peek_token_ref().token) {
+                dims.push(Expr::Identifier(p.parse_identifier()?));
+                if !p.consume_token(&Token::Comma) {
+                    break;
+                }
+            }
+            mods.push(call(ALL, dims));
+        } else if word(&t, "visible") {
+            p.next_token();
+            mods.push(call(VISIBLE, vec![]));
+        } else if word(&t, "set") {
+            p.next_token();
+            loop {
+                let d = p.parse_identifier()?;
+                p.expect_token(&Token::Eq)?;
+                let e = p.parse_expr()?;
+                mods.push(call(SET, vec![Expr::Identifier(d), e]));
+                if !p.consume_token(&Token::Comma) {
+                    break;
+                }
+            }
+        } else if word(&t, "where") {
+            p.next_token();
+            let e = p.parse_expr()?;
+            mods.push(call(WHERE, vec![e]));
+        } else {
+            return p.expected("ALL, VISIBLE, SET or WHERE inside AT (…)", p.peek_token());
+        }
+    }
+    if mods.is_empty() {
+        return p.expected("a modifier inside AT (): ALL, VISIBLE, SET or WHERE", p.peek_token());
+    }
+    Ok(mods)
+}
+
+/// The words after `CURRENT` that are SQL's own (`CURRENT ROW`, `CURRENT DATE`, `WHERE CURRENT OF c`), never a dimension.
+const NOT_A_DIMENSION: &[&str] = &["row", "rows", "date", "time", "timestamp", "user", "role", "schema", "catalog", "of", "value", "path"];
+
+/// `CURRENT d` where an expression starts: `pondra_current(d)`.
+fn current_read(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [a, b] = p.peek_tokens_ref::<2>().map(|t| &t.token);
+    let named = match b {
+        Token::Word(w) => w.quote_style.is_some() || !NOT_A_DIMENSION.iter().any(|n| w.value.eq_ignore_ascii_case(n)),
+        _ => false,
+    };
+    if !word(a, "current") || !named {
+        return None;
+    }
+    p.next_token();
+    Some(p.parse_identifier().map(|d| call(CURRENT, vec![Expr::Identifier(d)])))
+}
+
+// Back to the text: `AT (…)` and `CURRENT d` for SHOW CREATE and every listing of a measure.
+
+/// `sql` with each of our calls written as the text it was read from.
+pub fn shown(sql: &str) -> String {
+    if !sql.contains("pondra_") {
+        return sql.to_string();
+    }
+    let code = text::code_mask(sql);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < sql.len() {
+        let rest = &sql[i..];
+        let at_word = code[i] && (i == 0 || !sql.as_bytes()[i - 1].is_ascii_alphanumeric() && sql.as_bytes()[i - 1] != b'_');
+        let hit = [AT, CURRENT, ALL, VISIBLE, SET, WHERE].into_iter().find(|n| at_word && rest.len() > n.len() && rest[..n.len()].eq_ignore_ascii_case(n) && rest.as_bytes()[n.len()] == b'(');
+        let Some(name) = hit else {
+            let c = rest.chars().next().unwrap_or(' ');
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        };
+        let open = i + name.len();
+        let Some(close) = text::close_of(sql, &code, open) else {
+            out.push_str(rest);
+            break;
+        };
+        let args: Vec<String> = split_args(&sql[open + 1..close], &code[open + 1..close]).into_iter().map(|a| shown(a.trim())).collect();
+        out.push_str(&match name {
+            AT => format!("{} AT ({})", args.first().map_or("", String::as_str), args[1..].join(" ")),
+            CURRENT => format!("CURRENT {}", args.join(", ")),
+            ALL if args.is_empty() => "ALL".to_string(),
+            ALL => format!("ALL {}", args.join(", ")),
+            VISIBLE => "VISIBLE".to_string(),
+            SET => format!("SET {} = {}", args.first().map_or("", String::as_str), args.get(1).map_or("", String::as_str)),
+            _ => format!("WHERE {}", args.join(", ")),
+        });
+        i = close + 1;
+    }
+    out
+}
+
+/// The arguments of a call's text, split at its commas that are code and not inside parentheses.
+fn split_args<'a>(args: &'a str, code: &[bool]) -> Vec<&'a str> {
+    if args.trim().is_empty() {
+        return vec![];
+    }
+    let (mut parts, mut depth, mut start) = (vec![], 0i32, 0);
+    for (i, b) in args.bytes().enumerate() {
+        if !code[i] {
+            continue;
+        }
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&args[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&args[start..]);
+    parts
+}
+
+// The tree: what a call holds.
+
+/// One modifier, as the call keeps it.
+#[derive(Clone, Debug)]
+pub(crate) enum Modifier {
+    All(Vec<String>),
+    Visible,
+    Set(String, Expr),
+    Where(Expr),
+}
+
+/// The name of a call of ours, when `e` is one.
+fn ours(e: &Expr) -> Option<(String, Vec<&Expr>)> {
+    let Expr::Function(f) = e else { return None };
+    let name = text::object(&f.name).to_lowercase();
+    if !name.starts_with("pondra_") {
+        return None;
+    }
+    let args = match &f.args {
+        ast::FunctionArguments::List(l) => l.args.iter().filter_map(|a| match a {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+            _ => None,
+        }).collect(),
+        _ => vec![],
+    };
+    Some((name, args))
+}
+
+/// Is `e` a measure at a changed context (`pondra_at(…)`)?
+pub(crate) fn is_at(e: &Expr) -> bool { ours(e).is_some_and(|(n, _)| n == AT) }
+
+/// Does `e`, or anything inside it, hold `AT (…)`?
+pub(crate) fn holds_at(e: &Expr) -> bool {
+    crate::walk::visit_expressions(e, |x| if is_at(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
+/// Does `e`, or anything inside it, hold `CURRENT d`?
+fn holds_current(e: &Expr) -> bool {
+    crate::walk::visit_expressions(e, |x| if ours(x).is_some_and(|(n, _)| n == CURRENT) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
+/// `pondra_at(use, mods…)` taken apart: the use and its modifiers, in the order written.
+pub(crate) fn parts(e: &Expr) -> Result<Option<(Expr, Vec<Modifier>)>> {
+    let Some((name, args)) = ours(e) else { return Ok(None) };
+    if name != AT {
+        return Ok(None);
+    }
+    let Some((first, rest)) = args.split_first() else { bail!("AT (…) follows a measure") };
+    let mut mods = vec![];
+    for m in rest {
+        let Some((n, a)) = ours(m) else { bail!("AT (…) holds ALL, VISIBLE, SET or WHERE, not {m}") };
+        let name_of = |x: &Expr| match x {
+            Expr::Identifier(i) => Ok(text::ident(i)),
+            other => Err(refused("42601", format!("AT (…): {other} is not a dimension's name"))),
+        };
+        mods.push(match (n.as_str(), a.as_slice()) {
+            (ALL, dims) => Modifier::All(dims.iter().map(|d| name_of(d)).collect::<Result<_>>()?),
+            (VISIBLE, []) => Modifier::Visible,
+            (SET, [d, e]) => Modifier::Set(name_of(d)?, (*e).clone()),
+            (WHERE, [p]) => Modifier::Where((*p).clone()),
+            _ => bail!("AT (…) holds ALL, VISIBLE, SET or WHERE, not {m}"),
+        });
+    }
+    Ok(Some(((*first).clone(), mods)))
+}
+
+/// The call for a use and its modifiers.
+fn joined(use_: Expr, mods: &[Modifier]) -> Expr {
+    if mods.is_empty() {
+        return use_;
+    }
+    let mut args = vec![use_];
+    args.extend(mods.iter().map(|m| match m {
+        Modifier::All(dims) => call(ALL, dims.iter().map(|d| Expr::Identifier(Ident::new(d))).collect()),
+        Modifier::Visible => call(VISIBLE, vec![]),
+        Modifier::Set(d, e) => call(SET, vec![Expr::Identifier(Ident::new(d)), e.clone()]),
+        Modifier::Where(p) => call(WHERE, vec![p.clone()]),
+    }));
+    call(AT, args)
+}
+
+// A view's measures that hold `AT`: a use of one is its expression, with the measures it names as uses.
+
+/// Does measure `name` hold `AT`, itself or through a measure it names?
+pub(crate) fn measure_holds_at(d: &Definition, name: &str) -> bool {
+    fn holds(d: &Definition, name: &str, path: &mut Vec<String>) -> bool {
+        if path.iter().any(|p| p == name) {
+            return false; // (a loop: `measures::shape` refuses it)
+        }
+        let Some((_, e)) = d.measures.iter().find(|(n, _)| n == name) else { return false };
+        if holds_at(e) {
+            return true;
+        }
+        path.push(name.to_string());
+        let found = named_measures(d, e).iter().any(|m| holds(d, m, path));
+        path.pop();
+        found
+    }
+    holds(d, name, &mut vec![])
+}
+
+/// The measures an expression of a view names bare.
+fn named_measures(d: &Definition, e: &Expr) -> Vec<String> {
+    let mut out = vec![];
+    let _ = crate::walk::visit_expressions(e, |x| {
+        if let Expr::Identifier(i) = x {
+            let n = text::ident(i);
+            if d.measures.iter().any(|(m, _)| *m == n) {
+                out.push(n);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    out
+}
+
+/// Measure `name` as a query uses it, with the modifiers `outer` put before its own: a measure without `AT` is
+/// `MEASURE(name) AT (outer)`, and one with is its expression, each part lifted (`(a AT (m2)) AT (m1)` is
+/// `a AT (m1 m2)`; a ratio at a context is each of its measures at it).
+fn lifted(d: &Definition, name: &str, outer: &[Modifier]) -> Result<Expr> {
+    if !measure_holds_at(d, name) {
+        return Ok(joined(measures::call_of(name), outer));
+    }
+    let (_, e) = d.measures.iter().find(|(n, _)| n == name).ok_or_else(|| refused("42703", format!("no measure {name}")))?;
+    let e = e.clone();
+    replaced(&e, &mut |x| {
+        if let Some((inner, mods)) = parts(x)? {
+            let m = own_measure(d, &inner)?;
+            return Ok(Some(lifted(d, &m, &[outer, &mods[..]].concat())?));
+        }
+        match x {
+            Expr::Identifier(i) if d.measures.iter().any(|(m, _)| *m == text::ident(i)) => Ok(Some(lifted(d, &text::ident(i), outer)?)),
+            _ => Ok(None),
+        }
+    })
+}
+
+/// The measure of the view an `AT` follows in the view's own text: its bare name, or `MEASURE(name)`.
+fn own_measure(d: &Definition, e: &Expr) -> Result<String> {
+    let name = match e {
+        Expr::Identifier(i) => Some(text::ident(i)),
+        Expr::Nested(inner) => return own_measure(d, inner),
+        other => measures::called(other),
+    };
+    name.filter(|n| d.measures.iter().any(|(m, _)| m == n)).ok_or_else(|| refused("42601", format!("AT (…) follows a measure of the view, not {e}")))
+}
+
+/// `e` with each outermost part `f` answers for replaced by its answer, which isn't walked again. Subqueries are left
+/// alone: they have their own rewrite.
+fn replaced(e: &Expr, f: &mut dyn FnMut(&Expr) -> Result<Option<Expr>>) -> Result<Expr> {
+    struct Outer<'a> {
+        f: &'a mut dyn FnMut(&Expr) -> Result<Option<Expr>>,
+        depth: usize,
+        made: Vec<Expr>,
+    }
+    impl ast::VisitorMut for Outer<'_> {
+        type Break = anyhow::Error;
+        fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<anyhow::Error> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<anyhow::Error> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, x: &mut Expr) -> ControlFlow<anyhow::Error> {
+            if self.depth > 0 {
+                return ControlFlow::Continue(());
+            }
+            match (self.f)(x) {
+                Ok(Some(new)) => {
+                    // (a name with nothing inside, so the walk doesn't go into what replaced it; put in place after)
+                    *x = Expr::Identifier(Ident::new(format!("{PLACE}{}", self.made.len())));
+                    self.made.push(new);
+                    ControlFlow::Continue(())
+                }
+                Ok(None) => ControlFlow::Continue(()),
+                Err(e) => ControlFlow::Break(e),
+            }
+        }
+    }
+    let mut out = e.clone();
+    let mut outer = Outer { f, depth: 0, made: vec![] };
+    if let ControlFlow::Break(err) = crate::walk::visit_mut(&mut out, &mut outer) {
+        return Err(err);
+    }
+    let made = outer.made;
+    if made.is_empty() {
+        return Ok(out);
+    }
+    let _ = crate::walk::visit_expressions_mut(&mut out, |x: &mut Expr| {
+        if let Expr::Identifier(i) = x {
+            if let Some(n) = i.value.strip_prefix(PLACE).and_then(|n| n.parse::<usize>().ok()) {
+                *x = Expr::Nested(Box::new(made[n].clone()));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(out)
+}
+
+/// The name a part waits under while `replaced` walks.
+const PLACE: &str = "__pondra_at_part_";
+
+// The rewrite of a query's SELECT that holds `AT`.
+
+/// Each use in a query's SELECT of a measure that holds `AT` written as its expression (`lifted`), and each `AT` after a
+/// use checked and lifted. Returns whether the SELECT holds `AT` then.
+pub(crate) fn lift_select(d: &Definition, alias: &str, s: &mut ast::Select, order: Option<&mut OrderBy>, routine: &dyn Fn(&str) -> bool) -> Result<bool> {
+    if s.selection.as_ref().is_some_and(holds_at) {
+        return Err(refused("0A000", "AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE"));
+    }
+    if let ast::GroupByExpr::Expressions(g, _) = &s.group_by {
+        if g.iter().any(holds_at) {
+            return Err(refused("0A000", "AT (…) gives a measure's value, which can't group rows: group by a dimension"));
+        }
+    }
+    let uses = Uses::new(d, alias, None, routine);
+    let mut lift = |x: &Expr| -> Result<Option<Expr>> {
+        if let Some((inner, mods)) = parts(x)? {
+            let Some(m) = uses.use_of(&inner)? else { return Err(refused("42601", format!("AT (…) follows a measure of {alias}, not {inner}"))) };
+            return Ok(Some(lifted(d, &m, &mods)?));
+        }
+        match uses.use_of(x)? {
+            Some(m) if measure_holds_at(d, &m) => Ok(Some(lifted(d, &m, &[])?)),
+            _ => Ok(None),
+        }
+    };
+    let mut any = false;
+    for item in s.projection.iter_mut() {
+        let (e, unnamed) = match item {
+            SelectItem::UnnamedExpr(e) => (e.clone(), true),
+            SelectItem::ExprWithAlias { expr, .. } => (expr.clone(), false),
+            _ => continue,
+        };
+        let new = replaced(&e, &mut lift)?;
+        if !holds_at(&new) {
+            continue;
+        }
+        any = true;
+        match item {
+            // (named as written: `MEASURE(revenue) AT (ALL)`, or a measure's own name)
+            SelectItem::UnnamedExpr(_) if unnamed => {
+                let name = uses.use_of(&e)?.unwrap_or_else(|| shown(&e.to_string()));
+                *item = SelectItem::ExprWithAlias { expr: new, alias: measures::ident_of(&name) };
+            }
+            SelectItem::ExprWithAlias { expr, .. } => *expr = new,
+            _ => {}
+        }
+    }
+    let mut rest: Vec<&mut Expr> = s.having.iter_mut().chain(s.qualify.iter_mut()).collect();
+    rest.extend(measures::order_terms(order));
+    for e in rest {
+        let new = replaced(e, &mut lift)?;
+        if holds_at(&new) {
+            any = true;
+            *e = new;
+        }
+    }
+    Ok(any)
+}
+
+/// Where one context leaves the query's terms: which of the groups' keys and of the WHERE's conjuncts it keeps.
+struct Context {
+    keys: Vec<bool>,
+    wheres: Vec<bool>,
+}
+
+/// One context of the query: its modifiers, and the measures worked out at it.
+struct Side {
+    mods: Vec<Modifier>,
+    text: String,
+    measures: Vec<String>,
+}
+
+/// What a part of the query's own groups is: a measure of the view, or another aggregate (`count(*)`).
+enum Atom {
+    Measure(String),
+    Aggregate(Expr),
+}
+
+/// Rewrites a SELECT that reads a view with measures and holds `AT` (after `lift_select`): the query's groups (`q`,
+/// their keys and the measures and aggregates it uses), and a side query for each context, LEFT JOINed on the keys it
+/// keeps. The SELECT's items, HAVING (a WHERE now), QUALIFY and ORDER BY read their columns.
+pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: Option<&mut OrderBy>, routine: &dyn Fn(&str) -> bool, kept: Option<Expr>) -> Result<()> {
+    if s.from.len() != 1 || !s.from[0].joins.is_empty() {
+        bail!("a query with measures reads its view alone: join inside the view, where its joins are checked");
+    }
+    if s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+        bail!("name the dimensions beside a measure: a * can't be used with one");
+    }
+    let uses = Uses::new(d, alias, None, routine);
+    let measured = |e: &Expr| -> bool {
+        crate::walk::visit_expressions(e, |x| {
+            let hit = is_at(x) || uses.use_of(x).ok().flatten().is_some() || measures::is_aggregate_call(x);
+            if hit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }).is_break()
+    };
+    // The groups: GROUP BY's expressions (a position or an item's name is that item's), or the items that read no measure.
+    let items: Vec<(Expr, Option<String>)> = s.projection.iter().filter_map(|i| match i {
+        SelectItem::UnnamedExpr(e) => Some((e.clone(), None)),
+        SelectItem::ExprWithAlias { expr, alias } => Some((expr.clone(), Some(text::ident(alias)))),
+        _ => None,
+    }).collect();
+    let plain_items = || items.iter().filter(|(e, _)| !measured(e)).map(|(e, _)| e.clone()).collect::<Vec<_>>();
+    let group: Vec<Expr> = match &s.group_by {
+        ast::GroupByExpr::All(_) => plain_items(),
+        ast::GroupByExpr::Expressions(g, m) => {
+            if !m.is_empty() {
+                return Err(refused("0A000", "AT (…) with ROLLUP, CUBE or GROUPING SETS isn't taken yet: group by the dimensions"));
+            }
+            if g.is_empty() {
+                plain_items()
+            } else {
+                g.iter().map(|e| grouped(e, &items, d)).collect::<Result<_>>()?
+            }
+        }
+    };
+    let wheres: Vec<Expr> = s.selection.iter().flat_map(conjuncts).collect();
+    // The parts: each use, aggregate and key the items, HAVING, QUALIFY and ORDER BY read, as a column of `q` or a side.
+    let mut atoms: Vec<Atom> = vec![];
+    let mut sides: Vec<Side> = vec![];
+    let group_text: Vec<String> = group.iter().map(|g| key_text(g, alias, d)).collect();
+    let mut part = |x: &Expr| -> Result<Option<Expr>> {
+        if let Some((inner, mods)) = parts(x)? {
+            let Some(m) = uses.use_of(&inner)? else { return Err(refused("42601", format!("AT (…) follows a measure of {alias}, not {inner}"))) };
+            let text = joined(Expr::value(ast::Value::Null), &mods).to_string();
+            let c = match sides.iter().position(|s| s.text == text) {
+                Some(c) => c,
+                None => {
+                    sides.push(Side { mods, text, measures: vec![] });
+                    sides.len() - 1
+                }
+            };
+            let side = &mut sides[c];
+            let j = side.measures.iter().position(|n| *n == m).unwrap_or_else(|| {
+                side.measures.push(m.clone());
+                side.measures.len() - 1
+            });
+            return Ok(Some(column(&format!("__pondra_at{c}"), &format!("__v{j}"))));
+        }
+        let atom = match uses.use_of(x)? {
+            Some(m) => Some(Atom::Measure(m)),
+            None if measures::is_aggregate_call(x) => Some(Atom::Aggregate(x.clone())),
+            None => None,
+        };
+        if let Some(a) = atom {
+            let same = |b: &Atom| match (&a, b) {
+                (Atom::Measure(x), Atom::Measure(y)) => x == y,
+                (Atom::Aggregate(x), Atom::Aggregate(y)) => x.to_string() == y.to_string(),
+                _ => false,
+            };
+            let n = atoms.iter().position(same).unwrap_or_else(|| {
+                atoms.push(a);
+                atoms.len() - 1
+            });
+            return Ok(Some(column("__pondra_q", &format!("__u{n}"))));
+        }
+        let t = key_text(x, alias, d);
+        Ok(group_text.iter().position(|g| *g == t).map(|i| column("__pondra_q", &format!("__k{i}"))))
+    };
+    let mut projection = vec![];
+    for (e, name) in &items {
+        let new = replaced(e, &mut part)?;
+        let name = match name {
+            Some(n) => n.clone(),
+            None => uses.use_of(e)?.or_else(|| plain_name(e)).unwrap_or_else(|| shown(&e.to_string())),
+        };
+        projection.push(SelectItem::ExprWithAlias { expr: new, alias: measures::ident_of(&name) });
+    }
+    let having = s.having.as_ref().map(|h| replaced(h, &mut part)).transpose()?;
+    let qualify = s.qualify.as_ref().map(|q| replaced(q, &mut part)).transpose()?;
+    let mut order_new = vec![];
+    if let Some(o) = &order {
+        if let ast::OrderByKind::Expressions(list) = &o.kind {
+            for t in list {
+                // (a name of the query's own column stays: ORDER BY share)
+                let own = matches!(&t.expr, Expr::Identifier(i) if items.iter().any(|(_, n)| n.as_deref() == Some(text::ident(i).as_str())));
+                order_new.push(if own { t.expr.clone() } else { replaced(&t.expr, &mut part)? });
+            }
+        }
+    }
+    drop(part);
+    // `q`: the query's own groups, over the base rows its WHERE keeps.
+    let dims_of = |exprs: &[&Expr]| -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for e in exprs {
+            let _ = crate::walk::visit_expressions(*e, |x| {
+                let n = match x {
+                    Expr::Identifier(i) => Some(text::ident(i)),
+                    Expr::CompoundIdentifier(p) => p.last().map(text::ident),
+                    _ => None,
+                };
+                if let Some(n) = n.filter(|n| d.dimensions.iter().any(|(dn, _)| dn == n)) {
+                    out.insert(n);
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        out
+    };
+    let aggregates: Vec<&Expr> = atoms.iter().filter_map(|a| match a {
+        Atom::Aggregate(e) => Some(e),
+        Atom::Measure(_) => None,
+    }).collect();
+    let q_dims = dims_of(&group.iter().chain(&wheres).chain(kept.iter()).chain(aggregates.iter().copied()).collect::<Vec<_>>());
+    let q_measures: Vec<String> = atoms.iter().filter_map(|a| match a {
+        Atom::Measure(m) => Some(m.clone()),
+        Atom::Aggregate(_) => None,
+    }).collect();
+    let (q_base, q_over) = measures::base(d, &q_dims, &q_measures, alias)?;
+    let mut q_items: Vec<SelectItem> = group.iter().enumerate().map(|(i, g)| named(g.clone(), &format!("__k{i}"))).collect();
+    for (n, a) in atoms.iter().enumerate() {
+        let e = match a {
+            Atom::Measure(m) => Expr::Nested(Box::new(q_over[m].clone())),
+            Atom::Aggregate(e) => e.clone(),
+        };
+        q_items.push(named(e, &format!("__u{n}")));
+    }
+    if q_items.is_empty() {
+        q_items.push(named(measures::count_star(), "__pondra_n")); // (one row in all, as an aggregate over no groups)
+    }
+    let q = grouped_select(q_base, alias, q_items, and(s.selection.clone(), kept.clone()), group.len());
+    // A side query for each context.
+    let mut from = ast::TableWithJoins { relation: derived(q, "__pondra_q"), joins: vec![] };
+    for (c, side) in sides.iter().enumerate() {
+        let mut ctx = Context { keys: vec![true; group.len()], wheres: vec![true; wheres.len()] };
+        for m in &side.mods {
+            match m {
+                Modifier::All(dims) if dims.is_empty() => {
+                    ctx.keys.fill(false);
+                    ctx.wheres.fill(false);
+                }
+                Modifier::All(dims) => {
+                    for dim in dims {
+                        if !d.dimensions.iter().any(|(n, _)| n == dim) {
+                            let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+                            return Err(refused("42703", format!("AT (ALL {dim}): no dimension {dim} in {alias} (its dimensions: {names})")));
+                        }
+                        for (i, g) in group.iter().enumerate() {
+                            if dims_of(&[g]).contains(dim) {
+                                ctx.keys[i] = false;
+                            }
+                        }
+                        for (j, w) in wheres.iter().enumerate() {
+                            if dims_of(&[w]).contains(dim) {
+                                ctx.wheres[j] = false;
+                            }
+                        }
+                    }
+                }
+                Modifier::Visible => ctx.wheres.fill(true),
+                Modifier::Set(..) | Modifier::Where(_) => {
+                    return Err(refused("0A000", "AT (SET …) and AT (WHERE …) come in the next step of the semantic layer (S3-2): ALL and VISIBLE are taken now"));
+                }
+            }
+        }
+        let kept_keys: Vec<usize> = (0..group.len()).filter(|&i| ctx.keys[i]).collect();
+        let kept_wheres: Vec<Expr> = wheres.iter().zip(&ctx.wheres).filter(|(_, k)| **k).map(|(w, _)| w.clone()).collect();
+        let s_dims = dims_of(&kept_keys.iter().map(|&i| &group[i]).chain(&kept_wheres).chain(kept.iter()).collect::<Vec<_>>());
+        let (s_base, s_over) = measures::base(d, &s_dims, &side.measures, alias)?;
+        let mut s_items: Vec<SelectItem> = kept_keys.iter().map(|&i| named(group[i].clone(), &format!("__k{i}"))).collect();
+        s_items.extend(side.measures.iter().enumerate().map(|(j, m)| named(Expr::Nested(Box::new(s_over[m].clone())), &format!("__v{j}"))));
+        let selection = kept_wheres.into_iter().fold(kept.clone(), |acc, w| and(acc, Some(w)));
+        let side_select = grouped_select(s_base, alias, s_items, selection, kept_keys.len());
+        let name = format!("__pondra_at{c}");
+        let on = kept_keys.iter().map(|&i| Expr::IsNotDistinctFrom(Box::new(column("__pondra_q", &format!("__k{i}"))), Box::new(column(&name, &format!("__k{i}"))))).fold(None, |acc, e| and(acc, Some(e)));
+        let join_operator = match on {
+            Some(on) => ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(on)),
+            None => ast::JoinOperator::CrossJoin(ast::JoinConstraint::None),
+        };
+        from.joins.push(ast::Join { relation: derived(side_select, &name), global: false, join_operator });
+    }
+    s.projection = projection;
+    s.from = vec![from];
+    s.selection = having;
+    s.having = None;
+    s.qualify = qualify;
+    s.group_by = ast::GroupByExpr::Expressions(vec![], vec![]);
+    if let Some(o) = order {
+        if let ast::OrderByKind::Expressions(list) = &mut o.kind {
+            for (t, e) in list.iter_mut().zip(order_new) {
+                t.expr = e;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A GROUP BY expression as the item it names: a position, or an item's own name when no dimension has that name.
+fn grouped(e: &Expr, items: &[(Expr, Option<String>)], d: &Definition) -> Result<Expr> {
+    if let Expr::Value(v) = e {
+        if let ast::Value::Number(n, _) = &v.value {
+            let i: usize = n.parse().unwrap_or(0);
+            return items.get(i.wrapping_sub(1)).map(|(x, _)| x.clone()).ok_or_else(|| refused("42P10", format!("GROUP BY position {n} is not in the select list")));
+        }
+    }
+    if let Expr::Identifier(i) = e {
+        let n = text::ident(i);
+        if !d.dimensions.iter().any(|(dn, _)| *dn == n) {
+            if let Some((x, _)) = items.iter().find(|(_, a)| a.as_deref() == Some(n.as_str())) {
+                return Ok(x.clone());
+            }
+        }
+    }
+    Ok(e.clone())
+}
+
+/// How a key is compared with a part of the query: a dimension by its name however it is qualified, anything else as
+/// written.
+fn key_text(e: &Expr, alias: &str, d: &Definition) -> String {
+    let named = match e {
+        Expr::Identifier(i) => Some(text::ident(i)),
+        Expr::CompoundIdentifier(p) => match p.as_slice() {
+            [q, n] if text::ident(q) == alias => Some(text::ident(n)),
+            _ => None,
+        },
+        Expr::Nested(inner) => return key_text(inner, alias, d),
+        _ => None,
+    };
+    match named.filter(|n| d.dimensions.iter().any(|(dn, _)| dn == n)) {
+        Some(n) => format!("dimension {n}"),
+        None => e.to_string(),
+    }
+}
+
+/// The name an unnamed item that is a plain column has.
+fn plain_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Identifier(i) => Some(text::ident(i)),
+        Expr::CompoundIdentifier(p) => p.last().map(text::ident),
+        _ => None,
+    }
+}
+
+/// The conjuncts of a WHERE.
+fn conjuncts(e: &Expr) -> Vec<Expr> {
+    match e {
+        Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => conjuncts(left).into_iter().chain(conjuncts(right)).collect(),
+        Expr::Nested(inner) if matches!(**inner, Expr::BinaryOp { op: ast::BinaryOperator::And, .. }) => conjuncts(inner),
+        other => vec![other.clone()],
+    }
+}
+
+/// `a AND b`, either side optional.
+fn and(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Expr::BinaryOp { left: Box::new(Expr::Nested(Box::new(a))), op: ast::BinaryOperator::And, right: Box::new(Expr::Nested(Box::new(b))) }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// `relation.name`.
+fn column(relation: &str, name: &str) -> Expr { Expr::CompoundIdentifier(vec![Ident::new(relation), Ident::new(name)]) }
+
+fn named(e: Expr, name: &str) -> SelectItem { SelectItem::ExprWithAlias { expr: e, alias: Ident::new(name) } }
+
+/// A query as a FROM item named `name`.
+fn derived(q: ast::Query, name: &str) -> TableFactor {
+    TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: Some(ast::TableAlias { explicit: true, name: Ident::new(name), columns: vec![], at: None }), sample: None }
+}
+
+/// `SELECT items FROM (base) AS alias [WHERE w] [GROUP BY 1, …, keys]`.
+fn grouped_select(base: ast::Query, alias: &str, items: Vec<SelectItem>, selection: Option<Expr>, keys: usize) -> ast::Query {
+    let mut select = measures::empty_select();
+    select.projection = items;
+    select.from = vec![ast::TableWithJoins { relation: TableFactor::Derived { lateral: false, subquery: Box::new(base), alias: Some(ast::TableAlias { explicit: true, name: measures::ident_of(alias), columns: vec![], at: None }), sample: None }, joins: vec![] }];
+    select.selection = selection;
+    select.group_by = ast::GroupByExpr::Expressions((1..=keys).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);
+    measures::query_of(select)
+}
+
+/// The default form of a view whose measures hold `AT`: its dimensions, each measure at the dimensions' grain.
+pub(crate) fn default_form(d: &Definition, alias: &str) -> Result<ast::Query> {
+    let mut s = measures::empty_select();
+    s.projection = d.dimensions.iter().map(|(n, _)| named(Expr::Identifier(measures::ident_of(n)), n)).chain(d.measures.iter().map(|(n, _)| named(measures::call_of(n), n))).collect();
+    s.from = d.select.from.clone();
+    s.group_by = ast::GroupByExpr::Expressions((1..=d.dimensions.len()).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);
+    for item in s.projection.iter_mut() {
+        if let SelectItem::ExprWithAlias { alias: a, .. } = item {
+            *a = measures::ident_of(&text::ident(a));
+        }
+    }
+    lift_select(d, alias, &mut s, None, &|_| false)?;
+    rewrite(d, alias, &mut s, None, &|_| false, None)?;
+    Ok(measures::query_of(s))
+}
+
+/// The checks a view's own `AT` takes where the view is made: each follows a measure of the view, names dimensions it
+/// has, and `CURRENT` is only inside one; a dimension holds none.
+pub(crate) fn checked(d: &Definition) -> Result<()> {
+    for (name, e) in &d.dimensions {
+        if holds_at(e) || holds_current(e) {
+            return Err(refused("0A000", format!("dimension {name} holds AT (…) or CURRENT: a dimension is one value per row")));
+        }
+    }
+    for (name, _) in &d.measures {
+        if measure_holds_at(d, name) {
+            lifted(d, name, &[])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::prelude::SessionContext;
+    use std::sync::Arc;
+
+    /// A view over one table: two plain measures, a ratio, and a measure at a changed context.
+    const SALES: &str = "SELECT day, region, sum(amount) AS MEASURE revenue, count(DISTINCT customer_id) AS MEASURE customers, \
+        revenue / customers AS MEASURE per_customer, revenue AT (ALL region) AS MEASURE day_total FROM o";
+
+    fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ") }
+
+    fn sales() -> Arc<Definition> { Arc::new(Definition::parse(&stored(SALES)).expect("parses").expect("has measures")) }
+
+    /// The statement as the front reads it (the fallback dialect's hooks), rewritten where `sales` is the view.
+    fn rewritten(sql: &str) -> Result<String> {
+        let mut stmts = crate::parsed::read(sql)?;
+        let view = |name: &ast::ObjectName| -> Option<Arc<Definition>> { (text::object(name) == "sales").then(sales) };
+        measures::rewrite_with(&mut stmts, &view, &|_: &str| false)?;
+        Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+    }
+
+    async fn lake() -> SessionContext {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE o AS SELECT * FROM (VALUES \
+            (DATE '2026-01-05', 'north', 10.0, 1), (DATE '2026-01-05', 'north', 20.0, 2), (DATE '2026-01-05', 'south', 5.0, 3), \
+            (DATE '2026-01-06', 'north', 30.0, 1), (DATE '2026-01-06', 'south', 40.0, 3), (DATE '2026-01-07', 'east', 7.0, 4), \
+            (DATE '2026-01-07', NULL, 3.0, 5)) AS t(day, region, amount, customer_id)").await.expect("made").collect().await.expect("made");
+        ctx
+    }
+
+    /// The rows of an answer, each as text, sorted: its column names aside.
+    async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
+        let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches).expect("formats").to_string();
+        let mut lines: Vec<String> = text.lines().skip(3).filter(|l| !l.starts_with('+')).map(|l| l.split('|').map(str::trim).collect::<Vec<_>>().join("|")).collect();
+        lines.sort();
+        lines
+    }
+
+    /// Each query with `AT` gives the hand-written query's rows.
+    #[tokio::test]
+    async fn a_measure_at_a_changed_context_is_the_query_written_by_hand() {
+        let ctx = lake().await;
+        for (query, by_hand) in [
+            // a share of the total: ALL region at the region's grain
+            ("SELECT region, round(MEASURE(revenue) / MEASURE(revenue) AT (ALL region), 6) AS share FROM sales GROUP BY region",
+             "SELECT region, round(sum(amount) / (SELECT sum(amount) FROM o), 6) FROM o GROUP BY region"),
+            // ALL region keeps the day: each day's customers beside each region's day
+            ("SELECT region, day, MEASURE(customers) AT (ALL region) AS c FROM sales GROUP BY region, day",
+             "SELECT a.region, a.day, b.c FROM (SELECT DISTINCT region, day FROM o) a JOIN (SELECT day, count(DISTINCT customer_id) AS c FROM o GROUP BY day) b ON a.day = b.day"),
+            // ALL drops the WHERE too; VISIBLE puts it back
+            ("SELECT region, MEASURE(revenue) AT (ALL) AS t, MEASURE(revenue) AT (ALL VISIBLE) AS tv FROM sales WHERE day > DATE '2026-01-05' GROUP BY region",
+             "SELECT region, (SELECT sum(amount) FROM o) AS t, (SELECT sum(amount) FROM o WHERE day > DATE '2026-01-05') AS tv FROM o WHERE day > DATE '2026-01-05' GROUP BY region"),
+            // ALL region drops the WHERE's term on region: every region's day
+            ("SELECT day, MEASURE(revenue) AS north, MEASURE(revenue) AT (ALL region) AS every FROM sales WHERE region = 'north' GROUP BY day",
+             "SELECT n.day, n.r, a.r FROM (SELECT day, sum(amount) AS r FROM o WHERE region = 'north' GROUP BY day) n JOIN (SELECT day, sum(amount) AS r FROM o GROUP BY day) a ON n.day = a.day"),
+            // a measure the view keeps at a changed context, and a ratio's measures at one
+            ("SELECT region, day, MEASURE(day_total) AS t, round(MEASURE(per_customer) AT (ALL day), 6) AS p FROM sales GROUP BY 1, 2",
+             "SELECT a.region, a.day, b.t, round(c.p, 6) FROM (SELECT DISTINCT region, day FROM o) a JOIN (SELECT day, sum(amount) AS t FROM o GROUP BY day) b ON a.day = b.day \
+              JOIN (SELECT region, sum(amount) / count(DISTINCT customer_id) AS p FROM o GROUP BY region) c ON a.region IS NOT DISTINCT FROM c.region"),
+            // no GROUP BY: the items that read no measure group; HAVING and ORDER BY read AT too
+            ("SELECT region, MEASURE(revenue) AT (ALL) - MEASURE(revenue) AS rest FROM sales HAVING MEASURE(revenue) AT (ALL region) > 50 ORDER BY rest",
+             "SELECT region, (SELECT sum(amount) FROM o) - sum(amount) FROM o GROUP BY region"),
+            // one row in all
+            ("SELECT MEASURE(revenue) AT (ALL) AS t FROM sales WHERE region = 'east'", "SELECT sum(amount) FROM o"),
+        ] {
+            let sql = rewritten(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert_eq!(rows(&ctx, &sql).await, rows(&ctx, by_hand).await, "{query}\n  became {sql}");
+        }
+    }
+
+    /// A plain read of a view with a measure at a changed context: each measure at the dimensions' grain.
+    #[tokio::test]
+    async fn the_default_form_works_a_kept_context_out() {
+        let ctx = lake().await;
+        let form = measures::default_form(&sales()).expect("a form").to_string();
+        let by_hand = "SELECT a.day, a.region, a.r, a.c, a.p, b.t FROM (SELECT day, region, sum(amount) AS r, count(DISTINCT customer_id) AS c, \
+            sum(amount) / count(DISTINCT customer_id) AS p FROM o GROUP BY day, region) a JOIN (SELECT day, sum(amount) AS t FROM o GROUP BY day) b ON a.day = b.day";
+        assert_eq!(rows(&ctx, &form).await, rows(&ctx, by_hand).await, "{form}");
+    }
+
+    #[test]
+    fn at_reads_back_as_written() {
+        let kept = stored("CREATE VIEW v AS SELECT region, sum(x) AS MEASURE revenue, revenue AT (ALL region, day VISIBLE) AS MEASURE t FROM t");
+        assert!(kept.contains("pondra_at(revenue, pondra_all(region, day), pondra_visible())"), "{kept}");
+        assert_eq!(measures::written(&kept), "CREATE VIEW v AS SELECT region, sum(x) AS MEASURE revenue, revenue AT (ALL region, day VISIBLE) AS MEASURE t FROM t");
+        let q = stored("SELECT MEASURE(r) / MEASURE(r) AT (ALL) FROM v");
+        assert_eq!(shown(&q), "SELECT MEASURE(r) / MEASURE(r) AT (ALL) FROM v", "AT binds tighter than /: {q}");
+        let set = stored("SELECT MEASURE(r) AT (SET year = CURRENT year - 1, quarter = 'Q1') FROM v");
+        assert_eq!(shown(&set), "SELECT MEASURE(r) AT (SET year = CURRENT year - 1 SET quarter = 'Q1') FROM v");
+        assert_eq!(shown("SELECT 'pondra_at(x)' FROM t"), "SELECT 'pondra_at(x)' FROM t", "a string is left alone");
+    }
+
+    #[test]
+    fn at_is_refused_by_name_where_it_means_nothing() {
+        let code = |sql: &str| rewritten(sql).err().map(|e| crate::codes::of(&e).to_string());
+        assert_eq!(code("SELECT region, (MEASURE(revenue) + 1) AT (ALL) FROM sales GROUP BY region").as_deref(), Some("42601"), "AT after a sum");
+        assert_eq!(code("SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region").as_deref(), Some("42703"), "no dimension city");
+        assert_eq!(code("SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 1 GROUP BY region").as_deref(), Some("0A000"), "AT in WHERE");
+        assert_eq!(code("SELECT x AT (ALL) FROM t").as_deref(), Some("42601"), "no view with measures");
+        assert_eq!(code("SELECT CURRENT x + 1 FROM t").as_deref(), Some("42601"), "CURRENT outside AT");
+        let shaped = |sql: &str| Definition::parse(&stored(sql)).and_then(|d| measures::shape(&d.expect("measures"), &Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, &stored(sql)).ok().and_then(|s| match s.into_iter().next() {
+            Some(ast::Statement::Query(q)) => Some(*q),
+            _ => None,
+        }).expect("a query")));
+        assert!(shaped("SELECT region, sum(x) AS MEASURE r, r AT (ALL) AS MEASURE t FROM t").is_ok());
+        assert!(shaped("SELECT region, sum(x) AS MEASURE r, x AT (ALL) AS MEASURE t FROM t").is_err(), "AT after a column");
+        assert!(shaped("SELECT region AT (ALL) AS d, sum(x) AS MEASURE r FROM t").is_err(), "AT in a dimension");
+    }
+}

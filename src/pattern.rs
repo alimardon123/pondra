@@ -80,7 +80,7 @@ pub fn text(sql: &str) -> Cow<'_, str> {
     if !wanted(sql) {
         return Cow::Borrowed(sql);
     }
-    let code = code_mask(sql);
+    let code = crate::text::code_mask(sql);
     let mut edits = calls(sql, &code);
     edits.extend(patterns(sql, &code));
     if crate::once::emit_final(sql).is_none() {
@@ -114,7 +114,7 @@ pub fn refused(sql: &str) -> Result<()> {
     if !wanted(sql) {
         return Ok(());
     }
-    let code = code_mask(sql);
+    let code = crate::text::code_mask(sql);
     if SUBSET.find_iter(sql).any(|m| code[m.start()]) {
         return Err(coded("0A000", "MATCH_RECOGNIZE: SUBSET isn't supported yet: write a measure per symbol, as LAST(b.price) and LAST(c.price), or one symbol whose DEFINE ORs the two conditions"));
     }
@@ -163,7 +163,7 @@ pub fn shown(sql: &str) -> Cow<'_, str> {
     if !sql.contains("__mr_pattern_") && !sql.contains("pondra_") && !sql.contains("__mr_input") {
         return Cow::Borrowed(sql);
     }
-    let code = code_mask(sql);
+    let code = crate::text::code_mask(sql);
     let mut edits: Vec<(usize, usize, String)> = vec![];
     for c in NAMED.captures_iter(sql) {
         let whole = c.get(0).expect("a whole match");
@@ -182,7 +182,7 @@ pub fn shown(sql: &str) -> Cow<'_, str> {
             continue;
         }
         let open = whole.end() - 1;
-        let Some(close) = close_of(sql, &code, open) else { continue };
+        let Some(close) = crate::text::close_of(sql, &code, open) else { continue };
         edits.push((whole.start(), close + 1, format!("{} {}", c[1].to_uppercase(), &sql[open + 1..close])));
     }
     for h in HOIST.find_iter(sql) {
@@ -190,7 +190,7 @@ pub fn shown(sql: &str) -> Cow<'_, str> {
         if !code[open] {
             continue;
         }
-        let (Some(inner_close), Some(outer_close)) = (close_of(sql, &code, inner_open), close_of(sql, &code, open)) else { continue };
+        let (Some(inner_close), Some(outer_close)) = (crate::text::close_of(sql, &code, inner_open), crate::text::close_of(sql, &code, open)) else { continue };
         if inner_close >= outer_close {
             continue;
         }
@@ -229,7 +229,7 @@ fn calls(sql: &str, code: &[bool]) -> Vec<(usize, usize, String)> {
             if !code[whole.start()] {
                 return None;
             }
-            let close = close_of(sql, code, whole.end() - 1)?;
+            let close = crate::text::close_of(sql, code, whole.end() - 1)?;
             Some((whole.start(), close + 1, format!("pondra_{}({})", c[1].to_lowercase(), &sql[name.start()..=close])))
         })
         .collect()
@@ -254,7 +254,7 @@ fn patterns(sql: &str, code: &[bool]) -> Vec<(usize, usize, String)> {
             // the clause's own parenthesis closes it: a WITHIN runs no further
             clause_end = (whole.end()..sql.len())
                 .find(|&i| code[i] && sql.as_bytes()[i] == b'(')
-                .and_then(|open| close_of(sql, code, open))
+                .and_then(|open| crate::text::close_of(sql, code, open))
                 .unwrap_or(sql.len());
             continue;
         }
@@ -262,7 +262,7 @@ fn patterns(sql: &str, code: &[bool]) -> Vec<(usize, usize, String)> {
         if !std::mem::take(&mut in_clause) {
             continue;
         }
-        let Some(close) = close_of(sql, code, open.start()) else { continue };
+        let Some(close) = crate::text::close_of(sql, code, open.start()) else { continue };
         let text = &sql[open.start() + 1..close];
         if text.trim_start().starts_with("\"__mr_pattern_") {
             continue; // written already
@@ -298,7 +298,7 @@ fn hoists(sql: &str, code: &[bool]) -> Vec<(usize, usize, String)> {
             continue;
         }
         let Some(clause_open) = (whole.end()..sql.len()).find(|&i| code[i] && sql.as_bytes()[i] == b'(') else { continue };
-        let Some(clause_close) = close_of(sql, code, clause_open) else { continue };
+        let Some(clause_close) = crate::text::close_of(sql, code, clause_open) else { continue };
         let inner = text(&sql[open + 1..close]);
         let clause = text(&sql[between.end()..=clause_close]);
         out.push((open, clause_close + 1, format!("(WITH __mr_input AS ({inner}) SELECT * FROM __mr_input{}{clause})", between.as_str())));
@@ -414,41 +414,6 @@ fn pattern_text(p: &MatchRecognizePattern) -> (String, Option<String>) {
     (p.to_string(), None)
 }
 
-/// Which bytes of `sql` are code: not inside a string, a quoted name or a comment, as the tokenizer reads them
-/// (`text::tokens`: an `E'…'` string with an escaped quote, a `$$` body and a comment in a comment too; 11-06 audit M7),
-/// so a word there is not read. A text the tokenizer refuses holds no code: nothing in it is rewritten or refused here,
-/// and the parser says what is wrong with it.
-fn code_mask(sql: &str) -> Vec<bool> {
-    let Some(t) = crate::text::tokens(sql) else { return vec![false; sql.len()] };
-    let mut mask = vec![true; sql.len()];
-    for j in 0..t.toks.len() {
-        if let Some((_, r)) = crate::text::quiet_token(sql, &t, j) {
-            mask[r].fill(false);
-        }
-    }
-    mask
-}
-
-/// The `)` that closes the `(` at `open`, counting only the parentheses that are code.
-fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
-    let mut depth = 0;
-    for (i, c) in sql.bytes().enumerate().skip(open) {
-        if !code[i] {
-            continue;
-        }
-        match c {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
 
 /// Every `MATCH_RECOGNIZE` in `stmts`, as the derived table it stands for; whether any was. A stored view keeps its
 /// clause (it is read again, as its functions are), and so does a macro (expanded where it is called).
@@ -1965,10 +1930,10 @@ mod tests {
     fn a_word_is_code_where_the_tokenizer_reads_code() {
         // (11-06 audit M7: the mask ended a string at the next quote, so a word after `\'` in an E'…' string was code)
         let sql = "SELECT E'it\\'s subset' AS s, $$ subset $$ AS d /* a /* b */ subset */ FROM subset";
-        let code = code_mask(sql);
+        let code = crate::text::code_mask(sql);
         let at: Vec<bool> = sql.match_indices("subset").map(|(i, _)| code[i]).collect();
         assert_eq!(at, [false, false, false, true], "{sql}");
-        assert!(code_mask("SELECT 'never closed subset").iter().all(|c| !c), "a text the tokenizer refuses holds no code");
+        assert!(crate::text::code_mask("SELECT 'never closed subset").iter().all(|c| !c), "a text the tokenizer refuses holds no code");
     }
 
     /// The engine's own functions, as a session has them (open mode asks them what a later run answers differently).
