@@ -350,7 +350,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
         rows = rows.filter(g.clone().gt_eq(lit(lo)))?;
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
-    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done) }, rows).await
+    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await
 }
 
 /// A flush's rows of `v`'s source that came for groups already kept (their bucket is before the

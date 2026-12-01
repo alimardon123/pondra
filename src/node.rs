@@ -937,6 +937,19 @@ mod tests {
         (app, marks)
     }
 
+    /// A guest's lake keeps no answer for its later pages (`pages::keep`): the guest ends with its statement, so an
+    /// `agent` answer `pondra sql` prints names no `pages` id nobody could read (12-01 audit L12).
+    #[tokio::test]
+    async fn a_guest_keeps_no_pages() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let url = format!("memory://guest-pages-{}", uuid::Uuid::new_v4().simple());
+        let rows = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", std::sync::Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef)]).unwrap();
+        let guest = crate::store::Lake::open(&url, true, false, super::native(true)).await.unwrap();
+        assert!(crate::pages::keep(&guest, &[rows.clone()]).is_none(), "a guest ends with its statement");
+        let lives = crate::store::Lake::open(&format!("{url}-node"), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        assert!(crate::pages::keep(&lives, &[rows]).is_some(), "a node that goes on keeps it");
+    }
+
     /// A stream that goes on ends with the commit that takes its caller's sign-in, with no time passing (`rights::follow_until`,
     /// step 6 piece 4: on paused time, a wait for a poll would pass a second); a commit that moves no rights leaves it be;
     /// its credential's end ends it then; the nodes' own never end. (Its caller signed in with nothing it can sign in with
