@@ -9,6 +9,19 @@
 //! (DuckDB 2.0: 31 ms), and no other TPC-H plan changes; TPC-DS q59 128 ms became 90 ms
 //! (`logs/round36/keys-below-2026-11-02.txt`).
 //!
+//! A filter on a join's probe side works out its conditions on every row, and then the join drops most of them. TPC-H
+//! q19's lineitem filter (a string compared, three ranges ORed, two strings ORed: nine conditions) ran on all 6 million
+//! rows, 171 ms of CPU for a query of 56 ms on 4 cores, to pass 128,000 rows of which the join kept 121. A `KeysExec`
+//! under such a filter checks the join's keys first: 45 ms for the 6 million rows (a range and a hash lookup, 7.5 ns a
+//! row), and the filter then works on the 14,300 it keeps. q19 took 31 ms (DuckDB 2.0, its own tables: 37 ms on this machine).
+//! A condition costs 2 to 4.5 ns a row there, a key's check 7.5: under a filter of `COSTLY` (five) conditions or more,
+//! checking keys first costs less while they keep under about half the rows, and past `KEPT` a `KeysExec` stops. The
+//! conditions are counted as the filter will run them, its ORs of one column's ranges as one range (`or_ranges`): TPC-DS
+//! q13's store_sales filter is twelve as written and four as it runs, and four joins' keys checked under it first made
+//! q13 1.29x slower. In a node at SF1, B/A: TPC-H q19 0.39, TPC-DS q13 0.84 (its customer_demographics filter), q48 0.79,
+//! q85 0.85; no other plan of TPC-H's 22 or TPC-DS's 99 changes, and every answer is the same
+//! (`logs/round36/keys-under-filters-2026-12-01.txt`).
+//!
 //! The filter is DataFusion's, so it keeps what the join would: no row whose keys could match is dropped. Until the
 //! join's build side is in, the filter is `true` and rows pass as they are: an aggregate that `optimize::EarlyProbes`
 //! starts early meets the filter only once the build is done. A filter that keeps most rows costs its checks and saves
@@ -16,7 +29,8 @@
 //! once it has checked `TRIAL` rows, stops checking if it kept more than `KEPT` of them; the others go on.
 //!
 //! `KeysBelow` puts one under each grouping aggregate reached from a hash join's probe side through operators that pass
-//! rows as they are (projections, exchanges, filters), and runs just before DataFusion's `FilterPushdown(Post)`.
+//! rows as they are (projections, exchanges, filters), or where there is none, under the first such filter of `COSTLY`
+//! conditions or more, and runs just before DataFusion's `FilterPushdown(Post)`.
 //! `KeysUnused`, just after it, takes away each `KeysExec` that no filter came down to, so other plans are as before.
 //! Neither runs on a spread query's slices (as `EarlyProbes`): `KeysExec` is no operator their analysis knows.
 //!
@@ -35,7 +49,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::{DataFusionError, NullEquality, Result, ScalarValue, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::{cast, Literal};
+use datafusion::physical_expr::expressions::{cast, BinaryExpr, Literal, NotExpr};
 use datafusion::physical_expr::DynamicFilterTracking;
 use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -50,7 +64,7 @@ use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSe
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::logical_expr::ColumnarValue;
+use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_plan::{ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, StatisticsArgs};
 use futures::StreamExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,6 +75,9 @@ const TRIAL: u64 = 1 << 15;
 
 /// The share of the rows checked that, kept, makes a filter not worth its checks.
 const KEPT: f64 = 0.5;
+
+/// The conditions a filter checks a row by from which a `KeysExec` under it costs less than it saves (the module's doc).
+const COSTLY: usize = 5;
 
 /// Filters its input's rows by the dynamic filters that come down to it (the module's doc).
 #[derive(Debug)]
@@ -225,7 +242,11 @@ impl PhysicalOptimizerRule for KeysBelow {
         plan.transform_up(|p| {
             let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
             let (build, probe) = (j.left().clone(), j.right().clone()); // (DataFusion's probe side is the right)
-            match under_aggregate(&probe)? {
+            let probe = match under_aggregate(&probe)? {
+                Some(probe) => Some(probe),
+                None => under_filter(&probe)?,
+            };
+            match probe {
                 Some(probe) => Ok(Transformed::yes(replace_children_if_necessary(p, vec![build, probe])?)),
                 None => Ok(Transformed::no(p)),
             }
@@ -266,6 +287,40 @@ fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Execu
         Some(child) => Some(replace_children_if_necessary(plan.clone(), vec![child])?),
         None => None,
     })
+}
+
+/// `plan` with a `KeysExec` under the first filter of `COSTLY` conditions or more, counted as it will run (its ORs of one
+/// column's ranges as one range), reached through operators that pass rows as they are; None when there is none.
+fn under_filter(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(f) = plan.downcast_ref::<FilterExec>() {
+        let runs = crate::or_ranges::merged(f.predicate().clone(), &f.input().schema())?.data; // (as it will run: `or_ranges::RangesOnce` comes after)
+        if conditions(&runs) >= COSTLY && !f.input().is::<KeysExec>() {
+            let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(f.input().clone(), vec![]));
+            return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys])?));
+        }
+    }
+    let passes = plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>();
+    if !passes {
+        return Ok(None);
+    }
+    let [child] = plan.children()[..] else { return Ok(None) };
+    Ok(match under_filter(child)? {
+        Some(child) => Some(replace_children_if_necessary(plan.clone(), vec![child])?),
+        None => None,
+    })
+}
+
+/// The conditions `e` checks a row by: its comparisons, IN lists and other tests, under its ANDs, ORs and NOTs.
+fn conditions(e: &Arc<dyn PhysicalExpr>) -> usize {
+    if let Some(b) = e.downcast_ref::<BinaryExpr>() {
+        if matches!(b.op(), Operator::And | Operator::Or) {
+            return conditions(b.left()) + conditions(b.right());
+        }
+    }
+    match e.downcast_ref::<NotExpr>() {
+        Some(n) => conditions(n.arg()),
+        None => 1,
+    }
 }
 
 /// A final aggregate `plan` with a `KeysExec` under its partial step, which `input` reaches through exchanges.
@@ -398,6 +453,30 @@ mod tests {
         let ((text, rows), (_, plain_rows)) = (plan_and_rows(&ctx, on_value).await, plan_and_rows(&plain, on_value).await);
         assert!(!text.contains("KeysExec"), "no filter comes down through an aggregated value: {text}");
         assert_eq!(rows, plain_rows);
+    }
+
+    /// A join's keys filter the rows under a probe-side filter of `COSTLY` conditions or more, before it works them out,
+    /// with the same answer as without; a filter of fewer conditions as it runs is left as it was.
+    #[tokio::test]
+    async fn a_costly_filter_works_on_the_rows_the_keys_keep() {
+        let (ctx, plain) = (session(&[]), session(&["keys_below", "keys_unused"]));
+        tables(&ctx);
+        tables(&plain);
+        let costly = "SELECT count(*) AS n, sum(many.v) AS s FROM few JOIN many ON few.k = many.k \
+                      WHERE many.v > 5 AND many.v < 190000 AND (many.v % 2 = 0 OR many.v % 3 = 0 OR many.v % 5 = 0)";
+        let (text, rows) = plan_and_rows(&ctx, costly).await;
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines.iter().position(|l| l.contains("KeysExec: DynamicFilter")).unwrap_or_else(|| panic!("{text}"));
+        assert!(lines[at - 1].contains("FilterExec"), "under the filter: {text}");
+        assert_eq!(rows, plan_and_rows(&plain, costly).await.1);
+        let cheap = "SELECT count(*) AS n FROM few JOIN many ON few.k = many.k WHERE many.v > 5 AND many.v < 190000";
+        let ranges = "SELECT count(*) AS n FROM few JOIN many ON few.k = many.k \
+                      WHERE many.v >= 1 AND many.v <= 10 OR many.v >= 5 AND many.v <= 20 OR many.v >= 15 AND many.v <= 30";
+        for sql in [cheap, ranges] {
+            let (text, rows) = plan_and_rows(&ctx, sql).await;
+            assert!(!text.contains("KeysExec"), "fewer than COSTLY as it runs (six ranged conditions run as two): {text}");
+            assert_eq!(rows, plan_and_rows(&plain, sql).await.1);
+        }
     }
 
     /// A key that is a bare NULL on both sides of a join where NULL matches NULL (INTERSECT, EXCEPT) is given a type

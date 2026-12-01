@@ -119,6 +119,23 @@ pub(crate) fn made_by_job(spec: String, job: &str) -> Result<String> {
 /// Leader: create a table (sent again for an existing one, `publish` changes). The caller holds
 /// the lock that serialises table rewrites.
 pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> {
+    match table_def(lake, name, spec, false).await? {
+        Def::Made(out) => Ok(out),
+        Def::Later(..) => unreachable!("deferred only when asked"),
+    }
+}
+
+/// A table's definition as `table_def` leaves it: written (`Made`, its answer), or, asked to `defer`, a new plain table's
+/// entry not written yet (`Later`: its name as the lake has it, the entry, and the answer it gives once written), which a
+/// CREATE TABLE … AS writes in the commit that records its files (`in_one_commit`).
+pub(crate) enum Def {
+    Made(Value),
+    Later(String, Box<TableMeta>, Value),
+}
+
+/// `create_table`; with `defer`, a new table with no sequence, key, constraint, partitions or publishing to make, nothing
+/// that reads it by position, isn't written but given back (`Def::Later`), its checks done as for one written.
+pub(crate) async fn table_def(lake: &Lake, name: &str, spec: &str, defer: bool) -> Result<Def> {
     let name = &new_table(lake, name).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
@@ -181,6 +198,7 @@ pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> 
     }
     .await
     .map_err(definition)?;
+    let plain = identity.is_empty() && key.is_empty() && constraints.is_empty() && partition.as_ref().is_none_or(|p| p.is_empty()); // (`defer`'s)
     // (a key's columns are NOT NULL too: a row with no key has nothing to be found by)
     let not_null: Vec<String> = columns.iter().map(|(c, _)| c).filter(|c| crate::rules::create::required(c.as_str(), &not_null, &key, &identity)).cloned().collect();
     let mut defaulted = publish.is_none(); // (a new table published as the node's --publish says)
@@ -188,7 +206,9 @@ pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> 
     if file_format.as_ref().is_some_and(|f| !f.is_empty()) {
         crate::format::require(lake, crate::format::FORMATS, "a table's files in another format than Parquet").await?;
     }
-    let mut meta = match lake.cat.get::<TableMeta>(&table_key(name)).await? {
+    let there = lake.cat.get::<TableMeta>(&table_key(name)).await?;
+    let fresh = there.is_none();
+    let mut meta = match there {
         // (A new table reads the log from now on: a table of this name dropped earlier left rows
         // in segments that aren't expired yet.)
         None => {
@@ -250,7 +270,7 @@ pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> 
             let off = |k: &str| off.iter().any(|o| o == k);
             let (ttl_off, order_off, retention_off, format_off) = (off("ttl") && m.ttl.is_some(), off("order_by") && m.order.is_some(), off("retention") && m.retention_secs.is_some(), off("file_format") && !m.file_format.is_empty());
             if new <= old && !republish && !recluster && !rettl && !reorder && !reprop && !reretain && !respec && !reformat && !(ttl_off || order_off || retention_off || format_off) && shown.is_none() {
-                return Ok(j!({"table": name, "publish": m.publish}));
+                return Ok(Def::Made(j!({"table": name, "publish": m.publish})));
             }
             if (reorder || order_off) && holds_rows(lake, name).await? {
                 // (a keyed table's SEQUENCE BY says which of a key's rows is current: changed, rows written before would change)
@@ -332,20 +352,23 @@ pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> 
         }
     }
     meta.publish = meta.publish.iter().filter(|f| crate::delta::refused(&meta, f).is_none()).cloned().collect();
+    let mut out = j!({"table": name, "publish": meta.publish});
+    if let Some(n) = notice {
+        out["notice"] = n.into();
+    }
     let (mut puts, readers) = kept;
+    if defer && fresh && plain && meta.publish.is_empty() && puts.is_empty() && readers.is_empty() {
+        return Ok(Def::Later(name.clone(), Box::new(meta), out)); // (written with its files: `in_one_commit`)
+    }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
     if !meta.publish.is_empty() || !readers.is_empty() {
         crate::delta::publish_all(lake).await?; // (an empty table is there for other engines at once: they may append to it, ADR-028)
     }
-    let mut out = j!({"table": name, "publish": meta.publish});
-    if let Some(n) = notice {
-        out["notice"] = n.into();
-    }
     if !readers.is_empty() {
         out["readers"] = j!(readers);
     }
-    Ok(out)
+    Ok(Def::Made(out))
 }
 
 // ---------------------------------------------------------------- statements
@@ -911,8 +934,13 @@ pub async fn query_types(lake: &Lake, sql: &str, names: &[String], scope: &crate
 /// With `AS SELECT`, the columns are the query's (run over `from`'s tables; `files`: local files
 /// too, for `pondra sql` on its own machine), or those it names (`CREATE TABLE t (a INT, b
 /// VARCHAR) AS VALUES …`: the query's columns by position).
-pub async fn create_spec(c: &ast::CreateTable, from: &Lake, files: bool, scope: &crate::rights::Scope) -> Result<String> {
+pub async fn create_spec(c: &ast::CreateTable, from: &Lake, files: bool, scope: &crate::rights::Scope) -> Result<String> { Ok(spec_planned(c, from, files, scope).await?.0) }
+
+/// `create_spec`, and the session its query was planned in (None: no query), which a CREATE TABLE … AS on a leader alone
+/// writes its rows in (`in_one_commit`): its tables as read once, not again.
+async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &crate::rights::Scope) -> Result<(String, Option<SessionContext>)> {
     let (as_text, mut enums, mut sql_types) = crate::types::columns(from, &c.columns).await?; // (an enum or a uuid column holds text: `types.rs`)
+    let mut planned = None;
     let declared = || declared_of(&as_text);
     let fields = match (&c.like, &c.query) {
         // `CREATE TABLE t LIKE s` takes s's columns and their types, as Postgres's does by default
@@ -928,6 +956,7 @@ pub async fn create_spec(c: &ast::CreateTable, from: &Lake, files: bool, scope: 
             let ctx = session_for(from, &sql, "", None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             let df = crate::engine::sql(&ctx, &sql).await?;
+            planned = Some(ctx.clone());
             // (the types the query gives: the analyzer's rules make 1e15 a whole decimal and a float meeting a decimal a float, and the table must hold what the query gives)
             let fields = crate::query::run_schema(&ctx, df.logical_plan())?.fields().iter().cloned().collect::<Vec<_>>();
             match c.columns.is_empty() {
@@ -962,7 +991,7 @@ pub async fn create_spec(c: &ast::CreateTable, from: &Lake, files: bool, scope: 
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
     }
     let spec = j!({"columns": columns, "key": d.key, "merge": d.merge, "publish": d.list("publish"), "cluster_by": d.list("cluster_by"), "ttl": d.options.get("ttl"), "partition_by": d.options.get("partition_by"), "order_by": d.options.get("order_by"), "not_null": d.not_null, "defaults": d.defaults, "checks": d.checks, "retention": d.options.get("retention"), "file_format": d.options.get("file_format"), "identity": d.identity, "constraints": d.constraints, "enums": enums, "sql_types": sql_types});
-    Ok(spec.to_string())
+    Ok((spec.to_string(), planned))
 }
 
 /// Create a table (or change it: a spec sent again) from any node: the leader does it.
@@ -1452,14 +1481,25 @@ impl Files {
 /// `stamp`: the commit number and time the rows' system columns get (`sys.rs`); None: the leader
 /// stamps them when it records the files (`record`).
 pub async fn write_files(lake: &Lake, ctx: &SessionContext, table: &str, query: &str, job: &str, stamp: Option<crate::log::Reserved>) -> Result<Option<Files>> {
+    write_files_as(lake, ctx, table, None, query, job, stamp).await
+}
+
+/// `write_files`, into the table as `meta` has it (`in_one_commit`: a CREATE TABLE … AS's, not written yet), or None: as the lake has it.
+pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, query: &str, job: &str, stamp: Option<crate::log::Reserved>) -> Result<Option<Files>> {
     if recorded(lake, job).await? {
         return Ok(None);
     }
     // (out of memory, once more frugally: the first try's files are never recorded, and the orphan sweep takes them)
-    let (columns, files) = crate::query::frugally(&lake.node, ctx, |ctx| async move {
-        in_order(&ctx);
-        let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
-        write_rows(lake, &ctx, table, df, stamp).await
+    let (columns, files) = crate::query::frugally(&lake.node, ctx, |ctx| {
+        let meta = meta.clone();
+        async move {
+            in_order(&ctx);
+            let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
+            match meta {
+                Some(meta) => write_rows_as(lake, &ctx, table, Some(meta), df, stamp).await,
+                None => write_rows(lake, &ctx, table, df, stamp).await,
+            }
+        }
     }).await?;
     Ok(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }))
 }
@@ -1481,9 +1521,14 @@ pub fn in_order(ctx: &SessionContext) { ctx.state_ref().write().config_mut().opt
 /// for a new table, the query's, with plain Utf8 strings): the columns, and the files. A value the query gives is cast
 /// to its column's type as INSERT casts it, so a bulk INSERT, COPY INTO and a share refuse what INSERT refuses (`cast_given`).
 pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
+    let meta = lake.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
+    write_rows_as(lake, ctx, table, meta, df, stamp).await
+}
+
+/// `write_rows` into the table as `meta` has it: the lake's entry, or a CREATE TABLE … AS's not written yet (`in_one_commit`).
+pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
-    let meta = lake.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
     let rules = meta.as_ref().map(|m| m.rules()).transpose()?.filter(|t| t.ruled()); // (None: a new table, or one with no rule)
     // (a table's live columns, in order, written under their stored names: ADR-022)
     let target: Vec<(String, DataType)> = match &meta {
@@ -1528,7 +1573,7 @@ pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: data
         None => Ok(rows),
     });
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
-    let mut files = crate::tier::write_streams(lake, table, streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?;
+    let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry read above)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
     Ok((columns, files))
 }
@@ -1570,11 +1615,29 @@ fn checked_stream(rows: datafusion::execution::SendableRecordBatchStream, t: Opt
 /// with them, under a commit number reserved when the INSERT began, are refused once something
 /// follows the table: the INSERT goes again without them, so that its rows' `_version` is the
 /// commit that records them, which what follows a table goes by.
-pub async fn record(lake: &Lake, f: Files, seq: &Sequencer) -> Result<Value> {
+pub async fn record(lake: &Lake, f: Files, seq: &Sequencer) -> Result<Value> { record_as(lake, f, seq, None).await }
+
+/// `record`, with the table to make if it isn't there: `made`, a CREATE TABLE … AS's entry written with its files (`in_one_commit`),
+/// once what `create_table` checked of a new table still holds; None, a plain one (`POST /insert/{t}`'s).
+async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<TableMeta>>) -> Result<Value> {
     if lake.cat.get::<u64>(&producer_key(&format!("job:{}", f.job))).await?.is_some() {
         return Ok(j!({"duplicate": true})); // the same job finished concurrently
     }
-    let new = { let mut entry = TableMeta::with_columns(f.columns.clone()); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry }; // (a table `POST /insert/{t}` makes starts at the log's end, as CREATE TABLE's does; SQL's INSERT needs one already: `is_there`)
+    let new = match made {
+        Some(made) => {
+            // (its rows were written while the lock wasn't held: nothing took the name, its schema or its folder meanwhile)
+            if new_table(lake, &f.table).await? != f.table || lake.cat.get::<TableMeta>(&table_key(&f.table)).await?.is_some() {
+                return Err(already(&f.table));
+            }
+            ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), "{} is a view", f.table);
+            crate::ddl::unclaimed(lake, &f.table).await?;
+            if crate::ddl::free_folder(lake, &f.table).await? != made.folder {
+                return Err(crate::codes::coded("40001", format!("could not serialize the CREATE TABLE {} … AS: its folder was taken while its rows were written. Run it again", f.table)));
+            }
+            *made
+        }
+        None => { let mut entry = TableMeta::with_columns(f.columns.clone()); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry }, // (a table `POST /insert/{t}` makes starts at the log's end, as CREATE TABLE's does; SQL's INSERT needs one already: `is_there`)
+    };
     let meta = lake.cat.get::<TableMeta>(&table_key(&f.table)).await?.unwrap_or_else(|| new.clone());
     // Types as the lake stores them, so a writer may name them its own way (`Utf8View`, `VARIANT`).
     let types = |c: &[(String, String)]| c.iter().map(|(_, t)| crate::answer::dtype(t).map(|t| crate::answer::type_name(&t)).unwrap_or_else(|_| t.clone())).collect::<Vec<_>>();
@@ -1671,7 +1734,7 @@ async fn new_table(lake: &Lake, name: &str) -> Result<String> {
 /// The steps of a CREATE TABLE with a query, or OR REPLACE: `run` sends each statement where its door sends it (a node's
 /// writer, or `pondra sql`'s leader), so both doors take the same steps. `armed` hears the name of the table a stopped
 /// statement must drop (a node's memory watch: `Undo`).
-async fn create_as<F>(run: F, lake: &Lake, c: &ast::CreateTable, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope) -> Result<Value>
+async fn create_as<F>(run: F, lake: &Lake, c: &ast::CreateTable, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope, alone: Option<(&crate::app::App, &crate::auth::Principal)>) -> Result<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
@@ -1679,19 +1742,38 @@ where
     if c.or_replace {
         crate::replace::replacing(&run, lake, c, &name, job, files, armed, scope).await
     } else {
-        ctas(&run, lake, c, &name, job, files, armed, scope).await
+        ctas(&run, lake, c, &name, job, files, armed, scope, alone).await
     }
 }
 
 /// CREATE TABLE (with a query): the table, with the query's columns, then its rows. A step that fails or stops drops the table
 /// it made (`undo_made`): nothing lands, so the table goes too.
-async fn ctas<F>(run: &F, lake: &Lake, c: &ast::CreateTable, name: &str, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope) -> Result<Value>
+async fn ctas<F>(run: &F, lake: &Lake, c: &ast::CreateTable, name: &str, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope, alone: Option<(&crate::app::App, &crate::auth::Principal)>) -> Result<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
-    let spec = made_by_job(create_spec(c, lake, files, scope).await?, job)?; // (the table is this statement's: its `made_by`)
+    // (a leader alone writes a plain table with its files, `in_one_commit`: the commit number its rows are stamped with is
+    // reserved while the query's columns are worked out, a commit off the statement's path)
+    let alone = alone.zip(c.query.as_ref()).filter(|((app, _), q)| writes_alone(app, &q.to_string()) && plain(c)).map(|((app, by), q)| (app, by, q.to_string()));
+    let (spec, reserved) = futures::future::join(spec_planned(c, lake, files, scope), async {
+        match &alone {
+            Some((app, ..)) => Some(app.to().reserve().await),
+            None => None,
+        }
+    })
+    .await;
+    let (spec, planned) = spec?;
+    let spec = made_by_job(spec, job)?; // (the table is this statement's: its `made_by`)
     crate::query::mark("CREATE TABLE … AS: its columns");
-    let defined = run(Stmt::Define(name.to_string(), spec)).await;
+    let defined = match alone.zip(planned) {
+        Some(((app, by, q), ctx)) => match Box::pin(in_one_commit(app, name, &spec, &q, job, ctx, by, reserved.transpose()?)).await {
+            Ok(Filled::Done(out)) => return Ok(out),
+            Ok(Filled::Defined(out)) => Ok(out),
+            Ok(Filled::No) => run(Stmt::Define(name.to_string(), spec)).await,
+            Err(e) => return raced(c.if_not_exists, name, Err(e)), // (nothing was made: no table to drop)
+        },
+        _ => run(Stmt::Define(name.to_string(), spec)).await,
+    };
     if defined.is_err() {
         return raced(c.if_not_exists, name, defined); // (nothing was made here: no table to drop)
     }
@@ -1702,6 +1784,74 @@ where
         undo_made(run, name, job).await;
     }
     out
+}
+
+/// Does a CREATE TABLE … AS of `query` write its rows here, on the lake's leader alone (`in_one_commit`)? Not in a cluster,
+/// whose nodes may share the work (`everywhere`), nor for a VALUES the log takes (`through_log`).
+fn writes_alone(app: &crate::app::App, query: &str) -> bool {
+    let values = first_word(query).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("values"));
+    app.seq.is_some() && app.members.nodes().len() <= 1 && !values && !crate::returning::asked()
+}
+
+/// Does `c` declare a plain table, as `table_def` defers one: no key, identity, UNIQUE (whose rows the leader checks one by
+/// one), partitions or publishing (nor does the node publish its new tables)?
+fn plain(c: &ast::CreateTable) -> bool {
+    let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined)
+    d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
+}
+
+/// What a leader alone did of a CREATE TABLE … AS (`in_one_commit`).
+enum Filled {
+    Done(Value),
+    Defined(Value),
+    No,
+}
+
+/// A CREATE TABLE … AS on a leader alone: its table, defined as `create_table` defines it, is written in the commit that
+/// records its rows' files (`adopt::file` makes it). It took three commits on the statement's path: the table, the number its
+/// rows are stamped with (`stamped`, now reserved while `ctas` works out the columns), then the files (12-01 dbt bench).
+/// `Done`: its answer. `Defined`: not a plain table after all (one of its name there under this job), so it was written as
+/// `define` writes it, and its rows follow as an INSERT. `No`: not here (another lake's table, a file's, rows a filter checks
+/// one by one), and nothing was done. A failure before the commit leaves no table, and its files to the orphan sweep.
+#[allow(clippy::too_many_arguments)]
+async fn in_one_commit(app: &crate::app::App, name: &str, spec: &str, query: &str, job: &str, ctx: SessionContext, by: &crate::auth::Principal, stamped: Option<crate::log::Reserved>) -> Result<Filled> {
+    let lake = &app.lake;
+    let Some(seq) = &app.seq.as_ref().filter(|_| writes_alone(app, query)) else { return Ok(Filled::No) };
+    let (other, table) = crate::ddl::resolve(lake, name).await?;
+    if other.is_some() || crate::ext::outside_target(lake, &table).await?.is_some() || crate::ext_names::spec(&table).is_some() || by.scope.rows(&crate::rights::Privilege::Insert, &table).is_some() {
+        return Ok(Filled::No);
+    }
+    let heard = |out: &Value| {
+        if let Some(n) = out["notice"].as_str() {
+            crate::routines::heard(crate::answer::Notice::notice(n)); // (as `define` tells it)
+        }
+    };
+    let (table, meta, defined) = {
+        let _guard = app.lock.lock().await;
+        match table_def(lake, &table, spec, true).await? {
+            Def::Made(out) => {
+                heard(&out);
+                return Ok(Filled::Defined(out));
+            }
+            Def::Later(table, meta, out) => (table, Arc::new(*meta), out),
+        }
+    };
+    crate::query::mark("a table defined, to be written with its files");
+    // (its rows as the INSERT into it writes them, `run_listed`, stamped with the number reserved for them (nothing follows
+    // a table not made yet): a Parquet file's row groups kept, or written here)
+    let f = match crate::keep_load::kept(&crate::ext::Asking { lake, scope: &by.scope }, lake, &table, query, job, Some(&meta), stamped).await {
+        Some(f) => Some(f),
+        None => write_files_as(lake, &ctx, &table, Some(meta.clone()), query, job, stamped).await?, // (in the session its columns were planned in)
+    };
+    let Some(f) = f else { return Ok(Filled::Done(j!({"duplicate": true}))) };
+    crate::query::mark("INSERT: files written");
+    let out = {
+        let _guard = app.lock.lock().await;
+        record_as(lake, f, seq, Some(Box::new((*meta).clone()))).await?
+    };
+    crate::query::mark("INSERT: files recorded, with the table");
+    heard(&defined);
+    Ok(Filled::Done(out))
 }
 
 /// What a statement that isn't an INSERT asks of another engine's table (`table_formats::Ability`).
@@ -1735,7 +1885,7 @@ async fn create_on_node(app: &crate::app::App, c: &ast::CreateTable, job: &str, 
         Box::pin(async move { on_node_as(&app, s, Some(job), files, &by).await })
     };
     let mut undo = Undo(None);
-    let out = create_as(run, &app.lake, c, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope).await;
+    let out = create_as(run, &app.lake, c, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
     undo.0 = None; // (answered, or refused: whatever it made is dropped by now, or is the statement's answer)
     out
 }
@@ -2507,7 +2657,7 @@ async fn by_inbox(app: &crate::app::App, stmt: Stmt, job: &str, files: bool, sco
                 let (owned, job, scope) = (owned.clone(), job_run.clone(), scope_run.clone());
                 Box::pin(async move { through_bucket_one(&owned, s, &job, files, &scope).await })
             };
-            create_as(run, lake, &c, job, files, &mut |_: &str| {}, scope).await
+            create_as(run, lake, &c, job, files, &mut |_: &str| {}, scope, None).await
         }
         Stmt::Create(c) => {
             let (if_not_exists, name) = (c.if_not_exists, object(&c.name));

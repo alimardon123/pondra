@@ -210,14 +210,15 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
   (replicated acks), `n` next segment, `c` commit number. One process (the leader) writes it;
   everyone reads it.
 - **Writes:** a client POSTs a batch to *any* node. That node encodes it (Arrow IPC + ZSTD), runs
-  the inline views on it, writes it to the bucket if it's over 64 KB (1 MB with replicated
-  acks), and asks the leader to sequence it. The leader dedupes `(producer, seq)`, numbers the
+  the inline views on it, writes it to the bucket if it's over 64 KB (1 MB while acks are
+  replicated), and asks the leader to sequence it. The leader dedupes `(producer, seq)`, numbers the
   segments and commits — one catalog write for every node's flush in that round. It never
   touches the data itself.
-- **Committed** means acknowledged and visible. By default (`--ack durable`) a write commits
-  once it's in the bucket. With `--ack replicated` it commits once `--replicas` nodes hold it:
-  the leader in memory, followers in local replica files (`replica.rs`). The bucket gets it a
-  moment later either way.
+- **Committed** means acknowledged and visible. By default (`--ack auto`) a write commits as
+  replicated once the lake has 3+ nodes, and as durable until then. `--ack durable` commits a
+  write once it's in the bucket. With `--ack replicated` (or `auto` in 3+ nodes) it commits once
+  `--replicas` nodes hold it: the leader in memory, followers in local replica files
+  (`replica.rs`). The bucket gets it a moment later either way.
 - **Exactly-once:** producers send `(producer, seq)` in order, one request in flight, retrying on
   any node. Retries of committed batches come back `"duplicate": true`. Streaming tasks use the
   same mechanism with a compare-and-swap (`prev`), so output and progress commit together.
@@ -447,8 +448,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    in-flight commits.
 3. **Only committed data is visible.** The leader reads its in-memory catalog, which only ever
    holds committed writes (applied in `Lake::commits`), never ones in flight. Followers apply a
-   change only at the `Committed` frame that covers it. Committed = durable by default; with
-   `--ack replicated`, held by `replicas − 1` member followers or durable (invariant 15).
+   change only at the `Committed` frame that covers it. Committed = durable, or with replicated
+   acks (`--ack replicated`, or `auto` in a lake of 3+ nodes) held by `replicas − 1` member
+   followers or durable (invariant 15).
 4. **A job names its inputs.** Tiering jobs carry the file list and segment range from the leader
    and refuse to run until the node can see the last segment; otherwise a lagging node would write
    an incomplete file that the leader then commits.
@@ -496,12 +498,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    nodes with the in-memory catalog (last streamed commit). Identical queries in flight share one
    computation that covers only requests which arrived before it started. `stale_ms` is the one,
    opt-in, exception.
-15. **Replicated commits** (`--ack replicated`, `replica.rs`). Break one of these and acked writes
+15. **Replicated commits** (`--ack replicated`, and `--ack auto` once two followers count (`Catalog::need`), `replica.rs`). Break one of these and acked writes
    vanish in a failover:
    - A follower acks only a run of *consecutive* changes it holds, and never for a term older
      than the newest it has heard of (a new leader's `/cluster/replica` fetch raises that mark).
    - Only members listed in the catalog (`m`), durably, count. A follower is listed before it
-     counts; it stops counting, and everything is made durable, before it leaves the list.
+     counts; it stops counting, and everything is made durable, before it leaves the list. Under
+     `--ack auto` none is listed until two are live (`Catalog::counted`), so the next leader of a
+     2-node lake waits for nobody.
    - A new leader recovers before it takes writes (`replica::recover`, before `Sequencer::start`
      and before its HTTP server): it asks every member (20 s), re-commits the longest chain
      (terms never going down), and waits until it's durable.
