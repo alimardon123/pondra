@@ -35,8 +35,10 @@ data=$BUCKET/tpch-sf$sf
 # statement failed "still catching up" (57P03; the benchmark thread, 11-30).
 auth_py= auth_curl= auth_env=
 if [ -n "${PONDRA_ADMIN_TOKEN:-}" ]; then
-  auth_py="'Authorization': 'Bearer $PONDRA_ADMIN_TOKEN'"; auth_curl="-H 'Authorization: Bearer $PONDRA_ADMIN_TOKEN'"
-  auth_env="export PONDRA_ADMIN_TOKEN='$PONDRA_ADMIN_TOKEN'"
+  # (the token goes to the machines in env.sh, which cluster.sh copied to /tmp: each script sources it there, so the
+  # token is on no ssh command line, where ps would show it. The $ is escaped: the machine expands it, not us)
+  auth_py="'Authorization': 'Bearer ' + __import__('os').environ['PONDRA_ADMIN_TOKEN']"; auth_curl="-H \"Authorization: Bearer \$PONDRA_ADMIN_TOKEN\""
+  auth_env=". /tmp/$(basename "$env")"
 fi
 
 # What machine $1 (counting from 1) runs. Each is sent as one command: ssh -n, nothing on stdin.
@@ -84,6 +86,7 @@ EOF
 
 wait_script() {  # on machine 1: until all N nodes are in the cluster
   cat <<EOF
+$auth_env
 for _ in \$(seq 1 120); do
   if python3 -c "import json, urllib.request as u; s = json.load(u.urlopen(u.Request('http://$ip:8080/stats', headers={$auth_py}), timeout=3)); raise SystemExit(len(s.get('nodes', [])) < $n)" 2>/dev/null; then exit 0; fi
   sleep 5
@@ -94,6 +97,7 @@ EOF
 
 count_script() {
   cat <<EOF
+$auth_env
 for t in region nation supplier customer part partsupp orders lineitem; do
   echo "\$t \$(curl -s $auth_curl -X POST --data "SELECT count(*) AS n FROM \$t" http://$ip:8080/sql | sed 's/[^0-9]*\([0-9]*\).*/\1/')"
 done
