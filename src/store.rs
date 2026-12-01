@@ -2546,8 +2546,8 @@ impl Lake {
     }
 
     /// Leader: commits, in write order. A write is committed — acknowledged, visible here, and
-    /// streamed as committed — once it is in the bucket, or (`--ack replicated`) once
-    /// `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket a
+    /// streamed as committed — once it is in the bucket, or (`--ack replicated`, and `auto` in a lake of 3 or more
+    /// nodes: `Catalog::need`) once `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket a
     /// moment later either way. A write that fails to reach the bucket (a newer leader fenced
     /// us out) has an unknown outcome: restart and rejoin; the restart reloads the state.
     /// Both loops hold the lake weakly: the writes' sender is the lake's own (`Catalog::writes`), so
@@ -2571,7 +2571,8 @@ impl Lake {
             let Some(lake) = me.upgrade() else { return };
             let cat = &lake.cat;
             let t = cat.stage("queued", sent);
-            let need = cat.replicas.saturating_sub(1);
+            let need = cat.need();
+            lake.log.acked_on(need + 1); // (what flushes here pack for, and `SHOW ack` says: `log::Kept::copies`)
             if need > 0 {
                 cat.send(Frame::Change(d.clone())); // followers keep it and say so
             }
@@ -3254,6 +3255,7 @@ pub struct Catalog {
     committed: AtomicU64,           // leader: the last committed write (what reads see)
     durable: watch::Sender<u64>,    // leader: the last write that is in the bucket
     pub replicas: usize,            // leader: copies that commit a write (1: the bucket's alone)
+    auto: bool,                     // leader: `--ack auto`: the copies count only once two followers do (`need`)
     acks: Mutex<(BTreeMap<String, (u64, u64)>, Vec<String>)>, // leader: follower -> the run of changes it holds; the members whose copies count
     acked: watch::Sender<()>,       // leader: an ack arrived
     pending: Mutex<BTreeMap<u64, Arc<Delta>>>, // follower: changes streamed but not yet committed
@@ -3500,7 +3502,11 @@ impl Catalog {
         if traced_commits() {
             Stages::sample_lag(Arc::downgrade(&cat.stages), node); // (a leader's commits are what it times)
         }
-        cat.replicas = crate::env::value("PONDRA_REPLICAS");
+        (cat.replicas, cat.auto) = match crate::replica::Ack::given() {
+            crate::replica::Ack::Durable => (1, false),
+            crate::replica::Ack::Replicated { copies } => (copies, false),
+            crate::replica::Ack::Auto { copies } => (copies, true),
+        };
         cat.last_n.store(cat.get::<u64>("n").await?.unwrap_or(1), Relaxed);
         let c = cat.get::<u64>("c").await?.unwrap_or(0);
         *cat.order.get_mut() = c + 1;
@@ -3558,7 +3564,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -3619,6 +3625,28 @@ impl Catalog {
     /// Leader: the followers whose copies count towards committing (listed in the catalog as
     /// "m", so a new leader knows whom to ask for them; see `replica::recover`).
     pub fn set_members(&self, members: Vec<String>) { self.acks.lock().unwrap().1 = members; }
+
+    /// Leader: of its live followers, those whose copies count, as "m" lists them (`replica::members`): every one; under
+    /// `--ack auto` none until there are two (`need`). A lake of 2 nodes then lists none, and a leader that follows it
+    /// waits for no follower's copies (`replica::recover`): a leader that ran beside one follower, then went, was waited
+    /// for 20 s by the next (12-01, CI's upgrade check).
+    pub fn counted(&self, live: Vec<String>) -> Vec<String> {
+        match self.auto && live.len() < 2 {
+            true => vec![],
+            false => live,
+        }
+    }
+
+    /// Leader: the followers' copies a commit waits for before it's acknowledged (0: the bucket's alone). `--ack auto`
+    /// waits for none until two followers count: a lake of 3 or more nodes. (Waiting for the bucket is always safe, so a
+    /// follower leaving mid-commit only makes that commit wait for it.)
+    fn need(&self) -> usize {
+        let need = self.replicas.saturating_sub(1);
+        match self.auto && self.acks.lock().unwrap().1.len() < 2 {
+            true => 0,
+            false => need,
+        }
+    }
 
     /// Leader: how many members hold change `id`.
     fn holders(&self, id: u64) -> usize {
@@ -4997,6 +5025,26 @@ pub(crate) mod tests {
         assert!(!lake.cat.moved_since("g/", "g0", since, now, |k: &str| k != "g/2"), "one the reader may not see doesn't");
         assert!(lake.cat.moved_since("x/", "x0", now, now + 2, all), "commits `recent` doesn't hold can't be told apart");
         crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// `--ack auto` counts followers' copies once two of them do (a lake of 3 or more nodes); `replicated` from the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_acks_wait_for_copies_from_three_nodes() -> Result<()> {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let mut cat = { let node = NodeState::unhosted(); Catalog::writer(kv::writer(store, "memory://t", None, true, node.clone()).await?, Instant::now(), &node).await? };
+        let members = |n: usize| (0..n).map(|i| format!("10.0.0.{i}:8080")).collect::<Vec<_>>();
+        (cat.replicas, cat.auto) = (2, true);
+        let auto: Vec<usize> = (0..4).map(|n| { cat.set_members(members(n)); cat.need() }).collect();
+        assert_eq!(auto, [0, 0, 1, 1], "the bucket's alone below 3 nodes, a follower's copy from 3");
+        let listed: Vec<usize> = (0..4).map(|n| cat.counted(members(n)).len()).collect();
+        assert_eq!(listed, [0, 0, 2, 3], "\"m\" lists no follower below 3 nodes, so a next leader waits for none");
+        (cat.replicas, cat.auto) = (2, false);
+        let replicated: Vec<usize> = (0..3).map(|n| { cat.set_members(members(n)); cat.need() }).collect();
+        assert_eq!(replicated, [1, 1, 1], "a follower's copy, or the bucket while none holds it");
+        assert_eq!(cat.counted(members(1)), members(1), "replicated: every live follower is listed");
+        cat.replicas = 1;
+        assert_eq!(cat.need(), 0);
         Ok(())
     }
 

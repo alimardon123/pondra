@@ -83,6 +83,7 @@ async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::pre
 async fn own(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     let sql = &crate::vars::parameters_in(lake, sql).await?; // (`pondra.parameters('etl/orders.sql')`: a file's parameters, as rows)
     let sql = &crate::find::functions_in(lake, sql, scope).await?; // (`pondra.find('revenue')`: the catalog searched, as rows)
+    let sql = &crate::describe::functions_in(lake, sql, scope).await?; // (`pondra.describe('sales.revenue')`: all that is known of it, as rows)
     let sql = &crate::git::status_in(lake, sql).await?; // (`pondra.git_status('sales')`: a Git folder's local changes, as rows)
     if let Some(q) = crate::routines::show(sql) {
         return Ok(Own::Answer(q));

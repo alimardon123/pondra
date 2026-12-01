@@ -50,6 +50,8 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
     ctx.register_udaf(super::round::SparkMode::udaf());
     super::aes::SparkAes::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
+    super::raise::SparkRaise::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::sentences::SparkSentences::new()));
     ctx
 }
 
@@ -82,6 +84,8 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
     names.extend(["bround", "mode"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`)
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
+    names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
+    names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),

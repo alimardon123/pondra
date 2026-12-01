@@ -9,7 +9,11 @@
 # passed this line already on 11-14, at 160,004,688 and 57,527,392 (16d7a4b8, run 43604524256), its growth since 11-03
 # (3.7 MB, 2.3%), which only a pull request that changes the lock file measures against this line. #831 adds a struct.
 # Again about 2% for growth.
-linux-x64 163500000 58700000
+# 12-01, at c8475374 (main's own run 46654523577): the program 163,686,800 bytes, its download 58,882,382, 187 KB past the
+# line, so main itself was red and the train waited on it. Main's own growth since 11-15 (3.4 MB, 2.1%), over the 646
+# commits that landed since; the lock file changed only for Vortex, behind its off-by-default feature, so the bytes are
+# our own code. Again about 2% for growth.
+linux-x64 167000000 60100000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the
@@ -27,4 +31,8 @@ linux-x64 163500000 58700000
 # with 11.8a and 11.8b on top (run 46473052934) was 96,424,348, so main itself grew at least 104 KB since then: most of the
 # bytes over are main's own growth since 11-09. 11.7's own are its rule in skew.rs and the two sides' takes in spmd.rs.
 # Again about 2% for growth.
-linux-x64-release 339300000 98500000
+# 12-01, the train of 11 pull requests on c8475374 (run 46666973889): 340,825,136 bytes, its download 99,535,324. Each of
+# them alone was 333.6 to 334.3 MB on its own base, 0 to 0.7 MB over main (1.8 MB for the six of its first car,
+# a17460f1, together), yet that car measured 339,985,728: 6.4 MB, the 16 codegen units inlining differently once they
+# are together (as on 11-09). Nothing in them is large; the shipped program is held by linux-x64 above. Again about 2%.
+linux-x64-release 347600000 101500000
