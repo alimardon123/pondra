@@ -25793,6 +25793,31 @@ def measures():
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(tag_refused, tag_refusals)) \
         and tags_kept == tag_defs[0]
 
+    # 15h. SQL and agents read the tags (S1-5b): pondra.tags at both doors, a row a tag, an object's own with no column_name;
+    # MCP's list_tables gives a table's, a view's, a column's and a schema's under `tags`, beside what it means
+    q("ALTER TABLE tag_t ALTER COLUMN email SET (label = 'Email')")
+    tag_rows = q("SELECT kind, object, column_name, tag, value FROM pondra.tags WHERE object IN ('tag_t', 'tag_v', 'meant_s') ORDER BY object, column_name NULLS FIRST, tag")
+    _, pg_tag_rows = over_pg("SELECT object, column_name, tag, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object")
+    listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
+                  headers={"content-type": "application/json"})
+    listed = json.loads(listed["result"]["content"][0]["text"])
+    told = {t["table"]: t for t in listed["tables"]}
+    email = next((c for c in told.get("tag_t", {}).get("columns", []) if c["name"] == "email"), None)
+    told_s = next((s for s in listed.get("schemas") or [] if s["schema"] == "meant_s"), None)
+    info["tags_read"] = [tag_rows, pg_tag_rows, told.get("tag_t"), told.get("tag_v"), told_s]
+    checks["pondra.tags lists every tag at both doors, an object's own with no column_name, and MCP's list_tables gives them under tags beside what each thing means"] = \
+        tag_rows == [{"kind": "schema", "object": "meant_s", "tag": "certified"},
+                     {"kind": "table", "object": "tag_t", "tag": "certified"},
+                     {"kind": "table", "object": "tag_t", "column_name": "email", "tag": "domain", "value": "sales"},
+                     {"kind": "table", "object": "tag_t", "column_name": "email", "tag": "pii"},
+                     {"kind": "table", "object": "tag_t", "column_name": "region", "tag": "Geo", "value": "country"},
+                     {"kind": "view", "object": "tag_v", "tag": "deprecated"},
+                     {"kind": "view", "object": "tag_v", "column_name": "email", "tag": "pii"}] \
+        and pg_tag_rows == [{"object": "tag_t", "column_name": "email", "tag": "pii", "value": None}, {"object": "tag_v", "column_name": "email", "tag": "pii", "value": None}] \
+        and told["tag_t"].get("tags") == {"certified": None} and told["tag_v"].get("tags") == {"deprecated": None} \
+        and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
+        and (told_s or {}).get("tags") == {"certified": None}
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
