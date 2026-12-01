@@ -21,7 +21,8 @@ use crate::measures::Definition;
 use crate::publish::{Entity, Model};
 use crate::store::About;
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{Expr, Ident, TableFactor};
+use datafusion::sql::sqlparser::ast::{self, Expr, Ident, TableFactor};
+use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use serde_yaml::{Mapping, Value as Y};
 use std::ops::ControlFlow;
 
@@ -308,6 +309,445 @@ fn datatype(ty: &str) -> (&'static str, bool) {
     (named, named != "Opaque")
 }
 
+// ---------------------------------------------------------------- Ossie in (S1-8c)
+
+/// One row of `pondra.from_ossie`: what became of one thing the document holds, and the statement that makes it (none
+/// when it is left out, or is made by another row's).
+#[derive(Debug, PartialEq)]
+pub struct Row {
+    pub kind: &'static str,
+    pub item: String,
+    pub outcome: &'static str,
+    pub reason: String,
+    pub statement: Option<String>,
+}
+
+/// The call's form, said when it is written wrong.
+pub const FROM: &str = "pondra.from_ossie('<an Ossie document, YAML or JSON>' [, into => 'schema'])";
+
+/// `pondra.from_ossie(…)`'s arguments: the document, and the schema it goes into.
+pub fn of_call(args: &[ast::FunctionArg]) -> Result<(String, Option<String>)> {
+    use datafusion::sql::sqlparser::ast::{DollarQuotedString, Value as V};
+    let a = crate::text::args("pondra.from_ossie", args).map_err(|e| coded("42601", format!("{e:#}: {FROM}")))?;
+    let text = |what: &str, e: &Expr| match e {
+        Expr::Value(v) => match &v.value {
+            V::SingleQuotedString(s) | V::DollarQuotedString(DollarQuotedString { value: s, .. }) => Ok(s.clone()),
+            _ => Err(coded("22023", format!("pondra.from_ossie: {what}, not {e}: {FROM}"))),
+        },
+        _ => Err(coded("22023", format!("pondra.from_ossie: {what}, not {e}: {FROM}"))),
+    };
+    let [doc] = a.given[..] else { return Err(coded("42601", format!("pondra.from_ossie takes one document, then into => by name: {FROM}"))) };
+    let mut into = None;
+    for (n, e) in &a.named {
+        match n.as_str() {
+            "into" => into = Some(text("into => is a schema's name, in quotes", e)?),
+            other => return Err(coded("42883", format!("pondra.from_ossie has no argument {other}: {FROM}"))),
+        }
+    }
+    Ok((text("the document is text (in quotes, or between $$ and $$)", doc)?, into))
+}
+
+/// The rows as a query, as the call's place in a FROM takes it.
+pub fn sql(rows: &[Row]) -> String {
+    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let values = rows.iter().map(|r| {
+        let statement = r.statement.as_deref().map_or_else(|| "CAST(NULL AS VARCHAR)".to_string(), lit);
+        format!("({}, {}, {}, {}, {statement})", lit(r.kind), lit(&r.item), lit(r.outcome), lit(&r.reason))
+    });
+    format!("SELECT * FROM (VALUES {}) AS t(kind, item, outcome, reason, statement)", values.collect::<Vec<_>>().join(", "))
+}
+
+/// The statements that make an Ossie document's models in this lake, one row for each thing it holds, with what became
+/// of it: kept, changed or dropped, and why. Nothing is run: the rows are a draft a person reads and runs (ontology rule
+/// 1). Reads a model at the document's root (0.3), or each of a `semantic_model` list (0.1.1), `custom_extensions` and
+/// `dialects` too.
+pub fn read(doc: &str, into: Option<&str>) -> Result<Vec<Row>> {
+    let y: Y = serde_yaml::from_str(doc).map_err(|e| coded("22P02", format!("pondra.from_ossie: the document is neither YAML nor JSON: {e}")))?;
+    let models: Vec<&Y> = match y.get("semantic_model") {
+        Some(Y::Sequence(list)) => list.iter().collect(),
+        Some(_) => return Err(coded("22P02", "pondra.from_ossie: semantic_model is a list of models")),
+        None if y.is_mapping() => vec![&y],
+        None => return Err(coded("22P02", "pondra.from_ossie: an Ossie document is a model: version, name and datasets")),
+    };
+    if models.is_empty() {
+        return Err(coded("22023", "pondra.from_ossie: the document holds no model"));
+    }
+    if models.len() > 1 && into.is_some() {
+        return Err(coded("22023", format!("pondra.from_ossie: into => names one schema, and the document holds {} models (each goes into a schema of its own name)", models.len())));
+    }
+    let mut out = vec![];
+    for m in models {
+        model_rows(m, into, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error { crate::codes::coded(code, message) }
+
+fn str_of<'a>(y: &'a Y, key: &str) -> Option<&'a str> { y.get(key).and_then(Y::as_str) }
+
+fn seq<'a>(y: &'a Y, key: &str) -> &'a [Y] { y.get(key).and_then(Y::as_sequence).map_or(&[], Vec::as_slice) }
+
+fn names(y: Option<&Y>) -> Vec<String> { y.and_then(Y::as_sequence).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect() }
+
+fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+
+fn list_sql(names: &[String]) -> String { names.iter().map(|n| crate::measure_query::ident(n)).collect::<Vec<_>>().join(", ") }
+
+fn row(kind: &'static str, item: &str, outcome: &'static str, reason: impl Into<String>, statement: Option<String>) -> Row {
+    Row { kind, item: item.to_string(), outcome, reason: reason.into(), statement }
+}
+
+fn model_rows(m: &Y, into: Option<&str>, out: &mut Vec<Row>) -> Result<()> {
+    let name = str_of(m, "name").ok_or_else(|| coded("22023", "pondra.from_ossie: a model has a name"))?;
+    let schema = into.unwrap_or(name);
+    let s = crate::measure_query::ident(schema);
+    let version = str_of(m, "version").map_or(String::new(), |v| format!(", Ossie {v}"));
+    out.push(row("schema", schema, "kept", format!("model {name}{version}"), Some(format!("CREATE SCHEMA IF NOT EXISTS {s}"))));
+    if let Some(d) = str_of(m, "description") {
+        out.push(row("schema", schema, "kept", "its description", Some(format!("COMMENT ON SCHEMA {s} IS {}", quote(d)))));
+    }
+    about_rows("schema", schema, &format!("ALTER SCHEMA {s}"), m.get("ai_context"), None, out);
+    // a model's metric of one dataset is made that dataset's measure; one across datasets can't be one view's
+    let datasets = seq(m, "datasets");
+    let mut moved: Vec<(String, &Y, String)> = vec![];
+    for metric in seq(m, "metrics") {
+        let item = format!("{schema}.{}", str_of(metric, "name").unwrap_or("?"));
+        let Some((x, _)) = expression(metric.get("expression")) else {
+            out.push(row("metric", &item, "dropped", "it has no expression", None));
+            continue;
+        };
+        match model_metric(&x, datasets) {
+            Ok((d, sql)) => moved.push((d, metric, sql)),
+            Err(why) => out.push(row("metric", &item, "dropped", why, None)),
+        }
+    }
+    let ours = into.is_none_or(|i| i == name); // (the statements Pondra wrote name their own schema)
+    let mut made_ours = vec![];
+    for d in datasets {
+        if let Some(n) = dataset_rows(d, schema, ours, &moved, out) {
+            made_ours.push(n);
+        }
+    }
+    for r in seq(m, "relationships") {
+        relationship_rows(r, schema, datasets, &made_ours, out);
+    }
+    extension_rows("schema", schema, m, out);
+    Ok(())
+}
+
+/// What a thing means, from its `ai_context` (and a field's `label`), as `SET (…)` after `head`; what no option says is
+/// dropped, by name.
+fn about_rows(kind: &'static str, item: &str, head: &str, ai: Option<&Y>, label: Option<&str>, out: &mut Vec<Row>) {
+    let mut set = vec![];
+    let mut changed = None;
+    if let Some(l) = label {
+        set.push(format!("label = {}", quote(l)));
+    }
+    match ai {
+        None | Some(Y::Null) => {}
+        Some(Y::String(t)) => {
+            set.push(format!("instructions = {}", quote(t)));
+            changed = Some("its ai_context, text, kept as its instructions");
+        }
+        Some(Y::Mapping(a)) => {
+            for (k, v) in a {
+                match (k.as_str(), v) {
+                    (Some("instructions"), Y::String(t)) => set.push(format!("instructions = {}", quote(t))),
+                    (Some("synonyms"), Y::Sequence(_)) => set.push(format!("synonyms = [{}]", names(Some(v)).iter().map(|s| quote(s)).collect::<Vec<_>>().join(", "))),
+                    (Some("examples"), _) => out.push(row(kind, item, "dropped", "ai_context's examples: a question here is its words and the query that answers it (ALTER … ADD QUESTION name 'words' AS SELECT …)", None)),
+                    (k, _) => out.push(row(kind, item, "dropped", format!("ai_context's {}: no option says it", k.unwrap_or("?")), None)),
+                }
+            }
+        }
+        Some(_) => out.push(row(kind, item, "dropped", "ai_context is text or a mapping", None)),
+    }
+    if !set.is_empty() {
+        let (outcome, reason) = changed.map_or(("kept", "what it means"), |c| ("changed", c));
+        out.push(row(kind, item, outcome, reason, Some(format!("{head} SET ({})", set.join(", ")))));
+    }
+}
+
+/// Other vendors' `nonportable_extensions` (or `custom_extensions`) of a thing: dropped, each by its vendor's name.
+fn extension_rows(kind: &'static str, item: &str, y: &Y, out: &mut Vec<Row>) {
+    for x in seq(y, "nonportable_extensions").iter().chain(seq(y, "custom_extensions")) {
+        let vendor = str_of(x, "vendor_name").unwrap_or("?");
+        if vendor != VENDOR {
+            out.push(row(kind, item, "dropped", format!("{vendor}'s nonportable_extensions, which Pondra doesn't read"), None));
+        }
+    }
+}
+
+/// An expression object's SQL: its `sql`, else its OSSIE_SQL_2026 or ANSI_SQL dialect's (`nonportable_dialects`, or
+/// `dialects` before 0.3), else its first dialect's, with a note that it is kept as written.
+fn expression(x: Option<&Y>) -> Option<(String, Option<String>)> {
+    let x = x?;
+    if let Some(s) = x.as_str() {
+        return Some((s.to_string(), None));
+    }
+    if let Some(s) = str_of(x, "sql") {
+        return Some((s.to_string(), None));
+    }
+    let list = x.get("nonportable_dialects").or_else(|| x.get("dialects"))?.as_sequence()?;
+    let dialect = |e: &Y| str_of(e, "dialect").unwrap_or("?").to_string();
+    for want in ["OSSIE_SQL_2026", "ANSI_SQL"] {
+        if let Some(e) = list.iter().find(|e| dialect(e).eq_ignore_ascii_case(want)) {
+            return Some((str_of(e, "expression")?.to_string(), None));
+        }
+    }
+    let first = list.first()?;
+    Some((str_of(first, "expression")?.to_string(), Some(format!("written in {}, kept as written", dialect(first)))))
+}
+
+fn parsed(x: &str) -> std::result::Result<Expr, String> {
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(x).map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
+    let e = p.parse_expr().map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
+    match p.peek_token().token {
+        datafusion::sql::sqlparser::tokenizer::Token::EOF => Ok(e),
+        t => Err(format!("its expression isn't one expression ({t} after it)")),
+    }
+}
+
+fn is_agg(name: &ast::ObjectName) -> bool { crate::text::object(name).eq_ignore_ascii_case("agg") }
+
+/// A model's metric as one dataset's measure: the dataset it reads, and its SQL with `d.field` written `field` and
+/// `AGG(d.metric)` written `metric`. Refused (its reason) when it reads more than one dataset.
+fn model_metric(x: &str, datasets: &[Y]) -> std::result::Result<(String, String), String> {
+    let mut e = parsed(x)?;
+    let dataset_names: Vec<&str> = datasets.iter().filter_map(|d| str_of(d, "name")).collect();
+    let mut read: Vec<String> = vec![];
+    let _ = crate::walk::visit_expressions(&e, |x: &Expr| {
+        if let Expr::CompoundIdentifier(p) = x {
+            if p.len() == 2 {
+                let d = crate::text::ident(&p[0]);
+                if let Some(found) = dataset_names.iter().find(|n| n.eq_ignore_ascii_case(&d)) {
+                    if !read.iter().any(|r| r == found) {
+                        read.push(found.to_string());
+                    }
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let [d] = read.as_slice() else {
+        return Err(match read.len() {
+            0 => "it names no dataset's field (dataset.field)".to_string(),
+            _ => format!("it reads {}: a measure is one view's, so join them in a view, or ask each with pondra.measures", read.join(" and ")),
+        });
+    };
+    // AGG(d.metric) first (its argument is seen before it), then each d.field
+    let _ = crate::walk::visit_expressions_mut(&mut e, |x: &mut Expr| {
+        if let Expr::Function(f) = x {
+            if let (true, ast::FunctionArguments::List(l)) = (is_agg(&f.name), &f.args) {
+                if let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Expr::CompoundIdentifier(p)))] = l.args.as_slice() {
+                    if p.len() == 2 {
+                        *x = Expr::Identifier(p[1].clone()); // (the measure of that name)
+                    }
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let _ = crate::walk::visit_expressions_mut(&mut e, |x: &mut Expr| {
+        if let Expr::CompoundIdentifier(p) = x {
+            if p.len() == 2 && crate::text::ident(&p[0]).eq_ignore_ascii_case(d) {
+                *x = Expr::Identifier(p[1].clone());
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok((d.clone(), e.to_string()))
+}
+
+/// A dataset-scoped metric's SQL as a measure of the view the dataset becomes: each field it names written as the
+/// field's expression, `source.c` read from the view's FROM (named `source`). `AGG(…)` evaluates a measure of the
+/// source: refused (its reason).
+fn measure_sql(x: &str, fields: &[(String, String)]) -> std::result::Result<String, String> {
+    let mut e = parsed(x)?;
+    let mut agg = false;
+    let _ = crate::walk::visit_expressions(&e, |x: &Expr| {
+        agg |= matches!(x, Expr::Function(f) if is_agg(&f.name));
+        ControlFlow::<()>::Continue(())
+    });
+    if agg {
+        return Err("AGG(…) evaluates a measure of its source: write the measure out over the source's own columns".into());
+    }
+    let mut failed = None;
+    let _ = crate::walk::visit_expressions_mut(&mut e, |x: &mut Expr| {
+        if let Expr::Identifier(i) = x {
+            let n = crate::text::ident(i);
+            if let Some((_, f)) = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(&n)) {
+                match parsed(f) {
+                    Ok(f) => *x = Expr::Nested(Box::new(f)),
+                    Err(why) => failed = Some(why),
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    match failed {
+        Some(why) => Err(why),
+        None => Ok(e.to_string()),
+    }
+}
+
+/// The source as a view's FROM: a table's name, or a query in parentheses, named `source`.
+fn from_source(source: &str) -> String {
+    let t = source.trim_start().to_lowercase();
+    match t.starts_with("select") || t.starts_with("with") || t.starts_with('(') {
+        true => format!("({source}) AS source"),
+        false => format!("{source} AS source"),
+    }
+}
+
+/// A dataset's rows: the view it becomes, its comments and what it means; Some(its name) when it is made from the
+/// statements Pondra wrote (its own nonportable extension), which hold its links too.
+fn dataset_rows(d: &Y, schema: &str, ours: bool, moved: &[(String, &Y, String)], out: &mut Vec<Row>) -> Option<String> {
+    let Some(name) = str_of(d, "name") else {
+        out.push(row("dataset", schema, "dropped", "a dataset with no name", None));
+        return None;
+    };
+    let item = format!("{schema}.{name}");
+    let full = format!("{}.{}", crate::measure_query::ident(schema), crate::measure_query::ident(name));
+    let pondra = seq(d, "nonportable_extensions").iter().chain(seq(d, "custom_extensions")).find(|x| str_of(x, "vendor_name") == Some(VENDOR));
+    if let (true, Some(sql)) = (ours, pondra.and_then(|x| x.get("data")).and_then(|data| str_of(data, "sql"))) {
+        out.push(row("dataset", &item, "kept", "the statements Pondra wrote it from (nonportable_extensions, PONDRA)", Some(sql.trim_end_matches(';').to_string())));
+        return Some(name.to_string());
+    }
+    let Some(source) = str_of(d, "source") else {
+        out.push(row("dataset", &item, "dropped", "it has no source", None));
+        return None;
+    };
+    let mut select = vec![];
+    let mut fields: Vec<(String, String)> = vec![];
+    let mut later = vec![]; // (its parts' rows, after the view's own)
+    for f in seq(d, "fields") {
+        let Some(fname) = str_of(f, "name") else { continue };
+        let fitem = format!("{item}.{fname}");
+        let Some((x, note)) = expression(f.get("expression")) else {
+            later.push(row("field", &fitem, "dropped", "it has no expression", None));
+            continue;
+        };
+        if let Err(why) = parsed(&x) {
+            later.push(row("field", &fitem, "dropped", why, None));
+            continue;
+        }
+        select.push(format!("{x} AS {}", crate::measure_query::ident(fname)));
+        fields.push((fname.to_string(), x));
+        later.push(row("field", &fitem, if note.is_some() { "changed" } else { "kept" }, note.unwrap_or_else(|| "a column of the view".into()), None));
+        let is_time = f.get("dimension").and_then(|x| x.get("is_time")).and_then(Y::as_bool);
+        let temporal = str_of(f, "datatype").is_some_and(|t| matches!(t, "Date" | "Time" | "DateTime" | "DateTimeTz"));
+        if is_time == Some(true) && !temporal {
+            later.push(row("field", &fitem, "dropped", "is_time on a field of no time type: the time option that says it comes with S3", None));
+        }
+        comment_rows("field", &fitem, &format!("COMMENT ON COLUMN {full}.{}", crate::measure_query::ident(fname)), f, &mut later);
+        about_rows("field", &fitem, &format!("ALTER VIEW {full} ALTER COLUMN {}", crate::measure_query::ident(fname)), f.get("ai_context"), str_of(f, "label"), &mut later);
+        extension_rows("field", &fitem, f, &mut later);
+    }
+    let own: Vec<(&Y, Option<String>)> = seq(d, "metrics").iter().map(|m| (m, None)).collect();
+    let model: Vec<(&Y, Option<String>)> = moved.iter().filter(|(n, _, _)| n.eq_ignore_ascii_case(name)).map(|(_, m, sql)| (*m, Some(sql.clone()))).collect();
+    for (m, given) in own.into_iter().chain(model) {
+        let Some(mname) = str_of(m, "name") else { continue };
+        let mitem = format!("{item}.{mname}");
+        let from_model = given.is_some();
+        let x = match given.or_else(|| expression(m.get("expression")).map(|(x, _)| x)) {
+            Some(x) => x,
+            None => {
+                later.push(row("metric", &mitem, "dropped", "it has no expression", None));
+                continue;
+            }
+        };
+        match measure_sql(&x, &fields) {
+            Ok(sql) => {
+                select.push(format!("{sql} AS MEASURE {}", crate::measure_query::ident(mname)));
+                let (outcome, reason) = match from_model {
+                    true => ("changed", format!("a model's metric of {name} alone, made a measure of its view")),
+                    false => ("kept", "a measure of the view".to_string()),
+                };
+                later.push(row("metric", &mitem, outcome, reason, None));
+            }
+            Err(why) => {
+                later.push(row("metric", &mitem, "dropped", why, None));
+                continue;
+            }
+        }
+        comment_rows("metric", &mitem, &format!("COMMENT ON COLUMN {full}.{}", crate::measure_query::ident(mname)), m, &mut later);
+        about_rows("metric", &mitem, &format!("ALTER VIEW {full} ALTER COLUMN {}", crate::measure_query::ident(mname)), m.get("ai_context"), None, &mut later);
+        extension_rows("metric", &mitem, m, &mut later);
+    }
+    // its keys, as the view's key facts: each names its fields
+    let mut keys = vec![];
+    let field_named = |n: &String| fields.iter().any(|(f, _)| f.eq_ignore_ascii_case(n));
+    let key = names(d.get("primary_key"));
+    if !key.is_empty() {
+        match key.iter().all(field_named) {
+            true => keys.push(format!("PRIMARY KEY ({}) NOT ENFORCED", list_sql(&key))),
+            false => later.push(row("key", &item, "dropped", format!("primary_key ({}) names a column that isn't one of its fields", key.join(", ")), None)),
+        }
+    }
+    for u in seq(d, "unique_keys") {
+        let u = names(Some(u));
+        match !u.is_empty() && u.iter().all(field_named) {
+            true => keys.push(format!("UNIQUE ({}) NOT ENFORCED", list_sql(&u))),
+            false => later.push(row("key", &item, "dropped", format!("unique key ({}) names a column that isn't one of its fields", u.join(", ")), None)),
+        }
+    }
+    let (outcome, reason, columns) = match select.is_empty() {
+        true => ("changed", "it names no field, so its view reads every column of its source", "*".to_string()),
+        false => ("kept", "a view over its source", select.join(", ")),
+    };
+    let facts = if keys.is_empty() { String::new() } else { format!(" ({})", keys.join(", ")) };
+    out.push(row("dataset", &item, outcome, reason, Some(format!("CREATE VIEW {full}{facts} AS SELECT {columns} FROM {}", from_source(source)))));
+    comment_rows("dataset", &item, &format!("COMMENT ON VIEW {full}"), d, out);
+    about_rows("dataset", &item, &format!("ALTER VIEW {full}"), d.get("ai_context"), None, out);
+    extension_rows("dataset", &item, d, out);
+    out.extend(later);
+    None
+}
+
+/// A thing's `description` as `COMMENT ON … IS '…'` after `head`.
+fn comment_rows(kind: &'static str, item: &str, head: &str, y: &Y, out: &mut Vec<Row>) {
+    if let Some(c) = str_of(y, "description") {
+        out.push(row(kind, item, "kept", "its description", Some(format!("{head} IS {}", quote(c)))));
+    }
+}
+
+/// A relationship as a link of its many side's view: `ALTER VIEW from ADD CONSTRAINT name FOREIGN KEY (…) REFERENCES to
+/// (…) NOT ENFORCED`. Made already when its dataset came from Pondra's statements.
+fn relationship_rows(r: &Y, schema: &str, datasets: &[Y], made_ours: &[String], out: &mut Vec<Row>) {
+    let name = str_of(r, "name").unwrap_or("?");
+    let item = format!("{schema}.{name}");
+    let (Some(from), Some(to)) = (str_of(r, "from"), str_of(r, "to")) else {
+        out.push(row("relationship", &item, "dropped", "it names no from and to dataset", None));
+        return;
+    };
+    let known = |n: &str| datasets.iter().any(|d| str_of(d, "name") == Some(n));
+    if !known(from) || !known(to) {
+        out.push(row("relationship", &item, "dropped", format!("{} isn't a dataset of the model", if known(from) { to } else { from }), None));
+        return;
+    }
+    let (fc, tc) = (names(r.get("from_columns")), names(r.get("to_columns")));
+    if fc.is_empty() || fc.len() != tc.len() {
+        out.push(row("relationship", &item, "dropped", "from_columns and to_columns name as many fields each", None));
+        return;
+    }
+    let (many, one, mc, oc, outcome, reason) = match str_of(r, "cardinality") {
+        None | Some("ManyToOne") | Some("OneToOne") => (from, to, &fc, &tc, "kept", format!("a link of {from} to {to}")),
+        Some("OneToMany") => (to, from, &tc, &fc, "changed", format!("OneToMany: a link of {to}, its many side, to {from}")),
+        Some(c) => {
+            out.push(row("relationship", &item, "dropped", format!("cardinality {c}: Ossie's are ManyToOne, OneToMany and OneToOne"), None));
+            return;
+        }
+    };
+    if made_ours.iter().any(|m| m == many) {
+        out.push(row("relationship", &item, "kept", format!("in {many}'s own statements"), None));
+        return;
+    }
+    let view = |n: &str| format!("{}.{}", crate::measure_query::ident(schema), crate::measure_query::ident(n));
+    out.push(row("relationship", &item, outcome, reason, Some(format!(
+        "ALTER VIEW {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) NOT ENFORCED", view(many), crate::measure_query::ident(name), list_sql(mc), view(one), list_sql(oc)))));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +853,119 @@ mod tests {
         let y: serde_yaml::Value = serde_yaml::from_str(&ossie(&m).unwrap()).unwrap();
         assert_eq!(y["datasets"][2]["source"], text("lake.shop.sales"));
         assert_eq!(y["datasets"][2]["metrics"][2]["expression"]["sql"], text("AGG(source.per_order)"));
+    }
+
+    fn statements(rows: &[Row]) -> Vec<&str> { rows.iter().filter_map(|r| r.statement.as_deref()).collect() }
+    fn outcome<'a>(rows: &'a [Row], kind: &str, item: &str) -> Vec<(&'a str, &'a str)> {
+        rows.iter().filter(|r| r.kind == kind && r.item == item).map(|r| (r.outcome, r.reason.as_str())).collect()
+    }
+
+    #[test]
+    fn a_model_read_back_into_another_schema() {
+        let rows = read(&ossie(&shop()).unwrap(), Some("shop2")).unwrap();
+        let all = statements(&rows);
+        for s in [
+            "CREATE SCHEMA IF NOT EXISTS shop2",
+            "COMMENT ON SCHEMA shop2 IS 'The web shop'",
+            "ALTER SCHEMA shop2 SET (instructions = 'Only paid orders count')",
+            "CREATE VIEW shop2.customers (PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED) AS SELECT id AS id, email AS email, seen AS seen FROM lake.shop.customers AS source",
+            "ALTER VIEW shop2.customers SET (synonyms = ['clients', 'buyers'])",
+            "ALTER VIEW shop2.orders ADD CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES shop2.customers (id) NOT ENFORCED",
+            "COMMENT ON VIEW shop2.sales IS 'Paid sales'",
+        ] {
+            assert!(all.contains(&s), "{s} in {all:#?}");
+        }
+        let sales = all.iter().find(|s| s.starts_with("CREATE VIEW shop2.sales")).unwrap();
+        assert!(sales.contains("upper(status) AS region") && sales.contains("sum(source.amount) AS MEASURE revenue") && sales.contains("count(*) AS MEASURE orders_n")
+            && sales.contains("(sum(source.amount)) / (count(*)) AS MEASURE per_order") && sales.ends_with("FROM (SELECT * FROM lake.shop.orders AS o WHERE status <> 'void') AS source"), "{sales}");
+        let joined = all.iter().find(|s| s.starts_with("CREATE VIEW shop2.joined")).unwrap();
+        assert!(!joined.contains("MEASURE"), "{joined}");
+        assert_eq!(outcome(&rows, "metric", "shop2.joined.spent"), [("dropped", "AGG(…) evaluates a measure of its source: write the measure out over the source's own columns")]);
+        assert!(outcome(&rows, "schema", "shop2").iter().any(|o| o.0 == "dropped" && o.1.starts_with("ai_context's examples")), "its example question has no query: {rows:#?}");
+    }
+
+    #[test]
+    fn a_model_read_back_as_pondra_wrote_it() {
+        let rows = read(&ossie(&shop()).unwrap(), None).unwrap();
+        assert_eq!(rows.iter().find(|r| r.kind == "dataset" && r.item == "shop.customers").and_then(|r| r.statement.as_deref()), Some("CREATE TABLE shop.customers (…)"));
+        assert!(statements(&rows).iter().any(|s| s.starts_with("CREATE VIEW shop.orders")), "orders carries no statements of its own here");
+    }
+
+    #[test]
+    fn another_tools_model_with_what_it_lost() {
+        let doc = r#"
+version: "0.1.1"
+semantic_model:
+  - name: sales_analytics
+    ai_context: Use it for sales
+    datasets:
+      - name: orders
+        source: sales.public.orders
+        primary_key: [order_id]
+        fields:
+          - name: order_id
+            expression: {dialects: [{dialect: ANSI_SQL, expression: order_id}]}
+          - name: customer_id
+            expression: {dialects: [{dialect: SNOWFLAKE, expression: "customer_id::VARCHAR"}]}
+            label: Customer
+        custom_extensions:
+          - vendor_name: DBT
+            data: '{"materialized": "table"}'
+      - name: customers
+        source: sales.public.customers
+        primary_key: [id]
+        fields:
+          - name: id
+            expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+    relationships:
+      - {name: orders_to_customers, from: orders, to: customers, from_columns: [customer_id], to_columns: [id], cardinality: OneToMany}
+    metrics:
+      - name: total_revenue
+        expression: {dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount)}]}
+      - name: per_customer
+        expression: {dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount) / COUNT(DISTINCT customers.id)}]}
+"#;
+        let rows = read(doc, None).unwrap();
+        let all = statements(&rows);
+        assert!(all.contains(&"ALTER SCHEMA sales_analytics SET (instructions = 'Use it for sales')"), "{all:#?}");
+        assert!(all.contains(&"CREATE VIEW sales_analytics.orders (PRIMARY KEY (order_id) NOT ENFORCED) AS SELECT order_id AS order_id, customer_id::VARCHAR AS customer_id, SUM(amount) AS MEASURE total_revenue FROM sales.public.orders AS source"), "{all:#?}");
+        assert!(all.contains(&"ALTER VIEW sales_analytics.orders ALTER COLUMN customer_id SET (label = 'Customer')"), "{all:#?}");
+        assert!(all.contains(&"ALTER VIEW sales_analytics.customers ADD CONSTRAINT orders_to_customers FOREIGN KEY (id) REFERENCES sales_analytics.orders (customer_id) NOT ENFORCED"), "{all:#?}");
+        assert_eq!(outcome(&rows, "schema", "sales_analytics")[1].0, "changed");
+        assert_eq!(outcome(&rows, "field", "sales_analytics.orders.customer_id")[0], ("changed", "written in SNOWFLAKE, kept as written"));
+        assert_eq!(outcome(&rows, "dataset", "sales_analytics.orders").last().map(|o| o.0), Some("dropped"), "DBT's extension: {rows:#?}");
+        assert_eq!(outcome(&rows, "metric", "sales_analytics.total_revenue"), []);
+        assert_eq!(outcome(&rows, "metric", "sales_analytics.orders.total_revenue")[0].0, "changed");
+        assert!(outcome(&rows, "metric", "sales_analytics.per_customer")[0].1.starts_with("it reads orders and customers"), "{rows:#?}");
+        assert_eq!(outcome(&rows, "relationship", "sales_analytics.orders_to_customers")[0].0, "changed");
+    }
+
+    #[test]
+    fn a_document_that_isnt_one_is_refused() {
+        let code = |doc: &str, into: Option<&str>| crate::codes::of(&read(doc, into).unwrap_err());
+        assert_eq!(code("[1, 2", None), "22P02");
+        assert_eq!(code("- a\n- b", None), "22P02");
+        assert_eq!(code("semantic_model: []", None), "22023");
+        assert_eq!(code("semantic_model: [{name: a, datasets: []}, {name: b, datasets: []}]", Some("x")), "22023");
+        assert_eq!(code("version: 0.3.0.dev0\ndatasets: []", None), "22023", "a model has a name");
+    }
+
+    #[test]
+    fn the_call_and_its_rows() {
+        let args = |sql: &str| match Parser::new(&GenericDialect {}).try_with_sql(sql).unwrap().parse_select_item().unwrap() {
+            ast::SelectItem::UnnamedExpr(Expr::Function(f)) => match f.args {
+                ast::FunctionArguments::List(l) => l.args,
+                _ => vec![],
+            },
+            other => panic!("{other}"),
+        };
+        assert_eq!(of_call(&args("f('name: a', into => 'b')")).unwrap(), ("name: a".to_string(), Some("b".to_string())));
+        assert_eq!(of_call(&args("f($$name: 'a'$$)")).unwrap(), ("name: 'a'".to_string(), None));
+        assert_eq!(crate::codes::of(&of_call(&args("f('a', 'b')")).unwrap_err()), "42601");
+        assert_eq!(crate::codes::of(&of_call(&args("f('a', colour => 'b')")).unwrap_err()), "42883");
+        assert_eq!(crate::codes::of(&of_call(&args("f(1)")).unwrap_err()), "22023");
+        let rows = [row("schema", "s", "kept", "it's", Some("CREATE SCHEMA s".into())), row("metric", "s.m", "dropped", "why", None)];
+        assert_eq!(sql(&rows), "SELECT * FROM (VALUES ('schema', 's', 'kept', 'it''s', 'CREATE SCHEMA s'), ('metric', 's.m', 'dropped', 'why', CAST(NULL AS VARCHAR))) AS t(kind, item, outcome, reason, statement)");
     }
 
     #[test]

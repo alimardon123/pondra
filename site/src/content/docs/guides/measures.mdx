@@ -543,3 +543,47 @@ relationships:
   `nonportable_extensions`, vendor `PONDRA`, which other tools keep as they are.
 - What is written is what you may see, as for the diagram, and a view's code only if you may see code.
 - The version written is the spec's current draft, `0.3.0.dev0`. `format = 'ossie'` takes no `level` (`42601`).
+
+### Read a model in
+
+`pondra.from_ossie('<document>' [, into => 'schema'])` reads an Ossie document, YAML or JSON, and gives the statements
+that make it here: one row for each thing it holds, with its `kind`, its `item`, its `outcome` (`kept`, `changed` or
+`dropped`), the `reason`, and the `statement`. Nothing runs: read the rows, then run the statements.
+
+```sql
+SELECT kind, item, outcome, statement FROM pondra.from_ossie($$
+version: 0.3.0.dev0
+name: web
+datasets:
+  - name: orders
+    source: shop.orders
+    primary_key: [id]
+    fields:
+      - {name: id, expression: {sql: id}}
+      - {name: customer_id, expression: {sql: customer_id}}
+    metrics:
+      - {name: revenue, expression: {sql: SUM(source.amount)}}
+    ai_context:
+      synonyms: [purchases]
+      examples: [Who spends most?]
+$$);
+```
+
+```text
+FROM_OSSIE_OUTPUT
+```
+
+- A dataset becomes a view over its source, which the view names `source`: each field a column, each metric a
+  measure, its keys the view's key facts, its `description` a comment, and its `ai_context` instructions and synonyms
+  (and a field's `label`) what it means.
+- A model's metric of one dataset becomes that dataset's measure (`changed`). One across datasets is `dropped`, saying
+  which it reads: a measure is one view's.
+- A relationship becomes a link, `ALTER VIEW … ADD CONSTRAINT … FOREIGN KEY (…) REFERENCES … NOT ENFORCED`, written
+  from its many side.
+- An example question is `dropped`: a question here is its words and the query that answers it. So is another
+  vendor's `nonportable_extensions`, by the vendor's name, and anything else Ossie holds that nothing here says.
+- Without `into`, a dataset Pondra wrote gives back the statements it was written from, its labels, formats, tags
+  and questions too. With `into`, each one is made from its Ossie parts, in that schema.
+- The older shape is read too (0.1.1's `semantic_model` list, `dialects` and `custom_extensions`). An expression only
+  in another dialect is kept as written and marked `changed`.
+- A document that isn't YAML or JSON is refused (`22P02`), and so is `into` for a document of several models (`22023`).

@@ -1009,14 +1009,14 @@ pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> boo
 // `pondra.measures('sales', ['revenue'], by => ['region'])` (S1-7c): the query `measure_query::sql` writes, in the
 // call's place, before the pass above reads its `MEASURE(…)` calls.
 
-/// The look of `calls_pass`: a text that calls `pondra.measures(` or `pondra.rows_behind(`.
+/// The look of `calls_pass`: a text that calls `pondra.measures(`, `pondra.rows_behind(` or `pondra.from_ossie(`.
 fn asked_look() -> crate::passes::Pass {
-    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"]], run: crate::passes::Run::Wants(asked) }
+    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"]], run: crate::passes::Run::Wants(asked) }
 }
 
-/// Does `sql` call `pondra.measures(…)` or `pondra.rows_behind(…)`?
+/// Does `sql` call `pondra.measures(…)`, `pondra.rows_behind(…)` or `pondra.from_ossie(…)`?
 fn asked(sql: &str) -> bool {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind)\s*\(").expect("a regex"));
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie)\s*\(").expect("a regex"));
     CALL.is_match(sql)
 }
 
@@ -1111,6 +1111,8 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
                     };
                     crate::behind::sql(&d, &a, self.columns)
                 }),
+                #[cfg(feature = "lake")] // (an Ossie document's statements, as rows: `ossie.rs`)
+                "pondra.from_ossie" => crate::ossie::of_call(&args.args).and_then(|(doc, into)| Ok(crate::ossie::sql(&crate::ossie::read(&doc, into.as_deref())?))),
                 _ => return ControlFlow::Continue(()),
             };
             let query = written.and_then(|q| crate::expander::parse_query(&q).map_err(|e| crate::codes::coded("42601", format!("{called}: {e:#} in {q}"))));

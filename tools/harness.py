@@ -26122,6 +26122,22 @@ def measures():
         and all(str(d.get("nonportable_extensions", [{}])[0].get("data", {}).get("sql", "")).startswith("CREATE ") for d in by_name.values())
     checks["SHOW CREATE VIEW … WITH (format = 'ossie'): one view's model"] = \
         isinstance(one, dict) and [d["name"] for d in one.get("datasets", [])] == ["sales"]
+    # pondra.from_ossie: a model read back as statements, each row saying what became of one thing (S1-8c); into another
+    # schema, its views give the same answers as the views it was written from; as it was, Pondra's own statements
+    q("INSERT INTO shop.customers VALUES (1, 'a@x'), (2, 'b@x'), (3, 'c@x')")
+    q("INSERT INTO shop.orders VALUES (1, 1, 10.5), (2, 1, 4.5), (3, 2, 7.0), (4, NULL, 1.0)")
+    back = answer_or_error("SELECT kind, item, outcome, reason, statement FROM pondra.from_ossie($$" + str(ossie_text) + "$$, into => 'shop2')")
+    ran = [(r.get("statement"), _try(lambda r=r: q(r["statement"]))) for r in (back if isinstance(back, list) else []) if r.get("statement")]
+    by_customer = "SELECT customer_id, MEASURE(revenue) AS r FROM {}.sales GROUP BY customer_id"
+    was, now = answer_or_error(by_customer.format("shop")), answer_or_error(by_customer.format("shop2"))
+    as_written = answer_or_error("SELECT item, statement FROM pondra.from_ossie($$" + str(ossie_text) + "$$) WHERE kind = 'dataset' AND item = 'shop.customers'")
+    shown = definition("SHOW CREATE TABLE shop.customers")
+    info["ossie"] += [back, [s for s, r in ran if r is None], was, now, as_written]
+    checks["pondra.from_ossie: a schema's model read into another schema gives the same answers, every row kept"] = \
+        isinstance(back, list) and len(back) > 0 and all(r.get("outcome") == "kept" for r in back) \
+        and not [s for s, r in ran if r is None] and isinstance(now, list) and len(now) == 3 and same(was, now, ["customer_id", "r"])
+    checks["pondra.from_ossie: read as it was written, a dataset is Pondra's own statements"] = \
+        isinstance(as_written, list) and len(as_written) == 1 and isinstance(shown, str) and as_written[0].get("statement") == shown.rstrip(";")
     ossie_refused = http("SHOW CREATE TABLE shop.orders WITH (format = 'ossie')")
     checks["… format = 'ossie' writes a schema or a view, and says so"] = ossie_refused[0] == 501 and "writes a SCHEMA or VIEW" in ossie_refused[1]
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
