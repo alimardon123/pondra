@@ -106,6 +106,17 @@ SELECT * FROM users;
 +----+------+------+
 ```
 
+An `UPDATE` that sets a key column moves the row to its new key: the old key is deleted and the new one
+written in one commit, and the row keeps its `_row_id` and `_created_at`. A new key another row holds is
+refused (`23505`), and so are two rows given one key. The key is checked once the statement is done, as
+the SQL standard says, so `UPDATE t SET id = id + 1` and a swap of two keys work in one statement where
+Postgres can refuse them row by row. A `MERGE`'s `UPDATE SET` and an `ON CONFLICT … DO UPDATE SET` of a
+key column move rows the same way.
+
+```sql
+UPDATE users SET id = 10 WHERE id = 1;
+```
+
 [Change rows](/pondra/guides/change-rows/) covers `MERGE` and the change feed.
 
 ## Look up one key

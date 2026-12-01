@@ -1242,7 +1242,6 @@ follow this table, as the node lists them.
 | a merge table with a non-key column that has no merge function | refused at `CREATE`: `a merge table combines every column but its key: a needs a merge function too` |
 | `ALTER TABLE t SET (partition_by = …)` on a keyed table | refused (`0A000`); an append table's changes, its earlier files keeping their spec, each published under its own |
 | `UPDATE` or `DELETE` on a merge table | refused: its rows combine as they are read, so `INSERT` the change instead and the key's rows take it in |
-| `UPDATE` that sets a key column | refused: `UPDATE sets existing non-key columns`; the key names the row |
 | a column called `_row_id`, `_version`, `_created_at` or `_updated_at` | refused: every table has them already |
 | `DROP TABLE` while a view or task reads the table | refused, naming it: `acc is read by view vacc: DROP TABLE acc CASCADE drops them too, or drop them first`. `DROP TABLE t CASCADE` drops the views that read it, deepest first, and then the table. A task that reads it is refused by `CASCADE` too (`DROP … CASCADE drops views only`): `DROP TASK` it first |
 | a change to a table a window, session, join or min/max view follows | refused, with the view's name, because such a view cannot take a row back |

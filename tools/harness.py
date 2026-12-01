@@ -17975,16 +17975,15 @@ def round7():
     checks["N1: an autocommitted UPDATE's append in flight when a MERGE of its row comes: the MERGE waits for the append and writes on top (100); with the gate off the UPDATE's append lands over the MERGE (20)"] = \
         res["upd"][0] == 200 and merged[0] == 200 and final == (20 if gate_off else 100) and res["secs"] >= 0.35
 
-    # N2: an UPDATE of a key column, of a materialized view's table, and an UPDATE or DELETE of a merge table: refused by
-    # name (0A000), in a transaction and outside one.
+    # N2: an UPDATE of a materialized view's table, and an UPDATE or DELETE of a merge table: refused by name (0A000), in a
+    # transaction and outside one. (An UPDATE of a key column moves the row: `pkey`.)
     q("CREATE TABLE totals (k VARCHAR PRIMARY KEY, n BIGINT, s BIGINT) WITH (merge = 'n:sum, s:sum')")  # (a merge table needs a function for every column but its key)
     q("INSERT INTO totals VALUES ('a', 1, 1)")
     q("CREATE TABLE apps (id BIGINT, v BIGINT)")
     q("INSERT INTO apps VALUES (1, 1)")
     q("CREATE MATERIALIZED VIEW apps_mv AS SELECT id, sum(v) AS total FROM apps GROUP BY id")
     refused = {}
-    for name, stmt in [("key column", "UPDATE acct SET id = 2 WHERE id = 1"),
-                       ("view's table", "UPDATE apps_mv SET total = 5 WHERE id = 1"),
+    for name, stmt in [("view's table", "UPDATE apps_mv SET total = 5 WHERE id = 1"),
                        ("merge table, UPDATE", "UPDATE totals SET n = 5 WHERE k = 'a'"),
                        ("merge table, DELETE", "DELETE FROM totals WHERE k = 'a'")]:
         outside = http(A.port, stmt)
@@ -17994,9 +17993,8 @@ def round7():
         http(A.port, "ROLLBACK", tx)
         refused[name] = [outside[1], inside[1]]
     info["n2"] = refused
-    checks["N2: an UPDATE of a key column, of a materialized view's table, and an UPDATE or DELETE of a merge table: refused by name (0A000), in a transaction and outside one"] = \
+    checks["N2: an UPDATE of a materialized view's table, and an UPDATE or DELETE of a merge table: refused by name (0A000), in a transaction and outside one"] = \
         all(v == ["0A000", "0A000"] for v in refused.values())
-    checks["N2: the acct row is unchanged by the refused key UPDATE (its id is still 1)"] = q("SELECT count(*) AS n FROM acct WHERE id = 1")[0]["n"] == 1
 
     # N7: two transactions insert id 5 into an append table with ON CONFLICT (id) DO NOTHING. The second waits for the
     # first's lock (its conflict target), and after the first COMMITs it reads that row and does nothing: one row.
@@ -33288,11 +33286,13 @@ def pkey():
     Postgres does). A transaction's plain INSERT is refused at its statement when the key is held as the
     transaction sees it (its own kept writes count; a SAVEPOINT can roll the refusal back), and COMMIT checks
     again: a change moving a key onto a held one is refused, and a DELETE and an INSERT of one key in one
-    transaction keep the new row. An UPDATE of a key column is refused by name (0A000), so a key moves by a
-    DELETE and an INSERT. A CREATE TABLE … AS SELECT refused by its key is purged, not kept for UNDROP.
+    transaction keep the new row. An UPDATE of a key column moves the row (step 10): in a transaction, onto a
+    held key refused at its statement (23505), a swap and a move commit, and the key it left is free; outside
+    one too (a follower's as well), with `SET id = id + 100` over every row taken (checked once the statement
+    is done) and every row onto one key refused. A CREATE TABLE … AS SELECT refused by its key is purged, not kept for UNDROP.
     A MERGE's inserted keys must be new as a plain INSERT's are (23505, on a follower too, and in a
     transaction at COMMIT), though a MERGE matched on the key still updates and inserts; a MERGE that SETs
-    a key column is refused by name (0A000)."""
+    a key column moves the row, and onto a held key is refused (23505)."""
     import psycopg, concurrent.futures as cf, urllib.request
     import adbc_driver_flightsql.dbapi as adbc
     import confluent_kafka as ck
@@ -33442,10 +33442,16 @@ def pkey():
         refused(mrg_dec) and "(id)=(7003)" in str(mrg_dec) and mrg_rows() == {7001: "a", 7002: "b", 7003: "c"} and ins_nothing[0] == 200
 
     mrg_dbt = q("MERGE INTO mrg t USING (SELECT 7001 AS id, 'a2' AS v UNION ALL SELECT 7005, 'e') s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)")
-    mrg_key_set = err("MERGE INTO mrg t USING (SELECT 7001 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET id = 7009")
-    info["merge_dbt"] = [mrg_dbt, mrg_key_set, mrg_rows()]
-    checks["a MERGE matched on the key updates and inserts (dbt's shape); a SET of the key is refused by name (0A000), the table unchanged"] = \
-        mrg_rows() == {7001: "a2", 7002: "b", 7003: "c", 7005: "e"} and mrg_key_set[1] == "0A000" and mrg_rows()[7001] == "a2"
+    mrg_key_set = err("MERGE INTO mrg t USING (SELECT 7001 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET id = 7002")
+    kept_rows = mrg_rows()
+    mrg_key_moved = err("MERGE INTO mrg t USING (SELECT 7001 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET id = 7009")
+    moved_rows = mrg_rows()
+    mrg_key_back = err("INSERT INTO mrg VALUES (7009, 'x') ON CONFLICT (id) DO UPDATE SET id = 7001")  # (an upsert's DO UPDATE moves it back)
+    info["merge_dbt"] = [mrg_dbt, mrg_key_set, kept_rows, mrg_key_moved, moved_rows, mrg_key_back, mrg_rows()]
+    checks["a MERGE matched on the key updates and inserts (dbt's shape); its SET of the key moves the row (and an upsert's DO UPDATE back), onto a held key refused (23505), the table unchanged"] = \
+        kept_rows == {7001: "a2", 7002: "b", 7003: "c", 7005: "e"} and refused(mrg_key_set) and dup_words(mrg_key_set[2]) \
+        and mrg_key_moved[0] == 200 and moved_rows == {7009: "a2", 7002: "b", 7003: "c", 7005: "e"} \
+        and mrg_key_back[0] == 200 and mrg_rows() == {7001: "a2", 7002: "b", 7003: "c", 7005: "e"}
 
     # An INSERT of 7002.5 with ON CONFLICT DO UPDATE takes the cast key too: it updates 7003 (counted as updated), no row is inserted
     ins_update = q("INSERT INTO mrg VALUES (7002.5, 'u') ON CONFLICT (id) DO UPDATE SET v = excluded.v")
@@ -33534,7 +33540,7 @@ def pkey():
             return None
 
     mv = lambda: {r["id"]: r["n"] for r in q("SELECT id, n FROM moves")}
-    moved_onto = txn("UPDATE moves SET id = 2 WHERE id = 1")  # (an UPDATE of a key column: refused by name, 0A000)
+    moved_onto = txn("UPDATE moves SET id = 2 WHERE id = 1")  # (onto a key another row holds: 23505, at its statement)
     swap = txn("UPDATE moves SET id = 3 - id WHERE id IN (1, 2)")
     swapped = mv()
     deleted_then_inserted = txn("DELETE FROM moves WHERE id = 3", "INSERT INTO moves VALUES (3, 'again')")
@@ -33542,13 +33548,23 @@ def pkey():
     replaced = txn("INSERT OR REPLACE INTO moves VALUES (5, 'replaced')")
     conflicted = txn("INSERT INTO moves VALUES (5, 'conflict') ON CONFLICT (id) DO UPDATE SET n = excluded.n")
     held_plain = txn("INSERT INTO moves VALUES (5, 'held')")
-    freed = txn("UPDATE moves SET id = 10 WHERE id = 5")
+    freed = txn("UPDATE moves SET id = 10 WHERE id = 5", "INSERT INTO moves VALUES (5, 'freed')")  # (the key it left is free)
     final = mv()
     info["moves"] = [moved_onto, swap, swapped, deleted_then_inserted, twice_in_txn, replaced, conflicted, held_plain, freed, final]
-    checks["an UPDATE of a key column (a move, a swap) is refused by name (0A000); a key the transaction deleted and inserted again, an upsert of a held key commit; a plain INSERT of a held key, or of a key the transaction inserted earlier, is refused at its statement (23505)"] = \
-        moved_onto == ("0A000", "statement") and swap == ("0A000", "statement") and deleted_then_inserted is None and twice_in_txn == ("23505", "statement") \
-        and replaced is None and conflicted is None and held_plain == ("23505", "statement") and freed == ("0A000", "statement") \
-        and final == {1: "a", 2: "b", 3: "again", 5: "conflict"}
+    checks["an UPDATE of a key column moves the row: onto a held key refused at its statement (23505), a swap and a move commit, the key it left free; a key the transaction deleted and inserted again, an upsert of a held key commit; a plain INSERT of a held key, or of a key the transaction inserted earlier, is refused at its statement (23505)"] = \
+        moved_onto == ("23505", "statement") and swap is None and swapped == {1: "b", 2: "a", 3: "c", 5: "e"} and deleted_then_inserted is None \
+        and twice_in_txn == ("23505", "statement") and replaced is None and conflicted is None and held_plain == ("23505", "statement") and freed is None \
+        and final == {1: "b", 2: "a", 3: "again", 5: "freed", 10: "conflict"}
+    # Outside a transaction (its locks take the new keys too), and through a follower: every key moved by one statement is
+    # taken (the key is checked once the statement is done), every row onto one key and a move onto a held key are not
+    out_move = err("UPDATE moves SET id = 11 WHERE id = 10", P + 1)
+    out_onto = err("UPDATE moves SET id = 1 WHERE id = 11")
+    out_one = err("UPDATE moves SET id = 20")
+    out_all = err("UPDATE moves SET id = id + 100")
+    info["moves_outside"] = [out_move, out_onto, out_one, out_all, mv()]
+    checks["outside a transaction (on a follower too) an UPDATE of a key column moves the row; SET id = id + 100 over every row is taken; onto a held key, or every row onto one key, refused (23505), the rows as they were"] = \
+        out_move[0] == 200 and refused(out_onto) and refused(out_one) and out_all[0] == 200 \
+        and mv() == {101: "b", 102: "a", 103: "again", 105: "freed", 111: "conflict"}
 
     # Two transactions inserting the same new key: the second's INSERT waits for the first to commit (its row lock), and its
     # COMMIT is refused (23505) at the check; one row stays, the first's
