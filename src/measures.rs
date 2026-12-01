@@ -1030,13 +1030,25 @@ fn calls_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [St
 }
 
 /// Puts each `pondra.measures(…)` call's query in its place, and says whether there was one. A view, a macro or a
-/// function is stored as written, as the measure rewrite leaves them: its calls are read when it is.
+/// function is stored as written, as the measure rewrite leaves them: its calls are read when it is. `SELECT *` of the
+/// call alone, ordering nothing itself, takes the call's order: a subquery's ORDER BY doesn't order what reads it.
 pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
     struct Calls {
         changed: bool,
+        made: Vec<ast::Query>,
     }
     impl VisitorMut for Calls {
         type Break = anyhow::Error;
+        fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
+            let SetExpr::Select(s) = &*q.body else { return ControlFlow::Continue(()) };
+            let [only] = &s.from[..] else { return ControlFlow::Continue(()) };
+            let TableFactor::Derived { subquery, .. } = &only.relation else { return ControlFlow::Continue(()) };
+            let plain = s.projection.iter().all(is_wildcard) && s.distinct.is_none() && !is_grouped(s) && s.having.is_none();
+            if plain && q.order_by.is_none() && only.joins.is_empty() && subquery.order_by.is_some() && self.made.iter().any(|m| m == &**subquery) {
+                q.order_by = subquery.order_by.clone();
+            }
+            ControlFlow::Continue(())
+        }
         fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
             let TableFactor::Table { name, args: Some(args), alias, .. } = t else { return ControlFlow::Continue(()) };
             if !text::object(name).eq_ignore_ascii_case("pondra.measures") {
@@ -1048,6 +1060,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
             match query {
                 Ok(q) => {
                     let alias = alias.take().or_else(|| Some(ast::TableAlias { explicit: true, name: ast::Ident::new("measures"), columns: vec![], at: None }));
+                    self.made.push(q.clone());
                     *t = TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None };
                     self.changed = true;
                     ControlFlow::Continue(())
@@ -1056,7 +1069,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
             }
         }
     }
-    let mut calls = Calls { changed: false };
+    let mut calls = Calls { changed: false, made: vec![] };
     for stmt in stmts.iter_mut() {
         if matches!(stmt, Statement::CreateMacro { .. } | Statement::CreateFunction(_)) || matches!(stmt, Statement::CreateView(v) if !v.materialized) {
             continue;
@@ -1308,6 +1321,23 @@ mod tests {
     fn a_stored_view_keeps_its_measure_calls_as_written() {
         let (changed, out) = rewritten("CREATE VIEW top AS SELECT region, MEASURE(revenue) FROM sales GROUP BY region").expect("stored as written");
         assert!(!changed && out.contains("MEASURE(revenue)"), "{out}");
+    }
+
+    /// A call becomes its query in place; `SELECT *` of it alone keeps its order, an aggregate of it isn't ordered, and a
+    /// stored view keeps the call as written.
+    #[test]
+    fn a_measures_call_becomes_its_query() {
+        let out = |sql: &str| {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).expect("parses");
+            let changed = calls_in(&mut stmts).expect("rewrites");
+            (changed, stmts[0].to_string())
+        };
+        let (changed, sql) = out("SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'], order => ['region'])");
+        assert!(changed && sql.contains("FROM (SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region ORDER BY region) AS measures ORDER BY region"), "{sql}");
+        let (_, sql) = out("SELECT count(*) FROM pondra.measures('sales', 'revenue', by => 'region', order => 'region')");
+        assert!(!sql.ends_with(") AS measures ORDER BY region"), "{sql}");
+        let (changed, sql) = out("CREATE VIEW top AS SELECT * FROM pondra.measures('sales', ['revenue'])");
+        assert!(!changed && sql.contains("pondra.measures("), "{sql}");
     }
 
     #[test]

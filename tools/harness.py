@@ -25891,8 +25891,9 @@ def measures():
         "view": "sales", "measures": ["revenue"], "by": ["region"], "order": ["region"]}}}).encode(), headers={"content-type": "application/json"})["result"]
     mcp_answer = {} if mcp_reply["isError"] else mcp_dicts(json.loads(mcp_reply["content"][0]["text"]))
     mcp_rows, mcp_sql = mcp_answer.get("rows", []), mcp_answer.get("sql")
+    filled = lambda rows: [{k: r.get(k) for k in ("region", "revenue")} for r in rows] if isinstance(rows, list) else rows  # (HTTP's rows leave a NULL out; MCP's say it)
     checks["MCP's measures tool answers the query it wrote and its rows"] = \
-        isinstance(by_hand, list) and len(by_hand) > 0 and mcp_rows == by_hand and mcp_sql == HAND_1
+        isinstance(by_hand, list) and len(by_hand) > 0 and filled(mcp_rows) == filled(by_hand) and mcp_sql == HAND_1
     top_made = http("CREATE VIEW top_regions AS SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])")
     top_rows = answer_or_error("SELECT * FROM top_regions ORDER BY region") if top_made[0] == 200 else top_made
     _try(lambda: q("DROP VIEW top_regions"))
