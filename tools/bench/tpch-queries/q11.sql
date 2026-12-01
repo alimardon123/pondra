@@ -13,7 +13,7 @@ group by
     ps_partkey having
     sum(ps_supplycost * ps_availqty) > (
     select
-    sum(ps_supplycost * ps_availqty) * 0.0001 /* __TPCH_Q11_FRACTION__ */
+    sum(ps_supplycost * ps_availqty) / (select count(*) from supplier) /* the spec's FRACTION, 0.0001 / SF (2.4.11.3): supplier holds SF * 10,000 rows, so this is it at every scale */
     from
     partsupp,
     supplier,
