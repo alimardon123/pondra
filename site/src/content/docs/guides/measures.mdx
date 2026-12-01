@@ -410,6 +410,7 @@ erDiagram
 - What is drawn is what you may see: a column you may not read isn't drawn, and neither is a key or link that names one.
 - `format = 'sql'` is the default and gives the statements, as `SHOW CREATE SCHEMA shop` does. A `level` with it is
   refused (`42601`), and so is an unknown format or level (`22023`) or a format for a kind it doesn't draw (`0A000`).
+  `pondra.kinds` lists every other format (`WHERE "is" = 'format'`), with the `SHOW CREATE` statements that take it.
 
 ```sql
 SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical');

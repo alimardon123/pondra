@@ -24516,11 +24516,13 @@ def registry():
     checks["every kind is checked: made here, or named in ELSEWHERE (a kind added without a check fails here)"] = object_kinds == made_kinds | set(ELSEWHERE)
     names = [k["kind"] for k in kinds]
     object_names = {k["kind"] for k in kinds if k["is"] == "object"}
-    checks["pondra.kinds and GET /kinds are one list: objects, parts and patterns, each answering its questions"] = \
+    checks["pondra.kinds and GET /kinds are one list: objects, parts, patterns and formats, each answering its questions"] = \
         sorted((r["kind"], r["is"]) for r in listed_kinds) == sorted((k["kind"], k["is"]) for k in kinds) and len(set(names)) == len(names) \
         and all(k["statements"] and k["on_clone"] in ("copy", "pin", "leave") for k in kinds if k["is"] == "object") \
         and all(k["inside"] and set(k["inside"]) <= object_names for k in kinds if k["is"] == "part") \
         and all(k["lists"] for k in kinds if k["is"] == "pattern") \
+        and {k["kind"] for k in kinds if k["is"] == "format"} >= {"mermaid", "ossie"} \
+        and all(k["about"] and k["statements"] and all(s.startswith("SHOW CREATE ") for s in k["statements"]) for k in kinds if k["is"] == "format") \
         and {k["kind"] for k in kinds if k["is"] == "object" and k["on_clone"] == "leave"} == {"secret", "share", "recipient"}
     checks["pondra.functions lists each function under the set that gives it"] = \
         q("SELECT source FROM pondra.functions WHERE name = 'quote_ident' AND kind = 'scalar'") == [{"source": "postgres"}] \
@@ -26099,6 +26101,11 @@ def measures():
     ]
     mermaid_refused = [(s, http(s), phrase) for s, phrase in mermaid_refusals]
     info["mermaid"] += [mermaid_refused]
+    found_format = answer_or_error("SELECT \"is\", kind FROM pondra.find('ER diagram')")
+    info["mermaid"] += [found_format]
+    checks["pondra.find('ER diagram') finds the mermaid format, which pondra.kinds lists"] = \
+        isinstance(found_format, list) and {"is": "format", "kind": "mermaid"} in found_format \
+        and q("SELECT statements FROM pondra.kinds WHERE kind = 'ossie'") == [{"statements": "SHOW CREATE SCHEMA, SHOW CREATE VIEW"}]
     checks["SHOW CREATE … WITH (…): a level with SQL, an unknown format or level, a kind a format doesn't write, refused by name"] = \
         all((400 <= st_code < 500 or st_code == 501) and phrase in text for _, (st_code, text), phrase in mermaid_refused)  # (0A000 is 501)
     # SHOW CREATE … WITH (format = 'ossie'): the schema as one Apache Ossie semantic model (S1-8b); a measure view over one

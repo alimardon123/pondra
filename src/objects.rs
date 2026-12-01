@@ -3,7 +3,8 @@
 //! `SHOW CREATE <kind> <name>` gives those statements; `COMMENT ON <kind> <name> IS '…'` describes
 //! one; `CREATE OR ALTER TABLE` makes a table, or brings the one there to its definition (what a
 //! project's files run again and again). `GET /kinds` and `pondra.kinds` say what kinds there are:
-//! parts (`PARTS`) and patterns (`PATTERNS`) are listed beside the kinds, and `pondra.kinds` lists all three.
+//! parts (`PARTS`), patterns (`PATTERNS`) and the formats `SHOW CREATE … WITH (format = …)` writes (`Publishers`) are
+//! listed beside the kinds, and `pondra.kinds` lists all four.
 //!
 //! A new kind is an entry in the registry's kinds section (`Kinds`: ours are `CORE_KINDS`, added by the `catalog`
 //! extension), and its family's lister in `FAMILIES`: nothing else needs
@@ -1277,6 +1278,9 @@ pub struct Publisher {
     pub kinds: &'static [&'static str],
     /// Its levels, its default first; none when it takes no `level`.
     pub levels: &'static [&'static str],
+    /// What it writes, in a line, and what other products call it: `pondra.kinds` lists each format beside the kinds.
+    pub about: &'static str,
+    pub also: &'static [&'static str],
     /// The text, of the object as the caller may see it, at a level of `levels` ("" when it has none).
     pub write: for<'a> fn(&'a Lake, &'a Object, &'a str, &'a Scope) -> BoxFuture<'a, Result<String>>,
 }
@@ -1295,6 +1299,9 @@ impl Publishers {
         self.0.push(p);
     }
 }
+
+/// Every format but `sql`, in the order the extensions added them.
+pub fn publishers() -> &'static [&'static Publisher] { crate::registry::get().find::<Publishers>().map_or(&[], |p| &p.0) }
 
 /// `SHOW CREATE`'s `WITH (format = '…', level = '…')`: None for SQL (the default), else the publisher that writes the
 /// format and the level it is asked for. Each refusal names what is taken.
@@ -1318,7 +1325,7 @@ pub(crate) fn written_as(options: &[datafusion::sql::sqlparser::ast::SqlOption],
             return Err(crate::codes::coded("42601", format!("SHOW CREATE … WITH (…): {k} is said twice")));
         }
     }
-    let all: &[&'static Publisher] = crate::registry::get().find::<Publishers>().map_or(&[], |p| &p.0);
+    let all = publishers();
     let formats = || std::iter::once("sql").chain(all.iter().map(|p| p.format)).map(|f| format!("'{f}'")).collect::<Vec<_>>().join(", ");
     let format = said.get("format").map_or("sql", String::as_str);
     if format == "sql" {
@@ -1399,8 +1406,8 @@ const COLUMNS: &[(&str, crate::lists::Cell)] = {
       ("in_project", Flag), ("undrop", Flag), ("secret", Flag), ("lists", Text), ("about", Text), ("also", Text)]
 };
 
-/// One row per kind, then per part, then per pattern: what `pondra.kinds` and `GET /kinds` list. A
-/// column that doesn't apply to a row is null (a part has no statements; a pattern no family).
+/// One row per kind, then per part, per pattern and per format of `SHOW CREATE … WITH (format = …)`: what `pondra.kinds`
+/// and `GET /kinds` list. A column that doesn't apply to a row is null (a part has no statements; a pattern no family).
 fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let objects = r.section::<Kinds>().0.iter().map(|k| j!({"kind": k.name, "is": "object", "family": k.family, "inside": null, "statements": k.verbs, "privileges": k.privileges,
         "on_clone": k.on_clone.word(), "in_project": k.project.is_none(), "undrop": k.verbs.contains(&"UNDROP"), "secret": k.secret, "lists": null, "about": k.about, "also": k.also}));
@@ -1408,10 +1415,13 @@ fn rows(r: &crate::registry::Registry) -> Vec<Value> {
         "in_project": null, "undrop": null, "secret": null, "lists": null, "about": p.about, "also": p.also}));
     let patterns = PATTERNS.iter().map(|p| j!({"kind": p.name, "is": "pattern", "family": null, "inside": null, "statements": null, "privileges": null, "on_clone": null,
         "in_project": null, "undrop": null, "secret": null, "lists": p.lists, "about": p.about, "also": p.also}));
-    objects.chain(parts).chain(patterns).collect()
+    let formats = r.find::<Publishers>().map_or(&[][..], |p| &p.0).iter().map(|p| j!({"kind": p.format, "is": "format", "family": null, "inside": null,
+        "statements": p.kinds.iter().map(|k| format!("SHOW CREATE {}", k.to_uppercase())).collect::<Vec<_>>(), "privileges": null, "on_clone": null,
+        "in_project": null, "undrop": null, "secret": null, "lists": null, "about": p.about, "also": p.also}));
+    objects.chain(parts).chain(patterns).chain(formats).collect()
 }
 
-/// `GET /kinds`: every kind, part and pattern, as `pondra.kinds` lists them.
+/// `GET /kinds`: every kind, part, pattern and format, as `pondra.kinds` lists them.
 pub fn kinds() -> Value { Value::Array(rows(crate::registry::get())) }
 
 /// `GET /objects`'s answer, at every door (the HTTP door, a page): what the console's catalog and its details panel show of

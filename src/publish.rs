@@ -21,14 +21,28 @@ use futures::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `format = 'mermaid'`: a schema as one Mermaid `erDiagram`.
-pub static MERMAID: Publisher = Publisher { format: "mermaid", kinds: &["schema"], levels: &["conceptual", "logical"], write: write_mermaid };
+pub static MERMAID: Publisher = Publisher {
+    format: "mermaid",
+    kinds: &["schema"],
+    levels: &["conceptual", "logical"],
+    about: "a schema's tables and views as one Mermaid entity-relationship diagram: at level conceptual (the default) the keyed and linked ones with their links, at level logical every one with its columns, keys and measures",
+    also: &["ER diagram", "entity-relationship diagram", "erDiagram"],
+    write: write_mermaid,
+};
 
 fn write_mermaid<'a>(lake: &'a Lake, o: &'a Object, level: &'a str, scope: &'a Scope) -> BoxFuture<'a, Result<String>> {
     Box::pin(async move { Ok(mermaid(&model(lake, o, scope, false).await?, level == "logical")) })
 }
 
 /// `format = 'ossie'`: a schema, or one view, as an Apache Ossie semantic model (`ossie.rs`).
-pub static OSSIE: Publisher = Publisher { format: "ossie", kinds: &["schema", "view"], levels: &[], write: write_ossie };
+pub static OSSIE: Publisher = Publisher {
+    format: "ossie",
+    kinds: &["schema", "view"],
+    levels: &[],
+    about: "a schema, or one view, as an Apache Ossie semantic model in YAML: datasets, fields, metrics and relationships, with the statements that make each one here; pondra.from_ossie reads one in",
+    also: &["semantic model", "semantic layer file"],
+    write: write_ossie,
+};
 
 fn write_ossie<'a>(lake: &'a Lake, o: &'a Object, _level: &'a str, scope: &'a Scope) -> BoxFuture<'a, Result<String>> {
     Box::pin(async move {
@@ -419,5 +433,16 @@ mod tests {
         assert_eq!(code("WITH (format = mermaid)", "schema").as_deref(), Some("42601"));
         assert_eq!(code("WITH (colour = 'red')", "schema").as_deref(), Some("42601"));
         assert_eq!(code("WITH (format = 'mermaid', format = 'sql')", "schema").as_deref(), Some("42601"));
+    }
+
+    #[test]
+    fn the_formats_are_listed_beside_the_kinds_and_found() {
+        let rows = crate::objects::kinds();
+        let formats: Vec<(&str, &serde_json::Value)> =
+            rows.as_array().expect("rows").iter().filter(|r| r["is"] == "format").map(|r| (r["kind"].as_str().unwrap_or(""), &r["statements"])).collect();
+        assert!(formats.contains(&("mermaid", &serde_json::json!(["SHOW CREATE SCHEMA"]))), "{formats:?}");
+        assert!(formats.contains(&("ossie", &serde_json::json!(["SHOW CREATE SCHEMA", "SHOW CREATE VIEW"]))), "{formats:?}");
+        let found = crate::find::found("ER diagram", None, &[], &[]);
+        assert!(found.iter().any(|f| f.is == "format" && f.kind == "mermaid"), "ER diagram finds mermaid");
     }
 }
