@@ -392,8 +392,13 @@ CREATE VIEW shop.sales AS SELECT customer_id, sum(amount) AS MEASURE revenue FRO
 SHOW CREATE SCHEMA shop WITH (format = 'mermaid');
 ```
 
+Its `definition`:
+
 ```text
-CONCEPTUAL_OUTPUT
+erDiagram
+    customers
+    orders
+    orders }o..|| customers : "orders_customer_id_fkey"
 ```
 
 - `level = 'conceptual'`, the default, draws the tables and views that have a key or a link, and their links.
@@ -411,7 +416,21 @@ SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical');
 ```
 
 ```text
-LOGICAL_OUTPUT
+erDiagram
+    customers {
+        bigint id PK
+        varchar email UK
+    }
+    orders {
+        bigint id PK
+        bigint customer_id FK
+        double amount
+    }
+    sales {
+        bigint customer_id
+        double revenue "measure sum(amount)"
+    }
+    orders }o..|| customers : "orders_customer_id_fkey"
 ```
 
 ## Write it as an Ossie model
@@ -424,8 +443,90 @@ schema as one, or `SHOW CREATE VIEW v WITH (format = 'ossie')` one view.
 SHOW CREATE SCHEMA shop WITH (format = 'ossie');
 ```
 
-```text
-OSSIE_OUTPUT
+```yaml
+# Apache Ossie 0.3.0.dev0: schema shop of database lake, written by Pondra
+version: 0.3.0.dev0
+name: shop
+datasets:
+- name: customers
+  source: lake.shop.customers
+  primary_key:
+  - id
+  unique_keys:
+  - - email
+  fields:
+  - name: id
+    expression:
+      sql: id
+    datatype: Integer
+  - name: email
+    expression:
+      sql: email
+    datatype: String
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE TABLE shop.customers (
+          id BIGINT,
+          email VARCHAR,
+          CONSTRAINT customers_pkey PRIMARY KEY (id) NOT ENFORCED,
+          CONSTRAINT customers_email_key UNIQUE (email) NOT ENFORCED
+        );
+- name: orders
+  source: lake.shop.orders
+  primary_key:
+  - id
+  fields:
+  - name: id
+    expression:
+      sql: id
+    datatype: Integer
+  - name: customer_id
+    expression:
+      sql: customer_id
+    datatype: Integer
+  - name: amount
+    expression:
+      sql: amount
+    datatype: Float
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE TABLE shop.orders (
+          id BIGINT,
+          customer_id BIGINT,
+          amount DOUBLE,
+          CONSTRAINT orders_pkey PRIMARY KEY (id) NOT ENFORCED,
+          CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES shop.customers(id) NOT ENFORCED
+        );
+- name: sales
+  source: lake.shop.orders
+  fields:
+  - name: customer_id
+    expression:
+      sql: customer_id
+    datatype: Integer
+  metrics:
+  - name: revenue
+    expression:
+      sql: sum(source.amount)
+    datatype: Float
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE VIEW shop.sales AS
+        SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
+relationships:
+- name: orders_customer_id_fkey
+  from: orders
+  to: customers
+  from_columns:
+  - customer_id
+  to_columns:
+  - id
 ```
 
 - The model is the schema: its comment is the `description`, and its instructions, synonyms and questions are the
