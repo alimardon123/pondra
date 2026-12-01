@@ -50,6 +50,9 @@ date, a timestamp or text of one; and so are `spark_mask`, `spark_to_binary`, `s
 `spark_try_element_at`, and `spark_startswith`, `spark_endswith` and `spark_contains`, which take bytes as well as text.
 Spark's `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_avg` are there too, as `spark_try_add`,
 `spark_try_subtract`, `spark_try_multiply`, `spark_try_divide` and `spark_try_avg`, so Pondra's SQL has none of the plain names.
+Spark's `array_insert(arr, pos, value)` is `spark_array_insert`: a negative `pos` counts from the end (-1 after the last
+element), and past either end the array is padded with NULLs. Spark's `months_between(t1, t2[, roundOff])` is
+`spark_months_between`, as Spark answers it in UTC.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 

@@ -50,10 +50,11 @@ const IDLE: Duration = Duration::from_secs(20 * 60);
 
 fn budget() -> usize { crate::env::value::<usize>("PONDRA_PAGES_MB") << 20 }
 
-/// Keep an answer of `lake`'s: its id, or none when it alone is bigger than the budget.
+/// Keep an answer of `lake`'s: its id, or none when it alone is bigger than the budget, or its node ends with its
+/// statement (`pondra sql`'s guest: nobody could come back to it for a page, so an `agent` answer names no `pages`).
 pub fn keep(lake: &Lake, batches: &[RecordBatch]) -> Option<String> {
     let (bytes, budget) = (batches.iter().map(|b| b.get_array_memory_size()).sum::<usize>(), budget());
-    if bytes > budget {
+    if bytes > budget || lake.node.life.one_off() {
         return None;
     }
     let id = uuid::Uuid::new_v4().simple().to_string(); // (random: an id is known only to whoever was sent the answer)
@@ -120,6 +121,12 @@ mod tests {
         assert!(page(&lake, "gone", 0, 4).is_none());
         let other = super::tests::lake().await;
         assert!(page(&other, &id, 0, 4).is_none(), "another lake's answer is none of this one's");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_ends_with_its_statement_keeps_nothing() {
+        let guest = Lake::open(&format!("memory://pages-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node::native(true)).await.expect("a lake in memory");
+        assert!(keep(&guest, &[batch(0, 3)]).is_none(), "a guest ends with its statement: no later page of it could be asked for");
     }
 
     #[tokio::test]
