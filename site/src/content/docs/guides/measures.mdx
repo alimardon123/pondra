@@ -128,11 +128,12 @@ SELECT * FROM top_regions ORDER BY region;
 
 ## The rows behind a number
 
-`pondra.rows_behind` gives the rows that one cell of a measure is made of. Give it the view, the measure and
-the cell: the values of the columns the number is broken down by. A cell with no values is the total.
+`pondra.rows_behind` gives the rows that one number of a measure is made of. Give it the measure, named after
+its view, as `sales.revenue`. Then filter the rows with `WHERE`, on the view's columns: the values of the columns
+the number is broken down by. With no `WHERE`, they are the rows behind the total.
 
 ```sql
-SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north', 'day': DATE '2026-01-05'});
+SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = DATE '2026-01-05';
 ```
 
 Each row carries:
@@ -150,10 +151,23 @@ revenue   north   2026-01-05  120.0   orders  17       4
 revenue   north   2026-01-05  35.5    orders  22       6
 ```
 
-The values above are only an example. Aggregating the rows with the measure's own aggregate gives the cell:
-`SELECT sum(amount) FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})` is the number
-`MEASURE(revenue)` gives for north. A `where` condition on the view's columns and a `limit` work as they do
-in `pondra.measures`: `where => 'status = ''paid'''`, `limit => 10`.
+The values above are only an example. Aggregating the rows with the measure's own aggregate gives the number:
+`SELECT sum(amount) FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'` is the number
+`MEASURE(revenue)` gives for north. The outer query's `WHERE` and `LIMIT` do the filtering and the cutting, so
+`... WHERE status = 'paid' LIMIT 10` gives ten of the paid rows.
+
+Many numbers at once work the same way. This gives the rows behind the revenue of two regions, and their sum:
+
+```sql
+SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region IN ('north', 'south');
+```
+
+The name works as a column's does: the measure is its last part, and the parts before it are the view's name as
+`FROM` writes it, so a view in another schema or database is `crm.sales.revenue` or `shop.crm.sales.revenue`. Write
+`.*` in place of the measure, `pondra.rows_behind(sales.*)`, and the rows come out for each measure of the view, with
+`_measure` naming them. A view's name alone, `pondra.rows_behind(sales)`, is short for `sales.*`. A longer name is
+never read as a whole view: `pondra.rows_behind(crm.sales)` asks for the measure `sales` of a view `crm`, and the
+error says to write `crm.sales.*` when `crm.sales` is the view.
 
 A measure with a `FILTER` gives only the rows its `FILTER` keeps. A measure made of other measures, such as
 `per_customer` (`revenue / customers`), gives one set of rows for each distinct `FILTER`. Measures whose
@@ -166,28 +180,44 @@ A row can be read again as it was when its commit was made:
 SELECT amount FROM orders AT (VERSION => 4) WHERE _row_id = 17;
 ```
 
-Python's `db.rows_behind("sales", "revenue", cell={"region": "north"})`, JavaScript's
-`await db.rowsBehind("sales", "revenue", { cell: { region: "north" } })` and MCP's `rows_behind` tool ask the
+Python's `db.rows_behind("sales.revenue", region="north")`, JavaScript's
+`await db.rowsBehind("sales.revenue", { region: "north" })` and MCP's `rows_behind` tool ask the
 same. The tool answers `sql`, the call it ran, beside its rows.
 
-Some calls are refused by name. These are a measure that reads columns of more than one table, since a row
-then has no one `_version`; a measure whose table is not a table of the lake; a measure or a cell column the
-view doesn't have; a name that is not a view with measures; a `where` with more than its condition in it (a
-`UNION`, say); a `limit` under 1; and an argument Pondra doesn't have.
+A result you already have can be asked the same way in Python. Each measure in it is one the rows come from:
 
-The same rows come from a query that selects, filters, joins and groups, with no view: `query =>` takes its text
-in place of the view and the measure. Its non-aggregate columns are its dimensions, named by their alias or by
-the last part of the column (`c.region` is `region`); each column holding an aggregate is a measure, named by its
-alias. `measure =>` picks one of them. Without it, the rows behind every aggregate come out together, and
-`_measure` names them all (`total, orders_n`).
-
-```sql
-SELECT * FROM pondra.rows_behind(
-  query => 'SELECT c.region, sum(o.amount) AS revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> ''void'' GROUP BY c.region',
-  measure => 'revenue', cell => {'region': 'north'});
+```python
+db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region").rows_behind(region="north")
 ```
 
-Such a query is refused by name, with a message that says what it holds: a `WITH`, a `UNION`, `INTERSECT` or
+Some calls are refused by name. These are a measure that reads columns of more than one table, since a row
+then has no one `_version`; a measure whose table is not a table of the lake; a measure or a column the
+view doesn't have; a name that is not a view with measures or a `WITH` query; two names where one is asked
+for; and any argument after the name, since the query's own `WHERE` and `LIMIT` filter and cut the rows.
+
+The same rows come from a query that selects, filters, joins and groups, with no view. Name the query with `WITH`,
+then point at its column: each column holding an aggregate is a measure, named by its alias. Its non-aggregate
+columns are its dimensions, named by their alias or by the last part of the column (`c.region` is `region`).
+
+```sql
+WITH q AS (
+  SELECT c.region, sum(o.amount) AS revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id
+  WHERE o.status <> 'void' GROUP BY c.region
+)
+SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north';
+```
+
+`pondra.rows_behind(q.*)` gives the rows behind every aggregate of the query, together, and `_measure` names
+them all (`total, orders_n`). A `WITH` query is read before a view of the same name, as in any query.
+
+A `WITH` query over a view with measures gives that view's measure, under the query's own `WHERE`:
+
+```sql
+WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid' GROUP BY region)
+SELECT * FROM pondra.rows_behind(q.r) WHERE region = 'north';
+```
+
+Such a query is refused by name, with a message that says what it holds: a `WITH` of its own, a `UNION`, `INTERSECT` or
 `EXCEPT` (no `SELECT` of its own), a `DISTINCT`, a window function, a subquery, a `FROM` list, a join other than
 `JOIN` or `LEFT JOIN` (a `RIGHT`, `FULL` or `CROSS` join), `ROLLUP`, `CUBE` or `GROUPING SETS`, no aggregate, a `*`,
 or a `GROUP BY` naming a column it doesn't show. The refusal's code is 0A000 (feature not supported).

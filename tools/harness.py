@@ -25961,10 +25961,15 @@ def measures():
         shell.returncode == 0 and shell.stderr.strip().splitlines()[:1] == [HAND_1] and filled(shell_rows) == filled(by_hand) and len(shell_rows) > 0 \
         and filled(py_rows) == filled(by_hand)
     # the rows behind a number (L6): each cell of a measure is its rows, which aggregate back to it; MCP and Python ask the same
+    def where_of(cell):
+        """The cell as a WHERE: `region = 'north' AND day IS NULL` (strings quoted, None is IS NULL)."""
+        def value(v):
+            return "'" + v.replace("'", "''") + "'" if isinstance(v, str) else str(v)
+        return " AND ".join(f"{k} IS NULL" if v is None else f"{k} = {value(v)}" for k, v in cell.items())
     def behind_of(measure, cell, agg="sum(amount) AS s, count(*) AS n, count(_row_id) AS ids, count(_version) AS v, min(_table) AS t"):
-        return answer_or_error(f"SELECT {agg} FROM pondra.rows_behind('sales', '{measure}', cell => {cell})")
+        return answer_or_error(f"SELECT {agg} FROM pondra.rows_behind(sales.{measure}) WHERE {where_of(cell)}")
     def cell_of(region):
-        return "{'region': NULL}" if region is None else "{'region': '" + region + "'}"
+        return {"region": None} if region is None else {"region": region}
     close = lambda got, want: isinstance(got, (int, float)) and isinstance(want, (int, float)) and abs(got - want) <= 1e-9 * max(1.0, abs(want))
     rb_cells = answer_or_error("SELECT region, MEASURE(revenue) AS r FROM sales GROUP BY region")
     rb_got = [(c, behind_of("revenue", cell_of(c.get("region")))) for c in rb_cells] if isinstance(rb_cells, list) else []  # (HTTP's rows leave a NULL out)
@@ -25972,37 +25977,41 @@ def measures():
     checks["rows behind: for every region, the rows behind revenue add up to MEASURE(revenue), each row with its table, _row_id and _version"] = \
         len(rb_got) > 0 and all(isinstance(g, list) and len(g) == 1 and g[0].get("s") is not None and abs(g[0]["s"] - c["r"]) < 1e-6
                                 and g[0]["n"] == g[0]["ids"] == g[0]["v"] > 0 and g[0]["t"] == "orders" for c, g in rb_got)
-    pc_rows = answer_or_error("SELECT _measure, sum(amount) AS s, count(DISTINCT customer_id) AS c FROM pondra.rows_behind('sales', 'per_customer', cell => {'region': 'north'}) GROUP BY _measure")
+    pc_rows = answer_or_error("SELECT _measure, sum(amount) AS s, count(DISTINCT customer_id) AS c FROM pondra.rows_behind(sales.per_customer) WHERE region = 'north' GROUP BY _measure")
     pc_hand = answer_or_error("SELECT MEASURE(revenue) AS r, MEASURE(customers) AS c FROM sales WHERE region = 'north'")
     info["rows_behind"] += [pc_rows, pc_hand]
     checks["rows behind a ratio: per_customer's rows give revenue and customers again"] = \
         isinstance(pc_rows, list) and len(pc_rows) == 1 and pc_rows[0]["_measure"] == "revenue, customers" and isinstance(pc_hand, list) \
         and abs(pc_rows[0]["s"] - pc_hand[0]["r"]) < 1e-6 and pc_rows[0]["c"] == pc_hand[0]["c"]
-    one = answer_or_error("SELECT _row_id, _version, amount FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'}) ORDER BY _row_id LIMIT 1")
+    one = answer_or_error("SELECT _row_id, _version, amount FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' ORDER BY _row_id LIMIT 1")
     again = answer_or_error(f"SELECT amount FROM orders AT (VERSION => {one[0]['_version']}) WHERE _row_id = {one[0]['_row_id']}") if isinstance(one, list) and one else None
     info["rows_behind"] += [one, again]
     checks["rows behind: a row's _version reads it again as it was"] = \
         isinstance(again, list) and len(again) == 1 and again[0]["amount"] == one[0]["amount"]
     mixed_made = http("CREATE VIEW mixed AS SELECT c.region, sum(o.amount * c.id) AS MEASURE odd FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
     behind_refusals = [
-        ("SELECT * FROM pondra.rows_behind('sales', 'nothing')", "has no measure"),
-        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {'nope': 1})", "has no column"),
-        ("SELECT * FROM pondra.rows_behind('orders', 'revenue')", "no view with measures named"),
-        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', where => 'region = ''x'' UNION SELECT 1')", "where => is one condition"),
-        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', limit => 0)", "limit is 1 or more"),
-        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', colour => 1)", "has no argument"),
-        ("SELECT * FROM pondra.rows_behind('mixed', 'odd')", "reads the rows of"),
+        ("SELECT * FROM pondra.rows_behind('sales', 'revenue')", "takes one name, the measure after its view (sales.revenue)"),
+        ("SELECT * FROM pondra.rows_behind(sales.nothing)", "sales has no measure nothing"),
+        ("SELECT * FROM pondra.rows_behind(orders.revenue)", "no view with measures or WITH query named orders that"),
+        # the last part of the name is the measure: public.sales is never read as the whole view
+        ("SELECT * FROM pondra.rows_behind(public.sales)", "public.sales is a view with measures: pondra.rows_behind(public.sales.*) gives"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, cell => {'nope': 1})", "has no argument cell: filter its rows with WHERE"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, limit => 0)", "has no argument limit: cut its rows with LIMIT after the call"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, colour => 1)", "has no argument colour"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, query => 'SELECT 1')", "name the query with WITH"),
+        ("SELECT * FROM pondra.rows_behind(mixed.odd)", "reads the rows of"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue) WHERE nope = 1", "nope"),
     ]
     behind_refused = [(s, http(s), phrase) for s, phrase in behind_refusals]
     _try(lambda: q("DROP VIEW mixed"))
     info["rows_behind"] += [mixed_made, behind_refused]
     checks["rows behind: refused by name, never a server error"] = \
         mixed_made[0] == 200 and all((400 <= st_code < 500 or st_code == 501) and phrase in text for _, (st_code, text), phrase in behind_refused)  # (0A000 is 501)
-    north_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})")
+    north_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
     # (one day's cell, so the agent's answer holds every row: a longer one is cut at 32 KB, the rest a page away)
-    first_day = answer_or_error("SELECT CAST(min(day) AS VARCHAR) AS d FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})")
+    first_day = answer_or_error("SELECT CAST(min(day) AS VARCHAR) AS d FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
     first_day = first_day[0]["d"] if isinstance(first_day, list) and first_day else "2026-01-01"
-    day_sql = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind('sales', 'revenue', cell => {{'region': 'north', 'day': '{first_day}'}})")
+    day_sql = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = '{first_day}'")
     mcp_rb = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rows_behind", "arguments": {
         "view": "sales", "measure": "revenue", "cell": {"region": "north", "day": first_day}}}}).encode(), headers={"content-type": "application/json"})["result"]
     mcp_rb_answer = {} if mcp_rb["isError"] else mcp_dicts(json.loads(mcp_rb["content"][0]["text"]))
@@ -26011,12 +26020,37 @@ def measures():
     checks["MCP's rows_behind tool answers the call it ran and the same rows as SQL"] = \
         isinstance(day_sql, list) and isinstance(mcp_rb_rows, list) and len(mcp_rb_rows) == day_sql[0]["n"] and len(mcp_rb_rows) > 0 \
         and abs(sum(r["amount"] for r in mcp_rb_rows) - day_sql[0]["s"]) < 1e-6 \
-        and mcp_rb_answer.get("sql") == f"SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {{'region': 'north', 'day': '{first_day}'}}, limit => 100)"
-    py_rb = _try(lambda: pondra.connect(f"http://127.0.0.1:{A.port}").rows_behind("sales", "revenue", cell={"region": "north"}))
-    info["rows_behind"] += [len(py_rb) if isinstance(py_rb, list) else py_rb]
+        and mcp_rb_answer.get("sql") == f"SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = '{first_day}' LIMIT 100"
+    pyc = pondra.connect(f"http://127.0.0.1:{A.port}")
+    py_rb = _try(lambda: pyc.rows_behind("sales.revenue", region="north"))
+    frame_rb = _try(lambda: pyc.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region").rows_behind(region="north"))
+    info["rows_behind"] += [len(py_rb) if isinstance(py_rb, list) else py_rb, len(frame_rb) if isinstance(frame_rb, list) else frame_rb]
     checks["Python's db.rows_behind gives the same rows"] = \
         isinstance(py_rb, list) and isinstance(north_sql, list) and len(py_rb) == north_sql[0]["n"] \
         and abs(sum(r["amount"] for r in py_rb) - north_sql[0]["s"]) < 1e-6
+    checks["Python's Frame.rows_behind on a query's frame gives the same number of rows as the view's cell"] = \
+        isinstance(frame_rb, list) and isinstance(py_rb, list) and len(frame_rb) == len(py_rb) > 0
+    many_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region IN ('north', 'south')")
+    many_hand = answer_or_error(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region IN ('north', 'south')")
+    checks["rows behind many numbers at once: one WHERE IN gives the rows of both regions, summed as the hand query sums them"] = \
+        isinstance(many_sql, list) and isinstance(many_hand, list) and len(many_sql) == 1 and len(many_hand) == 1 \
+        and abs(many_sql[0]["s"] - many_hand[0]["s"]) < 1e-6 and many_sql[0]["n"] == many_hand[0]["n"] > 0
+    with_paid = answer_or_error("WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid' GROUP BY region) SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(q.r) WHERE region = 'north'")
+    paid_hand = answer_or_error(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND o.status = 'paid' AND c.region = 'north'")
+    checks["rows behind a WITH query over a view: the view's measure under the query's WHERE, summed as the hand query sums it"] = \
+        isinstance(with_paid, list) and isinstance(paid_hand, list) and len(with_paid) == 1 and len(paid_hand) == 1 \
+        and abs(with_paid[0]["s"] - paid_hand[0]["s"]) < 1e-6 and with_paid[0]["n"] == paid_hand[0]["n"] > 0
+    view_names = answer_or_error("SELECT _measure, count(*) AS n FROM pondra.rows_behind(sales.*) GROUP BY _measure ORDER BY _measure")
+    view_short = answer_or_error("SELECT _measure, count(*) AS n FROM pondra.rows_behind(sales) GROUP BY _measure ORDER BY _measure")
+    view_long = answer_or_error("SELECT _measure, count(*) AS n FROM pondra.rows_behind(public.sales.*) GROUP BY _measure ORDER BY _measure")
+    checks["rows behind each measure of a view (sales.*): every measure's rows, named by _measure, 'revenue' among them; sales alone and public.sales.* the same"] = \
+        isinstance(view_names, list) and len(view_names) > 0 and any("revenue" in r["_measure"] for r in view_names) \
+        and view_short == view_names and view_long == view_names
+    long_name = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(public.sales.revenue) WHERE region = 'north'")
+    short_name = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
+    info["rows_behind"] += [view_names, view_short, view_long, long_name, short_name]
+    checks["rows behind a measure named after its view's whole name (public.sales.revenue): the same rows as sales.revenue"] = \
+        isinstance(long_name, list) and long_name == short_name and long_name[0]["n"] > 0
     # a TPC-H Q1-shaped view: every cell of every measure is its rows, which aggregate back to the measure
     q("CREATE TABLE lineitem (l_returnflag VARCHAR, l_linestatus VARCHAR, l_quantity DOUBLE, l_extendedprice DOUBLE, l_discount DOUBLE, l_tax DOUBLE, l_shipdate DATE)")
     day0 = datetime.date(1998, 8, 1)
@@ -26039,9 +26073,9 @@ def measures():
     q1_cells = answer_or_error("SELECT returnflag, linestatus, " + ", ".join(f"MEASURE({m}) AS {m}" for m in q1_measures) + " FROM q1 GROUP BY returnflag, linestatus")
     q1_pairs = []
     for cell_row in (q1_cells if isinstance(q1_cells, list) else []):
-        cell = "{'returnflag': '" + cell_row["returnflag"] + "', 'linestatus': '" + cell_row["linestatus"] + "'}"
+        where = f"returnflag = '{cell_row['returnflag']}' AND linestatus = '{cell_row['linestatus']}'"
         for m, expr in q1_measures.items():
-            got = answer_or_error(f"SELECT {expr} AS v FROM pondra.rows_behind('q1', '{m}', cell => {cell})")
+            got = answer_or_error(f"SELECT {expr} AS v FROM pondra.rows_behind(q1.{m}) WHERE {where}")
             q1_pairs.append((m, cell_row[m], got[0]["v"] if isinstance(got, list) and got else got))
     info["rows_behind_q1"] = [q1_cells, q1_pairs[:8]]
     checks["rows behind a TPC-H Q1-shaped view: every cell of every measure is its rows, aggregated again"] = \
@@ -26049,20 +26083,20 @@ def measures():
         and all(close(got, want) for _, want, got in q1_pairs)
     _try(lambda: q("DROP VIEW q1"))
     _try(lambda: q("DROP TABLE lineitem"))
-    # the rows behind a query (L6): a query that selects, filters, joins and groups gives its cell's rows, as the view does
+    # the rows behind a query (L6): a WITH query that selects, filters, joins and groups gives its column's rows, as the view does
     Q_SQL = "SELECT c.region, sum(o.amount) AS revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void' GROUP BY c.region"
     Q_STATUS = "SELECT o.status, sum(o.amount) AS total, count(*) AS orders_n FROM orders o GROUP BY o.status"
     q_own = answer_or_error(Q_SQL)
     q_north = [r for r in q_own if isinstance(q_own, list) and r.get("region") == "north"]
-    q_behind = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(query => '{Q_SQL.replace(chr(39), chr(39) * 2)}', cell => {{'region': 'north'}})")
-    view_behind = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})")
+    q_behind = answer_or_error(f"WITH q AS ({Q_SQL}) SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(q.revenue) WHERE region = 'north'")
+    view_behind = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
     checks["rows behind a query: the same rows as the view's, for the same cell"] = \
         isinstance(q_behind, list) and isinstance(view_behind, list) and len(q_north) == 1 and len(q_behind) == 1 and len(view_behind) == 1 \
         and abs(q_behind[0]["s"] - view_behind[0]["s"]) < 1e-6 and q_behind[0]["n"] == view_behind[0]["n"] and q_behind[0]["n"] > 0 \
         and abs(q_behind[0]["s"] - q_north[0]["revenue"]) < 1e-6
     status_own = answer_or_error(Q_STATUS)
     paid_own = [r for r in status_own if isinstance(status_own, list) and r.get("status") == "paid"]
-    status_by_measure = answer_or_error(f"SELECT _measure, count(*) AS n FROM pondra.rows_behind(query => '{Q_STATUS}', cell => {{'status': 'paid'}}) GROUP BY _measure")
+    status_by_measure = answer_or_error(f"WITH q AS ({Q_STATUS}) SELECT _measure, count(*) AS n FROM pondra.rows_behind(q.*) WHERE status = 'paid' GROUP BY _measure")
     checks["rows behind a query with no column named: each aggregate's rows, named together"] = \
         isinstance(status_by_measure, list) and len(status_by_measure) == 1 and status_by_measure[0]["_measure"] == "total, orders_n" \
         and len(paid_own) == 1 and status_by_measure[0]["n"] == paid_own[0]["orders_n"]
@@ -26077,14 +26111,14 @@ def measures():
         ("SELECT o.status, sum(o.amount) AS s FROM orders o GROUP BY o.status, o.customer_id", "which is not one of the columns it shows"),
         ("SELECT o.status FROM orders o GROUP BY o.status", "no aggregate"),
     ]
-    behind_query = lambda s: f"SELECT * FROM pondra.rows_behind(query => '{s.replace(chr(39), chr(39) * 2)}')"
+    behind_query = lambda s: f"WITH q AS ({s}) SELECT * FROM pondra.rows_behind(q.*)"
     query_refused = [(s, http(behind_query(s)), phrase) for s, phrase in query_refusals]
-    view_with_query = http("SELECT * FROM pondra.rows_behind('sales', 'revenue', query => 'SELECT 1')")
+    view_with_query = http("SELECT * FROM pondra.rows_behind(sales.revenue, query => 'SELECT 1')")
     info["rows_behind_query"] = [q_own, q_behind, view_behind, status_own, status_by_measure, [(s, r) for s, r, _ in query_refused], view_with_query]
     checks["rows behind a query: anything but select, filter, join and group is refused by name, never a server error"] = \
         all((400 <= st_code < 500 or st_code == 501) and "selects, filters, joins and groups" in text and phrase in text
             for _, (st_code, text), phrase in query_refused) \
-        and 400 <= view_with_query[0] < 500 and "takes a view and one of its measures" in view_with_query[1]  # (501 is 0A000)
+        and 400 <= view_with_query[0] < 500 and "name the query with WITH" in view_with_query[1]  # (501 is 0A000)
     mcp_q = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rows_behind", "arguments": {
         "query": Q_SQL, "measure": "revenue", "cell": {"region": "north"}, "limit": 1000}}}).encode(), headers={"content-type": "application/json"})["result"]
     mcp_q_answer = {} if mcp_q["isError"] else mcp_dicts(json.loads(mcp_q["content"][0]["text"]))
@@ -26092,7 +26126,7 @@ def measures():
     info["rows_behind_query"] += [mcp_q_answer.get("sql") if isinstance(mcp_q_answer, dict) else None, len(mcp_q_rows)]
     checks["MCP's rows_behind takes a query"] = \
         not mcp_q["isError"] and isinstance(mcp_q_rows, list) and len(mcp_q_rows) > 0 and all(r.get("_measure") == "revenue" for r in mcp_q_rows) \
-        and str(mcp_q_answer.get("sql", "")).startswith("SELECT * FROM pondra.rows_behind(query => 'SELECT c.region, sum(o.amount) AS revenue")
+        and mcp_q_answer.get("sql") == f"WITH q AS ({Q_SQL}) SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north' LIMIT 1000"
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]

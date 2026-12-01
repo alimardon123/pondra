@@ -436,7 +436,7 @@ pub fn mcp_tools() -> Vec<Value> {
             In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."}),
         j!({"name": "rows_behind", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"view": {"type": "string", "description": "the view with measures, as SQL names it (sales, crm.sales)"},
-            "measure": {"type": "string", "description": "the measure whose number is asked about, by its name (revenue); with query, one of its columns (all that hold an aggregate when none is named)"},
+            "measure": {"type": "string", "description": "the measure whose number is asked about, by its name (revenue); with query, one of its columns; none: each measure (each column that holds an aggregate)"},
             "query": {"type": "string", "description": "instead of a view: a query that selects, filters, joins and groups (SELECT region, sum(amount) AS revenue FROM orders GROUP BY region)"},
             "cell": {"type": "object", "description": "the number's place: each of the columns it is broken down by, with its value ({\"region\": \"north\"}); none for the total"},
             "where": {"type": "string", "description": "the condition the number was asked with, on the view's columns, as SQL"},
@@ -444,7 +444,7 @@ pub fn mcp_tools() -> Vec<Value> {
         "description": "The rows a number of a measure (or of a query's aggregate) is made of, to check it before quoting it: the measure's table's rows in that cell, as the view joins and filters them. \
             Each row: _measure (the measures it is behind; a ratio gives its numerator's rows and its denominator's), the view's columns, the columns the measure reads, \
             _table, _row_id and _version (the commit that wrote it: read it again as it was with FROM t AT (VERSION => v)). \
-            It runs SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})."})]
+            Answers sql, the query it ran: SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' LIMIT 100."})]
 }
 
 /// Is `name` one of the catalog's tools?
