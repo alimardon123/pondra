@@ -272,7 +272,11 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
         let Some(m) = &o.meta else {
             // (CREATE VIEW: run when read, so its columns are planned, not listed; those that say what they mean are)
             let columns: Vec<Value> = o.columns_about.iter().filter(|(c, _)| o.reads(c)).map(|(c, a)| meant(json!({"name": c}), Some(a))).collect();
-            tables.push(json!({"table": table, "kind": "view", "view": o.sql, "about": o.about, "columns": (!columns.is_empty()).then_some(columns)}));
+            let mut view = json!({"table": table, "kind": "view", "view": o.sql, "about": o.about});
+            if !columns.is_empty() {
+                view["columns"] = json!(columns); // (none, and no `columns` at all: a list is never null)
+            }
+            tables.push(view);
             continue;
         };
         let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
