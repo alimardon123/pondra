@@ -124,8 +124,11 @@ rows, counts
 Big writes use every node too. An `INSERT … SELECT` or a `CREATE TABLE … AS` over a big table is
 written by every node at once, each node writing its own share's files. The leader records them in
 one commit, so the rows, their row ids and a retried job's answer are what one node would give. A
-query whose rows have to be brought together first (a `GROUP BY`, an `ORDER BY`, a `LIMIT`, a join
-that shuffles) is written from one node.
+query that shuffles (a `GROUP BY`, a join of two big tables) is written the same way where spreading
+it pays, as a query would be: each node writes the rows its last step makes, so each group lands in
+one node's files, once. A node lost on the way is stood in for, and the files it wrote are never
+recorded. A query whose rows have to come together on one node at the end (an `ORDER BY`, a `LIMIT`)
+is written from one node.
 
 <Aside type="caution">
 A query that can't be split correctly runs on one node instead: `NOT IN` over a subquery on big

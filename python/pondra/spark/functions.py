@@ -215,9 +215,9 @@ def array_insert(arr, pos, value):
 
 
 def regexp_extract_all(str, regexp, idx=1):  # noqa: A002 (PySpark's names)
-    """Refused: the node's regexp_match gives the first match's groups only, and it has no all-matches function."""
-    raise NotImplementedError("regexp_extract_all(str, regexp, idx): the node has no all-matches regex function (regexp_match "
-                              "gives the first match only); write the matches in spark.sql or with a UDF")
+    """Group `idx` of each match of `regexp` (a column's name, or a Column such as `F.lit(r"(\\d+)")`) in the text, as an
+    array; a group that took no part is an empty text there, as Spark's. Group 0 is the whole match. `spark_regexp_extract_all` on the node."""
+    return _f("regexp_extract_all", str, regexp, idx, sql="spark_regexp_extract_all", lits=(2,))
 
 
 def to_unix_timestamp(timestamp, format=None):  # noqa: A002 (PySpark's names)
@@ -305,13 +305,28 @@ def count(c):
 
 
 def countDistinct(c, *more):
-    if more:  # (the node counts one column's distinct values; PySpark counts the rows whose columns differ)
-        raise NotImplementedError("count_distinct over several columns isn't on the node: write it over one column, or as a query (spark.sql)")
-    x = c if isinstance(c, Column) else _col(c)
-    return Column(f"count(DISTINCT {x.sql})", f"count(DISTINCT {x._name})")
+    """The distinct values of a column; with more columns, the distinct combinations of their values in the rows where none
+    of them is NULL (PySpark's count_distinct(value1, value2))."""
+    xs = [_col(v) for v in (c, *more)]
+    if not more:
+        x = xs[0]
+        return Column(f"count(DISTINCT {x.sql})", f"count(DISTINCT {x._name})")
+    fields = ", ".join(f"'c{i}', {x.sql}" for i, x in enumerate(xs))
+    present = " AND ".join(f"{x.sql} IS NOT NULL" for x in xs)
+    return Column(f"count(DISTINCT CASE WHEN {present} THEN named_struct({fields}) END)",
+                  f"count(DISTINCT {', '.join(x._name for x in xs)})")
 
 
 count_distinct = countDistinct
+
+
+def mode(col, deterministic=False):
+    """The most frequent value of the group, NULLs passed over (NULL where there is none). A tie goes to the smallest of the
+    tied values: PySpark's answer with `deterministic=True`, and one of the answers it may give without (it may pick any).
+    `spark_mode` on the node."""
+    x = _col(col)
+    label = f"mode() WITHIN GROUP (ORDER BY {x._name} DESC)" if deterministic else f"mode({x._name})"
+    return Column(f"spark_mode({x.sql})", label)
 
 
 def approx_count_distinct(c, rsd=None):
@@ -411,6 +426,16 @@ def map_entries(col):
     _dedup_refused("map_entries")
     m = _col(col)
     return Column(f"map_entries({m.sql})", f"map_entries({m._name})")
+
+
+def bround(c, scale=None):
+    """Rounds half even (2.5 is 2, 3.5 is 4, -2.5 is -2) to `scale` places (0 without one; a negative one to tens,
+    hundreds, …), as Spark's: a whole number and a float keep their type, a float rounds on its shortest decimal (2.675 is
+    2.68 to 2 places). `spark_bround` on the node; the scale is a number, or `F.lit` of one."""
+    x = _col(c)
+    scale = 0 if scale is None else scale
+    s = _lit(int(scale)) if isinstance(scale, (int, float)) and not isinstance(scale, bool) else _arg(scale)
+    return Column(f"spark_bround({x.sql}, {s.sql})", f"bround({x._name}, {_name_of(scale)})")
 
 
 def abs(c):  # noqa: A001
@@ -881,10 +906,24 @@ def randn(seed=None):
     return Column("randn()", "randn()")
 
 
+def _hashed(name, sql, cols):
+    """A hash of the columns: `'*'` is every column of the frame, as the frame names them when the column is bound."""
+    from . import _EVERY
+    cs = [Column(_EVERY, _EVERY) if isinstance(c, str) and c == "*" else _col(c) for c in cols]
+    if not cs:
+        raise NotImplementedError(f"{name}(): Spark's {name} takes at least one column")
+    return Column(f"{sql}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
 def xxhash64(*cols):
-    if any(isinstance(c, str) and c == "*" for c in cols):
-        raise NotImplementedError("xxhash64('*'): the node can't hash every column at once; name them, as xxhash64(c1, c2)")
-    return _f("xxhash64", *cols)
+    """Spark's xxHash64 of the columns (seed 42), a BIGINT; `'*'` is every column of the frame."""
+    return _hashed("xxhash64", "xxhash64", cols)
+
+
+def hash(*cols):  # noqa: A001 (PySpark's name)
+    """Spark's Murmur3 hash of the columns (seed 42), an INT, as Spark's `hash` gives it: a NULL is passed over, so a row of
+    NULLs is 42. `'*'` is every column of the frame. `spark_hash` on the node."""
+    return _hashed("hash", "spark_hash", cols)
 
 
 def percentile_approx(col, percentage, accuracy=10000):
@@ -1976,6 +2015,80 @@ def to_timestamp_ntz(col, format=None):  # noqa: A002
 
 def to_timestamp_ltz(col, format=None):  # noqa: A002
     return _as_timestamp("to_timestamp_ltz", col, format, zoned=True)
+
+
+def try_make_interval(years=None, months=None, weeks=None, days=None, hours=None, mins=None, secs=None):
+    """The interval of the parts, as make_interval; NULL where it overflows. The parts left out are 0, as PySpark writes them."""
+    parts = [years, months, weeks, days, hours, mins, secs]
+    given = [p for p in parts if p is not None]
+    if any(p is None for p in parts[:len(given)]):
+        raise NotImplementedError("try_make_interval(…): the parts left out come last (years, months, weeks, days, hours, mins, secs)")
+    cs = [_col(p) for p in given]
+    zeros = ["0"] * (7 - len(cs))
+    return Column(f"make_interval({', '.join([c.sql for c in cs] + zeros)})",
+                  f"try_make_interval({', '.join([c._name for c in cs] + zeros)})")
+
+
+def _make_timestamp(name, years, months, days, hours, mins, secs, timezone, strict, zoned=True):
+    """A timestamp of date and time parts: a date (make_date) plus the time's interval. `strict` raises where the parts don't make
+    one (an error from make_date, or a time out of range); else NULL. A time is 00:00:00 to 23:59:60, where 60 is the next minute
+    (only exactly 60). The timestamp is UTC's: a session zone that isn't UTC is refused, and so is a time zone argument, unless it
+    is the literal 'UTC'."""
+    cs = [_col(v) for v in (years, months, days, hours, mins, secs)]
+    labels = [c._name for c in cs]
+    if zoned:  # (a timestamp without a zone is the same in every session zone: `_ntz`)
+        _utc_session(name)
+    if timezone is not None:
+        if not (isinstance(timezone, Column) and timezone.sql == "'UTC'"):
+            raise NotImplementedError(f"{name}(…, timezone): a time zone other than UTC isn't here (pondra's timestamps are UTC, and a "
+                                      "column's zone isn't known); leave it out, or make the timestamp in spark.sql")
+        labels.append(timezone._name)
+    y, mo, d, h, mi = (f"CAST({c.sql} AS INT)" for c in cs[:5])
+    if strict:
+        s = f"CAST({cs[5].sql} AS DECIMAL(8,6))"
+        nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
+        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
+        ts = f"CAST(make_date({y}, {mo}, {d}) AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s})"
+        # (the error is a cast of text that only the out-of-range branch makes, as the node raises at that row)
+        sql = (f"(CASE WHEN {nulls} THEN NULL WHEN {ok} THEN {ts} "
+               f"ELSE CAST(CASE WHEN {ok} THEN '2000-01-01' ELSE 'time out of range' END AS TIMESTAMP) END)")
+    else:
+        s = f"TRY_CAST({cs[5].sql} AS DECIMAL(8,6))"
+        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
+        day = (f"TRY_CAST(LPAD(CAST({y} AS VARCHAR), 4, '0') || '-' || LPAD(CAST({mo} AS VARCHAR), 2, '0') || '-' "
+               f"|| LPAD(CAST({d} AS VARCHAR), 2, '0') AS DATE)")
+        sql = f"(CASE WHEN {ok} THEN CAST({day} AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s}) ELSE NULL END)"
+    return Column(sql, f"{name}({', '.join(labels)})")
+
+
+def make_timestamp(years, months, days, hours, mins, secs, timezone=None):
+    """A timestamp of the parts (seconds to microseconds, a DECIMAL(8, 6)); raises where they make none."""
+    return _make_timestamp("make_timestamp", years, months, days, hours, mins, secs, timezone, strict=True)
+
+
+def try_make_timestamp(years, months, days, hours, mins, secs, timezone=None):
+    """As make_timestamp, NULL where the parts don't make a timestamp (a month 13, a second 60.5)."""
+    return _make_timestamp("try_make_timestamp", years, months, days, hours, mins, secs, timezone, strict=False)
+
+
+def make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
+    """As make_timestamp: pondra's timestamps are UTC, so the session zone must be UTC too."""
+    return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=True)
+
+
+def try_make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
+    """As try_make_timestamp, with the session zone UTC as make_timestamp_ltz."""
+    return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=False)
+
+
+def make_timestamp_ntz(years, months, days, hours, mins, secs):
+    """As make_timestamp, a timestamp without a zone: the same in any session zone."""
+    return _make_timestamp("make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=True, zoned=False)
+
+
+def try_make_timestamp_ntz(years, months, days, hours, mins, secs):
+    """As try_make_timestamp, a timestamp without a zone: the same in any session zone."""
+    return _make_timestamp("try_make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=False, zoned=False)
 
 
 def current_timezone():

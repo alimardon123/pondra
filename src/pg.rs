@@ -951,7 +951,7 @@ impl Backend {
         }
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
-        let writer = crate::writer::Writer::open(&self.app, None, &table, crate::rules::How::Load, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+        let writer = crate::writer::Writer::open(&self.app, None, &table, crate::rules::How::Load, crate::writer::Ask::Load { deletes: deletes(&c) }).await.map_err(|r| self.err()(r.into()))?;
         let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
         Ok((Copy { table, ..c }, n))
     }
@@ -981,7 +981,7 @@ impl Backend {
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
-        let writer = crate::writer::Writer::open(&self.app, Some(who), &p.copy.table, crate::rules::How::Load, deletes(&p.copy)).await.map_err(|r| err(r.into()))?;
+        let writer = crate::writer::Writer::open(&self.app, Some(who), &p.copy.table, crate::rules::How::Load, crate::writer::Ask::Load { deletes: deletes(&p.copy) }).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
         let table = rules.schema.clone(); // (SQL's names: ADR-022)
         let given: Vec<String> = if p.copy.columns.is_empty() { rules.order.iter().filter(|c| *c != "_deleted").cloned().collect() } else { p.copy.columns.clone() }; // (as `SELECT *` shows it)
