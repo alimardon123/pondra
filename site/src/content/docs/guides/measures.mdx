@@ -187,7 +187,10 @@ same. The tool answers `sql`, the call it ran, beside its rows.
 A result you already have can be asked the same way in Python. Each measure in it is one the rows come from:
 
 ```python
-db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region").rows_behind(region="north")
+import pondra
+db = pondra.connect("http://localhost:8080")
+by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region")
+north = by_region.rows_behind(region="north")
 ```
 
 Some calls are refused by name. These are a measure that reads columns of more than one table, since a row
