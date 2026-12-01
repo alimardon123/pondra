@@ -219,10 +219,11 @@ impl Node {
         // (a guest answers one program's statements and ends: none of the loops and doors a node that lives keeps, so
         // every `lives` below keeps them for a node that lives only)
         let lives = guest.is_none();
-        // (the machine and the network, installed by the program's start; a library's process or a test's installs them here,
+        // (the machine, the network and AES, installed by the program's start; a library's process or a test's installs them here,
         // its first node's start, as the host it is)
         crate::machine::install(Arc::new(crate::os::Os::default()));
         crate::net::install(Arc::new(crate::os::Net::default()));
+        crate::cipher::install(&crate::crypto::Aes); // (Spark SQL's aes_encrypt: `sparksql::aes`)
         // (what this node does when it must stop or start again, and what its stop waits for: its lakes and its member hold it)
         let routed = host.as_ref().is_some_and(crate::node::Host::keeps_beside); // (its host reaches it in this process: no door of its own, `Options::database`)
         let here = crate::node::native_with(!lives, settings, host, &given);

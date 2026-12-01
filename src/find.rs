@@ -74,6 +74,10 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope)
                 routine_parts(&routines[&o.lake], o)
             }
             "type" => type_parts(l, o).await?,
+            "schema" => match l.cat.get::<crate::ddl::Schema>(&crate::ddl::schema_key(&o.name)).await? {
+                Some(s) => question_parts(o, &s.questions, scope),
+                None => vec![],
+            },
             _ => vec![],
         };
         out.extend(more);
@@ -187,7 +191,16 @@ async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here
             out.push(part(o, if link { "link" } else { "key" }, c.name.clone(), None, None, Some(c.def(&ident))));
         }
     }
+    if partial.is_none() {
+        out.extend(question_parts(o, stored.as_ref().map_or(&[][..], |v| &v.questions), scope)); // (a caller granted some columns: none, as they may name others)
+    }
     Ok(out)
+}
+
+/// A schema's or a view's questions (`questions.rs`): each its name, its words as its comment, and its query as its
+/// definition for a caller who may see code (`views::code_for_caller`).
+fn question_parts(o: &Object, questions: &[crate::questions::Question], scope: &crate::rights::Scope) -> Vec<PartRow> {
+    questions.iter().map(|q| part(o, "question", q.name.clone(), None, Some(q.text.clone()), crate::views::code_for_caller(scope, || q.sql.clone()))).collect()
 }
 
 /// The name an object is reached by from this lake: its own name here, `lake.schema.name` in another.
@@ -380,23 +393,36 @@ fn found_rows(all: &[Found]) -> String {
     format!("(SELECT * FROM (VALUES {values}) AS find(\"rank\", \"is\", kind, lake, schema, object, name, about, matched){only})")
 }
 
-/// The catalog's tools for agents (MCP), each a query: `find` now.
+/// The catalog's tools for agents (MCP), each a query: `find`, `questions` and `values` now.
 pub fn mcp_tools() -> Vec<Value> {
     vec![j!({"name": "find", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "words to look for"},
             "kind": {"type": "string", "description": "only this kind: table, view, column, key, link, …"}}, "required": ["text"]},
         "description": "Find tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, \
             and the concepts Pondra has under other products' names (\"field\" finds column, \"relationship\" finds link). \
-            Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."})]
+            Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
+        j!({"name": "questions", "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema"}}, "required": []},
+        "description": "The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. \
+            Each row: schema, object, name, question (in words), sql (the query that answers it; run it with query)."}),
+        j!({"name": "values", "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "the table or view, as SQL names it, e.g. sales or crm.sales"},
+            "column": {"type": "string", "description": "the column to read"},
+            "text": {"type": "string", "description": "words in the value, any case"},
+            "limit": {"type": "integer", "description": "at most this many values, 20 by default, 200 at most"}}, "required": ["object", "column", "text"]},
+        "description": "The distinct values of a column that contain the text (any case), to find how a value is written before filtering on it ('acme' finds 'ACME Corp.'). \
+            Each row: value. It runs SELECT DISTINCT column … ILIKE '%text%' as your query does, so it shows only what you may read."})]
 }
 
 /// Is `name` one of the catalog's tools?
-pub fn is_tool(name: &str) -> bool { name == "find" }
+pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values") }
 
 /// The SQL a catalog tool runs, from its arguments.
 pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
     match name {
         "find" => find_call(args),
+        "questions" => questions_call(args),
+        "values" => values_call(args),
         other => bail!("no catalog tool {other}"),
     }
 }
@@ -409,14 +435,66 @@ fn find_call(args: &Value) -> Result<String> {
     Ok(format!("SELECT * FROM pondra.find({}{kind})", quote(text)))
 }
 
+/// `questions`' arguments as its call: the verified questions (`pondra.parts`, `kind = 'question'`), one object's when named.
+fn questions_call(args: &Value) -> Result<String> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let object = args["object"].as_str().map(|o| format!(" AND object = {}", quote(o))).unwrap_or_default();
+    Ok(format!("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question'{object} ORDER BY schema, object, name"))
+}
+
+/// `values`' arguments as its call: the distinct values of a column that contain the text. The object's and the
+/// column's names are quoted as identifiers (`quote_ident`, each `"` doubled); the text is a literal with `'` doubled,
+/// and its `%`, `_` and `\` escaped, so they match themselves.
+fn values_call(args: &Value) -> Result<String> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let object = args["object"].as_str().context("values takes object: the table or view, as SQL names it")?;
+    let column = args["column"].as_str().context("values takes column: the column to read")?;
+    let text = args["text"].as_str().context("values takes text: words in the value")?;
+    let limit = args["limit"].as_i64().unwrap_or(20);
+    ensure!(limit >= 1, "values takes a limit of at least 1");
+    let limit = limit.min(200);
+    let object = object.split('.').map(quote_ident).collect::<Vec<_>>().join(".");
+    let column = quote_ident(column);
+    let escaped = text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    Ok(format!("SELECT DISTINCT {column} AS value FROM {object} WHERE CAST({column} AS VARCHAR) ILIKE {} ESCAPE '\\' ORDER BY 1 LIMIT {limit}", quote(&format!("%{escaped}%"))))
+}
+
+/// One part of a name, always quoted: `"` doubled inside.
+fn quote_ident(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
+
 /// `pondra.objects` and, when `parts` (a query names it), `pondra.parts`, as batches of `all`'s rows.
-pub async fn batches(lake: &Lake, all: &[Object], parts: bool, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
+pub async fn batches(lake: &Lake, all: &[Object], (parts, tags): (bool, bool), scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
     let mut out = vec![("objects", objects_batch(all)?)];
-    if parts {
-        out.push(("parts", parts_batch(&self::parts(lake, all, scope).await?)?));
+    if parts || tags {
+        let rows = self::parts(lake, all, scope).await?; // (a column's tags are shown where the column is: `partial_columns`)
+        if parts {
+            out.push(("parts", parts_batch(&rows)?));
+        }
+        if tags {
+            out.push(("tags", tags_batch(all, &rows)?));
+        }
     }
     Ok(out)
 }
+
+/// `pondra.tags` as a batch: one row per tag (`store::tags`) of an object, its `column_name` null, then of a column or a
+/// measure of one; `kind` is the object's, and `value` null for a tag that has none.
+fn tags_batch(all: &[Object], parts: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    let tagged = |about: Option<&crate::store::About>| about.into_iter().flat_map(crate::store::tags).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect::<Vec<_>>();
+    let mut rows: Vec<[Option<String>; 7]> = vec![];
+    for o in all {
+        rows.extend(tagged(o.about.as_ref()).into_iter().map(|(t, v)| [Some(o.kind.to_string()), Some(o.lake.clone()), o.schema.clone(), Some(o.name.clone()), None, Some(t), v]));
+    }
+    for p in parts {
+        rows.extend(tagged(p.about.as_ref()).into_iter().map(|(t, v)| [Some(p.object_kind.to_string()), Some(p.lake.clone()), p.schema.clone(), Some(p.object.clone()), Some(p.name.clone()), Some(t), v]));
+    }
+    let column = |i: usize| Arc::new(rows.iter().map(|r| r[i].clone()).collect::<StringArray>()) as ArrayRef;
+    Ok(RecordBatch::try_from_iter(TAGS_COLUMNS.iter().enumerate().map(|(i, n)| (n.to_string(), column(i))))?)
+}
+
+/// `pondra.tags`' columns, in order.
+const TAGS_COLUMNS: [&str; 7] = ["kind", "lake", "schema", "object", "column_name", "tag", "value"]; // (`column_name`, as information_schema has it: `column` is a word Postgres keeps)
 
 /// The registry's keys of what `part` may say it means, now (`about.rs`): a column of `pondra.objects` or `parts` each.
 fn meant_keys(part: crate::about::Part) -> Vec<&'static str> {
@@ -476,6 +554,23 @@ mod tests {
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {
         PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None, about: None }
+    }
+
+    /// `pondra.tags`: a row per tag, an object's own with no column_name, a column's with its object's kind, a value
+    /// null where the tag has none; an object or a column with none has no row.
+    #[test]
+    fn tags_are_a_row_each() {
+        use datafusion::arrow::array::{Array, AsArray};
+        let tagged = |t: &[(&str, Option<&str>)]| Some(crate::store::About::from([(crate::store::TAGS.to_string(), serde_json::Value::Object(t.iter().map(|(n, v)| (n.to_string(), serde_json::json!(v))).collect()))]));
+        let objects = [Object { about: tagged(&[("certified", None)]), ..object("table", "sales", None) }, object("table", "plain", None)];
+        let parts = [PartRow { about: tagged(&[("domain", Some("sales")), ("pii", None)]), ..column("email", None) }, column("amount", None)];
+        let b = tags_batch(&objects, &parts).unwrap();
+        let cell = |c: &str, r: usize| { let a = b.column_by_name(c).unwrap().as_string::<i32>(); a.is_valid(r).then(|| a.value(r).to_string()) };
+        let rows: Vec<Vec<Option<String>>> = (0..b.num_rows()).map(|r| TAGS_COLUMNS.iter().map(|c| cell(c, r)).collect()).collect();
+        let row = |v: [Option<&str>; 7]| v.map(|c| c.map(str::to_string)).to_vec();
+        assert_eq!(rows, [row([Some("table"), Some("lake"), None, Some("sales"), None, Some("certified"), None]),
+                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("domain"), Some("sales")]),
+                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("pii"), None])]);
     }
 
     #[test]
@@ -540,5 +635,27 @@ mod tests {
         assert_eq!(sql(j!({"text": "it's", "kind": "column"})), Ok("SELECT * FROM pondra.find('it''s', kind => 'column')".to_string()));
         assert!(sql(j!({})).is_err());
         assert!(is_tool("find") && !is_tool("query"));
+    }
+
+    #[test]
+    fn the_questions_tool_reads_the_parts() {
+        let sql = |args: Value| mcp_sql("questions", &args).map_err(|e| e.to_string());
+        assert_eq!(sql(j!({})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' ORDER BY schema, object, name".to_string()));
+        assert_eq!(sql(j!({"object": "o'k"})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' AND object = 'o''k' ORDER BY schema, object, name".to_string()));
+        assert!(is_tool("questions"));
+    }
+
+    #[test]
+    fn the_values_tool_quotes_what_it_is_given() {
+        let sql = |args: Value| mcp_sql("values", &args).map_err(|e| e.to_string());
+        assert_eq!(sql(j!({"object": "crm.sales", "column": "region", "text": "ac"})),
+                   Ok("SELECT DISTINCT \"region\" AS value FROM \"crm\".\"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%ac%' ESCAPE '\\' ORDER BY 1 LIMIT 20".to_string()));
+        assert_eq!(sql(j!({"object": "o\"k", "column": "c\"ol", "text": "it's", "limit": 500})),
+                   Ok("SELECT DISTINCT \"c\"\"ol\" AS value FROM \"o\"\"k\" WHERE CAST(\"c\"\"ol\" AS VARCHAR) ILIKE '%it''s%' ESCAPE '\\' ORDER BY 1 LIMIT 200".to_string()));
+        assert_eq!(sql(j!({"object": "sales", "column": "region", "text": "50%_off\\"})),
+                   Ok("SELECT DISTINCT \"region\" AS value FROM \"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%50\\%\\_off\\\\%' ESCAPE '\\' ORDER BY 1 LIMIT 20".to_string()));
+        assert!(sql(j!({"object": "sales", "text": "x"})).unwrap_err().contains("column"));
+        assert!(sql(j!({"object": "sales", "column": "region", "text": "x", "limit": 0})).is_err());
+        assert!(is_tool("values"));
     }
 }

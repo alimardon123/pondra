@@ -6,7 +6,9 @@
 Reads each table's folder (`<data>/<table>/*.parquet`, as tpch_parts.sh copied them) afresh for every
 query, as tools/bench/tpch.py does, best of --runs; the last line printed is one JSON object, the
 time and the row count of each query. `--queries` is scale.py's JSON of {number: SQL}, q15's view
-already a CTE (driver.queries).
+already a CTE (driver.queries). With `--cache`, each table is cached and counted once before any query
+is timed, so the times see the data in memory (as Pondra's hot columns), and the JSON gains `cached`
+and `cache_s` (the seconds that took).
 """
 import argparse, json, time
 
@@ -16,14 +18,22 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--data", required=True)
 ap.add_argument("--queries", required=True)
 ap.add_argument("--runs", type=int, default=3)
+ap.add_argument("--cache", action="store_true", help="cache each table and count it before the timed runs")
 A = ap.parse_args()
 
 from pyspark.sql import SparkSession  # (spark-submit brings pyspark; nothing is pip-installed)
 
 spark = SparkSession.builder.appName("tpch").getOrCreate()
 spark.sparkContext.setLogLevel("ERROR")
+cache_s = 0.0
 for t in TABLES:
-    spark.read.parquet(f"{A.data}/{t}").createOrReplaceTempView(t)
+    df = spark.read.parquet(f"{A.data}/{t}")
+    if A.cache:  # (cached and counted before any query is timed: the timings see it in memory)
+        t0 = time.time()
+        df.cache().count()
+        cache_s += time.time() - t0
+    df.createOrReplaceTempView(t)
+cache_s = round(cache_s, 3)
 times, rows = {}, {}
 for i, q in json.load(open(A.queries)).items():
     best = None
@@ -33,5 +43,8 @@ for i, q in json.load(open(A.queries)).items():
         best = min(best or 1e9, time.time() - t)
     times[i], rows[i] = round(best, 3), len(res)
     print(f"q{i} {times[i]}s {rows[i]} rows", flush=True)
-print(json.dumps({"times": times, "rows": rows, "version": spark.version, "cores": spark.sparkContext.defaultParallelism}))
+summary = {"times": times, "rows": rows, "version": spark.version, "cores": spark.sparkContext.defaultParallelism}
+if A.cache:
+    summary.update(cached=True, cache_s=cache_s)
+print(json.dumps(summary))
 spark.stop()

@@ -41,7 +41,10 @@ use std::time::Duration;
 /// Parquet (`FORMATS`).
 /// 11: a keyed table's history files (`DataFile::until`, `TableMeta::versions`, step 5 I2), which a node from before takes
 /// for the table's own files, its old versions and deletes back in its rows (`HISTORY`, 11-30 audit H1).
-pub const FORMAT: u32 = 11;
+/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Schema::about`, `StoredView::own`,
+/// `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry again (`MEANING`, 12-01
+/// audit M8).
+pub const FORMAT: u32 = 12;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -71,6 +74,13 @@ pub const FORMATS: u32 = 10;
 /// (`tier::keeps_past`), which a node from before takes for the table's files. A lake moves to it only by `require`, at the
 /// round a keyed table first keeps its past.
 pub const HISTORY: u32 = 11;
+
+/// The format whose tables, views and schemas keep what they mean on their own entries (`about.rs`), and views and
+/// schemas their questions (`questions.rs`): a node from before reads those entries but drops them when it writes one
+/// again, as a leader's tier round writes a table's. A table's columns' meaning is on their records, which format 6
+/// (`LISTS`) keeps whole. A lake moves to it only by `require`, when an object's own meaning or a question is first
+/// written.
+pub const MEANING: u32 = 12;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -186,25 +196,61 @@ pub async fn require(lake: &Lake, n: u32, what: &str) -> Result<()> { ask(lake, 
 /// later (a keyed table's making, which a statement waits for: its tier rounds ask again, `tier::past_from_making`).
 pub async fn require_now(lake: &Lake, n: u32, what: &str) -> Result<()> { ask(lake, n, what, Duration::ZERO).await }
 
+/// `require` for a leader's own upkeep, which does without what it can't have yet but must tell "not now" from "can't
+/// tell": whether the lake is at format `n` (moved to it now), false while a node of this cluster runs a release that
+/// knows only an older one, and an error when that can't be told (the catalog unread, or a leader that only just took
+/// over and hasn't looked in 15 s). A caller that lets something go on false must not on an error (12-01 audit H2: a
+/// keyed table's past was let go for a leader's first seconds, and later read as whole).
+pub async fn reached(lake: &Lake, n: u32) -> Result<bool> {
+    match look(lake, n, Duration::from_secs(15)).await? {
+        Look::At => Ok(true),
+        Look::May => set(lake, n).await.map(|_| true),
+        Look::Older(_) => Ok(false),
+        Look::NotYet => anyhow::bail!("the lake's format: this leader hasn't looked at its nodes' releases yet"),
+    }
+}
+
 async fn ask(lake: &Lake, n: u32, what: &str, wait: Duration) -> Result<()> {
+    let ready = match look(lake, n, wait).await? {
+        Look::At => return Ok(()),
+        Look::May => return set(lake, n).await,
+        Look::Older(ready) => ready,
+        Look::NotYet => 0, // (refused, never guessed)
+    };
+    anyhow::bail!(
+        "{what} needs the lake at format {n}, and a node of this cluster runs a Pondra that knows only format {ready}: once every node runs Pondra {VERSION} or newer, ask again (the lake stays as it is, so the release before still opens it)"
+    )
+}
+
+/// What a leader may do with the lake's format (`look`).
+enum Look {
+    /// It is at it already.
+    At,
+    /// Move to it: every node knows it.
+    May,
+    /// Stay below it: a node knows only this one.
+    Older(u32),
+    /// Can't tell: no look at the nodes' releases came in time (`raise`).
+    NotYet,
+}
+
+/// Whether the lake may be at format `n`, waiting up to `wait` for a leader's first look at its nodes (`raise`).
+async fn look(lake: &Lake, n: u32, wait: Duration) -> Result<Look> {
     use std::sync::atomic::Ordering::Relaxed;
     if of(&lake.cat).await?.format >= n {
-        return Ok(());
+        return Ok(Look::At);
     }
     let started = crate::clock::Instant::now();
     while lake.format.ready.load(Relaxed) == 1 && started.elapsed() < wait {
         tokio::time::sleep(Duration::from_millis(100)).await; // (the first look: `raise`)
     }
-    let ready = match lake.format.ready.load(Relaxed) {
-        0 => known(),
-        1 => 0, // (no look in 15 s: refused, never guessed)
-        r => r - 2,
-    };
-    anyhow::ensure!(
-        n <= ready,
-        "{what} needs the lake at format {n}, and a node of this cluster runs a Pondra that knows only format {ready}: once every node runs Pondra {VERSION} or newer, ask again (the lake stays as it is, so the release before still opens it)"
-    );
-    set(lake, n).await
+    Ok(match lake.format.ready.load(Relaxed) {
+        1 => Look::NotYet,
+        r => match if r == 0 { known() } else { r - 2 } {
+            ready if n <= ready => Look::May,
+            ready => Look::Older(ready),
+        },
+    })
 }
 
 /// A heartbeat's answer: each live member's release, as JSON (`Cluster::releases`), which a follower spreads its queries by

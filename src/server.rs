@@ -94,7 +94,9 @@ pub fn router(app: App) -> Router {
             let process = crate::node_metrics::sees_process(&app.lake, &scope_of(who)).await; // (the process's samples: whoever runs the nodes')
             crate::prometheus::render(&app, process).await.map_err(E)
         }))
-        .route("/metrics/tables", get(|State(app): State<App>| async move { crate::prometheus::tables(&app).await.map_err(E) }))
+        .route("/metrics/tables", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
+            crate::prometheus::tables(&app, &scope_of(who)).await.map_err(E)
+        }))
         .route("/cluster/commit", post(commit))
         .route("/cluster/log", get(feed))
         .route("/cluster/kv", get(kv))
@@ -882,7 +884,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
         None => crate::rules::LeftOut::None,
     };
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
-    let queued = writer.put(crate::rules::Rows::Named(batch, left_out), Src { producer: p.producer, seq: p.seq, prev: p.prev }).await?;
+    let queued = writer.put(crate::rules::Rows::Named(batch, left_out), Src { producer: p.producer, seq: p.seq, prev: p.prev, door: true }).await?;
     Ok(Json(queued.ack.await?))
 }
 

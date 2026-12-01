@@ -11,7 +11,7 @@
 //! `SHOW CREATE` writes it back (`objects::about_sql`).
 
 use crate::registry::Section;
-use crate::store::{table_key, About, Lake, TableMeta};
+use crate::store::{table_key, About, Lake, TableMeta, TAGS};
 use crate::words::Words;
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context, Result};
@@ -65,9 +65,19 @@ impl Part {
 /// Every part: `label`, `synonyms` and `instructions` may be said of any.
 pub const EVERY: &[Part] = &[Part::Column, Part::Table, Part::View, Part::Schema];
 
+/// The key a change of tags writes beside its object's entry, the time it was made: it moves the catalog's rights version
+/// (`RIGHTS`), so a principal's masks, which step 6's rules draw from tags, are made again.
+pub const TAGGED: &str = "tg/at";
+
+/// The records this file writes beside the objects' entries (`records`).
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "tg/", owner: "about", holds: "when tags last changed (tg/at): a change moves the rights version" }];
+
+/// Its prefixes whose records say who may do what (`records::Rights`): a tag can name the columns a rule masks.
+pub const RIGHTS: &[&str] = &["tg/"];
+
 /// The names a key may not take: `pondra.parts`' own columns, and the fields MCP's `list_tables` writes beside a
 /// column's and an object's meaning (`find::parts_batch`, `mcp::list`), so a key never stands in for one.
-const TAKEN: &[&str] = &["kind", "lake", "schema", "object", "object_kind", "name", "type", "comment", "definition", "columns", "sql", "about", "table", "view", "key", "merge"];
+const TAKEN: &[&str] = &["kind", "lake", "schema", "object", "object_kind", "name", "type", "comment", "definition", "columns", "sql", "about", "table", "view", "key", "merge", TAGS];
 
 /// The registry's keys of what things mean, each name once.
 #[derive(Default)]
@@ -102,9 +112,10 @@ pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
 }
 
 /// Where the statement names its object: the kind as written, which the object must be.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum On {
+    #[default]
     Table,
     View,
     MaterializedView,
@@ -131,9 +142,10 @@ impl On {
     }
 }
 
-/// One `ALTER … [ALTER COLUMN c] SET (…) | RESET (…)`, as the leader carries it out: the object, its column (none: the
-/// object itself), the keys set (in the order written) and the keys taken off.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// One `ALTER … [ALTER COLUMN c] SET (…) | RESET (…) | SET TAG … | UNSET TAG …`, as the leader carries it out: the
+/// object, its column (none: the object itself), the keys set (in the order written) and the keys taken off, the tags
+/// set (a name, a value if one) and the tags taken off.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Change {
     pub on: On,
     pub name: String,
@@ -143,9 +155,16 @@ pub struct Change {
     pub set: Vec<(String, Value)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reset: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag: Vec<(String, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untag: Vec<String>,
 }
 
 impl Change {
+    /// Does it set or take off a tag?
+    fn tags(&self) -> bool { !self.tag.is_empty() || !self.untag.is_empty() }
+
     /// What its keys are said of.
     fn part(&self) -> Part {
         match self.column {
@@ -163,9 +182,16 @@ impl Change {
 
 /// `ALTER TABLE | VIEW | MATERIALIZED VIEW t ALTER [COLUMN] c SET (key = value, …) | RESET (key, …)`, `ALTER VIEW |
 /// MATERIALIZED VIEW | SCHEMA x SET (…) | RESET (…)` and `ALTER TABLE t RESET (…)`, read against the registry's keys
-/// (`Keys`). A table's own `SET (…)` is sqlparser's, beside its options (`table_set`).
+/// (`Keys`), and `SET TAG …` and `UNSET TAG …` on each of them (`tagged`). A table's own `SET (…)` is sqlparser's,
+/// beside its options (`table_set`).
 pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
-    let c = read_in(w, keys())?;
+    let c = read_in(w, keys()).map_err(|e| match e.chain().any(|c| c.is::<crate::codes::Coded>()) {
+        true => e,
+        false => crate::codes::coded("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)
+    })?;
+    if c.on == On::Table && c.column.is_none() && !c.reset.is_empty() && c.reset.iter().all(|k| option(k)) {
+        return Ok(Stmt::SetOptions(c.name, c.reset.into_iter().map(|k| (k, String::new())).collect())); // (`ALTER TABLE t RESET (ttl)`: `SET (ttl = '')`, `write::alter_spec`)
+    }
     Ok(Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]))
 }
 
@@ -193,9 +219,11 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
         }
         false => None,
     };
-    let mut c = Change { on, name, column, set: vec![], reset: vec![] };
+    let mut c = Change { on, name, column, ..Default::default() };
     let form = format!("{} SET (key = value, …) | RESET (key, …)", c.named());
-    if w.is("set") {
+    if ["UNSET", "SET TAG", "SET TAGS"].iter().any(|p| w.begins(&p.split(' ').collect::<Vec<_>>())) {
+        tagged(w, &mut c)?;
+    } else if w.is("set") {
         for (key, value) in options(w.rest()).map_err(|e| anyhow::anyhow!("{e} ({form})"))? {
             let k = key_named(keys, &key, &c)?;
             c.set.push((key, valued(k, value)?));
@@ -203,9 +231,21 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
     } else {
         w.expect("reset").map_err(|e| anyhow::anyhow!("{e} ({form})"))?;
         w.expect_sym('(')?;
+        let table = c.on == On::Table && c.column.is_none();
         loop {
-            let key = w.part()?;
-            key_named(keys, &key, &c)?;
+            let mut key = w.part()?;
+            while table && w.sym('.') {
+                key = format!("{key}.{}", w.part()?); // (another engine's property: write.delete.mode)
+            }
+            match table && option(&key) {
+                true => {} // (one of its options: `read` sends the list as SET's, each '')
+                false if table && !meant(keys, &key) => {
+                    return Err(crate::codes::coded("42601", format!("{key}: ALTER TABLE {} RESET takes its options ({}, other engines' properties such as write.delete.mode){}", c.name, and_listed(TABLE_OPTIONS), keys_of_tables(keys))));
+                }
+                false => {
+                    key_named(keys, &key, &c)?;
+                }
+            }
             c.reset.push(key);
             if !w.sym(',') {
                 break;
@@ -214,9 +254,68 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
         w.expect_sym(')')?;
         w.sym(';');
         w.done()?;
+        if let (Some(o), Some(m)) = (c.reset.iter().find(|k| table && option(k)), c.reset.iter().find(|k| !(table && option(k)))) {
+            let t = &c.name;
+            return Err(crate::codes::coded("0A000", format!("{m} is what {t} means and {o} one of its options: take them off in two statements, ALTER TABLE {t} RESET ({m}) and ALTER TABLE {t} RESET ({o})")));
+        }
     }
     twice(&c)?;
     Ok(c)
+}
+
+/// One of a table's own options (`ALTER TABLE t SET (…)`), or another engine's property (`write.delete.mode`).
+fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') }
+
+/// `SET TAG name [= 'value'], …` and `UNSET TAG name, …`, after the object: each name as an identifier is (a bare one
+/// in lower case), each value a quoted string. Databricks' `SET TAGS ('name' = 'value', 'name')` and `UNSET TAGS
+/// ('name', …)` read into the same change, each name as written.
+fn tagged(w: &mut Words, c: &mut Change) -> Result<()> {
+    let set = w.is("set");
+    if !set {
+        w.expect("unset")?;
+    }
+    let listed = match () {
+        _ if w.is("tags") => true,
+        _ => {
+            w.expect("tag")?;
+            false
+        }
+    };
+    if listed {
+        w.expect_sym('(')?;
+    }
+    loop {
+        let name = match listed {
+            true => w.string()?,
+            false => w.part()?,
+        };
+        if set {
+            let value = match w.sym('=') {
+                true => {
+                    let near = w.near();
+                    Some(w.string().map_err(|_| crate::codes::coded("42601", format!("tag {name}: its value is a quoted string ('…'), {near}")))?)
+                }
+                false => None,
+            };
+            c.tag.push((name, value));
+        } else {
+            c.untag.push(name);
+        }
+        if !w.sym(',') {
+            break;
+        }
+    }
+    if listed {
+        w.expect_sym(')')?;
+    }
+    w.sym(';');
+    w.done()?;
+    let mut seen: Vec<&str> = c.tag.iter().map(|(t, _)| t.as_str()).chain(c.untag.iter().map(String::as_str)).collect();
+    seen.sort_unstable();
+    match seen.windows(2).find(|p| p[0] == p[1]) {
+        Some(p) => Err(crate::codes::coded("42601", format!("tag {} is given twice", p[0]))),
+        None => Ok(()),
+    }
 }
 
 /// A key given twice in one statement is refused.
@@ -229,13 +328,13 @@ fn twice(c: &Change) -> Result<()> {
     }
 }
 
-/// Does `ALTER TABLE t SET (…)`'s list say what the table means (a key of `Keys`, or `comment`)? Then it is
-/// `table_set`'s, else the table's options' (`write.rs`).
+/// Does `ALTER TABLE t SET (…)`'s list say what the table means (a key of `Keys`, or `comment`, or `tags`, which
+/// `key_named` refuses pointing at SET TAG)? Then it is `table_set`'s, else the table's options' (`write.rs`).
 pub(crate) fn says_meaning(options: &[ast::SqlOption]) -> bool {
     options.iter().any(|o| matches!(o, ast::SqlOption::KeyValue { key, .. } if meant(keys(), &key.value.to_lowercase())))
 }
 
-fn meant(keys: &[&Key], k: &str) -> bool { k == "comment" || keys.iter().any(|key| key.name == k) }
+fn meant(keys: &[&Key], k: &str) -> bool { k == "comment" || k == TAGS || keys.iter().any(|key| key.name == k) }
 
 /// `ALTER TABLE t SET (…)` when its list says what the table means (`says_meaning`; sqlparser reads it, as it reads the
 /// table's options). Its options in the same list are refused, naming which is which.
@@ -247,7 +346,7 @@ pub(crate) fn table_set(name: String, options: &[ast::SqlOption]) -> Stmt {
 }
 
 fn table_set_in(keys: &[&Key], name: String, options: &[ast::SqlOption]) -> Result<Change> {
-    let mut c = Change { on: On::Table, name, column: None, set: vec![], reset: vec![] };
+    let mut c = Change { on: On::Table, name, ..Default::default() };
     let mut option = None;
     for o in options {
         match o {
@@ -287,7 +386,7 @@ fn options(rest: &str) -> Result<Vec<(String, ast::Expr)>> {
     Ok(out)
 }
 
-/// A table's own options (`ALTER TABLE t SET (…)`): its RESET takes off what it means, not these (yet).
+/// A table's own options (`ALTER TABLE t SET (…)`), which its RESET takes off too (`read`).
 const TABLE_OPTIONS: &[&str] = &["publish", "cluster_by", "ttl", "order_by", "retention", "partition_by", "file_format"];
 
 /// `comment`: the core's own key, of every part, with or without the semantic extension. It writes the field `COMMENT ON`
@@ -301,8 +400,8 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     if name == COMMENT.name {
         return Ok(&COMMENT);
     }
-    if c.on == On::Table && c.column.is_none() && (TABLE_OPTIONS.contains(&name) || name.contains('.')) {
-        return Err(crate::codes::coded("0A000", format!("{name} is one of {}'s options: ALTER TABLE {} SET ({name} = …) changes it, and RESET takes off what the table means (label, …)", c.name, c.name)));
+    if name == TAGS {
+        return Err(crate::codes::coded("42601", format!("tags are set with SET TAG: {} SET TAG certified, domain = 'sales'", c.named())));
     }
     let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect();
     match keys.iter().find(|k| k.name == name) {
@@ -318,8 +417,10 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
 
 /// What a table's `SET (…)` takes beyond its options, for the refusal of a key that is neither (`write::alter_spec`):
 /// `, and what it means: label, synonyms, instructions and hierarchy`. Empty without the semantic extension.
-pub(crate) fn table_keys_said() -> String {
-    let now: Vec<&str> = keys().iter().filter(|k| k.later.is_none() && k.on.contains(&Part::Table)).map(|k| k.name).collect();
+pub(crate) fn table_keys_said() -> String { keys_of_tables(keys()) }
+
+fn keys_of_tables(keys: &[&Key]) -> String {
+    let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&Part::Table)).map(|k| k.name).collect();
     match now.is_empty() {
         true => String::new(),
         false => format!(", and what it means: {}", and_listed(&now)),
@@ -404,7 +505,8 @@ pub fn kept(mut own: About, has: &dyn Fn(&str) -> bool) -> About {
     own
 }
 
-/// `about` with `c`'s keys set and taken off: an empty string or list takes a key off as RESET does.
+/// `about` with `c`'s keys set and taken off (an empty string or list takes a key off as RESET does), and its tags: the
+/// one writer of `TAGS` (`store::tags` reads them).
 fn changed(mut about: About, c: &Change) -> About {
     for k in &c.reset {
         about.remove(k);
@@ -415,6 +517,19 @@ fn changed(mut about: About, c: &Change) -> About {
             Value::Array(a) if a.is_empty() => about.remove(k),
             v => about.insert(k.clone(), v.clone()),
         };
+    }
+    if c.tags() {
+        let mut tags: std::collections::BTreeMap<String, Value> = match about.remove(TAGS) {
+            Some(Value::Object(t)) => t.into_iter().collect(),
+            _ => Default::default(),
+        };
+        for t in &c.untag {
+            tags.remove(t);
+        }
+        tags.extend(c.tag.iter().map(|(t, v)| (t.clone(), v.clone().map_or(Value::Null, Value::String))));
+        if !tags.is_empty() {
+            about.insert(TAGS.into(), Value::Object(tags.into_iter().collect())); // (in name order, as written back)
+        }
     }
     about
 }
@@ -462,7 +577,8 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
                 (v.own.clone(), crate::objects::comment_key("relation", &name))
             }
         };
-        commit(lake, (crate::ddl::query_key(&name), crate::store::json(&v)), (noted, &comment)).await?;
+        kept_on_entry(lake, !v.own.is_empty() || !v.about.is_empty()).await?;
+        commit(lake, (crate::ddl::query_key(&name), crate::store::json(&v)), (noted, &comment), c.tags()).await?;
         return Ok(answer(&c, &name, &about, &comment));
     }
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else {
@@ -485,8 +601,20 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             (m.about.clone(), crate::objects::comment_key("relation", &name))
         }
     };
-    commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment)).await?;
+    kept_on_entry(lake, !m.about.is_empty()).await?; // (its columns' is on their records: format 6 keeps it whole)
+    commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
+}
+
+/// Before an entry that keeps what a table, a view or a schema means, or a view's columns (`keeps`), is written: the lake at
+/// `format::MEANING`, so no node of a release before is left to write the entry again without it (12-01 audit M8). Refused
+/// by name while one runs; an entry that keeps none (its meaning all taken off) asks nothing.
+pub async fn kept_on_entry(lake: &Lake, keeps: bool) -> Result<()> {
+    if !keeps {
+        return Ok(());
+    }
+    let what = "what a table, a view or a schema means";
+    crate::format::require(lake, crate::format::MEANING, what).await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))
 }
 
 /// `c`'s `comment` key, taken out of its change (it is never a key of the meaning's map): Some(Some(text)) sets the
@@ -501,9 +629,14 @@ fn comment_of(c: &mut Change) -> Option<Option<String>> {
     }
 }
 
-/// The entry, and its comment as `comment_of` says under its key (`objects::comment_key`), in one commit.
-async fn commit(lake: &Lake, entry: (String, Vec<u8>), (noted, comment): (String, &Option<Option<String>>)) -> Result<()> {
+/// The entry, and its comment as `comment_of` says under its key (`objects::comment_key`), in one commit. A change of
+/// tags writes `TAGGED` too, so the rights version moves (`records::Rights`): a principal's masks, which step 6's rules
+/// draw from tags, are made again (L3, 12-01).
+async fn commit(lake: &Lake, entry: (String, Vec<u8>), (noted, comment): (String, &Option<Option<String>>), tags: bool) -> Result<()> {
     let (mut puts, mut gone) = (vec![entry], vec![]);
+    if tags {
+        puts.push((TAGGED.into(), crate::store::json(&crate::log::now_ms())));
+    }
     match comment {
         Some(Some(text)) => puts.push((noted, crate::store::json(text))),
         Some(None) => gone.push(noted),
@@ -524,7 +657,8 @@ async fn schema(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Resu
         return Err(crate::codes::coded("3F000", crate::ddl::no_schema(&name)));
     };
     s.about = changed(std::mem::take(&mut s.about), &c);
-    commit(lake, (key, crate::store::json(&s)), (crate::objects::comment_key("schema", &name), &comment)).await?;
+    kept_on_entry(lake, !s.about.is_empty()).await?;
+    commit(lake, (key, crate::store::json(&s)), (crate::objects::comment_key("schema", &name), &comment), c.tags()).await?;
     Ok(answer(&c, &name, &s.about, &comment))
 }
 
@@ -550,6 +684,7 @@ pub async fn before_replace(lake: &Lake, name: &str) -> Result<Option<(About, Ve
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(None) };
     let d = m.described();
     let columns: Vec<(String, About)> = d.live().filter_map(|(s, n, _)| Some((n.to_string(), d.col(s)?.about.as_deref()?.clone()))).collect();
+    kept_on_entry(lake, !m.about.is_empty()).await?; // (before it is replaced: `carry` puts it on the new entry)
     Ok((!m.about.is_empty() || !columns.is_empty()).then(|| (m.about.clone(), columns)))
 }
 
@@ -669,7 +804,7 @@ fn inline_in(keys: &[&Key], view: &str, q: &mut ast::Query) -> Result<Vec<Change
             let ast::SelectItem::ExprWithAlias { alias, .. } = item else { continue };
             let Some((value, said)) = alias.value.split_once(INLINE).map(|(v, s)| (v.to_string(), s.to_string())) else { continue };
             let said: Said = serde_json::from_str(&said).context("what an output says")?;
-            let mut c = Change { on: On::View, name: view.to_string(), column: Some(said.column), set: vec![], reset: vec![] };
+            let mut c = Change { on: On::View, name: view.to_string(), column: Some(said.column), ..Default::default() };
             for (key, value) in options(&said.list)? {
                 let k = key_named(keys, &key, &c)?;
                 c.set.push((key, valued(k, value)?));
@@ -838,7 +973,9 @@ mod tests {
         assert_eq!((comment_of(&mut c), c.set.len()), (Some(Some("Orders, one a row".to_string())), 1), "a comment is COMMENT ON's, never the map's");
         let mut c = read_in(&mut Words::of("ALTER TABLE t ALTER COLUMN c RESET (comment)").unwrap(), &[]).unwrap();
         assert_eq!((comment_of(&mut c), c.reset.len()), (Some(None), 0), "the core's own key, without the semantic extension too");
-        assert_eq!(said("ALTER TABLE t RESET (ttl)"), "ttl is one of t's options: ALTER TABLE t SET (ttl = …) changes it, and RESET takes off what the table means (label, …)");
+        assert_eq!(read("ALTER TABLE t RESET (ttl, write.delete.mode)").unwrap().reset, ["ttl", "write.delete.mode"], "a table's options, which `read` sends as SET's");
+        assert_eq!(said("ALTER TABLE t RESET (label, ttl)"), "label is what t means and ttl one of its options: take them off in two statements, ALTER TABLE t RESET (label) and ALTER TABLE t RESET (ttl)");
+        assert_eq!(said("ALTER TABLE t RESET (tll)"), "tll: ALTER TABLE t RESET takes its options (publish, cluster_by, ttl, order_by, retention, partition_by and file_format, other engines' properties such as write.delete.mode), and what it means: label, synonyms and hierarchy");
         assert_eq!(said("ALTER VIEW v SET (hierarchy = 'a >> b')"), "hierarchy: a level is a column's name, with > between levels and ; between hierarchies ('category > product; region > country'), not 'a >> b'");
         assert_eq!(levels("a > b; c"), vec![vec!["a", "b"], vec!["c"]]);
     }
@@ -867,8 +1004,33 @@ mod tests {
     #[test]
     fn a_change_sets_and_takes_off() {
         let before: About = [("label".to_string(), j!("a")), ("unit".to_string(), j!("USD"))].into();
-        let c = Change { on: On::Table, name: "t".into(), column: Some("c".into()), set: vec![("label".into(), j!("b")), ("synonyms".into(), j!([]))], reset: vec!["unit".into()] };
+        let c = Change { on: On::Table, name: "t".into(), column: Some("c".into()), set: vec![("label".into(), j!("b")), ("synonyms".into(), j!([]))], reset: vec!["unit".into()], ..Default::default() };
         assert_eq!(changed(before, &c), About::from([("label".to_string(), j!("b"))]));
+    }
+
+    /// `SET TAG` and `UNSET TAG`, and Databricks' `SET TAGS (…)` and `UNSET TAGS (…)`: a name as an identifier is, a
+    /// value a quoted string. `changed` keeps them under `TAGS`, which `store::tags` reads, and `tags` is no key of
+    /// `SET (…)`.
+    #[test]
+    fn tags_are_set_and_taken_off() {
+        let c = read("ALTER TABLE t ALTER COLUMN email SET TAG PII, domain = 'sales', \"Gold\"").unwrap();
+        assert_eq!((c.column.as_deref(), c.tag.clone(), c.tags()), (Some("email"), vec![("pii".into(), None), ("domain".into(), Some("sales".into())), ("Gold".into(), None)], true));
+        let c = read("alter view v set tags ('Certified', 'owner' = 'ann');").unwrap();
+        assert_eq!((c.column, c.tag), (None, vec![("Certified".into(), None), ("owner".into(), Some("ann".into()))]), "Databricks' names as written");
+        assert_eq!(read("ALTER SCHEMA crm UNSET TAG certified, Domain").unwrap().untag, ["certified", "domain"]);
+        assert_eq!(read("ALTER MATERIALIZED VIEW m ALTER c UNSET TAGS ('pii')").unwrap().untag, ["pii"]);
+        assert_eq!(said("ALTER TABLE t SET TAG pii, PII = 'x'"), "tag pii is given twice");
+        assert!(said("ALTER TABLE t SET TAG level = 3").starts_with("tag level: its value is a quoted string ('…'), near 3"));
+        let code = |sql: &str| super::read(&mut Words::of(sql).unwrap()).map(|_| ()).map_err(|e| crate::codes::of(&e)).unwrap_err();
+        assert_eq!(code("ALTER TABLE t UNSET TBLPROPERTIES ('a')"), "42601", "words it doesn't take: a syntax error");
+        assert_eq!(said("ALTER VIEW v ALTER COLUMN c SET (tags = 'pii')"), "tags are set with SET TAG: ALTER VIEW v ALTER COLUMN c SET TAG certified, domain = 'sales'");
+        assert!(meant(KEYS, TAGS), "a table's SET (tags = …) is refused as a meaning, not taken for an option");
+        let tag = Change { on: On::Table, name: "t".into(), tag: vec![("pii".into(), None), ("domain".into(), Some("sales".into()))], ..Default::default() };
+        let about = changed(About::from([("label".to_string(), j!("Email"))]), &tag);
+        assert_eq!(crate::store::tags(&about).collect::<Vec<_>>(), [("domain", Some("sales")), ("pii", None)]);
+        assert_eq!(crate::objects::about_sql(&about), "label = 'Email'", "SHOW CREATE writes them as SET TAG");
+        let untag = Change { untag: vec!["pii".into(), "domain".into()], tag: vec![], ..tag };
+        assert_eq!(changed(about, &untag), About::from([("label".to_string(), j!("Email"))]), "the last one off takes the map off");
     }
 
     /// A replace keeps what an object means, but a hierarchy naming a column it no longer has goes.

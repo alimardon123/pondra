@@ -96,6 +96,7 @@ PROCESS = {
     "metrics.rs:RUNNING": "a gauge of the process's queries running now: a stopped node's last ones count themselves down (set back to 0, it would wrap)",
     "metrics.rs:WAITING": "a gauge of the process's queries waiting for a turn, as RUNNING",
     "node.rs:CLAIMED": "a live page holds the module's page (`node::claim_page`, `page::Page::claim`): the module's one page, which unclaim_page alone gives back (a freed page's member closes in the background, after the next page may have claimed it)",
+    "cipher.rs:INSTALLED": "the process's AES, installed once at its first node's start as its machine is: the platform's code, holding no state",
     "machine.rs:HOSTED": "what the process is: a library's, from its first open (ADR-061 §5)",
     "machine.rs:INSTALLED": "the process's machine, installed once by its host as its allocator is chosen once; a node holds it (`NodeState::machine`)",
     "net.rs:INSTALLED": "the process's clients by policy, installed once by its host as its machine is; a node holds them (`NodeState::net`)",
