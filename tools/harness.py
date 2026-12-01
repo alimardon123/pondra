@@ -17479,9 +17479,28 @@ def begin():
         keyed["after COMMIT"] = [tuple(r) for r in c.execute(f"SELECT id, v FROM {kv} ORDER BY id").fetchall()]
     checks["a keyed table's own rows in one transaction, read by key: a key updated twice answers 12 (also as id = 01); one deleted then updated changes 0 rows and answers no row; one inserted then updated answers 31; a SAVEPOINT's update rolled back answers 12; after COMMIT the table is (1, 12), (3, 31)"] = \
         keyed == {"updated twice": ([12], [12]), "deleted, then updated": (0, []), "inserted, then updated": [31], "savepoint rolled back": [12], "after COMMIT": [(1, 12), (3, 31)]}
+    # A transaction's rows are shaped for the table's rules as each statement wrote them; COMMIT checks them again when the
+    # rules changed since: another session's SET NOT NULL refuses its NULL at COMMIT (23502), an INSERT's, an UPDATE's of an
+    # append table and a keyed one's, and nothing of it lands
+    unset = {}
+    with psycopg.connect(dsn, autocommit=True) as c, psycopg.connect(dsn, autocommit=True) as other:
+        for case, made, write in (("insert", "(id BIGINT, c BIGINT)", "INSERT INTO {t} VALUES (2, NULL)"), ("update", "(id BIGINT, c BIGINT)", "UPDATE {t} SET c = NULL WHERE id = 1"),
+                                  ("keyed", "(id BIGINT PRIMARY KEY, c BIGINT)", "UPDATE {t} SET c = NULL WHERE id = 1")):
+            t = f"nn_{case}_{tag}"
+            other.execute(f"CREATE TABLE {t} {made}"); other.execute(f"INSERT INTO {t} VALUES (1, 5)")
+            c.execute("BEGIN"); c.execute(write.format(t=t))
+            other.execute(f"ALTER TABLE {t} ALTER COLUMN c SET NOT NULL")
+            try:
+                c.execute("COMMIT"); code = None
+            except psycopg.Error as e:
+                code = e.sqlstate
+                c.execute("ROLLBACK")
+            unset[case] = (code, other.execute(f"SELECT count(*) FROM {t} WHERE c IS NULL").fetchone()[0])
+    checks["a transaction's NULL refused at COMMIT (23502) once another session set NOT NULL since it wrote: an INSERT's, an append table's UPDATE, a keyed one's; nothing lands"] = \
+        unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
     a.kill(); b.kill()
     ok = all(checks.values())
-    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed}}, indent=1, default=str))
+    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset}}, indent=1, default=str))
     if not ok:
         sys.exit(1)
 
