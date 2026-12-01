@@ -63,7 +63,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     ];
     forms.extend(tables);
     vec![
-        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top"], marks: vec![&["@@"]], run: Run::Text(text) },
+        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top", "positional"], marks: vec![&["@@"]], run: Run::Text(text) },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
         Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"]], run: Run::Wants(wants_forms) },
         Pass {
