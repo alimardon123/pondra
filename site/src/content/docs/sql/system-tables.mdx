@@ -128,20 +128,23 @@ nodes. It is written as the call starts (`running`) and again as it ends, in bat
 never waits for its log. The row is written a moment after the call, within about a second, so a
 query right after the call may not see it yet: wait for it, as the example does. A row stays for 30
 days (`PONDRA_RUNS_DAYS`, see [environment](/pondra/reference/environment/)). A procedure that
-does not exist is refused before it starts, and has no row.
+does not exist is refused before it starts, and has no row. The leader's own work has rows too: each
+time a materialized view is filled from the rows already there, a row with the view as its `routine`
+and `fill` as its `caller`, which says what it wrote, or why it failed (a filling that fails is tried
+again, a row each time).
 
 | Column | Type | Meaning |
 |---|---|---|
 | `id` | `VARCHAR` | the run's id. `db.start(…)` answers it |
-| `routine` | `VARCHAR` | the procedure's name |
-| `caller` | `VARCHAR` | who called: the token's role (`admin`, `write`, `read`), or `task:NAME` for a scheduled task |
+| `routine` | `VARCHAR` | the procedure's name, or the view a filling filled |
+| `caller` | `VARCHAR` | who called: the token's role (`admin`, `write`, `read`), `task:NAME` for a scheduled task, or `fill` for a view's filling |
 | `node` | `VARCHAR` | the address of the node that ran it |
-| `job` | `VARCHAR` | the job id the call was given, or null |
-| `args` | `VARCHAR` | the arguments as JSON, `{"day": "2026-09-27"}` |
+| `job` | `VARCHAR` | the job id the call was given, or null; a filling's is `fill:VIEW` |
+| `args` | `VARCHAR` | the arguments as JSON, `{"day": "2026-09-27"}`; a filling's, the commit it filled to: `{"upto": 412}` |
 | `started` | `TIMESTAMP` (UTC) | when it started |
 | `ended` | `TIMESTAMP` (UTC) | when it ended. Null while it runs |
 | `status` | `VARCHAR` | `running`, `ok`, `failed`, or `stopped`: its node stopped while it ran (killed, restarted, or gone from the cluster a minute), and `error` says which |
-| `notices` | `VARCHAR` | what it printed, up to 64 KB |
+| `notices` | `VARCHAR` | what it printed, up to 64 KB; a filling's, what it wrote: `8000000 rows, 4 files, 812345678 bytes` |
 | `error` | `VARCHAR` | why it failed, up to 64 KB |
 
 ```sql
