@@ -172,6 +172,38 @@ pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusio
     Ok(Some(phys.evaluate(rows)?.into_array(rows.num_rows())?))
 }
 
+/// `expr`, an expression of no column (a DEFAULT), parsed and analyzed as a query's projection is (`analyzed`): what
+/// `values_of` works out. None where it doesn't plan alone (a subquery): SQL works it out instead.
+pub fn alone(base: &SessionContext, expr: &str) -> Option<datafusion::logical_expr::Expr> {
+    let schema = datafusion::common::DFSchema::empty();
+    analyzed(base, base.parse_sql_expr(expr, &schema).ok()?, &schema).ok()
+}
+
+/// `n` values of `e` (`alone`'s): each row its own where it calls a volatile function (`uuid()`, `random()`), one instant
+/// for `now()`. What `SELECT expr FROM range(n)` answers, without planning a query (a load that leaves a column out planned
+/// one for each batch: two DEFAULTs took a 100-row `/append` from 2.6 to 4.6 ms, 12-01): simplified with the time now, as a
+/// query's optimizer does. None where it doesn't run alone (an asynchronous function, such as `nextval`).
+pub fn values_of(base: &SessionContext, e: datafusion::logical_expr::Expr, n: usize) -> Result<Option<ArrayRef>> {
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::record_batch::RecordBatchOptions;
+    use datafusion::common::DFSchema;
+    use datafusion::logical_expr::simplify::SimplifyContext;
+    use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+    let schema = Arc::new(DFSchema::empty());
+    let options = Arc::new(datafusion::config::ConfigOptions::clone(base.state_ref().read().config_options()));
+    let now = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).with_config_options(options).with_current_time().build());
+    let Ok(e) = now.simplify(e) else { return Ok(None) };
+    let Ok(e) = crate::zeros_in::alone(e, &schema) else { return Ok(None) };
+    let Ok(phys) = base.create_physical_expr(e, &schema) else { return Ok(None) };
+    let rows = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?;
+    match phys.evaluate(&rows) {
+        Ok(v) => Ok(Some(v.into_array(n)?)),
+        // (an asynchronous function is planned, but runs only in a query: `nextval` is an `AsyncScalarUDF`)
+        Err(e) if e.to_string().contains("async functions should not be called directly") => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// `e` as the analyzer leaves it in a query over `schema`: DataFusion's rules and Pondra's (`optimize::analyzer_rules`),
 /// which planning an expression alone (`create_physical_expr`) doesn't run.
 fn analyzed(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {

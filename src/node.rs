@@ -543,12 +543,12 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     if lives && app.log.is_some() {
         feeds::start(app.clone()); // (other clusters' topics feeding views: none, no work)
     }
-    if let (true, Some(seq), Some(log)) = (lives, &app.seq, &app.log) {
-        let (lake, log, seq, lock) = (lake.clone(), log.clone(), seq.clone(), app.lock.clone()); // windows, sessions and matches past the watermark, emitted once
+    if let (true, Some(_), Some(_)) = (lives, &app.seq, &app.log) {
+        let a = app.clone(); // windows, sessions and matches past the watermark, emitted once (windows and sessions on any node: `views::placed`)
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Err(e) = views::emit_all(&lake, &log, &seq, &lock).await {
+                if let Err(e) = views::emit_all(&a).await {
                     eprintln!("emission: {e:#}");
                 }
             }

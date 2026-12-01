@@ -497,9 +497,12 @@ pub fn notices(heard: &[crate::answer::Notice]) -> Option<String> {
         }
         kept.push(n);
     }
-    let text = serde_json::to_string(&kept).ok()?;
-    let ascii: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect();
-    Some(ascii)
+    Some(ascii_json(&serde_json::to_string(&kept).ok()?))
+}
+
+/// JSON text in ASCII alone, as a header's value holds it: each other character, and each control one, as `\uXXXX`.
+pub fn ascii_json(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect()
 }
 
 /// What one `/sql` request answers, by any door that reads one (the HTTP door, a page): its reply, the notices its
@@ -583,8 +586,7 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
 fn big(batches: &[RecordBatch]) -> bool {
-    let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new(); // (as `query::collect` counts it)
-    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
+    crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
 }
 
 #[cfg(test)]
