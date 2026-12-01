@@ -5,8 +5,8 @@
 //! taken away, so a step that is tried again reads it again. Two ways, chosen by the coordinator for the whole job
 //! (`Shuffle::in_store`, from its node's `NodeState::pieces_in_store`):
 //! - `Members`, a node's: the member that made them keeps them (in memory, then on its disk: `spill.rs`), and the
-//!   others take theirs from it over the dial (`GET /cluster/shuffle`, answered by `served`). A job given up on is
-//!   forgotten on every member (`spmd::abandon`); the others' jobs go with the sweep (`spmd::gc`).
+//!   others take theirs from it over the dial (`GET /cluster/shuffle`, answered by `served`). A job's end, however it
+//!   ends, has every member forget it (`spmd::let_go`); a job a member wasn't told of goes with the sweep (`spmd::gc`).
 //! - `InStore`: each sender writes them to the lake's store, one object per exchange, sender and receiver
 //!   (`.shuffle/<job>/<exchange>/<sender>-<receiver>`), and each receiver reads its own from there: no member asks
 //!   another for pieces, and a sender's pieces outlast it. The coordinator deletes the job's objects when it ends. For a
