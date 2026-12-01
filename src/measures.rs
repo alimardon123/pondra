@@ -368,12 +368,9 @@ pub(crate) fn query_of(select: ast::Select) -> ast::Query { as_query(select) }
 
 /// A SELECT of nothing yet, its parts to fill.
 pub(crate) fn empty_select() -> ast::Select {
-    static EMPTY: LazyLock<ast::Select> = LazyLock::new(|| {
-        let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT 1").and_then(|mut p| p.parse_query()).expect("SELECT 1 parses");
-        let SetExpr::Select(s) = *q.body else { unreachable!("SELECT 1 is a SELECT") };
-        ast::Select { projection: vec![], ..*s }
-    });
-    EMPTY.clone()
+    let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT 1").and_then(|mut p| p.parse_query()).expect("SELECT 1 parses");
+    let SetExpr::Select(s) = *q.body else { unreachable!("SELECT 1 is a SELECT") };
+    ast::Select { projection: vec![], ..*s }
 }
 
 /// `count(*)`.

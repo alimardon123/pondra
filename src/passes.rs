@@ -603,6 +603,8 @@ pub(crate) mod tests {
                 (Phase::Parse, "friendly.unpivot"),
                 (Phase::Parse, "about.inline"),
                 (Phase::Parse, "measures.as_measure"),
+                (Phase::Parse, "at.at"),
+                (Phase::Parse, "at.current"),
             ]
         );
     }
