@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 mod arrays;
 mod dates;
 mod functions;
+mod aes;
 mod hash;
 mod round;
 pub use functions::{spark_functions, SPARK};

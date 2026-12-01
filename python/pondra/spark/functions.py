@@ -1414,6 +1414,30 @@ def try_to_binary(col, format=None):  # noqa: A002 (PySpark's name)
     return _binary("try_to_binary", col, format)
 
 
+def _aes(name, input, key, rest, defaults):  # noqa: A002 (PySpark's names)
+    """Spark's AES functions as the node's `spark_<name>`: the arguments PySpark leaves out are its defaults (`GCM`,
+    `DEFAULT`, an empty IV and AAD), named as PySpark names them. A string there is a column's name."""
+    cs = [_col(input), _col(key)] + [_lit(d) if v is None else _col(v) for v, d in zip(rest, defaults)]
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
+def aes_encrypt(input, key, mode=None, padding=None, iv=None, aad=None):  # noqa: A002 (PySpark's names)
+    """`input` encrypted with AES under `key` (16, 24 or 32 bytes), as Spark writes it: GCM by default (a 12-byte IV, the
+    cipher text, a 16-byte tag), or CBC (a 16-byte IV first) or ECB, with PKCS padding. An empty IV is a random one; the
+    AAD is GCM's. A node's: a page has no AES."""
+    return _aes("aes_encrypt", input, key, (mode, padding, iv, aad), ("GCM", "DEFAULT", "", ""))
+
+
+def aes_decrypt(input, key, mode=None, padding=None, aad=None):  # noqa: A002 (PySpark's names)
+    """`input` (as aes_encrypt writes it) decrypted under `key`; an error where it doesn't decrypt."""
+    return _aes("aes_decrypt", input, key, (mode, padding, aad), ("GCM", "DEFAULT", ""))
+
+
+def try_aes_decrypt(input, key, mode=None, padding=None, aad=None):  # noqa: A002 (PySpark's names)
+    """As aes_decrypt, NULL where the text doesn't decrypt (a wrong key, another AAD, a changed text)."""
+    return _aes("try_aes_decrypt", input, key, (mode, padding, aad), ("GCM", "DEFAULT", ""))
+
+
 def try_element_at(col, extraction):
     """The element of an array at a 1-based index (a negative one counts from the end), or the value of a map at a key; NULL
     where there is none. A string there is a column's name, as PySpark reads it (`try_element_at(data, 'b')`)."""
