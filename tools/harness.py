@@ -25455,7 +25455,8 @@ def measures():
         ("ALTER VIEW meant SET (hierarchy = 'area > nothing')", "has no column nothing"),
         ("ALTER TABLE meant_t SET (label = 'x', retention = '7 days')", "set them in two statements"),
         ("ALTER TABLE meant_t SET (labl = 'x')", "and what it means: label"),
-        ("ALTER TABLE meant_t RESET (retention)", "is one of meant_t's options"),
+        ("ALTER TABLE meant_t RESET (label, retention)", "take them off in two statements"),
+        ("ALTER TABLE meant_t RESET (tll)", "RESET takes its options"),
         ("ALTER SCHEMA meant_s SET (unit = 'USD')", "a schema's meaning takes"),
         ("ALTER SCHEMA public SET (label = 'x')", "COMMENT ON DATABASE"),
     ]
@@ -25525,6 +25526,37 @@ def measures():
     checks["inline meaning: outside a view's own SELECT, in a materialized, temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(inline_refused, inline_refusals)) \
         and none_made == [{"n": 0}]
+
+    # 15f. RESET takes a table's options off too, as SET (option = '') does (S1-4b): ttl, retention, SEQUENCE BY and publish
+    # back to the table's default at both doors; a keyed table's SEQUENCE BY changes only while it has no rows, since it says
+    # which of a key's rows is current
+    q("CREATE TABLE opts_k (id BIGINT PRIMARY KEY, ts TIMESTAMP, v BIGINT) SEQUENCE BY ts TTL ts + INTERVAL '1 hour' WITH (retention = '30 days')")
+    q("CREATE TABLE opts_a (x BIGINT) WITH (publish = delta)")
+    opts_before = [show("TABLE", "opts_k"), show("TABLE", "opts_a")]
+    q("ALTER TABLE opts_k RESET (ttl, retention)")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER TABLE opts_k SET (order_by = '')")
+        c.execute("ALTER TABLE opts_a RESET (publish)")
+    opts_off = [show("TABLE", "opts_k"), show("TABLE", "opts_a")]
+    q("ALTER TABLE opts_k SEQUENCE BY ts")
+    q("INSERT INTO opts_k VALUES (1, TIMESTAMP '2026-01-02 00:00:00', 2), (2, TIMESTAMP '2026-01-03 00:00:00', 1)")
+    opts_again = show("TABLE", "opts_k")
+    info["options_off"] = [opts_before, opts_off, opts_again]
+    checks["RESET takes a table's options off at both doors, as SET (option = '') does: ttl, retention, SEQUENCE BY and publish back to its default"] = \
+        all(w in opts_before[0] for w in ["TTL", "retention", "SEQUENCE BY"]) and "delta" in opts_before[1] \
+        and not any(w in opts_off[0] for w in ["TTL", "retention", "SEQUENCE BY"]) and "delta" not in opts_off[1] \
+        and "SEQUENCE BY ts" in opts_again
+    sequence_refusals = [
+        ("ALTER TABLE opts_k RESET (order_by)", "has rows, and its SEQUENCE BY says which of a key's rows is current"),
+        ("ALTER TABLE opts_k SET (order_by = 'v')", "has rows, and its SEQUENCE BY says which of a key's rows is current"),
+        ("ALTER TABLE opts_k SEQUENCE BY v", "CREATE OR REPLACE TABLE opts_k"),
+    ]
+    sequence_refused = [http(s) for s, _ in sequence_refusals]
+    still = show("TABLE", "opts_k")
+    info["sequence_refused"] = [sequence_refused, still]
+    checks["a keyed table with rows keeps its SEQUENCE BY: taking it off or changing it is refused by name, never a server error"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(sequence_refused, sequence_refusals)) \
+        and "SEQUENCE BY ts" in still
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)

@@ -166,6 +166,9 @@ impl Change {
 /// (`Keys`). A table's own `SET (…)` is sqlparser's, beside its options (`table_set`).
 pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
     let c = read_in(w, keys())?;
+    if c.on == On::Table && c.column.is_none() && !c.reset.is_empty() && c.reset.iter().all(|k| option(k)) {
+        return Ok(Stmt::SetOptions(c.name, c.reset.into_iter().map(|k| (k, String::new())).collect())); // (`ALTER TABLE t RESET (ttl)`: `SET (ttl = '')`, `write::alter_spec`)
+    }
     Ok(Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]))
 }
 
@@ -203,9 +206,21 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
     } else {
         w.expect("reset").map_err(|e| anyhow::anyhow!("{e} ({form})"))?;
         w.expect_sym('(')?;
+        let table = c.on == On::Table && c.column.is_none();
         loop {
-            let key = w.part()?;
-            key_named(keys, &key, &c)?;
+            let mut key = w.part()?;
+            while table && w.sym('.') {
+                key = format!("{key}.{}", w.part()?); // (another engine's property: write.delete.mode)
+            }
+            match table && option(&key) {
+                true => {} // (one of its options: `read` sends the list as SET's, each '')
+                false if table && !meant(keys, &key) => {
+                    return Err(crate::codes::coded("42601", format!("{key}: ALTER TABLE {} RESET takes its options ({}, other engines' properties such as write.delete.mode){}", c.name, and_listed(TABLE_OPTIONS), keys_of_tables(keys))));
+                }
+                false => {
+                    key_named(keys, &key, &c)?;
+                }
+            }
             c.reset.push(key);
             if !w.sym(',') {
                 break;
@@ -214,10 +229,17 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
         w.expect_sym(')')?;
         w.sym(';');
         w.done()?;
+        if let (Some(o), Some(m)) = (c.reset.iter().find(|k| table && option(k)), c.reset.iter().find(|k| !(table && option(k)))) {
+            let t = &c.name;
+            return Err(crate::codes::coded("0A000", format!("{m} is what {t} means and {o} one of its options: take them off in two statements, ALTER TABLE {t} RESET ({m}) and ALTER TABLE {t} RESET ({o})")));
+        }
     }
     twice(&c)?;
     Ok(c)
 }
+
+/// One of a table's own options (`ALTER TABLE t SET (…)`), or another engine's property (`write.delete.mode`).
+fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') }
 
 /// A key given twice in one statement is refused.
 fn twice(c: &Change) -> Result<()> {
@@ -287,7 +309,7 @@ fn options(rest: &str) -> Result<Vec<(String, ast::Expr)>> {
     Ok(out)
 }
 
-/// A table's own options (`ALTER TABLE t SET (…)`): its RESET takes off what it means, not these (yet).
+/// A table's own options (`ALTER TABLE t SET (…)`), which its RESET takes off too (`read`).
 const TABLE_OPTIONS: &[&str] = &["publish", "cluster_by", "ttl", "order_by", "retention", "partition_by", "file_format"];
 
 /// `comment`: the core's own key, of every part, with or without the semantic extension. It writes the field `COMMENT ON`
@@ -300,9 +322,6 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     let part = c.part();
     if name == COMMENT.name {
         return Ok(&COMMENT);
-    }
-    if c.on == On::Table && c.column.is_none() && (TABLE_OPTIONS.contains(&name) || name.contains('.')) {
-        return Err(crate::codes::coded("0A000", format!("{name} is one of {}'s options: ALTER TABLE {} SET ({name} = …) changes it, and RESET takes off what the table means (label, …)", c.name, c.name)));
     }
     let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect();
     match keys.iter().find(|k| k.name == name) {
@@ -318,8 +337,10 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
 
 /// What a table's `SET (…)` takes beyond its options, for the refusal of a key that is neither (`write::alter_spec`):
 /// `, and what it means: label, synonyms, instructions and hierarchy`. Empty without the semantic extension.
-pub(crate) fn table_keys_said() -> String {
-    let now: Vec<&str> = keys().iter().filter(|k| k.later.is_none() && k.on.contains(&Part::Table)).map(|k| k.name).collect();
+pub(crate) fn table_keys_said() -> String { keys_of_tables(keys()) }
+
+fn keys_of_tables(keys: &[&Key]) -> String {
+    let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&Part::Table)).map(|k| k.name).collect();
     match now.is_empty() {
         true => String::new(),
         false => format!(", and what it means: {}", and_listed(&now)),
@@ -838,7 +859,9 @@ mod tests {
         assert_eq!((comment_of(&mut c), c.set.len()), (Some(Some("Orders, one a row".to_string())), 1), "a comment is COMMENT ON's, never the map's");
         let mut c = read_in(&mut Words::of("ALTER TABLE t ALTER COLUMN c RESET (comment)").unwrap(), &[]).unwrap();
         assert_eq!((comment_of(&mut c), c.reset.len()), (Some(None), 0), "the core's own key, without the semantic extension too");
-        assert_eq!(said("ALTER TABLE t RESET (ttl)"), "ttl is one of t's options: ALTER TABLE t SET (ttl = …) changes it, and RESET takes off what the table means (label, …)");
+        assert_eq!(read("ALTER TABLE t RESET (ttl, write.delete.mode)").unwrap().reset, ["ttl", "write.delete.mode"], "a table's options, which `read` sends as SET's");
+        assert_eq!(said("ALTER TABLE t RESET (label, ttl)"), "label is what t means and ttl one of its options: take them off in two statements, ALTER TABLE t RESET (label) and ALTER TABLE t RESET (ttl)");
+        assert_eq!(said("ALTER TABLE t RESET (tll)"), "tll: ALTER TABLE t RESET takes its options (publish, cluster_by, ttl, order_by, retention, partition_by and file_format, other engines' properties such as write.delete.mode), and what it means: label, synonyms and hierarchy");
         assert_eq!(said("ALTER VIEW v SET (hierarchy = 'a >> b')"), "hierarchy: a level is a column's name, with > between levels and ; between hierarchies ('category > product; region > country'), not 'a >> b'");
         assert_eq!(levels("a > b; c"), vec![vec!["a", "b"], vec!["c"]]);
     }
