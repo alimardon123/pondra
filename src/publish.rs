@@ -25,7 +25,7 @@ pub static MERMAID: Publisher = Publisher {
     format: "mermaid",
     kinds: &["schema"],
     levels: &["conceptual", "logical"],
-    about: "a schema's tables and views as one Mermaid entity-relationship diagram: at level conceptual (the default) the keyed and linked ones with their links, at level logical every one with its columns, keys and measures",
+    about: "a schema's tables and views as one Mermaid entity-relationship diagram; at level conceptual (the default) the keyed and linked ones with their links, at level logical every one with its columns, keys and measures",
     also: &["ER diagram", "entity-relationship diagram", "erDiagram"],
     write: write_mermaid,
 };
@@ -39,7 +39,7 @@ pub static OSSIE: Publisher = Publisher {
     format: "ossie",
     kinds: &["schema", "view"],
     levels: &[],
-    about: "a schema, or one view, as an Apache Ossie semantic model in YAML: datasets, fields, metrics and relationships, with the statements that make each one here; pondra.from_ossie reads one in",
+    about: "a schema, or one view, as an Apache Ossie semantic model in YAML (datasets, fields, metrics and relationships, with the statements that make each one here); `pondra.from_ossie` reads one in",
     also: &["semantic model", "semantic layer file"],
     write: write_ossie,
 };

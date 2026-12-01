@@ -552,7 +552,7 @@ that make it here: one row for each thing it holds, with its `kind`, its `item`,
 `dropped`), the `reason`, and the `statement`. Nothing runs: read the rows, then run the statements.
 
 ```sql
-SELECT kind, item, outcome, statement FROM pondra.from_ossie($$
+SELECT outcome, item, coalesce(statement, reason) AS what FROM pondra.from_ossie($$
 version: 0.3.0.dev0
 name: web
 datasets:
@@ -571,8 +571,17 @@ $$);
 ```
 
 ```text
-FROM_OSSIE_OUTPUT
+[{"outcome":"kept","item":"web","what":"CREATE SCHEMA IF NOT EXISTS web"},
+ {"outcome":"kept","item":"web.orders","what":"CREATE VIEW web.orders (PRIMARY KEY (id) NOT ENFORCED) AS SELECT id, customer_id, SUM(source.amount) AS MEASURE revenue FROM shop.orders AS source"},
+ {"outcome":"dropped","item":"web.orders","what":"ai_context's examples: a question here is its words and the query that answers it (ALTER … ADD QUESTION name 'words' AS SELECT …)"},
+ {"outcome":"kept","item":"web.orders","what":"ALTER VIEW web.orders SET (synonyms = ['purchases'])"},
+ {"outcome":"kept","item":"web.orders.id","what":"a column of the view"},
+ {"outcome":"kept","item":"web.orders.customer_id","what":"a column of the view"},
+ {"outcome":"kept","item":"web.orders.revenue","what":"a measure of the view"}]
 ```
+
+A row with no `statement` says why in its `reason`: the fields and the metric are in the view's statement, and the
+example question is dropped.
 
 - A dataset becomes a view over its source, which the view names `source`: each field a column, each metric a
   measure, its keys the view's key facts, its `description` a comment, and its `ai_context` instructions and synonyms

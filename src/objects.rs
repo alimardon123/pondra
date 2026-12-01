@@ -1487,7 +1487,8 @@ mod tests {
 
     #[test]
     fn one_word_one_meaning() {
-        let names: Vec<String> = all_kinds().map(|k| k.name).chain(PARTS.iter().map(|p| p.name)).chain(PATTERNS.iter().map(|p| p.name)).map(|n| n.to_lowercase()).collect();
+        let names: Vec<String> = all_kinds().map(|k| k.name).chain(PARTS.iter().map(|p| p.name)).chain(PATTERNS.iter().map(|p| p.name))
+            .chain(publishers().iter().map(|p| p.format)).map(|n| n.to_lowercase()).collect();
         let mut unique = names.clone();
         unique.sort();
         unique.dedup();
@@ -1497,7 +1498,8 @@ mod tests {
         let mut leave: Vec<&str> = all_kinds().filter(|k| k.on_clone == OnClone::Leave).map(|k| k.name).collect();
         leave.sort();
         assert_eq!(leave, ["recipient", "secret", "share"]);
-        assert_eq!(kinds().as_array().map(Vec::len), Some(all_kinds().count() + PARTS.len() + PATTERNS.len()));
+        assert!(publishers().iter().all(|p| !p.about.is_empty() && !p.kinds.is_empty() && p.kinds.iter().all(|k| kind(k).is_some())), "a format lacks its line, or writes a name that isn't a kind");
+        assert_eq!(kinds().as_array().map(Vec::len), Some(all_kinds().count() + PARTS.len() + PATTERNS.len() + publishers().len()));
     }
 
     /// What a page may hold (`readable`): the tables, segments, inline data and catalog keys a reader reads, and the
