@@ -4,6 +4,7 @@ engine's own processes (`nexmark.py`, `flink_nexmark.py`, `ivm_batches.py`).
   cpu_s(pid)        user + system seconds of `pid` and its live descendants
   peak_mb(pid)      the most `pid` itself has held resident since it started (VmHWM)
   Peak(pid)         samples the tree's resident memory in a thread; .stop() gives the most seen, in MB
+  Peak(read=f)      the same over `f()`, an engine's own figure in MB (Feldera's /stats: its pipeline runs elsewhere)
 """
 import os, threading
 
@@ -56,15 +57,19 @@ def peak_mb(pid):
 
 
 class Peak:
-    """The most resident memory a process tree held while this ran (sampled every `every` seconds)."""
-    def __init__(self, pid, every=0.25):
-        self.pid, self.every, self.most, self._end = pid, every, 0.0, threading.Event()
+    """The most resident memory a process tree held while this ran (sampled every `every` seconds), or `read` gave."""
+    def __init__(self, pid=None, every=0.25, read=None):
+        self.read = read or (lambda: sum(_status(p, "VmRSS") for p in tree(pid)))
+        self.every, self.most, self._end = every, 0.0, threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
 
     def _run(self):
         while True:
-            self.most = max(self.most, sum(_status(p, "VmRSS") for p in tree(self.pid)))
+            try:
+                self.most = max(self.most, self.read())
+            except Exception:  # (a sample that failed, as a request timing out: the next one counts)
+                pass
             if self._end.wait(self.every):
                 return
 
