@@ -6603,11 +6603,64 @@ def fills():
     checks["a view made from a plain view: the plain view can't be replaced, renamed or dropped while it reads it (409, naming the view), SHOW CREATE shows the query as written, and both drop after"] = (
         all(r.startswith("409") and "materialized view from_plain" in r for r in refused.values()) and "FROM big_notes" in shown and rows == [{"n": 1}])
     a.kill(); b.kill()
+    spread = fill_spread()
+    checks.update(spread.pop("checks"))
     ok = all(checks.values())
-    print(json.dumps({"fills": checks, "rows": count, "bad_fill": bad_fill, "made_from": made_from, "ok": ok}, indent=1))
+    print(json.dumps({"fills": checks, "rows": count, "bad_fill": bad_fill, "made_from": made_from, "spread": spread, "ok": ok}, indent=1))
     if not ok:
         sys.exit(1)
-    return f"views filled from existing rows while {count:,} rows streamed in, made again, and through a leader restart: all {len(checks)} checks pass"
+    return f"views filled from existing rows while {count:,} rows streamed in, made again, through a leader restart, and by every node of three: all {len(checks)} checks pass"
+
+
+def fill_spread():
+    """A GROUP BY view's first fill on three nodes is written by every node (`views::spread`: `spmd::insert` as of the
+    fill's commit, shuffled; PONDRA_TEST_FILL_SPREAD has the leader spread it however small), recorded in one commit.
+    Rows stream in throughout and are tiered every 0.2 s, and the leader holds the filling 1.5 s after the commit that
+    sets where it ends (PONDRA_TEST_FILL_PAUSE_MS): the rows after that end are in the files the fill reads, and must be
+    left out of it (they reach the view through the log). The view == its query over every row, once."""
+    lake = new_lake()
+    ports = [A.port + 1 + i for i in range(3)]
+    env0 = {"PONDRA_TEST_FILL_SPREAD": "1", "PONDRA_TEST_FILL_PAUSE_MS": "1500"}
+    nodes = [Node(lake, p, tier_secs=0.2, env=env0 if i == 0 else {}).start() for i, p in enumerate(ports)]
+    while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
+        time.sleep(0.1)
+    q = lambda s: call(ports[0], "POST", "/sql", s.encode(), timeout=600)
+    q("CREATE TABLE src (id BIGINT, k BIGINT, v DOUBLE)")
+    for i in range(6):
+        q(f"INSERT INTO src SELECT value + {i * 20000}, value % 50, value * 0.5 FROM generate_series(1, 20000)")
+    stop, sent = threading.Event(), [0]
+    def produce():
+        seq = 0
+        while not stop.is_set():
+            seq += 1
+            body = "".join(json.dumps({"id": 10**7 + seq * 100 + i, "k": (seq + i) % 50, "v": float(i)}) + "\n" for i in range(100)).encode()
+            call(ports[0], "POST", f"/append/src?producer=p&seq={seq}", body, timeout=15)
+            sent[0] += 100
+            time.sleep(0.02)
+    t = threading.Thread(target=produce, daemon=True)
+    t.start()
+    time.sleep(1)
+    shuffled = lambda: metrics_of(ports[0]).get("pondra_shuffled_queries_total", 0)
+    before, started = shuffled(), time.time()
+    q("CREATE MATERIALIZED VIEW by_k AS SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k")
+    made_s = round(time.time() - started, 2)
+    time.sleep(1)
+    stop.set()
+    t.join()
+    want = q("SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k ORDER BY k")
+    got = until(lambda: q("SELECT k, n, v FROM by_k ORDER BY k"), want, secs=30)
+    deadline = time.time() + 10
+    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
+        time.sleep(0.3)
+    log = open(nodes[0].log).read()
+    checks = {
+        "a GROUP BY view filled by every node of three, rows tiered past its end meanwhile: by_k == its query, every row once": got == want and len(want) == 50,
+        "… its filling was shuffled over the nodes, and nothing fell back to one node": shuffled() > before and "across the nodes failed" not in log,
+        "… its run in pondra.runs, ok, saying the files it wrote": len(ran or []) >= 1 and ran[-1]["status"] == "ok" and " files, " in (ran[-1]["notices"] or ""),
+    }
+    for n in nodes:
+        n.kill()
+    return {"checks": checks, "made_s": made_s, "streamed": sent[0], "run": ran}
 
 
 def dedup():
@@ -18679,6 +18732,11 @@ def objects():
     http("CREATE OR REPLACE TABLE rq (k BIGINT UNIQUE, v BIGINT) AS SELECT value AS k, value * 3 AS v FROM range(0, 2000)")
     uq = read("SELECT count(*) AS n, sum(v) AS s FROM rq")
     uq_dup = http("INSERT INTO rq VALUES (5, 0)")
+    # a replace by VALUES: its rows go through the log into the table it stages (a keyed table's too)
+    q("CREATE TABLE rbv (a INT)")
+    q("CREATE TABLE rbk (id BIGINT PRIMARY KEY, v BIGINT)")
+    by_values = [http("CREATE OR REPLACE TABLE rbv AS VALUES (1), (2)")[0], http("CREATE OR REPLACE TABLE rbk (id BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 2), (2, 4)")[0]]
+    by_values += [read("SELECT count(*) AS n FROM rbv"), read("SELECT sum(v) AS s FROM rbk")]
     # an identity column: the replaced table counts from 1 again
     q("CREATE TABLE ri (id BIGINT GENERATED ALWAYS AS IDENTITY, v VARCHAR)")
     q("INSERT INTO ri (v) VALUES ('a'), ('b')")
@@ -18690,7 +18748,7 @@ def objects():
     again = sent("CREATE OR REPLACE TABLE rj AS SELECT value AS a FROM range(0, 3)", "rep-job-1")
     job_rows = read("SELECT count(*) AS n FROM rj")
     info["replace"] = {"self": self_read, "failed": [failed[0], str(failed[2])[:200]], "cli": [cli_failed.returncode, (cli_failed.stdout + cli_failed.stderr)[-200:]],
-                       "followed": [followed[0], str(followed[2])[:200]], "undrop": undrop[:2], "undone": undone, "renamed": renamed, "pk": [pk, pk_dup[:2]], "uq": [uq, uq_dup[:2]],
+                       "followed": [followed[0], str(followed[2])[:200]], "undrop": undrop[:2], "undone": undone, "renamed": renamed, "pk": [pk, pk_dup[:2]], "uq": [uq, uq_dup[:2]], "by_values": by_values,
                        "ids": ids, "job": [first[0], again[0], job_rows]}
     checks["CREATE OR REPLACE TABLE t AS SELECT … FROM t reads the old t"] = self_read == [{"a": 10}, {"a": 20}, {"a": 30}]
     checks["a CREATE OR REPLACE TABLE that fails leaves the old table as it was: a cast failing as it runs, and a replace a materialized view follows (refused by name)"] = \
@@ -18699,6 +18757,7 @@ def objects():
         cli_failed.returncode != 0 and cli_after.returncode == 0 and "| 10 |" in cli_after.stdout and "| 30 |" in cli_after.stdout
     checks["a PRIMARY KEY table of 2,000 rows and a UNIQUE one replaced: both read back, and their keys still hold in the new ones"] = \
         pk == [{"n": 2000, "s": 5997000}] and pk_dup[1] == "23505" and uq == [{"n": 2000, "s": 5997000}] and uq_dup[1] == "23505"
+    checks["CREATE OR REPLACE TABLE … AS VALUES replaces a table and a keyed one"] = by_values == [200, 200, [{"n": 2}], [{"s": 6}]]
     checks["a replaced table with an identity column takes values again from 1"] = ids == [{"id": 1, "v": "c"}]
     checks["a view over t reads the new t after a replace"] = view_made and through_view == [{"a": 5}]
     checks["the table a replace took the place of is kept: UNDROP brings it back once t is renamed, and the new t is under the renamed name"] = \
@@ -25563,6 +25622,29 @@ def measures():
     info["object_meaning_refused"] = object_refused
     checks["an object's meaning: a hierarchy's column not there, options and meaning in one list, a key not said of the part refused by name, never a server error"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(object_refused, object_refusals))
+
+    # 15d. agents read what a table, a view and a schema mean (S1-3b): find matches an object's label, pondra.objects has a
+    # column for each key, MCP's list_tables puts the keys beside a table's name and gives what its tables' schemas say;
+    # `comment` as a key writes COMMENT ON's field, in the same statement
+    q("ALTER TABLE meant_t SET (comment = 'one row per territory', label = 'Territories')")
+    commented = q("COMMENT ON COLUMN meant_t.territory IS 'its sales territory'")
+    q("CREATE TABLE meant_s.leads (id BIGINT)")
+    found_object = q("SELECT kind, name, matched FROM pondra.find('territories') WHERE kind = 'table'")
+    in_objects = q("SELECT kind, name, label, synonyms, instructions, comment FROM pondra.objects WHERE name IN ('meant', 'meant_t', 'meant_s') ORDER BY kind, name")
+    listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
+                  headers={"content-type": "application/json"})
+    listed = json.loads(listed["result"]["content"][0]["text"])
+    told = {t["table"]: t for t in listed["tables"]}
+    info["object_meaning_read"] = [found_object, in_objects, told.get("meant_t"), listed.get("schemas"), commented]
+    checks["agents read what a table, a view and a schema mean: find, pondra.objects and MCP's list_tables, and comment is COMMENT ON's field"] = \
+        found_object == [{"kind": "table", "name": "meant_t", "matched": "label"}] \
+        and in_objects == [{"kind": "schema", "name": "meant_s", "instructions": "The fiscal year starts on 1 April."},
+                           {"kind": "table", "name": "meant_t", "label": "Territories", "synonyms": "territories", "comment": "one row per territory"},
+                           {"kind": "view", "name": "meant", "label": "Sales by region"}] \
+        and (told["meant_t"].get("label"), told["meant_t"].get("synonyms"), told["meant_t"].get("about")) == ("Territories", ["territories"], "one row per territory") \
+        and told["meant"].get("label") == "Sales by region" \
+        and {"schema": "meant_s", "instructions": "The fiscal year starts on 1 April."} in (listed.get("schemas") or []) \
+        and '"meant_t.territory"' in json.dumps(commented)
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)

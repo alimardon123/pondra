@@ -1529,7 +1529,7 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     let given_n = given.len();
     let df = df.select(picks)?;
     let columns = target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect();
-    let (partition, spec) = meta.as_ref().map(|m| (m.partition.clone(), m.spec)).unwrap_or_default();
+    let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
     let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| cast_given(rows, schema.clone(), given_n)).map(|rows| checked_stream(rows, rules.clone(), table)).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
@@ -1538,8 +1538,8 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
     let writes = streams.collect::<Result<Vec<_>>>()?.into_iter().map(|rows| async {
         match partition.as_deref() {
-            Some(p) => crate::tier::write_stream(lake, table, rows, 4_000_000, &[], Some(p)).await,
-            None => crate::tier::write_stream_as(lake, table, meta.as_deref(), rows, 4_000_000, &[]).await, // (the entry read above)
+            Some(p) => crate::tier::write_stream(lake, table, rows, 4_000_000, &key, Some(p)).await,
+            None => crate::tier::write_stream_as(lake, table, meta.as_deref(), rows, 4_000_000, &key).await, // (the entry read above)
         }
     });
     let mut files = futures::future::try_join_all(writes).await?.concat();
@@ -2017,7 +2017,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
         }
         return Ok(out);
     }
-    if let Some(out) = Box::pin(crate::txn::statement(app, &stmt, files, &by.scope)).await? {
+    if let Some(out) = Box::pin(crate::txn::statement(app, &stmt, files, by)).await? {
         return Ok(out); // (in a transaction: kept until COMMIT, ADR-036 §5)
     }
     run_listed(app, stmt, job, files, by).await
@@ -2189,7 +2189,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let keyed = meta.as_ref().is_some_and(|m| !m.key.is_empty());
     let key_insert = matches!(stmt, Stmt::Insert(..)) && stored.as_ref().is_some_and(|m| m.key_checked());
     if (keyed && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) || key_insert {
-        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, &job, &by.scope))).await;
+        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, &job, by))).await;
     }
     // (an INSERT a filter on the rows its writer may insert holds: its rows are worked out here, so each is checked, `rows_of`:
     // never written as files, kept as a file's row groups, or spread over the nodes unread)

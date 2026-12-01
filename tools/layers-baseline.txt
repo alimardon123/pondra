@@ -131,7 +131,7 @@ objects -> expander  2
 objects -> ext  2
 objects -> extension  1
 objects -> facts  1
-objects -> find  2
+objects -> find  1
 objects -> index  3
 objects -> once  2
 objects -> protect  1

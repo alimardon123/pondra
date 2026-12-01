@@ -289,7 +289,9 @@ fn concepts() -> Vec<Candidate> {
 
 fn object_candidate(o: &Object) -> Candidate {
     let found = Found { rank: 0, is: "object", kind: o.kind.into(), lake: Some(o.lake.clone()), schema: o.schema.clone(), object: Some(o.name.clone()), name: o.name.clone(), about: o.comment.clone(), matched: "" };
-    (found, fields(&[("name", Some(o.name.as_str())), ("comment", o.comment.as_deref()), ("definition", o.definition.as_deref())]))
+    // (what it means, `about.rs`: its label and the other words people use for it, searched after its name)
+    let (label, synonyms) = (said(o.about.as_ref(), "label"), said(o.about.as_ref(), "synonyms"));
+    (found, fields(&[("name", Some(o.name.as_str())), ("label", label.as_deref()), ("synonyms", synonyms.as_deref()), ("comment", o.comment.as_deref()), ("definition", o.definition.as_deref())]))
 }
 
 fn part_candidate(p: &PartRow) -> Candidate {
@@ -300,8 +302,11 @@ fn part_candidate(p: &PartRow) -> Candidate {
 }
 
 /// One key of a part's meaning as text: a string as it is, a list's strings joined with ", ".
-fn about_text(p: &PartRow, key: &str) -> Option<String> {
-    match p.about.as_ref()?.get(key)? {
+fn about_text(p: &PartRow, key: &str) -> Option<String> { said(p.about.as_ref(), key) }
+
+/// One key of what a thing means as text (`about_text`).
+fn said(about: Option<&crate::store::About>, key: &str) -> Option<String> {
+    match about?.get(key)? {
         Value::String(s) => Some(s.clone()),
         Value::Array(a) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
         v => Some(v.to_string()),
@@ -404,8 +409,43 @@ fn find_call(args: &Value) -> Result<String> {
     Ok(format!("SELECT * FROM pondra.find({}{kind})", quote(text)))
 }
 
+/// `pondra.objects` and, when `parts` (a query names it), `pondra.parts`, as batches of `all`'s rows.
+pub async fn batches(lake: &Lake, all: &[Object], parts: bool, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
+    let mut out = vec![("objects", objects_batch(all)?)];
+    if parts {
+        out.push(("parts", parts_batch(&self::parts(lake, all, scope).await?)?));
+    }
+    Ok(out)
+}
+
+/// The registry's keys of what `part` may say it means, now (`about.rs`): a column of `pondra.objects` or `parts` each.
+fn meant_keys(part: crate::about::Part) -> Vec<&'static str> {
+    crate::registry::get().find::<crate::about::Keys>().into_iter().flat_map(|k| k.all()).filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect()
+}
+
+/// `pondra.objects` as a batch: one row per object, then a column for each key of what an object means (label, …).
+fn objects_batch(all: &[Object]) -> Result<datafusion::arrow::array::RecordBatch> {
+    use crate::about::Part;
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    let o = |f: &dyn Fn(&Object) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    let mut keys = meant_keys(Part::Table);
+    keys.extend(meant_keys(Part::View).into_iter().chain(meant_keys(Part::Schema)).filter(|k| !keys.contains(k)).collect::<Vec<_>>());
+    Ok(RecordBatch::try_from_iter(vec![
+        ("kind", o(&|o| Some(o.kind.to_string()))),
+        ("lake", o(&|o| Some(o.lake.clone()))),
+        ("schema", o(&|o| o.schema.clone())),
+        ("name", o(&|o| Some(o.name.clone()))),
+        ("comment", o(&|o| o.comment.clone())),
+        ("definition", o(&|o| o.definition.clone())),
+    ]
+    .into_iter()
+    .map(|(n, a)| (n.to_string(), a))
+    .chain(keys.into_iter().map(|k| (k.to_string(), o(&|o| said(o.about.as_ref(), k)))))
+    .collect::<Vec<_>>())?)
+}
+
 /// `pondra.parts` as a batch: one row per part, its object's place and kind beside it.
-pub fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
+fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
     use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
     let p = |f: &dyn Fn(&PartRow) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
     Ok(RecordBatch::try_from_iter(vec![
@@ -422,7 +462,7 @@ pub fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBa
     .into_iter()
     .map(|(n, a)| (n.to_string(), a))
     // (then a column for each key of what a part means that the registry has now, `about.rs`: label, synonyms, …)
-    .chain(crate::registry::get().find::<crate::about::Keys>().into_iter().flat_map(|k| k.all()).filter(|k| k.later.is_none() && k.on.contains(&crate::about::Part::Column)).map(|k| (k.name.to_string(), p(&|p| about_text(p, k.name)))))
+    .chain(meant_keys(crate::about::Part::Column).into_iter().map(|k| (k.to_string(), p(&|p| about_text(p, k)))))
     .collect::<Vec<_>>())?)
 }
 
@@ -431,7 +471,7 @@ mod tests {
     use super::*;
 
     fn object(kind: &'static str, name: &str, comment: Option<&str>) -> Object {
-        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None }
+        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None }
     }
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {

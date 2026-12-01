@@ -3,8 +3,9 @@
 //! doors: the caller's rights first, then the columns a batch leaves out, the casts and the checks (`rules::shape`),
 //! then the log. A door reads its own wire (COPY's text, Kafka's records, Flight's and HTTP's batches) and nothing else.
 //! COPY, Kafka, Flight's DoPut and HTTP's `/append` write through it, and each load leaves its line in the audit log
-//! ([`Load`]). So does SQL's INSERT of rows worked out on this node (step 9 piece 2a, `write::run_listed`); its other
-//! writes follow (l3/step9-piece2-plan.md).
+//! ([`Load`]). So do SQL's writes of rows worked out on this node: an INSERT's (`write::run_listed`), and a keyed
+//! table's INSERT, UPDATE, DELETE and one-key upsert, whose rows are shaped by one and, outside a transaction, queued by
+//! it (`txn`). A transaction's COMMIT, an append table's changes and a bulk load's files follow (l3/step9-piece2-plan.md).
 
 use crate::app::App;
 use crate::auth::Principal;
@@ -112,6 +113,9 @@ impl Ask {
     fn asked(&self, who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, marked: bool) -> Result<()> {
         match self {
             Ask::Load { deletes } => may(who, table, meta, *deletes || marked),
+            // (a replace's rows go into the table it stages, which no statement names (`sys::hidden`): its statement was asked
+            // at its door, as CREATE OR REPLACE TABLE, and its rows are asked for nothing more, as before the Writer)
+            Ask::Sql(_) if crate::sys::staged_for(table).is_some() => Ok(()),
             Ask::Sql(actions) => actions.iter().try_for_each(|a| crate::rights::may_via(who, *a, crate::rights::Object::Table(table), crate::rights::Via::Sql)),
         }
     }
@@ -159,7 +163,9 @@ impl Writer {
 
     /// One batch shaped for the table. First `rules::shape`: the columns it leaves out take their DEFAULT, the rest are
     /// cast to the table's types, and its checks run. Then a load's rights again, now that it is known whether any row is
-    /// marked `_deleted`, and each row against the caller's filter on the rows it may insert (`write::held`). A caller that
+    /// marked `_deleted`, and each row it inserts against the caller's filter on the rows it may insert (`write::held`):
+    /// not a change's new versions (`How::Change`), whose rows the caller's filters read before it changed them, and whose
+    /// inserted rows (a MERGE's, an upsert's) were checked as it proposed them (`change::proposed_rows`). A caller that
     /// sees the rows before they go (RETURNING) or checks them against others' (a key's lock) has them here.
     pub async fn shape(&self, rows: Rows) -> Result<Shaped, Refused> {
         // (its DEFAULTs run as its caller, so an identity's or a default's `nextval` moves its sequence for whoever may move
@@ -186,7 +192,7 @@ impl Writer {
                 current.as_ref()
             }
         };
-        if let Some(who) = who {
+        if let (Some(who), false) = (who, matches!(self.how, How::Change)) {
             crate::write::held(&self.app.lake, &name, shaped.rows(), &who.scope).await.map_err(Refused::Rights)?;
         }
         Ok(shaped)
