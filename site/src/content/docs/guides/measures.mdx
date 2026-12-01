@@ -376,6 +376,22 @@ Such a query is refused by name, with a message that says what it holds: a `WITH
 `JOIN` or `LEFT JOIN` (a `RIGHT`, `FULL` or `CROSS` join), `ROLLUP`, `CUBE` or `GROUPING SETS`, no aggregate, a `*`,
 or a `GROUP BY` naming a column it doesn't show. The refusal's code is 0A000 (feature not supported).
 
+A measure at another context gives the rows of the cell its context makes, since those are the rows it adds up.
+The query's `WHERE` is the cell, and `_measure` says which context each row is for. A share gives the cell's own
+rows and, beside them, the rows of the total it divides by:
+
+<Ways sql={`SELECT _measure, count(*) AS n, sum(amount) AS amount FROM pondra.rows_behind(sales_share.share) WHERE region = 'north' GROUP BY _measure ORDER BY _measure`} />
+
+```text
+SHARE_OUTPUT
+```
+
+For `revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago`, the rows behind north's cell of
+the 20th are north's rows of the 13th. `CURRENT day` is the cell's day, so the `WHERE` names it (`day = …`);
+without it the call is refused (42803).
+A balance ([`over_time = 'last'`](#a-balance-at-its-last-day)) gives the rows at the cell's last day, `'first'`
+those at its first, and `'avg'` every row of the cell.
+
 ## Say what it means
 
 A measure's name says what it adds up. Its label, the other words people use for it, how to show it and

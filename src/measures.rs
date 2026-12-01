@@ -1162,15 +1162,20 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
         columns: &'a HashMap<String, Vec<String>>,
         /// The WITH queries in scope, innermost last.
         ctes: Vec<HashMap<String, ast::Query>>,
+        /// Each query's WHERE over a `pondra.rows_behind(…)` call it reads alone, innermost last: the cell, which the call
+        /// takes in (a measure at a changed context reads another cell's rows, S3-8).
+        cells: Vec<Option<Expr>>,
     }
     impl VisitorMut for Calls<'_> {
         type Break = anyhow::Error;
         fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
             self.ctes.push(q.with.iter().flat_map(|w| w.cte_tables.iter()).map(|c| (text::ident(&c.alias.name), (*c.query).clone())).collect());
+            self.cells.push(behind_cell(q));
             ControlFlow::Continue(())
         }
         fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
             self.ctes.pop();
+            self.cells.pop();
             let SetExpr::Select(s) = &*q.body else { return ControlFlow::Continue(()) };
             let [only] = &s.from[..] else { return ControlFlow::Continue(()) };
             let TableFactor::Derived { subquery, .. } = &only.relation else { return ControlFlow::Continue(()) };
@@ -1188,7 +1193,13 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
                 "pondra.rows_behind" => crate::measure_query::Behind::named(&args.args).and_then(|parts| {
                     let ctes = &self.ctes;
                     let cte = |n: &str| ctes.iter().rev().find_map(|scope| scope.get(n).cloned());
-                    let (d, a) = crate::behind::asked(&parts, &cte, self.view)?;
+                    let (d, mut a) = crate::behind::asked(&parts, &cte, self.view)?;
+                    if let Some(w) = self.cells.last_mut().and_then(Option::take) {
+                        a.filter = Some(match a.filter.take() {
+                            Some(f) => format!("({f}) AND ({w})"),
+                            None => w.to_string(),
+                        });
+                    }
                     crate::behind::sql(&d, &a, self.columns)
                 }),
                 "pondra.calendar" => calendar_call(&args.args, self.view),
@@ -1210,7 +1221,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
             }
         }
     }
-    let mut calls = Calls { changed: false, made: vec![], view, columns, ctes: vec![] };
+    let mut calls = Calls { changed: false, made: vec![], view, columns, ctes: vec![], cells: vec![] };
     for stmt in stmts.iter_mut() {
         if matches!(stmt, Statement::CreateMacro { .. } | Statement::CreateFunction(_)) || matches!(stmt, Statement::CreateView(v) if !v.materialized) {
             continue;
@@ -1220,6 +1231,30 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
         }
     }
     Ok(calls.changed)
+}
+
+/// A SELECT that reads a `pondra.rows_behind(…)` call alone, with a WHERE: the WHERE, taken out, its columns named bare (it
+/// reads the call's columns, which the call's own query names so). The call takes it in as its cell.
+fn behind_cell(q: &mut ast::Query) -> Option<Expr> {
+    let SetExpr::Select(s) = &mut *q.body else { return None };
+    let [only] = &s.from[..] else { return None };
+    let TableFactor::Table { name, args: Some(_), alias, .. } = &only.relation else { return None };
+    if !only.joins.is_empty() || !text::object(name).eq_ignore_ascii_case("pondra.rows_behind") || s.selection.is_none() {
+        return None;
+    }
+    let qualifier = alias.as_ref().map_or_else(|| "rows_behind".to_string(), |a| text::ident(&a.name));
+    let mut w = s.selection.take()?;
+    let _ = crate::walk::visit_expressions_mut(&mut w, |x: &mut Expr| {
+        if let Expr::CompoundIdentifier(p) = x {
+            if let [q, c] = p.as_slice() {
+                if text::ident(q) == qualifier {
+                    *x = Expr::Identifier(c.clone());
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Some(w)
 }
 
 /// `pondra.calendar(view [, grain])` (S3-3): the periods of a view's time column, from its first row's to its last's, a

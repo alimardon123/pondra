@@ -26423,6 +26423,28 @@ def measures():
     checks["semi-additive: Ossie leaves a balance out of its metrics and says so at the head; n, which adds, is a metric"] = \
         isinstance(semi_ossie, str) and "# left out: measure balance of bal_v" in semi_ossie and "- name: balance" not in semi_ossie and "- name: n" in semi_ossie
 
+    # 23. the rows behind a measure at another context, or over time (S3-8): the query's WHERE is the cell, and the rows are
+    # the ones its context makes. Each set sums to the measure's value at that cell.
+    WEEK = "DATE '2026-01-20'"
+    rb_week = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales_at.week_ago) WHERE region = 'north' AND day = {WEEK}")
+    rb_week_h = q(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region = 'north' AND o.ordered_at::date = {WEEK} - INTERVAL '7 days'")
+    rb_week_m = answer_or_error(f"SELECT MEASURE(week_ago) AS w FROM sales_at WHERE region = 'north' AND day = {WEEK} GROUP BY region")
+    rb_share = answer_or_error("SELECT _measure, count(*) AS n, sum(amount) AS s FROM pondra.rows_behind(sales_at.share) WHERE region = 'north' GROUP BY _measure ORDER BY _measure")
+    rb_share_h = [q(f"SELECT 'revenue' AS _measure, count(*) AS n, sum(o.amount) AS s {B} AND c.region = 'north'")[0], q(f"SELECT 'revenue AT (ALL region)' AS _measure, count(*) AS n, sum(o.amount) AS s {B}")[0]]
+    rb_bal = answer_or_error("SELECT account, amount FROM pondra.rows_behind(bal_v.balance) WHERE region = 'north'")
+    rb_bal_m = answer_or_error("SELECT balance FROM bal_v WHERE region = 'north' GROUP BY region")
+    rb_current = http("SELECT * FROM pondra.rows_behind(sales_at.week_ago) WHERE region = 'north'")
+    info["rows_behind_at"] = {"week": [rb_week, rb_week_h, rb_week_m], "share": [rb_share, rb_share_h], "balance": [rb_bal, rb_bal_m], "current": [rb_current[0], rb_current[1][:200]]}
+    checks["rows behind at another context: a week ago's cell gives the rows of the week before, which sum to the measure's value"] = \
+        isinstance(rb_week, list) and same(rb_week, rb_week_h) and isinstance(rb_week_m, list) and len(rb_week_m) <= 1 \
+        and (rb_week_m[0]["w"] if rb_week_m else None) == rb_week[0]["s"]
+    checks["rows behind at another context: a share gives the cell's rows and, beside them, every region's (AT (ALL region))"] = \
+        isinstance(rb_share, list) and same(rb_share, rb_share_h)
+    checks["rows behind over time: a balance's rows are the ones at the cell's last day, which sum to the balance"] = \
+        isinstance(rb_bal, list) and rb_bal == [{"account": "a1", "amount": 120.0}] and isinstance(rb_bal_m, list) and rb_bal_m == [{"balance": 120.0}]
+    checks["rows behind at another context: CURRENT of a dimension the cell doesn't name is refused by name (42803)"] = \
+        400 <= rb_current[0] != 500 and "CURRENT day is the cell's day" in rb_current[1]
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
