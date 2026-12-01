@@ -1408,12 +1408,13 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
 
 /// Postgres's catalog, its functions and its `information_schema` in `ctx`, for a client logged in as `user`.
 pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) -> Result<()> {
-    let lower = sql.to_lowercase();
+    let code = code(sql);
+    let words: std::collections::HashSet<&str> = code.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
     let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (whose the session is: what its catalog shows)
     // (a view's columns: its `attnum`s and a key's `conkey`, which name them, need them too)
-    let columns = ["pg_attribute", "pg_constraint", "information_schema", "columns"].iter().any(|w| lower.contains(w));
+    let columns = ["pg_attribute", "pg_constraint", "information_schema", PG_INFO, "columns"].iter().any(|w| words.contains(w));
     // (and the log's rows only for SQL that sizes tables: they cost a read of the log tail's entries)
-    let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| lower.contains(w));
+    let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
     // and its name as `table_catalog` and `current_database`'s row; the list of databases stays this node's)
     let l = match crate::path::current(lake) {
@@ -1430,7 +1431,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
     let pg = Arc::new(MemorySchemaProvider::new());
-    let want = |t: &str| lower.contains(t); // (a table's name, as the rewritten statement has it)
+    let want = |t: &str| words.contains(t); // (a table's name, as the rewritten statement has it)
     for (name, t) in tables(&l, &want)? {
         pg.register_table(name.to_string(), t)?;
     }
@@ -1445,6 +1446,19 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
 }
 
 const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
+
+/// `sql`'s code, lowercased, for the words of the tables it reads: its strings and comments left out (a quoted name is
+/// code). dbt's list of what reads what says `'information_schema'` in a string: every view was planned for its columns,
+/// 64 ms on a lake of 150 tables and 150 views; and `pg_tables` isn't information_schema's `tables` (12-01 dbt bench).
+fn code(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    crate::text::stretches(sql, |s, r| match s {
+        crate::text::Stretch::Code => out.push_str(&sql[r]),
+        crate::text::Stretch::Quoted if sql[r.clone()].starts_with('"') => out.push_str(&sql[r]),
+        _ => out.push(' '),
+    });
+    out.to_lowercase()
+}
 const INFO_TABLES: &[&str] = &["schemata", "tables", "columns", "views", "table_constraints", "key_column_usage", "routines", "referential_constraints", "constraint_column_usage", "sequences",
     "table_privileges", "column_privileges", "routine_privileges"];
 
@@ -2062,6 +2076,16 @@ mod tests {
         for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'"] {
             assert!(!names_catalog(sql), "{sql}");
         }
+    }
+
+    /// The words a catalog query's tables are found by are its code's: not a string's or a comment's, and a quoted name's too.
+    #[test]
+    fn a_catalog_query_reads_the_tables_its_code_names() {
+        let c = code("SELECT relname FROM pg_catalog.pg_class /* columns */ WHERE nspname != 'information_schema' -- pg_attribute\n");
+        assert!(c.contains("pg_class") && !c.contains("information_schema") && !c.contains("columns") && !c.contains("pg_attribute"), "{c}");
+        assert!(code(r#"SELECT * FROM "pg_information_schema"."COLUMNS""#).contains("\"columns\""));
+        let e = code("SELECT E'pg_stat' AS x, $$pg_class$$ AS y");
+        assert!(!e.contains("pg_stat") && !e.contains("pg_class") && e.contains(" as x"), "{e}");
     }
 
     #[test]
