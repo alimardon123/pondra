@@ -577,6 +577,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
                 (v.own.clone(), crate::objects::comment_key("relation", &name))
             }
         };
+        kept_on_entry(lake, !v.own.is_empty() || !v.about.is_empty()).await?;
         commit(lake, (crate::ddl::query_key(&name), crate::store::json(&v)), (noted, &comment), c.tags()).await?;
         return Ok(answer(&c, &name, &about, &comment));
     }
@@ -600,8 +601,20 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             (m.about.clone(), crate::objects::comment_key("relation", &name))
         }
     };
+    kept_on_entry(lake, !m.about.is_empty()).await?; // (its columns' is on their records: format 6 keeps it whole)
     commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
+}
+
+/// Before an entry that keeps what a table, a view or a schema means, or a view's columns (`keeps`), is written: the lake at
+/// `format::MEANING`, so no node of a release before is left to write the entry again without it (12-01 audit M8). Refused
+/// by name while one runs; an entry that keeps none (its meaning all taken off) asks nothing.
+pub async fn kept_on_entry(lake: &Lake, keeps: bool) -> Result<()> {
+    if !keeps {
+        return Ok(());
+    }
+    let what = "what a table, a view or a schema means";
+    crate::format::require(lake, crate::format::MEANING, what).await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))
 }
 
 /// `c`'s `comment` key, taken out of its change (it is never a key of the meaning's map): Some(Some(text)) sets the
@@ -644,6 +657,7 @@ async fn schema(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Resu
         return Err(crate::codes::coded("3F000", crate::ddl::no_schema(&name)));
     };
     s.about = changed(std::mem::take(&mut s.about), &c);
+    kept_on_entry(lake, !s.about.is_empty()).await?;
     commit(lake, (key, crate::store::json(&s)), (crate::objects::comment_key("schema", &name), &comment), c.tags()).await?;
     Ok(answer(&c, &name, &s.about, &comment))
 }
@@ -670,6 +684,7 @@ pub async fn before_replace(lake: &Lake, name: &str) -> Result<Option<(About, Ve
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(None) };
     let d = m.described();
     let columns: Vec<(String, About)> = d.live().filter_map(|(s, n, _)| Some((n.to_string(), d.col(s)?.about.as_deref()?.clone()))).collect();
+    kept_on_entry(lake, !m.about.is_empty()).await?; // (before it is replaced: `carry` puts it on the new entry)
     Ok((!m.about.is_empty() || !columns.is_empty()).then(|| (m.about.clone(), columns)))
 }
 
@@ -1032,5 +1047,42 @@ mod tests {
     fn a_key_never_takes_a_fields_name() {
         static TYPE: Key = Key { name: "type", holds: Holds::Text, about: "", on: EVERY, later: None };
         Keys::default().add(&TYPE);
+    }
+
+    /// 12-01 audit M8: a table's, a view's or a schema's own meaning is kept on its catalog entry, which a node from before
+    /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
+    #[tokio::test]
+    async fn an_objects_meaning_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://meaning-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE t (id BIGINT)").await.unwrap();
+            run("CREATE VIEW v AS SELECT id FROM t").await.unwrap();
+            run("CREATE SCHEMA s").await.unwrap();
+            crate::format::require(&lake, crate::format::LISTS, "a table's columns").await.unwrap(); // (a table's meaning needs format 6 first)
+            let own = ["ALTER TABLE t SET (label = 'Orders')", "ALTER VIEW v SET (label = 'V')", "ALTER SCHEMA s SET (label = 'S')"];
+            crate::format::as_if_a_node_knew(&lake, crate::format::MEANING - 1);
+            for sql in own {
+                let (code, msg) = run(sql).await.unwrap_err();
+                assert_eq!(code, "0A000", "{sql}: {msg}");
+                assert!(msg.contains("format 12"), "{sql}: {msg}");
+            }
+            run("ALTER TABLE t ALTER COLUMN id SET (label = 'Id')").await.unwrap_or_else(|e| panic!("a column's meaning: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::MEANING, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::MEANING);
+            for sql in own {
+                run(sql).await.unwrap_or_else(|(code, msg)| panic!("{sql}: {code} {msg}"));
+            }
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MEANING, "every node knows the format: the meaning is kept");
+        })
+        .await
     }
 }

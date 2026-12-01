@@ -137,6 +137,9 @@ CREATE SCHEMA crm;
 ALTER SCHEMA crm SET (instructions = 'The fiscal year starts on 1 April. A customer is a paying account.');
 ```
 
+In a cluster being upgraded, a table's, a view's or a schema's own meaning waits until every node runs a release
+that keeps it (lake format 12): until then it is refused (0A000). A column's meaning doesn't wait.
+
 A table's `SET (…)` also sets its options (`ttl`, `publish`, …), and its `RESET (…)` takes them off, so no
 key is both; a list of both kinds is refused, naming which is which. `CREATE OR REPLACE` of a view or a materialized view keeps what it and its
 columns still there mean, and drops a hierarchy that names a column the new query lacks. `pondra.about_options`
