@@ -223,6 +223,18 @@ impl Tasks {
         })
     }
 
+    /// The node's own work `f` run on the queries' runtime ([`aside`](Tasks::aside)), waited for here: its panic is its
+    /// caller's, so a [`Vital::Stop`] loop stops the node as before. For work that keeps cores busy a while (a tiering
+    /// round's sort and merge of a million rows): on the node's runtime it held back every request it serves, a key
+    /// lookup 20-560 ms for the 3 s after a 2M-row upsert (p99 140-280 ms on GCP), 0.7 ms with tiering off.
+    pub async fn apart<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> T {
+        match self.aside(Node, f).await {
+            Ok(v) => v,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => std::future::pending().await, // (ended with its node, as the caller is: `abort_all`)
+        }
+    }
+
     /// Starts what `start` spawns, kept to end with the node, unless the list has ended (`abort_all`): then nothing is spawned,
     /// so none of it runs, not a first poll on another worker before its abort (a keep-alive would send one mark after its
     /// node gave its term back: 11-29 audit L3). Its handle then says it was cancelled, as an aborted task's does.

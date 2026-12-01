@@ -575,13 +575,15 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         // statements' history commits every second while anyone queries, and the round each
         // one woke set a pace that held the lake's next write back up to `tier_secs`
         // (freshness.py: Delta and Iceberg 1 s after the ack instead of 30 ms). So did the
-        // round's own commit, so what it waits past is the version the round left.
+        // round's own commit, so what it waits past is the version the round left. Each round runs on the queries'
+        // runtime (`Tasks::apart`): its sorts and merges keep cores busy, and the requests this one serves don't wait.
         if s.tier_secs > 0.0 {
             let (a, mut hwm, period) = (app.clone(), lake.hwm.subscribe(), Duration::from_secs_f64(s.tier_secs));
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
                 loop {
                     let (start, before) = (tokio::time::Instant::now(), *hwm.borrow_and_update());
-                    let failed = a.tier_all(0).await.inspect_err(|e| eprintln!("background job failed: {e:#}")).is_err();
+                    let round = { let a = a.clone(); async move { a.tier_all(0).await } };
+                    let failed = a.lake.node.tasks.apart(round).await.inspect_err(|e| eprintln!("background job failed: {e:#}")).is_err();
                     // (rows that came while it ran may be loud ones it didn't take: they go at
                     // the round's pace, as any commit did)
                     let seen = (*hwm.borrow() == before).then(|| a.lake.cat.version()).flatten();
@@ -597,7 +599,10 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         }
         // …and any table as soon as a million rows wait in the log (bounds memory and read cost).
         let a = app.clone();
-        every(&app.lake.node, if s.tier_secs == 0.0 { Duration::ZERO } else { Duration::from_secs(1) }, move || { let a = a.clone(); async move { a.tier_all(1_000_000).await.map(|_| ()) } });
+        every(&app.lake.node, if s.tier_secs == 0.0 { Duration::ZERO } else { Duration::from_secs(1) }, move || {
+            let a = a.clone();
+            async move { a.lake.node.tasks.apart({ let a = a.clone(); async move { a.tier_all(1_000_000).await } }).await.map(|_| ()) }
+        });
         // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
         // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
         // of the catalog's WAL files. Looked at each second.
