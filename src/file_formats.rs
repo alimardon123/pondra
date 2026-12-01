@@ -155,7 +155,11 @@ pub trait TableWriter: Send {
     fn write(&mut self, b: &RecordBatch) -> Result<()>;
     /// Its size so far, encoded (a file is cut by it).
     fn bytes(&self) -> usize;
-    /// The file's bytes, finished, and what its format kept of its columns.
+    /// The file's bytes so far that nothing written later changes, taken out of it once it holds `at_least` of them
+    /// (else none): what may go to storage before the file ends (`tier::Encoding::send`), so a big file isn't held whole.
+    /// `finish` then gives the rest. A format that holds its bytes until it finishes gives none.
+    fn written(&mut self, _at_least: usize) -> Vec<u8> { Vec::new() }
+    /// The file's bytes, finished (those `written` didn't give), and what its format kept of its columns.
     fn finish(self: Box<Self>) -> Result<Finished>;
 }
 
