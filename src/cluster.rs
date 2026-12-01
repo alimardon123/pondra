@@ -38,6 +38,7 @@ const STARTUP: Duration = Duration::from_secs(30); // a new leader may need this
 /// (`readings.rs`), which its host knows and this module doesn't name.
 pub type Said = Arc<dyn Fn() -> Vec<(&'static str, String)> + Send + Sync>;
 const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reached the bucket this long steps aside
+const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
 
 pub struct Cluster {
@@ -269,6 +270,8 @@ impl Cluster {
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             let mut reached: Option<Instant> = None; // (since when we reach the bucket the leader says it can't)
             let mut missed = false; // (the last beat went unanswered)
+            let mut slow = false; // (…and wasn't refused at once: the leader may be there, slow to reach: `still_there`)
+            let mut there_since: Option<Instant> = None; // (since when the leader, past its lease, is still there by the bucket's word)
             loop {
                 // A drained leader closes its door, then steps down (`node::run::Held::stop`): its followers take over
                 // then, not at their next beat up to a second on (invariant 210). So a beat unanswered is asked again
@@ -281,8 +284,12 @@ impl Cluster {
                     _ = untaken.notified(), if self.leader_ok() => {}
                 }
                 let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v));
+                let sent = Instant::now();
                 let answer = crate::dial::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))).await;
                 missed = !answer.as_ref().is_ok_and(|r| r.ok() || r.headers.contains_key(CUT_OFF_HEADER)); // (a leader cut off answers: its branch below keeps its pace)
+                // (refused at once: nothing listens at the leader's address. Answered with an error, or not in time: a
+                // process may be there, slow to reach)
+                slow = missed && (answer.is_ok() || sent.elapsed() >= Duration::from_secs(1));
                 if self.may_lead && answer.as_ref().is_ok_and(|r| r.headers.contains_key(CUT_OFF_HEADER)) {
                     // The leader says it can't reach the bucket: no lease to wait out, no peer to
                     // ask. Take the next term once this node has reached the bucket for a few
@@ -317,6 +324,7 @@ impl Cluster {
                         *self.view_releases.lock().unwrap() = releases;
                         *self.last_ok.lock().unwrap() = Instant::now();
                         self.heard.store(true, std::sync::atomic::Ordering::Relaxed);
+                        there_since = None;
                     }
                     // A leader that stepped down is gone for good: the next term at once.
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
@@ -331,6 +339,7 @@ impl Cluster {
                     Err(_) if self.may_lead && if self.heard.load(std::sync::atomic::Ordering::Relaxed) { !self.leader_ok() } else { !alive(&store, &self.leader, Some(self.node.at(&lake))).await || deaf(&store, &self.leader, Some(self.node.at(&lake))).await } => match latest(&store).await {
                         Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]), // follow it
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
+                        Ok(_) if slow && self.still_there(&store, &lake, &mut there_since).await => {} // a leader there, slow to reach
                         Ok(_) => {
                             claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.ok(); // we win the term, or someone else does
                             self.node.life.restart("the leader stopped answering (and no peer hears it): the next term was claimed", &[]);
@@ -380,6 +389,25 @@ impl Cluster {
     pub async fn leader_alive(&self) -> bool { answers(&self.leader, &self.node).await }
 
     /// Does another member still hear our leader (same term)?
+    /// A leader no follower hears, past its lease, whose beats weren't refused (`slow`): is it still there by the bucket's
+    /// word? A claim on this machine is while its process holds its lock file; one elsewhere that answers its bell
+    /// (`Term::bell`) is when rung, its mark fresh (`deaf`, `alive`). Then this follower doesn't take its term, for up to
+    /// `THERE` past the lease (`since`): a leader busy with a big fill on small machines, its link full of the fill's reads,
+    /// kept missing beats while it worked, and a follower took its term and ended the fill (12-01 on Google Cloud, 2 vCPUs a
+    /// node). One no follower reaches for longer is passed all the same, so writes through them don't stall for good. A
+    /// replicating leader, which doesn't answer its bell, is passed at its lease as before.
+    async fn still_there(&self, store: &Store, lake: &str, since: &mut Option<Instant>) -> bool {
+        let (t, first) = (&self.leader, since.is_none());
+        if since.get_or_insert_with(Instant::now).elapsed() >= THERE || !(t.bell || lock_path(t).is_some_and(|p| p.exists())) {
+            return false;
+        }
+        let there = !deaf(store, t, Some(self.node.at(lake))).await && alive(store, t, Some(self.node.at(lake))).await;
+        if there && first {
+            eprintln!("the leader at {} answered none of this node's beats for the lease, but it is there (by its mark in the bucket): its term is kept up to {} s more", t.addr, THERE.as_secs());
+        }
+        there
+    }
+
     async fn peer_sees_leader(&self) -> bool {
         let peers = self.view.lock().unwrap().clone(); // the last member list we were given
         for peer in peers.iter().filter(|p| **p != self.addr && **p != self.leader.addr) {

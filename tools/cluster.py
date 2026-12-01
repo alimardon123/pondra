@@ -12,8 +12,9 @@
   cluster.py spread   --rows 4000000                      distributed (SPMD) queries vs the same queries on
                                                           one node: results must match
   cluster.py isolate                                      a follower loses its link to a healthy leader:
-                                                          it must not take over; a real failure must still
-                                                          be taken over
+                                                          it must not take over; nor may the followers of a
+                                                          leader none hears but that answers its bell; a
+                                                          real failure must still be taken over
 """
 import argparse, http.client, json, os, random, subprocess, sys, tempfile, threading, time
 from collections import defaultdict
@@ -390,8 +391,11 @@ def spread():
 
 def isolate():
     lake, drop = harness.new_lake(), os.path.join(tempfile.mkdtemp(), "drop")
-    nodes = [Node(lake, A.port, env={"PONDRA_DROP_BEATS": drop}).start()]
-    nodes += [Node(lake, A.port + i).start() for i in (1, 2)]
+    # (each node's temp folder its own, as on machines of their own: no node sees another's claim lock file, so a leader's
+    # bell says whether it is there, `Cluster::still_there`)
+    own = lambda: {"TMPDIR": tempfile.mkdtemp()}
+    nodes = [Node(lake, A.port, env={"PONDRA_DROP_BEATS": drop, **own()}).start()]
+    nodes += [Node(lake, A.port + i, env=own()).start() for i in (1, 2)]
     wait(lambda: len(leader(nodes)[1]["nodes"]) == 3, 30, "followers never joined")
     cut = nodes[2]
     open(drop, "w").write(f"127.0.0.1:{cut.port}\n")  # the leader stops answering this follower
@@ -399,12 +403,23 @@ def isolate():
     ld, st = leader(nodes)
     kept = ld is nodes[0] and st["term"] == 1 and len(st["nodes"]) == 2
     call(cut.port, "POST", "/tables/t", b'[["a","Int64"]]')  # writes through it still reach the leader
+    open(drop, "w").close()
+    wait(lambda: len(leader(nodes)[1]["nodes"]) == 3, 30, "the cut-off follower never came back")
+    # The leader answers no follower's beats, but is there: as a leader busy with a big fill on small machines, its link
+    # full of the fill's reads (12-01, Google Cloud). It answers its bell (its mark in the lake), and keeps its term.
+    open(drop, "w").write("".join(f"127.0.0.1:{nd.port}\n" for nd in nodes[1:]))
+    time.sleep(15)  # > the lease and a bell's answer (5 s each)
+    ld, st = leader(nodes)
+    busy = ld is nodes[0] and st["term"] == 1
+    open(drop, "w").close()
+    back = wait(lambda: len(leader(nodes)[1]["nodes"]) == 3, 30, "the followers never came back")
     nodes[0].kill()  # now the leader really dies
     took = wait(lambda: leader(nodes)[0] in nodes[1:], 60, "no takeover")
-    print(f"isolate: cut-off follower deposed a healthy leader: {not kept}; after the leader died, "
+    print(f"isolate: cut-off follower deposed a healthy leader: {not kept}; a leader no follower heard but there (its bell) "
+          f"kept its term: {busy} (followed again in {back:.1f}s); after the leader died, "
           f":{leader(nodes)[0].port} took over in {took:.1f}s (term {leader(nodes)[1]['term']})")
     [nd.kill() for nd in nodes]
-    return kept
+    return kept and busy and took < 20
 
 
 if __name__ == "__main__":
