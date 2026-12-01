@@ -26050,6 +26050,9 @@ def sparksql():
         isinstance(sn, dict) and sn["rows"] == [[["Hi", "there"], ["How", "are", "you"], ["I'm", "fine"]], [["It", "cost", "1,000.50", "dollars", "e.g", "this", "runs", "on"]], None] \
         and sn["names"] == ["sentences(s, , )", "sentences(s, en, US)"] and sn["spark.sql"] == [[[["One"], ["Two"]]]] \
         and sn["Pondra's SQL"] == [{"t": [["One", "two"]]}]
+    got["range"] = tried(lambda: {"spark": [list(r) for r in spark.sql("SELECT id FROM RANGE(1, 7, 2, 3)").collect()], "Pondra's SQL": q("SELECT value FROM range(2)")})
+    checks["Spark SQL's range(…) in a FROM, RANGE too, is its rows as id (a fourth argument, the partitions, says nothing here); Pondra's range keeps value"] = \
+        got["range"] == {"spark": [[1], [3], [5]], "Pondra's SQL": [{"value": 0}, {"value": 1}]}
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
