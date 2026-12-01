@@ -19,6 +19,7 @@ mod functions;
 mod aes;
 mod hash;
 mod raise;
+mod sentences;
 mod round;
 pub use functions::{spark_functions, SPARK};
 

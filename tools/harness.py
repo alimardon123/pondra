@@ -26037,6 +26037,19 @@ def sparksql():
         and "My error msg" in rc["fails"] and "'(a > b)' is not true!" in rc["default"] and "My error message" in rc["raise"] \
         and "nope" in rc["spark.sql"] and rc["call"] == [[1.0], [0]] and rc["call names"] == ["avg(b)", "abs(a)"] \
         and rc["Pondra's SQL"] == [{"t": True}]
+    # (Spark's sentences: each sentence an array of its words, as Java's breaks find them)
+    st = spark.createDataFrame([("Hi there! How are you? I'm fine.",), ("It cost 1,000.50 dollars. e.g. this runs on",), (None,)], ["s"])
+    got["sentences"] = tried(lambda: {
+        "rows": [r[0] for r in st.select(F.sentences(st.s)).collect()],
+        "names": st.select(F.sentences(st.s), F.sentences(st.s, F.lit("en"), F.lit("US"))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT sentences('One. Two!') AS t").collect()],
+        "Pondra's SQL": q("SELECT spark_sentences('One two.') AS t"),
+    })
+    sn = got["sentences"]
+    checks["Spark's sentences cuts a text into its sentences' words (after ! and ?, and a . not followed by a lowercase word; 1,000.50 and I'm one word each), NULL for NULL; Pondra's SQL has spark_sentences"] = \
+        isinstance(sn, dict) and sn["rows"] == [[["Hi", "there"], ["How", "are", "you"], ["I'm", "fine"]], [["It", "cost", "1,000.50", "dollars", "e.g", "this", "runs", "on"]], None] \
+        and sn["names"] == ["sentences(s, , )", "sentences(s, en, US)"] and sn["spark.sql"] == [[[["One"], ["Two"]]]] \
+        and sn["Pondra's SQL"] == [{"t": [["One", "two"]]}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

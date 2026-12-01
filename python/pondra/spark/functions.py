@@ -271,6 +271,14 @@ def pandas_udf(f=None, returnType=None, functionType=None):
     return UserDefinedFunction(f, returnType, pandas=True)
 
 
+def sentences(string, language=None, country=None):
+    """Spark's: the text's sentences, each an array of its words (`spark_sentences`). The language and country (columns)
+    choose Spark's locale, whose rules are the same for the languages written with spaces."""
+    s = _col(string)
+    lang, land = (_lit("") if x is None else _col(x) for x in (language, country))
+    return Column(f"spark_sentences({s.sql}, {lang.sql}, {land.sql})", f"sentences({s._name}, {lang._name}, {land._name})")
+
+
 def raise_error(errMsg):
     """PySpark's `raise_error`: the query fails with `errMsg` (a text, or a column's)."""
     m = errMsg if isinstance(errMsg, Column) else _lit(errMsg)
