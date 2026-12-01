@@ -380,11 +380,16 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     Ok(Some(shares))
 }
 
-/// A share sent to the node that writes it (`/cluster/{what}`), and its answer.
+/// A share sent to the node that writes it (`/cluster/{what}`), and its answer; given up once that node stops answering at
+/// all (`while_answers`): a share sent to a member frozen fails its statement, not holds it for as long as it is frozen
+/// (12-01 audit M4).
 async fn ask<A: Serialize, R: serde::de::DeserializeOwned>(from: &NodeState, node: &str, what: &str, body: &A) -> Result<R> {
-    let res = crate::dial::call(from, node, crate::dial::Call::json(format!("/cluster/{what}"), body)?).await?;
-    ensure!(res.ok(), "{node}: {}", res.text().await?);
-    Ok(res.json::<R>().await?)
+    while_answers(from, node, async {
+        let res = crate::dial::call(from, node, crate::dial::Call::json(format!("/cluster/{what}"), body)?).await?;
+        ensure!(res.ok(), "{node}: {}", res.text().await?);
+        Ok(res.json::<R>().await?)
+    })
+    .await
 }
 
 /// `COPY … TO` a folder across the nodes (`copy.rs`): each writes its share's files. Every share
@@ -893,12 +898,50 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bo
     Ok(None)
 }
 
-/// Tell the others to forget the shuffle `id` just given up on (and forget it here): the nodes that kept its buckets
-/// let them go now. `run` calls it for every shuffle that fails, with that shuffle's own id.
-async fn abandon(lake: &Lake, nodes: &[String], me: &str, id: &str) {
+/// Forget shuffle `id` here, and tell the other members to forget it: the nodes that kept its buckets let them go now.
+/// Its run's end calls it, however the run ended (`Ends`): given up, answered (a member stood in for keeps its part's job
+/// otherwise), or dropped. The others are told aside, each given `GONE_AFTER`: a member frozen holds up neither the run's
+/// error nor its run again (12-01 audit M4), and forgets the shuffle by itself once it goes stale (`gc`).
+fn let_go(lake: &Lake, nodes: &[String], me: &str, id: &str) {
     forget(lake, id);
-    let asks = nodes.iter().filter(|n| *n != me).map(|n| get(&lake.node, n, format!("/cluster/shuffle?id={id}&exchange=0&to=0&drop=true")));
-    futures::future::join_all(asks).await;
+    for n in nodes.iter().filter(|n| *n != me).cloned() {
+        let (node, call) = (lake.node.clone(), crate::dial::Call::get(format!("/cluster/shuffle?id={id}&exchange=0&to=0&drop=true")).timeout(GONE_AFTER));
+        lake.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { crate::dial::call(&node, &n, call).await });
+    }
+}
+
+/// What a shuffle's run leaves on its members, let go of at the run's end however it ends (12-01 audit M6): `run` ends it
+/// (`ended`), and a run dropped before its end (a client's cancel, a statement timeout) ends it as it drops, so no member
+/// keeps its job, its kept buckets or its spill until they go stale (`gc`: ten minutes for a job not done), and its pieces
+/// in the store don't stay there for ever.
+struct Ends<'a> {
+    lake: &'a Lake,
+    nodes: &'a [String],
+    mine: usize,
+    id: &'a str,
+    pieces: Option<Arc<dyn pieces::Pieces>>, // (None: ended)
+}
+
+impl Ends<'_> {
+    /// The run's end, reached: let go everywhere, its pieces in the store deleted before the run answers.
+    async fn ended(mut self) {
+        let_go(self.lake, self.nodes, &self.nodes[self.mine], self.id);
+        if let Some(pieces) = &self.pieces {
+            pieces.gone(self.id).await;
+        }
+        self.pieces = None;
+    }
+}
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        // (dropped before its end: let go now, its pieces in the store deleted aside. Not with no runtime left: the node
+        // goes with it)
+        let Some(pieces) = self.pieces.take().filter(|_| tokio::runtime::Handle::try_current().is_ok()) else { return };
+        let_go(self.lake, self.nodes, &self.nodes[self.mine], self.id);
+        let id = self.id.to_string();
+        self.lake.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { pieces.gone(&id).await });
+    }
 }
 
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
@@ -977,7 +1020,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
                     Ok(out) => return Ok(Some(out)),
                     Err(e) if e.is::<Apart>() => return Err(e), // (planned the same way again, it would fail the same way)
                     Err(e) => {
-                        // Given up whole (`run` abandoned it on every member), and run again one step after another,
+                        // Given up whole (`run` let it go on every member), and run again one step after another,
                         // under an id of its own, so nothing of the first run's mixes with it; out of room too, as
                         // the stepped run holds less at once. (A member gone was stood in for inside the run, `at_once`:
                         // what reaches here is what that couldn't rescue.)
@@ -1087,6 +1130,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
         }
         end(last).await
     };
+    let ends = Ends { lake, nodes, mine, id: &id, pieces: Some(job.pieces.clone()) };
     let out = run.await;
     // (EXPLAIN ANALYZE: the finish, then what every part ran, steps in order, members in order, as each came)
     let mut ran_by = held(lake, |h| h.ran.remove(&id)).ok().flatten().unwrap_or_default();
@@ -1095,15 +1139,10 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
         (Out::Rows(_), Some(finish)) if slices[mine].analyze => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()).map(Out::Rows),
         (out, _) => Ok(out),
     });
-    if out.is_err() {
-        abandon(lake, nodes, &nodes[mine], &id).await; // (the nodes that kept buckets for it let them go now)
-    }
     crate::metrics::add(&lake.node.metrics.shuffled, (out.is_ok() && !job.exchanges.is_empty()) as u64);
     let ranged = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.how == How::Ranged);
     crate::metrics::add(&lake.node.metrics.ranged, (out.is_ok() && ranged) as u64);
-    let _ = held(lake, |held| held.jobs.retain(|key, _| shuffle_of(key) != id)); // (all steps done: nobody fetches from here any more, from a stand-in's job here either)
-    crate::spill::clear(&id, &lake.node);
-    job.pieces.gone(&id).await;
+    ends.ended().await; // (all steps done or given up: nobody fetches from any member any more, from a stand-in's job either)
     out
 }
 
@@ -1381,7 +1420,9 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
     let mut running: futures::stream::FuturesUnordered<_> = runs.enumerate().map(|(at, run)| async move { (at, run.await) }).collect();
     let mut telling = futures::stream::FuturesUnordered::new();
     let mut open: Vec<&crate::join_filters::Join> = job.filters.iter().filter(|f| steps.contains(&f.build) && steps.contains(&f.probe)).collect();
-    loop {
+    // (until every part has answered: a tell still on its way then is dropped, as its probe step has run, and a member
+    // that froze after its build must not hold the run up, its stand-in unstarted: 12-01 audit M4)
+    while !running.is_empty() {
         tokio::select! {
             Some((at, out)) = running.next() => {
                 outs[at] = Some(out);
