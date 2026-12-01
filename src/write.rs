@@ -1862,7 +1862,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
         }
         return Ok(out);
     }
-    if let Some(out) = Box::pin(crate::txn::statement(app, &stmt, files, &by.scope)).await? {
+    if let Some(out) = Box::pin(crate::txn::statement(app, &stmt, files, by)).await? {
         return Ok(out); // (in a transaction: kept until COMMIT, ADR-036 §5)
     }
     run_listed(app, stmt, job, files, by).await
@@ -2034,7 +2034,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let keyed = meta.as_ref().is_some_and(|m| !m.key.is_empty());
     let key_insert = matches!(stmt, Stmt::Insert(..)) && stored.as_ref().is_some_and(|m| m.key_checked());
     if (keyed && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) || key_insert {
-        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, &job, &by.scope))).await;
+        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, &job, by))).await;
     }
     // (an INSERT a filter on the rows its writer may insert holds: its rows are worked out here, so each is checked, `rows_of`:
     // never written as files, kept as a file's row groups, or spread over the nodes unread)
