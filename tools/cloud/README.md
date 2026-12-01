@@ -122,6 +122,9 @@ ClickHouse shard a node, Distributed tables over MergeTree, TPC-H into `ch_clust
 Pondra's side on `cluster.sh`'s nodes. `round2.sh <phase>` is the order the report ran them in.
 Their ports sit in 7100-7399, which `gcp.sh`'s firewall opens between the VMs.
 
+`nx_views.sh` times Nexmark's views on 1 node against 3 (or any `NAME:K` runs), each run on a fresh lake, every
+node's view-run counters and log kept: how 12-01's view runs on members were measured (catch-up is `done_s - sent_s`).
+
 ## Failures on real machines (chaos.py)
 
 `chaos.py` runs TPC-H queries on three nodes and, partway through each one, kills a member,
