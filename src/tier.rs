@@ -1674,11 +1674,17 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// SELECT, a merge), a batch at a time as the rows come. A partitioned table's rows are split a
 /// million at a time instead (each part held whole until it is written), so each file holds one
 /// partition's (invariant 26).
-pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     if let Some(spec) = partition {
         return write_parts_of(lake, table, stream, max_rows.min(1_000_000), keys, spec).await;
     }
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
+    write_stream_as(lake, table, meta.as_ref(), stream, max_rows, keys).await
+}
+
+/// `write_stream` of a table not split in partitions, as `meta` has it (a CREATE TABLE … AS's table, written with its files:
+/// `write::in_one_commit`), or None: a table not made yet, whose folder is its name.
+pub async fn write_stream_as(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String]) -> Result<Vec<DataFile>> {
     let (mut files, mut open) = (vec![], None::<Encoding>);
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
@@ -1700,7 +1706,7 @@ pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBa
         let next = next.transpose()?;
         if let Some(file) = written {
             match file.rows >= max_rows || file.bytes() >= FILE_BYTES {
-                true => files.push(file.put(lake, table, meta.as_ref()).await?),
+                true => files.push(file.put(lake, table, meta).await?),
                 false => open = Some(file),
             }
         }
@@ -1712,14 +1718,14 @@ pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBa
             Some(file) => file,
             None => {
                 // (a file's hot columns are the table's held ones when it is opened)
-                let hot = lake.hot().columns(meta.as_ref().map_or(table, |m| m.folder(table)), &b.schema());
-                Encoding::new(meta.as_ref(), &b, keys, hot)?
+                let hot = lake.hot().columns(meta.map_or(table, |m| m.folder(table)), &b.schema());
+                Encoding::new(meta, &b, keys, hot)?
             }
         };
         writing = Some(blocking(move || file.write(&b).map(|_| file)));
     }
     if let Some(file) = open {
-        files.push(file.put(lake, table, meta.as_ref()).await?);
+        files.push(file.put(lake, table, meta).await?);
     }
     Ok(files)
 }
