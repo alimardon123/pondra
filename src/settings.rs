@@ -404,7 +404,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_SQL_OPTIONS", List, No),
     node("PONDRA_STAGED_SECS", Secs, Is("86400")),
     node("PONDRA_STATEMENT_TIMEOUT", Time, Is("0")).session(), // (a session's `statement_timeout` comes first: `users::quota`)
-    node("PONDRA_STREAM_MB", Mb, Is("8")),
+    node("PONDRA_STREAM_MB", Mb, Is("1")),
     node("PONDRA_TEMP_MB", Mb, Is("1024")),
     node("PONDRA_TLS", Text, No),
     node("PONDRA_TLS_CA", Path, No).flag("tls-key", "The authority that signs the nodes' certificates (also PONDRA_TLS_CA): nodes \

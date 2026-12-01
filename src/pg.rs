@@ -1064,7 +1064,7 @@ impl Backend {
             if crate::query::handed().is_some() {
                 return Ok((None, batches)); // (its rows went to `told` as its plan made them: nothing to keep, `remembered`)
             }
-            let keep = match batches.iter().map(|b| b.get_array_memory_size()).sum::<usize>() <= crate::app::Results::BIGGEST {
+            let keep = match crate::query::answer_bytes(&batches) <= crate::app::Results::BIGGEST {
                 true => Some(crate::answer::ipc(&batches)?.into()),
                 false => None, // (a big answer: `Results` keeps none past `Results::BIGGEST`, nor encodes it to find out)
             };

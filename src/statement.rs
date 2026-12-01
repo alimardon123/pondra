@@ -586,8 +586,7 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
 fn big(batches: &[RecordBatch]) -> bool {
-    let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new(); // (as `query::collect` counts it)
-    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
+    crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
 }
 
 #[cfg(test)]
