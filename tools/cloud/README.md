@@ -109,6 +109,19 @@ says otherwise. To check the kit without a cloud, `tools/cloud/scale.py --local 
 the same steps on this machine (nodes on 127.0.0.1, a small stand-in for the data; the binary
 at `target/release/pondra`): it checks the plumbing, it is not a benchmark.
 
+## Other engines on the same VMs
+
+Each runs alone on the same hosts file, so every engine gets the same machines (the 12-01 report:
+three e2-highmem-2 nodes). `--spark-cache` on `scale.py` (`spark_tpch.py --cache`) times Spark
+with its tables cached first, the cache time apart. `clickhouse_cluster.sh up|load|run|down` is a
+ClickHouse shard a node, Distributed tables over MergeTree, TPC-H into `ch_cluster.json`.
+`flink.sh install|up|down` is a Flink standalone cluster (JobManager on the first host, REST on
+7121) for `tools/bench/nexmark.py --flink-remote`; `fluss.sh install|up|down` a Fluss cluster
+(ZooKeeper and coordinator on the first host, a tablet server on each) for
+`tools/bench/fluss_bench.py --fluss-bootstrap`. Both bench scripts take `--pondra-nodes` for
+Pondra's side on `cluster.sh`'s nodes. `round2.sh <phase>` is the order the report ran them in.
+Their ports sit in 7100-7399, which `gcp.sh`'s firewall opens between the VMs.
+
 ## Failures on real machines (chaos.py)
 
 `chaos.py` runs TPC-H queries on three nodes and, partway through each one, kills a member,
