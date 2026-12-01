@@ -112,12 +112,14 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     // The log's rows as new files, one range of segments per node. Keyed tables keep one row per
     // key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
-    // A keyed table's past (I2): kept while `PONDRA_KEYED_PAST` is on and nobody else reads the table, in a lake at
-    // `format::HISTORY`, which it moves to here, or stays below while a node of a release before runs (that node's leader
-    // would take the history files for the table's own: 11-30 audit H1). Otherwise it keeps none, and says so.
+    // A keyed table's past (I2): kept while `PONDRA_KEYED_PAST` is on, nobody else reads the table and it has no ttl, in a
+    // lake at `format::HISTORY`, which it moves to here, or stays below while a node of a release before runs (that node's
+    // leader would take the history files for the table's own: 11-30 audit H1). Otherwise it keeps none, and says so. A
+    // round that can't tell yet (the catalog unread, a leader's first look not in) folds nothing: a past let go for it
+    // would have a gap its later rounds read as whole (12-01 audit H2).
     if upsert(&meta) {
         let was_at = crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
-        let keep = meta.publish.is_empty() && keyed_past_on(lake) && crate::format::require(lake, crate::format::HISTORY, "a keyed table's past").await.is_ok();
+        let keep = meta.publish.is_empty() && meta.ttl.is_none() && keyed_past_on(lake) && crate::format::reached(lake, crate::format::HISTORY).await?;
         meta.past_from = match keep {
             false => None,
             true if was_at && meta.past_from.is_some() => meta.past_from,
@@ -383,13 +385,13 @@ pub(crate) fn upsert(meta: &TableMeta) -> bool { !meta.key.is_empty() && meta.me
 /// with its `_ord`, until their next version is older than its retention. Published (a share publishes it), it keeps none
 /// and is read only as it is: a table's publish only grows, and the two that take it away say where their past is whole
 /// again (a clone's from its own first round, `ddl::clone`; a replaced one's, set aside, from nowhere, `replace.rs`).
-pub(crate) fn keeps_past(meta: &TableMeta) -> bool { upsert(meta) && meta.publish.is_empty() && meta.past_from.is_some() }
+pub(crate) fn keeps_past(meta: &TableMeta) -> bool { upsert(meta) && meta.publish.is_empty() && meta.ttl.is_none() && meta.past_from.is_some() }
 
 /// A keyed table made now keeps its past whole from its making, when it will keep one (`keeps_past`): `PONDRA_KEYED_PAST`
 /// on, nobody else reading it, and every node of the lake reading history files (asked without waiting: a leader that only
 /// just took over hasn't looked yet). Else none until a tier round may.
 pub(crate) async fn past_from_making(lake: &Lake, meta: &TableMeta) -> Option<(u64, u64)> {
-    let keeps = upsert(meta) && meta.publish.is_empty() && keyed_past_on(lake);
+    let keeps = upsert(meta) && meta.publish.is_empty() && meta.ttl.is_none() && keyed_past_on(lake);
     (keeps && crate::format::require_now(lake, crate::format::HISTORY, "a keyed table's past").await.is_ok()).then_some((0, 0))
 }
 
@@ -475,9 +477,9 @@ async fn tidy_history(lake: &Lake, table: &str, meta: &mut TableMeta, nodes: &[S
         meta.versions.extend(merged);
     }
     // (versions that left the past are no longer read as of a commit before they left it: `AT` before that is refused, as
-    // an append table's past is past a purge, `past::kept_since`)
-    if left != (0, 0) {
-        let (v, ms) = meta.past_from.unwrap_or_default();
+    // an append table's past is past a purge, `past::kept_since`. A table keeping none now keeps none: set, it would say
+    // the past is whole from there, across the versions let go while none was kept, 12-01 audit H2)
+    if let (Some((v, ms)), true) = (meta.past_from, left != (0, 0)) {
         meta.past_from = Some((v.max(left.0), ms.max(left.1)));
     }
     Ok(!runs.is_empty() || meta.versions.len() != before)
@@ -1524,6 +1526,10 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T>
 /// out at 63.8, and were merged.
 pub(crate) const FILE_BYTES: usize = 128 << 20;
 
+/// A streamed file's bytes go to its object as they are encoded from this much on (`Encoding::send`); a smaller file is
+/// one put.
+const SEND_FROM: usize = 16 << 20;
+
 /// Most of a file's hot columns kept while it is written (`Encoding::keep`): a bulk INSERT's partitions
 /// write their files at once, and these copies sit outside the cache's budget until the file is put.
 /// A bigger file is read from Parquet as before, and loaded for its next reads.
@@ -1544,6 +1550,7 @@ struct Encoding {
     hot: Vec<(usize, FieldRef)>,
     kept: Vec<Vec<ArrayRef>>,
     kept_bytes: usize,
+    sending: Option<crate::store::Sending>, // (a file past `SEND_FROM`: on its way as it is encoded, `send`)
 }
 
 impl Encoding {
@@ -1558,7 +1565,7 @@ impl Encoding {
         let hot: Vec<(usize, FieldRef)> = hot.into_iter().map(at).collect::<Option<_>>().unwrap_or_default();
         let kept = vec![vec![]; hot.len()];
         let format = meta.map_or(Ok(crate::file_formats::default()), |m| crate::file_formats::table(&m.file_format))?;
-        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, kept, kept_bytes: 0 })
+        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, kept, kept_bytes: 0, sending: None })
     }
 
     fn write(&mut self, b: &RecordBatch) -> Result<()> {
@@ -1592,6 +1599,24 @@ impl Encoding {
     /// Its size so far, encoded.
     fn bytes(&self) -> usize { self.w.bytes() }
 
+    /// What it has encoded so far sent to its object, once that is `SEND_FROM` (then each time it has more): a file of a
+    /// stream (`write_stream`) is cut at `FILE_BYTES`, and held whole it was that much a stream, the row group being
+    /// encoded besides, and its buffer's growing copies (a view's fill on four cores: 640 of its 890 MB at its peak).
+    /// A smaller file is put whole when it ends (`put`), as before.
+    async fn send(&mut self, lake: &Lake, table: &str, meta: Option<&TableMeta>) -> Result<()> {
+        let bytes = self.w.written(if self.sending.is_some() { 1 } else { SEND_FROM });
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.sending.is_none() {
+            self.sending = Some(lake.send(&self.path(table, meta)).await?);
+        }
+        self.sending.as_mut().expect("just made").write(bytes).await
+    }
+
+    /// A new object's name in the table's folder.
+    fn path(&self, table: &str, meta: Option<&TableMeta>) -> String { format!("data/{}/{}.{}", meta.map_or(table, |m| m.folder(table)), uuid::Uuid::new_v4(), self.format.ending()) }
+
     /// The file's bytes, finished, and its entry but for where it goes: its ranges typed in a lake of format 8 (`typed`).
     fn finish(self, typed: bool) -> Result<(Vec<u8>, DataFile)> {
         let Encoding { w, rows, sys, mut seen, sketches, format, .. } = self;
@@ -1607,17 +1632,25 @@ impl Encoding {
     async fn put(mut self, lake: &Lake, table: &str, meta: Option<&TableMeta>) -> Result<DataFile> {
         let hot: Vec<FieldRef> = self.hot.iter().map(|(_, f)| f.clone()).collect();
         let kept = std::mem::take(&mut self.kept);
-        let (typed, ending) = (crate::format::typed(lake).await?, self.format.ending());
+        let typed = crate::format::typed(lake).await?;
+        let sending = self.sending.take();
+        let path = sending.as_ref().map_or_else(|| self.path(table, meta), |s| s.path().to_string());
         let (buf, file) = blocking(move || self.finish(typed)).await?;
-        let path = format!("data/{}/{}.{ending}", meta.map_or(table, |m| m.folder(table)), uuid::Uuid::new_v4());
-        lake.put(&path, buf).await?;
+        let bytes = match sending {
+            Some(sending) => sending.finish(buf).await?, // (the whole object's size: `finish` counted the rest alone)
+            None => {
+                let bytes = buf.len() as u64;
+                lake.put(&path, buf).await?;
+                bytes
+            }
+        };
         maybe_crash("after_parquet_put", &lake.node);
         if !hot.is_empty() {
             let cache = lake.hot();
             let (room, held) = (cache.room_for(lake), path.clone());
             blocking(move || Ok(cache.put(&held, &hot, kept, room))).await?;
         }
-        Ok(DataFile { path, ..file })
+        Ok(DataFile { path, bytes, ..file })
     }
 }
 
@@ -1674,12 +1707,18 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// SELECT, a merge), a batch at a time as the rows come. A partitioned table's rows are split a
 /// million at a time instead (each part held whole until it is written), so each file holds one
 /// partition's (invariant 26).
-pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+    write_until(lake, table, stream, max_rows, keys, partition, &Default::default()).await
+}
+
+/// `write_stream`, ended (`Stopped`) at the next batch once `stop` is set: with no put under way, so every file it put is
+/// in its `Putting` and goes with it (a put dropped half way may still land: a store's blocking write runs to its end).
+async fn write_until(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     if let Some(spec) = partition {
-        return write_parts_of(lake, table, stream, max_rows.min(1_000_000), keys, spec).await;
+        return write_parts_of(lake, table, stream, max_rows.min(1_000_000), keys, spec, stop).await;
     }
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    let (mut files, mut open) = (vec![], None::<Encoding>);
+    let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
     let mut writing = None;
@@ -1698,13 +1737,17 @@ pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBa
         };
         // (a stream that failed: the file the last batch went to is dropped, never put)
         let next = next.transpose()?;
-        if let Some(file) = written {
+        if let Some(mut file) = written {
+            file.send(lake, table, meta.as_ref()).await?;
             match file.rows >= max_rows || file.bytes() >= FILE_BYTES {
-                true => files.push(file.put(lake, table, meta.as_ref()).await?),
+                true => files.add([file.put(lake, table, meta.as_ref()).await?]),
                 false => open = Some(file),
             }
         }
         let Some(b) = next else { break };
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Stopped.into());
+        }
         if b.num_rows() == 0 {
             continue;
         }
@@ -1719,9 +1762,70 @@ pub async fn write_stream(lake: &Lake, table: &str, mut stream: SendableRecordBa
         writing = Some(blocking(move || file.write(&b).map(|_| file)));
     }
     if let Some(file) = open {
-        files.push(file.put(lake, table, meta.as_ref()).await?);
+        files.add([file.put(lake, table, meta.as_ref()).await?]);
     }
-    Ok(files)
+    Ok(files.kept())
+}
+
+/// Each of `streams` written as `write_stream` writes it, at once (a plan's partitions): the files of all of them, or of
+/// none. A stream that fails stops the others at their next batch (`write_until`: none is dropped half way through a
+/// put, whose object could land after its delete), and every file any of them put is deleted (`Putting`); its error is
+/// the write's.
+pub async fn write_streams(lake: &Lake, table: &str, streams: impl IntoIterator<Item = SendableRecordBatchStream>, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
+    let (put, stop) = (Putting::new(lake), std::sync::atomic::AtomicBool::new(false));
+    let (files, stop) = (&put, &stop);
+    let writes = streams.into_iter().map(move |rows| async move {
+        let wrote = write_until(lake, table, rows, max_rows, keys, partition, stop).await;
+        match wrote {
+            Ok(wrote) => Ok(files.add(wrote)),
+            Err(e) => {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    });
+    let ended = futures::future::join_all(writes).await;
+    match ended.into_iter().filter_map(Result::err).min_by_key(|e| e.is::<Stopped>()) {
+        Some(e) => Err(e), // (the one that failed, not the ones it stopped)
+        None => Ok(put.kept()),
+    }
+}
+
+/// A write of several streams that one of the others ended (`write_streams`).
+#[derive(Debug)]
+struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("stopped: another stream of the write failed") }
+}
+
+impl std::error::Error for Stopped {}
+
+/// The files a write put so far, handed over when it ends well (`kept`). Dropped before that (a stream that failed, or a
+/// partition of a fill whose other partition failed: `write_streams` drops the rest), they are deleted and their columns
+/// let go of: no commit names them, and each retry of a large fill left a whole copy of it until the sweep a day later
+/// (12-01 audit L17). A file still being sent goes with its own drop (`store::Sending` aborts its upload).
+struct Putting<'a> {
+    lake: &'a Lake,
+    files: std::sync::Mutex<Vec<DataFile>>,
+}
+
+impl<'a> Putting<'a> {
+    fn new(lake: &'a Lake) -> Self { Putting { lake, files: Default::default() } }
+
+    fn add(&self, files: impl IntoIterator<Item = DataFile>) { self.files.lock().unwrap().extend(files) }
+
+    fn kept(self) -> Vec<DataFile> { std::mem::take(&mut *self.files.lock().unwrap()) }
+}
+
+impl Drop for Putting<'_> {
+    fn drop(&mut self) {
+        let gone: Vec<(String, u64)> = std::mem::take(&mut *self.files.lock().unwrap()).into_iter().map(|f| (f.path, f.bytes)).collect();
+        if !gone.is_empty() {
+            self.lake.hot().forget(&gone);
+            self.lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
+        }
+    }
 }
 
 /// `batches` with each column of a type whose storage isn't its text marked as that type (`column_types::parsing`), so
@@ -1736,11 +1840,14 @@ fn held(meta: Option<&TableMeta>, batches: Vec<RecordBatch>) -> Result<Vec<Recor
 }
 
 /// `write_stream` for a partitioned table: `chunk` rows at a time, split by partition value.
-async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, chunk: usize, keys: &[String], spec: &str) -> Result<Vec<DataFile>> {
+async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, chunk: usize, keys: &[String], spec: &str, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?; // (its held types: `held`)
-    let (mut files, mut pending, mut n) = (vec![], vec![], 0);
+    let (files, mut pending, mut n) = (Putting::new(lake), vec![], 0);
     loop {
         let batch = stream.next().await.transpose()?;
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Stopped.into());
+        }
         let end = batch.is_none();
         if let Some(b) = batch {
             n += b.num_rows();
@@ -1748,12 +1855,12 @@ async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatc
         }
         if n >= chunk || (end && n > 0) {
             for (part, batches) in crate::partition::split(spec, held(meta.as_ref(), std::mem::take(&mut pending))?).await? {
-                files.extend(write_file(lake, table, &batches, keys).await?.map(|f| DataFile { part, ..f }));
+                files.add(write_file(lake, table, &batches, keys).await?.map(|f| DataFile { part, ..f }));
             }
             n = 0;
         }
         if end {
-            return Ok(files);
+            return Ok(files.kept());
         }
     }
 }
@@ -1795,6 +1902,31 @@ mod tests {
         assert_eq!(left_before(&lake, &meta, &file, 2_500).await?, (7, 2_000), "1 and 2 left before 2.5 s: in 5, and 2 in its file's 7");
         assert_eq!(left_before(&lake, &meta, &file, 1_500).await?, (5, 1_000));
         assert_eq!(left_before(&lake, &meta, &file, 500).await?, (0, 0), "none left before 0.5 s");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A history file that leaves the past moves where the past is whole from only when the table keeps one: a table
+    /// that keeps none (the setting off for a round, or its leader unable to tell its nodes' format yet) let versions go
+    /// unkept, and set there, AT would be taken across them (12-01 audit H2).
+    #[tokio::test]
+    async fn a_history_file_let_go_moves_the_past_only_where_one_is_kept() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-gap-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"]], "key": ["id"]}"#).await?;
+        let mut meta = lake.cat.get::<TableMeta>(&table_key("k")).await?.unwrap();
+        let old = || vec![DataFile { path: "data/k/_history/old.parquet".into(), ord: 7, until: 1_000, ..DataFile::default() }];
+        let me = "127.0.0.1:1".to_string();
+        (meta.past_from, meta.versions) = (None, old());
+        tidy_history(&lake, "k", &mut meta, std::slice::from_ref(&me), &me).await?;
+        assert_eq!((meta.past_from, meta.versions.len()), (None, 0), "the file goes, and a table keeping no past keeps none");
+        (meta.past_from, meta.versions) = (Some((3, 500)), old());
+        tidy_history(&lake, "k", &mut meta, std::slice::from_ref(&me), &me).await?;
+        assert_eq!(meta.past_from, Some((7, 1_000)), "one keeping its past keeps it from where the file's versions left it");
+        // (and a keyed table with a ttl keeps none: AT refuses it, `past::readable`)
+        meta.ttl = Some(("id".into(), 60));
+        assert!(!keeps_past(&meta), "a ttl's table keeps no past");
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -2066,8 +2198,9 @@ mod tests {
     }
 
     /// A streamed write's batches go to its files in order, each file put once it holds `max_rows`, while the next batch
-    /// is worked out as one is encoded. A stream that fails is the write's error, once the encode under way is done, and
-    /// the file it was filling is never put (those put before it are in no version: the statement fails).
+    /// is worked out as one is encoded. A stream that fails is the write's error, once the encode under way is done: the
+    /// file it was filling is never put, and those put before it, in no version, are deleted (`Putting`). Streams written
+    /// together (`write_streams`) give the files of all of them, or leave none when one fails.
     #[tokio::test]
     async fn a_streamed_write_keeps_its_order_and_ends_at_a_failed_stream() -> Result<()> {
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -2093,7 +2226,75 @@ mod tests {
         assert_eq!(before, 4);
         let Err(err) = write_stream(&lake, "u", stream(true), 2500, &[], None).await else { panic!("the stream's error") };
         assert!(format!("{err:#}").contains("the query stopped"), "{err:#}");
-        assert_eq!(parquet(&dir), before + 3, "the files filled before the error are put; the one under way is not");
+        // (deleted by a task of their own: `Lake::delete_later`)
+        let settled = |want: usize| {
+            let dir = dir.clone();
+            async move {
+                for _ in 0..200 {
+                    if parquet(&dir) == want {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        assert!(settled(before).await, "the files put before the error are deleted: {} files", parquet(&dir));
+        let files = write_streams(&lake, "v", [stream(false), stream(false)], 2500, &[], None).await?;
+        assert_eq!((files.len(), files.iter().map(|f| f.rows).sum::<u64>()), (8, 20_000), "two streams' files");
+        let Err(_) = write_streams(&lake, "w", [stream(false), stream(true), stream(false)], 2500, &[], None).await else { panic!("a stream's error") };
+        assert!(settled(before + 8).await, "a failed stream leaves none of the others' files either: {} files", parquet(&dir));
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A streamed file past `SEND_FROM` goes to its object in parts as it is encoded (`Encoding::send`, `store::Sending`):
+    /// the object is the file whole, its entry's size its size, its rows all there; and an upload dropped before its end
+    /// (its statement failed) leaves no object.
+    #[tokio::test]
+    async fn a_big_streamed_file_goes_out_in_parts_as_it_is_encoded() -> Result<()> {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("body", DataType::Utf8, false)]));
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut hex = move || {
+            (0..6).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                format!("{x:016x}")
+            }).collect::<String>()
+        };
+        let batches: Vec<datafusion::error::Result<RecordBatch>> = (0..80i64)
+            .map(|k| {
+                let ids = Int64Array::from_iter_values(k * 10_000..(k + 1) * 10_000);
+                let body = StringArray::from_iter_values((0..10_000).map(|_| hex()));
+                Ok(RecordBatch::try_new(schema.clone(), vec![Arc::new(ids) as ArrayRef, Arc::new(body)]).unwrap())
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("pondra-sent-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        // (keyed: row groups of 256k rows, ~13 MB each, so the file's bytes pass `SEND_FROM` long before its end)
+        let stream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter(batches)));
+        let files = write_stream(&lake, "t", stream, 4_000_000, &["id".to_string()], None).await?;
+        let [file] = &files[..] else { panic!("one file, not {}", files.len()) };
+        let on_disk = std::fs::read(dir.join(&file.path))?;
+        assert!(file.bytes > SEND_FROM as u64 * 2, "{}", file.bytes);
+        assert_eq!((on_disk.len() as u64, file.rows), (file.bytes, 800_000));
+        let read = datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(on_disk))?.build()?;
+        let (mut rows, mut sum) = (0, 0i64);
+        for b in read {
+            let b = b?;
+            rows += b.num_rows();
+            sum += b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().sum::<i64>();
+        }
+        assert_eq!((rows, sum), (800_000, (0..800_000i64).sum()));
+        let mut gone = lake.send("data/t/gone.parquet").await?;
+        gone.write(vec![7; 20 << 20]).await?;
+        drop(gone);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let left: Vec<_> = std::fs::read_dir(dir.join("data/t"))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<_>>()?;
+        assert_eq!(left.len(), 1, "an upload dropped before its end leaves nothing, its parts neither: {left:?}");
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

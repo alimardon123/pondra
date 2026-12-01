@@ -198,20 +198,14 @@ def sequence(start, stop, step=None):
 
 
 def array_insert(arr, pos, value):
-    """The array with `value` inserted at the 1-based `pos`; a negative pos counts from the end (-1 is after the last element),
-    and a pos past the end pads with NULLs. NULL where the array or the pos is NULL. (Not matched: a negative pos that
-    reaches past the front of the array.)"""
-    if isinstance(pos, int) and not isinstance(pos, bool) and pos == 0:  # (Spark's INVALID_INDEX_OF_ZERO)
+    """Spark's (`spark_array_insert`, which Spark SQL's `array_insert` is too): the array with `value` at the 1-based `pos`; a
+    negative pos counts from the end (-1 is after the last element), and past either end the array is padded with NULLs.
+    NULL where the array or the pos is NULL; a pos of 0 is refused."""
+    if isinstance(pos, int) and not isinstance(pos, bool) and pos == 0:  # (Spark's INVALID_INDEX_OF_ZERO, before the query)
         raise ValueError("array_insert: the position counts from 1 (or from -1 at the end); 0 isn't one")
     x, p = _col(arr), _arg(pos)
     v = value if isinstance(value, Column) else _lit(value)
-    n = f"CAST(cardinality({x.sql}) AS BIGINT)"
-    q = f"(CASE WHEN {p.sql} > 0 THEN CAST({p.sql} AS BIGINT) ELSE {n} + CAST({p.sql} AS BIGINT) + 2 END)"
-    base = f"(CASE WHEN {q} - 1 > {n} THEN array_resize({x.sql}, {q} - 1, NULL) ELSE {x.sql} END)"
-    inserted = (f"array_concat(array_slice({base}, 1, {q} - 1), make_array({v.sql}), "
-                f"array_slice({base}, {q}, CAST(cardinality({base}) AS BIGINT)))")
-    return Column(f"(CASE WHEN {x.sql} IS NULL OR {p.sql} IS NULL THEN NULL ELSE {inserted} END)",
-                  f"array_insert({x._name}, {p._name}, {v._name})")
+    return Column(f"spark_array_insert({x.sql}, {p.sql}, {v.sql})", f"array_insert({x._name}, {p._name}, {v._name})")
 
 
 def regexp_extract_all(str, regexp, idx=1):  # noqa: A002 (PySpark's names)
@@ -932,21 +926,13 @@ def percentile_approx(col, percentage, accuracy=10000):
 
 
 def months_between(date1, date2, roundOff=True):
-    """The months from date2 to date1, as PySpark's months_between: whole months where both fall on the same day of their
-    months or both on the last day of them; otherwise the whole months plus the days and seconds past, over a 31-day
-    month, rounded to 8 digits unless roundOff is False. Dates are read at midnight, text as an ISO timestamp."""
+    """Spark's (`spark_months_between`, which Spark SQL's `months_between` is too): the months from date2 to date1, whole
+    where both fall on the same day of their months or both on the last day of them; otherwise the whole months plus the
+    days and whole seconds past, over a 31-day month, rounded to 8 digits unless roundOff is False. Dates are read at
+    midnight, text as a timestamp."""
     a, b = _col(date1), _col(date2)
-    ta, tb = f"CAST({a.sql} AS TIMESTAMP)", f"CAST({b.sql} AS TIMESTAMP)"
-    whole = (f"CAST(((date_part('year', {ta}) - date_part('year', {tb})) * 12 + date_part('month', {ta}) - "
-             f"date_part('month', {tb})) AS DOUBLE)")
-    last = lambda t: f"(date_part('day', {t}) = date_part('day', last_day(CAST({t} AS DATE))))"
-    same = f"(date_part('day', {ta}) = date_part('day', {tb}) OR ({last(ta)} AND {last(tb)}))"
-    seconds = lambda t: f"(date_part('epoch', {t}) - date_part('epoch', date_trunc('day', {t})))"
-    rest = f"(((date_part('day', {ta}) - date_part('day', {tb})) * 86400.0 + {seconds(ta)} - {seconds(tb)}) / 2678400.0)"
-    value = f"(CASE WHEN {same} THEN {whole} ELSE {whole} + {rest} END)"
-    if roundOff:
-        value = f"round({value}, 8)"
-    return Column(value, f"months_between({a._name}, {b._name}, {'true' if roundOff else 'false'})")
+    flag = "true" if roundOff else "false"
+    return Column(f"spark_months_between({a.sql}, {b.sql}, {flag})", f"months_between({a._name}, {b._name}, {flag})")
 
 
 def _csv_options(options, name, keys):
@@ -1427,6 +1413,30 @@ def to_binary(col, format=None):  # noqa: A002 (PySpark's name)
 def try_to_binary(col, format=None):  # noqa: A002 (PySpark's name)
     """As to_binary, but NULL where the text isn't that format."""
     return _binary("try_to_binary", col, format)
+
+
+def _aes(name, input, key, rest, defaults):  # noqa: A002 (PySpark's names)
+    """Spark's AES functions as the node's `spark_<name>`: the arguments PySpark leaves out are its defaults (`GCM`,
+    `DEFAULT`, an empty IV and AAD), named as PySpark names them. A string there is a column's name."""
+    cs = [_col(input), _col(key)] + [_lit(d) if v is None else _col(v) for v, d in zip(rest, defaults)]
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+
+
+def aes_encrypt(input, key, mode=None, padding=None, iv=None, aad=None):  # noqa: A002 (PySpark's names)
+    """`input` encrypted with AES under `key` (16, 24 or 32 bytes), as Spark writes it: GCM by default (a 12-byte IV, the
+    cipher text, a 16-byte tag), or CBC (a 16-byte IV first) or ECB, with PKCS padding. An empty IV is a random one; the
+    AAD is GCM's. A node's: a page has no AES."""
+    return _aes("aes_encrypt", input, key, (mode, padding, iv, aad), ("GCM", "DEFAULT", "", ""))
+
+
+def aes_decrypt(input, key, mode=None, padding=None, aad=None):  # noqa: A002 (PySpark's names)
+    """`input` (as aes_encrypt writes it) decrypted under `key`; an error where it doesn't decrypt."""
+    return _aes("aes_decrypt", input, key, (mode, padding, aad), ("GCM", "DEFAULT", ""))
+
+
+def try_aes_decrypt(input, key, mode=None, padding=None, aad=None):  # noqa: A002 (PySpark's names)
+    """As aes_decrypt, NULL where the text doesn't decrypt (a wrong key, another AAD, a changed text)."""
+    return _aes("try_aes_decrypt", input, key, (mode, padding, aad), ("GCM", "DEFAULT", ""))
 
 
 def try_element_at(col, extraction):

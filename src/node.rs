@@ -937,6 +937,19 @@ mod tests {
         (app, marks)
     }
 
+    /// A guest's lake keeps no answer for its later pages (`pages::keep`): the guest ends with its statement, so an
+    /// `agent` answer `pondra sql` prints names no `pages` id nobody could read (12-01 audit L12).
+    #[tokio::test]
+    async fn a_guest_keeps_no_pages() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let url = format!("memory://guest-pages-{}", uuid::Uuid::new_v4().simple());
+        let rows = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", std::sync::Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef)]).unwrap();
+        let guest = crate::store::Lake::open(&url, true, false, super::native(true)).await.unwrap();
+        assert!(crate::pages::keep(&guest, &[rows.clone()]).is_none(), "a guest ends with its statement");
+        let lives = crate::store::Lake::open(&format!("{url}-node"), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        assert!(crate::pages::keep(&lives, &[rows]).is_some(), "a node that goes on keeps it");
+    }
+
     /// A stream that goes on ends with the commit that takes its caller's sign-in, with no time passing (`rights::follow_until`,
     /// step 6 piece 4: on paused time, a wait for a poll would pass a second); a commit that moves no rights leaves it be;
     /// its credential's end ends it then; the nodes' own never end. (Its caller signed in with nothing it can sign in with
@@ -1209,6 +1222,43 @@ mod tests {
             assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::HISTORY);
             run("CREATE TABLE c CLONE k".into()).await;
             assert!(meta("c").await.past_from.is_none(), "a clone's past begins at its own first round");
+        })
+        .await
+    }
+
+    /// 12-01 audit M8: a table's, a view's or a schema's own meaning is kept on its catalog entry, which a node from before
+    /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
+    #[tokio::test]
+    async fn an_objects_meaning_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://meaning-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE t (id BIGINT)").await.unwrap();
+            run("CREATE VIEW v AS SELECT id FROM t").await.unwrap();
+            run("CREATE SCHEMA s").await.unwrap();
+            crate::format::require(&lake, crate::format::LISTS, "a table's columns").await.unwrap(); // (a table's meaning needs format 6 first)
+            let own = ["ALTER TABLE t SET (label = 'Orders')", "ALTER VIEW v SET (label = 'V')", "ALTER SCHEMA s SET (label = 'S')"];
+            crate::format::as_if_a_node_knew(&lake, crate::format::MEANING - 1);
+            for sql in own {
+                let (code, msg) = run(sql).await.unwrap_err();
+                assert_eq!(code, "0A000", "{sql}: {msg}");
+                assert!(msg.contains("format 12"), "{sql}: {msg}");
+            }
+            run("ALTER TABLE t ALTER COLUMN id SET (label = 'Id')").await.unwrap_or_else(|e| panic!("a column's meaning: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::MEANING, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::MEANING);
+            for sql in own {
+                run(sql).await.unwrap_or_else(|(code, msg)| panic!("{sql}: {code} {msg}"));
+            }
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MEANING, "every node knows the format: the meaning is kept");
         })
         .await
     }
