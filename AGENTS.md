@@ -3142,7 +3142,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
    q <= 20) OR (q >= 20 AND q <= 30)` is `q >= 1 AND q <= 30`, two comparisons a row instead of six and no ORs.
    DataFusion derives such ORs for a scan from a query's ORed conditions (TPC-H q19, TPC-DS q13, q48, q85) and works
-   them out on every row. `RangesOnce` rewrites each filter's predicate just before `AndsOnce`. A row's answer is the
+   them out on every row. `RangesOnce` rewrites each filter's predicate just before `Turns` (480). A row's answer is the
    same (a value is in the union exactly when it is in the one range; a NULL is NULL either way); only columns whose
    values order as the kernels order them (not floats: -0 and NaN), bounds of the column's own type, parts that
    overlap or touch at a value one has, and no part no value is in. In-process at SF1 against main, interleaved,
