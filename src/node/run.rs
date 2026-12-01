@@ -384,7 +384,7 @@ impl Node {
                 let weak = Arc::downgrade(&lake); // (its running statements, said to the leader: their files stay, `readings.rs`)
                 let said: crate::cluster::Said = Arc::new(move || weak.upgrade().map(|l| crate::readings::said(&l)).unwrap_or_default());
                 match reader {
-                    false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), said, &here),
+                    false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), crate::log::heard(&lake.log), said, &here),
                     true => cluster.clone().watch_leader(store, streamed, down.clone(), said, &here), // a reader never votes or leads
                 }
             }

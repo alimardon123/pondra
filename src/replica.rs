@@ -3,6 +3,7 @@
 //! later. The bucket stays the source of truth; this only covers the window before a commit is
 //! in it. A leader that takes over first collects, from every member, the commits they hold
 //! beyond what the bucket has, and commits them again (`recover`) before it takes new writes.
+//! `--ack auto`, `pondra serve`'s default, is replicated once the lake has 3 or more nodes and durable until then (`Ack`).
 use crate::members::Members;
 use crate::store::{json, Delta, Frame, Lake};
 use anyhow::{Context, Result};
@@ -13,6 +14,75 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use crate::clock::Instant;
 use std::time::Duration;
+
+/// When a node's commits are acknowledged (`--ack`, given to the node as `PONDRA_ACK` and `PONDRA_REPLICAS`). Every node
+/// of a lake is given the same, as any of them may lead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ack {
+    /// Once in the bucket: a node in a process, a lake in memory, `--ack durable`.
+    Durable,
+    /// Once `copies` nodes hold a write (the leader one of them), whatever the lake's size; durable while fewer are up.
+    Replicated { copies: usize },
+    /// `Replicated` once the lake has 3 or more nodes (two followers count, `Catalog::need`), durable until then: a lone
+    /// node acknowledges, and is passed when it dies, as a durable one is (`terms::answers_bell`). `pondra serve`'s default.
+    Auto { copies: usize },
+}
+
+impl Ack {
+    /// This node's, as it was given: `PONDRA_REPLICAS` 1 (or none) is durable whatever `PONDRA_ACK` says; more is
+    /// replicated, or auto when `PONDRA_ACK` says so.
+    pub fn given() -> Ack {
+        let copies = crate::env::value::<usize>("PONDRA_REPLICAS");
+        Ack::of(crate::env::get("PONDRA_ACK").as_deref(), copies)
+    }
+
+    fn of(ack: Option<&str>, copies: usize) -> Ack {
+        match ack {
+            _ if copies <= 1 => Ack::Durable,
+            Some("durable") => Ack::Durable,
+            Some("auto") => Ack::Auto { copies },
+            _ => Ack::Replicated { copies },
+        }
+    }
+
+    /// The copies of a write its ack waits for in a lake of `nodes` live nodes, the leader's among them (1: the bucket's
+    /// alone). `Replicated` says its copies however few are up: a commit then waits for the bucket, as `Lake::commits` does.
+    pub fn copies_with(self, nodes: usize) -> usize {
+        match self {
+            Ack::Durable => 1,
+            Ack::Replicated { copies } => copies,
+            Ack::Auto { copies } if nodes >= 3 => copies,
+            Ack::Auto { .. } => 1,
+        }
+    }
+
+    /// Its word, as `--ack` takes it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Ack::Durable => "durable",
+            Ack::Replicated { .. } => "replicated",
+            Ack::Auto { .. } => "auto",
+        }
+    }
+
+    /// What an ack promises with `copies` nodes holding each write before it (1: the bucket's copy alone), in a sentence:
+    /// `/stats` says it, and `SHOW ack` (`set::show`, from the same words).
+    pub fn promise(self, copies: usize) -> String {
+        let now = match copies {
+            0 | 1 => DURABLE.to_string(),
+            n => format!("{}{n}{}", REPLICATED.0, REPLICATED.1),
+        };
+        match self {
+            Ack::Auto { .. } => format!("{now}{AUTO}"),
+            _ => now,
+        }
+    }
+}
+
+/// `Ack::promise`'s words: durable; replicated, either side of its copies; and what `auto` adds.
+pub const DURABLE: &str = "durable: a write is acknowledged once it is in the bucket";
+pub const REPLICATED: (&str, &str) = ("replicated: a write is acknowledged once ", " nodes hold it (the leader in memory, followers on their disks); it reaches the bucket a moment later");
+pub const AUTO: &str = " (--ack auto: replicated once the lake has 3 or more nodes, durable until then)";
 
 /// A follower's copies of the leader's changes that aren't in the bucket yet: in memory, and in
 /// files under `dir` so they survive a restart (every leader change restarts the followers).
@@ -233,4 +303,24 @@ pub fn dir(lake_url: &str, addr: &str) -> std::io::Result<PathBuf> {
     let base = crate::store::cache_base()?;
     let clean = |s: &str| s.trim_start_matches("s3://").replace(['/', ':', '\\'], "_");
     Ok(base.join(format!("{}.replica", clean(lake_url))).join(clean(addr)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ack;
+
+    #[test]
+    fn auto_acks_on_copies_from_three_nodes() {
+        assert_eq!(Ack::of(Some("auto"), 2), Ack::Auto { copies: 2 });
+        assert_eq!(Ack::of(Some("durable"), 2), Ack::Durable, "durable whatever the copies");
+        assert_eq!(Ack::of(Some("auto"), 1), Ack::Durable, "one copy is the bucket's alone");
+        assert_eq!(Ack::of(None, 2), Ack::Replicated { copies: 2 }, "PONDRA_REPLICAS alone, as before --ack auto");
+        assert_eq!(Ack::of(None, 1), Ack::Durable, "a node in a process");
+        let auto = Ack::Auto { copies: 2 };
+        assert_eq!([1, 2, 3, 5].map(|n| auto.copies_with(n)), [1, 1, 2, 2], "durable alone and beside one follower, replicated from 3 nodes");
+        assert_eq!([1, 3].map(|n| Ack::Replicated { copies: 3 }.copies_with(n)), [3, 3]);
+        assert_eq!(Ack::Durable.copies_with(5), 1);
+        assert!(auto.promise(1).starts_with("durable: ") && auto.promise(1).contains("--ack auto"));
+        assert!(Ack::Replicated { copies: 2 }.promise(2).starts_with("replicated: a write is acknowledged once 2 nodes hold it"));
+    }
 }

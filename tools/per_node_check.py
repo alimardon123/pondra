@@ -91,7 +91,7 @@ PROCESS = {
     "history.rs:S": SETTING + " (PONDRA_SLOW_MS)",
     "intervals.rs:SCALE": "a function's definition",
     "live.rs:OPEN": GAUGE,
-    "log.rs:N": SETTING + " (PONDRA_INLINE_KB, PONDRA_REPLICAS)",
+    "log.rs:GIVEN": SETTING + " (PONDRA_INLINE_KB)",
     "main.rs:ALLOC": "the allocator: one a process, the program's (ADR-061 §1)",
     "metrics.rs:RUNNING": "a gauge of the process's queries running now: a stopped node's last ones count themselves down (set back to 0, it would wrap)",
     "metrics.rs:WAITING": "a gauge of the process's queries waiting for a turn, as RUNNING",
