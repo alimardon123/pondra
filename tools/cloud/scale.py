@@ -206,7 +206,18 @@ def summary(out):
     if len(ks) > 1:
         t = [p[k]["total_s"] for k in ks]
         out["speedup"] = {k: round(t[0] / p[k]["total_s"], 2) for k in ks}
+        out["efficiency"] = {k: round(out["speedup"][k] / int(k), 2) for k in ks}  # (the speedup over the nodes: 1 is linear)
         out["time_falls"] = all(a > b for a, b in zip(t, t[1:]))
+        # Each query's speedup over one node at each size, as the cluster decides and spread anyway, and those under
+        # 1.2x at the largest (DuckDB Scales review, S1: the suite 2x on 3 nodes, no query under 1.2x, after step 11.4).
+        one = p[ks[0]]["queries"]
+        for k in ks[1:]:
+            for q, r in p[k]["queries"].items():
+                for key in ("s", "forced_s"):
+                    if r.get(key) and one.get(q, {}).get("s"):
+                        r["speedup" if key == "s" else "forced_speedup"] = round(one[q]["s"] / r[key], 2)
+        top = p[ks[-1]]["queries"]
+        out["under_1_2x"] = {q: r["speedup"] for q, r in sorted(top.items(), key=lambda kv: kv[1].get("speedup", 9)) if r.get("speedup", 9) < 1.2}
     out["all_same"] = all(p[k]["all_same"] for k in ks)
     if out["spark"]:
         out["spark_over_pondra"] = {k: round(out["spark"][k]["total_s"] / p[k]["total_s"], 2) for k in ks if k in out["spark"]}  # (above 1: Pondra is faster)
