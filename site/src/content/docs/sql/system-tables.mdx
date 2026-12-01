@@ -270,6 +270,7 @@ and an attached lake that signs in on its own is listed only for whoever runs th
 | `name` | its name |
 | `comment` | what [`COMMENT ON`](/pondra/sql/statements/#every-kind-of-object) said about it, or null |
 | `definition` | the statement that makes it again, as `SHOW CREATE` gives it without the comments (a branch's is the `CREATE DATABASE … CLONE` that made it); null for what is never shown (a secret's values, a user's password, a recipient's token) and for an attached lake's schemas, routines and tasks, which its own nodes show |
+| `label`, `synonyms`, `instructions`, `hierarchy` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
 
 `pondra.kinds` lists every kind of object, part and pattern, one row each. `is` says which one it is
 (`object`, `part` or `pattern`). `family` says which kinds share a name (a table and a view can't both
