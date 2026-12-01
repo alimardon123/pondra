@@ -49,13 +49,13 @@ pub(crate) fn pass() -> crate::passes::Pass {
 /// statement; on the tree, nothing before the front's own print rewrites the text (step 8).
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.inline", order: 5, looks: &["sparksql.calls"], run: tree } }
 
-/// The look for `spark_schema_of_xml(…)` in a text, which `schemas_tree_pass` writes as its schema.
+/// The look for `spark_schema_of_xml(…)` or `spark_schema_of_csv(…)` in a text, which `schemas_tree_pass` writes as its schema.
 pub(crate) fn schemas_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_xml")) }
+    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"], &["spark_schema_of_csv"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_")) }
 }
 
-/// The front's tree pass that writes `spark_schema_of_xml` of a literal as its answer (`xml::fold`), after Spark SQL is
-/// inlined (whose `schema_of_xml` is it) and before the query is planned: `from_xml`'s schema is then a literal, as Spark's.
+/// The front's tree pass that writes `spark_schema_of_xml` (or `_csv`) of a literal as its answer (`xml::fold`), after Spark
+/// SQL is inlined (whose `schema_of_xml` is it) and before the query is planned: `from_xml`'s schema is then a literal, as Spark's.
 pub(crate) fn schemas_tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.schemas", order: 6, looks: &["sparksql.schemas"], run: schemas_tree } }
 
 fn schemas_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {

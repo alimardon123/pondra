@@ -1,32 +1,93 @@
-//! Spark's `to_csv` and `from_csv`, as `spark_to_csv` and `spark_from_csv` (Pondra's own SQL keeps the names free; Spark
-//! SQL's and `F`'s are these, through `Spark::names`), so both doors answer by one rule (12-01 audit M2), with the
-//! defaults Spark's CSV options have: a comma between fields, `"` to quote one, `\` to escape a quote inside it.
+//! Spark's `to_csv`, `from_csv` and `schema_of_csv`, as `spark_to_csv`, `spark_from_csv` and `spark_schema_of_csv`
+//! (Pondra's own SQL keeps the names free; Spark SQL's and `F`'s are these, through `Spark::names`), so both doors answer
+//! by one rule (12-01 audit M2). Each takes Spark's options map (`map('sep', ';')`, or F's dict), with Spark's defaults: a
+//! comma between fields, `"` to quote one, `\` to escape a quote inside it.
+//!
+//! - `to_csv` writes as Spark's writer: a text trimmed of the white space around it, NULL as nothing (the `nullValue`), an
+//!   empty text as `""`, and an array, struct or map as Spark's cast to text writes it (`[1, null]`, `{2, Alice}`, `{a -> 1}`).
+//! - `from_csv` reads as Spark's reader, PERMISSIVE: a field that is empty, is the `nullValue`, doesn't read as its type, or
+//!   is past the line's end is NULL, and the others keep their values.
+//! - `schema_of_csv` types each field as Spark's `CSVInferSchema` does: the first of INT, BIGINT, DECIMAL(p,0) (a whole
+//!   number past a BIGINT), DOUBLE (and the `NaN`, `Inf` and `-Inf` options' texts), DATE (`yyyy-MM-dd`), TIMESTAMP
+//!   (`yyyy-MM-dd HH:mm:ss`, a `T` for the space, a fraction and a zone or not), BOOLEAN that it is, else STRING (an empty
+//!   field too). Spark's lenient timestamp reader takes more forms (`2020-1-5`, `2020-01`, a time alone): those are
+//!   STRING here, not matched yet. `xml::fold` writes its answer of a literal in its place, so `from_csv(x, schema_of_csv('…'))` is planned
+//!   with its schema, as Spark's is.
+use super::xml::{is_date, is_timestamp, options_type, pairs_of, signature, text, typed_null, Ddl};
+use super::xpath::Fallible;
 use chrono::NaiveDate;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray, StructArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
-use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, StringArray, StructArray};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::{exec_datafusion_err, exec_err, internal_err, plan_err, Result, ScalarValue};
+use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature};
 use std::sync::Arc;
 
-/// `to_csv(struct[, sep])`: the struct's fields as one line of CSV, as Spark's writer writes them by default. A NULL field
-/// is nothing and an empty text `""`; a text is trimmed of the whitespace around it, and quoted where it holds the
-/// separator, a quote or a line break, a quote in it escaped as `\"`. Numbers, booleans and dates are written as Spark
-/// writes them (a DOUBLE as Java prints it: `1.0E10`), and an array as `[1, 2, null]`. A NULL struct is NULL. A timestamp,
-/// a map or a struct inside is refused by name: Spark writes those its own ways, not matched here.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct SparkToCsv {
-    signature: Signature,
+/// The CSV options these read, defaulted as Spark's `CSVOptions` defaults them. Any other is refused by name, since
+/// Spark's would change the answer.
+#[derive(Debug, Clone)]
+struct Options {
+    sep: String,
+    /// `ignoreLeadingWhiteSpace` and `ignoreTrailingWhiteSpace` as given: Spark's default is on for writing, off for reading.
+    lead: Option<bool>,
+    trail: Option<bool>,
+    null_value: String,
+    nan: String,
+    pos_inf: String,
+    neg_inf: String,
 }
 
-impl SparkToCsv {
-    pub(super) fn new() -> Self {
-        SparkToCsv { signature: Signature::user_defined(Volatility::Immutable) }
+impl Default for Options {
+    fn default() -> Self {
+        Options { sep: ",".into(), lead: None, trail: None, null_value: String::new(), nan: "NaN".into(), pos_inf: "Inf".into(), neg_inf: "-Inf".into() }
     }
+}
+
+impl Options {
+    /// The options of their pairs, by Spark's names in any case.
+    fn of(pairs: &[(String, String)]) -> Fallible<Options> {
+        let mut o = Options::default();
+        let flag = |k: &str, v: &str| match v.to_ascii_lowercase().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(format!("the option {k} is true or false, not {v}")),
+        };
+        for (k, v) in pairs {
+            match k.to_ascii_lowercase().as_str() {
+                "sep" | "delimiter" => {
+                    o.sep = match v.as_str() {
+                        "" => return Err("the separator (sep) can't be empty".into()),
+                        "\\t" => "\t".into(),
+                        s => s.into(),
+                    }
+                }
+                "ignoreleadingwhitespace" => o.lead = Some(flag(k, v)?),
+                "ignoretrailingwhitespace" => o.trail = Some(flag(k, v)?),
+                "nullvalue" => o.null_value = v.clone(),
+                "nanvalue" => o.nan = v.clone(),
+                "positiveinf" => o.pos_inf = v.clone(),
+                "negativeinf" => o.neg_inf = v.clone(),
+                "mode" if v.eq_ignore_ascii_case("PERMISSIVE") => {}
+                _ => return Err(format!("the option {k} isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf and negativeInf are")),
+            }
+        }
+        Ok(o)
+    }
+}
+
+/// The options argument: a literal map of text to text (`map('sep', ';')`, or F's), or none.
+fn options(arg: Option<&ColumnarValue>, name: &str) -> Result<Options> {
+    let pairs = match arg {
+        None => vec![],
+        Some(ColumnarValue::Scalar(ScalarValue::Map(m))) => pairs_of(m)?,
+        Some(ColumnarValue::Scalar(s)) if s.is_null() => vec![],
+        Some(_) => return exec_err!("{name}: the options are a literal map, as Spark's"),
+    };
+    Options::of(&pairs).map_err(|e| exec_datafusion_err!("{name}: {e}"))
 }
 
 /// A float as Java's `Double.toString` (and `Float.toString`) prints it: plain from 10^-3 up to 10^7, with a `.0` where it
 /// is whole, else as `1.0E10`; the shortest digits that read back as the same value.
-fn java<F: std::fmt::Display + std::fmt::LowerExp + Into<f64> + Copy>(x: F) -> String {
+pub(super) fn java<F: std::fmt::Display + std::fmt::LowerExp + Into<f64> + Copy>(x: F) -> String {
     let v: f64 = x.into();
     if v.is_nan() {
         return "NaN".into();
@@ -46,9 +107,28 @@ fn java<F: std::fmt::Display + std::fmt::LowerExp + Into<f64> + Copy>(x: F) -> S
     format!("{}E{p}", dotted(m.to_string()))
 }
 
+/// The first type in `t` Spark's writer writes its own way, not matched here: a timestamp (in the session's zone), a
+/// binary, an interval.
+fn unwritable(t: &DataType) -> Option<&DataType> {
+    use DataType::*;
+    match t {
+        List(f) => unwritable(f.data_type()),
+        Map(e, _) => unwritable(e.data_type()),
+        Struct(fs) => fs.iter().find_map(|f| unwritable(f.data_type())),
+        Null | Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | Decimal128(..) | Date32 | Utf8 | LargeUtf8 | Utf8View => None,
+        t => Some(t),
+    }
+}
+
 type Text<'a> = Box<dyn Fn(usize) -> Option<String> + 'a>;
 
-/// Each row's text of an array, as Spark's CSV writer has it (None where it is NULL), or why its type isn't matched.
+/// A value's text inside an array, a struct or a map: `null` where it is NULL.
+fn inner(t: &Text<'_>, i: usize) -> String {
+    t(i).unwrap_or_else(|| "null".into())
+}
+
+/// Each row's text of an array, as Spark's CSV writer has it (None where it is NULL; inside an array, a struct or a map,
+/// `null`).
 fn texts(a: &ArrayRef) -> Result<Text<'_>> {
     use datafusion::arrow::datatypes::*;
     macro_rules! shown {
@@ -101,37 +181,55 @@ fn texts(a: &ArrayRef) -> Result<Text<'_>> {
         }
         DataType::List(_) => {
             let l = a.as_list::<i32>();
-            let inner = texts(l.values())?;
+            let values = texts(l.values())?;
             let offsets = l.value_offsets();
+            Box::new(move |r| l.is_valid(r).then(|| format!("[{}]", (offsets[r] as usize..offsets[r + 1] as usize).map(|i| inner(&values, i)).collect::<Vec<_>>().join(", "))))
+        }
+        DataType::Struct(_) => {
+            let s = a.as_struct();
+            let fields = s.columns().iter().map(texts).collect::<Result<Vec<_>>>()?;
+            Box::new(move |r| s.is_valid(r).then(|| format!("{{{}}}", fields.iter().map(|f| inner(f, r)).collect::<Vec<_>>().join(", "))))
+        }
+        DataType::Map(..) => {
+            let m = a.as_map();
+            let (keys, values) = (texts(m.keys())?, texts(m.values())?);
+            let offsets = m.value_offsets();
             Box::new(move |r| {
-                l.is_valid(r).then(|| format!("[{}]", (offsets[r] as usize..offsets[r + 1] as usize).map(|i| inner(i).unwrap_or_else(|| "null".into())).collect::<Vec<_>>().join(", ")))
+                m.is_valid(r).then(|| format!("{{{}}}", (offsets[r] as usize..offsets[r + 1] as usize).map(|i| format!("{} -> {}", inner(&keys, i), inner(&values, i))).collect::<Vec<_>>().join(", ")))
             })
         }
-        other => return plan_err!("to_csv of a {other} field: Spark writes it its own way, not matched here; cast it to text first"),
+        other => return exec_err!("to_csv of a {} field: Spark writes it its own way, not matched here; cast it to text first", super::functions::spark_type(other)),
     })
 }
 
-/// One field's text as Spark's writer puts it in the line (`""` for an empty text, quoted and escaped where it must be).
-fn field(text: &str, sep: &str) -> String {
-    let t = text.trim_matches(|c: char| c <= ' '); // (Spark's ignoreLeadingWhiteSpace and ignoreTrailingWhiteSpace, on for writing)
+/// One field's text as Spark's writer puts it in the line: trimmed of the white space around it (unless the options say
+/// not), `""` for an empty text, quoted where it holds the separator, a quote or a line break, a quote in it as `\"`.
+fn field(text: &str, o: &Options) -> String {
     if text.is_empty() {
         return "\"\"".into();
     }
-    if t.contains(sep) || t.contains(['"', '\n', '\r']) {
+    let mut t = text;
+    if o.lead.unwrap_or(true) {
+        t = t.trim_start_matches(|c: char| c <= ' ');
+    }
+    if o.trail.unwrap_or(true) {
+        t = t.trim_end_matches(|c: char| c <= ' ');
+    }
+    if t.contains(o.sep.as_str()) || t.contains(['"', '\n', '\r']) {
         return format!("\"{}\"", t.replace('"', "\\\""));
     }
     t.to_string()
 }
 
-/// Why Spark SQL's options map (`map('sep', ';')`) is refused: its CSV options are its own, not matched here.
-const OPTIONS: &str = "Spark SQL's CSV options (map(…)) aren't read here: the separator is the call's last argument as a text, as in from_csv(t, 'a INT', ';')";
+/// Spark's `to_csv(struct[, options])`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkToCsv {
+    signature: Signature,
+}
 
-/// The separator of a call's second (to_csv) or third (from_csv) argument: a literal text, `,` without one.
-fn separator(args: &ScalarFunctionArgs, at: usize, name: &str) -> Result<String> {
-    match args.args.get(at) {
-        None => Ok(",".into()),
-        Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)))) if !s.is_empty() => Ok(s.clone()),
-        Some(_) => exec_err!("{name}: its separator is a literal text, ',' or ';'"),
+impl SparkToCsv {
+    pub(super) fn new() -> Self {
+        SparkToCsv { signature: signature() }
     }
 }
 
@@ -143,88 +241,45 @@ impl ScalarUDFImpl for SparkToCsv {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        match types {
-            [DataType::Struct(_)] => Ok(types.to_vec()),
-            [DataType::Struct(_), DataType::Map(..)] => plan_err!("{OPTIONS}"),
-            [DataType::Struct(_), _] => Ok(vec![types[0].clone(), DataType::Utf8]),
-            [t, ..] if !matches!(t, DataType::Struct(_)) => plan_err!("to_csv takes a struct (named_struct(…), F.struct(…)), not {t}"),
-            _ => plan_err!("to_csv takes a struct, and a separator: to_csv(struct[, sep])"),
+        let types = match types {
+            [s @ DataType::Struct(_)] => vec![s.clone()],
+            [s @ DataType::Struct(_), m] => vec![s.clone(), options_type("to_csv", m)?],
+            [t, ..] if types.len() <= 2 => return plan_err!("to_csv(struct[, options]) takes a struct (named_struct(…), F.struct(…)), not {}", super::functions::spark_type(t)),
+            _ => return plan_err!("to_csv takes one or two arguments: to_csv(struct[, options])"),
+        };
+        if let Some(t) = unwritable(&types[0]) {
+            return plan_err!("to_csv of a {} field: Spark writes it its own way, not matched here; cast it to text first", super::functions::spark_type(t));
         }
+        Ok(types)
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(DataType::Utf8)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let n = args.number_rows;
-        let sep = separator(&args, 1, "to_csv")?;
+        let o = options(args.args.get(1), "to_csv")?;
         let row = args.args[0].to_array(n)?;
         let row = row.as_struct();
         let fields = row.columns().iter().map(texts).collect::<Result<Vec<_>>>()?;
-        let out: StringArray = (0..n)
-            .map(|r| row.is_valid(r).then(|| fields.iter().map(|f| f(r).map_or(String::new(), |t| field(&t, &sep))).collect::<Vec<_>>().join(&sep)))
-            .collect();
+        let line = |r: usize| fields.iter().map(|f| f(r).map_or_else(|| o.null_value.clone(), |t| field(&t, &o))).collect::<Vec<_>>().join(&o.sep);
+        let out: StringArray = (0..n).map(|r| row.is_valid(r).then(|| line(r))).collect();
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
 
-/// `from_csv(text, schema[, sep[, ignoreLeadingWhiteSpace]])`: a line of CSV as a struct of the schema's fields (a DDL text:
-/// `a INT, b STRING`, or `STRUCT<a: INT, b: STRING>`), read as Spark's reader reads it by default. A quoted field keeps its
-/// separators, a `\"` or a `""` in it being a quote; an empty field is NULL, and so is one that doesn't read as its type
-/// (INT, BIGINT, DOUBLE, BOOLEAN or STRING), or one past the line's end. NULL text is NULL. The schema is a literal.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct SparkFromCsv {
-    signature: Signature,
-}
-
-impl SparkFromCsv {
-    pub(super) fn new() -> Self {
-        SparkFromCsv { signature: Signature::user_defined(Volatility::Immutable) }
-    }
-}
-
-/// A schema's fields, from its DDL text.
-fn schema(text: &str) -> Result<Fields> {
-    let body = text.trim();
-    let body = match body.get(..7) {
-        Some(head) if head.eq_ignore_ascii_case("STRUCT<") && body.ends_with('>') => &body[7..body.len() - 1],
-        _ => body,
-    };
-    body.split(',')
-        .map(|part| {
-            let (name, kind) = match part.split_once(':') {
-                Some(pair) => pair,
-                None => part.trim().split_once(char::is_whitespace).unwrap_or((part, "")),
-            };
-            let name = name.trim().trim_matches('`');
-            let t = match kind.trim().to_ascii_uppercase().as_str() {
-                "INT" | "INTEGER" => DataType::Int32,
-                "BIGINT" | "LONG" => DataType::Int64,
-                "DOUBLE" => DataType::Float64,
-                "BOOLEAN" => DataType::Boolean,
-                "STRING" => DataType::Utf8,
-                "" => return plan_err!("from_csv(…, '{text}'): a field is a name and a type, as 'a INT'"),
-                other => return plan_err!("from_csv(…, '{text}'): the types are INT, BIGINT, DOUBLE, BOOLEAN and STRING; {other} isn't matched here"),
-            };
-            if name.is_empty() {
-                return plan_err!("from_csv(…, '{text}'): a field is a name and a type, as 'a INT'");
-            }
-            Ok(Arc::new(Field::new(name, t, true)))
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(Fields::from)
-}
-
-/// A line's fields as Spark's reader cuts them: at the separator, outside quotes; `\"` and `""` in a quoted field a quote.
-/// An empty field is None; `lead` drops each field's leading whitespace first.
-fn cells(line: &str, sep: &str, lead: bool) -> Vec<Option<String>> {
+/// A line's fields as Spark's reader cuts them: at the separator, outside quotes; `\"` and `""` in a quoted field are a
+/// quote. A field that is empty (not quoted) or is the `nullValue` is None. The options' white space flags trim each
+/// field first (both off by default, for reading).
+fn cells(line: &str, o: &Options) -> Vec<Option<String>> {
+    let (lead, trail, sep) = (o.lead.unwrap_or(false), o.trail.unwrap_or(false), o.sep.as_str());
     let mut out = vec![];
     let mut rest = line;
     loop {
         if lead {
             rest = rest.trim_start_matches(|c: char| c <= ' ');
         }
-        let mut cell = String::new();
-        if let Some(quoted) = rest.strip_prefix('"') {
+        let cell = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut cell = String::new();
             let mut chars = quoted.char_indices().peekable();
             let mut end = quoted.len();
             while let Some((i, c)) = chars.next() {
@@ -244,12 +299,17 @@ fn cells(line: &str, sep: &str, lead: bool) -> Vec<Option<String>> {
             let stop = rest.find(sep).unwrap_or(rest.len()); // (what follows the closing quote, up to the separator, kept)
             cell.push_str(&rest[..stop]);
             rest = &rest[stop..];
+            Some(cell)
         } else {
             let stop = rest.find(sep).unwrap_or(rest.len());
-            cell.push_str(&rest[..stop]);
+            let mut cell = &rest[..stop];
             rest = &rest[stop..];
-        }
-        out.push((!cell.is_empty()).then_some(cell));
+            if trail {
+                cell = cell.trim_end_matches(|c: char| c <= ' ');
+            }
+            (!cell.is_empty()).then(|| cell.to_string())
+        };
+        out.push(cell.filter(|c| *c != o.null_value));
         match rest.strip_prefix(sep) {
             Some(more) => rest = more,
             None => return out,
@@ -257,23 +317,77 @@ fn cells(line: &str, sep: &str, lead: bool) -> Vec<Option<String>> {
     }
 }
 
-/// A DOUBLE as Java's `Double.parseDouble` reads it, with Spark's `NaN`, `Inf` and `-Inf`.
-fn double(text: &str) -> Option<f64> {
+/// Java's `Double.parseDouble` of a text (its white space around trimmed, a `d` or `f` at the end dropped), as Rust reads
+/// it; None where Java wouldn't read a number.
+fn java_number(text: &str) -> Option<&str> {
     let t = text.trim_matches(|c: char| c <= ' ');
-    match t {
-        "NaN" => return Some(f64::NAN),
-        "Inf" | "Infinity" | "+Infinity" => return Some(f64::INFINITY),
-        "-Inf" | "-Infinity" => return Some(f64::NEG_INFINITY),
-        _ => {}
-    }
     let t = t.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(t);
-    (t.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b)) && t.bytes().any(|b| b.is_ascii_digit())).then(|| t.parse().ok()).flatten()
+    (t.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b)) && t.bytes().any(|b| b.is_ascii_digit())).then_some(t)
+}
+
+/// The options' `NaN`, `Inf` and `-Inf`, and Java's own `NaN` and `Infinity`.
+fn special(text: &str, o: &Options) -> Option<f64> {
+    match text {
+        _ if text == o.nan => Some(f64::NAN),
+        _ if text == o.pos_inf => Some(f64::INFINITY),
+        _ if text == o.neg_inf => Some(f64::NEG_INFINITY),
+        _ => match text.trim_matches(|c: char| c <= ' ') {
+            "NaN" | "+NaN" | "-NaN" => Some(f64::NAN),
+            "Infinity" | "+Infinity" => Some(f64::INFINITY),
+            "-Infinity" => Some(f64::NEG_INFINITY),
+            _ => None,
+        },
+    }
+}
+
+/// A DOUBLE as Spark's reader reads it.
+fn double(text: &str, o: &Options) -> Option<f64> {
+    special(text, o).or_else(|| java_number(text)?.parse().ok())
+}
+
+/// A FLOAT as Spark's reader reads it (Java's `parseFloat`: its own nearest float, not a DOUBLE's).
+fn float(text: &str, o: &Options) -> Option<f32> {
+    special(text, o).map(|x| x as f32).or_else(|| java_number(text)?.parse().ok())
 }
 
 /// A whole number as Java's `Integer.parseInt` and `Long.parseLong` read it: a sign, then digits.
 fn whole<T: std::str::FromStr>(text: &str) -> Option<T> {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| text.strip_prefix('+').unwrap_or(text).parse().ok()).flatten()
+}
+
+/// A field's value of type `t`: a typed NULL where there is none or it doesn't read as one (Spark's PERMISSIVE mode).
+fn value(cell: Option<&str>, t: &DataType, o: &Options) -> ScalarValue {
+    let Some(c) = cell else { return typed_null(t) };
+    let v = match t {
+        DataType::Utf8 => Some(ScalarValue::Utf8(Some(c.to_string()))),
+        DataType::Int8 => whole(c).map(|x| ScalarValue::Int8(Some(x))),
+        DataType::Int16 => whole(c).map(|x| ScalarValue::Int16(Some(x))),
+        DataType::Int32 => whole(c).map(|x| ScalarValue::Int32(Some(x))),
+        DataType::Int64 => whole(c).map(|x| ScalarValue::Int64(Some(x))),
+        DataType::Float32 => float(c, o).map(|x| ScalarValue::Float32(Some(x))),
+        DataType::Float64 => double(c, o).map(|x| ScalarValue::Float64(Some(x))),
+        DataType::Boolean => match c.to_ascii_lowercase().as_str() {
+            "true" => Some(ScalarValue::Boolean(Some(true))),
+            "false" => Some(ScalarValue::Boolean(Some(false))),
+            _ => None,
+        },
+        DataType::Decimal128(..) => ScalarValue::Utf8(Some(c.replace(',', ""))).cast_to(t).ok(), // (Spark's decimalParser drops the commas)
+        _ => ScalarValue::Utf8(Some(c.to_string())).cast_to(t).ok(),
+    };
+    v.unwrap_or_else(|| typed_null(t))
+}
+
+/// Spark's `from_csv(text, schema[, options])`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkFromCsv {
+    signature: Signature,
+}
+
+impl SparkFromCsv {
+    pub(super) fn new() -> Self {
+        SparkFromCsv { signature: signature() }
+    }
 }
 
 impl ScalarUDFImpl for SparkFromCsv {
@@ -284,52 +398,136 @@ impl ScalarUDFImpl for SparkFromCsv {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        match types.len() {
-            3 if matches!(types[2], DataType::Map(..)) => plan_err!("{OPTIONS}"),
-            2 | 3 => Ok(vec![DataType::Utf8; types.len()]),
-            4 => Ok(vec![DataType::Utf8, DataType::Utf8, DataType::Utf8, DataType::Boolean]),
-            _ => plan_err!("from_csv takes a text and its schema: from_csv(text, 'a INT, b STRING')"),
+        match types {
+            [x, s] if text(x) && text(s) => Ok(vec![DataType::Utf8, DataType::Utf8]),
+            [x, s, m] if text(x) && text(s) => Ok(vec![DataType::Utf8, DataType::Utf8, options_type("from_csv", m)?]),
+            [x, s, ..] if types.len() <= 3 => plan_err!("from_csv(csv, schema): csv and schema are strings, not {} and {}", super::functions::spark_type(x), super::functions::spark_type(s)),
+            _ => plan_err!("from_csv takes two or three arguments: from_csv(csv, schema[, options])"),
         }
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        plan_err!("from_csv's type is its schema's: return_field_from_args")
+        internal_err!("from_csv's type is its schema's: return_field_from_args")
     }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        match args.scalar_arguments.get(1) {
-            Some(Some(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)))) => {
-                Ok(Arc::new(Field::new(self.name(), DataType::Struct(schema(s)?), true)))
-            }
-            _ => plan_err!("from_csv(text, schema): the schema is a literal DDL text, 'a INT, b STRING'"),
+        let ddl = match args.scalar_arguments.get(1) {
+            Some(Some(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)))) => s,
+            _ => return plan_err!("from_csv(csv, schema): the schema is a literal, as Spark's: a DDL string ('a INT, b STRING'), or schema_of_csv of a literal"),
+        };
+        let fields = Ddl::parse(ddl).map_err(|e| datafusion::error::DataFusionError::Plan(format!("from_csv(csv, schema): {e}")))?;
+        if let Some(f) = fields.iter().find(|f| matches!(f.data_type(), DataType::List(_) | DataType::Struct(_) | DataType::Map(..))) {
+            return plan_err!("from_csv(csv, schema): CSV doesn't read the {} field {}, as Spark's doesn't: its fields are numbers, texts, booleans, dates and timestamps", super::functions::spark_type(f.data_type()), f.name());
         }
+        Ok(Arc::new(Field::new(self.name(), DataType::Struct(fields), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let DataType::Struct(fields) = args.return_field.data_type().clone() else { return internal_err!("from_csv gives a struct") };
+        let o = options(args.args.get(2), "from_csv")?;
         let n = args.number_rows;
-        let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("from_csv: its schema's struct") };
-        let sep = separator(&args, 2, "from_csv")?;
-        let lead = match args.args.get(3) {
-            Some(ColumnarValue::Scalar(ScalarValue::Boolean(b))) => b.unwrap_or(false),
-            None => false,
-            Some(_) => return exec_err!("from_csv: ignoreLeadingWhiteSpace is a literal true or false"),
-        };
         let text = args.args[0].to_array(n)?;
         let text = text.as_string::<i32>();
-        let rows = (0..n).map(|r| text.is_valid(r).then(|| cells(text.value(r), &sep, lead))).collect::<Vec<_>>();
-        let cell = |i: usize| rows.iter().map(move |row| row.as_ref().and_then(|c| c.get(i).cloned().flatten()));
+        let rows = (0..n).map(|r| text.is_valid(r).then(|| cells(text.value(r), &o))).collect::<Vec<_>>();
         let columns = fields
             .iter()
             .enumerate()
-            .map(|(i, f)| -> ArrayRef {
-                match f.data_type() {
-                    DataType::Int32 => Arc::new(cell(i).map(|c| c.and_then(|c| whole::<i32>(&c))).collect::<Int32Array>()),
-                    DataType::Int64 => Arc::new(cell(i).map(|c| c.and_then(|c| whole::<i64>(&c))).collect::<Int64Array>()),
-                    DataType::Float64 => Arc::new(cell(i).map(|c| c.and_then(|c| double(&c))).collect::<Float64Array>()),
-                    DataType::Boolean => Arc::new(cell(i).map(|c| c.and_then(|c| match c.to_ascii_lowercase().as_str() { "true" => Some(true), "false" => Some(false), _ => None })).collect::<BooleanArray>()),
-                    _ => Arc::new(cell(i).collect::<StringArray>()),
+            .map(|(i, f)| -> Result<ArrayRef> {
+                if n == 0 {
+                    return Ok(new_empty_array(f.data_type()));
                 }
+                ScalarValue::iter_to_array(rows.iter().map(|row| value(row.as_ref().and_then(|c| c.get(i)?.as_deref()), f.data_type(), &o)))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let valid = rows.iter().map(Option::is_some).collect::<Vec<_>>();
-        Ok(ColumnarValue::Array(Arc::new(StructArray::try_new(fields.clone(), columns, Some(valid.into()))?)))
+        Ok(ColumnarValue::Array(Arc::new(StructArray::try_new(fields, columns, Some(valid.into()))?)))
+    }
+}
+
+/// The precision of a whole number as Java's `BigDecimal` reads it (Spark's `decimalParser`, the commas dropped), where its
+/// scale is 0 and it has 38 digits or fewer: Spark infers it a `DECIMAL(p,0)`. None where it isn't one.
+fn whole_decimal(text: &str) -> Option<u8> {
+    let t = text.replace(',', "");
+    let t = t.strip_prefix(['+', '-']).unwrap_or(&t);
+    let (m, e) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], t[i + 1..].parse::<i64>().ok()?),
+        None => (t, 0),
+    };
+    let (int, frac) = m.split_once('.').unwrap_or((m, ""));
+    if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) || frac.len() as i64 != e {
+        return None; // (a fraction is a DOUBLE; a negative scale isn't a decimal Spark has)
+    }
+    let p = format!("{int}{frac}").trim_start_matches('0').len().max(1);
+    (p <= 38).then_some(p as u8)
+}
+
+/// The type Spark's `CSVInferSchema.inferField` gives one field's text.
+fn kind(v: &str, o: &Options) -> String {
+    if whole::<i32>(v).is_some() {
+        "INT".into()
+    } else if whole::<i64>(v).is_some() {
+        "BIGINT".into()
+    } else if let Some(p) = whole_decimal(v) {
+        format!("DECIMAL({p},0)")
+    } else if double(v, o).is_some() {
+        "DOUBLE".into()
+    } else if is_date(v) {
+        "DATE".into()
+    } else if is_timestamp(v) {
+        "TIMESTAMP".into()
+    } else if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false") {
+        "BOOLEAN".into()
+    } else {
+        "STRING".into()
+    }
+}
+
+/// Spark's `schema_of_csv` of a line: its fields' types, as `STRUCT<_c0: INT, _c1: STRING>`.
+fn schema_of(line: &str, o: &Options) -> String {
+    let fields = cells(line, o).iter().enumerate().map(|(i, c)| format!("_c{i}: {}", c.as_deref().map_or_else(|| "STRING".into(), |c| kind(c, o)))).collect::<Vec<_>>();
+    format!("STRUCT<{}>", fields.join(", "))
+}
+
+/// `schema_of_csv` of a line and its options' pairs (`xml::fold`'s).
+pub(super) fn schema_text(line: &str, pairs: &[(String, String)]) -> Fallible<String> {
+    Options::of(pairs).map(|o| schema_of(line, &o))
+}
+
+/// Spark's `schema_of_csv(csv[, options])`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkSchemaOfCsv {
+    signature: Signature,
+}
+
+impl SparkSchemaOfCsv {
+    pub(super) fn new() -> Self {
+        SparkSchemaOfCsv { signature: signature() }
+    }
+}
+
+impl ScalarUDFImpl for SparkSchemaOfCsv {
+    fn name(&self) -> &str {
+        "spark_schema_of_csv"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [x] if text(x) => Ok(vec![DataType::Utf8]),
+            [x, m] if text(x) => Ok(vec![DataType::Utf8, options_type("schema_of_csv", m)?]),
+            [x, ..] if types.len() <= 2 => plan_err!("schema_of_csv(csv): csv is a string, not {}", super::functions::spark_type(x)),
+            _ => plan_err!("schema_of_csv takes one or two arguments: schema_of_csv(csv[, options])"),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let o = options(args.args.get(1), "schema_of_csv")?;
+        let line = match &args.args[0] {
+            ColumnarValue::Scalar(ScalarValue::Utf8(x)) => x.clone(),
+            ColumnarValue::Scalar(_) => None,
+            ColumnarValue::Array(_) => return exec_err!("schema_of_csv(csv): the csv is a literal, as Spark's"),
+        };
+        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(line.map(|l| schema_of(&l, &o)))))
     }
 }
 
@@ -337,27 +535,56 @@ impl ScalarUDFImpl for SparkFromCsv {
 mod tests {
     use super::*;
 
+    fn opts(pairs: &[(&str, &str)]) -> Options {
+        Options::of(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()).unwrap()
+    }
+
     #[test]
     fn to_csv_writes_as_spark_s_writer() {
         assert_eq!([1.0, 1.5, 1e7, 1e10, 0.001, 1.0e-4, -2.5e-5, 123456.789].map(java), ["1.0", "1.5", "1.0E7", "1.0E10", "0.001", "1.0E-4", "-2.5E-5", "123456.789"]);
         assert_eq!(java(0.1f32), "0.1"); // (a FLOAT's own shortest digits, not a DOUBLE's)
-        assert_eq!([field("Alice", ","), field("", ","), field("x,y", ","), field("q\"t", ","), field("  a b ", ","), field("a;b", ";")], ["Alice", "\"\"", "\"x,y\"", "\"q\\\"t\"", "a b", "\"a;b\""]);
+        let o = Options::default();
+        assert_eq!(["Alice", "", "x,y", "q\"t", "  a b "].map(|t| field(t, &o)), ["Alice", "\"\"", "\"x,y\"", "\"q\\\"t\"", "a b"]);
+        assert_eq!(field("a;b", &opts(&[("SEP", ";")])), "\"a;b\"");
+        assert_eq!(field(" a ", &opts(&[("ignoreLeadingWhiteSpace", "false")])), " a");
+        // (nested values as Spark's cast to text writes them)
+        let row = ScalarValue::List(ScalarValue::new_list_nullable(&[ScalarValue::Int32(Some(1)), ScalarValue::Int32(None)], &DataType::Int32)).to_array().unwrap();
+        assert_eq!(texts(&row).unwrap()(0).as_deref(), Some("[1, null]"));
+        assert!(unwritable(&DataType::Struct(vec![Field::new("t", DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None), true)].into())).is_some());
+        assert!(Options::of(&[("quoteAll".to_string(), "true".to_string())]).is_err() && Options::of(&[("sep".to_string(), String::new())]).is_err());
     }
 
     #[test]
     fn from_csv_reads_as_spark_s_reader() {
         let s = |v: &[Option<&str>]| v.iter().map(|c| c.map(String::from)).collect::<Vec<_>>();
-        assert_eq!(cells("1,2,3", ",", false), s(&[Some("1"), Some("2"), Some("3")]));
-        assert_eq!(cells("1,2,", ",", false), s(&[Some("1"), Some("2"), None])); // (PySpark's docstring: the last NULL)
-        assert_eq!(cells(r#"1,"x,y","q""t","q\"u""#, ",", false), s(&[Some("1"), Some("x,y"), Some("q\"t"), Some("q\"u")]));
-        assert_eq!(cells("   abc", ",", true), s(&[Some("abc")]));
-        assert_eq!(cells("1;2", ";", false), s(&[Some("1"), Some("2")]));
-        assert_eq!(cells("", ",", false), s(&[None]));
+        let o = Options::default();
+        assert_eq!(cells("1,2,3", &o), s(&[Some("1"), Some("2"), Some("3")]));
+        assert_eq!(cells("1,2,", &o), s(&[Some("1"), Some("2"), None])); // (PySpark's docstring: the last NULL)
+        assert_eq!(cells(r#"1,"x,y","q""t","q\"u""#, &o), s(&[Some("1"), Some("x,y"), Some("q\"t"), Some("q\"u")]));
+        assert_eq!(cells("   abc", &opts(&[("ignoreLeadingWhiteSpace", "true")])), s(&[Some("abc")]));
+        assert_eq!(cells("1;2", &opts(&[("delimiter", ";")])), s(&[Some("1"), Some("2")]));
+        assert_eq!(cells("", &o), s(&[None]));
+        assert_eq!(cells("NA,\"\",x ", &opts(&[("nullValue", "NA"), ("ignoreTrailingWhiteSpace", "true")])), s(&[None, Some(""), Some("x")])); // (a quoted empty text isn't the nullValue)
         assert_eq!((whole::<i32>("+7"), whole::<i32>(" 7"), whole::<i32>("3000000000"), whole::<i64>("-3000000000")), (Some(7), None, None, Some(-3_000_000_000)));
-        assert_eq!((double(" 1.5 "), double("1e3"), double("2d"), double("Inf"), double("inf"), double("x")), (Some(1.5), Some(1000.0), Some(2.0), Some(f64::INFINITY), None, None));
-        let f = schema("STRUCT<_c0: INT, `b`: STRING>").unwrap();
-        assert_eq!((f[0].name().as_str(), f[0].data_type(), f[1].name().as_str()), ("_c0", &DataType::Int32, "b"));
-        assert_eq!(schema("a int, b Long, c double, d boolean").unwrap().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>(), [DataType::Int32, DataType::Int64, DataType::Float64, DataType::Boolean]);
-        assert!(schema("a DATE").is_err() && schema("a").is_err());
+        assert_eq!((double(" 1.5 ", &o), double("1e3", &o), double("2d", &o), double("Inf", &o), double("inf", &o), double("x", &o)), (Some(1.5), Some(1000.0), Some(2.0), Some(f64::INFINITY), None, None));
+        assert_eq!(float("0.1", &o), Some(0.1f32));
+        assert_eq!(value(Some("1,234"), &DataType::Decimal128(10, 0), &o), ScalarValue::Decimal128(Some(1234), 10, 0));
+        assert_eq!(value(Some("x"), &DataType::Int32, &o), ScalarValue::Int32(None));
+        assert_eq!(value(Some("TRUE"), &DataType::Boolean, &o), ScalarValue::Boolean(Some(true)));
+    }
+
+    #[test]
+    fn schema_of_csv_infers_as_spark_does() {
+        let o = Options::default();
+        // (PySpark's docstrings)
+        assert_eq!(schema_of("1|a|true", &opts(&[("sep", "|")])), "STRUCT<_c0: INT, _c1: STRING, _c2: BOOLEAN>");
+        assert_eq!(schema_of("1||true", &opts(&[("sep", "|")])), "STRUCT<_c0: INT, _c1: STRING, _c2: BOOLEAN>");
+        assert_eq!(schema_of("\"1\",\"a\",\"true\"", &o), "STRUCT<_c0: INT, _c1: STRING, _c2: BOOLEAN>");
+        // (each step of Spark's inference)
+        assert_eq!(schema_of("3000000000,12345678901234567890,1.5,Inf,2020-01-31,2020-01-31 10:00:00,x y", &o),
+                   "STRUCT<_c0: BIGINT, _c1: DECIMAL(20,0), _c2: DOUBLE, _c3: DOUBLE, _c4: DATE, _c5: TIMESTAMP, _c6: STRING>");
+        assert_eq!(schema_of("NaN;1e3;1.;-Infinity;FALSE;1,000", &opts(&[("sep", ";")])), "STRUCT<_c0: DOUBLE, _c1: DOUBLE, _c2: DECIMAL(1,0), _c3: DOUBLE, _c4: BOOLEAN, _c5: DECIMAL(4,0)>");
+        assert_eq!(whole_decimal(&"9".repeat(39)), None);
+        assert_eq!(schema_text("1", &[("nope".to_string(), "x".to_string())]).unwrap_err(), "the option nope isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf and negativeInf are");
     }
 }
