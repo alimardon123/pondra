@@ -19,6 +19,7 @@ mod arrays;
 mod csv;
 mod dates;
 mod functions;
+mod aes;
 mod hash;
 mod round;
 pub use functions::{spark_functions, SPARK};

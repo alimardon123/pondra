@@ -291,11 +291,13 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         }
         #[cfg(feature = "lake")] // (the engine floor's catalog records: `records`)
         for p in [crate::backup::PREFIXES, crate::branch::PREFIXES, crate::copy::PREFIXES, crate::ddl::PREFIXES, crate::undrop::PREFIXES, crate::ext::PREFIXES, crate::protect::PREFIXES,
-                  crate::runs::PREFIXES, crate::tasks::PREFIXES, crate::users::PREFIXES, crate::views::PREFIXES] {
+                  crate::runs::PREFIXES, crate::tasks::PREFIXES, crate::users::PREFIXES, crate::views::PREFIXES, crate::about::PREFIXES] {
             r.section_mut::<crate::records::Prefixes>().add(p);
         }
         #[cfg(feature = "lake")]
         r.section_mut::<crate::records::Rights>().add(crate::users::RIGHTS);
+        #[cfg(feature = "lake")]
+        r.section_mut::<crate::records::Rights>().add(crate::about::RIGHTS);
         #[cfg(feature = "lake")] // (who still reads a lake's old files: `pins`)
         for p in [crate::branch::readers(), crate::tasks::readers(), crate::rerun::readers(), crate::readings::readers()] {
             r.section_mut::<crate::pins::Pins>().add(p);

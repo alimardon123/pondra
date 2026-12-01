@@ -1344,6 +1344,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         None => Default::default(),
     };
     let (mut puts, gone) = crate::about::said_inline(&name, &mut about, inline, &has)?; // (and what its outputs say inline)
+    crate::about::kept_on_entry(lake, !about.is_empty() || !own.is_empty()).await?;
     puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own })));
     lake.cat.commit(puts, &gone).await?;
     Ok(match (external, unkept) {
@@ -1641,6 +1642,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.garbage_deletes.clear();
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
+        m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
         }

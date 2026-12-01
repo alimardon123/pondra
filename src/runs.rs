@@ -282,7 +282,7 @@ async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut 
         Arc::new(datafusion::arrow::array::BooleanArray::from(vec![None; lines.len()])) as ArrayRef,
     ];
     let batch = RecordBatch::try_new(schema, columns)?;
-    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None }, batch).await?;
+    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false }, batch).await?;
     Ok(())
 }
 
@@ -1172,7 +1172,7 @@ fn latest(e: &Every, after: u64, now: u64) -> Option<u64> {
 /// Does `sql` read one of these tables? (A list, `pondra.kinds` or `pondra.settings`, is `crate::lists::mentioned`'s.)
 pub fn mentioned(sql: &str) -> bool {
     let s = sql.to_lowercase();
-    ["pondra.runs", "pondra.routines", "pondra.tasks", "pondra.tables", "pondra.users", "pondra.grants", "pondra.shares", "pondra.recipients", "pondra.audit", "pondra.history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.expectations", "pondra.rejects", "pondra.variables", "pondra.dropped", "pondra.objects", "pondra.parts", "pondra.databases", "pondra.applies"].iter().any(|t| s.contains(t))
+    ["pondra.runs", "pondra.routines", "pondra.tasks", "pondra.tables", "pondra.users", "pondra.grants", "pondra.shares", "pondra.recipients", "pondra.audit", "pondra.history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.expectations", "pondra.rejects", "pondra.variables", "pondra.dropped", "pondra.objects", "pondra.parts", "pondra.tags", "pondra.databases", "pondra.applies"].iter().any(|t| s.contains(t))
 }
 
 /// `pondra.routines`, `pondra.tasks`, `pondra.tables` and `pondra.dropped`, as they are now. `sql`: the statement that reads

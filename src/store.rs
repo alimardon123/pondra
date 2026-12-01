@@ -185,6 +185,15 @@ pub struct Col {
 /// entry written in that shape (a new one, a `logical()` copy) leaves it out.
 pub type About = BTreeMap<String, serde_json::Value>;
 
+/// The key of an `About` that holds its tags (`ALTER … SET TAG`, semantic layer S1-5): each tag's name to its value, null
+/// for none. Reserved: no `SET (…)` key takes it. `tags` is its one reader and `about::changed` its one writer.
+pub const TAGS: &str = "tags";
+
+/// An `About`'s tags (`TAGS`): each name, and its value if it has one, in name order.
+pub fn tags(about: &About) -> impl Iterator<Item = (&str, Option<&str>)> {
+    about.get(TAGS).and_then(|t| t.as_object()).into_iter().flatten().map(|(name, value)| (name.as_str(), value.as_str()))
+}
+
 /// A table's columns as its entry stores them from lake format 6: every column, dropped ones too, in field-id order, and
 /// SQL's order of them by id when it isn't the stored one (before format 6, `shown`). Written as `[columns]`, or
 /// `[columns, order]` when a column was moved; a column's id only where it isn't its place + 1.
@@ -944,6 +953,12 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// Its own name for its door producers' marks (`log::mark_name`), new with each table made, a clone too: a producer's
+    /// sequence starts over in it. None: a table made before 12-01, whose producers' marks are the lake's, by name alone.
+    /// (A node from before that writes the entry again drops it, and the table's producers go back to the lake's marks: in
+    /// a rolling upgrade's mix, a batch sent again then may be taken once more.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<String>,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1240,6 +1255,12 @@ impl TableMeta {
 
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
+
+    /// The live columns that carry `tag` (`tags`), by their names in SQL: what step 6's rules draw a principal's masks
+    /// from (a rule on the columns tagged `pii`), from the entry already loaded.
+    pub fn tagged(&self, tag: &str) -> Vec<String> {
+        self.live().filter(|(s, _, _)| self.col(s).and_then(|c| c.about.as_deref()).is_some_and(|a| tags(a).any(|(t, _)| t == tag))).map(|(_, n, _)| n.to_string()).collect()
+    }
 
     /// A column's *about* (`About`; `about.rs`), none where it is empty.
     pub fn set_about(&mut self, stored: &str, about: About) {
@@ -3053,10 +3074,24 @@ impl Lake {
     }
 
     pub async fn delete(&self, path: &str) {
-        if path.starts_with("_base/") {
-            return; // a branch never deletes its base's files (ADR-047): the base lets them go
+        if ours(path) {
+            self.store.delete(&Path::from(path)).await.ok();
         }
-        self.store.delete(&Path::from(path)).await.ok();
+    }
+
+    /// `delete` of each path, in a task of its own: for a drop, which can't wait (`tier::Putting`). None outside a runtime.
+    pub fn delete_later(&self, paths: Vec<String>) {
+        let paths: Vec<String> = paths.into_iter().filter(|p| ours(p)).collect();
+        if paths.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let store = self.store.clone();
+        // (untracked: a stop that cut it midway would leave the files for the sweep, as before)
+        crate::spawns::untracked(async move {
+            for p in paths {
+                store.delete(&Path::from(p)).await.ok();
+            }
+        });
     }
 }
 
@@ -4593,6 +4628,9 @@ pub fn node_partitions(node: &NodeState) -> usize { partitions_of(node_memory(no
 /// What `Sending` holds before it sends a part: S3's and GCS's parts are 5 MiB at least (but the last).
 const PART: usize = 8 << 20;
 
+/// Is the object at `path` this lake's to delete? A branch never deletes its base's files (ADR-047): the base lets them go.
+fn ours(path: &str) -> bool { !path.starts_with("_base/") }
+
 /// A lake object on its way in parts (`Lake::send`): two parts at most in flight beside the one it is filling, so what it
 /// holds stays about `3 * PART`. Each part is sent on a task of its own while the file goes on being encoded. Dropped
 /// before `finish` (its statement failed, or its node stopped), the upload is taken back once its parts have ended, and
@@ -4766,7 +4804,8 @@ pub(crate) mod tests {
     }
 
     /// A commit that changes who may do what moves the rights version (`moves_rights`): users, roles, grants and tokens,
-    /// identity providers, the lake's keys and its signed mark, put or deleted. A table's rows or entry don't.
+    /// identity providers, the lake's keys and its signed mark, put or deleted, and a change of tags (`about::TAGGED`). A
+    /// table's rows or entry don't.
     #[test]
     fn rights_move_with_users_providers_and_keys() {
         let d = |puts: &[&str], deletes: &[&str]| Delta { id: 9, puts: puts.iter().map(|k| (k.to_string(), Bytes::new())).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
@@ -4779,6 +4818,7 @@ pub(crate) mod tests {
             (&["t/orders", "d/3", "s/3", "c", "n"], &[], false),
             (&["c"], &["p/sql:1"], false),
             (&["e/stripe", "v/u_view"], &[], false),
+            (&["t/orders", "tg/at"], &[], true),
         ] {
             assert_eq!(moves_rights(crate::registry::get().find::<crate::records::Rights>(), &d(puts, deletes)), moves, "{puts:?} {deletes:?}");
         }
@@ -5992,6 +6032,24 @@ pub(crate) mod tests {
         let mut five = t.clone();
         five.record.listed = false;
         assert!(!String::from_utf8(json(&five)).unwrap().contains("synonyms"), "format 5's fields leave it out");
+    }
+
+    /// `tagged` names the live columns that carry a tag (`tags`), by their names in SQL: a renamed one by its new name, a
+    /// dropped one never.
+    #[test]
+    fn tagged_names_the_columns_that_carry_a_tag() {
+        let tagged = |t: &[(&str, Option<&str>)]| -> About {
+            [(TAGS.to_string(), serde_json::Value::Object(t.iter().map(|(n, v)| (n.to_string(), v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)))).collect()))].into()
+        };
+        let mut t = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into()), ("c".into(), "Utf8".into())]).as_list();
+        t.set_about("a", tagged(&[("pii", None)]));
+        t.set_about("b", tagged(&[("domain", Some("sales")), ("pii", None)]));
+        t.set_about("c", tagged(&[("pii", None)]));
+        t.rename_column("b", "email");
+        t.drop_column("c");
+        assert_eq!((t.tagged("pii"), t.tagged("domain")), (vec!["a".to_string(), "email".into()], vec!["email".to_string()]));
+        assert!(t.tagged("certified").is_empty());
+        assert_eq!(tags(t.col("b").unwrap().about.as_deref().unwrap()).collect::<Vec<_>>(), [("domain", Some("sales")), ("pii", None)]);
     }
 
     /// A list's `order` names columns by id, and an id is its place + 1 only as lists are written so far (the format writes

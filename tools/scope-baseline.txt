@@ -42,7 +42,7 @@ node tier.rs 1
 node txn.rs 1
 node users.rs 2
 node views.rs 9
-node write.rs 1
+node write.rs 2  # (write::holds_rows: before a keyed table's SEQUENCE BY changes, the leader asks whether it has any row, granted or not, as constraints.rs's checks do)
 reads engine.rs 1
 reads git.rs 1
 reads iceberg.rs 1

@@ -189,12 +189,12 @@ def spark_at(k, qs, base, login):
     if not A.dry_run:
         os.unlink(qfile)
     sh("bash", spark, "up", A.hosts, str(k))
-    out = sh("bash", spark, "submit", A.hosts, os.path.join(HERE, "spark_tpch.py"), "--data", A.spark_data, "--queries", "/tmp/tpch-queries.json", "--runs", str(A.runs), capture=True)
+    out = sh("bash", spark, "submit", A.hosts, os.path.join(HERE, "spark_tpch.py"), "--data", A.spark_data, "--queries", "/tmp/tpch-queries.json", "--runs", str(A.runs), *(["--cache"] if A.spark_cache else []), capture=True)
     sh("bash", spark, "down", A.hosts)
     if A.dry_run:
         return {}
     r = json.loads(out.strip().splitlines()[-1])
-    return {"total_s": round(sum(r["times"].values()), 2), "spark": r.get("version"), "cores": r.get("cores"),
+    return {"total_s": round(sum(r["times"].values()), 2), "spark": r.get("version"), "cores": r.get("cores"), "cached": r.get("cached", False), "cache_s": r.get("cache_s"),
             "rows_same": all(r["rows"][str(i)] == len(base[i]) for i in qs),  # (the row counts, as tools/bench/tpch.py compares them)
             "queries": {f"q{i}": r["times"][str(i)] for i in qs}}
 
@@ -305,6 +305,7 @@ if __name__ == "__main__":
     ap.add_argument("--queries", default=os.path.join(ROOT, "tools", "bench", "tpch-queries"))
     ap.add_argument("--serve-flags", default=os.environ.get("PONDRA_SERVE_FLAGS", "--memory-gb 22 --cache-dir /mnt/ssd/pondra-cache"), help="for each node")
     ap.add_argument("--spark", action="store_true", help="also time Spark on the same machines (spark.sh)")
+    ap.add_argument("--spark-cache", action="store_true", help="Spark caches every table in memory before the timed runs (spark_tpch.py --cache)")
     ap.add_argument("--spark-data", help="the Parquet Spark reads (default: $BUCKET/tpch-sf<SF>, where tpch_parts.sh put it)")
     ap.add_argument("--out", default="scale.json")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the commands; run nothing")
