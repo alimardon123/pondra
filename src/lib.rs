@@ -106,6 +106,8 @@ mod pattern;
 mod lateral;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the one writer of a measures query: the front's pass and a node's doors call it)
+mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod measures;
 mod about;
@@ -209,6 +211,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod flight;
 #[cfg(feature = "lake")] mod fresh;
 #[cfg(feature = "lake")] mod frugal;
+#[cfg(feature = "lake")] mod describe;
 #[cfg(feature = "lake")] mod find;
 #[cfg(feature = "lake")] mod git;
 #[cfg(feature = "lake")] mod hot;

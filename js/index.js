@@ -305,6 +305,20 @@ export class Pondra {
     return this.sql(`SELECT * FROM pondra.find(${quote(text)}${kind ? `, kind => ${quote(kind)}` : ""})`);
   }
 
+  /** A view's measures by name, broken down by its columns, as Python's `db.measures` asks them:
+   * `await db.measures("sales", "revenue", { by: "region", order: "revenue DESC", limit: 2 })`. Each of
+   * measures, by and order is a name or a list of names. */
+  async measures(view, measures, { by, where, order, limit } = {}) {
+    const quote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const names = (v) => `[${(Array.isArray(v) ? v : [v]).map(quote).join(", ")}]`;
+    const args = [quote(view), names(measures)];
+    if (by !== undefined) args.push(`by => ${names(by)}`);
+    if (where !== undefined) args.push(`where => ${quote(where)}`);
+    if (order !== undefined) args.push(`order => ${names(order)}`);
+    if (limit !== undefined) args.push(`limit => ${Math.trunc(Number(limit))}`);
+    return this.sql(`SELECT * FROM pondra.measures(${args.join(", ")})`);
+  }
+
   /** A stored procedure (`CREATE PROCEDURE`), called, as Python's `con.call`: `await db.call("load_day", "2026-09-27")`. */
   async call(name, ...args) {
     return this.sql(`CALL ${name}(${args.map((_, i) => `$p${i}`).join(", ")})`, Object.fromEntries(args.map((a, i) => [`p${i}`, a])));

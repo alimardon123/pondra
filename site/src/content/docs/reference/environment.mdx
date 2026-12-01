@@ -233,7 +233,7 @@ Do not set these. Pondra sets them for its own processes, and some are copies of
 | Variable | Set by | Meaning |
 |---|---|---|
 | `PONDRA_OWNER_KEY` | the shell, `pondra.connect("lake")`, and `connect("lake")` in JavaScript | a random key: the node answers only the program that started it (and tokens and signed-in users), and lets that program read files on this machine through it. Nobody else may |
-| `PONDRA_ACK` | `pondra serve`, from `--ack` (`auto` by default) | when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag |
+| `PONDRA_ACK` | `pondra serve`, from `--ack` (`auto` by default) | when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag. A session may ask for durable acks alone: `SET ack = 'durable'` |
 | `PONDRA_REPLICAS` | `pondra serve`, from `--ack` and `--replicas` (1 with `--ack durable`) | how many nodes hold a write before it is acknowledged, for the rest of the node. Setting it in the environment has no effect: `serve` overwrites it. Use the flags |
 | `PONDRA_TRIES` | `pondra sql` | how many times a write has started over after another node took the lake |
 | `PONDRA_SERVER_URL` | `pondra serve` on a folder of lakes, in each database's node's settings (its nodes run in its process) | where the process that serves the folder is, for `DROP DATABASE` |
