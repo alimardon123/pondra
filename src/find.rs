@@ -399,7 +399,8 @@ fn found_rows(all: &[Found]) -> String {
     format!("(SELECT * FROM (VALUES {values}) AS find(\"rank\", \"is\", kind, lake, schema, object, name, about, matched){only})")
 }
 
-/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values`, `describe` and `measures` now.
+/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values`, `describe`, `measures` and
+/// `rows_behind` now.
 pub fn mcp_tools() -> Vec<Value> {
     vec![j!({"name": "find", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "words to look for"},
@@ -432,11 +433,21 @@ pub fn mcp_tools() -> Vec<Value> {
             "limit": {"type": "integer", "description": "at most this many rows"}}, "required": ["view", "measures"]},
         "description": "A view's measures, broken down by its columns: the numbers as their owners defined them, never written out again. \
             Answers sql, the query it ran (SELECT region, MEASURE(revenue) AS revenue FROM sales WHERE … GROUP BY region ORDER BY … LIMIT n), and its rows. \
-            In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."})]
+            In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."}),
+        j!({"name": "rows_behind", "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "properties": {"view": {"type": "string", "description": "the view with measures, as SQL names it (sales, crm.sales)"},
+            "measure": {"type": "string", "description": "the measure whose number is asked about, by its name (revenue)"},
+            "cell": {"type": "object", "description": "the number's place: each of the view's columns it is broken down by, with its value ({\"region\": \"north\"}); none for the total"},
+            "where": {"type": "string", "description": "the condition the number was asked with, on the view's columns, as SQL"},
+            "limit": {"type": "integer", "description": "at most this many rows, 100 by default"}}, "required": ["view", "measure"]},
+        "description": "The rows a number of a measure is made of, to check it before quoting it: the measure's table's rows in that cell, as the view joins and filters them. \
+            Each row: _measure (the measures it is behind; a ratio gives its numerator's rows and its denominator's), the view's columns, the columns the measure reads, \
+            _table, _row_id and _version (the commit that wrote it: read it again as it was with FROM t AT (VERSION => v)). \
+            It runs SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})."})]
 }
 
 /// Is `name` one of the catalog's tools?
-pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe" | "measures") }
+pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe" | "measures" | "rows_behind") }
 
 /// The SQL a catalog tool runs, from its arguments.
 pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
@@ -446,6 +457,7 @@ pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
         "values" => values_call(args),
         "describe" => describe_call(args),
         "measures" => crate::measure_query::Ask::of_json(args).and_then(|a| crate::measure_query::sql(&a)),
+        "rows_behind" => crate::measure_query::Behind::of_json(args).map(|a| crate::measure_query::Behind { limit: a.limit.or(Some(100)), ..a }.call()),
         other => bail!("no catalog tool {other}"),
     }
 }

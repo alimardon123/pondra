@@ -521,6 +521,17 @@ class Pondra:
             args.append(f"limit => {int(limit)}")
         return self._run(f"SELECT * FROM pondra.measures({', '.join(args)})").rows()
 
+    def rows_behind(self, view, measure, cell=None, where=None, limit=None):
+        """The rows one cell of a measure is made of, each with its table, `_row_id` and `_version`: `db.rows_behind("sales", "revenue", cell={"region": "north"})`, as SQL's `pondra.rows_behind(…)` gives them."""
+        args = [_literal(str(view)), _literal(str(measure))]
+        if cell:
+            args.append("cell => {" + ", ".join(f"{_literal(str(k))}: {_literal(v)}" for k, v in cell.items()) + "}")
+        if where is not None:
+            args.append(f"where => {_literal(str(where))}")
+        if limit is not None:
+            args.append(f"limit => {int(limit)}")
+        return self._run(f"SELECT * FROM pondra.rows_behind({', '.join(args)})").rows()
+
     def _frame_rows(self, frame, format=None):
         """A frame's rows: a pyarrow Table, or (no pyarrow here) a list of dicts, or the text table
         `format="table"` asks for. A name the lake doesn't have is looked for among this

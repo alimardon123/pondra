@@ -2705,7 +2705,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -25929,6 +25929,95 @@ def measures():
     checks["pondra measures (shell) prints the query it writes, then the same rows; Python's db.measures gives them too"] = \
         shell.returncode == 0 and shell.stderr.strip().splitlines()[:1] == [HAND_1] and filled(shell_rows) == filled(by_hand) and len(shell_rows) > 0 \
         and filled(py_rows) == filled(by_hand)
+    # the rows behind a number (L6): each cell of a measure is its rows, which aggregate back to it; MCP and Python ask the same
+    def behind_of(measure, cell, agg="sum(amount) AS s, count(*) AS n, count(_row_id) AS ids, count(_version) AS v, min(_table) AS t"):
+        return answer_or_error(f"SELECT {agg} FROM pondra.rows_behind('sales', '{measure}', cell => {cell})")
+    def cell_of(region):
+        return "{'region': NULL}" if region is None else "{'region': '" + region + "'}"
+    close = lambda got, want: isinstance(got, (int, float)) and isinstance(want, (int, float)) and abs(got - want) <= 1e-9 * max(1.0, abs(want))
+    rb_cells = answer_or_error("SELECT region, MEASURE(revenue) AS r FROM sales GROUP BY region")
+    rb_got = [(c, behind_of("revenue", cell_of(c.get("region")))) for c in rb_cells] if isinstance(rb_cells, list) else []  # (HTTP's rows leave a NULL out)
+    info["rows_behind"] = [rb_cells, [(c, g) for c, g in rb_got]]
+    checks["rows behind: for every region, the rows behind revenue add up to MEASURE(revenue), each row with its table, _row_id and _version"] = \
+        len(rb_got) > 0 and all(isinstance(g, list) and len(g) == 1 and g[0].get("s") is not None and abs(g[0]["s"] - c["r"]) < 1e-6
+                                and g[0]["n"] == g[0]["ids"] == g[0]["v"] > 0 and g[0]["t"] == "orders" for c, g in rb_got)
+    pc_rows = answer_or_error("SELECT _measure, sum(amount) AS s, count(DISTINCT customer_id) AS c FROM pondra.rows_behind('sales', 'per_customer', cell => {'region': 'north'}) GROUP BY _measure")
+    pc_hand = answer_or_error("SELECT MEASURE(revenue) AS r, MEASURE(customers) AS c FROM sales WHERE region = 'north'")
+    info["rows_behind"] += [pc_rows, pc_hand]
+    checks["rows behind a ratio: per_customer's rows give revenue and customers again"] = \
+        isinstance(pc_rows, list) and len(pc_rows) == 1 and pc_rows[0]["_measure"] == "revenue, customers" and isinstance(pc_hand, list) \
+        and abs(pc_rows[0]["s"] - pc_hand[0]["r"]) < 1e-6 and pc_rows[0]["c"] == pc_hand[0]["c"]
+    one = answer_or_error("SELECT _row_id, _version, amount FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'}) ORDER BY _row_id LIMIT 1")
+    again = answer_or_error(f"SELECT amount FROM orders AT (VERSION => {one[0]['_version']}) WHERE _row_id = {one[0]['_row_id']}") if isinstance(one, list) and one else None
+    info["rows_behind"] += [one, again]
+    checks["rows behind: a row's _version reads it again as it was"] = \
+        isinstance(again, list) and len(again) == 1 and again[0]["amount"] == one[0]["amount"]
+    mixed_made = http("CREATE VIEW mixed AS SELECT c.region, sum(o.amount * c.id) AS MEASURE odd FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    behind_refusals = [
+        ("SELECT * FROM pondra.rows_behind('sales', 'nothing')", "has no measure"),
+        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {'nope': 1})", "has no column"),
+        ("SELECT * FROM pondra.rows_behind('orders', 'revenue')", "no view with measures named"),
+        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', where => 'region = ''x'' UNION SELECT 1')", "where => is one condition"),
+        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', limit => 0)", "limit is 1 or more"),
+        ("SELECT * FROM pondra.rows_behind('sales', 'revenue', colour => 1)", "has no argument"),
+        ("SELECT * FROM pondra.rows_behind('mixed', 'odd')", "reads the rows of"),
+    ]
+    behind_refused = [(s, http(s), phrase) for s, phrase in behind_refusals]
+    _try(lambda: q("DROP VIEW mixed"))
+    info["rows_behind"] += [mixed_made, behind_refused]
+    checks["rows behind: refused by name, never a server error"] = \
+        mixed_made[0] == 200 and all((400 <= st_code < 500 or st_code == 501) and phrase in text for _, (st_code, text), phrase in behind_refused)  # (0A000 is 501)
+    north_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})")
+    # (one day's cell, so the agent's answer holds every row: a longer one is cut at 32 KB, the rest a page away)
+    first_day = answer_or_error("SELECT CAST(min(day) AS VARCHAR) AS d FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})")
+    first_day = first_day[0]["d"] if isinstance(first_day, list) and first_day else "2026-01-01"
+    day_sql = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind('sales', 'revenue', cell => {{'region': 'north', 'day': '{first_day}'}})")
+    mcp_rb = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rows_behind", "arguments": {
+        "view": "sales", "measure": "revenue", "cell": {"region": "north", "day": first_day}}}}).encode(), headers={"content-type": "application/json"})["result"]
+    mcp_rb_answer = {} if mcp_rb["isError"] else mcp_dicts(json.loads(mcp_rb["content"][0]["text"]))
+    mcp_rb_rows = mcp_rb_answer.get("rows", [])
+    info["rows_behind"] += [mcp_rb_answer.get("sql"), len(mcp_rb_rows), north_sql, day_sql]
+    checks["MCP's rows_behind tool answers the call it ran and the same rows as SQL"] = \
+        isinstance(day_sql, list) and isinstance(mcp_rb_rows, list) and len(mcp_rb_rows) == day_sql[0]["n"] and len(mcp_rb_rows) > 0 \
+        and abs(sum(r["amount"] for r in mcp_rb_rows) - day_sql[0]["s"]) < 1e-6 \
+        and mcp_rb_answer.get("sql") == f"SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {{'region': 'north', 'day': '{first_day}'}}, limit => 100)"
+    py_rb = _try(lambda: pondra.connect(f"http://127.0.0.1:{A.port}").rows_behind("sales", "revenue", cell={"region": "north"}))
+    info["rows_behind"] += [len(py_rb) if isinstance(py_rb, list) else py_rb]
+    checks["Python's db.rows_behind gives the same rows"] = \
+        isinstance(py_rb, list) and isinstance(north_sql, list) and len(py_rb) == north_sql[0]["n"] \
+        and abs(sum(r["amount"] for r in py_rb) - north_sql[0]["s"]) < 1e-6
+    # a TPC-H Q1-shaped view: every cell of every measure is its rows, which aggregate back to the measure
+    q("CREATE TABLE lineitem (l_returnflag VARCHAR, l_linestatus VARCHAR, l_quantity DOUBLE, l_extendedprice DOUBLE, l_discount DOUBLE, l_tax DOUBLE, l_shipdate DATE)")
+    day0 = datetime.date(1998, 8, 1)
+    flags, stats = "ANR", "OF"
+    li = []
+    for i in range(300):
+        ship = (day0 + datetime.timedelta(days=(i * 37) % 92)).isoformat()
+        price = f"{900 + (i * 17) % 1000}.{(i % 4) * 25:02d}"
+        li.append(f"('{flags[i % 3]}', '{stats[(i // 3) % 2]}', {(i * 13) % 50 + 1}.0, {price}, {(i % 11) / 100}, {(i % 9) / 100}, DATE '{ship}')")
+    insert("lineitem", li)
+    q1_view = ("CREATE VIEW q1 AS SELECT l_returnflag AS returnflag, l_linestatus AS linestatus, sum(l_quantity) AS MEASURE sum_qty, "
+               "sum(l_extendedprice) AS MEASURE sum_base_price, sum(l_extendedprice * (1 - l_discount)) AS MEASURE sum_disc_price, "
+               "sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS MEASURE sum_charge, avg(l_quantity) AS MEASURE avg_qty, "
+               "avg(l_extendedprice) AS MEASURE avg_price, avg(l_discount) AS MEASURE avg_disc, count(*) AS MEASURE count_order "
+               "FROM lineitem WHERE l_shipdate <= DATE '1998-09-02'")
+    q(q1_view)
+    q1_measures = {"sum_qty": "sum(l_quantity)", "sum_base_price": "sum(l_extendedprice)", "sum_disc_price": "sum(l_extendedprice * (1 - l_discount))",
+                   "sum_charge": "sum(l_extendedprice * (1 - l_discount) * (1 + l_tax))", "avg_qty": "avg(l_quantity)", "avg_price": "avg(l_extendedprice)",
+                   "avg_disc": "avg(l_discount)", "count_order": "count(*)"}
+    q1_cells = answer_or_error("SELECT returnflag, linestatus, " + ", ".join(f"MEASURE({m}) AS {m}" for m in q1_measures) + " FROM q1 GROUP BY returnflag, linestatus")
+    q1_pairs = []
+    for cell_row in (q1_cells if isinstance(q1_cells, list) else []):
+        cell = "{'returnflag': '" + cell_row["returnflag"] + "', 'linestatus': '" + cell_row["linestatus"] + "'}"
+        for m, expr in q1_measures.items():
+            got = answer_or_error(f"SELECT {expr} AS v FROM pondra.rows_behind('q1', '{m}', cell => {cell})")
+            q1_pairs.append((m, cell_row[m], got[0]["v"] if isinstance(got, list) and got else got))
+    info["rows_behind_q1"] = [q1_cells, q1_pairs[:8]]
+    checks["rows behind a TPC-H Q1-shaped view: every cell of every measure is its rows, aggregated again"] = \
+        isinstance(q1_cells, list) and len(q1_cells) > 0 and len(q1_pairs) == len(q1_measures) * len(q1_cells) \
+        and all(close(got, want) for _, want, got in q1_pairs)
+    _try(lambda: q("DROP VIEW q1"))
+    _try(lambda: q("DROP TABLE lineitem"))
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]

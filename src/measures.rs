@@ -1005,23 +1005,37 @@ pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> boo
 // `pondra.measures('sales', ['revenue'], by => ['region'])` (S1-7c): the query `measure_query::sql` writes, in the
 // call's place, before the pass above reads its `MEASURE(…)` calls.
 
-/// The look of `calls_pass`: a text that calls `pondra.measures(`.
+/// The look of `calls_pass`: a text that calls `pondra.measures(` or `pondra.rows_behind(`.
 fn asked_look() -> crate::passes::Pass {
-    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"]], run: crate::passes::Run::Wants(asked) }
+    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"]], run: crate::passes::Run::Wants(asked) }
 }
 
-/// Does `sql` call `pondra.measures(…)`?
+/// Does `sql` call `pondra.measures(…)` or `pondra.rows_behind(…)`?
 fn asked(sql: &str) -> bool {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*measures\s*\(").expect("a regex"));
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind)\s*\(").expect("a regex"));
     CALL.is_match(sql)
 }
 
-/// The front's tree pass for `pondra.measures(…)` in a FROM: each call becomes its query, under the call's alias.
+/// The front's tree pass for `pondra.measures(…)` and `pondra.rows_behind(…)` in a FROM: each call becomes its query,
+/// under the call's alias.
 pub(crate) fn calls_pass() -> crate::front::TreePass { crate::front::TreePass { name: "measures.calls", order: 18, looks: &["measures.asked"], run: calls_tree } }
 
-fn calls_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+fn calls_tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
-        let done = calls_in(stmts)?;
+        let me = format!("{}.", facts.name);
+        let view = |n: &str| candidates(&text::object_of(n), &me).iter().find_map(|c| facts.measure_views.get(c).cloned());
+        // (the tables the views asked for rows behind read, with their columns: which is a table, which holds a column)
+        let mut tables = std::collections::BTreeSet::new();
+        for ask in behind_calls(stmts) {
+            if let Some(d) = view(&ask.view) {
+                tables.extend(d.select.from.iter().flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation))).filter_map(|r| match r {
+                    TableFactor::Table { name, args: None, .. } => Some(text::object(name)),
+                    _ => None,
+                }));
+            }
+        }
+        let columns = if tables.is_empty() { HashMap::new() } else { front.columns(tables).await? };
+        let done = calls_in(stmts, &view, &columns)?;
         if done {
             facts.expand();
         }
@@ -1029,15 +1043,43 @@ fn calls_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [St
     })
 }
 
-/// Puts each `pondra.measures(…)` call's query in its place, and says whether there was one. A view, a macro or a
-/// function is stored as written, as the measure rewrite leaves them: its calls are read when it is. `SELECT *` of the
-/// call alone, ordering nothing itself, takes the call's order: a subquery's ORDER BY doesn't order what reads it.
-pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
-    struct Calls {
+/// What each `pondra.rows_behind(…)` call of the statements asks (a call that can't be read is refused when it is put in
+/// its place).
+fn behind_calls(stmts: &[Statement]) -> Vec<crate::measure_query::Behind> {
+    let mut out = vec![];
+    for stmt in stmts {
+        let _ = crate::walk::visit(stmt, &mut BehindCalls(&mut out));
+    }
+    out
+}
+
+struct BehindCalls<'a>(&'a mut Vec<crate::measure_query::Behind>);
+
+impl ast::Visitor for BehindCalls<'_> {
+    type Break = ();
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, args: Some(args), .. } = t {
+            if text::object(name).eq_ignore_ascii_case("pondra.rows_behind") {
+                self.0.extend(crate::measure_query::Behind::of_call(&args.args).ok());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Puts each `pondra.measures(…)` and `pondra.rows_behind(…)` call's query in its place, and says whether there was one.
+/// `view` finds a view with measures by the name a call gives; `columns` holds the tables the views asked for rows behind
+/// read (`behind::sql`). A view, a macro or a function is stored as written, as the measure rewrite leaves them: its calls
+/// are read when it is. `SELECT *` of the call alone, ordering nothing itself, takes the call's order: a subquery's ORDER
+/// BY doesn't order what reads it.
+pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Arc<Definition>>, columns: &HashMap<String, Vec<String>>) -> Result<bool> {
+    struct Calls<'a> {
         changed: bool,
         made: Vec<ast::Query>,
+        view: &'a dyn Fn(&str) -> Option<Arc<Definition>>,
+        columns: &'a HashMap<String, Vec<String>>,
     }
-    impl VisitorMut for Calls {
+    impl VisitorMut for Calls<'_> {
         type Break = anyhow::Error;
         fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
             let SetExpr::Select(s) = &*q.body else { return ControlFlow::Continue(()) };
@@ -1051,15 +1093,20 @@ pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
         }
         fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
             let TableFactor::Table { name, args: Some(args), alias, .. } = t else { return ControlFlow::Continue(()) };
-            if !text::object(name).eq_ignore_ascii_case("pondra.measures") {
-                return ControlFlow::Continue(());
-            }
-            let query = crate::measure_query::Ask::of_call(&args.args).and_then(|a| crate::measure_query::sql(&a)).and_then(|q| {
-                crate::expander::parse_query(&q).map_err(|e| crate::codes::coded("42601", format!("pondra.measures: {e:#} in {q}")))
-            });
+            let called = text::object(name).to_lowercase();
+            let written = match called.as_str() {
+                "pondra.measures" => crate::measure_query::Ask::of_call(&args.args).and_then(|a| crate::measure_query::sql(&a)),
+                "pondra.rows_behind" => crate::measure_query::Behind::of_call(&args.args).and_then(|a| match (self.view)(&a.view) {
+                    Some(d) => crate::behind::sql(&d, &a, self.columns),
+                    None => Err(crate::codes::coded("42P01", format!("pondra.rows_behind: no view with measures named {} that you may see (pondra.find('…') looks for one)", a.view))),
+                }),
+                _ => return ControlFlow::Continue(()),
+            };
+            let query = written.and_then(|q| crate::expander::parse_query(&q).map_err(|e| crate::codes::coded("42601", format!("{called}: {e:#} in {q}"))));
             match query {
                 Ok(q) => {
-                    let alias = alias.take().or_else(|| Some(ast::TableAlias { explicit: true, name: ast::Ident::new("measures"), columns: vec![], at: None }));
+                    let named = called.strip_prefix("pondra.").unwrap_or("measures");
+                    let alias = alias.take().or_else(|| Some(ast::TableAlias { explicit: true, name: ast::Ident::new(named), columns: vec![], at: None }));
                     self.made.push(q.clone());
                     *t = TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None };
                     self.changed = true;
@@ -1069,7 +1116,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
             }
         }
     }
-    let mut calls = Calls { changed: false, made: vec![] };
+    let mut calls = Calls { changed: false, made: vec![], view, columns };
     for stmt in stmts.iter_mut() {
         if matches!(stmt, Statement::CreateMacro { .. } | Statement::CreateFunction(_)) || matches!(stmt, Statement::CreateView(v) if !v.materialized) {
             continue;
@@ -1329,7 +1376,7 @@ mod tests {
     fn a_measures_call_becomes_its_query() {
         let out = |sql: &str| {
             let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).expect("parses");
-            let changed = calls_in(&mut stmts).expect("rewrites");
+            let changed = calls_in(&mut stmts, &|_: &str| None, &HashMap::new()).expect("rewrites");
             (changed, stmts[0].to_string())
         };
         let (changed, sql) = out("SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'], order => ['region'])");

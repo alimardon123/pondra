@@ -319,6 +319,18 @@ export class Pondra {
     return this.sql(`SELECT * FROM pondra.measures(${args.join(", ")})`);
   }
 
+  /** The rows one cell of a measure is made of, each with its table, _row_id and _version, as Python's
+   * `db.rows_behind` gives them: `await db.rowsBehind("sales", "revenue", { cell: { region: "north" }, limit: 100 })`. */
+  async rowsBehind(view, measure, { cell, where, limit } = {}) {
+    const quote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const args = [quote(view), quote(measure)];
+    const keys = Object.entries(cell ?? {});
+    if (keys.length) args.push(`cell => {${keys.map(([k, v]) => `${quote(k)}: ${literal(v)}`).join(", ")}}`);
+    if (where !== undefined) args.push(`where => ${quote(where)}`);
+    if (limit !== undefined) args.push(`limit => ${Math.trunc(Number(limit))}`);
+    return this.sql(`SELECT * FROM pondra.rows_behind(${args.join(", ")})`);
+  }
+
   /** A stored procedure (`CREATE PROCEDURE`), called, as Python's `con.call`: `await db.call("load_day", "2026-09-27")`. */
   async call(name, ...args) {
     return this.sql(`CALL ${name}(${args.map((_, i) => `$p${i}`).join(", ")})`, Object.fromEntries(args.map((a, i) => [`p${i}`, a])));

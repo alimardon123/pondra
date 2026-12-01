@@ -126,6 +126,55 @@ CREATE VIEW top_regions AS SELECT * FROM pondra.measures('sales', ['revenue'], b
 SELECT * FROM top_regions ORDER BY region;
 ```
 
+## The rows behind a number
+
+`pondra.rows_behind` gives the rows that one cell of a measure is made of. Give it the view, the measure and
+the cell: the values of the columns the number is broken down by. A cell with no values is the total.
+
+```sql
+SELECT * FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north', 'day': DATE '2026-01-05'});
+```
+
+Each row carries:
+
+- `_measure`: the measure whose aggregate reads the row, such as `revenue`. When several aggregates read the
+  same rows, it names them all: `revenue, customers`.
+- the view's columns, by name (`region`, `day`, `status`).
+- the columns the measure's aggregates read, named by their last part: `o.amount` comes out as `amount`.
+- `_table`: the table the row is in, as the view writes it (`orders`).
+- `_row_id` and `_version`: the row's id, and the commit that wrote it.
+
+```text
+_measure  region  day         amount  _table  _row_id  _version
+revenue   north   2026-01-05  120.0   orders  17       4
+revenue   north   2026-01-05  35.5    orders  22       6
+```
+
+The values above are only an example. Aggregating the rows with the measure's own aggregate gives the cell:
+`SELECT sum(amount) FROM pondra.rows_behind('sales', 'revenue', cell => {'region': 'north'})` is the number
+`MEASURE(revenue)` gives for north. A `where` condition on the view's columns and a `limit` work as they do
+in `pondra.measures`: `where => 'status = ''paid'''`, `limit => 10`.
+
+A measure with a `FILTER` gives only the rows its `FILTER` keeps. A measure made of other measures, such as
+`per_customer` (`revenue / customers`), gives one set of rows for each distinct `FILTER`. Measures whose
+aggregates share a `FILTER`, or have none, share one set, so the rows of `per_customer` are the rows of
+`revenue` and `customers`, and `_measure` says `revenue, customers`.
+
+A row can be read again as it was when its commit was made:
+
+```sql
+SELECT amount FROM orders AT (VERSION => 4) WHERE _row_id = 17;
+```
+
+Python's `db.rows_behind("sales", "revenue", cell={"region": "north"})`, JavaScript's
+`await db.rowsBehind("sales", "revenue", { cell: { region: "north" } })` and MCP's `rows_behind` tool ask the
+same. The tool answers `sql`, the call it ran, beside its rows.
+
+Some calls are refused by name. These are a measure that reads columns of more than one table, since a row
+then has no one `_version`; a measure whose table is not a table of the lake; a measure or a cell column the
+view doesn't have; a name that is not a view with measures; a `where` with more than its condition in it (a
+`UNION`, say); a `limit` under 1; and an argument Pondra doesn't have.
+
 ## Say what it means
 
 A measure's name says what it adds up. Its label, the other words people use for it, how to show it and
