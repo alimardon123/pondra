@@ -3,7 +3,7 @@
 (roadmap D2, round 31). The data and the queries are DuckDB's: its `tpcds` extension's `dsdgen`
 and `tpcds_queries()`, written out as one Parquet file a table.
 
-  tpcds_check.py prepare --data DIR [--sf 1] [--extension tpcds.duckdb_extension]
+  tpcds_check.py prepare --data DIR [--sf 1] [--extension tpcds.duckdb_extension] [--db FILE]
   tpcds_check.py run --data DIR [--nodes 1|3] [--only 1,2,3] [--hot] [--out logs/round31/tpcds.json]
 
 `prepare` needs DuckDB's extension: DuckDB fetches it itself (`INSTALL tpcds`), or give the file
@@ -29,7 +29,7 @@ TABLES = ["call_center", "catalog_page", "catalog_returns", "catalog_sales", "cu
 def prepare():
     import duckdb
     os.makedirs(os.path.join(A.data, "queries"), exist_ok=True)
-    con = duckdb.connect()
+    con = duckdb.connect(A.db or "")  # (a file: what DuckDB makes may outgrow memory, at SF10 on a small machine)
     con.execute(f"INSTALL '{A.extension}'" if A.extension else "INSTALL tpcds")
     con.execute("LOAD tpcds")
     con.execute(f"CALL dsdgen(sf={A.sf})")
@@ -154,6 +154,7 @@ if __name__ == "__main__":
     ap.add_argument("--data", required=True)
     ap.add_argument("--sf", default="1")
     ap.add_argument("--extension")
+    ap.add_argument("--db", help="prepare: make the tables in this DuckDB file, not in memory")
     ap.add_argument("--nodes", type=int, default=1)
     ap.add_argument("--only", default="")
     ap.add_argument("--port", type=int, default=9300)
