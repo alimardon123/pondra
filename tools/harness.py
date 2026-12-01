@@ -26016,6 +26016,27 @@ def sparksql():
         and ae["names"] == ["aes_encrypt(input, key, GCM, DEFAULT, , )", "try_aes_decrypt(input, key, mode, padding, aad)"] \
         and ae["round trips"] == ["Spark SQL"] * 4 and ae["random iv"] is False and ae["try"] == [None] \
         and "16, 24 or 32" in ae["short key"] and "IV" in ae["ecb iv"] and ae["Pondra's SQL"] == [{"t": "ok"}]
+    # (Spark's raise_error and assert_true: NULL, or the query fails with the message; call_function and call_udf call a
+    # function by its name, PySpark's or one spark.udf.register made)
+    ab = spark.createDataFrame([(0, 1)], ["a", "b"])
+    got["raise and call"] = tried(lambda: {
+        "assert": [list(r) for r in ab.select("*", F.assert_true(ab.a < ab.b, ab.a), F.assert_true(ab.a < ab.b, "error")).collect()],
+        "names": ab.select(F.assert_true(ab.a < ab.b, ab.a), F.assert_true(ab.a < ab.b, "error"), F.raise_error("boom")).columns,
+        "fails": _raises_text(lambda: ab.select(F.assert_true(ab.a > ab.b, "My error msg")).collect()),
+        "default": _raises_text(lambda: ab.select(F.assert_true(ab.a > ab.b)).collect()),
+        "raise": _raises_text(lambda: spark.range(1).select(F.raise_error("My error message")).collect()),
+        "spark.sql": _raises_text(lambda: spark.sql("SELECT assert_true(1 > 2, 'nope') AS t").collect()),
+        "call": [list(r) for f in (lambda: F.call_function("avg", F.col("b")), lambda: F.call_function("abs", "a")) for r in ab.select(f()).collect()],
+        "call names": ab.select(F.call_function("avg", F.col("b"))).columns + ab.select(F.call_function("abs", "a")).columns,
+        "Pondra's SQL": q("SELECT spark_assert_true(1 < 2, 'x') IS NULL AS t"),
+    })
+    rc = got["raise and call"]
+    checks["Spark's assert_true is NULL where its condition holds and fails with its message where it doesn't (Spark's '<condition>' is not true! with none), raise_error fails with its message, call_function calls PySpark's function of that name; Pondra's SQL has spark_assert_true"] = \
+        isinstance(rc, dict) and rc["assert"] == [[0, 1, None, None]] \
+        and rc["names"] == ["assert_true((a < b), a)", "assert_true((a < b), error)", "raise_error(boom)"] \
+        and "My error msg" in rc["fails"] and "'(a > b)' is not true!" in rc["default"] and "My error message" in rc["raise"] \
+        and "nope" in rc["spark.sql"] and rc["call"] == [[1.0], [0]] and rc["call names"] == ["avg(b)", "abs(a)"] \
+        and rc["Pondra's SQL"] == [{"t": True}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],

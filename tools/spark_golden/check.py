@@ -297,6 +297,7 @@ def check_unit(unit, base):
     results = []
     assigned = set().union(*(bound(ex["source"]) for ex in unit["examples"] if not ex.get("skip")))
     failed = {}  # (a name a failed setup step was to bind: its problem)
+    effect = None  # (the first failed setup step run for its effect alone, binding no name but `_`: `spark.udf.register(…)`)
     for ex in unit["examples"]:
         if ex["kind"] == "none":
             if not ex.get("skip"):
@@ -307,6 +308,8 @@ def check_unit(unit, base):
                 except Exception as e:  # noqa: BLE001 (reported with the examples that need it)
                     setup_problem = setup_problem or f"{type(e).__name__}: {e}"[:200]
                     failed.update({name: setup_problem for name in bound(ex["source"])})  # (the unit's first failure: the root)
+                    if not bound(ex["source"]) - {"_"}:
+                        effect = effect or f"{type(e).__name__}: {e}"[:200]
             continue
         if ex.get("skip"):
             results.append((ex, "skipped", ex["skip"]))
@@ -324,9 +327,9 @@ def check_unit(unit, base):
         except Exception as e:  # noqa: BLE001 (reported as wrong, with what was raised)
             if ex["kind"] == "error" and type(e).__name__ == ex.get("expect"):
                 results.append((ex, "equal", None))
-            elif setup_problem and isinstance(e, NameError):
-                refused = setup_problem.startswith("NotImplementedError")
-                results.append((ex, "refused" if refused else "wrong", f"needs a setup step that failed: {setup_problem}"))
+            # (a name a setup step failed to make, or an effect it failed to have: a function `call_udf` then can't find)
+            elif problem := (setup_problem if isinstance(e, NameError) else effect):
+                results.append((ex, "refused" if problem.startswith("NotImplementedError") else "wrong", f"needs a setup step that failed: {problem}"))
             else:
                 results.append((ex, "wrong", f"raised {type(e).__name__}: {str(e)[:200]}"))
             continue
