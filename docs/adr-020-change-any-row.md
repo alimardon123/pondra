@@ -31,17 +31,19 @@ They are in this round too (decision 7).
 
 | Column | What it is | Where it comes from |
 |---|---|---|
-| `_row_id` (BIGINT) | which row it is, from its INSERT on; an UPDATE or MERGE keeps it | stamped as the row enters the log (the node that packs it), or as a bulk INSERT writes its files |
-| `_version` (BIGINT) | the commit that wrote this version of the row | the log segment's number; a bulk INSERT's reserved commit number |
+| `_row_id` (BIGINT) | which row it is, from its INSERT on; an UPDATE or MERGE keeps it | stamped as the row enters the log (the node that packs it); a bulk INSERT's files take theirs from the leader's block as they are recorded (their lineage, ADR-029) |
+| `_version` (BIGINT) | the commit that wrote this version of the row | the log segment's number; for a bulk INSERT's files, the commit that records them |
 | `_created_at` (TIMESTAMP UTC) | when its first version was committed | the segment's commit time; kept through changes |
 | `_updated_at` (TIMESTAMP UTC) | when this version was | the segment's commit time |
 
 - **Row ids never repeat, and nobody coordinates per row.** A node takes a *block* of ids from the
   leader: a commit number it reserves (`Flush::reserve`: the sequencer skips it, so no segment
   ever has it). A block holds 2³² ids, `(block << 32) + n`, and the node counts through it
-  (`sys::Ids`). A bulk INSERT reserves one number for itself; its partitions share it through an
-  atomic counter. That is Iceberg v3's row lineage (a first-row id per file, then positions), made
-  to work with many writers.
+  (`sys::Ids`). That is Iceberg v3's row lineage (a first-row id per file, then positions), made
+  to work with many writers. *(12-01: a bulk INSERT reserved one number for itself, which was a
+  commit of its own, and stamped its files; now they hold no system columns and take a lineage
+  when the leader records them, as other engines' files do: a CREATE TABLE … AS makes one commit
+  fewer. A load that keeps a Parquet file's row groups, `keep_load`, still reserves and stamps.)*
 - **Stored once, derived when cheap.** In the log, a batch's ids that run on from one — fresh
   ones, as a flush stamps them — are that one number in the batch's metadata (`sys::compact`: a
   column of them cost a third of ingest throughput); ids an UPDATE carries stay a column. Versions

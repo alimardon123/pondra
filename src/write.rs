@@ -945,6 +945,7 @@ pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Val
             create_table(&app.lake, name, spec).await?
         }
     };
+    crate::query::mark("a table defined");
     if let Some(n) = out["notice"].as_str() {
         crate::routines::heard(crate::answer::Notice::notice(n)); // (told through the door the statement came in by)
     }
@@ -1400,8 +1401,8 @@ impl Files {
 
 /// Run the query here and write its rows as Parquet into the table's folder (None: this job was
 /// already recorded).
-/// `stamp`: the commit number and time the rows' system columns get (`sys.rs`); None: the leader
-/// stamps them when it records the files (`record`).
+/// `stamp`: the commit number and time the rows' system columns get (`sys.rs`); None, as SQL's INSERT has it: the leader
+/// gives them a lineage when it records the files (`record`).
 pub async fn write_files(lake: &Lake, ctx: &SessionContext, table: &str, query: &str, job: &str, stamp: Option<crate::log::Reserved>) -> Result<Option<Files>> {
     if recorded(lake, job).await? {
         return Ok(None);
@@ -1562,9 +1563,10 @@ fn unplaced(table: &str, given: &[(String, String)], theirs: String, ours: Strin
 /// their table: the INSERT goes again, without them (`on_node_as` does it at once).
 pub const AGAIN: &str = "INSERT again, its files without their system columns";
 
-/// The commit number and time a bulk INSERT's files are stamped with, and its block of row ids
-/// (None: its files are written without them, and take a lineage when recorded). A table views or
-/// tasks follow takes none: what follows it goes by the commit that records the files (`record`).
+/// The commit number and time a kept load's files are stamped with, and its block of row ids (`keep_load`; a reservation is a
+/// commit of its own, so a written INSERT takes none: its files take a lineage when recorded). None: its files are written
+/// without them, and take a lineage too. A table views or tasks follow takes none: what follows it goes by the commit that
+/// records the files (`record`).
 pub async fn stamp(lake: &Lake, table: &str, to: Option<&crate::log::To>) -> Result<Option<crate::log::Reserved>> {
     if follows(lake, table).await? {
         return Ok(None);
@@ -1587,7 +1589,9 @@ pub fn on_node_as<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
     Box::pin(async move {
         app.lake.caught_up().await?; // (a node that just started: not against an older catalog than its leader's)
         let out = crate::ext::listing(on_node_listed(app, stmt, job, files, by)).await?; // (files outside the lake: listed once a statement)
+        crate::query::mark("written");
         seen_here(app).await;
+        crate::query::mark("seen here");
         Ok(out)
     })
 }
@@ -1640,6 +1644,7 @@ where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
     let spec = made_by_job(create_spec(c, lake, files, scope).await?, job)?; // (the table is this statement's: its `made_by`)
+    crate::query::mark("CREATE TABLE … AS: its columns");
     let defined = run(Stmt::Define(name.to_string(), spec)).await;
     if defined.is_err() {
         return raced(c.if_not_exists, name, defined); // (nothing was made here: no table to drop)
@@ -2035,19 +2040,23 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         }
         (_, Stmt::Insert(_, query)) => {
             // A CREATE TABLE … AS FROM a Parquet file keeps its row groups, or the rows are written as always (`keep_load`).
+            // Written, they hold no system columns: they take a lineage when recorded (`adopt::file`), so no commit number
+            // is reserved first, which was a commit of its own (a CREATE TABLE … AS made three: 11-30 dbt bench).
             let to = app.to();
-            let stamped = stamp(lake, &table, Some(&to)).await?;
-            let f = match crate::keep_load::kept(&crate::ext::Asking { lake, scope: &by.scope }, lake, &table, query, &job, stored.as_ref(), stamped).await {
+            let f = match crate::keep_load::kept(&crate::ext::Asking { lake, scope: &by.scope }, lake, &table, query, &job, stored.as_ref(), || stamp(lake, &table, Some(&to))).await {
                 Some(f) => Some(f),
                 None => {
-                    match everywhere(app, &table, query, &job, stamped, &to, files || meta.is_none(), &by.scope).await? {
+                    match everywhere(app, &table, query, &job, files || meta.is_none(), &by.scope).await? {
                         Some(f) => f,
-                        None => write_files(lake, &open(session_for(lake, query, "", None, &by.scope).await?), &table, query, &job, stamped).await?,
+                        None => write_files(lake, &open(session_for(lake, query, "", None, &by.scope).await?), &table, query, &job, None).await?,
                     }
                 }
             };
             let Some(f) = f else { return Ok(j!({"duplicate": true})) };
-            return match app.record_files(f).await {
+            crate::query::mark("INSERT: files written");
+            let recorded = app.record_files(f).await;
+            crate::query::mark("INSERT: files recorded");
+            return match recorded {
                 Err(e) if format!("{e:#}").contains(AGAIN) => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (this node sees the view by then: without them)
                     Box::pin(on_node_as(app, Stmt::Insert(table, query.clone()), Some(format!("{job}-again")), files, by)).await
@@ -2240,7 +2249,7 @@ fn attached_as(stmt: &Stmt) -> String { stmt.table().split('.').next().unwrap_or
 /// over them as they are; None: from here (`here`: a query that reads this machine's files, or a
 /// table not made yet). A spread that fails leaves what it wrote to the orphan sweep (no entry
 /// names those files), and this node writes it all.
-async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, stamp: Option<crate::log::Reserved>, to: &crate::log::To, here: bool, scope: &crate::rights::Scope) -> Result<Option<Option<Files>>> {
+async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, here: bool, scope: &crate::rights::Scope) -> Result<Option<Option<Files>>> {
     let query = crate::sys::planned(query)?;
     if here || app.here_only_for(&query, scope).await {
         return Ok(crate::spmd::refused("it reads what only this node has"));
@@ -2248,7 +2257,7 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
     if recorded(&app.lake, job).await? {
         return Ok(Some(None));
     }
-    match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), scope).await {
+    match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, None, scope).await {
         Ok(Some((columns, files))) => Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }))),
         Ok(None) => Ok(None),
         Err(e) => {
@@ -2659,12 +2668,11 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, stmt: &Stmt, job
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {
-            let stamped = stamp(target, table, None).await?;
-            if let Some(f) = crate::keep_load::kept(&crate::ext::Asking { lake: query, scope }, target, table, sql, job, stored.as_ref(), stamped).await {
+            if let Some(f) = crate::keep_load::kept(&crate::ext::Asking { lake: query, scope }, target, table, sql, job, stored.as_ref(), || stamp(target, table, None)).await {
                 return Ok(Some(Request::Files(f))); // (a Parquet file's row groups kept: `keep_load`)
             }
             let ctx = open(session_for(query, sql, "", None, scope).await?);
-            Ok(write_files(target, &ctx, table, sql, job, stamped).await?.map(Request::Files))
+            Ok(write_files(target, &ctx, table, sql, job, None).await?.map(Request::Files)) // (a lineage when recorded, as a node's own: `run_listed`)
         }
         (None, _) => bail!("no table {table}"),
         _ => bail!("UPDATE and DELETE need a keyed table (append tables only take INSERTs)"),

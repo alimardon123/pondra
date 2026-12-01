@@ -7778,7 +7778,7 @@ def adopted():
 def ids():
     """Row ids and log places that can't wrap (ADR-029 §11). Row ids come in blocks from a counter
     of their own, not from the commit numbers: 300 commits of a node's rows take one block, a
-    restart one more, a bulk INSERT one of its own. A log row's place (`_ord`, a Kafka offset)
+    restart one more, and a bulk INSERT's files take theirs from that one when recorded (a lineage). A log row's place (`_ord`, a Kafka offset)
     is its segment's number, then its row, in 24 bits: a segment with more of a table's rows
     than that takes the numbers after it too, and a consumer that seeks into them reads on from
     there. (Locally: the big segment is 2^24 + 10 rows.)"""
@@ -7797,10 +7797,10 @@ def ids():
     node.kill()
     node.start()
     q("INSERT INTO t VALUES (300)")
-    q("INSERT INTO t SELECT value FROM generate_series(1000, 1999)")  # (a bulk INSERT: files, a block of its own)
+    q("INSERT INTO t SELECT value FROM generate_series(1000, 1999)")  # (a bulk INSERT: files, ids from the leader's block as recorded)
     after = q("SELECT (SELECT _row_id >> 32 FROM t WHERE i = 300) AS restarted, (SELECT min(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_lo, (SELECT max(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_hi")
-    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart the next, a bulk INSERT the one after"] = hwm >= 300 and first == [{"lo": b0, "hi": b0, "n": 300}] \
-        and after == [{"restarted": b0 + 1, "bulk_lo": b0 + 2, "bulk_hi": b0 + 2}]
+    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart the next, a bulk INSERT ids from that one"] = hwm >= 300 and first == [{"lo": b0, "hi": b0, "n": 300}] \
+        and after == [{"restarted": b0 + 1, "bulk_lo": b0 + 1, "bulk_hi": b0 + 1}]
     if not A.s3:
         big = (1 << 24) + 10
         q("CREATE TABLE wide (i BIGINT)")
@@ -33331,9 +33331,10 @@ def kept():
     q(f"CREATE TABLE k AS FROM '{f}'", B)  # (through the follower)
     q(f"CREATE TABLE w AS SELECT * FROM '{f}' WHERE true", B)  # (a WHERE: written as today)
     kept_files = data(lake, "k")
+    # (a written file holds no system columns: it takes a lineage when recorded, so no commit number is reserved for it)
     checks["k's files are the file's own pages recompressed in our LZ4, the system columns as ours, no Arrow schema, a written file's field ids, the source's three row groups"] = bool(kept_files) \
         and all(props(p)["codecs"] <= OURS and props(p)["sys_codecs"] <= OURS and not props(p)["arrow"] and props(p)["ids"] == WITH_SYS for p in kept_files) \
-        and all(props(p)["ids"] == WITH_SYS for p in data(lake, "w")) \
+        and all(props(p)["ids"] == WITH_SYS[:3] for p in data(lake, "w")) \
         and sum(props(p)["groups"] for p in kept_files) == 3 and sum(props(p)["rows"] for p in kept_files) == 3000
     checks["w's files are written as always (LZ4_RAW)"] = bool(data(lake, "w")) and all(props(p)["codecs"] <= OURS for p in data(lake, "w"))
     checks["the answers: every row, from either node, as w's"] = len(rows("k")) == 3000 and rows("k") == rows("w") and rows("k", B) == rows("w")
