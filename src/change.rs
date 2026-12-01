@@ -1232,7 +1232,7 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
     if !shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
         return Ok(j!({"duplicate": true}));
     }
-    let (pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &format!("sql:{job}"), plain, shaped).await?;
+    let (pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &format!("sql:{job}"), plain, shaped, None).await?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
@@ -1258,9 +1258,10 @@ pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<
 /// `plain`: the new rows are a plain INSERT's (their keys must be new: `constraints::check`); a
 /// loader's, a view's or a transaction's own changes are not. `shaped`: the new rows are a plain INSERT's that `run`
 /// shaped for `meta` under this same lock (`How::Insert`): they aren't checked again, and no key is looked for twice
-/// among them again.
+/// among them again. `made_for`: the rules a writer shaped the new rows for (`Writer::shape`, a transaction's statements):
+/// they aren't checked again while `meta`'s rules are those, as the log's queue doesn't (`Writer::queue`).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool) -> Result<(Vec<Append>, (usize, usize, usize))> {
+pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool, made_for: Option<&Arc<crate::rules::Table>>) -> Result<(Vec<Append>, (usize, usize, usize))> {
     let rows = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let (replaced, added) = (rows(&old), rows(&new));
     if replaced + added == 0 {
@@ -1281,7 +1282,10 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let new = match one(new, ids.clone())? {
         Some(n) if !shaped => {
             let rules = meta.rules()?;
-            Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?) // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+            match made_for.is_some_and(|t| crate::rules::Table::same(t, &rules)) {
+                true => Some(n),
+                false => Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?), // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+            }
         }
         n => n,
     };

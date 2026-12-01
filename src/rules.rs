@@ -152,7 +152,10 @@ pub async fn fill<H: Host>(t: &Table, rows: RecordBatch, left_out: impl Fn(&str)
         let Some(mask) = left_out(f.name()).filter(|m| m.true_count() > 0 && m.len() == n) else { continue };
         let ty = t.schema.field_with_name(f.name())?.data_type();
         let values = fit::strict(&host.values(default, n).await?, ty)?;
-        columns[i] = datafusion::arrow::compute::kernels::zip::zip(&mask, &values, &columns[i])?;
+        columns[i] = match mask.true_count() == n {
+            true => values, // (every row left it out: a load without the column)
+            false => datafusion::arrow::compute::kernels::zip::zip(&mask, &values, &columns[i])?,
+        };
     }
     Ok(RecordBatch::try_new(rows.schema(), columns)?)
 }
