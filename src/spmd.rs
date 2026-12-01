@@ -1071,7 +1071,8 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let end = async |last: Last| match &write {
         Some(table) => written(last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
         None => {
-            let parts = last.into_iter().flat_map(|(_, parts)| parts).collect();
+            let copies = if job.one_copy { 1 } else { last.len() };
+            let parts = last.into_iter().take(copies).flat_map(|(_, parts)| parts).collect();
             let (rows, finish) = timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), parts)).await?;
             Ok((Out::Rows(rows), Some(finish)))
         }
@@ -1523,6 +1524,7 @@ struct Job {
     plan: Arc<dyn ExecutionPlan>,
     exchanges: Vec<Exchange>, // the exchanges below the cut, bottom-up
     cut: Option<Arc<dyn ExecutionPlan>>,     // the first gather on the plan's path down (None: nodes run it all)
+    one_copy: bool, // every node's last step answers the same rows: the finish takes one node's (`open`)
     shape: String,
     id: String,
     // What may answer otherwise below an exchange (`random()`, `uuid()`, a sequence's `nextval`, a volatile user function:
@@ -1724,14 +1726,21 @@ impl Job {
     async fn open(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<Option<Arc<Job>>> {
         let (ctx, plan) = plan(lake, s, scope).await?;
         let (plan, hoisted) = hoist(plan)?;
-        let plan = by_key(plan, ctx.state().config().target_partitions())?;
+        let plan = owned(by_key(plan, ctx.state().config().target_partitions())?, ctx.state().config().target_partitions())?;
         // The subqueries first: their exchanges are the job's first steps, and every step after
         // them can use their answers.
         let (mut exchanges, mut subqueries) = (vec![], vec![]);
         for (plan, index, results) in hoisted {
-            if spread(&plan, &mut exchanges) != Some(Spread::Whole) {
-                return Ok(refused("a subquery that can't be answered alike on every node"));
-            }
+            let plan = match spread(&plan, &mut exchanges) {
+                Some(Spread::Whole) => plan,
+                // (its rows each on one node — grouped, shuffled by its key, as TPC-DS q44's `avg … GROUP BY ss_store_sk`:
+                // every node is sent all of them, a row or a few, and answers alike)
+                Some(_) => {
+                    exchanges.push(Exchange { plan: plan.clone(), own: false, whole: true });
+                    Arc::new(datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(plan)) as Arc<dyn ExecutionPlan>
+                }
+                None => return Ok(refused("a subquery that can't be answered alike on every node")),
+            };
             subqueries.push(Subquery { plan, index, results, from: exchanges.len(), answered: Default::default() });
         }
         let mut cut = None;
@@ -1748,10 +1757,15 @@ impl Job {
         }
         let region = cut.as_ref().map_or(plan.clone(), |c| c.children()[0].clone());
         // What reaches the coordinator must be split between the nodes (a whole copy from each
-        // would count everything once per node).
-        if !matches!(spread(&region, &mut exchanges), Some(Spread::Split | Spread::Keyed | Spread::Ranged)) {
-            return Ok(None); // (no exchanges is fine: every node runs its share, the coordinator merges)
-        }
+        // would count everything once per node)…
+        let one_copy = match spread(&region, &mut exchanges) {
+            Some(Spread::Split | Spread::Keyed | Spread::Ranged) => false, // (no exchanges is fine: every node runs its share, the coordinator merges)
+            // …or the same on every node, worked out over all-gathers of what each node made of its share (TPC-DS q28's and
+            // q61's totals over store_sales, met in a cross join): one node's copy is the answer. Not for a write, where
+            // each node writes what it has.
+            Some(Spread::Whole) if !exchanges.is_empty() && s.shuffle.as_ref().is_some_and(|sh| sh.write.is_none()) => true,
+            _ => return Ok(None),
+        };
         let (id, key, in_store) = s.shuffle.as_ref().map(|sh| (sh.id.clone(), sh.key(), sh.in_store)).expect("a shuffle");
         let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
         let joins = crate::skew::joins(&region, &which, exchanges.len());
@@ -1776,7 +1790,7 @@ impl Job {
                 line.charge_first("shuffle", Arc::downgrade(&buckets) as std::sync::Weak<dyn crate::ledger::Charged>); // (it goes with the job)
             }
             let volatile = exchanges.iter().any(|x| crate::reuse::answers_otherwise(&x.plan).unwrap_or(true));
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, one_copy, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })
@@ -1870,6 +1884,34 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
         let hash = |side: &Arc<dyn ExecutionPlan>, keys| RepartitionExec::try_new(side.clone(), Partitioning::Hash(keys, parts)).map(|r| Arc::new(r) as Arc<dyn ExecutionPlan>);
         let sides = vec![hash(left, j.on().iter().map(|k| k.0.clone()).collect())?, hash(j.right(), j.on().iter().map(|k| k.1.clone()).collect())?];
         Ok(Transformed::yes(j.builder().with_partition_mode(PartitionMode::Partitioned).with_new_children(sides)?.recompute_properties().reset_state().build_exec()?))
+    })?.data)
+}
+
+/// A union of rows each node has its own of and a copy every node has: the copy hashed by its columns, so that each
+/// node keeps its own rows of it (`spread`: an `own` exchange, nothing moves) and each row is answered once. TPC-DS q27
+/// and q36 write a rollup out as such a union: two grouped sides, shuffled by their keys, and the total over all rows,
+/// which every node works out alike from the others' partial sums. Else the union, and the whole query, ran on one
+/// node. Hashed by the columns that every node works out to the same bits: not a float, whose sum may round apart
+/// where the partial sums arrive in another order.
+fn owned(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::physical_plan::{expressions::Column, repartition::RepartitionExec, PhysicalExpr};
+    Ok(plan.transform_up(|p| {
+        if p.name() != "UnionExec" {
+            return Ok(Transformed::no(p));
+        }
+        let kids: Option<Vec<Spread>> = p.children().into_iter().map(|c| spread(c, &mut vec![])).collect();
+        let Some(kids) = kids.filter(|k| k.contains(&Spread::Whole) && k.iter().any(|k| *k != Spread::Whole)) else { return Ok(Transformed::no(p)) };
+        let mut sides = vec![];
+        for (c, k) in p.children().into_iter().zip(kids) {
+            let exact = c.schema().fields().iter().enumerate().filter(|(_, f)| !matches!(f.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Null))
+                .map(|(i, f)| Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>).collect::<Vec<_>>();
+            sides.push(match k {
+                Spread::Whole if !hashed(c) && !exact.is_empty() => Arc::new(RepartitionExec::try_new(c.clone(), Partitioning::Hash(exact, parts))?) as Arc<dyn ExecutionPlan>,
+                _ => c.clone(),
+            });
+        }
+        Ok(Transformed::yes(p.with_new_children(sides)?))
     })?.data)
 }
 
@@ -1971,7 +2013,14 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         "CountsExec" => (kids[..] == [Keyed, Keyed] && p.downcast_ref::<crate::set_all::CountsExec>().is_some_and(|c| c.partitioned())).then_some(Keyed),
         "SortMergeJoinExec" | "SortMergeJoin" => join(&line, kids[0], kids[1], true),
         // (every node's own rows of each input: a copy read whole on every node would repeat)
-        "UnionExec" => (!kids.contains(&Whole)).then_some(Split),
+        "UnionExec" => {
+            // (a copy every node has, beside rows each has its own of: hashed by its columns, each node keeps its own rows
+            // of it, `own`, and each row is answered once: `owned`)
+            for (c, _) in p.children().into_iter().zip(&kids).filter(|(_, k)| **k == Whole) {
+                hashed(c).then(|| exchanges.push(Exchange { plan: c.clone(), own: true, whole: false }))?;
+            }
+            Some(Split)
+        }
         "InterleaveExec" => kids.iter().all(|k| *k == Keyed).then_some(Keyed),
         "SortExec" | "SortExec(TopK)" if has("preserve_partitioning=[true]") => one,
         "SortExec" | "SortExec(TopK)" | "GlobalLimitExec" => (one? == Whole).then_some(Whole),
@@ -2771,6 +2820,27 @@ impl ExecutionPlan for ShareExec {
 mod tests {
     use super::*;
     use datafusion::prelude::SessionConfig;
+
+    /// A union of a side each node has its own rows of and a total every node works out alike (TPC-DS q27's rollup written
+    /// out) splits: the total hashed by its exact columns, each node keeping its own rows of it, so each row is answered once.
+    /// Without it the union, and the query, ran on one node.
+    #[test]
+    fn a_union_with_a_total_every_node_works_out_is_kept_once() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::{empty::EmptyExec, expressions::Column, repartition::RepartitionExec, union::UnionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("store", DataType::Int64, true), Field::new("price", DataType::Float64, true)]));
+        let split = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "sales", 1000, 8000, None, None).unwrap()) as Arc<dyn ExecutionPlan>;
+        let keyed = Arc::new(RepartitionExec::try_new(split, Partitioning::Hash(vec![Arc::new(Column::new("store", 0))], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
+        let total = Arc::new(ShareExec::of(Arc::new(EmptyExec::new(schema.clone())), "totals", 1, 16, true)) as Arc<dyn ExecutionPlan>;
+        let union = UnionExec::try_new(vec![keyed, total]).unwrap();
+        assert_eq!(spread(&union, &mut vec![]), None, "as it is, the total would be answered once by each node");
+        let kept = owned(union, 4).unwrap();
+        let mut exchanges = vec![];
+        assert_eq!(spread(&kept, &mut exchanges), Some(Spread::Split));
+        let own: Vec<&Exchange> = exchanges.iter().filter(|x| x.own).collect();
+        assert_eq!(own.len(), 1, "the total, each node its own rows of it");
+        assert!(matches!(own[0].plan.output_partitioning(), Partitioning::Hash(k, 4) if k.len() == 1), "by store alone: a float's sum may round apart from node to node");
+    }
 
     /// A stage hands its rows on ungrouped only past DataFusion's 80% as many groups, a query on one node past 30%, and a
     /// share the user set stays theirs (11-03 audit M4).
