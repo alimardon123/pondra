@@ -169,13 +169,13 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
 /// Whether `meta`, `t`'s entry, is one read as it was: an append table, or a keyed one that keeps its past
 /// (`tier::keeps_past`), and not a history view.
 fn readable(t: &str, meta: &TableMeta) -> Result<()> {
-    if !meta.key.is_empty() && !crate::tier::keeps_past(meta) {
-        return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table keeps only each key's newest version, so only append tables are read as they were")));
-    }
     if !meta.key.is_empty() && meta.ttl.is_some() {
         // (its rows past the ttl leave the past when it is next tiered, not when they expired: as of a time between, a
-        // row would be there that its ttl had taken out)
+        // row would be there that its ttl had taken out. So it keeps no past either, `tier::keeps_past`)
         return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table with a ttl isn't read as it was yet; one without a ttl is")));
+    }
+    if !meta.key.is_empty() && !crate::tier::keeps_past(meta) {
+        return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table keeps only each key's newest version, so only append tables are read as they were")));
     }
     ensure!(meta.history.is_none(), "{t} AT (…): a history view keeps every version already (__start_at, __end_at)");
     Ok(())
