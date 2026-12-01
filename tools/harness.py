@@ -213,6 +213,14 @@ class Node:
             return True
         return False
 
+    def stop(self, secs=120):
+        """SIGTERM, as a scheduler stops a node: drained, its commits in the bucket, its term given back, and a leader's
+        followers no longer listed as holding copies (`replica::let_go`). (Killed instead, a cluster's acknowledged changes
+        live on its followers' disks, and a node back alone waits for them first: `cluster.py failover`'s last check.)"""
+        if self.p and self.p.poll() is None:
+            self.p.send_signal(signal.SIGTERM)
+            self.p.wait(timeout=secs)
+
     def alive(self):
         return self.p.poll() is None
 
@@ -1942,7 +1950,9 @@ def memory():
     minute to the fourth); jemalloc, the program's allocator on Linux (`main.rs`), gives it back and
     levels off at 120–130 MB by the third, and mimalloc fails the memory check. Its own memory is
     RssAnon less what its bounded caches hold (`pondra_hot_bytes`, `pondra_cache_bytes`). And jemalloc
-    keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit."""
+    keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit.
+    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::apart`),
+    so that one is made here too, though no query runs, and each keeps to the cap."""
     SECS_RUN = 240  # how long the producers run; the node's memory is sampled every 10 s meanwhile
     lake = new_lake()
     node = Node(lake, A.port, env={"PONDRA_HOT_GB": "0"}).start()
@@ -1963,13 +1973,22 @@ def memory():
             seq += 1
 
     def own():
-        """A node's own memory in MB and its threads, or None where there is no /proc (Linux only)."""
+        """A node's own memory in MB and its threads, those of the queries' runtime (`pondra-query`) apart, or None where
+        there is no /proc (Linux only)."""
         try:
             with open(f"/proc/{node.p.pid}/status") as f:
                 status = {l.split(":")[0]: l.split()[1] for l in f if ":" in l and len(l.split()) > 1}
             g = metrics_of(A.port)
             caches = sum(v for k, v in g.items() if k.startswith("pondra_cache_bytes"))
-            return (int(status["RssAnon"]) * 1024 - g.get("pondra_hot_bytes", 0) - caches) / 2**20, int(status["Threads"])
+            names = []
+            for t in os.listdir(f"/proc/{node.p.pid}/task"):
+                try:
+                    with open(f"/proc/{node.p.pid}/task/{t}/comm") as f:
+                        names.append(f.read().strip())
+                except OSError:
+                    pass  # (a thread gone meanwhile)
+            queries = sum(n.startswith("pondra-query") for n in names)
+            return (int(status["RssAnon"]) * 1024 - g.get("pondra_hot_bytes", 0) - caches) / 2**20, (int(status["Threads"]) - queries, queries)
         except Exception:
             return None
 
@@ -1990,14 +2009,15 @@ def memory():
     median = lambda xs: sorted(xs)[len(xs) // 2]
     early = median([m for t, (m, _) in samples if 60 <= t <= 120])  # the second minute, after the warm-up
     late = median([m for t, (m, _) in samples if t >= SECS_RUN - 60])
-    most = max(n for _, (_, n) in samples)
+    most, most_queries = max(n for _, (_, (n, _)) in samples), max(q for _, (_, (_, q)) in samples)
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    allowed = max(16, 4 * cores) + cores + 12  # the blocking threads, the workers, and the node's own few
+    pool = max(16, 4 * cores) + cores  # a runtime's blocking threads and its workers
+    allowed = pool + 12  # the node's runtime's, and the node's own few
     commits = sum(acked)
     rate = commits / SECS_RUN
     checks = {
         "the producers' commits went in (at least 100 a second)": rate >= 100,
-        f"a node under small commits keeps at most four blocking threads a core, 16 at least ({allowed} threads in all)": most <= allowed,
+        f"a node under small commits keeps at most four blocking threads a core, 16 at least ({allowed} threads besides the queries' runtime, {pool} in it)": most <= allowed and most_queries <= pool,
         "its own memory levels off: its last minute at most 48 MB over its second": late <= early + 48,
     }
     if os.uname().sysname == "Linux" and os.confstr("CS_GNU_LIBC_VERSION"):  # (jemalloc's, built in: `.cargo/config.toml`)
@@ -2005,7 +2025,7 @@ def memory():
         checks['jemalloc keeps its pages off huge pages (opt.thp "never"), whatever the system does'] = 'opt.thp: "never"' in said.stdout + said.stderr
     for name, good in checks.items():
         print(f"memory: {name}: {'OK' if good else 'FAIL'}")
-    print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")
+    print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed) and {most_queries} of the queries' runtime ({pool} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")
     if not all(checks.values()):
         sys.exit(1)
     return f"own memory under {rate:.0f} small commits a second: {early:.0f} MB early, {late:.0f} MB at {SECS_RUN // 60} minutes"
@@ -2708,7 +2728,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -4508,8 +4528,8 @@ def scale():
             break
         time.sleep(1)
     checks["a published table's partition_by changes: readers read both specs' files"] = all(v == n_rows + 100 for v in respec.values()) and q("SELECT count(*) AS n FROM ev")[0]["n"] == n_rows + 100
-    for n in list(NODES):
-        n.kill()
+    for n in reversed(list(NODES)):  # (the followers first, then the leader)
+        n.stop()
     # A 50 MB memory limit: a 2M-group aggregation and a sort spill, a join of 3M rows switches
     # to sort-merge (hash joins can't spill), and the node stays up. As on a 4-core machine
     # (GitHub's runners), where each partition's sort kept 10 MB aside and the merge above the
@@ -25818,6 +25838,64 @@ def measures():
         and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
         and (told_s or {}).get("tags") == {"certified": None}
 
+    # 15i. verified questions (S1-6): ADD QUESTION on a view and a schema at both doors, IF NOT EXISTS keeping the one there;
+    # pondra.parts lists each (its words as its comment, its query as its definition) and find finds it by its words; SHOW
+    # CREATE writes them back and CREATE OR REPLACE VIEW keeps them; refused by name: a name taken, a query naming no
+    # measure or what isn't there, a table, a materialized view, public, a schema or a question not there; DROP QUESTION
+    by_area = "SELECT area, MEASURE(revenue) AS revenue FROM meant GROUP BY area ORDER BY revenue DESC"
+    q(f"ALTER VIEW meant ADD QUESTION by_area 'Which areas sell most?' AS {by_area}")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ALTER SCHEMA meant_s ADD QUESTION IF NOT EXISTS revenue_total 'What is revenue in all?' AS SELECT MEASURE(revenue) AS revenue FROM meant")
+        c.execute("ALTER SCHEMA meant_s ADD QUESTION IF NOT EXISTS revenue_total 'Again?' AS SELECT MEASURE(revenue) FROM meant")
+    q_parts = q("SELECT object, name, comment, definition FROM pondra.parts WHERE kind = 'question' ORDER BY object, name")
+    found_q = q("SELECT kind, object, name, matched FROM pondra.find('areas sell') WHERE kind = 'question'")
+    q_defs = [show("VIEW", "meant"), show("SCHEMA", "meant_s")]
+    q("CREATE OR REPLACE VIEW meant AS SELECT c.region AS area, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    q_kept = show("VIEW", "meant")
+    question_refusals = [
+        ("ALTER VIEW meant ADD QUESTION by_area 'Again?' AS SELECT MEASURE(revenue) FROM meant", "question by_area is already on meant"),
+        ("ALTER VIEW meant ADD QUESTION q2 'Total?' AS SELECT sum(amount) FROM orders", "names its numbers with MEASURE"),
+        ("ALTER VIEW meant ADD QUESTION q3 'Profit?' AS SELECT MEASURE(profit) FROM meant", "question q3: "),
+        ("ALTER VIEW meant ADD QUESTION q4 'Where?' AS SELECT MEASURE(revenue) FROM nothing_here", "question q4: "),
+        ("ALTER VIEW meant_t ADD QUESTION q5 'What?' AS SELECT MEASURE(revenue) FROM meant", "meant_t is a table"),
+        ("ALTER VIEW meant_mv ADD QUESTION q6 'What?' AS SELECT MEASURE(revenue) FROM meant", "meant_mv is a materialized view"),
+        ("ALTER SCHEMA public ADD QUESTION q7 'What?' AS SELECT MEASURE(revenue) FROM meant", "public is the database's own schema"),
+        ("ALTER SCHEMA nope_s ADD QUESTION q8 'What?' AS SELECT MEASURE(revenue) FROM meant", "nope_s"),
+        ("ALTER VIEW meant DROP QUESTION q9", "no question q9 on meant (its questions: by_area)"),
+        ("ALTER VIEW meant ADD QUESTION q10 AS SELECT MEASURE(revenue) FROM meant", "the question in words comes next"),
+    ]
+    question_refused = [http(s) for s, _ in question_refusals]
+    q_after_refusals = q("SELECT count(*) AS n FROM pondra.parts WHERE kind = 'question'")
+    mcp_questions = lambda arguments: call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "questions", "arguments": arguments}}).encode(),
+                                           headers={"content-type": "application/json"})["result"]
+    one_reply, all_reply = mcp_questions({"object": "meant"}), mcp_questions({})
+    mcp_one = [] if one_reply["isError"] else mcp_dicts(json.loads(one_reply["content"][0]["text"]))["rows"]
+    mcp_all = [] if all_reply["isError"] else mcp_dicts(json.loads(all_reply["content"][0]["text"]))["rows"]
+    info["questions_mcp"] = [mcp_one, mcp_all]
+    # the values tool: the distinct values of customers.region that contain "ORT" in any case: north only
+    values_reply = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "values", "arguments": {"object": "customers", "column": "region", "text": "ORT"}}}).encode(),
+                        headers={"content-type": "application/json"})["result"]
+    values_mcp = [] if values_reply["isError"] else mcp_dicts(json.loads(values_reply["content"][0]["text"]))["rows"]
+    info["values_mcp"] = values_mcp
+    checks["values: MCP's values tool finds a column's values by part of their text, any case"] = values_mcp == [{"value": "north"}]
+    checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
+        [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
+        and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
+    q("ALTER VIEW meant DROP QUESTION by_area")
+    q("ALTER VIEW meant DROP QUESTION IF EXISTS by_area")
+    q_dropped = show("VIEW", "meant")
+    info["questions"] = [q_parts, found_q, q_defs, q_kept, question_refused, q_after_refusals, q_dropped]
+    checks["verified questions: added on a view and a schema at both doors, listed in pondra.parts, found by their words, written back by SHOW CREATE, kept by OR REPLACE, dropped"] = \
+        q_parts == [{"object": "meant", "name": "by_area", "comment": "Which areas sell most?", "definition": by_area},
+                    {"object": "meant_s", "name": "revenue_total", "comment": "What is revenue in all?", "definition": "SELECT MEASURE(revenue) AS revenue FROM meant"}] \
+        and found_q == [{"kind": "question", "object": "meant", "name": "by_area", "matched": "comment"}] \
+        and f"ALTER VIEW meant ADD QUESTION by_area 'Which areas sell most?' AS {by_area}" in q_defs[0] \
+        and "ALTER SCHEMA meant_s ADD QUESTION revenue_total 'What is revenue in all?' AS SELECT MEASURE(revenue) AS revenue FROM meant" in q_defs[1] \
+        and f"ALTER VIEW meant ADD QUESTION by_area 'Which areas sell most?' AS {by_area}" in q_kept and "ADD QUESTION" not in q_dropped
+    checks["verified questions: a name taken, a query naming no measure or what isn't there, a table, a materialized view, public, a schema or question not there refused by name, never a server error, nothing added"] = \
+        all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(question_refused, question_refusals)) \
+        and q_after_refusals == [{"n": 2}]
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
@@ -26500,6 +26578,27 @@ def sparksql():
         and ae["names"] == ["aes_encrypt(input, key, GCM, DEFAULT, , )", "try_aes_decrypt(input, key, mode, padding, aad)"] \
         and ae["round trips"] == ["Spark SQL"] * 4 and ae["random iv"] is False and ae["try"] == [None] \
         and "16, 24 or 32" in ae["short key"] and "IV" in ae["ecb iv"] and ae["Pondra's SQL"] == [{"t": "ok"}]
+    # (Spark's raise_error and assert_true: NULL, or the query fails with the message; call_function and call_udf call a
+    # function by its name, PySpark's or one spark.udf.register made)
+    ab = spark.createDataFrame([(0, 1)], ["a", "b"])
+    got["raise and call"] = tried(lambda: {
+        "assert": [list(r) for r in ab.select("*", F.assert_true(ab.a < ab.b, ab.a), F.assert_true(ab.a < ab.b, "error")).collect()],
+        "names": ab.select(F.assert_true(ab.a < ab.b, ab.a), F.assert_true(ab.a < ab.b, "error"), F.raise_error("boom")).columns,
+        "fails": _raises_text(lambda: ab.select(F.assert_true(ab.a > ab.b, "My error msg")).collect()),
+        "default": _raises_text(lambda: ab.select(F.assert_true(ab.a > ab.b)).collect()),
+        "raise": _raises_text(lambda: spark.range(1).select(F.raise_error("My error message")).collect()),
+        "spark.sql": _raises_text(lambda: spark.sql("SELECT assert_true(1 > 2, 'nope') AS t").collect()),
+        "call": [list(r) for f in (lambda: F.call_function("avg", F.col("b")), lambda: F.call_function("abs", "a")) for r in ab.select(f()).collect()],
+        "call names": ab.select(F.call_function("avg", F.col("b"))).columns + ab.select(F.call_function("abs", "a")).columns,
+        "Pondra's SQL": q("SELECT spark_assert_true(1 < 2, 'x') IS NULL AS t"),
+    })
+    rc = got["raise and call"]
+    checks["Spark's assert_true is NULL where its condition holds and fails with its message where it doesn't (Spark's '<condition>' is not true! with none), raise_error fails with its message, call_function calls PySpark's function of that name; Pondra's SQL has spark_assert_true"] = \
+        isinstance(rc, dict) and rc["assert"] == [[0, 1, None, None]] \
+        and rc["names"] == ["assert_true((a < b), a)", "assert_true((a < b), error)", "raise_error(boom)"] \
+        and "My error msg" in rc["fails"] and "'(a > b)' is not true!" in rc["default"] and "My error message" in rc["raise"] \
+        and "nope" in rc["spark.sql"] and rc["call"] == [[1.0], [0]] and rc["call names"] == ["avg(b)", "abs(a)"] \
+        and rc["Pondra's SQL"] == [{"t": True}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
@@ -33360,8 +33459,8 @@ def pkey():
         up5 == (2, [(1, None), (2, None)])
 
     # pondra sql with no leader: it leads for a moment, and refuses the same way
-    for n in nodes:
-        n.kill()
+    for n in reversed(nodes):  # (stopped, the followers first: `Node.stop`)
+        n.stop()
     led_dup = subprocess.run([BIN, "sql", "--dir", lake, "INSERT INTO people VALUES (1, 'nobody leads')"], capture_output=True, text=True, timeout=120)
     led_new = subprocess.run([BIN, "sql", "--dir", lake, "INSERT INTO people VALUES (900, 'nobody leads')"], capture_output=True, text=True, timeout=120)
     read = subprocess.run([BIN, "sql", "--dir", lake, "SELECT name FROM people WHERE id = 900"], capture_output=True, text=True, timeout=120)

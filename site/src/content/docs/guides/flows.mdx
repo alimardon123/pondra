@@ -219,6 +219,78 @@ Say what such a table is in its comment (`COMMENT ON TABLE lb_accounts_history I
 change …'`). An agent reads it in the MCP door's `list_tables`, and counts accounts rather than
 changes.
 
+### One entity from several sources
+
+A customer's name may come from a CRM, their city from nightly loads of an address file, and their
+loyalty tier from a third system. You want one history of the customer: a new version each time any
+source changes a value. A history view reads one source, so make one for each:
+
+```sql
+CREATE TABLE crm (customer_id BIGINT, name VARCHAR, updated_at BIGINT);
+CREATE TABLE address_loads (customer_id BIGINT, city VARCHAR, loaded_at BIGINT);
+CREATE TABLE loyalty (customer_id BIGINT, tier VARCHAR, joined_at BIGINT);
+INSERT INTO crm VALUES (1, 'ann', 1), (2, 'bob', 1), (1, 'ann lee', 4);
+INSERT INTO address_loads VALUES (1, 'paris', 1), (2, 'nyc', 1), (1, 'paris', 2), (2, 'nyc', 2), (1, 'rome', 3), (2, 'nyc', 3);
+INSERT INTO loyalty VALUES (2, 'gold', 2);
+CREATE MATERIALIZED VIEW crm_history WITH (history = 'customer_id', sequence_by = 'updated_at')
+  AS SELECT customer_id, name, updated_at FROM crm;
+CREATE MATERIALIZED VIEW address_history WITH (history = 'customer_id', sequence_by = 'loaded_at')
+  AS SELECT customer_id, city, loaded_at FROM address_loads;
+CREATE MATERIALIZED VIEW loyalty_history WITH (history = 'customer_id', sequence_by = 'joined_at')
+  AS SELECT customer_id, tier, joined_at FROM loyalty;
+```
+
+Then one view puts their versions together:
+
+1. `UNION ALL` the versions, each source with its own columns and NULL for the others.
+2. Carry each value forward with `last_value(…) IGNORE NULLS`. `DISTINCT` keeps one row where
+   two sources change at the same instant.
+3. Keep an instant only when something changed. The nightly loads that said `paris` again are left
+   out here.
+4. End each version where the next one starts.
+
+```sql
+CREATE VIEW customer_history AS
+WITH versions AS (
+  SELECT customer_id, __start_at, name, NULL AS city, NULL AS tier FROM crm_history
+  UNION ALL SELECT customer_id, __start_at, NULL, city, NULL FROM address_history
+  UNION ALL SELECT customer_id, __start_at, NULL, NULL, tier FROM loyalty_history),
+carried AS (
+  SELECT DISTINCT customer_id, __start_at,
+    last_value(name) IGNORE NULLS OVER w AS name,
+    last_value(city) IGNORE NULLS OVER w AS city,
+    last_value(tier) IGNORE NULLS OVER w AS tier
+  FROM versions WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at)),
+marked AS (
+  SELECT *, (name, city, tier) IS DISTINCT FROM lag((name, city, tier)) OVER w AS changed
+  FROM carried WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at))
+SELECT customer_id, __start_at, lead(__start_at) OVER w AS __end_at, name, city, tier
+FROM marked WHERE changed
+WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at);
+```
+
+<Ways sql={`SELECT * FROM customer_history ORDER BY customer_id, __start_at`} />
+
+```text
+customer_id  __start_at  __end_at  name     city   tier
+1            1           3         ann      paris
+1            3           4         ann      rome
+1            4                     ann lee  rome
+2            1           2         bob      nyc
+2            2                     bob      nyc    gold
+```
+
+Ten source rows give five versions. The customer as they were on a given day is the version that
+was open then:
+
+<Ways sql={`SELECT customer_id, name, city, tier FROM customer_history WHERE 2 >= __start_at AND (2 < __end_at OR __end_at IS NULL) ORDER BY customer_id`} />
+
+```text
+customer_id  name  city   tier
+1            ann   paris
+2            bob   nyc    gold
+```
+
 ## The flow
 
 `pondra.flows` lists every materialized view: what it follows, its kind, what else it reads
@@ -228,13 +300,16 @@ its tables to what follows it.
 <Ways sql={`SELECT name, follows, kind, expectations FROM pondra.flows ORDER BY name`} />
 
 ```text
-name       follows              kind       expectations
-accounts   lb_accounts_history  history    0
-by_region  gold                 aggregate  0
-customers  customer_changes     history    0
-gold       silver               aggregate  0
-silver     orders               rows       2
-strict     orders               rows       1
+name             follows              kind       expectations
+accounts         lb_accounts_history  history    0
+address_history  address_loads        history    0
+by_region        gold                 aggregate  0
+crm_history      crm                  history    0
+customers        customer_changes     history    0
+gold             silver               aggregate  0
+loyalty_history  loyalty              history    0
+silver           orders               rows       2
+strict           orders               rows       1
 ```
 
 <Aside>
