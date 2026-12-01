@@ -210,7 +210,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER TABLE … ALTER COLUMN … FIRST`, `ALTER TABLE … ALTER … FIRST` | puts a column first in SQL's order |
 | `ALTER TABLE … ALTER COLUMN … RESET (`, `ALTER TABLE … ALTER … RESET (` | takes keys of what a table's column means off |
 | `ALTER TABLE … ALTER COLUMN … SET (`, `ALTER TABLE … ALTER … SET (` | what a table's column means: its label, synonyms, format, unit and instructions (semantic layer) |
-| `ALTER TABLE … RESET (` | takes keys of what a table means off (its SET (label = …) is read with its options) |
+| `ALTER TABLE … RESET (` | takes keys of what a table means, or its options, off (its SET (label = …) is read with its options) |
 | `ALTER TASK` | suspends or resumes a task |
 | `ALTER TYPE` | an enum's new label (ADD VALUE) or its name |
 | `ALTER USER` | a user's password, superuser, sign-in and limits |
