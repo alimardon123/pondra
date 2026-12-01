@@ -29,7 +29,7 @@ orders.write.mode("overwrite").saveAsTable("orders")
 |---|---|
 | `SparkSession.builder` | `.remote(url)` for a node, `.master("local[*]")` for a lake here (`.config("spark.pondra.lake", folder)`), `.config(key, value)`, `.appName(name)` (accepted, not used), `.getOrCreate()` |
 | `SparkSession.getActiveSession()` | the session in use, or `None` |
-| `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers |
+| `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range` |
 | `spark.table(name)` | a table or view as a DataFrame |
 | `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone must be UTC for the epoch conversions (see the caution). ANSI mode set to `true`, or a map key policy other than `EXCEPTION`, raises `NotImplementedError` |
 | `spark.range(n)`, `spark.range(start, end)` | a column `id` from `start` up to `end` minus 1 |
@@ -447,6 +447,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.mask(col, upper, lower, digit, other)` | each capital letter as `upper` (`X` without one), each small one as `lower` (`x`), each digit as `digit` (`n`) and each other character as `other` (kept without one, or where it is NULL) |
 | `F.to_binary(col, fmt)`, `F.try_to_binary(col, fmt)` | the bytes of the text read as `fmt`: `hex` (without one), `utf-8` or `base64`; text that isn't that raises, or is NULL from `try_to_binary` |
 | `F.aes_encrypt(input, key, mode, padding, iv, aad)`, `F.aes_decrypt(input, key, mode, padding, aad)`, `F.try_aes_decrypt(…)` | Spark's AES under a 16, 24 or 32-byte key, the bytes Spark writes: GCM by default (no padding; a 12-byte IV, the cipher text and a 16-byte tag), or CBC (a 16-byte IV first) or ECB, both with PKCS padding. An empty IV is a random one, and the AAD is GCM's alone. `try_aes_decrypt` is NULL where the text doesn't decrypt (a wrong key, another AAD). A node's: a page has no AES |
+| `F.sentences(string, language, country)` | Spark's: an array of the text's sentences, each an array of its words, as Java's sentence and word breaks find them |
 | `F.raise_error(errMsg)`, `F.assert_true(col, errMsg)` | Spark's: NULL, or the query fails with the message. `assert_true` fails where its condition is false or NULL, with `'<condition>' is not true!` when no message is given |
 | `F.call_function(funcName, *cols)`, `F.call_udf(udfName, *cols)` | The function of that name, one of PySpark's (`call_function("avg", col("id"))` is `avg(id)`) or one `spark.udf.register` made |
 | `F.element_at(col, at)`, `F.try_element_at(col, at)` | an array's element at a place counted from 1 (from the end below 0), or a map's value at a key; NULL where there is none. `element_at` takes a string as the key, `try_element_at` as a column's name, as PySpark does |
