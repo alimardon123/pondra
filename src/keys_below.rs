@@ -28,11 +28,16 @@
 //! 7.3 million of the 9.1 million lineitems it cuts to about 98,000, so the aggregate above grouped 4 to 4.8 million
 //! keys, 650 to 790 ms of CPU. Reading that side only once the build is in loses the time the two overlap (TPC-DS q31,
 //! q38, q58 and q75 1.34 to 1.38x slower at SF1). So a `KeysExec` holds the rows that come before the keys of the joins
-//! it filters by are in (`KeysUnused` names those joins: a TopK's filter is done only once its input is), up to `HOLD`
-//! bytes a partition counted against the query's memory, and checks them then; past that, or once its input ends, they
-//! go on as they come. A filter that keeps most rows costs its checks and saves nothing, the more so where an aggregate
-//! groups few keys or a join below already dropped the rows. So each filter, once it has checked `TRIAL` rows, stops
-//! checking if it kept more than `KEPT` of them; the others go on.
+//! it filters by that build in parts, up to `HOLD` bytes a partition counted against the query's memory, and checks
+//! them once the keys are in (its input all in, it waits); past that, they go on as they come. A join builds in parts
+//! from a million rows on (`optimize::SharedBuilds`), long enough that most of its other side comes before its keys. A
+//! collected build is in sooner, and holding the rows before it only put their work after it: TPC-DS q01, q02 and q38
+//! ran 6 to 12% slower at SF1, where every such join collects. (`KeysUnused` names the joins; a TopK's filter, done
+//! only once its input is, is never waited for.) In a node at SF10, TPC-H q20 took 0.71x and TPC-DS q39 0.71x, the only
+//! TPC-H plan that holds and one of the three TPC-DS ones (q38 and q75 as before); at SF1 none holds
+//! (`logs/round36/keys-held-2026-12-01.txt`). A filter that keeps most rows costs its checks and saves nothing, the
+//! more so where an aggregate groups few keys or a join below already dropped the rows. So each filter, once it has
+//! checked `TRIAL` rows, stops checking if it kept more than `KEPT` of them; the others go on.
 //!
 //! `KeysBelow` puts one under each grouping aggregate reached from a hash join's probe side through operators that pass
 //! rows as they are (projections, exchanges, filters), or where there is none, under the first such filter of `COSTLY`
@@ -71,7 +76,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, CardinalityEffect};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, ChildFilterPushdownResult, ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation, PushedDown};
-use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -238,6 +243,9 @@ struct Keyed {
     seen: Arc<[Tally]>,
     built: Option<Pin<Box<dyn Future<Output = ()> + Send>>>, // (while some join builds and rows are held: done when all are)
     held: VecDeque<(RecordBatch, usize)>, // (and the bytes of it counted in `memory`)
+    /// Subscribed from the first: a filter marked done while no one is subscribed is missed by whoever subscribes after,
+    /// and `wait_complete` subscribes once it has looked (DataFusion's).
+    _watch: Vec<DynamicFilterTracking>,
     memory: MemoryReservation,
     most: usize,
     ended: bool,
@@ -249,6 +257,7 @@ impl Keyed {
     #[allow(clippy::too_many_arguments)]
     fn new(input: SendableRecordBatchStream, filters: Vec<Arc<dyn PhysicalExpr>>, joins: Vec<Arc<dyn PhysicalExpr>>, seen: Arc<[Tally]>,
            memory: MemoryReservation, most: usize, metrics: BaselineMetrics, held_rows: Count) -> Keyed {
+        let _watch = joins.iter().map(DynamicFilterTracking::classify).collect();
         let waits = joins.clone();
         let built: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = match joins.is_empty() {
             true => None,
@@ -260,11 +269,10 @@ impl Keyed {
                 }
             })),
         };
-        Keyed { input, filters, joins, seen, built, held: VecDeque::new(), memory, most, ended: false, metrics, held_rows }
+        Keyed { input, filters, joins, seen, built, held: VecDeque::new(), _watch, memory, most, ended: false, metrics, held_rows }
     }
 
-    /// Whether every join it waits for is built. (Asked again with each batch held: a filter marked done between
-    /// `wait_complete`'s look and its subscription wakes no one, DataFusion's.)
+    /// Whether every join it waits for is built.
     fn all_built(&self) -> bool {
         self.joins.iter().all(|w| w.downcast_ref::<DynamicFilterPhysicalExpr>().is_none_or(|d| d.wait_complete().now_or_never().is_some()))
     }
@@ -280,6 +288,9 @@ impl Stream for Keyed {
             if built.as_mut().poll(cx).is_ready() || this.all_built() {
                 this.built = None;
                 break;
+            }
+            if this.ended {
+                return Poll::Pending; // (its input all in, it waits for the keys: `built` wakes it)
             }
             if took == TURN {
                 cx.waker().wake_by_ref();
@@ -297,10 +308,7 @@ impl Stream for Keyed {
                     }
                 }
                 Some(Err(e)) => return Poll::Ready(Some(Err(e))),
-                None => {
-                    this.ended = true;
-                    this.built = None;
-                }
+                None => this.ended = true,
             }
         }
         loop {
@@ -478,9 +486,10 @@ pub struct KeysUnused;
 
 impl PhysicalOptimizerRule for KeysUnused {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut joins = HashSet::new(); // (the filters hash joins make, which are done once a build is: a TopK's isn't)
+        // (the filters of the joins that build in parts, which are done once their builds are: a TopK's isn't; the module's doc)
+        let mut joins = HashSet::new();
         plan.apply(|p| {
-            if p.is::<HashJoinExec>() {
+            if p.downcast_ref::<HashJoinExec>().is_some_and(|j| *j.partition_mode() == PartitionMode::Partitioned) {
                 joins.extend(p.dynamic_expressions_produced().iter().filter_map(|e| e.expression_id()));
             }
             Ok(TreeNodeRecursion::Continue)
@@ -554,8 +563,20 @@ mod tests {
 
     /// A session with Pondra's rules, as the engine has them, without the physical ones named.
     fn session(without: &[&str]) -> SessionContext {
+        with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(4)), without)
+    }
+
+    /// As `session`, with every join building in parts, as a join of a million rows or more does (`SharedBuilds`).
+    fn split(without: &[&str]) -> SessionContext {
+        let mut config = crate::optimize::config(SessionConfig::new().with_target_partitions(4));
+        config.options_mut().optimizer.hash_join_single_partition_threshold = 0;
+        config.options_mut().optimizer.hash_join_single_partition_threshold_rows = 0;
+        with_config(config, without)
+    }
+
+    fn with_config(config: SessionConfig, without: &[&str]) -> SessionContext {
         let state = SessionStateBuilder::new()
-            .with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(4)))
+            .with_config(config)
             .with_default_features()
             .with_analyzer_rules(crate::optimize::analyzer_rules())
             .with_optimizer_rules(crate::optimize::rules())
@@ -592,7 +613,7 @@ mod tests {
         let (text, rows) = plan_and_rows(&ctx, on_keys).await;
         let (plain_text, plain_rows) = plan_and_rows(&plain, on_keys).await;
         assert!(text.contains("KeysExec: DynamicFilter"), "{text}");
-        assert!(text.contains("rows held till 1 join(s) built"), "{text}");
+        assert!(!text.contains("rows held"), "a collected build's keys aren't waited for: {text}");
         assert!(!plain_text.contains("KeysExec"), "{plain_text}");
         assert_eq!(rows, plain_rows);
         assert_eq!(rows.lines().count(), 3 + 4, "three keys and the table's frame: {rows}");
@@ -604,8 +625,9 @@ mod tests {
         assert_eq!(rows, plain_rows);
     }
 
-    /// Rows that come before the keys of a join it waits for are held, and checked once the keys are in; past what it may
-    /// hold, they go on as they come. A TopK's filter, done only once its input is, is not waited for.
+    /// Rows that come before the keys of a join it waits for are held, and checked once the keys are in, its input all in
+    /// or not; past what it may hold, they go on as they come. A join that builds in parts is waited for; a TopK's
+    /// filter, done only once its input is, is not.
     #[tokio::test]
     async fn rows_wait_for_the_keys() -> Result<()> {
         use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
@@ -642,7 +664,19 @@ mod tests {
             assert_eq!(keyed.next().await.unwrap()?.num_rows(), 10);
             assert!(keyed.next().await.is_none());
         }
-        let (ctx, plain) = (session(&[]), session(&["keys_below", "keys_unused"]));
+        let join = Arc::new(DynamicFilterPhysicalExpr::new(vec![k.clone()], lit(true)));
+        let filters: Vec<Arc<dyn PhysicalExpr>> = vec![join.clone()];
+        let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter([Ok(batch.clone())])));
+        let set = ExecutionPlanMetricsSet::new();
+        let tally: Arc<[Tally]> = Arc::new([Tally::default()]);
+        let memory = MemoryConsumer::new("test").register(&pool);
+        let mut keyed = Keyed::new(input, filters.clone(), filters, tally, memory, usize::MAX, BaselineMetrics::new(&set, 0), MetricBuilder::new(&set).counter("held_rows", 0));
+        assert!(keyed.next().now_or_never().is_none(), "its input all in before the keys: it waits for them");
+        join.update(Arc::new(BinaryExpr::new(k.clone(), Operator::Lt, lit(10i64))))?;
+        join.mark_complete();
+        assert_eq!(keyed.next().await.unwrap()?.num_rows(), 10);
+        assert!(keyed.next().await.is_none());
+        let (ctx, plain) = (split(&[]), session(&["keys_below", "keys_unused"]));
         tables(&ctx);
         tables(&plain);
         let top = "SELECT s.k, s.total FROM few JOIN (SELECT k, sum(v) AS total FROM many GROUP BY k) s ON few.k = s.k ORDER BY s.k LIMIT 2";
