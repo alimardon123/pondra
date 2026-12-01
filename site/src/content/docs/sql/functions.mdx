@@ -70,6 +70,9 @@ aren't the charset's), `validate_utf8` and `try_validate_utf8` are `spark_valida
 Spark's `xpath(xml, path)`, `xpath_string`, `xpath_boolean`, `xpath_double`, `xpath_number`, `xpath_float`,
 `xpath_int`, `xpath_long` and `xpath_short` are `spark_xpath`, …: an XPath 1.0 path evaluated on XML text, its nodes'
 values as an array, or its answer as text, a boolean or a number.
+Its `from_xml(xml, schema)`, `schema_of_xml(xml)` and `to_xml(struct)` are `spark_from_xml`, `spark_schema_of_xml` and
+`spark_to_xml`; a `spark_schema_of_xml` of a literal is written as its schema before the query is planned, so `from_xml`
+takes it, as Spark's does.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 

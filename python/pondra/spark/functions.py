@@ -785,6 +785,43 @@ xpath, xpath_boolean, xpath_double, xpath_number, xpath_float, xpath_int, xpath_
                         "xpath_short", "xpath_string"))
 
 
+def _xml_options(options):
+    """An XML function's options as the node's literal map, `map(make_array(k, …), make_array(v, …))`: Spark's text (a bool
+    as `true` or `false`). The node reads the options Spark's XML functions have, and refuses the others by name."""
+    if not options:
+        return ""
+    keys = ", ".join(_lit(str(k)).sql for k in options)
+    values = ", ".join(_lit(str(v).lower() if isinstance(v, bool) else str(v)).sql for v in options.values())
+    return f", map(make_array({keys}), make_array({values}))"
+
+
+def schema_of_xml(xml, options=None):
+    """PySpark's schema_of_xml: the DDL Spark infers from a literal XML text (`STRUCT<a: BIGINT>`), the node's
+    `spark_schema_of_xml`. from_xml reads it as its schema."""
+    x = _lit(xml) if isinstance(xml, str) else xml
+    return Column(f"spark_schema_of_xml({x.sql}{_xml_options(options)})", f"schema_of_xml({x._name})")
+
+
+def from_xml(col, schema, options=None):
+    """PySpark's from_xml: each row's XML text read as the schema, the node's `spark_from_xml`. The schema is a DDL string
+    (`STRUCT<a: BIGINT>`, `a BIGINT`), a StructType, or schema_of_xml of a literal: a literal, as Spark's."""
+    if isinstance(schema, Column):
+        s = schema
+    elif isinstance(schema, str) or hasattr(schema, "fields"):
+        s = _lit(_json_ddl(schema))
+    else:
+        raise TypeError(f"from_xml(col, schema): the schema is a DDL string, a StructType or schema_of_xml(…), not {type(schema).__name__}")
+    x = _col(col)
+    return Column(f"spark_from_xml({x.sql}, {s.sql}{_xml_options(options)})", f"from_xml({x._name})")
+
+
+def to_xml(col, options=None):
+    """PySpark's to_xml: a struct as XML text, its fields a line each (`rowTag` names its element), the node's
+    `spark_to_xml`."""
+    x = _col(col)
+    return Column(f"spark_to_xml({x.sql}{_xml_options(options)})", f"to_xml({x._name})")
+
+
 # A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
 _ZONE = re.compile(r"(?:[A-Za-z][A-Za-z_]*(?:/[A-Za-z0-9_+-]+)+|UTC|GMT|[+-]\d\d:?\d\d)$")
 # The short names Spark reads as Java does (`ZoneId.SHORT_IDS`): each one's zone id.
