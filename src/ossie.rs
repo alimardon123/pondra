@@ -632,7 +632,8 @@ fn dataset_rows(d: &Y, schema: &str, ours: bool, moved: &[(String, &Y, String)],
             later.push(row("field", &fitem, "dropped", why, None));
             continue;
         }
-        select.push(format!("{x} AS {}", crate::measure_query::ident(fname)));
+        let named = crate::measure_query::ident(fname);
+        select.push(if x.trim() == named { named } else { format!("{x} AS {named}") }); // (a column read as it is named: `id`, not `id AS id`)
         fields.push((fname.to_string(), x));
         later.push(row("field", &fitem, if note.is_some() { "changed" } else { "kept" }, note.unwrap_or_else(|| "a column of the view".into()), None));
         let is_time = f.get("dimension").and_then(|x| x.get("is_time")).and_then(Y::as_bool);
@@ -868,7 +869,7 @@ mod tests {
             "CREATE SCHEMA IF NOT EXISTS shop2",
             "COMMENT ON SCHEMA shop2 IS 'The web shop'",
             "ALTER SCHEMA shop2 SET (instructions = 'Only paid orders count')",
-            "CREATE VIEW shop2.customers (PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED) AS SELECT id AS id, email AS email, seen AS seen FROM lake.shop.customers AS source",
+            "CREATE VIEW shop2.customers (PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED) AS SELECT id, email, seen FROM lake.shop.customers AS source",
             "ALTER VIEW shop2.customers SET (synonyms = ['clients', 'buyers'])",
             "ALTER VIEW shop2.orders ADD CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES shop2.customers (id) NOT ENFORCED",
             "COMMENT ON VIEW shop2.sales IS 'Paid sales'",
@@ -928,7 +929,7 @@ semantic_model:
         let rows = read(doc, None).unwrap();
         let all = statements(&rows);
         assert!(all.contains(&"ALTER SCHEMA sales_analytics SET (instructions = 'Use it for sales')"), "{all:#?}");
-        assert!(all.contains(&"CREATE VIEW sales_analytics.orders (PRIMARY KEY (order_id) NOT ENFORCED) AS SELECT order_id AS order_id, customer_id::VARCHAR AS customer_id, SUM(amount) AS MEASURE total_revenue FROM sales.public.orders AS source"), "{all:#?}");
+        assert!(all.contains(&"CREATE VIEW sales_analytics.orders (PRIMARY KEY (order_id) NOT ENFORCED) AS SELECT order_id, customer_id::VARCHAR AS customer_id, SUM(amount) AS MEASURE total_revenue FROM sales.public.orders AS source"), "{all:#?}");
         assert!(all.contains(&"ALTER VIEW sales_analytics.orders ALTER COLUMN customer_id SET (label = 'Customer')"), "{all:#?}");
         assert!(all.contains(&"ALTER VIEW sales_analytics.customers ADD CONSTRAINT orders_to_customers FOREIGN KEY (id) REFERENCES sales_analytics.orders (customer_id) NOT ENFORCED"), "{all:#?}");
         assert_eq!(outcome(&rows, "schema", "sales_analytics")[1].0, "changed");
