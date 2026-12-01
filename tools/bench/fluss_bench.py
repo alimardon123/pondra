@@ -32,8 +32,22 @@ Both are measured on what both do:
 
   fluss_bench.py --fluss <fluss-1.0.0 folder> [--rows 10000000] [--people 1000000] [--engines pondra,fluss]
   (pip install pyfluss==1.0.0 duckdb pyarrow; Fluss needs Java 11 or newer)
+
+On a cluster, the same measures against machines that already run both (tools/cloud/fluss.sh up, and
+tools/cloud/cluster.sh start with PONDRA_ADMIN_TOKEN in env.sh, sourced first):
+
+  fluss_bench.py --fluss-bootstrap 10.0.0.1:7161 --pondra-nodes 10.0.0.1:8080,10.0.0.2:8080,10.0.0.3:8080
+
+--pondra-nodes: appends and upserts are dealt round-robin over the nodes (each node its own producers);
+DDL, the ticks, the freshness reader, scan and group go to the leader (the whole table, as the leader
+has every commit); lookups are spread over all the nodes. A follower takes /append and forwards its
+flush to the leader (src/server.rs `append`, `commit`), so a node taking a share is no different to
+the cluster. The tables get a name of this run's (a lake is shared) and are dropped at the end.
+--fluss-bootstrap: the Fluss cluster is not started or stopped here; its buckets are 4 a tablet server.
+On a cluster start_s, processes, idle_mb and memory_mb, memory_settled_mb are "n/a": the servers are
+not this machine's processes (their memory is on their own machines, not measured here).
 """
-import argparse, asyncio, json, os, random, shutil, subprocess, sys, tempfile, threading, time
+import argparse, asyncio, itertools, json, os, random, shutil, subprocess, sys, tempfile, threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "..", "..", "python")]
@@ -74,51 +88,94 @@ def data(rows, people):
 
 
 class Pondra:
+    """One `pondra serve` here, or (--pondra-nodes) a running cluster, its token from PONDRA_ADMIN_TOKEN.
+    The leader does what must be ordered: DDL, the ticks and the freshness reader, scan and group (a
+    whole table, from the leader's view of every commit). Appends and upserts are dealt over every node;
+    lookups too (a follower answers from its replica, which may lag a commit: `wrong` counts that)."""
     name = "pondra"
 
     def __init__(self, a):
-        import harness, pondra
-        harness.A = argparse.Namespace(s3=False, port=a.port)
-        self.lake = tempfile.mkdtemp(prefix="pondra-fluss-")
-        self.node = harness.Node(self.lake, a.port)
-        self.connect = lambda: pondra.connect(f"http://127.0.0.1:{a.port}", echo=False)
+        import pondra
+        self.pondra = pondra
+        self.cluster = bool(a.pondra_nodes)
+        self.pre = f"pb{uuid.uuid4().hex[:8]}_" if self.cluster else ""  # (a shared lake: this run's own tables)
+        self._rr = itertools.count()
+        if self.cluster:
+            self.urls = [f"http://{x.strip()}" for x in a.pondra_nodes.split(",") if x.strip()]
+            self.token, self.node, self.lake = os.environ["PONDRA_ADMIN_TOKEN"], None, None
+        else:
+            import harness
+            harness.A = argparse.Namespace(s3=False, port=a.port)
+            self.lake = tempfile.mkdtemp(prefix="pondra-fluss-")
+            self.node = harness.Node(self.lake, a.port)
+            self.urls, self.token = [f"http://127.0.0.1:{a.port}"], None
+        self.leader, self.nodes = self.urls[0], len(self.urls)
+
+    def connect(self, url=None):
+        return self.pondra.connect(url or self.leader, token=self.token, echo=False)
+
+    def leader_of(self):
+        """The node whose /stats says it leads (the one whose commits order the rest)."""
+        for u in self.urls:
+            if json.loads(self.connect(u)._call("GET", "/stats")).get("role") == "leader":
+                return u
+        raise RuntimeError("no node of the cluster leads: is it formed?")
 
     def start(self):
-        self.node.start()
+        if self.node:
+            self.node.start()
+        else:
+            self.leader = self.leader_of()
         self.db = self.connect()
-        self.db.sql("CREATE TABLE warm (x BIGINT)")
-        self.db.append("warm", [{"x": 1}])
-        assert self.db.sql("SELECT count(*) AS n FROM warm").collect()["n"][0].as_py() == 1
+        self.readers = [self.connect(u) for u in self.urls] if self.cluster else [self.db]
+        self.db.sql(f"CREATE TABLE {self.pre}warm (x BIGINT)")
+        self.db.append(f"{self.pre}warm", [{"x": 1}])
+        assert self.db.sql(f"SELECT count(*) AS n FROM {self.pre}warm").collect()["n"][0].as_py() == 1
+        if self.cluster:
+            print(f"pondra: {self.nodes} nodes, leader {self.leader}", file=sys.stderr, flush=True)
+            return None
         return [self.node.p.pid]
 
     def stop(self):
-        self.node.kill()
-        shutil.rmtree(self.lake, ignore_errors=True)
+        if self.node:
+            self.node.kill()
+            shutil.rmtree(self.lake, ignore_errors=True)
+        elif getattr(self, "db", None):  # (a shared lake: this run's tables go)
+            for t in ("warm", "bid", "people", "ticks"):
+                self.db.sql(f"DROP TABLE IF EXISTS {self.pre}{t}")
 
     def make(self, schema):
         cols = ", ".join(f"{f.name} {'BIGINT' if pa.types.is_integer(f.type) else 'TIMESTAMP' if pa.types.is_timestamp(f.type) else 'VARCHAR'}" for f in schema)
-        self.db.sql(f"CREATE TABLE bid ({cols})")
-        self.db.sql("CREATE TABLE people (id BIGINT PRIMARY KEY, city VARCHAR)")
-        self.db.sql("CREATE TABLE ticks (i BIGINT, sent DOUBLE)")
+        self.db.sql(f"CREATE TABLE {self.pre}bid ({cols})")
+        self.db.sql(f"CREATE TABLE {self.pre}people (id BIGINT PRIMARY KEY, city VARCHAR)")
+        self.db.sql(f"CREATE TABLE {self.pre}ticks (i BIGINT, sent DOUBLE)")
 
-    def append(self, bids, writers=4):
-        def send(part):
-            db = self.connect()
-            for b in part:
-                db.append("bid", pa.Table.from_batches([b]))
-        threads = [threading.Thread(target=send, args=(bids[i::writers],)) for i in range(writers)]
+    def deal(self, items, writers, send):
+        """Items dealt round-robin over the nodes; each node's share sent by `writers` threads, each with a
+        connection of its own (its own producer name and seq). One node: one share, as before."""
+        threads = []
+        for n, url in enumerate(self.urls):
+            share = items[n::len(self.urls)]
+            threads += [threading.Thread(target=send, args=(url, share[i::writers])) for i in range(writers)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
 
+    def append(self, bids, writers=4):
+        def send(url, part):
+            db = self.connect(url)
+            for b in part:
+                db.append(f"{self.pre}bid", pa.Table.from_batches([b]))
+        self.deal(bids, writers, send)
+
     def ack(self, i):
-        self.db.append("ticks", [{"i": i, "sent": time.time()}])
+        self.db.append(f"{self.pre}ticks", [{"i": i, "sent": time.time()}])
 
     def follow(self, n, seen, ready):
         """Each of the next `n` rows of `ticks` as it arrives: its delay since it was sent."""
         db = self.connect()
-        rows = db.watch("ticks", after=None)
+        rows = db.watch(f"{self.pre}ticks", after=None)
         ready.set()
         for row in rows:
             seen.append(time.time() - row["sent"])
@@ -129,25 +186,28 @@ class Pondra:
         self.ack(i)
 
     def scan(self):
-        return self.db.sql("SELECT auction, price FROM bid").collect()
+        return self.db.sql(f"SELECT auction, price FROM {self.pre}bid").collect()
 
     def group(self):
-        return self.db.sql("SELECT channel, count(*) AS n, max(price) AS top FROM bid GROUP BY channel ORDER BY channel").collect()
+        return self.db.sql(f"SELECT channel, count(*) AS n, max(price) AS top FROM {self.pre}bid GROUP BY channel ORDER BY channel").collect()
 
     def upsert(self, people):
-        for b in people.to_batches(100_000):
-            self.db.append("people", pa.Table.from_batches([b]))
+        def send(url, part):
+            db = self.connect(url)
+            for b in part:
+                db.append(f"{self.pre}people", pa.Table.from_batches([b]))
+        self.deal(list(people.to_batches(100_000)), 1, send)
 
     def lookup(self, key):
-        row = self.db.lookup("people", key)
+        row = self.readers[next(self._rr) % len(self.readers)].lookup(f"{self.pre}people", key)
         return row and row["city"]
 
     def lookups(self, keys, inflight):
-        def some(part):
-            db = self.connect()
-            return [(k, (db.lookup("people", k) or {}).get("city")) for k in part]
+        def some(i, part):
+            db = self.connect(self.urls[i % len(self.urls)])
+            return [(k, (db.lookup(f"{self.pre}people", k) or {}).get("city")) for k in part]
         with ThreadPoolExecutor(inflight) as pool:
-            return dict(x for part in pool.map(some, [keys[i::inflight] for i in range(inflight)]) for x in part)
+            return dict(x for part in pool.map(lambda i: some(i, keys[i::inflight]), range(inflight)) for x in part)
 
 
 class Fluss:
@@ -159,11 +219,23 @@ class Fluss:
         import fluss
         self.fl, self.home, self.dir = fluss, a.fluss, tempfile.mkdtemp(prefix="fluss-bench-")
         self.loop = asyncio.new_event_loop()
+        self.cluster = bool(a.fluss_bootstrap)  # (a running cluster, its coordinator's address: tools/cloud/fluss.sh up)
+        self.bootstrap = a.fluss_bootstrap or "127.0.0.1:9123"
+        self.pre = f"fb{uuid.uuid4().hex[:8]}_" if self.cluster else ""  # (a cluster lives on: this run's own tables)
+        self.buckets, self.nodes = 4, 1
 
     def go(self, step):
         return self.loop.run_until_complete(step)
 
+    async def tablet_servers(self):
+        return sum(n.server_type == "TabletServer" for n in await self.admin.get_server_nodes())
+
     def start(self):
+        if self.cluster:  # (already running: nothing is started here; its tablet servers set the buckets)
+            self.go(self.connect())
+            self.nodes = self.go(self.tablet_servers())
+            self.buckets = 4 * self.nodes  # (4 a tablet server, the default's: every server holds buckets)
+            return None
         conf = os.path.join(self.dir, "conf")
         shutil.copytree(os.path.join(self.home, "conf"), conf)
         # (A tablet server refuses writes once its disk is 85% used, as `df` counts it. A machine whose writable
@@ -180,10 +252,10 @@ class Fluss:
 
     async def connect(self):
         fl, deadline = self.fl, time.time() + 120
-        fast = fl.Config({"bootstrap.servers": "127.0.0.1:9123"})
+        fast = fl.Config({"bootstrap.servers": self.bootstrap})
         fast.writer_batch_timeout_ms = 0
         fast.scanner_log_fetch_wait_max_time_ms = 5
-        kv = fl.Config({"bootstrap.servers": "127.0.0.1:9123"})
+        kv = fl.Config({"bootstrap.servers": self.bootstrap})
         # (Fluss 1.0's tablet server fails an upsert batch whose changelog passes 131,072 records, an
         # IndexOutOfBoundsException in ChangeTypeVectorWriter: an update is two, before and after, and
         # the client's 2 MB batches of rows this small hold more. 512 KB batches stay under it.)
@@ -191,12 +263,12 @@ class Fluss:
         kv.writer_dynamic_batch_size_min = 128 * 1024
         while True:
             try:
-                self.conn = await fl.FlussConnection.create(fl.Config({"bootstrap.servers": "127.0.0.1:9123"}))
+                self.conn = await fl.FlussConnection.create(fl.Config({"bootstrap.servers": self.bootstrap}))
                 self.fast = await fl.FlussConnection.create(fast)
                 self.kv = await fl.FlussConnection.create(kv)
                 self.admin = self.conn.get_admin()
                 await self.admin.create_database("bench", ignore_if_exists=True)
-                warm = await self.table("warm", pa.schema([("x", pa.int64())]), buckets=1)
+                warm = await self.table(self.pre + "warm", pa.schema([("x", pa.int64())]), buckets=1)
                 await warm.new_append().create_writer().write_arrow_batch(pa.record_batch({"x": pa.array([1], pa.int64())})).wait()
                 if (await self.read(warm)).num_rows == 1:
                     return
@@ -206,15 +278,18 @@ class Fluss:
             await asyncio.sleep(0.1)
 
     def stop(self):
+        if self.cluster:  # (the cluster is fluss.sh's to stop)
+            shutil.rmtree(self.dir, ignore_errors=True)
+            return
         subprocess.run([os.path.join(self.home, "bin", "local-cluster.sh"), "stop"], env=self.env, capture_output=True)
         for p in subprocess.run(["pgrep", "-f", self.dir], capture_output=True, text=True).stdout.split():
             subprocess.run(["kill", "-9", p])
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    async def table(self, name, schema, keys=None, buckets=4, conn=None):
+    async def table(self, name, schema, keys=None, buckets=None, conn=None):
         fl = self.fl
         path = fl.TablePath("bench", name)
-        await self.admin.create_table(path, fl.TableDescriptor(fl.Schema(schema, primary_keys=keys), bucket_count=buckets), True)
+        await self.admin.create_table(path, fl.TableDescriptor(fl.Schema(schema, primary_keys=keys), bucket_count=buckets or self.buckets), True)
         return await (conn or self.conn).get_table(path)
 
     async def read(self, table, columns=None):
@@ -225,9 +300,9 @@ class Fluss:
 
     def make(self, schema):
         async def make():
-            self.bid = await self.table("bid", schema)
-            self.people = await self.table("people", pa.schema([("id", pa.int64()), ("city", pa.string())]), keys=["id"], conn=self.kv)
-            self.ticks = await self.table("ticks", pa.schema([("i", pa.int64()), ("sent", pa.float64())]), buckets=1, conn=self.fast)
+            self.bid = await self.table(self.pre + "bid", schema)
+            self.people = await self.table(self.pre + "people", pa.schema([("id", pa.int64()), ("city", pa.string())]), keys=["id"], conn=self.kv)
+            self.ticks = await self.table(self.pre + "ticks", pa.schema([("i", pa.int64()), ("sent", pa.float64())]), buckets=1, conn=self.fast)
             self.ticker = self.ticks.new_append().create_writer()
             self.lookuper = self.people.new_lookup().create_lookuper()
         self.go(make())
@@ -248,7 +323,7 @@ class Fluss:
     def follow(self, n, seen, ready):
         async def follow():
             s = await self.ticks.new_scan().create_record_batch_log_scanner()
-            end = await self.admin.list_offsets(self.fl.TablePath("bench", "ticks"), [0], self.fl.OffsetSpec.latest())
+            end = await self.admin.list_offsets(self.fl.TablePath("bench", self.pre + "ticks"), [0], self.fl.OffsetSpec.latest())
             s.subscribe(0, end[0])
             ready.set()
             while len(seen) < n:
@@ -300,11 +375,17 @@ def bench(engine, a, bids, first, again):
     out = {"engine": engine.name}
     say = lambda what: print(f"{engine.name}: {what}", file=sys.stderr, flush=True)
     t0 = time.time()
-    pids = engine.start()
-    out["start_s"] = round(time.time() - t0, 2)
-    time.sleep(5)
-    out["processes"], out["idle_mb"] = len(pids), rss_mb(pids)
-    say("started")
+    pids = engine.start()  # (None: a running cluster, whose processes are not this machine's)
+    local = pids is not None
+    out["start_s"] = round(time.time() - t0, 2) if local else "n/a"
+    out["nodes"] = engine.nodes
+    if local:
+        time.sleep(5)
+        out["processes"], out["idle_mb"] = len(pids), rss_mb(pids)
+    else:
+        out["processes"] = out["idle_mb"] = "n/a"
+    mem = (lambda: rss_mb(pids)) if local else (lambda: "n/a")
+    say("started" if local else f"a cluster of {engine.nodes} nodes")
     engine.make(bids[0].schema)
     rows = sum(b.num_rows for b in bids)
     t = time.time()
@@ -355,9 +436,9 @@ def bench(engine, a, bids, first, again):
     got = engine.lookups(keys, 64)
     s = time.time() - t
     out["lookups_per_s"] = {"in_flight": 64, "n": len(keys), "per_s": round(len(keys) / s), "wrong": sum(got.get(k) != CITIES[(k + 1) % 5] for k in keys)}
-    out["memory_mb"] = rss_mb(pids)
-    time.sleep(15)
-    out["memory_settled_mb"] = rss_mb(pids)
+    out["memory_mb"] = mem()
+    time.sleep(15 if local else 0)
+    out["memory_settled_mb"] = mem()
     return out
 
 
@@ -371,7 +452,11 @@ if __name__ == "__main__":
     ap.add_argument("--lookups", type=int, default=2000)
     ap.add_argument("--engines", default="pondra,fluss")
     ap.add_argument("--port", type=int, default=8295)
+    ap.add_argument("--fluss-bootstrap", help="host:port of a running Fluss cluster's coordinator (tools/cloud/fluss.sh up)")
+    ap.add_argument("--pondra-nodes", help="host:port,host:port,... of a running Pondra cluster (PONDRA_ADMIN_TOKEN in env)")
     a = ap.parse_args()
+    if a.pondra_nodes and not os.environ.get("PONDRA_ADMIN_TOKEN"):
+        sys.exit("--pondra-nodes needs PONDRA_ADMIN_TOKEN in the environment (. ./env.sh)")
     bids, first, again = data(a.rows, a.people)
     for name in a.engines.split(","):
         engine = {"pondra": Pondra, "fluss": Fluss}[name](a)

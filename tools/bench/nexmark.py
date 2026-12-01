@@ -18,10 +18,14 @@ Three of Flink's queries are left out, each for a reason other than SQL: q6 (Fli
 it), q10 (it writes files), q12 (processing-time windows: answers depend on the machine's clock).
 
   nexmark.py [--events 10000000] [--engines pondra,flink] [--only q3,q9] [--alone] [--check] [--flink-state rocksdb|heap]
+             [--flink-remote HOST:PORT --flink-parallelism P] [--pondra-nodes HOST:PORT,...]
   (Flink: PyFlink 2.3 in $FLINK_PYTHON, or /home/claude/venv-flink; its state in RocksDB as Flink's own Nexmark
   setup keeps it, or on the heap, faster alone, which at 10M events on 15 GB failed with all twenty at once)
+  On a cluster (tools/cloud/flink.sh's, cluster.sh's): --flink-remote is the JobManager's REST address, P its slots;
+  --pondra-nodes the nodes' HTTP addresses, sent PONDRA_ADMIN_TOKEN. The lake is shared, so a cluster run drops
+  its tables and views at the end.
 """
-import argparse, io, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, http.client, io, json, os, re, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 BASE_MS = 1_790_000_000_000  # (the stream's first event time)
@@ -391,13 +395,62 @@ def same(got, want):
     return all(g == w or (g is not None and w is not None and abs(g - w) <= 1e-11 * max(1.0, abs(w))) for g, w in zip(got, want))
 
 
-def pondra(n, names, port=8290):
+def call(addr, method, path, body=b"", timeout=30, headers=None):
+    """harness.call for the node at `addr` (host:port): its answer as JSON, or as bytes."""
+    host, port = addr.rsplit(":", 1)
+    c = http.client.HTTPConnection(host, int(port), timeout=timeout)
+    c.request(method, path, body, headers or {})
+    r = c.getresponse()
+    data = r.read()
+    if r.status != 200:
+        raise RuntimeError(f"{r.status}: {data[:3000]!r}")
+    return json.loads(data) if data[:1] in (b"{", b"[") else data
+
+
+def leader(nodes, auth):
+    """The node that leads the cluster, as its /stats says (a cluster takes a moment to elect one)."""
+    deadline = time.time() + 120
+    while True:
+        for a in nodes:
+            try:
+                if call(a, "GET", "/stats", timeout=5, headers=auth).get("role") == "leader":
+                    return a
+            except (OSError, RuntimeError):
+                pass
+        if time.time() > deadline:
+            raise RuntimeError(f"no leader among {nodes}")
+        time.sleep(1)
+
+
+def drop_all(lead, auth, names):
+    """What a cluster run made, dropped again (the lake is shared): the views last made first, then the tables."""
+    views = [re.match(r"CREATE MATERIALIZED VIEW (\w+)", s).group(1) for name in names for s in QUERIES[name]["pondra"]]
+    for stmt in [f"DROP MATERIALIZED VIEW IF EXISTS {v}" for v in reversed(views)] + [f"DROP TABLE IF EXISTS {t}" for t in ["side_input", *STREAMS]]:
+        try:
+            call(lead, "POST", "/sql", stmt.encode(), headers=auth)
+        except RuntimeError as e:
+            print(f"nexmark: {stmt}: {e}", file=sys.stderr)
+
+
+def pondra(n, names, port=8290, nodes=None):
+    """One Pondra node on a temporary lake, or, with `nodes` (`--pondra-nodes`: a running cluster's HTTP addresses), that cluster:
+    DDL and the reads to its leader, the appends dealt round-robin over all its nodes, each node its own producer per stream
+    (`nexmark-{s}-{run}-{i}`, `run` a random tag) and seq counter, so exactly-once seqs never collide (a follower takes an append and sends its flush to
+    the leader, which sequences it per producer: src/server.rs `append`, src/log.rs)."""
     import pyarrow as pa, harness
-    harness.A = argparse.Namespace(s3=False, port=port)
-    lake = tempfile.mkdtemp(prefix="pondra-nexmark-")
-    node = harness.Node(lake, port).start()
-    q = lambda s: harness.sql(port, s)
     arrow = {"content-type": "application/vnd.apache.arrow.stream"}
+    asked, remote, run = list(names), nodes is not None, os.urandom(4).hex()  # (run: a cluster's producers are this run's own, see below)
+    if remote:
+        lake = node = None
+        token = os.environ.get("PONDRA_ADMIN_TOKEN", "")
+        auth = {"Authorization": f"Bearer {token}"} if token else {}
+        lead = leader(nodes, auth)
+    else:
+        harness.A = argparse.Namespace(s3=False, port=port)
+        lake = tempfile.mkdtemp(prefix="pondra-nexmark-")
+        node = harness.Node(lake, port).start()
+        nodes, auth, lead = [f"127.0.0.1:{port}"], {}, f"127.0.0.1:{port}"
+    q = lambda s: call(lead, "POST", "/sql", s.encode(), headers=auth)
     try:
         for s in STREAMS:
             q(f"CREATE TABLE {s} (" + ", ".join(f"{c} {t}" for c, t, _ in columns(s, Dialect(False))) + ")")
@@ -405,7 +458,7 @@ def pondra(n, names, port=8290):
         buf = io.BytesIO()
         with pa.ipc.new_stream(buf, side_input().schema) as w:
             w.write_table(side_input())
-        harness.call(port, "POST", "/append/side_input?producer=side&seq=1", buf.getvalue(), headers=arrow)
+        call(lead, "POST", "/append/side_input?producer=side&seq=1", buf.getvalue(), headers={**auth, **arrow})
         refused = {}
         for name in names:
             for stmt in QUERIES[name]["pondra"]:
@@ -417,18 +470,25 @@ def pondra(n, names, port=8290):
         names = [x for x in names if x not in refused]
         want = model(n, names)  # (DuckDB's answers and the events, worked out before the clock starts)
         stream = events(n)
-        seqs = {s: 0 for s in STREAMS}
+        seqs, turn = {}, {s: 0 for s in STREAMS}  # (a producer's last seq, by (stream, node); each stream's next node)
+
+        def send(s, body, timeout=300):
+            i = turn[s] % len(nodes)
+            turn[s] += 1
+            seqs[(s, i)] = seqs.get((s, i), 0) + 1
+            producer = f"nexmark-{s}-{run}-{i}" if remote else f"nexmark-{s}"  # (a lake keeps each producer's last seq after its tables go: a run's are its own)
+            call(nodes[i], "POST", f"/append/{s}?producer={producer}&seq={seqs[(s, i)]}", body, timeout=timeout, headers={**auth, **arrow})
+
         t0 = time.time()
         for s, body in stream:
-            seqs[s] += 1
-            harness.call(port, "POST", f"/append/{s}?producer=nexmark-{s}&seq={seqs[s]}", body, timeout=300, headers=arrow)
+            send(s, body)
         sent = time.time() - t0
         for s, t in closing().items():
             buf = io.BytesIO()
             t = t.select([c for c, _, _ in columns(s, Dialect(False))])
             with pa.ipc.new_stream(buf, t.schema) as w:
                 w.write_table(t)
-            harness.call(port, "POST", f"/append/{s}?producer=nexmark-{s}&seq={seqs[s] + 1}", buf.getvalue(), headers=arrow)
+            send(s, buf.getvalue())
         done, got = {}, {}
         deadline = time.time() + max(600, 5 * sent)  # (an answer still wrong by then is reported with what it was)
         while len(done) < len(names) and time.time() < deadline:
@@ -443,26 +503,33 @@ def pondra(n, names, port=8290):
                     done[name] = round(time.time() - t0, 2)
             time.sleep(0.2)
         secs = time.time() - t0
-        return {"engine": "pondra", "events": n, "secs": round(secs, 2), "events_per_s": round(n / secs), "sent_s": round(sent, 2),
-                "done_s": done, "wrong": {k: {"got": got.get(k), "duckdb": want[k]} for k in names if k not in done}, "refused": refused}
+        out = {"engine": "pondra", "events": n, "secs": round(secs, 2), "events_per_s": round(n / secs), "sent_s": round(sent, 2),
+               "done_s": done, "wrong": {k: {"got": got.get(k), "duckdb": want[k]} for k in names if k not in done}, "refused": refused}
+        if remote:
+            out["nodes"] = len(nodes)
+        return out
     finally:
-        node.kill()
-        shutil.rmtree(lake, ignore_errors=True)
+        if remote:
+            drop_all(lead, auth, asked)
+        else:
+            node.kill()
+            shutil.rmtree(lake, ignore_errors=True)
 
 
-def flink(n, names, venv=os.environ.get("FLINK_PYTHON", "/home/claude/venv-flink/bin/python"), check=False, state="rocksdb"):
-    """Each query alone, then all of them over one source (`flink_nexmark.py`)."""
+def flink(n, names, venv=os.environ.get("FLINK_PYTHON", "/home/claude/venv-flink/bin/python"), check=False, state="rocksdb", remote=None, parallelism=None):
+    """Each query alone, then all of them over one source (`flink_nexmark.py`). `remote`: a running cluster's REST address
+    (`--flink-remote`), whose slots are `parallelism`; else a MiniCluster in this machine's Flink."""
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flink_nexmark.py")
     d = Dialect(True)
     spec = {"counts": counts(n), "streams": {s: [(c, t, sql) for c, t, sql in columns(s, d)] for s in STREAMS},
             "queries": {k: QUERIES[k]["flink"] for k in names}, "side_input": [[i, f"label-{i % 97}"] for i in range(10000)], "check": check,
-            "state": state, "managed": f"{max(ram_gb() // 3, 1)}g"}
+            "state": state, "managed": f"{max(ram_gb() // 3, 1)}g", "remote": remote, "parallelism": parallelism}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(spec, f)
     # Flink's heap, unless JVM_ARGS says otherwise (flink_nexmark.py says why): two thirds of the machine's memory with
-    # state on the heap, a third with RocksDB, which has another third as managed memory.
-    jvm = os.environ.get("JVM_ARGS") or f"-Xmx{max(ram_gb() * (2 if state == 'heap' else 1) // 3, 1)}g"
-    r = subprocess.run([venv, here, f.name], capture_output=True, text=True, timeout=7200, env={**os.environ, "JVM_ARGS": jvm})
+    # state on the heap, a third with RocksDB, which has another third as managed memory. (A cluster's memory is its own.)
+    jvm = {} if remote else {"JVM_ARGS": os.environ.get("JVM_ARGS") or f"-Xmx{max(ram_gb() * (2 if state == 'heap' else 1) // 3, 1)}g"}
+    r = subprocess.run([venv, here, f.name], capture_output=True, text=True, timeout=7200, env={**os.environ, **jvm})
     os.unlink(f.name)
     lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
     return json.loads(lines[-1]) if lines else {"engine": "flink", "error": r.stderr[-2000:]}
@@ -496,15 +563,20 @@ if __name__ == "__main__":
     ap.add_argument("--alone", action="store_true", help="Pondra: each query by itself too, after all of them at once")
     ap.add_argument("--check", action="store_true", help="Flink's streams against DuckDB's rows, then stop")
     ap.add_argument("--flink-state", default="rocksdb", choices=["rocksdb", "heap"], help="where Flink keeps state (rocksdb: as Flink's own Nexmark setup)")
+    ap.add_argument("--flink-remote", metavar="HOST:PORT", help="Flink: a running cluster's REST address (flink.sh's JobManager, port 7121), not a local MiniCluster")
+    ap.add_argument("--flink-parallelism", type=int, help="Flink: the job's parallelism (a local run's default is 2; a cluster's is its slots, required with --flink-remote)")
+    ap.add_argument("--pondra-nodes", metavar="HOST:PORT,...", help="Pondra: a running cluster's HTTP addresses (port 8080), not one local node; PONDRA_ADMIN_TOKEN is sent to each")
     a = ap.parse_args()
-    names = a.only.split(",")
+    if a.flink_remote and not a.flink_parallelism:
+        ap.error("--flink-remote needs --flink-parallelism (the cluster's slots)")
+    names, nodes = a.only.split(","), (a.pondra_nodes.split(",") if a.pondra_nodes else None)
     if a.check:
         print(json.dumps(check_streams(a.events)), flush=True)
         sys.exit(0)
     for e in a.engines.split(","):
-        out = pondra(a.events, names) if e == "pondra" else flink(a.events, names, state=a.flink_state)
+        out = pondra(a.events, names, nodes=nodes) if e == "pondra" else flink(a.events, names, state=a.flink_state, remote=a.flink_remote, parallelism=a.flink_parallelism)
         if e == "pondra" and a.alone:
-            each = {k: pondra(a.events, [k]) for k in names if k not in out["refused"]}
+            each = {k: pondra(a.events, [k], nodes=nodes) for k in names if k not in out["refused"]}
             out["alone_s"] = {k: r["done_s"][k] for k, r in each.items() if k in r["done_s"]}
             out["wrong"].update({f"{k} alone": r["wrong"][k] for k, r in each.items() if k in r["wrong"]})
         print(json.dumps(out), flush=True)
