@@ -3209,7 +3209,7 @@ mod tests {
         assert_eq!(struct_stars(&select("SELECT s.*, t.*, x.*, T.* FROM t JOIN u AS x ON true")), vec!["s".to_string()]);
         assert!(struct_stars(&select("SELECT d.* FROM (SELECT 1 AS a) AS d")).is_empty());
         assert!(wanted("SELECT s.* FROM t"));
-        assert_eq!(call("struct_insert(s, b := 2, \"C\" := 'x')").unwrap(), "(struct_insert(s, 'b', 2, 'C', 'x'))");
+        assert_eq!(call("struct_insert(s, b := 2, \"C\" := 'x')").unwrap(), "struct_insert(s, 'b', 2, 'C', 'x')");
         assert_eq!(call("struct_insert(s, 'b', 2)").unwrap(), "struct_insert(s, 'b', 2)");
     }
 
