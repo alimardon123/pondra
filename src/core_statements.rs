@@ -161,6 +161,37 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view means off"),
     entry(&["ALTER", "SCHEMA", "*", "SET", "("], crate::about::read, "what a schema means: its label, synonyms and instructions (semantic layer)"),
     entry(&["ALTER", "SCHEMA", "*", "RESET", "("], crate::about::read, "takes keys of what a schema means off"),
+    // (tags, semantic layer S1-5: `SET TAG`, Databricks' `SET TAGS`, and `UNSET` for both)
+    entry(&["ALTER", "TABLE", "*", "SET", "TAG"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "SET", "TAGS"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "UNSET"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "COLUMN", "*", "SET", "TAG"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "COLUMN", "*", "SET", "TAGS"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "COLUMN", "*", "UNSET"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "*", "SET", "TAG"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "*", "SET", "TAGS"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "TABLE", "*", "ALTER", "*", "UNSET"], crate::about::read, "tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "SET", "TAG"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "SET", "TAGS"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "UNSET"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "COLUMN", "*", "SET", "TAG"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "COLUMN", "*", "SET", "TAGS"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "COLUMN", "*", "UNSET"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "*", "SET", "TAG"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "*", "SET", "TAGS"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "VIEW", "*", "ALTER", "*", "UNSET"], crate::about::read, "tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SET", "TAG"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SET", "TAGS"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "UNSET"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "SET", "TAG"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "SET", "TAGS"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "UNSET"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "SET", "TAG"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "SET", "TAGS"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "UNSET"], crate::about::read, "tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "SCHEMA", "*", "SET", "TAG"], crate::about::read, "tags a schema: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "SCHEMA", "*", "SET", "TAGS"], crate::about::read, "tags a schema: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
+    entry(&["ALTER", "SCHEMA", "*", "UNSET"], crate::about::read, "tags a schema: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too)"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "FIRST"], placed, "puts a view's column first in SQL's order"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "COLUMN", "*", "AFTER"], placed, "puts a view's column after another"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "ALTER", "*", "FIRST"], placed, "puts a view's column first in SQL's order"),
@@ -501,7 +532,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (100, 109), "the core's 100, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (130, 139), "the core's 130, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its
