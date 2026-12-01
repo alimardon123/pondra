@@ -3,7 +3,8 @@
 //! SQL as they come in (`statement::in_language`, `languages::inline`), so what is built on them (a frame's steps, a join, a view)
 //! is Pondra's SQL as everywhere else, and one text answers the same either way. What it turns: `"text"` (a string in
 //! Spark), `a / b` (always fractional, `spark_divide`), `a DIV b`, `<=>`, `!`, `RLIKE`, `LATERAL VIEW [OUTER] explode(…)` and
-//! `explode` itself, and the functions both have with Spark's answers (`floor` a BIGINT, `substring`, `round`, …): Spark's
+//! `posexplode(…)`, those and `stack(n, …)` in a select's list, `range(…)` in a FROM (its column `id`, `RANGE` too), and the
+//! functions both have with Spark's answers (`floor` a BIGINT, `substring`, `round`, …): Spark's
 //! own, registered in every session as `spark_floor`, … (`SPARK`), so DataFusion's answers never change outside it
 //! (invariant 190). A cast to an integer cuts its fraction toward zero, as Spark does (`pondra_truncate`: Pondra's own
 //! casts round it), and so does a cast written as its type's name (`int(x)`, `float(x)`: `CASTS`). Backticks are names in
@@ -15,9 +16,13 @@ use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
+mod arrays;
+mod dates;
 mod functions;
 mod aes;
 mod hash;
+mod raise;
+mod sentences;
 mod round;
 pub use functions::{spark_functions, SPARK};
 
@@ -84,6 +89,9 @@ impl VisitorMut for Turn<'_> {
                 ControlFlow::<()>::Continue(())
             });
         }
+        if let Err(e) = selects(&mut q.body, &mut generators) {
+            return ControlFlow::Break(e);
+        }
         let names = self.names;
         let _ = selects(&mut q.body, &mut |s| {
             for item in s.projection.iter_mut() {
@@ -105,6 +113,27 @@ impl VisitorMut for Turn<'_> {
             }
             Ok(())
         });
+        ControlFlow::Continue(())
+    }
+
+    /// Spark's `range(…)`, its name in any case, is its rows as `id`: a BIGINT from `start` (0) up to `end` by `step`, as
+    /// DataFusion's `range` is with its column `value`. A fourth argument, the partitions, says nothing here.
+    fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
+        let TableFactor::Table { name, args: Some(args), alias, .. } = &*t else { return ControlFlow::Continue(()) };
+        if crate::text::object(name) != "range" || args.args.is_empty() || args.args.len() > 4 {
+            return ControlFlow::Continue(());
+        }
+        let given = args.args.iter().take(3).map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+        let named = alias.clone(); // (its own alias, else `range`, as Spark names it)
+        match Parser::new(&GenericDialect {}).try_with_sql(&format!("(SELECT value AS id FROM range({given})) AS range")).and_then(|mut p| p.parse_table_factor()) {
+            Ok(mut rows) => {
+                if let (TableFactor::Derived { alias, .. }, Some(named)) = (&mut rows, named) {
+                    *alias = Some(named);
+                }
+                *t = rows
+            }
+            Err(e) => return ControlFlow::Break(e.into()),
+        }
         ControlFlow::Continue(())
     }
 
@@ -178,7 +207,9 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             match (name.as_str(), &args[..]) {
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
                 ("explode_outer", [a]) => Some(expr(&format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"))?), // (…and a NULL for those)
-                ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "stack", _) => bail!("{name}({}): Pondra takes explode and explode_outer of an array", args.join(", ")),
+                ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "stack", _) => {
+                    bail!("{name}({}): Pondra takes explode and posexplode (and their _outer) of an array, and stack(n, …), each alone in a select's list", args.join(", "))
+                }
                 _ => {
                     if let Some(to) = spark(&name) {
                         f.name = ast::ObjectName::from(vec![ast::Ident::new(to)]);
@@ -232,6 +263,57 @@ fn selects(body: &mut SetExpr, f: &mut dyn FnMut(&mut ast::Select) -> Result<()>
     }
 }
 
+/// Spark's generators of more than one column, called in a select's list: `posexplode(a)` its `pos` and `col` (and
+/// `posexplode_outer`, a row of NULLs for a NULL or empty array), `stack(n, v…)` its `col0`, `col1`, … over `n` rows, NULL
+/// past the last value. Each column is an `unnest` of its own, which DataFusion pairs row by row, as `F.posexplode` and
+/// `F.stack` write them.
+fn generators(s: &mut ast::Select) -> Result<()> {
+    let mut out = Vec::with_capacity(s.projection.len());
+    for item in std::mem::take(&mut s.projection) {
+        let SelectItem::UnnamedExpr(Expr::Function(f)) = &item else {
+            out.push(item);
+            continue;
+        };
+        let args = match &f.args {
+            FunctionArguments::List(l) if f.name.0.len() == 1 && f.over.is_none() => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let columns = match (crate::text::object(&f.name).as_str(), &args[..]) {
+            ("posexplode", [a]) => posexplode_of(a),
+            ("posexplode_outer", [a]) => posexplode_outer(a),
+            ("stack", [n, values @ ..]) if !values.is_empty() => {
+                let n = n.parse::<usize>().ok().filter(|&n| n >= 1).with_context(|| format!("stack({n}, …): its rows are a number, at least 1"))?;
+                let width = values.len().div_ceil(n);
+                let slot = |i: usize, j: usize| values.get(i * width + j).map_or("NULL", String::as_str);
+                (0..width).map(|j| (format!("col{j}"), format!("unnest(make_array({}))", (0..n).map(|i| slot(i, j)).collect::<Vec<_>>().join(", ")))).collect()
+            }
+            _ => {
+                out.push(item);
+                continue;
+            }
+        };
+        for (name, e) in columns {
+            out.push(SelectItem::ExprWithAlias { expr: expr(&e)?, alias: ast::Ident::with_quote('"', name) });
+        }
+    }
+    s.projection = out;
+    Ok(())
+}
+
+/// `posexplode(a)`'s two columns, each named and written: the position from 0, and the value; none for a NULL or empty array.
+fn posexplode_of(a: &str) -> Vec<(String, String)> {
+    vec![("pos".into(), format!("unnest(range(0, cardinality({a})))")), ("col".into(), format!("unnest({a})"))]
+}
+
+/// `posexplode_outer(a)`'s two columns: as posexplode's, but a NULL or empty array keeps its row, its position and value NULL.
+fn posexplode_outer(a: &str) -> Vec<(String, String)> {
+    let none = format!("{a} IS NULL OR cardinality({a}) = 0");
+    vec![
+        ("pos".into(), format!("unnest(CASE WHEN {none} THEN make_array(NULL) ELSE range(0, cardinality({a})) END)")),
+        ("col".into(), format!("unnest(CASE WHEN {none} THEN make_array(NULL) ELSE {a} END)")),
+    ]
+}
+
 /// `FROM t LATERAL VIEW [OUTER] explode(e) v AS x`: `FROM (SELECT t.*, explode(e) AS x FROM t) t`,
 /// a view after another nested in it (two `unnest`s in one select would pair their values, not
 /// cross them). `views` gets each view's name → the FROM's, for its columns' qualifiers.
@@ -249,13 +331,15 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
     for v in std::mem::take(&mut s.lateral_views) {
         let Expr::Function(f) = &v.lateral_view else { bail!("LATERAL VIEW {}: a generator function, explode(…)", v.lateral_view) };
         let name = crate::text::object(&f.name);
-        ensure!(name == "explode" || name == "explode_outer", "LATERAL VIEW {name}: Pondra takes explode and explode_outer of an array");
-        let [col] = &v.lateral_col_alias[..] else { bail!("LATERAL VIEW {} {} AS …: one column (a map's key and value: not yet)", v.lateral_view, v.lateral_view_name) };
+        ensure!(["explode", "explode_outer", "posexplode", "posexplode_outer"].contains(&name.as_str()), "LATERAL VIEW {name}: Pondra takes explode and posexplode (and their _outer) of an array");
+        let posexplode = name.starts_with("pos");
+        ensure!(v.lateral_col_alias.len() == if posexplode { 2 } else { 1 }, "LATERAL VIEW {} {} AS …: {} (a map's key and value: not yet)",
+            v.lateral_view, v.lateral_view_name, if posexplode { "two columns, its position and value" } else { "one column" });
         views.insert(v.lateral_view_name.to_string().to_lowercase(), alias.value.clone());
         let mut call = v.lateral_view.clone();
         if v.outer {
             if let Expr::Function(f) = &mut call {
-                f.name = ast::ObjectName::from(vec![ast::Ident::new("explode_outer")]);
+                f.name = ast::ObjectName::from(vec![ast::Ident::new(if posexplode { "posexplode_outer" } else { "explode_outer" })]);
             }
         }
         let _ = crate::walk::visit_expressions_mut(&mut call, |e| {
@@ -268,7 +352,16 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             }
             ControlFlow::<()>::Continue(())
         });
-        let mut inner = *Parser::new(&SparkSqlDialect {}).try_with_sql(&format!("SELECT {alias}.*, {call} AS {col} FROM t"))?.parse_query()?;
+        let made = match &call {
+            Expr::Function(f) if posexplode => {
+                let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: posexplode of an array") };
+                let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: posexplode of one array") };
+                let parts = if v.outer || name.ends_with("_outer") { posexplode_outer(&a.to_string()) } else { posexplode_of(&a.to_string()) };
+                parts.into_iter().zip(&v.lateral_col_alias).map(|((_, e), name)| format!("{e} AS {name}")).collect::<Vec<_>>().join(", ")
+            }
+            _ => format!("{call} AS {}", v.lateral_col_alias[0]),
+        };
+        let mut inner = *Parser::new(&SparkSqlDialect {}).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
         if let SetExpr::Select(sel) = inner.body.as_mut() {
             sel.from[0].relation = rel.clone();
         }
@@ -284,6 +377,8 @@ mod tests {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
+        assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
+        assert_eq!(q("SELECT r.id FROM range(0, 10, 2, 4) AS r JOIN my.range(3) ON true"), "SELECT r.id FROM (SELECT value AS id FROM range(0, 10, 2)) AS r JOIN my.range(3) ON true");
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_divide(a, 2) AS VARCHAR) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
@@ -297,6 +392,16 @@ mod tests {
         assert_eq!(q("SELECT startswith(a, b) AS s, contains(a, b) AS c FROM t"), "SELECT spark_startswith(a, b) AS s, spark_contains(a, b) AS c FROM t"); // (and of bytes too)
         assert_eq!(q("SELECT try_add(a, b) AS s, try_divide(a, 0) AS d, try_avg(a) AS v FROM t"), "SELECT spark_try_add(a, b) AS s, spark_try_divide(a, 0) AS d, spark_try_avg(a) AS v FROM t"); // (and these: `TryArith`, `TryAvg`)
         assert_eq!(q("SELECT id, x FROM t LATERAL VIEW explode(xs) v AS x"), "SELECT id, x FROM (SELECT t.*, unnest(xs) AS x FROM t) AS t");
+        // (Spark's generators of more columns than one: an `unnest` each, which DataFusion pairs row by row)
+        assert_eq!(q("SELECT id, posexplode(xs) FROM t"), r#"SELECT id, unnest(range(0, cardinality(xs))) AS "pos", unnest(xs) AS "col" FROM t"#);
+        assert_eq!(q("SELECT stack(2, a, b, c) FROM t"), r#"SELECT unnest(make_array(a, c)) AS "col0", unnest(make_array(b, NULL)) AS "col1" FROM t"#);
+        assert_eq!(q("SELECT id, p, x FROM t LATERAL VIEW posexplode(xs) v AS p, x"),
+            "SELECT id, p, x FROM (SELECT t.*, unnest(range(0, cardinality(xs))) AS p, unnest(xs) AS x FROM t) AS t");
+        let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(xs) v AS p, x");
+        assert!(outer.contains("ELSE range(0, cardinality(xs)) END) AS p, unnest(CASE WHEN xs IS NULL OR cardinality(xs) = 0 THEN make_array(NULL) ELSE xs END) AS x"), "{outer}");
+        for refused in ["SELECT stack(0, a) FROM t", "SELECT stack(n, a) FROM t", "SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
+            assert!(super::statements(refused).is_err(), "{refused}");
+        }
         assert_eq!(q("SELECT a.id, v.x FROM t a LATERAL VIEW OUTER explode(a.xs) v AS x"),
             "SELECT a.id, a.x FROM (SELECT a.*, unnest(CASE WHEN cardinality(a.xs) > 0 THEN a.xs ELSE make_array(NULL) END) AS x FROM t a) AS a");
         assert!(super::statements("SELECT * FROM a JOIN b LATERAL VIEW explode(xs) v AS x").is_err());

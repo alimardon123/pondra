@@ -122,7 +122,10 @@ ext_names engine
 table_formats engine
 facts engine
 about engine
+questions engine
 find engine
+describe engine
+measure_query engine
 finish engine
 fresh engine
 friendly engine

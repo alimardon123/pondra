@@ -593,6 +593,7 @@ pub(crate) mod tests {
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
+                (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "pattern.wanted"),
                 (Phase::Wants, "text.names_a_type"),
                 (Phase::Wants, "grouping.regroups"),

@@ -120,16 +120,21 @@ impl OnViolation {
 
 pub use crate::table_record::History;
 
-/// A history view's table as it is read: its versions, each with `__start_at` and `__end_at`.
+/// A history view's table as it is read: its versions, each with `__start_at` and `__end_at`. Its versions are read
+/// under a name of their own for the moment it is planned: the context's catalog is the query's, so one query that
+/// reads two history views (one entity's history from several sources) would name them both.
 pub async fn history_view(ctx: &datafusion::prelude::SessionContext, base: std::sync::Arc<dyn datafusion::catalog::TableProvider>, h: &History, sys: bool) -> Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> {
+    let versions = format!("__versions_{}", uuid::Uuid::new_v4().simple());
     let aux = datafusion::prelude::SessionContext::new_with_state(ctx.state());
-    aux.register_table("__versions", base.clone())?;
+    aux.register_table(versions.as_str(), base.clone())?;
     let keep: Vec<String> = base.schema().fields().iter().map(|f| f.name().clone()).filter(|n| n != "__delete" && (sys || !crate::text::NAMES.contains(&n.as_str()))).map(|n| quoted(&n)).collect();
     let key = h.key.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
     let seq = quoted(&h.sequence_by);
     let shown = if h.deletes { "WHERE NOT coalesce(\"__delete\", false)" } else { "" };
-    let sql = format!("SELECT {}, \"__start_at\", \"__end_at\" FROM (SELECT *, {seq} AS \"__start_at\", lead({seq}) OVER (PARTITION BY {key} ORDER BY {seq}) AS \"__end_at\" FROM \"__versions\") AS __h {shown}", keep.join(", "));
-    Ok(crate::engine::sql(&aux, &sql).await?.into_view())
+    let sql = format!("SELECT {}, \"__start_at\", \"__end_at\" FROM (SELECT *, {seq} AS \"__start_at\", lead({seq}) OVER (PARTITION BY {key} ORDER BY {seq}) AS \"__end_at\" FROM \"{versions}\") AS __h {shown}", keep.join(", "));
+    let view = crate::engine::sql(&aux, &sql).await.map(|d| d.into_view()); // (its plan holds the table: the name can go)
+    aux.deregister_table(versions.as_str())?;
+    view
 }
 
 /// Where expectations' failed rows are counted: a merge table, a row per view, expectation and
@@ -1999,8 +2004,7 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
         });
         Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(out, kept)) as datafusion::execution::SendableRecordBatchStream
     });
-    let writes = streams.map(|rows| crate::tier::write_stream(lake, name, rows, 4_000_000, &meta.key, meta.partition.as_deref()));
-    let mut files = futures::future::try_join_all(writes).await?.concat();
+    let mut files = crate::tier::write_streams(lake, name, streams, 4_000_000, &meta.key, meta.partition.as_deref()).await?;
     files.iter_mut().for_each(|f| f.spec = meta.spec);
     let failed = std::mem::take(&mut *failed.lock().unwrap());
     let rejected = std::mem::take(&mut *rejected.lock().unwrap());
@@ -2444,6 +2448,27 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One query reads two history views (an entity's history from several sources: the flows guide): each is read under
+    /// a name of its own, which goes once it is planned, so the second isn't refused as the first's.
+    #[tokio::test]
+    async fn one_query_reads_two_history_views() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let ctx = datafusion::prelude::SessionContext::new();
+        let s = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("at", DataType::Int64, false)]));
+        let rows = RecordBatch::try_new(s.clone(), vec![Arc::new(Int64Array::from(vec![1, 1, 2])), Arc::new(Int64Array::from(vec![1, 3, 2]))]).unwrap();
+        let h = History { key: vec!["id".into()], sequence_by: "at".into(), deletes: false };
+        for name in ["a", "b"] {
+            let base = Arc::new(datafusion::datasource::MemTable::try_new(s.clone(), vec![vec![rows.clone()]]).unwrap());
+            ctx.register_table(name, history_view(&ctx, base, &h, false).await.unwrap()).unwrap();
+        }
+        let got = ctx.sql("SELECT count(*) AS n, count(__end_at) AS ended FROM (SELECT * FROM a UNION ALL SELECT * FROM b)").await.unwrap().collect().await.unwrap();
+        let n = |c: usize| got[0].column(c).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        assert_eq!((n(0), n(1)), (6, 2), "three versions each, one of each ended");
+        let names = ctx.catalog("datafusion").unwrap().schema("public").unwrap().table_names();
+        assert!(!names.iter().any(|t| t.starts_with("__versions")), "no name left behind: {names:?}");
+    }
     use crate::auth::{Principal, Role};
 
     /// A view's expectations leave rows out, and each is kept as a reject (`rejects::keep`) naming the first rule that left
@@ -2490,7 +2515,7 @@ mod tests {
     async fn a_views_ctes_and_plain_views_are_written_in() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-written-in-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let view = |sql: &str| json(&crate::ddl::StoredView { sql: sql.into(), external: false, facts: vec![], authored: None, about: Default::default(), own: Default::default() });
+        let view = |sql: &str| json(&crate::ddl::StoredView { sql: sql.into(), external: false, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] });
         lake.cat.commit(vec![(crate::ddl::query_key("vx"), view("SELECT x FROM a WHERE x > 1")), (crate::ddl::query_key("vy"), view("SELECT x FROM vx"))], &[]).await?;
         let node = crate::auth::Principal::node().scope;
         let w = |sql: &'static str| written_in(&lake, sql, &node);

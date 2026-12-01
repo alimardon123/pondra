@@ -91,6 +91,41 @@ those tools need no special client.
 [{"day":"2026-01-05","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"south","status":"open","revenue":40.0,"customers":1,"per_customer":40.0}]
 ```
 
+## Ask for measures by name
+
+`pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
+want them, the columns to break them down by, a condition, an order and a limit:
+
+```sql
+SELECT * FROM pondra.measures('sales', ['revenue', 'customers'], by => ['region'],
+  where => 'status = ''paid''', order => ['revenue DESC'], limit => 2);
+```
+
+That call becomes this query, which Pondra runs as it would run the one you write yourself:
+
+```sql
+SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers
+FROM sales WHERE status = 'paid' GROUP BY region ORDER BY revenue DESC LIMIT 2;
+```
+
+```text
+[{"region":"north","revenue":60.0,"customers":2}]
+```
+
+`by`, `where`, `order` and `limit` are each optional, and a single measure may be given as its name
+alone. An argument Pondra doesn't have, a call with no measure, a `limit` under 1, or a measure the view
+doesn't have is refused by name.
+
+MCP's `measures` tool writes the same query, and its answer gives the rows and the `sql` it wrote, so an
+agent can read how a number was asked. The shell's [`pondra measures`](/pondra/reference/cli/#pondra-measures), Python's and JavaScript's `db.measures(…)` ask the same, and the shell prints the query before its answer.
+
+A view can keep the call. This one answers with the revenue of each region every time it is read:
+
+```sql
+CREATE VIEW top_regions AS SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region']);
+SELECT * FROM top_regions ORDER BY region;
+```
+
 ## Say what it means
 
 A measure's name says what it adds up. Its label, the other words people use for it, how to show it and
@@ -194,6 +229,39 @@ writes them back as `SET TAG`, after what the thing means, and they go wherever 
 thing is who may say what it means. `tags` is no key of `SET (…)`: it is refused there, pointing at `SET TAG`, and
 so is a tag given twice in one statement or a value that isn't a quoted string.
 
+[`pondra.tags`](/pondra/sql/system-tables/#parts-and-finding-things) lists them, a row a tag, and MCP's
+`list_tables` gives each table's, view's, column's and schema's under `tags`, beside what it means:
+
+```sql
+SELECT kind, object, column_name, tag, value FROM pondra.tags ORDER BY object, column_name, tag;
+```
+
+## Ask it
+
+A verified question is a question in words and the query that answers it, kept on a view or a schema.
+Agents learn from them how this database's numbers are asked for, and people find them as they find the
+rest. The query names its numbers with `MEASURE(…)`, so a question never writes out what a number means
+itself:
+
+```sql
+ALTER VIEW sales ADD QUESTION top_regions 'Which regions sell most?' AS
+  SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region ORDER BY revenue DESC LIMIT 5;
+ALTER SCHEMA crm ADD QUESTION IF NOT EXISTS revenue_total 'What is our revenue?' AS
+  SELECT MEASURE(revenue) AS revenue FROM sales;
+SELECT object, name, comment AS question, definition FROM pondra.parts WHERE kind = 'question';
+ALTER SCHEMA crm DROP QUESTION IF EXISTS revenue_total;
+```
+
+The query is planned as it is added, so one that names a table, a column or a measure that isn't there is
+refused then, and so is one that names no measure. A name already taken is refused too: there is no
+`OR REPLACE`, so `DROP QUESTION` it and `ADD` it again. A question is kept with its view or schema:
+`SHOW CREATE` writes it back, `CREATE OR REPLACE VIEW` keeps it, and it goes with a rename, a clone and a
+drop. [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things) lists each as a part of kind
+`question`, its words as its comment and its query as its definition, and `pondra.find` finds it by its
+words. Only a view and a schema of its own keep questions; `public` has none.
+
+An agent over [MCP](/pondra/reference/mcp/) gets them with the `questions` tool, each with its query.
+
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says
@@ -241,3 +309,4 @@ join onto a view takes the view's `PRIMARY KEY` as a key.
 
 To find every measure and key in a lake, use `pondra.find` (see the [system tables](/pondra/sql/system-tables/#parts-and-finding-things)),
 or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
+To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).

@@ -171,8 +171,9 @@ fn tools() -> Value {
              or view (a stored query), or null when you may not read its key; for views, their SQL; and `about`, what its owner \
              wrote of it (COMMENT ON TABLE), such as that each row is one change to a key rather than the key's current row. \
              A table, a view and a column may also say what they mean: a label, synonyms (other words people use for it) and \
-             instructions, a column its format and unit, a table or view its hierarchy (drill levels, coarsest first); a \
-             view lists only the columns that do. `schemas` gives what the schemas of these tables say, their instructions \
+             instructions, a column its format and unit, a table or view its hierarchy (drill levels, coarsest first), and \
+             any of them its `tags`, each with its value or null (prefer what is tagged certified, avoid what is tagged \
+             deprecated); a view lists only the columns that do. `schemas` gives what the schemas of these tables say, their instructions \
              among it: read them before you query."},
         {"name": "query", "annotations": {"readOnlyHint": true}, "inputSchema": args(sql.clone(), &["sql"]),
          "description": format!("Run one SQL query. Its answer: `columns` (name and SQL type, once), `rows` as arrays in the columns' \
@@ -214,7 +215,8 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
         "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
         name if crate::find::is_tool(name) => match crate::find::mcp_sql(name, &params["arguments"]) {
-            Ok(sql) => query(app, who, &sql).await,
+            // (`measures` answers the query it wrote beside its rows, for the agent to read and to run changed)
+            Ok(sql) => query_shown(app, who, &sql, name == "measures").await,
             Err(e) => Err(e),
         },
         other => {
@@ -275,7 +277,7 @@ async fn procedures(app: &App, scope: &crate::rights::Scope) -> Vec<Value> {
 /// A procedure's name as a tool's (letters, digits, `_`, `-`; not one of the four).
 fn tool(name: &str) -> String {
     let t = name.replace('.', "__");
-    if ["list_tables", "query", "write", "changes"].contains(&t.as_str()) || crate::find::is_tool(&t) { format!("call_{t}") } else { t }
+    if ["list_tables", "query", "page", "write", "changes"].contains(&t.as_str()) || crate::find::is_tool(&t) { format!("call_{t}") } else { t }
 }
 
 /// The procedure a tool stands for.
@@ -304,7 +306,8 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
             schemas.insert(o.schema.clone());
         }
         let table = o.named(&here);
-        // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name)
+        // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name, and
+        // its tags under `tags` (`store::TAGS`) as they are kept, each with its value or null: given on purpose, S1-5b)
         let meant = |mut column: Value, about: Option<&crate::store::About>| {
             about.into_iter().flatten().for_each(|(k, v)| column[k] = v.clone());
             column
@@ -340,7 +343,10 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
 /// A query's rows as JSON. Never a write (the write tool's, and BEGIN, COMMIT and ROLLBACK too). Run as every door runs a
 /// statement (`statement::run`): in a session it reads the transaction's snapshot and its own writes, and `$name`s are
 /// the session's variables; several statements run as a script.
-async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<String> {
+async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<String> { query_shown(app, who, sql, false).await }
+
+/// `query`, and with `shown`, the query itself in its answer (`sql`).
+async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, shown: bool) -> Result<String> {
     if crate::statement::is_write(sql) {
         // (a read-only tool: Postgres's read_only_sql_transaction; one the door refuses by name gets its own refusal)
         return Err(crate::statement::refused(sql).unwrap_or_else(|| crate::codes::coded("25006", "this changes data or a transaction: use the write tool")));
@@ -352,7 +358,10 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
     // what it printed is known)
     let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
     let (out, heard) = crate::routines::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
-    let with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
+    let mut with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
+    if shown {
+        with.insert(0, ("sql", json!(sql)));
+    }
     let whole = out?;
     match whole.status.said {
         Some(v) => Ok(done(v, with).to_string()),

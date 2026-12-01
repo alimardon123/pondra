@@ -176,6 +176,11 @@ impl ExecutionPlan for KeysExec {
         Ok(Arc::new(KeysExec::new(self.input.clone(), vec![])))
     }
 
+    // (with none: the filters here would keep the last run's keys, the module's doc)
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(KeysExec::new(self.input.clone(), vec![])))
+    }
+
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
     }
