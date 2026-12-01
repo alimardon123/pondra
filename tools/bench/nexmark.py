@@ -3,30 +3,38 @@
 auctions and bids, and the queries Flink's own suite runs over them.
 
 The three streams have one definition (`STREAMS`), rendered as Flink SQL over a datagen sequence
-and as the DuckDB SQL that makes the rows Pondra is sent, so both engines see the same events. In
+and as the DuckDB SQL that makes the rows Pondra and Feldera are sent, so every engine sees the same events. In
 each block of 50 events come a person, three auctions, then 46 bids (Nexmark's proportions). A bid
 goes to one of the last 100 auctions, by one of the last 50 people. Flink makes the events in its
 own process (datagen: no ingest cost). Pondra takes them over HTTP as Arrow batches, as a real
-stream arrives. The time is from the first event until every query's answer is out, with windows
+stream arrives; Feldera (`--engines feldera`, a running pipeline-manager at --feldera-api) over its HTTP
+input as Parquet, the same rows in the same order, its views in Feldera's SQL (`feldera` in QUERIES). The time is from the first event until every query's answer is out, with windows
 and sessions closed by the stream's end: `secs` with every query at once (Flink: one job of all of
-them over one set of sources; Pondra: every view on one node), `alone_s` each by itself (Flink's
-job start included, its JVM's not; Pondra with `--alone`), and Pondra's `done_s`, when each
-answer was right while all of them ran. Pondra's answers are checked against DuckDB's over the
-same events, and Flink's streams against DuckDB's rows (`--check`).
+them over one set of sources; Pondra and Feldera: every view in one node or pipeline), `alone_s` each
+by itself (with `--alone`; Flink's job start included, its JVM's not; Feldera's compile not), and
+`done_s`, when each answer was right while all of them ran. Pondra's and Feldera's answers are
+checked against DuckDB's over the same events, and Flink's streams against DuckDB's rows (`--check`).
+Feldera keeps a window's answer current as rows come instead of emitting it once closed, so its
+answers are DuckDB's over every row, the closing ones too. Each engine's own processes are metered:
+`cpu_s` (CPU-seconds) and `peak_rss_mb` (Pondra's node, Flink's JVM and driver, Feldera's pipeline by
+its own stats), the loading client never. Events are made before any clock into a temporary folder
+and read from there (100M events are about 15 GB).
 
 Three of Flink's queries are left out, each for a reason other than SQL: q6 (Flink doesn't run
 it), q10 (it writes files), q12 (processing-time windows: answers depend on the machine's clock).
 
-  nexmark.py [--events 10000000] [--engines pondra,flink] [--only q3,q9] [--alone] [--check] [--flink-state rocksdb|heap]
+  nexmark.py [--events 10000000] [--engines pondra,flink,feldera] [--only q3,q9] [--alone] [--check] [--flink-state rocksdb|heap]
              [--flink-remote HOST:PORT --flink-parallelism P] [--pondra-nodes HOST:PORT,...]
+             [--feldera-api http://127.0.0.1:8080] [--feldera-workers N]
   (Flink: PyFlink 2.3 in $FLINK_PYTHON, or /home/claude/venv-flink; its state in RocksDB as Flink's own Nexmark
   setup keeps it, or on the heap, faster alone, which at 10M events on 15 GB failed with all twenty at once)
   On a cluster (tools/cloud/flink.sh's, cluster.sh's): --flink-remote is the JobManager's REST address, P its slots;
   --pondra-nodes the nodes' HTTP addresses, sent PONDRA_ADMIN_TOKEN. The lake is shared, so a cluster run drops
   its tables and views at the end.
 """
-import argparse, http.client, io, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, atexit, http.client, io, json, os, re, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import procstat
 
 BASE_MS = 1_790_000_000_000  # (the stream's first event time)
 PER_MS = 10                  # (events per millisecond of event time: 10,000 a second)
@@ -111,7 +119,7 @@ def duck_rows(stream, start, end):
     """Rows `start` to `end` of a stream, by DuckDB, as Arrow."""
     import duckdb
     cols = ", ".join(f"{sql} AS {c}" for c, _, sql in columns(stream, Dialect(False)))
-    return duckdb.connect().execute(f"SELECT {cols} FROM range({start}, {end}) r(k)").to_arrow_table()
+    return duckdb.connect().sql(f"SELECT {cols} FROM range({start}, {end}) r(k)").to_arrow_table()
 
 
 CLOSE_MS = 10**8  # (the closing events come this much event time after the stream: a day and more)
@@ -142,6 +150,7 @@ QUERIES = {
     "q0": dict(  # pass through
         flink="SELECT auction, bidder, price, date_time, extra FROM bid",
         pondra=["CREATE MATERIALIZED VIEW q0 AS SELECT auction, bidder, price, date_time, extra FROM bid"],
+        feldera=["CREATE MATERIALIZED VIEW q0 AS SELECT auction, bidder, price, date_time, extra FROM bid"],
         duck="SELECT auction, bidder, price, date_time, extra FROM bid",
         fp="count(*) AS n, sum(auction) AS a, sum(price) AS p, sum(length(extra)) AS x"),
     "q1": dict(  # currency conversion
@@ -344,39 +353,75 @@ def side_input():
     return pa.table({"id": pa.array(range(10000), pa.int64()), "label": pa.array([f"label-{i % 97}" for i in range(10000)])})
 
 
-def events(n, chunk=500_000):
-    """The stream in event order, a chunk at a time: `[(table, Arrow IPC bytes)]`, made before the clock starts."""
+_EVENTS = {}
+
+
+def events(n, fmt="arrow", chunk=500_000):
+    """The stream in event order, a chunk a file: `[(table, path)]`, made before any clock starts and kept for this
+    process's later runs. `arrow`: an Arrow IPC stream (Pondra's /append); `parquet`: uncompressed Parquet, strings
+    as large_string (Feldera's ingress)."""
+    if (n, fmt) in _EVENTS:
+        return _EVENTS[(n, fmt)]
     import pyarrow as pa
+    d = tempfile.mkdtemp(prefix=f"nexmark-{fmt}-")
+    atexit.register(shutil.rmtree, d, True)
     out, blocks = [], n // 50
     for b0 in range(0, blocks, chunk // 50):
         b1 = min(blocks, b0 + chunk // 50)
         for s, (per, _, _) in STREAMS.items():
-            buf = io.BytesIO()
-            t = duck_rows(s, b0 * per, b1 * per)
-            with pa.ipc.new_stream(buf, t.schema) as w:
-                w.write_table(t)
-            out.append((s, buf.getvalue()))
+            path = os.path.join(d, f"{len(out):06d}-{s}.{fmt}")
+            with open(path, "wb") as f:
+                f.write(encode(duck_rows(s, b0 * per, b1 * per), fmt))
+            out.append((s, path))
+    _EVENTS[(n, fmt)] = out
     return out
 
 
-def model(n, names):
-    """Each query's answer by DuckDB over the same events, its fingerprint."""
-    import duckdb, pyarrow as pa
-    d = duckdb.connect()
-    close = closing()
-    for s in STREAMS:
-        rows = duck_rows(s, 0, counts(n)[s])
-        d.register(f"{s}_regular", rows)
-        d.register(f"{s}_all", pa.concat_tables([rows, close[s].select(rows.column_names).cast(rows.schema)]))
-    d.register("side_input", side_input())
-    out = {}
-    for name in names:
-        q = QUERIES[name]
-        tables = "regular" if q["regular"] else "all"
+def encode(t, fmt):
+    """An Arrow table as one request's body."""
+    import pyarrow as pa
+    buf = io.BytesIO()
+    if fmt == "parquet":
+        import pyarrow.parquet as pq
+        t = t.cast(pa.schema([pa.field(f.name, pa.large_string() if pa.types.is_string(f.type) else f.type) for f in t.schema]))
+        pq.write_table(t, buf, compression="none")
+    else:
+        with pa.ipc.new_stream(buf, t.schema) as w:
+            w.write_table(t)
+    return buf.getvalue()
+
+
+def body(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+_MODEL = {}
+
+
+def model(n, names, closed=True):
+    """Each query's answer by DuckDB over the same events, its fingerprint. `closed`: for engines that emit a window or
+    session once the stream closes it (Pondra, Flink), a `regular` query is over the stream without its closing events;
+    not closed (Feldera), every query is over all the rows. DuckDB makes the rows from the SQL `events` uses (views
+    over `range`), so they never sit in memory."""
+    import duckdb
+    todo = [x for x in names if (n, closed, x) not in _MODEL]
+    if todo:
+        d = duckdb.connect()
+        close = closing()
         for s in STREAMS:
-            d.execute(f"CREATE OR REPLACE TEMP VIEW {s} AS SELECT * FROM {s}_{tables}")
-        out[name] = fingerprint(d.execute(f"SELECT {q['fp']} FROM ({q['duck']}) r").fetchone(), q)
-    return out
+            cols = ", ".join(f"{sql} AS {c}" for c, _, sql in columns(s, Dialect(False)))
+            d.execute(f"CREATE VIEW {s}_regular AS SELECT {cols} FROM range(0, {counts(n)[s]}) r(k)")
+            d.register(f"{s}_close", close[s])
+            d.execute(f"CREATE VIEW {s}_all AS SELECT * FROM {s}_regular UNION ALL BY NAME SELECT * FROM {s}_close")
+        d.register("side_input", side_input())
+        for name in todo:
+            q = QUERIES[name]
+            tables = "regular" if q["regular"] and closed else "all"
+            for s in STREAMS:
+                d.execute(f"CREATE OR REPLACE TEMP VIEW {s} AS SELECT * FROM {s}_{tables}")
+            _MODEL[(n, closed, name)] = fingerprint(d.execute(f"SELECT {q['fp']} FROM ({q['duck']}) r").fetchone(), q)
+    return {x: _MODEL[(n, closed, x)] for x in names}
 
 
 def fingerprint(row, q):
@@ -393,6 +438,31 @@ def same(got, want):
     if not isinstance(got, list) or len(got) != len(want):
         return False
     return all(g == w or (g is not None and w is not None and abs(g - w) <= 1e-11 * max(1.0, abs(w))) for g, w in zip(got, want))
+
+
+def settle(names, read, want, t0, sent):
+    """Each query's answer read (`read(name)`: its fingerprint row) until it is DuckDB's: `(done, got)`, `done` the
+    seconds from `t0` each was first right, `got` the last answer read."""
+    done, got = {}, {}
+    deadline = time.time() + max(600, 5 * sent)  # (an answer still wrong by then is reported with what it was)
+    while len(done) < len(names) and time.time() < deadline:
+        for name in names:
+            if name in done:
+                continue
+            try:
+                got[name] = fingerprint(read(name), QUERIES[name])
+            except Exception as e:
+                got[name] = str(e)[:200]
+            if same(got[name], want[name]):
+                done[name] = round(time.time() - t0, 2)
+        time.sleep(0.2)
+    return done, got
+
+
+def result(engine, n, t0, sent, done, got, want, refused):
+    secs = time.time() - t0
+    return {"engine": engine, "events": n, "secs": round(secs, 2), "events_per_s": round(n / secs), "sent_s": round(sent, 2),
+            "done_s": done, "wrong": {k: {"got": got.get(k), "duckdb": w} for k, w in want.items() if k not in done}, "refused": refused}
 
 
 def call(addr, method, path, body=b"", timeout=30, headers=None):
@@ -437,7 +507,7 @@ def pondra(n, names, port=8290, nodes=None):
     DDL and the reads to its leader, the appends dealt round-robin over all its nodes, each node its own producer per stream
     (`nexmark-{s}-{run}-{i}`, `run` a random tag) and seq counter, so exactly-once seqs never collide (a follower takes an append and sends its flush to
     the leader, which sequences it per producer: src/server.rs `append`, src/log.rs)."""
-    import pyarrow as pa, harness
+    import harness
     arrow = {"content-type": "application/vnd.apache.arrow.stream"}
     asked, remote, run = list(names), nodes is not None, os.urandom(4).hex()  # (run: a cluster's producers are this run's own, see below)
     if remote:
@@ -455,10 +525,7 @@ def pondra(n, names, port=8290, nodes=None):
         for s in STREAMS:
             q(f"CREATE TABLE {s} (" + ", ".join(f"{c} {t}" for c, t, _ in columns(s, Dialect(False))) + ")")
         q("CREATE TABLE side_input (id BIGINT, label VARCHAR)")
-        buf = io.BytesIO()
-        with pa.ipc.new_stream(buf, side_input().schema) as w:
-            w.write_table(side_input())
-        call(lead, "POST", "/append/side_input?producer=side&seq=1", buf.getvalue(), headers={**auth, **arrow})
+        call(lead, "POST", "/append/side_input?producer=side&seq=1", encode(side_input(), "arrow"), headers={**auth, **arrow})
         refused = {}
         for name in names:
             for stmt in QUERIES[name]["pondra"]:
@@ -479,34 +546,19 @@ def pondra(n, names, port=8290, nodes=None):
             producer = f"nexmark-{s}-{run}-{i}" if remote else f"nexmark-{s}"  # (a lake keeps each producer's last seq after its tables go: a run's are its own)
             call(nodes[i], "POST", f"/append/{s}?producer={producer}&seq={seqs[(s, i)]}", body, timeout=timeout, headers={**auth, **arrow})
 
+        cpu0 = None if remote else procstat.cpu_s(node.p.pid)
         t0 = time.time()
-        for s, body in stream:
-            send(s, body)
+        for s, path in stream:
+            send(s, body(path))
         sent = time.time() - t0
         for s, t in closing().items():
-            buf = io.BytesIO()
-            t = t.select([c for c, _, _ in columns(s, Dialect(False))])
-            with pa.ipc.new_stream(buf, t.schema) as w:
-                w.write_table(t)
-            send(s, buf.getvalue())
-        done, got = {}, {}
-        deadline = time.time() + max(600, 5 * sent)  # (an answer still wrong by then is reported with what it was)
-        while len(done) < len(names) and time.time() < deadline:
-            for name in names:
-                if name in done:
-                    continue
-                try:
-                    got[name] = fingerprint(q(f"SELECT {QUERIES[name]['fp']} FROM {QUERIES[name]['read']}")[0], QUERIES[name])
-                except Exception as e:
-                    got[name] = str(e)[:200]
-                if same(got[name], want[name]):
-                    done[name] = round(time.time() - t0, 2)
-            time.sleep(0.2)
-        secs = time.time() - t0
-        out = {"engine": "pondra", "events": n, "secs": round(secs, 2), "events_per_s": round(n / secs), "sent_s": round(sent, 2),
-               "done_s": done, "wrong": {k: {"got": got.get(k), "duckdb": want[k]} for k in names if k not in done}, "refused": refused}
+            send(s, encode(t.select([c for c, _, _ in columns(s, Dialect(False))]), "arrow"))
+        done, got = settle(names, lambda x: q(f"SELECT {QUERIES[x]['fp']} FROM {QUERIES[x]['read']}")[0], want, t0, sent)
+        out = result("pondra", n, t0, sent, done, got, want, refused)
         if remote:
             out["nodes"] = len(nodes)
+        else:
+            out.update(cpu_s=round(procstat.cpu_s(node.p.pid) - cpu0, 1), peak_rss_mb=round(procstat.peak_mb(node.p.pid)))
         return out
     finally:
         if remote:
@@ -516,14 +568,54 @@ def pondra(n, names, port=8290, nodes=None):
             shutil.rmtree(lake, ignore_errors=True)
 
 
-def flink(n, names, venv=os.environ.get("FLINK_PYTHON", "/home/claude/venv-flink/bin/python"), check=False, state="rocksdb", remote=None, parallelism=None):
-    """Each query alone, then all of them over one source (`flink_nexmark.py`). `remote`: a running cluster's REST address
+FELDERA_API = "http://127.0.0.1:8080"
+# Each stream's event time with a lateness, as Feldera's own Nexmark tables have it (its benchmark/feldera-sql): the rows
+# come in time order, so none is dropped, and it lets Feldera forget a window's state once the stream is past it.
+FELDERA_LATENESS = "LATENESS INTERVAL 4 SECONDS"
+
+
+def feldera_program(names):
+    """A Feldera pipeline's SQL: the streams as `columns` gives them, q13's side input and each query's views."""
+    tables = [f"CREATE TABLE {s} (" + ", ".join(f"{c} {t}" + (f" NOT NULL {FELDERA_LATENESS}" if c == "date_time" else "")
+                                               for c, t, _ in columns(s, Dialect(False))) + ");" for s in STREAMS]
+    return "\n".join(tables + ["CREATE TABLE side_input (id BIGINT, label VARCHAR);"] + [v.rstrip(";") + ";" for x in names for v in QUERIES[x]["feldera"]])
+
+
+def feldera(n, names, api=FELDERA_API, workers=None, storage=False):
+    """One Feldera pipeline of every query asked (`feldera_api`), compiled before any clock, sent the same chunks as
+    Pondra but as Parquet. An answer is read by an ad-hoc query (Feldera's DataFusion over the materialized view), from
+    the moment the pipeline says every row sent is in every view. `storage`: its state on disk, not only in memory."""
+    import feldera_api
+    refused = {x: "no Feldera SQL here" for x in names if "feldera" not in QUERIES[x]}
+    names = [x for x in names if x not in refused]
+    p = feldera_api.Pipeline(api, "nexmark", feldera_program(names), workers or os.cpu_count(), storage=storage)
+    try:
+        p.start()
+        p.wait([p.push("side_input", encode(side_input(), "parquet"))])
+        want = model(n, names, closed=False)  # (Feldera's windows are current, not emitted once closed)
+        stream = events(n, "parquet")
+        cpu0, peak = p.stats()[0], procstat.Peak(read=lambda: p.stats()[1], every=0.5)
+        t0 = time.time()
+        tokens = [p.push(s, body(path)) for s, path in stream]
+        sent = time.time() - t0
+        p.wait(tokens + [p.push(s, encode(t, "parquet")) for s, t in closing().items()])
+        done, got = settle(names, lambda x: p.query(f"SELECT {QUERIES[x]['fp']} FROM {QUERIES[x]['read']}")[0], want, t0, sent)
+        out = result("feldera", n, t0, sent, done, got, want, refused)
+        out.update(version=p.version, workers=workers or os.cpu_count(), storage=storage, compile_s=p.compile_s,
+                   cpu_s=round(p.stats()[0] - cpu0, 1), peak_rss_mb=round(peak.stop()))
+        return out
+    finally:
+        p.drop()
+
+
+def flink(n, names, venv=os.environ.get("FLINK_PYTHON", "/home/claude/venv-flink/bin/python"), check=False, state="rocksdb", remote=None, parallelism=None, alone=False):
+    """All the queries over one source (`flink_nexmark.py`), and with `alone` each by itself first. `remote`: a running cluster's REST address
     (`--flink-remote`), whose slots are `parallelism`; else a MiniCluster in this machine's Flink."""
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flink_nexmark.py")
     d = Dialect(True)
     spec = {"counts": counts(n), "streams": {s: [(c, t, sql) for c, t, sql in columns(s, d)] for s in STREAMS},
             "queries": {k: QUERIES[k]["flink"] for k in names}, "side_input": [[i, f"label-{i % 97}"] for i in range(10000)], "check": check,
-            "state": state, "managed": f"{max(ram_gb() // 3, 1)}g", "remote": remote, "parallelism": parallelism}
+            "alone": alone, "state": state, "managed": f"{max(ram_gb() // 3, 1)}g", "remote": remote, "parallelism": parallelism}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(spec, f)
     # Flink's heap, unless JVM_ARGS says otherwise (flink_nexmark.py says why): two thirds of the machine's memory with
@@ -560,11 +652,14 @@ if __name__ == "__main__":
     ap.add_argument("--events", type=int, default=10_000_000)
     ap.add_argument("--engines", default="pondra,flink")
     ap.add_argument("--only", default=",".join(QUERIES))
-    ap.add_argument("--alone", action="store_true", help="Pondra: each query by itself too, after all of them at once")
+    ap.add_argument("--alone", action="store_true", help="each query by itself too (Pondra, Feldera: after all of them at once, a node or pipeline each)")
     ap.add_argument("--check", action="store_true", help="Flink's streams against DuckDB's rows, then stop")
     ap.add_argument("--flink-state", default="rocksdb", choices=["rocksdb", "heap"], help="where Flink keeps state (rocksdb: as Flink's own Nexmark setup)")
     ap.add_argument("--flink-remote", metavar="HOST:PORT", help="Flink: a running cluster's REST address (flink.sh's JobManager, port 7121), not a local MiniCluster")
     ap.add_argument("--flink-parallelism", type=int, help="Flink: the job's parallelism (a local run's default is 2; a cluster's is its slots, required with --flink-remote)")
+    ap.add_argument("--feldera-api", default=FELDERA_API, help="Feldera: a running pipeline-manager's address (tools/cloud/feldera.sh)")
+    ap.add_argument("--feldera-workers", type=int, help="Feldera: a pipeline's worker threads (default: this machine's cores)")
+    ap.add_argument("--feldera-storage", action="store_true", help="Feldera: state on disk too (its advice for state bigger than memory)")
     ap.add_argument("--pondra-nodes", metavar="HOST:PORT,...", help="Pondra: a running cluster's HTTP addresses (port 8080), not one local node; PONDRA_ADMIN_TOKEN is sent to each")
     a = ap.parse_args()
     if a.flink_remote and not a.flink_parallelism:
@@ -573,10 +668,23 @@ if __name__ == "__main__":
     if a.check:
         print(json.dumps(check_streams(a.events)), flush=True)
         sys.exit(0)
+    run = {"pondra": lambda ns: pondra(a.events, ns, nodes=nodes),
+           "feldera": lambda ns: feldera(a.events, ns, a.feldera_api, a.feldera_workers, a.feldera_storage),
+           "flink": lambda ns: flink(a.events, ns, state=a.flink_state, remote=a.flink_remote, parallelism=a.flink_parallelism, alone=a.alone)}
+
+    def guarded(e, ns):
+        """An engine's run, or what stopped it (the other engines still run)."""
+        try:
+            return run[e](ns)
+        except Exception as x:
+            return {"engine": e, "error": f"{type(x).__name__}: {x}"[:2000], "done_s": {}, "wrong": {}, "refused": {}}
+
     for e in a.engines.split(","):
-        out = pondra(a.events, names, nodes=nodes) if e == "pondra" else flink(a.events, names, state=a.flink_state, remote=a.flink_remote, parallelism=a.flink_parallelism)
-        if e == "pondra" and a.alone:
-            each = {k: pondra(a.events, [k], nodes=nodes) for k in names if k not in out["refused"]}
+        out = guarded(e, names)
+        if a.alone and e != "flink":  # (Flink runs each alone in its own driver, flink_nexmark.py)
+            each = {k: guarded(e, [k]) for k in names if k not in out["refused"]}
             out["alone_s"] = {k: r["done_s"][k] for k, r in each.items() if k in r["done_s"]}
-            out["wrong"].update({f"{k} alone": r["wrong"][k] for k, r in each.items() if k in r["wrong"]})
+            out["alone_cpu_s"] = {k: r.get("cpu_s") for k, r in each.items()}
+            out["alone_peak_mb"] = {k: r.get("peak_rss_mb") for k, r in each.items()}
+            out["wrong"].update({f"{k} alone": r.get("error") or r["wrong"].get(k) or r["refused"].get(k) for k, r in each.items() if k not in r["done_s"]})
         print(json.dumps(out), flush=True)
