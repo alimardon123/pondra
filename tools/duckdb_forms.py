@@ -130,6 +130,9 @@ FORMS = {
     "ANTI JOIN": "SELECT * FROM u ANTI JOIN w ON u.id = w.id",
     "a column wins over a lateral alias of its name": "SELECT id + 10 AS y, y || '!' AS b FROM u",
     "SEMI JOIN … USING, ANTI JOIN with a NULL key": "SELECT * FROM u SEMI JOIN (SELECT 2 AS id) v USING (id) UNION ALL SELECT * FROM u ANTI JOIN (SELECT NULL::INTEGER AS id) v ON u.id = v.id",
+    "range table function": "SELECT * FROM range(3)",
+    "generate_series table function": "SELECT * FROM generate_series(1, 3)",
+    "a series named by its alias (Postgres's too)": "SELECT bid, r FROM generate_series(1, 2) AS bid, range(2) AS r",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -151,8 +154,6 @@ GAPS = {
     "DESCRIBE a table": ("DESCRIBE u", "2026-12-15", "differs", "DESCRIBE answers DataFusion's three columns with Arrow's type names (Int32, Utf8View), not DuckDB's six with SQL's"),
     "DESCRIBE a query": ("DESCRIBE SELECT id FROM u", "2026-12-15", "differs", "as DESCRIBE a table"),
     "SHOW TABLES": ("SHOW TABLES", "2026-12-15", "differs", "SHOW TABLES lists every schema's tables, information_schema's too, in four columns; DuckDB's lists the current schema's names"),
-    "range table function": ("SELECT * FROM range(3)", "2026-12-15", "named", "the column is `value`, DuckDB's and Postgres's name it after the function (and after a table alias, L3's ask)"),
-    "generate_series table function": ("SELECT * FROM generate_series(1, 3)", "2026-12-15", "named", "as range"),
     "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
     "unnest recursive": ("SELECT unnest([[1, 2], [3]], recursive := true) AS v", "2027-01-15", "refused", "unnest(…, recursive := true)"),
     "list_* functions": ("SELECT list_sum([1,2,3]) AS a, list_sort([3,1,2]) AS b, list_distinct([1,1,2]) AS c, list_reduce([1,2,3], (a, b) -> a + b) AS d", "2026-12-15", "refused", "list_reduce"),

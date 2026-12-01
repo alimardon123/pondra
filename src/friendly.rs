@@ -59,7 +59,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
         "timestamp_ntz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
-        "regexp_full_match", "make_timestamp", "semi", "anti",
+        "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range",
     ];
     forms.extend(tables);
     vec![
@@ -137,7 +137,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -913,6 +913,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
             unparen(query);
         }
         unalias(s)?; // (`DELETE FROM t AS d`: `d.col` is `t.col` in the rows' query, which names the table)
+        series_names(s);
     }
     let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new() };
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
@@ -938,6 +939,46 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         crate::lateral_join::rewrite(s)?;
     }
     Ok(before != stmts) // (a LATERAL join rewritten changes the statement, so it counts here too)
+}
+
+/// Postgres's and DuckDB's name for the column of `generate_series(…)`, and DuckDB's for `range(…)`, in a FROM: the
+/// function's name, or the table's alias when it has one and no column list (`FROM generate_series(1, 3) AS bid` is a
+/// column `bid`), where DataFusion names it `value`. A statement that reads a `value` anywhere keeps DataFusion's name,
+/// so a query written for it (`range(1, 40000) a … a.value`) answers as it did (scales1201/D1, and L3's ask).
+fn series_names(s: &mut Statement) {
+    let mut reads_value = false;
+    let _ = crate::walk::visit_expressions(s, |e| {
+        reads_value |= match e {
+            Expr::Identifier(i) => i.value.eq_ignore_ascii_case("value"),
+            Expr::CompoundIdentifier(p) => p.last().is_some_and(|i| i.value.eq_ignore_ascii_case("value")),
+            _ => false,
+        };
+        ControlFlow::<()>::Continue(())
+    });
+    if reads_value {
+        return;
+    }
+    struct Named;
+    impl VisitorMut for Named {
+        type Break = ();
+        fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, args: Some(_), alias, .. } = t {
+                let called = match name.0.as_slice() {
+                    [p] => p.as_ident().filter(|i| i.quote_style.is_none()).map(|i| i.value.to_lowercase()),
+                    _ => None,
+                };
+                if let Some(f @ ("generate_series" | "range")) = called.as_deref() {
+                    match alias {
+                        Some(a) if a.columns.is_empty() => a.columns = vec![TableAliasColumnDef { name: a.name.clone(), data_type: None }],
+                        Some(_) => {}
+                        None => *alias = Some(TableAlias { explicit: true, name: Ident::with_quote('"', f), columns: vec![TableAliasColumnDef { name: Ident::with_quote('"', f), data_type: None }], at: None }),
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = crate::walk::visit_mut(s, &mut Named);
 }
 
 tokio::task_local! {
@@ -2987,6 +3028,21 @@ mod tests {
         assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
         assert!(!later_aliases(&select("SELECT id AS a, y FROM u ORDER BY a")));
         assert!(wants_aliases("SELECT id + 1 AS a, a * 10 AS b FROM u") && !wants_aliases("SELECT id AS a FROM u ORDER BY a"));
+    }
+
+    #[test]
+    fn a_series_column_is_named_by_its_function_or_its_alias() {
+        // (Postgres's and DuckDB's names, where DataFusion's is `value`; a statement that reads `value` keeps it)
+        let named = |sql: &str| {
+            let mut st = crate::parsed::read(sql).unwrap().remove(0);
+            series_names(&mut st);
+            st.to_string()
+        };
+        assert_eq!(named("SELECT bid FROM generate_series(1, 3) AS bid"), "SELECT bid FROM generate_series(1, 3) AS bid (bid)");
+        assert_eq!(named("SELECT * FROM range(3)"), "SELECT * FROM range(3) AS \"range\" (\"range\")");
+        assert_eq!(named("SELECT * FROM generate_series(1, 2) t(v)"), "SELECT * FROM generate_series(1, 2) AS t (v)");
+        assert_eq!(named("SELECT a.value FROM range(1, 4) a"), "SELECT a.value FROM range(1, 4) AS a");
+        assert_eq!(named("SELECT value FROM generate_series(1, 3)"), "SELECT value FROM generate_series(1, 3)");
     }
 
     #[test]
