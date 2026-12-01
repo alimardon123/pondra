@@ -25948,6 +25948,18 @@ def measures():
     info["measures_call"] = [by_hand, call_rows, hand_two, call_two, refused_measures, [mcp_answer, mcp_sql], top_made, top_rows]
     checks["pondra.measures in a view: the view keeps its call and answers when read"] = \
         top_made[0] == 200 and isinstance(top_rows, list) and top_rows == by_hand
+    # the shell's `pondra measures` (the query on stderr, then its answer) and Python's db.measures ask the same (S1-7d)
+    shell = subprocess.run([BIN, "measures", "--dir", lake, "sales", "revenue", "--by", "region", "--order", "region", "--format", "agent"],
+                           capture_output=True, text=True, env=node.env, timeout=120)
+    shell_said = _try(lambda: json.loads(shell.stdout)) or {}
+    shell_rows = [dict(zip([c["name"] for c in shell_said.get("columns", [])], r)) for r in shell_said.get("rows", [])]
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
+    import pondra
+    py_rows = _try(lambda: pondra.connect(f"http://127.0.0.1:{A.port}").measures("sales", "revenue", by="region", order="region"))
+    info["measures_clients"] = [shell.returncode, shell.stderr[-400:], shell_rows, py_rows]
+    checks["pondra measures (shell) prints the query it writes, then the same rows; Python's db.measures gives them too"] = \
+        shell.returncode == 0 and shell.stderr.strip().splitlines()[:1] == [HAND_1] and filled(shell_rows) == filled(by_hand) and len(shell_rows) > 0 \
+        and filled(py_rows) == filled(by_hand)
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
