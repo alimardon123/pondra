@@ -51,3 +51,21 @@ SELECT id, v FROM mk
 ----
 1 a
 2 c
+
+# An upsert of text keys holding a quote and a backslash finds their rows (its target read narrowed to its keys, each
+# quoted as quote_literal quotes it).
+statement ok
+CREATE TABLE tk (id TEXT PRIMARY KEY, v INT)
+
+statement count 2
+INSERT INTO tk VALUES ('a\b', 1), ('o''k', 1)
+
+statement ok
+INSERT INTO tk VALUES ('a\b', 2), ('o''k', 2), ('c', 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+query TI rowsort
+SELECT id, v FROM tk
+----
+a\b 2
+c 2
+o'k 2
