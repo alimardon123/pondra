@@ -279,9 +279,6 @@ fn blocking_threads() -> String { // (tokio's own on Windows, where a child's pi
     if cfg!(windows) { 512 } else { 16.max(4 * crate::env::cores()) }.to_string()
 }
 fn cores() -> String { crate::env::cores().to_string() }
-fn inline_kb() -> String { // (a megabyte where commits are replicated: the followers' copies, `log.rs`)
-    if crate::env::value::<usize>("PONDRA_REPLICAS") > 1 { "1024" } else { "64" }.to_string()
-}
 fn procedures() -> String { (4 * crate::env::cores()).to_string() } // (`python.rs`)
 fn queries() -> String { (4 * crate::env::cores()).max(16).to_string() } // (`app.rs`)
 fn view_runs() -> String { (crate::env::cores() / 2).max(2).to_string() } // (`views.rs`)
@@ -291,6 +288,7 @@ use Unset::{Is, No, Of};
 
 /// The node's own settings, which the `settings` extension adds (an extension's own are beside its code).
 pub const CORE: &[Setting] = &[
+    node("PONDRA_ACK", Text, No), // (`pondra serve --ack`, auto by default there; unset: PONDRA_REPLICAS decides, `replica::Ack`)
     node("PONDRA_ADMIN_TOKEN", Secret, No).flag("write-token", ""),
     node("PONDRA_ADMIN_TOKEN_PREVIOUS", Secret, No),
     node("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", Bool, No),
@@ -342,7 +340,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_HISTORY_DAYS", Days, Is("7")),
     node("PONDRA_HISTORY_RATE", Int, Is("500")),
     node("PONDRA_HOT_GB", Gb, No),
-    node("PONDRA_INLINE_KB", Kb, Of(inline_kb)),
+    node("PONDRA_INLINE_KB", Kb, No), // (64, or 1024 while acks count followers' copies: `log::inline_bytes`)
     node("PONDRA_JOIN_ORDER", Int, Is("2")),
     node("PONDRA_KAFKA_GROUP_DAYS", Days, Is("7")),
     test("PONDRA_KEEP_AT_ONCE", Int, No),

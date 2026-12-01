@@ -410,8 +410,11 @@ def questions(v):
     """What a lake of release `v` is asked, as {name: SQL}."""
     qs = {f"rows of {r}": f"SELECT * FROM {r}" for r in relations(v)}
     kind = ", table_type" if since(v, "0.26.0") else ""  # (before 0.26 a table was a VIEW there: invariant 132)
-    qs["tables"] = f"SELECT table_schema, table_name{kind} FROM information_schema.tables WHERE table_schema NOT IN ('information_schema', 'pg_catalog')"
-    qs["columns"] = "SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema NOT IN ('information_schema', 'pg_catalog')"
+    # (`__versions` left out: a release before 12-01 left that name, which a history view's versions were read under, in
+    # the catalog once one was read; this build takes it away once the view is planned, `views::history_view`)
+    shown = "table_schema NOT IN ('information_schema', 'pg_catalog') AND table_name <> '__versions'"
+    qs["tables"] = f"SELECT table_schema, table_name{kind} FROM information_schema.tables WHERE {shown}"
+    qs["columns"] = f"SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE {shown}"
     qs["a macro"] = "SELECT plus1(41) AS a"
     if since(v, "0.24.0"):
         qs["a function"] = "SELECT twice(21) AS a"

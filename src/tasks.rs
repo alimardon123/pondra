@@ -102,7 +102,7 @@ pub async fn run_all(lake: &Lake, members: &dyn Members, log: &Log) -> Result<()
             if let Ok(kept) = lake.state::<Kept>() {
                 kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let src = Src { producer, seq: hwm, prev: Some(done) }; // output + progress, if progress is still `done`
+            let src = Src { producer, seq: hwm, prev: Some(done), door: false }; // output + progress, if progress is still `done`
             runs.push(log.append(task.target.clone(), src, batch));
         }
     }
