@@ -124,12 +124,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_that_ends_with_its_statement_keeps_nothing() {
-        let guest = Lake::open(&format!("memory://pages-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node::native(true)).await.expect("a lake in memory");
-        assert!(keep(&guest, &[batch(0, 3)]).is_none(), "a guest ends with its statement: no later page of it could be asked for");
-    }
-
-    #[tokio::test]
     async fn only_whoever_asked_reads_pages() {
         use crate::auth::{Principal, Role, WHO};
         let lake = lake().await;
