@@ -1458,7 +1458,8 @@ fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::
 /// as it is, and writes it itself.
 async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, mut maker: Maker) -> Result<Vec<RecordBatch>> {
     let schema = stream.schema();
-    let mut prefix: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(out.into_iter().map(|b| maker.lean(b))).into();
+    let out = out.into_iter().map(|b| maker.lean(b)).collect();
+    let mut prefix: std::collections::VecDeque<RecordBatch> = maker.pieces(out).into();
     let first = match prefix.pop_front() {
         Some(piece) => Some((maker.part(Some(&piece))?, piece.num_rows() as u64)),
         None => None,
@@ -1568,7 +1569,7 @@ async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<R
             }
         }
         held.try_grow(size).map_err(|_| too_big(pool))?;
-        for piece in crate::answer::pieces(ready) {
+        for piece in maker.pieces(ready) {
             rows += piece.num_rows() as u64;
             step_to(maker, tx, Some(&piece)).await?;
         }
@@ -1611,6 +1612,16 @@ impl Maker {
         match self {
             Maker::Encoded(enc, _) => enc.lean(b),
             Maker::Rows(_) => b,
+        }
+    }
+
+    /// `lean`ed batches as the pieces they go in: a format's put together up to a piece (`answer::pieces`: fewer, bigger
+    /// bodies to write), rows as they are. Postgres's door writes each row as its own DataRow, so one batch of them or four
+    /// make the same bytes, and putting them together would only copy every byte once more.
+    fn pieces(&self, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+        match self {
+            Maker::Encoded(..) => crate::answer::pieces(batches),
+            Maker::Rows(_) => batches,
         }
     }
 
