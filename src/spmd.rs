@@ -898,13 +898,12 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bo
     Ok(None)
 }
 
-/// Forget shuffle `id` here, and tell the other members to forget it: the nodes that kept its buckets let them go now.
-/// Its run's end calls it, however the run ended (`Ends`): given up, answered (a member stood in for keeps its part's job
-/// otherwise), or dropped. The others are told aside, each given `GONE_AFTER`: a member frozen holds up neither the run's
+/// Forget shuffle `id` here, and tell members `others` to forget it: the nodes that kept its buckets let them go now. Its
+/// run's end calls it (`Ends`). They are told aside, each given `GONE_AFTER`: a member frozen holds up neither the run's
 /// error nor its run again (12-01 audit M4), and forgets the shuffle by itself once it goes stale (`gc`).
-fn let_go(lake: &Lake, nodes: &[String], me: &str, id: &str) {
+fn let_go<'a>(lake: &Lake, others: impl Iterator<Item = &'a String>, id: &str) {
     forget(lake, id);
-    for n in nodes.iter().filter(|n| *n != me).cloned() {
+    for n in others.cloned() {
         let (node, path) = (lake.node.clone(), format!("/cluster/shuffle?id={id}&exchange=0&to=0&drop=true"));
         let _ = lake.node.tasks.aside(crate::auth::caller(), async move { tokio::time::timeout(GONE_AFTER, get(&node, &n, path)).await }); // (as its run: it reads no table)
     }
@@ -920,12 +919,24 @@ struct Ends<'a> {
     mine: usize,
     id: &'a str,
     pieces: Option<Arc<dyn pieces::Pieces>>, // (None: ended)
+    stood: Mutex<Vec<usize>>, // (the members stood in for: `stood_in`)
 }
 
 impl Ends<'_> {
-    /// The run's end, reached: let go everywhere, its pieces in the store deleted before the run answers.
-    async fn ended(mut self) {
-        let_go(self.lake, self.nodes, &self.nodes[self.mine], self.id);
+    /// Member `d` is gone, and stood in for: told to forget the shuffle at its end, however it ends (its part's job, its
+    /// buckets and its spill would otherwise wait ten minutes for the sweep, if it comes back).
+    fn stood_in(&self, d: usize) { self.stood.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(d) }
+
+    /// The others told to forget the shuffle: every one when it failed or was dropped; when it answered, those stood in
+    /// for (the others' jobs are done, and go with their sweep in half a minute, kept meanwhile for a step run again).
+    fn others(&self, answered: bool) -> Vec<&String> {
+        let stood = self.stood.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.nodes.iter().enumerate().filter(|&(i, _)| i != self.mine && (!answered || stood.contains(&i))).map(|(_, n)| n).collect()
+    }
+
+    /// The run's end, reached (`answered`: it answered): let go, its pieces in the store deleted before the run answers.
+    async fn ended(mut self, answered: bool) {
+        let_go(self.lake, self.others(answered).into_iter(), self.id);
         if let Some(pieces) = &self.pieces {
             pieces.gone(self.id).await;
         }
@@ -938,7 +949,7 @@ impl Drop for Ends<'_> {
         // (dropped before its end: let go now, its pieces in the store deleted aside. Not with no runtime left: the node
         // goes with it)
         let Some(pieces) = self.pieces.take().filter(|_| tokio::runtime::Handle::try_current().is_ok()) else { return };
-        let_go(self.lake, self.nodes, &self.nodes[self.mine], self.id);
+        let_go(self.lake, self.others(false).into_iter(), self.id);
         let id = self.id.to_string();
         let _ = self.lake.node.tasks.aside(crate::auth::caller(), async move { pieces.gone(&id).await });
     }
@@ -1060,10 +1071,11 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
             Ok((Out::Rows(rows), Some(finish)))
         }
     };
+    let ends = Ends { lake, nodes, mine, id: &id, pieces: Some(job.pieces.clone()), stood: Default::default() };
     let run = async {
         let (mut last, mut sizes): (Last, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
         if streamed {
-            let last = at_once(lake, nodes, mine, slices, &job, scope).await?;
+            let last = at_once(lake, nodes, mine, slices, &job, &ends, scope).await?;
             return end(last).await;
         }
         // Each member's part, where it runs: on the member, or once the member is gone, on a live one that stands in for
@@ -1086,6 +1098,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 };
                 for &d in &lost {
                     hosts[d] = nodes[stand_in(nodes, &hosts, &lost, d)].clone();
+                    ends.stood_in(d);
                     eprintln!("shuffle: node {d} is gone; {} stands in for it from step {}", hosts[d], if in_store { step } else { 0 });
                 }
                 // A member's pieces went with it, so its part's steps before this one are run again on its stand-in, from
@@ -1130,7 +1143,6 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
         }
         end(last).await
     };
-    let ends = Ends { lake, nodes, mine, id: &id, pieces: Some(job.pieces.clone()) };
     let out = run.await;
     // (EXPLAIN ANALYZE: the finish, then what every part ran, steps in order, members in order, as each came)
     let mut ran_by = held(lake, |h| h.ran.remove(&id)).ok().flatten().unwrap_or_default();
@@ -1142,7 +1154,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     crate::metrics::add(&lake.node.metrics.shuffled, (out.is_ok() && !job.exchanges.is_empty()) as u64);
     let ranged = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.how == How::Ranged);
     crate::metrics::add(&lake.node.metrics.ranged, (out.is_ok() && ranged) as u64);
-    ends.ended().await; // (all steps done or given up: nobody fetches from any member any more, from a stand-in's job either)
+    ends.ended(out.is_ok()).await; // (all steps done or given up: nobody fetches from this node any more, from a stand-in's job either)
     out
 }
 
@@ -1336,7 +1348,7 @@ fn stand_in(nodes: &[String], hosts: &[String], gone: &[usize], d: usize) -> usi
 /// shares out, or whether it goes broadcast after all (`skew::adapt`), as the stepped run's do. The steps between two adapt points run at once. A member gone
 /// is stood in for, and what failed runs again (piece 11.5b); any other failure fails the run, and `spread_once` runs it
 /// again one step after another. The last step's replies and parts, in member order, as the stepped run gives them.
-async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, scope: &crate::rights::Scope) -> Result<Last> {
+async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, ends: &Ends<'_>, scope: &crate::rights::Scope) -> Result<Last> {
     let (n, in_store) = (job.exchanges.len(), slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
     let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Last) = (HashMap::new(), vec![]);
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
@@ -1363,6 +1375,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             };
             for &d in &gone {
                 hosts[d] = nodes[stand_in(nodes, &hosts, &gone, d)].clone();
+                ends.stood_in(d);
                 eprintln!("shuffle: node {d} is gone; {} stands in for it, its steps at once", hosts[d]);
             }
             let given_up = |e: anyhow::Error| anyhow::Error::from(Dead { node: gone[0], why: format!("stood in for, then {e:#}") });
