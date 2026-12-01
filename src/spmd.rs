@@ -905,8 +905,8 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bo
 fn let_go(lake: &Lake, nodes: &[String], me: &str, id: &str) {
     forget(lake, id);
     for n in nodes.iter().filter(|n| *n != me).cloned() {
-        let (node, call) = (lake.node.clone(), crate::dial::Call::get(format!("/cluster/shuffle?id={id}&exchange=0&to=0&drop=true")).timeout(GONE_AFTER));
-        lake.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { crate::dial::call(&node, &n, call).await });
+        let (node, path) = (lake.node.clone(), format!("/cluster/shuffle?id={id}&exchange=0&to=0&drop=true"));
+        let _ = lake.node.tasks.aside(crate::auth::caller(), async move { tokio::time::timeout(GONE_AFTER, get(&node, &n, path)).await }); // (as its run: it reads no table)
     }
 }
 
@@ -940,7 +940,7 @@ impl Drop for Ends<'_> {
         let Some(pieces) = self.pieces.take().filter(|_| tokio::runtime::Handle::try_current().is_ok()) else { return };
         let_go(self.lake, self.nodes, &self.nodes[self.mine], self.id);
         let id = self.id.to_string();
-        self.lake.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { pieces.gone(&id).await });
+        let _ = self.lake.node.tasks.aside(crate::auth::caller(), async move { pieces.gone(&id).await });
     }
 }
 
