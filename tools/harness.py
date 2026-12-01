@@ -26196,6 +26196,12 @@ def measures():
     at_got = {k: (answer_or_error(m), q(h)) for k, (m, h) in at_pairs.items()}
     at_spread = {k: (_try(lambda m=m: q(m, "/sql?spread=0")), _try(lambda m=m: q(m, "/sql?spread=1"))) for k, (m, _) in at_pairs.items()}
     _, at_pg = over_pg(at_pairs["share of the total, inline"][0])
+    at_plain = answer_or_error("SELECT * FROM sales_at")
+    at_plain_h = q(f"SELECT o.ordered_at::date AS day, c.region, o.status, sum(o.amount) AS revenue, count(DISTINCT o.customer_id) AS customers {B} GROUP BY 1, 2, 3")
+    info["at_plain"] = at_plain[:3] if isinstance(at_plain, list) else at_plain
+    checks["AT: the view read as stored is its default form, a kept AT measure worked out beside each group"] = \
+        isinstance(at_plain, list) and same([{k: r.get(k) for k in ("day", "region", "status", "revenue", "customers")} for r in at_plain], at_plain_h, ["day", "region", "status", "revenue", "customers"]) \
+        and all(r.get("day_total") is not None and r.get("share") is not None for r in at_plain)
     info["at"] = {k: [m if isinstance(m, str) else m[:3], h[:3]] for k, (m, h) in at_got.items()}
     for k, (m, h) in at_got.items():
         checks[f"AT: {k}, as written by hand"] = isinstance(m, list) and len(m) == len(h) > 0 and same(m, h)

@@ -10,7 +10,7 @@
 //! stored text is still SQL; `shown` writes `AT (…)` back. The rewrite works each context out as one side query over
 //! the view's base rows, grouped by the keys it keeps and LEFT JOINed to the query's own groups on them: one more scan
 //! of the rows for each context, never the groups times the rows.
-use anyhow::{bail, Result};
+use anyhow::Result;
 use datafusion::sql::sqlparser::{
     ast::{self, Expr, Ident, OrderBy, SelectItem, TableFactor},
     parser::{Parser, ParserError},
@@ -151,6 +151,16 @@ fn modifiers(p: &mut Parser) -> Result<Vec<Expr>, ParserError> {
 }
 
 /// The words after `CURRENT` that are SQL's own (`CURRENT ROW`, `CURRENT DATE`, `WHERE CURRENT OF c`), never a dimension.
+/// Whether `sql` may hold `AT (…)` after a measure or `CURRENT d`, so the measure rewrite runs and refuses either by name where
+/// it means nothing (rather than the engine's "invalid function").
+pub(crate) fn wanted(sql: &str) -> bool {
+    static AT_LOOK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bAT\s*\(\s*(ALL|VISIBLE|SET|WHERE)\b|\bpondra_(at|current)\s*\(").expect("a regex")
+    });
+    static CURRENT_LOOK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bCURRENT\s+([a-z_][a-z0-9_]*)").expect("a regex"));
+    AT_LOOK.is_match(sql) || CURRENT_LOOK.captures_iter(sql).any(|c| !NOT_A_DIMENSION.iter().any(|n| c[1].eq_ignore_ascii_case(n)))
+}
+
 const NOT_A_DIMENSION: &[&str] = &["row", "rows", "date", "time", "timestamp", "user", "role", "schema", "catalog", "of", "value", "path"];
 
 /// `CURRENT d` where an expression starts: `pondra_current(d)`.
@@ -278,10 +288,10 @@ pub(crate) fn parts(e: &Expr) -> Result<Option<(Expr, Vec<Modifier>)>> {
     if name != AT {
         return Ok(None);
     }
-    let Some((first, rest)) = args.split_first() else { bail!("AT (…) follows a measure") };
+    let Some((first, rest)) = args.split_first() else { return Err(refused("42601", "AT (…) follows a measure")) };
     let mut mods = vec![];
     for m in rest {
-        let Some((n, a)) = ours(m) else { bail!("AT (…) holds ALL, VISIBLE, SET or WHERE, not {m}") };
+        let Some((n, a)) = ours(m) else { return Err(refused("42601", format!("AT (…) holds ALL, VISIBLE, SET or WHERE, not {m}"))) };
         let name_of = |x: &Expr| match x {
             Expr::Identifier(i) => Ok(text::ident(i)),
             other => Err(refused("42601", format!("AT (…): {other} is not a dimension's name"))),
@@ -291,7 +301,7 @@ pub(crate) fn parts(e: &Expr) -> Result<Option<(Expr, Vec<Modifier>)>> {
             (VISIBLE, []) => Modifier::Visible,
             (SET, [d, e]) => Modifier::Set(name_of(d)?, (*e).clone()),
             (WHERE, [p]) => Modifier::Where((*p).clone()),
-            _ => bail!("AT (…) holds ALL, VISIBLE, SET or WHERE, not {m}"),
+            _ => return Err(refused("42601", format!("AT (…) holds ALL, VISIBLE, SET or WHERE, not {m}"))),
         });
     }
     Ok(Some(((*first).clone(), mods)))
@@ -517,10 +527,10 @@ enum Atom {
 /// keeps. The SELECT's items, HAVING (a WHERE now), QUALIFY and ORDER BY read their columns.
 pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: Option<&mut OrderBy>, routine: &dyn Fn(&str) -> bool, kept: Option<Expr>) -> Result<()> {
     if s.from.len() != 1 || !s.from[0].joins.is_empty() {
-        bail!("a query with measures reads its view alone: join inside the view, where its joins are checked");
+        return Err(refused("0A000", "a query with measures reads its view alone: join inside the view, where its joins are checked"));
     }
     if s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
-        bail!("name the dimensions beside a measure: a * can't be used with one");
+        return Err(refused("0A000", "name the dimensions beside a measure: a * can't be used with one"));
     }
     let uses = Uses::new(d, alias, None, routine);
     let measured = |e: &Expr| -> bool {
@@ -807,7 +817,8 @@ fn grouped_select(base: ast::Query, alias: &str, items: Vec<SelectItem>, selecti
 pub(crate) fn default_form(d: &Definition, alias: &str) -> Result<ast::Query> {
     let mut s = measures::empty_select();
     s.projection = d.dimensions.iter().map(|(n, _)| named(Expr::Identifier(measures::ident_of(n)), n)).chain(d.measures.iter().map(|(n, _)| named(measures::call_of(n), n))).collect();
-    s.from = d.select.from.clone();
+    // (the view by its name: `rewrite` reads its rows through `measures::base`, never through this FROM)
+    s.from = vec![ast::TableWithJoins { relation: derived(measures::query_of(measures::empty_select()), alias), joins: vec![] }];
     s.group_by = ast::GroupByExpr::Expressions((1..=d.dimensions.len()).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);
     for item in s.projection.iter_mut() {
         if let SelectItem::ExprWithAlias { alias: a, .. } = item {
@@ -937,6 +948,10 @@ mod tests {
         assert_eq!(code("SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 1 GROUP BY region").as_deref(), Some("0A000"), "AT in WHERE");
         assert_eq!(code("SELECT x AT (ALL) FROM t").as_deref(), Some("42601"), "no view with measures");
         assert_eq!(code("SELECT CURRENT x + 1 FROM t").as_deref(), Some("42601"), "CURRENT outside AT");
+        // the rewrite runs for AT and CURRENT written anywhere (so they are refused by name), and not for their look-alikes
+        assert!(wanted("SELECT x AT (ALL) FROM t") && wanted("SELECT x at(visible) FROM t") && wanted("SELECT CURRENT year - 1"));
+        assert!(!wanted("SELECT * FROM t AT (VERSION => 3)") && !wanted("SELECT now() AT TIME ZONE 'UTC'"));
+        assert!(!wanted("SELECT sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t") && !wanted("SELECT CURRENT_DATE"));
         let shaped = |sql: &str| Definition::parse(&stored(sql)).and_then(|d| measures::shape(&d.expect("measures"), &Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, &stored(sql)).ok().and_then(|s| match s.into_iter().next() {
             Some(ast::Statement::Query(q)) => Some(*q),
             _ => None,
