@@ -215,7 +215,8 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
         "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
         name if crate::find::is_tool(name) => match crate::find::mcp_sql(name, &params["arguments"]) {
-            Ok(sql) => query(app, who, &sql).await,
+            // (`measures` answers the query it wrote beside its rows, for the agent to read and to run changed)
+            Ok(sql) => query_shown(app, who, &sql, name == "measures").await,
             Err(e) => Err(e),
         },
         other => {
@@ -342,7 +343,10 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
 /// A query's rows as JSON. Never a write (the write tool's, and BEGIN, COMMIT and ROLLBACK too). Run as every door runs a
 /// statement (`statement::run`): in a session it reads the transaction's snapshot and its own writes, and `$name`s are
 /// the session's variables; several statements run as a script.
-async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<String> {
+async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<String> { query_shown(app, who, sql, false).await }
+
+/// `query`, and with `shown`, the query itself in its answer (`sql`).
+async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, shown: bool) -> Result<String> {
     if crate::statement::is_write(sql) {
         // (a read-only tool: Postgres's read_only_sql_transaction; one the door refuses by name gets its own refusal)
         return Err(crate::statement::refused(sql).unwrap_or_else(|| crate::codes::coded("25006", "this changes data or a transaction: use the write tool")));
@@ -354,7 +358,10 @@ async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<Str
     // what it printed is known)
     let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
     let (out, heard) = crate::routines::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
-    let with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
+    let mut with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
+    if shown {
+        with.insert(0, ("sql", json!(sql)));
+    }
     let whole = out?;
     match whole.status.said {
         Some(v) => Ok(done(v, with).to_string()),

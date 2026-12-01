@@ -95,57 +95,65 @@ def array_position(col, value):
                   f"array_position({x._name}, {v._name})")
 
 
-def _generated(sql, name, of):
-    """A generator's column (explode and its kin): `of` is the source column's name, which select looks up in the frame's
-    schema to refuse a map (a map is two columns, key and value, which one column can't be)."""
+def _generated(sql, name, of, src=None, kind=None):
+    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL) and `kind` (the
+    generator, as Spark names it) are for select, which plans `spark_generate(src, kind)` (`sparksql/generate.rs`, Spark's
+    rule) to learn the columns it makes: an array's element, a map's `key` and `value`, an array of structs' fields."""
     c = Column(sql, name)
     c._explode_of = of
+    c._gen = (src, kind) if src is not None else None
     return c
 
 
+def _gen_field(x, kind, name):
+    """One column of `spark_generate(x, kind)`'s rows, as its `unnest` gives them (one unnest, however many columns)."""
+    return f"get_field(unnest(spark_generate({x.sql}, {_lit(kind).sql})), {_lit(name).sql})"
+
+
 def explode(col):
-    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's)."""
+    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's).
+    A map's entries are two columns, `key` and `value`."""
     x = _col(col)
-    return _generated(f"unnest({x.sql})", "col", x._name)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "explode")
 
 
 def explode_outer(col):
-    """As explode, but a NULL or empty array keeps its row, with a NULL element."""
+    """As explode, but a NULL or empty array (or map) keeps its row, with a NULL element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    return _generated(f"unnest({kept})", "col", x._name)
+    return _generated(_gen_field(x, "explode_outer", "col"), "col", x._name, x.sql, "explode_outer")
 
 
 class _Columns(list):
     """A generator's columns (posexplode's `pos` and `col`), as select takes them: `df.select("*", F.posexplode("a"))`, and
-    `.alias("p", "v")` names them, as PySpark's does. Anything else a Column does is refused: they are two columns."""
+    `.alias("p", "v")` names them, as PySpark's does (`.alias("p", "k", "v")` a map's). Anything else a Column does is
+    refused: they are several columns."""
 
     def alias(self, *names):
+        last = self[-1] if self else None
+        if len(names) > len(self) and getattr(last, "_gen", None):  # (the generator's own columns: a map's key and value)
+            return _Columns([c.alias(n) for c, n in zip(self[:-1], names)] + [last.alias(*names[len(self) - 1:])])
         if len(names) != len(self):
             raise ValueError(f"alias: {len(self)} names for {len(self)} columns, not {len(names)}")
-        out = _Columns(c.alias(n) for c, n in zip(self, names))
-        for o, c in zip(out, self):
-            o._explode_of = getattr(c, "_explode_of", None)
-        return out
+        return _Columns(c.alias(n) for c, n in zip(self, names))
 
     def __getattr__(self, name):
         raise NotImplementedError(f"{name}: a generator's columns ({', '.join(c._name for c in self)}) are for select, and alias")
 
 
 def posexplode(col):
-    """The position and element of each element of the array, as two columns (`pos`, `col`), which select takes as its
-    columns (`df.select("*", F.posexplode("a"))`). A NULL or empty array drops its row."""
+    """The position (from 0) and element of each element of the array, as two columns (`pos`, `col`), which select takes as
+    its columns (`df.select("*", F.posexplode("a"))`); a map's entry is two, `key` and `value`. A NULL or empty array drops
+    its row."""
     x = _col(col)
-    return _Columns([_generated(f"unnest(range(0, cardinality({x.sql})))", "pos", x._name),
-                     _generated(f"unnest({x.sql})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
 
 
 def posexplode_outer(col):
     """As posexplode, but a NULL or empty array keeps its row, with NULL position and element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    pos = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE range(0, cardinality({x.sql})) END)"
-    return _Columns([_generated(f"unnest({pos})", "pos", x._name), _generated(f"unnest({kept})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode_outer", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
 
 
 def _int_arg(name, v):
@@ -173,28 +181,28 @@ def stack(n, *cols):
 
 
 def inline(col):
-    """Refused: an array of structs becomes a column per field, named as the struct's fields, which a call doesn't know;
-    explode the array and select the fields (col.field) in spark.sql or with F.expr."""
-    raise NotImplementedError("inline(col): one column per struct field, named as the struct's fields, and a call doesn't know "
-                              "those names; explode the array, then select the fields in spark.sql or F.expr")
+    """A row for each struct of an array of structs, a column for each of its fields, named as the struct names them (select
+    reads the names from the array's type); a NULL or empty array drops its row. It goes in a select, and `.alias(…)` names
+    its columns."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline")
 
 
 def inline_outer(col):
-    """Refused, as inline."""
-    raise NotImplementedError("inline_outer(col): one column per struct field, named as the struct's fields, and a call doesn't "
-                              "know those names; explode_outer the array, then select the fields in spark.sql or F.expr")
+    """As inline, but a NULL or empty array keeps its row, with NULL in each field's column."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline_outer")
 
 
 def sequence(start, stop, step=None):
-    """The integers from `start` to `stop` (both included) by `step`; by 1 when start is at most stop, else by -1. NULL where
-    an argument is. (The node's generate_series, which includes its stop; a date sequence isn't matched here.)"""
+    """Spark's (`spark_sequence`, which Spark SQL's `sequence` is too): the whole numbers from `start` to `stop`, both included,
+    by `step`; by 1 when start is at most stop, else by -1. NULL where an argument is. A step away from stop, or 0 between two
+    different numbers, raises as Spark's does; a sequence of dates or timestamps is refused (Spark's interval steps)."""
     s, e = _col(start), _col(stop)
     if step is None:
-        by, label = f"(CASE WHEN {s.sql} <= {e.sql} THEN 1 ELSE -1 END)", f"sequence({s._name}, {e._name})"
-    else:
-        t = _col(step)
-        by, label = t.sql, f"sequence({s._name}, {e._name}, {t._name})"
-    return Column(f"(CASE WHEN {s.sql} IS NULL OR {e.sql} IS NULL THEN NULL ELSE generate_series({s.sql}, {e.sql}, {by}) END)", label)
+        return Column(f"spark_sequence({s.sql}, {e.sql})", f"sequence({s._name}, {e._name})")
+    t = _col(step)
+    return Column(f"spark_sequence({s.sql}, {e.sql}, {t.sql})", f"sequence({s._name}, {e._name}, {t._name})")
 
 
 def array_insert(arr, pos, value):
@@ -1784,8 +1792,9 @@ def map_concat(*cols):
     if not ms:
         raise NotImplementedError("map_concat(): at least one map")
     nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
-    entries = ", ".join(f"map_entries({m.sql})" for m in ms)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map_from_entries(array_concat({entries})) END)",
+    # (the keys and the values each in one list: an empty map's, map(), are of no type, which a list of its entries can't be cast from)
+    keys, values = (", ".join(f"{part}({m.sql})" for m in ms) for part in ("map_keys", "map_values"))
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map(array_concat({keys}), array_concat({values})) END)",
                   f"map_concat({', '.join(m._name for m in ms)})")
 
 
@@ -2038,8 +2047,10 @@ def create_map(*cols):
     if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
         cols = tuple(cols[0])
     cs = [_arg(c) for c in cols]
-    if not cs or len(cs) % 2:
-        raise NotImplementedError("create_map: its arguments are keys and values in pairs, and at least one pair")
+    if not cs:  # (no entries: an empty map, as Spark's)
+        return Column("map(make_array(), make_array())", "map()")
+    if len(cs) % 2:
+        raise NotImplementedError("create_map: its arguments are keys and values in pairs")
     keys = ", ".join(c.sql for c in cs[0::2])
     values = ", ".join(c.sql for c in cs[1::2])
     return Column(f"map(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")
@@ -2111,66 +2122,47 @@ def try_make_interval(years=None, months=None, weeks=None, days=None, hours=None
                   f"try_make_interval({', '.join([c._name for c in cs] + zeros)})")
 
 
-def _make_timestamp(name, years, months, days, hours, mins, secs, timezone, strict, zoned=True):
-    """A timestamp of date and time parts: a date (make_date) plus the time's interval. `strict` raises where the parts don't make
-    one (an error from make_date, or a time out of range); else NULL. A time is 00:00:00 to 23:59:60, where 60 is the next minute
-    (only exactly 60). The timestamp is UTC's: a session zone that isn't UTC is refused, and so is a time zone argument, unless it
-    is the literal 'UTC'."""
+def _make_timestamp(name, years, months, days, hours, mins, secs, timezone=None, zoned=True):
+    """Spark's (`spark_<name>`, which Spark SQL's `<name>` is too): a timestamp of date and time parts, seconds to the
+    microsecond, 60 being the next minute. It raises where the parts make none, and the `try_` forms give NULL. A time zone column reads the
+    parts as its local time; without one they are UTC's, and a session zone that isn't UTC is refused (pondra's timestamps
+    are UTC)."""
     cs = [_col(v) for v in (years, months, days, hours, mins, secs)]
-    labels = [c._name for c in cs]
     if zoned:  # (a timestamp without a zone is the same in every session zone: `_ntz`)
         _utc_session(name)
     if timezone is not None:
-        if not (isinstance(timezone, Column) and timezone.sql == "'UTC'"):
-            raise NotImplementedError(f"{name}(…, timezone): a time zone other than UTC isn't here (pondra's timestamps are UTC, and a "
-                                      "column's zone isn't known); leave it out, or make the timestamp in spark.sql")
-        labels.append(timezone._name)
-    y, mo, d, h, mi = (f"CAST({c.sql} AS INT)" for c in cs[:5])
-    if strict:
-        s = f"CAST({cs[5].sql} AS DECIMAL(8,6))"
-        nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
-        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
-        ts = f"CAST(make_date({y}, {mo}, {d}) AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s})"
-        # (the error is a cast of text that only the out-of-range branch makes, as the node raises at that row)
-        sql = (f"(CASE WHEN {nulls} THEN NULL WHEN {ok} THEN {ts} "
-               f"ELSE CAST(CASE WHEN {ok} THEN '2000-01-01' ELSE 'time out of range' END AS TIMESTAMP) END)")
-    else:
-        s = f"TRY_CAST({cs[5].sql} AS DECIMAL(8,6))"
-        ok = f"({h} BETWEEN 0 AND 23 AND {mi} BETWEEN 0 AND 59 AND {s} BETWEEN 0 AND 60)"
-        day = (f"TRY_CAST(LPAD(CAST({y} AS VARCHAR), 4, '0') || '-' || LPAD(CAST({mo} AS VARCHAR), 2, '0') || '-' "
-               f"|| LPAD(CAST({d} AS VARCHAR), 2, '0') AS DATE)")
-        sql = f"(CASE WHEN {ok} THEN CAST({day} AS TIMESTAMP) + make_dt_interval(0, {h}, {mi}, {s}) ELSE NULL END)"
-    return Column(sql, f"{name}({', '.join(labels)})")
+        cs.append(_col(timezone))
+    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
 
 
 def make_timestamp(years, months, days, hours, mins, secs, timezone=None):
     """A timestamp of the parts (seconds to microseconds, a DECIMAL(8, 6)); raises where they make none."""
-    return _make_timestamp("make_timestamp", years, months, days, hours, mins, secs, timezone, strict=True)
+    return _make_timestamp("make_timestamp", years, months, days, hours, mins, secs, timezone)
 
 
 def try_make_timestamp(years, months, days, hours, mins, secs, timezone=None):
     """As make_timestamp, NULL where the parts don't make a timestamp (a month 13, a second 60.5)."""
-    return _make_timestamp("try_make_timestamp", years, months, days, hours, mins, secs, timezone, strict=False)
+    return _make_timestamp("try_make_timestamp", years, months, days, hours, mins, secs, timezone)
 
 
 def make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
     """As make_timestamp: pondra's timestamps are UTC, so the session zone must be UTC too."""
-    return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=True)
+    return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
 def try_make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
     """As try_make_timestamp, with the session zone UTC as make_timestamp_ltz."""
-    return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone, strict=False)
+    return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
 def make_timestamp_ntz(years, months, days, hours, mins, secs):
     """As make_timestamp, a timestamp without a zone: the same in any session zone."""
-    return _make_timestamp("make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=True, zoned=False)
+    return _make_timestamp("make_timestamp_ntz", years, months, days, hours, mins, secs, zoned=False)
 
 
 def try_make_timestamp_ntz(years, months, days, hours, mins, secs):
     """As try_make_timestamp, a timestamp without a zone: the same in any session zone."""
-    return _make_timestamp("try_make_timestamp_ntz", years, months, days, hours, mins, secs, None, strict=False, zoned=False)
+    return _make_timestamp("try_make_timestamp_ntz", years, months, days, hours, mins, secs, zoned=False)
 
 
 def current_timezone():

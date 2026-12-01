@@ -91,6 +91,41 @@ those tools need no special client.
 [{"day":"2026-01-05","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"south","status":"open","revenue":40.0,"customers":1,"per_customer":40.0}]
 ```
 
+## Ask for measures by name
+
+`pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
+want them, the columns to break them down by, a condition, an order and a limit:
+
+```sql
+SELECT * FROM pondra.measures('sales', ['revenue', 'customers'], by => ['region'],
+  where => 'status = ''paid''', order => ['revenue DESC'], limit => 2);
+```
+
+That call becomes this query, which Pondra runs as it would run the one you write yourself:
+
+```sql
+SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers
+FROM sales WHERE status = 'paid' GROUP BY region ORDER BY revenue DESC LIMIT 2;
+```
+
+```text
+[{"region":"north","revenue":60.0,"customers":2}]
+```
+
+`by`, `where`, `order` and `limit` are each optional, and a single measure may be given as its name
+alone. An argument Pondra doesn't have, a call with no measure, a `limit` under 1, or a measure the view
+doesn't have is refused by name.
+
+MCP's `measures` tool writes the same query, and its answer gives the rows and the `sql` it wrote, so an
+agent can read how a number was asked. The shell's [`pondra measures`](/pondra/reference/cli/#pondra-measures), Python's and JavaScript's `db.measures(…)` ask the same, and the shell prints the query before its answer.
+
+A view can keep the call. This one answers with the revenue of each region every time it is read:
+
+```sql
+CREATE VIEW top_regions AS SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region']);
+SELECT * FROM top_regions ORDER BY region;
+```
+
 ## Say what it means
 
 A measure's name says what it adds up. Its label, the other words people use for it, how to show it and
@@ -274,3 +309,4 @@ join onto a view takes the view's `PRIMARY KEY` as a key.
 
 To find every measure and key in a lake, use `pondra.find` (see the [system tables](/pondra/sql/system-tables/#parts-and-finding-things)),
 or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
+To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).

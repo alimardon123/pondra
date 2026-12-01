@@ -506,6 +506,21 @@ class Pondra:
         only = f", kind => {_literal(kind)}" if kind else ""
         return self._run(f"SELECT * FROM pondra.find({_literal(str(text))}{only})").rows()
 
+    def measures(self, view, measures, by=None, where=None, order=None, limit=None):
+        """A view's measures by name, broken down by its columns: `db.measures("sales", "revenue", by="region")`. The node writes the query, `SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region`, as SQL's `pondra.measures(…)` does."""
+        def names(v):  # (a name, or a list of them)
+            return "[" + ", ".join(_literal(str(x)) for x in ([v] if isinstance(v, str) else v)) + "]"
+        args = [_literal(str(view)), names(measures)]
+        if by is not None:
+            args.append(f"by => {names(by)}")
+        if where is not None:
+            args.append(f"where => {_literal(str(where))}")
+        if order is not None:
+            args.append(f"order => {names(order)}")
+        if limit is not None:
+            args.append(f"limit => {int(limit)}")
+        return self._run(f"SELECT * FROM pondra.measures({', '.join(args)})").rows()
+
     def _frame_rows(self, frame, format=None):
         """A frame's rows: a pyarrow Table, or (no pyarrow here) a list of dicts, or the text table
         `format="table"` asks for. A name the lake doesn't have is looked for among this

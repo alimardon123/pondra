@@ -173,6 +173,37 @@ pub(crate) enum Cmd {
         format: String,
         query: String,
     },
+    /// Work out a view's measures by name: `pondra measures --lake lake sales revenue --by region`. Prints the query it
+    /// writes (to stderr), then its answer, as `pondra sql` does.
+    Measures {
+        /// The lake: a folder, s3://bucket/prefix, or `:memory:` for one held in this process's memory for its statements.
+        #[arg(long, visible_alias = "lake")]
+        dir: String,
+        /// Other lakes to read as `name.table` (`name=dir`, repeatable).
+        #[arg(long)]
+        attach: Vec<String>,
+        /// How the answer is printed: `table` for people; for a program `agent` (columns once, rows as arrays, within 32 KB),
+        /// `json`, `csv` or another format of `POST /sql?format=`, alone on stdout (what the statement printed goes to stderr).
+        #[arg(long, default_value = "table", value_parser = clap::builder::PossibleValuesParser::new(crate::answer::format_names()))]
+        format: String,
+        /// The view, as SQL names it (`sales`, `crm.sales`).
+        view: String,
+        /// Its measures, by name (one or more).
+        #[arg(required = true)]
+        measures: Vec<String>,
+        /// A column to break the measures down by (repeatable).
+        #[arg(long)]
+        by: Vec<String>,
+        /// A condition on the rows, as SQL: `--where "status = 'paid'"`.
+        #[arg(long = "where", value_name = "CONDITION")]
+        filter: Option<String>,
+        /// An order by a measure or a column, `name [DESC]` (repeatable).
+        #[arg(long)]
+        order: Vec<String>,
+        /// At most this many rows.
+        #[arg(long)]
+        limit: Option<i64>,
+    },
     /// Back a lake up into a lake of its own: `pondra backup s3://b/prod s3://b/backups/prod`. Run
     /// again, it copies only what changed since, and keeps what earlier runs need for
     /// `--retention-days` (7 by default), so a restore can go back that far. The backup is read
@@ -686,6 +717,11 @@ async fn run() -> anyhow::Result<()> {
             }
         }
         Cmd::Sql { dir, query, attach: attached, format } => sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached, &format).await?, // (`:memory:`: in this process's memory, as `serve`'s)
+        Cmd::Measures { dir, attach: attached, format, view, measures, by, filter, order, limit } => {
+            let query = crate::measure_query::sql(&crate::measure_query::Ask { view, measures, by, filter, order, limit })?;
+            eprintln!("{query}"); // (the query written, first: its answer follows on stdout, as `pondra sql` gives it)
+            sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached, &format).await?
+        }
         Cmd::Token { dir, user, name } => {
             let here = node::native(false); // (a command of its own, not a guest: as `pondra lead`)
             let Ok(lake) = store::Lake::open(&dir, false, false, here.clone()).await else { anyhow::bail!("no lake at {dir} (pondra token takes a lake's folder, or its s3:// prefix)") };

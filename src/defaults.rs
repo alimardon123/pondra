@@ -39,6 +39,23 @@ pub async fn definition(columns: &[(String, String)], defaults: &std::collection
     Ok(())
 }
 
+/// A DEFAULT's text parsed and analyzed in BASE (`fit::alone`), once a text: a load asks for each batch, and BASE never
+/// changes. Not simplified, so `now()` is each call's own instant (`fit::values_of`).
+fn alone(expr: &str) -> Option<datafusion::logical_expr::Expr> {
+    type Kept = std::collections::HashMap<String, Option<datafusion::logical_expr::Expr>>;
+    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    if let Some(e) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(expr) {
+        return e.clone();
+    }
+    let e = crate::rules::fit::alone(&BASE, expr);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= 1024 {
+        kept.clear(); // (a bound: a lake's DEFAULTs are few)
+    }
+    kept.insert(expr.to_string(), e.clone());
+    e
+}
+
 /// A node as the write rules' host (`rules::Host`): a CHECK is planned in `BASE`, and a DEFAULT's values in a session of the
 /// lake's own, where `nextval` is the lake's sequence.
 pub struct Node<'a>(pub &'a crate::store::Lake);
@@ -47,8 +64,15 @@ impl crate::rules::Host for Node<'_> {
     fn base(&self) -> &SessionContext { &BASE }
 
     async fn values(&self, expr: &str, n: usize) -> Result<ArrayRef> {
+        let calls = crate::seq::calls(expr);
+        // (most DEFAULTs run alone, without a query: `fit::values_of`)
+        if !calls {
+            if let Some(values) = alone(expr).map(|e| crate::rules::fit::values_of(&BASE, e, n)).transpose()?.flatten() {
+                return Ok(values);
+            }
+        }
         let ctx = copy();
-        if crate::seq::calls(expr) {
+        if calls {
             crate::seq::register(&ctx, self.0.arc()); // (an identity's `nextval('t_id_seq')`)
         }
         let batches = ctx.sql(&format!("SELECT {expr} AS v FROM range({n})")).await?.collect().await?;
@@ -170,6 +194,36 @@ mod tests {
         assert!(crate::rules::alter::fills_existing(&column("c INT DEFAULT 0")));
         assert!(crate::rules::alter::fills_existing(&column("c INT NOT NULL")));
         assert!(crate::rules::alter::fills_existing(&column("c INT NOT NULL DEFAULT NULL")));
+    }
+
+    /// A DEFAULT's values worked out alone (`fit::values_of`) are what `SELECT expr FROM range(n)` answers, in its types:
+    /// the same values for a fixed one, a value of each row's own for `uuid()` and `random()`, one instant for `now()`; and
+    /// what doesn't plan alone (a subquery, `nextval`) is left to that query.
+    #[tokio::test]
+    async fn a_defaults_values_alone_are_its_querys() {
+        use datafusion::arrow::array::AsArray;
+        let worked = |e: &str| alone(e).and_then(|x| crate::rules::fit::values_of(base(), x, 3).unwrap());
+        let queried = |e: String| async move {
+            let b = copy().sql(&format!("SELECT {e} AS v FROM range(3)")).await.unwrap().collect().await.unwrap();
+            datafusion::arrow::compute::concat(&b.iter().map(|b| b.column(0).as_ref()).collect::<Vec<_>>()).unwrap()
+        };
+        for e in ["0", "1.5", "'none'", "'a' || 'b'", "2 * 3 + 1", "CAST(2.5 AS INT)", "7 / 2", "'2026-01-01'::date", "'{\"a\": 1}'", "ARRAY[1, 2]", "NULL", "true", "lower('AB')", "'10.0.0.1'::inet"] {
+            let (a, q) = (worked(e).unwrap_or_else(|| panic!("{e} plans alone")), queried(e.to_string()).await);
+            assert_eq!((a.data_type(), &a), (q.data_type(), &q), "{e}");
+        }
+        for e in ["uuid()", "random()", "gen_random_uuid()"] {
+            let a = worked(e).unwrap_or_else(|| panic!("{e} plans alone"));
+            let shown = datafusion::arrow::util::display::ArrayFormatter::try_new(a.as_ref(), &Default::default()).unwrap();
+            let seen: std::collections::HashSet<String> = (0..3).map(|i| shown.value(i).to_string()).collect();
+            assert_eq!(seen.len(), 3, "{e}: a value of each row's own");
+        }
+        let now = worked("now()").expect("now() plans alone");
+        let now = now.as_primitive::<datafusion::arrow::datatypes::TimestampNanosecondType>();
+        assert!(now.null_count() == 0 && now.value(0) == now.value(2), "now(): one instant");
+        assert_eq!(now.data_type(), queried("now()".into()).await.data_type());
+        for e in ["(SELECT 1)", "nextval('s')"] {
+            assert!(worked(e).is_none(), "{e}: left to a query");
+        }
     }
 
     #[test]

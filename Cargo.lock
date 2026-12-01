@@ -4346,6 +4346,7 @@ dependencies = [
  "glob",
  "hmac",
  "http",
+ "http-body",
  "http-body-util",
  "jiter",
  "libc",
