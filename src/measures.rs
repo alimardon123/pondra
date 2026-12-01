@@ -55,8 +55,9 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "semantic",
     requires: &["engine"],
     register: |r| {
-        passes().into_iter().for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
+        passes().into_iter().chain([asked_look()]).for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
         r.section_mut::<crate::front::Trees>().add(tree_pass());
+        r.section_mut::<crate::front::Trees>().add(calls_pass());
         ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "about_options", columns: crate::about::COLUMNS, rows: crate::lists::Rows::Built(crate::about::rows) });
     },
@@ -998,7 +999,73 @@ pub fn rewrite_with(stmts: &mut [Statement], view: &dyn Fn(&ObjectName) -> Optio
 /// Whether `sql` may need the measure rewrite: it names a measure (`MARK`, a `MEASURE(…)` call), or names one of
 /// `views` (every name a view with measures can be read by).
 pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> bool {
-    sql.contains(MARK) || text::calls_measure(sql) || views.keys().any(|n| text::mentions(sql, n))
+    sql.contains(MARK) || text::calls_measure(sql) || asked(sql) || views.keys().any(|n| text::mentions(sql, n))
+}
+
+// `pondra.measures('sales', ['revenue'], by => ['region'])` (S1-7c): the query `measure_query::sql` writes, in the
+// call's place, before the pass above reads its `MEASURE(…)` calls.
+
+/// The look of `calls_pass`: a text that calls `pondra.measures(`.
+fn asked_look() -> crate::passes::Pass {
+    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"]], run: crate::passes::Run::Wants(asked) }
+}
+
+/// Does `sql` call `pondra.measures(…)`?
+fn asked(sql: &str) -> bool {
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*measures\s*\(").expect("a regex"));
+    CALL.is_match(sql)
+}
+
+/// The front's tree pass for `pondra.measures(…)` in a FROM: each call becomes its query, under the call's alias.
+pub(crate) fn calls_pass() -> crate::front::TreePass { crate::front::TreePass { name: "measures.calls", order: 18, looks: &["measures.asked"], run: calls_tree } }
+
+fn calls_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        let done = calls_in(stmts)?;
+        if done {
+            facts.expand();
+        }
+        Ok(done)
+    })
+}
+
+/// Puts each `pondra.measures(…)` call's query in its place, and says whether there was one. A view, a macro or a
+/// function is stored as written, as the measure rewrite leaves them: its calls are read when it is.
+pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
+    struct Calls {
+        changed: bool,
+    }
+    impl VisitorMut for Calls {
+        type Break = anyhow::Error;
+        fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+            let TableFactor::Table { name, args: Some(args), alias, .. } = t else { return ControlFlow::Continue(()) };
+            if !text::object(name).eq_ignore_ascii_case("pondra.measures") {
+                return ControlFlow::Continue(());
+            }
+            let query = crate::measure_query::Ask::of_call(&args.args).and_then(|a| crate::measure_query::sql(&a)).and_then(|q| {
+                crate::expander::parse_query(&q).map_err(|e| crate::codes::coded("42601", format!("pondra.measures: {e:#} in {q}")))
+            });
+            match query {
+                Ok(q) => {
+                    let alias = alias.take().or_else(|| Some(ast::TableAlias { explicit: true, name: ast::Ident::new("measures"), columns: vec![], at: None }));
+                    *t = TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None };
+                    self.changed = true;
+                    ControlFlow::Continue(())
+                }
+                Err(e) => ControlFlow::Break(e),
+            }
+        }
+    }
+    let mut calls = Calls { changed: false };
+    for stmt in stmts.iter_mut() {
+        if matches!(stmt, Statement::CreateMacro { .. } | Statement::CreateFunction(_)) || matches!(stmt, Statement::CreateView(v) if !v.materialized) {
+            continue;
+        }
+        if let ControlFlow::Break(e) = crate::walk::visit_mut(stmt, &mut calls) {
+            return Err(e);
+        }
+    }
+    Ok(calls.changed)
 }
 
 /// The names a view may be found under for a name a statement gives: with `public.` and this lake's own name optional.

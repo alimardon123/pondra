@@ -53,6 +53,7 @@ Before you write a query, look at what is there, and read what the owners wrote 
 - `DESCRIBE t` gives a table's columns and their types.
 - `values` (MCP) shows how a value is written. Give it a column and some of the value's text, and it lists the values that match, in any case: 'acme' finds 'ACME Corp.'. Use it before you filter on a value.
 - Before you use a number, describe it: `describe` (MCP), or `SELECT * FROM pondra.describe('sales.revenue')`. It gives the measure's expression and what it means, its view's tags, the tables the view reads, and how current the view is.
+- To get a business number, ask `measures` (MCP), or `SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])`, rather than writing the sum yourself. It writes the `GROUP BY` query the measure needs. Read its `sql` to learn how it was asked.
 - A view often holds a business rule (what "active" means, what counts as revenue). When one exists, use it rather than
   writing the rule again yourself.
 
