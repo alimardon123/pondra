@@ -134,6 +134,25 @@ every listed host's clock 120 s ahead (`-120` behind), with time sync stopped, a
 `tools/cloud/cluster.sh clock hosts.txt sync` starts time sync again and steps the clock right. A
 one-line hosts file shifts one host. `chaos.py` does not move clocks; run the shift between runs.
 
+## A view's first fill, bigger than memory (fills.py)
+
+B1's proof (li1130): a materialized view's first fill over a source far bigger than any node's
+memory, on one node and spread over the cluster. On the client VM, with the same files as
+scale.py:
+
+```
+tools/cloud/fills.py --hosts hosts.internal.txt --env env.sh --tb 1     # fills.json
+tools/cloud/fills.py --local --gb 2                                    # the kit's plumbing, here
+```
+
+It makes `big` (208 bytes a row as rows, mostly md5 text) in chunks, every node at once, each chunk
+an INSERT of its own job, so a run started again skips the chunks already in. Then for k = 3 and
+k = 1 it times two first fills, a GROUP BY of 4M groups (spread at k > 1) and every other row
+(streamed from the leader), with every node's peak resident memory (VmHWM over ssh) and each view
+checked against its query. It passes when every fill ends `ok`, every view equals its query, no
+query was stopped for memory, and the GROUP BY spread. A smaller `--tb` shows whether the peaks
+stay flat as the source grows. The source stays in the bucket until `gcp.sh down --bucket`.
+
 ## On a Google Cloud free trial, from a Claude session
 
 The trial allows 8 vCPUs running at once and no quota increase, so SF100 on 6 nodes does not fit;
