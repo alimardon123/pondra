@@ -93,7 +93,9 @@ pub fn router(app: App) -> Router {
             let process = crate::node_metrics::sees_process(&app.lake, &scope_of(who)).await; // (the process's samples: whoever runs the nodes')
             crate::prometheus::render(&app, process).await.map_err(E)
         }))
-        .route("/metrics/tables", get(|State(app): State<App>| async move { crate::prometheus::tables(&app).await.map_err(E) }))
+        .route("/metrics/tables", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
+            crate::prometheus::tables(&app, &scope_of(who)).await.map_err(E)
+        }))
         .route("/cluster/commit", post(commit))
         .route("/cluster/log", get(feed))
         .route("/cluster/kv", get(kv))
