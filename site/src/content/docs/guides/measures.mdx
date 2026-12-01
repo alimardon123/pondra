@@ -191,6 +191,13 @@ writes them back as `SET TAG`, after what the thing means, and they go wherever 
 thing is who may say what it means. `tags` is no key of `SET (…)`: it is refused there, pointing at `SET TAG`, and
 so is a tag given twice in one statement or a value that isn't a quoted string.
 
+[`pondra.tags`](/pondra/sql/system-tables/#parts-and-finding-things) lists them, a row a tag, and MCP's
+`list_tables` gives each table's, view's, column's and schema's under `tags`, beside what it means:
+
+```sql
+SELECT kind, object, column_name, tag, value FROM pondra.tags ORDER BY object, column_name, tag;
+```
+
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says

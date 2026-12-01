@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -302,6 +302,21 @@ part of that table, and not its definition.
 | `comment` | a column's comment, or null |
 | `definition` | a key's, link's, check's or expectation's SQL, or a parameter's `DEFAULT`; else null |
 | `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
+
+`pondra.tags` lists every tag ([measures](/pondra/guides/measures/#tag-it)) of an object you may see, and of
+a column of one you may read, a row a tag:
+
+| Column | Meaning |
+|---|---|
+| `kind` | the object's kind, as `pondra.objects` names it |
+| `lake`, `schema`, `object` | where the object is |
+| `column_name` | the column or measure the tag is on, or null for the object itself |
+| `tag` | its name |
+| `value` | its value, or null when it has none |
+
+```sql
+SELECT kind, object, column_name, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object, column_name;
+```
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when
 every word is in one of its fields: its name, a column's label and synonyms, its comment, its definition, or for a concept the names

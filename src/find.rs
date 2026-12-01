@@ -410,13 +410,38 @@ fn find_call(args: &Value) -> Result<String> {
 }
 
 /// `pondra.objects` and, when `parts` (a query names it), `pondra.parts`, as batches of `all`'s rows.
-pub async fn batches(lake: &Lake, all: &[Object], parts: bool, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
+pub async fn batches(lake: &Lake, all: &[Object], (parts, tags): (bool, bool), scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
     let mut out = vec![("objects", objects_batch(all)?)];
-    if parts {
-        out.push(("parts", parts_batch(&self::parts(lake, all, scope).await?)?));
+    if parts || tags {
+        let rows = self::parts(lake, all, scope).await?; // (a column's tags are shown where the column is: `partial_columns`)
+        if parts {
+            out.push(("parts", parts_batch(&rows)?));
+        }
+        if tags {
+            out.push(("tags", tags_batch(all, &rows)?));
+        }
     }
     Ok(out)
 }
+
+/// `pondra.tags` as a batch: one row per tag (`store::tags`) of an object, its `column_name` null, then of a column or a
+/// measure of one; `kind` is the object's, and `value` null for a tag that has none.
+fn tags_batch(all: &[Object], parts: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    let tagged = |about: Option<&crate::store::About>| about.into_iter().flat_map(crate::store::tags).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect::<Vec<_>>();
+    let mut rows: Vec<[Option<String>; 7]> = vec![];
+    for o in all {
+        rows.extend(tagged(o.about.as_ref()).into_iter().map(|(t, v)| [Some(o.kind.to_string()), Some(o.lake.clone()), o.schema.clone(), Some(o.name.clone()), None, Some(t), v]));
+    }
+    for p in parts {
+        rows.extend(tagged(p.about.as_ref()).into_iter().map(|(t, v)| [Some(p.object_kind.to_string()), Some(p.lake.clone()), p.schema.clone(), Some(p.object.clone()), Some(p.name.clone()), Some(t), v]));
+    }
+    let column = |i: usize| Arc::new(rows.iter().map(|r| r[i].clone()).collect::<StringArray>()) as ArrayRef;
+    Ok(RecordBatch::try_from_iter(TAGS_COLUMNS.iter().enumerate().map(|(i, n)| (n.to_string(), column(i))))?)
+}
+
+/// `pondra.tags`' columns, in order.
+const TAGS_COLUMNS: [&str; 7] = ["kind", "lake", "schema", "object", "column_name", "tag", "value"]; // (`column_name`, as information_schema has it: `column` is a word Postgres keeps)
 
 /// The registry's keys of what `part` may say it means, now (`about.rs`): a column of `pondra.objects` or `parts` each.
 fn meant_keys(part: crate::about::Part) -> Vec<&'static str> {
@@ -476,6 +501,23 @@ mod tests {
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {
         PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None, about: None }
+    }
+
+    /// `pondra.tags`: a row per tag, an object's own with no column_name, a column's with its object's kind, a value
+    /// null where the tag has none; an object or a column with none has no row.
+    #[test]
+    fn tags_are_a_row_each() {
+        use datafusion::arrow::array::{Array, AsArray};
+        let tagged = |t: &[(&str, Option<&str>)]| Some(crate::store::About::from([(crate::store::TAGS.to_string(), serde_json::Value::Object(t.iter().map(|(n, v)| (n.to_string(), serde_json::json!(v))).collect()))]));
+        let objects = [Object { about: tagged(&[("certified", None)]), ..object("table", "sales", None) }, object("table", "plain", None)];
+        let parts = [PartRow { about: tagged(&[("domain", Some("sales")), ("pii", None)]), ..column("email", None) }, column("amount", None)];
+        let b = tags_batch(&objects, &parts).unwrap();
+        let cell = |c: &str, r: usize| { let a = b.column_by_name(c).unwrap().as_string::<i32>(); a.is_valid(r).then(|| a.value(r).to_string()) };
+        let rows: Vec<Vec<Option<String>>> = (0..b.num_rows()).map(|r| TAGS_COLUMNS.iter().map(|c| cell(c, r)).collect()).collect();
+        let row = |v: [Option<&str>; 7]| v.map(|c| c.map(str::to_string)).to_vec();
+        assert_eq!(rows, [row([Some("table"), Some("lake"), None, Some("sales"), None, Some("certified"), None]),
+                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("domain"), Some("sales")]),
+                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("pii"), None])]);
     }
 
     #[test]
