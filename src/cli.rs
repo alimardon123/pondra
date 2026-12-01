@@ -77,12 +77,15 @@ pub(crate) enum Cmd {
         /// When a write is acknowledged. `durable`: once it is in the bucket (one object-store
         /// write: a millisecond on local disk, 100s of ms on S3 or R2). `replicated`: once
         /// `--replicas` nodes hold it — the leader in memory, followers on local disk — which
-        /// takes milliseconds on any storage; it reaches the bucket a moment later. Give every
-        /// node the same setting (any of them may lead).
-        #[arg(long, default_value = "durable", value_parser = ["durable", "replicated"])]
+        /// takes milliseconds on any storage; it reaches the bucket a moment later, and is lost
+        /// only if every node holding it dies before then. `auto`: replicated once the lake has 3
+        /// or more nodes, durable until then. `SHOW ack` says which holds now. Give every node the
+        /// same setting (any of them may lead).
+        #[arg(long, default_value = "auto", value_parser = ["auto", "durable", "replicated"])]
         ack: String,
-        /// With `--ack replicated`: how many nodes hold a write before it's acknowledged (the
-        /// leader is one). Until enough followers are up, writes are acknowledged once durable.
+        /// With `--ack replicated` (or `auto` in a lake of 3 or more nodes): how many nodes hold a
+        /// write before it's acknowledged (the leader is one). Until enough followers are up, writes
+        /// are acknowledged once durable.
         #[arg(long, default_value_t = 2)]
         replicas: usize,
         /// Also speak the Postgres wire protocol here (e.g. 0.0.0.0:5432): psql, drivers, BI tools.
@@ -511,7 +514,8 @@ async fn run() -> anyhow::Result<()> {
             // its children get them too (a folder of lakes' databases, `pondra lead`). A setting not on the command line is
             // the environment's, else its default, as anywhere.
             let mut given = flags(matches.subcommand_matches("serve").expect("serve's own"));
-            given.push(("PONDRA_REPLICAS", if ack == "replicated" { replicas.max(1) } else { 1 }.to_string()));
+            given.push(("PONDRA_REPLICAS", if ack == "durable" { 1 } else { replicas.max(1) }.to_string()));
+            given.push(("PONDRA_ACK", ack.clone()));
             given.extend(idle_exit.map(|s| ("PONDRA_IDLE_EXIT_SECS", s.to_string())));
             env::give(given)?;
             // A lake, or a folder of lakes (each a database: `dbserver.rs`), by what the path holds.

@@ -169,7 +169,7 @@ descriptor is a path:
 | Path | Meaning |
 |---|---|
 | `[table]` | append the batches. Every send is applied, so a retry after a lost answer writes the rows twice: at least once |
-| `[table, producer, first seq]` | exactly once. The producer names the writer, and the batch number `i` of the stream (from 0) is sequence number `first seq + i`. A batch whose number was already applied is skipped |
+| `[table, producer, first seq]` | exactly once. The producer names the writer, and the batch number `i` of the stream (from 0) is sequence number `first seq + i`. A batch whose number was already applied is skipped. The numbers are the table's, as for `POST /append`: another table, or one dropped and made again, counts from 1 again |
 
 The table must exist (`no table x` if not), and the `write` role is needed. Columns are matched by
 name and cast to the table's types. A column a batch leaves out takes its `DEFAULT`, or is null if it
