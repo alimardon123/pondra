@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 mod arrays;
+mod csv;
 mod dates;
 mod functions;
 pub use functions::{spark_functions, SPARK};
@@ -127,6 +128,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::Value(v) => {
             match &v.value {
                 ast::Value::DoubleQuotedString(s) => v.value = ast::Value::SingleQuotedString(s.clone()), // ("text" is a string in Spark)
+                ast::Value::Number(n, _) if n.contains(['e', 'E']) => return Ok(Some(expr(&format!("CAST({n} AS DOUBLE)"))?)), // (1e10 is a DOUBLE in Spark; Pondra's would be a DECIMAL)
                 // (Spark's strings take a \' that its X'…' reads too, and a quote in one would print past its end)
                 ast::Value::HexStringLiteral(s) if !s.chars().all(|c| c.is_ascii_hexdigit()) => {
                     bail!(crate::codes::coded("42601", format!("Spark SQL: X'{s}' is not hex: X'…' takes the digits 0-9 and a-f, as Spark's does")))
@@ -350,6 +352,7 @@ mod tests {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
+        assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m FROM t"), "SELECT CAST(1e10 AS DOUBLE) AS d, -CAST(2.5E-3 AS DOUBLE) AS e, 2.5 AS m FROM t");
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_divide(a, 2) AS VARCHAR) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");

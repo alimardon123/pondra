@@ -54,7 +54,9 @@ Spark's `array_insert(arr, pos, value)` is `spark_array_insert`: a negative `pos
 element), and past either end the array is padded with NULLs. Spark's `months_between(t1, t2[, roundOff])` is
 `spark_months_between`, as Spark answers it in UTC, and its `sequence(start, stop[, step])` of whole numbers is
 `spark_sequence`. Its `make_timestamp` family is `spark_make_timestamp`, `spark_try_make_timestamp`, and the `_ltz` and `_ntz`
-forms likewise.
+forms likewise. Its `to_csv(struct)` and `from_csv(text, 'a INT, b STRING')` are `spark_to_csv` and `spark_from_csv`, with
+Spark's CSV defaults (a quote in a quoted field written `\"`, an empty field read as NULL); the separator is an optional last
+argument.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 
