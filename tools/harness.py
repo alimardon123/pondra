@@ -17667,6 +17667,7 @@ def begin():
             c.execute("SAVEPOINT s")
             c.execute(f"DROP TABLE {t('rb')}")
             c.execute(f"DROP TABLE {t('dk')}")
+            r["looked up"] = err(c, f"SELECT v FROM {t('dk')} WHERE id = 1")  # (a key lookup of it: no table either, not the lake's row)
             c.execute("ROLLBACK TO SAVEPOINT s")
             kept = (c.execute(f"SELECT count(*) FROM {t('rb')}").fetchone()[0], [x[0] for x in c.execute(f"SELECT v FROM {t('dk')} WHERE id = 1").fetchall()])
             c.execute("COMMIT")
@@ -17696,9 +17697,9 @@ def begin():
         t2[door] = r
     info["t2"] = t2
     want2 = {"own": "42P01", "listed": (0, 1), "other": 2, "mid": ([("new",)], [1, 2], ["id"]), "after": (["new"], ["x"], "42P01"), "undrop": [1, 2, 5, 6],
-            "rolled": ((2, [12]), 2, [12]), "raced": ("40001", [9]), "view": (True, 2), "both": (0, 1, 0, 0), "at once": ([7], True)}
-    checks["DROP TABLE in a transaction is its own until COMMIT (T2, leader and follower): no table to it (42P01), none listed, the old one to others; a CREATE TABLE of the name then is its own, which COMMIT puts in its place"] = \
-        all({k: t2[d][k] for k in ("own", "listed", "other", "mid", "after")} == {k: want2[k] for k in ("own", "listed", "other", "mid", "after")} for d in ("leader", "follower"))
+            "rolled": ((2, [12]), 2, [12]), "looked up": "42P01", "raced": ("40001", [9]), "view": (True, 2), "both": (0, 1, 0, 0), "at once": ([7], True)}
+    checks["DROP TABLE in a transaction is its own until COMMIT (T2, leader and follower): no table to it (42P01, a key lookup too), none listed, the old one to others; a CREATE TABLE of the name then is its own, which COMMIT puts in its place"] = \
+        all({k: t2[d][k] for k in ("own", "looked up", "listed", "other", "mid", "after")} == {k: want2[k] for k in ("own", "looked up", "listed", "other", "mid", "after")} for d in ("leader", "follower"))
     checks["… rows another session adds meanwhile go with the dropped table, which UNDROP brings back whole; ROLLBACK and ROLLBACK TO forget the drop (a keyed table's kept UPDATE back with it)"] = \
         all({k: t2[d][k] for k in ("undrop", "rolled")} == {k: want2[k] for k in ("undrop", "rolled")} for d in ("leader", "follower"))
     checks["… a table dropped and made again meanwhile refuses its COMMIT (40001), leaving the other's; a view's table refused as outside one; DROP TABLE a, b drops one it made and one there; DDL at once after it runs the drop first, the notice naming it"] = \
