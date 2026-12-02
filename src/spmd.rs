@@ -2291,20 +2291,27 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 ///
 /// And each of the step's own joins offers its filter to the scans of its probe side within the step, as on one node
 /// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
+/// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
+/// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
+/// the step itself reads.
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
     let mut config = datafusion::common::config::ConfigOptions::clone(state.config_options());
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
-    let Some(filter) = job.probes.get(&sh.step) else {
-        return Ok(datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?);
+    let top = crate::keys_below::KeysBelow::in_step().optimize(top, &config)?;
+    let top = match job.probes.get(&sh.step) {
+        None => datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?,
+        Some(filter) => {
+            match sh.filters.iter().find(|(k, _)| *k == sh.step) {
+                Some((_, sent)) => give(job, sh.step, Some(sent))?,
+                None if !sh.streamed => filter.mark_complete(),
+                None => {}
+            }
+            crate::join_filters::offered(top, filter.clone(), &config)?
+        }
     };
-    match sh.filters.iter().find(|(k, _)| *k == sh.step) {
-        Some((_, sent)) => give(job, sh.step, Some(sent))?,
-        None if !sh.streamed => filter.mark_complete(),
-        None => {}
-    }
-    crate::join_filters::offered(top, filter.clone(), &config)
+    Ok(crate::keys_below::KeysUnused.optimize(top, &config)?)
 }
 
 /// A shuffled job's session's switch for joins' filters (`enable_join_dynamic_filter_pushdown`), which its planning turns
