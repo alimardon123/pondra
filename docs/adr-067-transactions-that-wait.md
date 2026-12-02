@@ -223,8 +223,16 @@ round, DDL in a transaction was refused by name).
   12-01, step 10, T4): kept until COMMIT, unseen elsewhere, undone by ROLLBACK, and a COPY that fails fails the
   transaction. Its rows wait in memory, as an INSERT's do, up to a quarter of the node's memory for queries; past
   that the COPY is refused (53200) and fails the transaction (Postgres writes them to disk instead; staging them in
-  files is a later piece). Into any other table it runs at once, as DDL does (rule 8): ROLLBACK doesn't undo it, and a
-  notice says so. A READ ONLY transaction refuses it (25006), a failed one answers 25P02.
+  files is a later piece). Into a keyed table (step 10, T7) each row replaces its key's, as the COPY writes it outside a
+  transaction (a key the chunk gives twice keeps its last row), and nothing is read or locked for it (`txn::keep_load`): its
+  rows are kept with their keys (`Changes::loads`), a row of the transaction's own of one of them goes, and the table's rows
+  of them are hidden from the transaction's reads and free for its checks. COMMIT writes them over whatever holds their keys
+  then, with neither a plain INSERT's key check nor the check against what committed since (a key the transaction read or
+  changed before its COPY still has it), and deletes the table's row of a key the transaction gave by COPY and then deleted
+  or moved. So the COPY costs in a transaction what it does outside one. Its rows are shaped by the COPY's writer, so an
+  ALWAYS identity column takes the values it gives, as Postgres's COPY does. Into a merge table or one with an enforced
+  UNIQUE it runs at once, as DDL does (rule 8): ROLLBACK doesn't undo it, and a notice says so. A READ ONLY transaction
+  refuses it (25006), a failed one answers 25P02.
 - `TRUNCATE a, b` is all or none, as Postgres's: in a transaction it is the transaction's, and outside one a transaction
   of its own (`txn::as_one`). Its tables' rows are read into memory, as a `DELETE` in a transaction reads them, where
   Postgres's `TRUNCATE` reads none. A one-table `TRUNCATE` outside a transaction is a `DELETE` of every row, as before.

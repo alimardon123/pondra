@@ -17635,7 +17635,9 @@ def begin():
     # (step 10, T4) TRUNCATE of several tables, and a COPY FROM STDIN into a plain table, in a transaction are the
     # transaction's: another session sees the rows as they were until COMMIT, ROLLBACK undoes them, and a COPY that fails
     # fails the transaction (its COMMIT is a ROLLBACK, writing none of its rows). Out of one, each table's TRUNCATE is its
-    # own. A COPY into a keyed table still runs at once, with the notice. On the leader and on a follower.
+    # own. A COPY into a keyed table in one is kept until COMMIT too, as an upsert of its rows (T7): a key's row written whole
+    # (a column it doesn't give takes its DEFAULT), a key given twice keeping its last row, no notice. On the leader and on a
+    # follower.
     t4 = {}
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
         d, a_, b_, k_ = f"host=127.0.0.1 port={port} user=u dbname=lake", f"tra_{door}_{tag}", f"trb_{door}_{tag}", f"trk_{door}_{tag}"
@@ -17694,22 +17696,60 @@ def begin():
                 after_bad = e.sqlstate
             word = c.execute("COMMIT").statusmessage
             left = counts(o)[1]
+            kv = lambda conn: {r[0]: r[1] for r in conn.execute(f"SELECT id, v FROM {k_}").fetchall()}
+            q(f"INSERT INTO {k_} VALUES (1, 10), (2, 20)", hp)
+            heard = len(notes)
             c.execute("BEGIN")
             with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
-                cp.write_row((1, 1))
+                for row in ((1, 1), (3, 3), (3, 33)):
+                    cp.write_row(row)
+            k_during = (kv(c), kv(o))
             c.execute("ROLLBACK")
-            keyed = (o.execute(f"SELECT count(*) FROM {k_}").fetchone()[0], any(m.startswith("COPY ran at once") for m in notes))
+            k_rolled = kv(o)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
+                for row in ((2, 22), (4, 4)):
+                    cp.write_row(row)
+            with c.cursor().copy(f"COPY {k_} (id) FROM STDIN") as cp:
+                cp.write_row((1,))
+            c.execute(f"UPDATE {k_} SET v = v + 1 WHERE id = 4")
+            c.execute("COMMIT")
+            k_after = kv(o)
+            # (a key the COPY gave that the transaction then deletes is gone at COMMIT, the table's row of it too, and one it
+            # deletes is free for its INSERT)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
+                for row in ((2, 99), (4, 40), (7, 7)):
+                    cp.write_row(row)
+            c.execute(f"DELETE FROM {k_} WHERE id IN (2, 4)")
+            c.execute(f"INSERT INTO {k_} VALUES (4, 41)")
+            c.execute("COMMIT")
+            keyed = (k_during, k_rolled, k_after, kv(o), any("ran at once" in m for m in notes[heard:]))
+            i_ = f"tri_{door}_{tag}"  # (an ALWAYS identity key: a COPY writes the values it's given, as Postgres's does)
+            q(f"CREATE TABLE {i_} (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v INT)", hp)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {i_} (id, v) FROM STDIN") as cp:
+                for row in ((5, 50), (6, 60)):
+                    cp.write_row(row)
+            with c.cursor().copy(f"COPY {i_} (v) FROM STDIN") as cp:
+                cp.write_row((70,))
+            c.execute("COMMIT")
+            ident = {r[0]: r[1] for r in o.execute(f"SELECT id, v FROM {i_}").fetchall()}
+            keyed = (*keyed, ident)
         t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "typo": typo, "alone": alone, "during": during, "rolled": rolled,
                     "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed}
     want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "typo": ("42P01", (2, 1)), "alone": (0, 0), "during": (3, 0), "rolled": 0,
-            "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0, "keyed": (1, True)}
+            "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0,
+            "keyed": (({1: 1, 2: 20, 3: 33}, {1: 10, 2: 20}), {1: 10, 2: 20}, {1: None, 2: 22, 4: 5}, {1: None, 4: 41, 7: 7}, False, {1: 70, 5: 50, 6: 60})}
     info["t4"] = t4
     checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied, and one naming no table (42P01) empties none"] = \
         all({k: t4[d][k] for k in ("mid", "undone", "truncated", "typo", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "typo", "alone")} for d in ("leader", "follower"))
     checks["… COPY FROM STDIN into a plain table in a transaction is its own until COMMIT, as an INSERT's rows (no notice): seen there, unseen elsewhere, undone by ROLLBACK, and later statements change its rows"] = \
         all({k: t4[d][k] for k in ("during", "rolled", "copied", "quiet")} == {k: want[k] for k in ("during", "rolled", "copied", "quiet")} for d in ("leader", "follower"))
-    checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows; a COPY into a keyed table still runs at once, with the notice"] = \
-        all({k: t4[d][k] for k in ("bad", "after", "word", "left", "keyed")} == {k: want[k] for k in ("bad", "after", "word", "left", "keyed")} for d in ("leader", "follower"))
+    checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows"] = \
+        all({k: t4[d][k] for k in ("bad", "after", "word", "left")} == {k: want[k] for k in ("bad", "after", "word", "left")} for d in ("leader", "follower"))
+    checks["… a COPY into a keyed table in a transaction is kept until COMMIT as an upsert (T7, no notice): seen there and not elsewhere, undone by ROLLBACK, a key given twice keeping its last row, a column it doesn't give taking its DEFAULT, later statements changing its rows (a key it gave then deleted is gone, and free for an INSERT), an ALWAYS identity key given as COPY gives it"] = \
+        all(t4[d]["keyed"] == want["keyed"] for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
