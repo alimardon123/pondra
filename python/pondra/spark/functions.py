@@ -95,57 +95,65 @@ def array_position(col, value):
                   f"array_position({x._name}, {v._name})")
 
 
-def _generated(sql, name, of):
-    """A generator's column (explode and its kin): `of` is the source column's name, which select looks up in the frame's
-    schema to refuse a map (a map is two columns, key and value, which one column can't be)."""
+def _generated(sql, name, of, src=None, kind=None):
+    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL) and `kind` (the
+    generator, as Spark names it) are for select, which plans `spark_generate(src, kind)` (`sparksql/generate.rs`, Spark's
+    rule) to learn the columns it makes: an array's element, a map's `key` and `value`, an array of structs' fields."""
     c = Column(sql, name)
     c._explode_of = of
+    c._gen = (src, kind) if src is not None else None
     return c
 
 
+def _gen_field(x, kind, name):
+    """One column of `spark_generate(x, kind)`'s rows, as its `unnest` gives them (one unnest, however many columns)."""
+    return f"get_field(unnest(spark_generate({x.sql}, {_lit(kind).sql})), {_lit(name).sql})"
+
+
 def explode(col):
-    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's)."""
+    """One row per element of the array, the element in `col`; a NULL or empty array drops its row (`unnest`, as Spark's).
+    A map's entries are two columns, `key` and `value`."""
     x = _col(col)
-    return _generated(f"unnest({x.sql})", "col", x._name)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "explode")
 
 
 def explode_outer(col):
-    """As explode, but a NULL or empty array keeps its row, with a NULL element."""
+    """As explode, but a NULL or empty array (or map) keeps its row, with a NULL element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    return _generated(f"unnest({kept})", "col", x._name)
+    return _generated(_gen_field(x, "explode_outer", "col"), "col", x._name, x.sql, "explode_outer")
 
 
 class _Columns(list):
     """A generator's columns (posexplode's `pos` and `col`), as select takes them: `df.select("*", F.posexplode("a"))`, and
-    `.alias("p", "v")` names them, as PySpark's does. Anything else a Column does is refused: they are two columns."""
+    `.alias("p", "v")` names them, as PySpark's does (`.alias("p", "k", "v")` a map's). Anything else a Column does is
+    refused: they are several columns."""
 
     def alias(self, *names):
+        last = self[-1] if self else None
+        if len(names) > len(self) and getattr(last, "_gen", None):  # (the generator's own columns: a map's key and value)
+            return _Columns([c.alias(n) for c, n in zip(self[:-1], names)] + [last.alias(*names[len(self) - 1:])])
         if len(names) != len(self):
             raise ValueError(f"alias: {len(self)} names for {len(self)} columns, not {len(names)}")
-        out = _Columns(c.alias(n) for c, n in zip(self, names))
-        for o, c in zip(out, self):
-            o._explode_of = getattr(c, "_explode_of", None)
-        return out
+        return _Columns(c.alias(n) for c, n in zip(self, names))
 
     def __getattr__(self, name):
         raise NotImplementedError(f"{name}: a generator's columns ({', '.join(c._name for c in self)}) are for select, and alias")
 
 
 def posexplode(col):
-    """The position and element of each element of the array, as two columns (`pos`, `col`), which select takes as its
-    columns (`df.select("*", F.posexplode("a"))`). A NULL or empty array drops its row."""
+    """The position (from 0) and element of each element of the array, as two columns (`pos`, `col`), which select takes as
+    its columns (`df.select("*", F.posexplode("a"))`); a map's entry is two, `key` and `value`. A NULL or empty array drops
+    its row."""
     x = _col(col)
-    return _Columns([_generated(f"unnest(range(0, cardinality({x.sql})))", "pos", x._name),
-                     _generated(f"unnest({x.sql})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
 
 
 def posexplode_outer(col):
     """As posexplode, but a NULL or empty array keeps its row, with NULL position and element."""
     x = _col(col)
-    kept = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE {x.sql} END)"
-    pos = f"(CASE WHEN {x.sql} IS NULL OR cardinality({x.sql}) = 0 THEN make_array(NULL) ELSE range(0, cardinality({x.sql})) END)"
-    return _Columns([_generated(f"unnest({pos})", "pos", x._name), _generated(f"unnest({kept})", "col", x._name)])
+    return _Columns([_generated(_gen_field(x, "posexplode_outer", "pos"), "pos", x._name),
+                     _generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
 
 
 def _int_arg(name, v):
@@ -173,16 +181,17 @@ def stack(n, *cols):
 
 
 def inline(col):
-    """Refused: an array of structs becomes a column per field, named as the struct's fields, which a call doesn't know;
-    explode the array and select the fields (col.field) in spark.sql or with F.expr."""
-    raise NotImplementedError("inline(col): one column per struct field, named as the struct's fields, and a call doesn't know "
-                              "those names; explode the array, then select the fields in spark.sql or F.expr")
+    """A row for each struct of an array of structs, a column for each of its fields, named as the struct names them (select
+    reads the names from the array's type); a NULL or empty array drops its row. It goes in a select, and `.alias(…)` names
+    its columns."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline")
 
 
 def inline_outer(col):
-    """Refused, as inline."""
-    raise NotImplementedError("inline_outer(col): one column per struct field, named as the struct's fields, and a call doesn't "
-                              "know those names; explode_outer the array, then select the fields in spark.sql or F.expr")
+    """As inline, but a NULL or empty array keeps its row, with NULL in each field's column."""
+    x = _col(col)
+    return _generated(f"unnest({x.sql})", "col", x._name, x.sql, "inline_outer")
 
 
 def sequence(start, stop, step=None):
@@ -214,15 +223,40 @@ def regexp_extract_all(str, regexp, idx=1):  # noqa: A002 (PySpark's names)
 
 
 def to_unix_timestamp(timestamp, format=None):  # noqa: A002 (PySpark's names)
-    """Seconds since the epoch of a timestamp, or of text in Spark's default `yyyy-MM-dd HH:mm:ss` (other text raises, as
-    Spark's ANSI mode does), read in UTC (the session's zone must be UTC: `_utc_session`). A format is refused: the node
-    parses no Java patterns (`yyyy-MM-dd`)."""
-    if format is not None:
-        raise NotImplementedError("to_unix_timestamp(timestamp, format): the node parses no Java patterns; "
-                                  "write it in spark.sql, or without a format")
-    _utc_session("to_unix_timestamp")
+    """Seconds since 1970 of a timestamp, or of text in Spark's pattern (`yyyy-MM-dd HH:mm:ss` unless one is given: a column,
+    or a column's name, as PySpark's) read in the session's zone: `spark_timestamp`."""
+    return _unix_timestamp("to_unix_timestamp", timestamp, "yyyy-MM-dd HH:mm:ss" if format is None else _col(format))
+
+
+def unix_timestamp(timestamp=None, format="yyyy-MM-dd HH:mm:ss"):  # noqa: A002
+    """As to_unix_timestamp; with no timestamp, now's seconds since 1970."""
+    if timestamp is None:
+        return Column("unix_timestamp()", f"unix_timestamp(current_timestamp(), {format})")
+    return _unix_timestamp("unix_timestamp", timestamp, format)
+
+
+def _unix_timestamp(name, timestamp, format):  # noqa: A002
     x = _col(timestamp)
-    return Column(f"to_unixtime({x.sql}, '%Y-%m-%d %H:%M:%S')", f"to_unix_timestamp({x._name}, yyyy-MM-dd HH:mm:ss)")
+    return Column(f"unix_seconds({_timestamp(x.sql, format)})", f"{name}({x._name}, {format._name if isinstance(format, Column) else format})")
+
+
+def from_unixtime(timestamp, format="yyyy-MM-dd HH:mm:ss"):  # noqa: A002
+    """Seconds since 1970 as text in Spark's pattern, the instant's wall-clock time in the session's zone."""
+    x = _col(timestamp)
+    at = f"to_timestamp_seconds(CAST({x.sql} AS BIGINT))"
+    return Column(f"date_format({_wall(at)}, {_lit(format).sql})", f"from_unixtime({x._name}, {format})")
+
+
+def _unix(name):
+    """unix_seconds, unix_millis or unix_micros: an instant's count since 1970 (text read in the session's zone)."""
+    def f(col):
+        x = _col(col)
+        return Column(f"{name}({_timestamp(x.sql)})", f"{name}({x._name})")
+    f.__name__ = name
+    return f
+
+
+unix_seconds, unix_millis, unix_micros = (_unix(n) for n in ("unix_seconds", "unix_millis", "unix_micros"))
 
 
 def json_tuple(json, *fields):
@@ -637,10 +671,16 @@ def substring(c, pos, length):
 
 
 def concat(*cols):
-    """Null if any part is (PySpark's), unlike SQL's concat(): an array too (the node's || skips a NULL array)."""
+    """Texts (a number as its text), bytes or arrays joined, NULL where any part is: the node's `spark_concat`, which Spark
+    SQL's concat is too (SQL's concat skips a NULL)."""
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
-    nulls = " OR ".join(f"{c.sql} IS NULL" for c in cs)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE ({' || '.join(c.sql for c in cs)}) END)", f"concat({', '.join(c._name for c in cs)})")
+    return Column(f"spark_concat({', '.join(c.sql for c in cs)})", f"concat({', '.join(c._name for c in cs)})")
+
+
+def reverse(col):
+    """A text's characters in reverse order, or an array's elements: the node's `spark_reverse`, Spark SQL's reverse."""
+    x = _col(col)
+    return Column(f"spark_reverse({x.sql})", f"reverse({x._name})")
 
 
 def concat_ws(sep, *cols):
@@ -700,7 +740,7 @@ _TRUNC = {"yyyy": "year", "yy": "year", "mm": "month", "mon": "month", "dd": "da
 def date_trunc(fmt, c):
     x = _col(c)
     unit = _TRUNC.get(fmt.lower(), fmt.lower())
-    return Column(f"date_trunc({_lit(unit).sql}, {x.sql})", f"date_trunc({fmt}, {x._name})")
+    return Column(_instant(f"date_trunc({_lit(unit).sql}, {_wall(x.sql)})"), f"date_trunc({fmt}, {x._name})")
 
 
 _TRUNC_UNIT = {"year": "year", "yyyy": "year", "yy": "year", "month": "month", "mon": "month", "mm": "month",
@@ -713,7 +753,7 @@ def trunc(date, format):  # noqa: A001 (PySpark's name)
     if unit is None:
         raise NotImplementedError(f"trunc(date, {format!r}): the formats are year (yyyy, yy), month (mon, mm), quarter and week")
     x = _col(date)
-    return Column(f"CAST(date_trunc('{unit}', CAST({x.sql} AS DATE)) AS DATE)", f"trunc({x._name}, {format})")
+    return Column(f"CAST(date_trunc('{unit}', CAST({_wall(x.sql)} AS DATE)) AS DATE)", f"trunc({x._name}, {format})")
 
 
 _DAY = {"sun": 0, "sunday": 0, "mon": 1, "monday": 1, "tue": 2, "tuesday": 2, "wed": 3, "wednesday": 3,
@@ -726,7 +766,7 @@ def next_day(date, dayOfWeek):  # (PySpark's name for the argument)
     if day is None:
         raise NotImplementedError(f"next_day(date, {dayOfWeek!r}): the days are Mon to Sun, by their names or their first three letters")
     x = _col(date)
-    d = f"CAST({x.sql} AS DATE)"  # (dow counts from Sunday = 0; the steps are 1 to 7)
+    d = f"CAST({_wall(x.sql)} AS DATE)"  # (dow counts from Sunday = 0; the steps are 1 to 7)
     return Column(f"date_add({d}, CAST((({day} - CAST(date_part('dow', {d}) AS INT) - 1 + 14) % 7) + 1 AS INT))",
                   f"next_day({x._name}, {dayOfWeek})")
 
@@ -744,9 +784,38 @@ def encode(col, charset):
 
 
 def decode(col, charset):
-    """Refused: the node's cast of bytes to text stops at a byte that isn't UTF-8 (where Spark writes U+FFFD)."""
-    raise NotImplementedError(f"decode(col, {charset!r}): the node's cast of bytes to text stops at a byte that isn't UTF-8, where Spark "
-                              "writes U+FFFD; write CAST(col AS VARCHAR) in spark.sql where every value is UTF-8")
+    """Bytes as text in `charset` (UTF-8, US-ASCII, ISO-8859-1, UTF-16BE, UTF-16LE, UTF-16 or UTF-32): the node's
+    `spark_decode`, which refuses bytes that aren't the charset's, as Spark 4's decode does."""
+    x = _col(col)
+    return Column(f"spark_decode({x.sql}, {_lit(charset).sql})", f"decode({x._name}, {charset})")
+
+
+def _utf8_valid(name):
+    """`validate_utf8` and `try_validate_utf8`: the text where it is UTF-8 (an error, or NULL, where it isn't), the
+    node's `spark_<name>`."""
+    def go(str):  # noqa: A002 (PySpark's name)
+        x = _col(str)
+        return Column(f"spark_{name}({x.sql})", f"{name}({x._name})")
+    go.__name__ = name
+    return go
+
+
+validate_utf8, try_validate_utf8 = _utf8_valid("validate_utf8"), _utf8_valid("try_validate_utf8")
+
+
+def _xpath(name):
+    """`xpath` and its kin: an XPath 1.0 path, a literal (`F.lit('a/b/text()')`), evaluated on the XML text of each row, as
+    Spark's; the node's `spark_<name>`, which refuses text that isn't XML."""
+    def go(xml, path):
+        x, p = _col(xml), _col(path)
+        return Column(f"spark_{name}({x.sql}, {p.sql})", f"{name}({x._name}, {p._name})")
+    go.__name__ = name
+    return go
+
+
+xpath, xpath_boolean, xpath_double, xpath_number, xpath_float, xpath_int, xpath_long, xpath_short, xpath_string = (
+    _xpath(n) for n in ("xpath", "xpath_boolean", "xpath_double", "xpath_number", "xpath_float", "xpath_int", "xpath_long",
+                        "xpath_short", "xpath_string"))
 
 
 # A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
@@ -774,26 +843,84 @@ def _zone(name, tz):
     return out
 
 
+# The names of UTC: a session zone that is one of them is UTC's, in which an instant is its own wall-clock time.
+_UTC = {"UTC", "Etc/UTC", "Etc/UCT", "UCT", "GMT", "Etc/GMT", "GMT0", "Etc/GMT0", "Z", "Zulu", "Etc/Zulu", "Universal",
+        "Etc/Universal", "Greenwich", "Etc/Greenwich", "+00:00", "-00:00", "+0000", "+00"}
+
+
+def _session_zone():
+    """The session's time zone (`spark.sql.session.timeZone`, a short name such as PST as its region), or None where it is
+    UTC or unset. Pondra's TIMESTAMP is an instant, UTC's microseconds, as Spark's is: the zone matters only where text or
+    parts become an instant (`spark_timestamp`, `spark_instant`) or an instant becomes wall-clock time (`spark_wall`, what a
+    field, a format, a date and a shown row read), the node's functions in src/sparksql/zones.rs, which Spark SQL's are too."""
+    from . import SparkSession
+    session = SparkSession._active
+    zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
+    zone = _SHORT_ZONES.get(zone, zone) if zone else None
+    return None if zone is None or zone in _UTC else zone
+
+
+def _wall(sql):
+    """`sql` as its wall-clock time in the session's zone where it is a TIMESTAMP; a date or text is wall-clock time already."""
+    z = _session_zone()
+    return sql if z is None else f"spark_wall({sql}, {_lit(z).sql})"
+
+
+def _instant(sql):
+    """Wall-clock time in the session's zone (a TIMESTAMP made of fields, as date_trunc makes one) as its instant."""
+    z = _session_zone()
+    return sql if z is None else f"spark_instant({sql}, {_lit(z).sql})"
+
+
+def _timestamp(sql, fmt=None):
+    """Spark's `to_timestamp(x[, fmt])`, and its `CAST(x AS TIMESTAMP)`: text (in Spark's pattern `fmt`, Java's letters, a
+    text or a Column of them) or a date read in the session's zone, a timestamp as the instant it is, a number its seconds
+    since 1970."""
+    pattern = "" if fmt is None else ", " + (fmt.sql if isinstance(fmt, Column) else _lit(fmt).sql)
+    return f"spark_timestamp({sql}, {_lit(_session_zone() or 'UTC').sql}{pattern})"
+
+
+def _walled(c):
+    """A column read as its wall-clock time (`_wall`), under its own name."""
+    x = _col(c)
+    return Column(_wall(x.sql), x._name)
+
+
 def from_utc_timestamp(timestamp, tz):
+    """Spark's: the instant whose UTC wall-clock time is the timestamp's wall-clock time in `tz` (text read in the session's
+    zone first), so it shows as `tz`'s time where the session's zone is UTC."""
     x, z = _col(timestamp), _zone("from_utc_timestamp", tz)
-    return Column(f"from_utc_timestamp({x.sql}, {z.sql})", f"from_utc_timestamp({x._name}, {z._name})")
+    return Column(f"spark_wall({_timestamp(x.sql)}, {z.sql})", f"from_utc_timestamp({x._name}, {z._name})")
 
 
 def to_utc_timestamp(timestamp, tz):
+    """Spark's: the timestamp's UTC wall-clock time read as `tz`'s, as an instant (text read in the session's zone first)."""
     x, z = _col(timestamp), _zone("to_utc_timestamp", tz)
-    return Column(f"to_utc_timestamp({x.sql}, {z.sql})", f"to_utc_timestamp({x._name}, {z._name})")
+    return Column(f"spark_instant({_timestamp(x.sql)}, {z.sql})", f"to_utc_timestamp({x._name}, {z._name})")
+
+
+def convert_timezone(sourceTz, targetTz, sourceTs):  # noqa: N803 (PySpark's names)
+    """Spark's: wall-clock time (a TIMESTAMP_NTZ: text, or a timestamp's wall-clock time in the session's zone) in `sourceTz`
+    (the session's zone where it is None) as wall-clock time in `targetTz`. The zones are Columns, as PySpark's
+    (`F.lit('Asia/Hong_Kong')`)."""
+    src = _col(sourceTz) if sourceTz is not None else Column(_lit(_session_zone() or "UTC").sql, "current_timezone()")
+    tgt, x = _col(targetTz), _col(sourceTs)
+    return Column(_instant(f"spark_wall(spark_instant({_wall(x.sql)}, {src.sql}), {tgt.sql})"),
+                  f"convert_timezone({src._name}, {tgt._name}, {x._name})")
 
 
 def to_date(c, fmt=None):
     x = _col(c)
-    return Column(f"to_date({x.sql})" if fmt is None else f"to_date({x.sql}, {_lit(_chrono(fmt)).sql})",
+    w = _wall(x.sql)
+    return Column(f"to_date({w})" if fmt is None else f"to_date({w}, {_lit(_chrono(fmt)).sql})",
                   f"to_date({x._name})" if fmt is None else f"to_date({x._name}, {fmt})")
 
 
 def to_timestamp(c, fmt=None):
+    """Text (in Spark's pattern `fmt`, `yyyy-MM-dd HH:mm:ss`, where one is given) or a date as its instant in the session's
+    zone, as Spark's: `spark_timestamp`. Text that names its own zone or offset (`…Z`, `…+02:00`) is that instant."""
     x = _col(c)
-    return Column(f"to_timestamp({x.sql})" if fmt is None else f"to_timestamp({x.sql}, {_lit(_chrono(fmt)).sql})",
-                  f"to_timestamp({x._name})" if fmt is None else f"to_timestamp({x._name}, {fmt})")
+    return Column(_timestamp(x.sql, fmt), f"to_timestamp({x._name})" if fmt is None else f"to_timestamp({x._name}, {fmt})")
 
 
 def _chrono(fmt):
@@ -804,7 +931,7 @@ def _chrono(fmt):
 
 
 def _part(name, part, plus=""):
-    return lambda c: Column(f"CAST(date_part('{part}', {(_col(c)).sql}){plus} AS INT)", f"{name}({(_col(c))._name})")
+    return lambda c: Column(f"CAST(date_part('{part}', {_wall(_col(c).sql)}){plus} AS INT)", f"{name}({(_col(c))._name})")
 
 
 hour, minute, second = (_part(n, p) for n, p in (("hour", "hour"), ("minute", "minute"), ("second", "second")))
@@ -813,7 +940,7 @@ hour, minute, second = (_part(n, p) for n, p in (("hour", "hour"), ("minute", "m
 def _field(name):
     """Spark's `name` of a date, a timestamp or text of one (`year`, `quarter`, `dayofweek`, `dayname`…): the node's
     `spark_<name>`, which Spark SQL's `name` is too."""
-    return lambda c: Column(f"spark_{name}({_col(c).sql})", f"{name}({_col(c)._name})")
+    return lambda c: Column(f"spark_{name}({_wall(_col(c).sql)})", f"{name}({_col(c)._name})")
 
 
 year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname = (
@@ -823,7 +950,7 @@ year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname
 def _on_date(name):
     """The node's `name` of a date, of a date, a timestamp or text of one (Spark reads the text as a date; the node's
     function takes a DATE alone)."""
-    return lambda c: Column(f"{name}(CAST(CAST({_col(c).sql} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
+    return lambda c: Column(f"{name}(CAST(CAST({_wall(_col(c).sql)} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
 
 
 weekday, monthname = _on_date("weekday"), _on_date("monthname")
@@ -831,18 +958,18 @@ weekday, monthname = _on_date("weekday"), _on_date("monthname")
 
 def datediff(end, start):
     e, s = (_col(x) for x in (end, start))
-    return Column(f"CAST(CAST({e.sql} AS DATE) - CAST({s.sql} AS DATE) AS INT)", f"datediff({e._name}, {s._name})")
+    return Column(f"CAST(CAST({_wall(e.sql)} AS DATE) - CAST({_wall(s.sql)} AS DATE) AS INT)", f"datediff({e._name}, {s._name})")
 
 
 def date_add(c, days):
     """The date `days` after `c` (a number, a column's name or a Column); a string is read as a date."""
     x, n = _col(c), _arg(days)
-    return Column(f"date_add(CAST({x.sql} AS DATE), CAST({n.sql} AS INT))", f"date_add({x._name}, {_name_of(days)})")
+    return Column(f"date_add(CAST({_wall(x.sql)} AS DATE), CAST({n.sql} AS INT))", f"date_add({x._name}, {_name_of(days)})")
 
 
 def date_sub(c, days):
     x, n = _col(c), _arg(days)
-    return Column(f"date_add(CAST({x.sql} AS DATE), -CAST({n.sql} AS INT))", f"date_sub({x._name}, {_name_of(days)})")
+    return Column(f"date_add(CAST({_wall(x.sql)} AS DATE), -CAST({n.sql} AS INT))", f"date_sub({x._name}, {_name_of(days)})")
 
 
 def dateadd(start, days):
@@ -852,16 +979,17 @@ def dateadd(start, days):
 
 def last_day(date):
     x = _col(date)
-    return Column(f"last_day(CAST({x.sql} AS DATE))", f"last_day({x._name})")
+    return Column(f"last_day(CAST({_wall(x.sql)} AS DATE))", f"last_day({x._name})")
 
 
 def add_months(start, months):
     x, n = _col(start), _arg(months)
-    return Column(f"add_months(CAST({x.sql} AS DATE), CAST({n.sql} AS INT))", f"add_months({x._name}, {_name_of(months)})")
+    return Column(f"add_months(CAST({_wall(x.sql)} AS DATE), CAST({n.sql} AS INT))", f"add_months({x._name}, {_name_of(months)})")
 
 
 def current_date():
-    return Column("current_date()", "current_date()")
+    """Today in the session's zone."""
+    return Column("current_date()" if _session_zone() is None else f"CAST({_wall('now()')} AS DATE)", "current_date()")
 
 
 def current_timestamp():
@@ -968,7 +1096,7 @@ def months_between(date1, date2, roundOff=True):
     midnight, text as a timestamp."""
     a, b = _col(date1), _col(date2)
     flag = "true" if roundOff else "false"
-    return Column(f"spark_months_between({a.sql}, {b.sql}, {flag})", f"months_between({a._name}, {b._name}, {flag})")
+    return Column(f"spark_months_between({_wall(a.sql)}, {_wall(b.sql)}, {flag})", f"months_between({a._name}, {b._name}, {flag})")
 
 
 def _csv_options(options, name, keys):
@@ -1353,7 +1481,9 @@ def timestamp_add(unit, quantity, ts):
     amount = f"CAST({q.sql} AS INT)" if factor == 1 else f"CAST({q.sql} AS INT) * {factor}"
     parts = ["0"] * 7
     parts[slot] = amount
-    return Column(f"(CAST({t.sql} AS TIMESTAMP) + make_interval({', '.join(parts)}))",
+    # (a day or longer moves the wall-clock time in the session's zone, an hour or a minute the instant, as Spark's)
+    at, interval = _timestamp(t.sql), f"make_interval({', '.join(parts)})"
+    return Column(_instant(f"({_wall(at)} + {interval})") if slot <= 3 else f"({at} + {interval})",
                   f"timestampadd({unit}, {_name_of(quantity)}, {t._name})")
 
 
@@ -1418,7 +1548,9 @@ def try_to_timestamp(c, fmt=None):
     if fmt is not None:
         raise NotImplementedError("try_to_timestamp(s, format): a format isn't a try on the node; try_to_timestamp(s) reads ISO text, to_timestamp(s, format) raises")
     x = _col(c)
-    return Column(f"TRY_CAST({x.sql} AS TIMESTAMP)", f"try_to_timestamp({x._name})")
+    tried = f"TRY_CAST({x.sql} AS TIMESTAMP)"
+    sql = tried if _session_zone() is None else f"(CASE WHEN {tried} IS NULL THEN NULL ELSE {_timestamp(x.sql)} END)"
+    return Column(sql, f"try_to_timestamp({x._name})")
 
 
 def try_to_number(c, fmt):
@@ -1748,8 +1880,9 @@ def map_concat(*cols):
     if not ms:
         raise NotImplementedError("map_concat(): at least one map")
     nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
-    entries = ", ".join(f"map_entries({m.sql})" for m in ms)
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map_from_entries(array_concat({entries})) END)",
+    # (the keys and the values each in one list: an empty map's, map(), are of no type, which a list of its entries can't be cast from)
+    keys, values = (", ".join(f"{part}({m.sql})" for m in ms) for part in ("map_keys", "map_values"))
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map(array_concat({keys}), array_concat({values})) END)",
                   f"map_concat({', '.join(m._name for m in ms)})")
 
 
@@ -2002,8 +2135,10 @@ def create_map(*cols):
     if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
         cols = tuple(cols[0])
     cs = [_arg(c) for c in cols]
-    if not cs or len(cs) % 2:
-        raise NotImplementedError("create_map: its arguments are keys and values in pairs, and at least one pair")
+    if not cs:  # (no entries: an empty map, as Spark's)
+        return Column("map(make_array(), make_array())", "map()")
+    if len(cs) % 2:
+        raise NotImplementedError("create_map: its arguments are keys and values in pairs")
     keys = ", ".join(c.sql for c in cs[0::2])
     values = ", ".join(c.sql for c in cs[1::2])
     return Column(f"map(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")
@@ -2028,8 +2163,10 @@ def timestamp_diff(unit, start, end):
     if u is None:
         raise NotImplementedError(f"timestamp_diff('{unit}'): the units are {', '.join(_DIFF_UNITS)}")
     a, b = _col(start), _col(end)
-    ta, tb = f"CAST({a.sql} AS TIMESTAMP)", f"CAST({b.sql} AS TIMESTAMP)"
+    ta, tb = _timestamp(a.sql), _timestamp(b.sql)
     seconds, months = u
+    if seconds is None:  # (months count on the wall-clock times in the session's zone)
+        ta, tb = _wall(ta), _wall(tb)
     if seconds is not None:
         n = f"CAST(trunc((date_part('epoch', {tb}) - date_part('epoch', {ta})) / {seconds}) AS BIGINT)"
     else:
@@ -2043,24 +2180,20 @@ def timestamp_diff(unit, start, end):
     return Column(n, f"timestampdiff({unit}, {a._name}, {b._name})")
 
 
-def _as_timestamp(name, c, fmt, zoned):
-    """A timestamp from ISO text, as to_timestamp. `zoned` ones read it in the session's zone, which pondra's UTC is only for UTC.
-    A format is refused: the node reads a date-only text under one as year 0000."""
-    x = _col(c)
-    if zoned:
-        _utc_session(name)
-    if fmt is not None:
-        raise NotImplementedError(f"{name}(col, format): a format isn't here (the node reads a date-only text under one as year 0000); "
-                                  f"write {name}(col) for ISO text, or to_timestamp in spark.sql")
-    return Column(f"to_timestamp({x.sql})", f"{name}({x._name})")
+def _as_timestamp(name, c, fmt):
+    """A timestamp of text, as to_timestamp; the pattern is a column or a column's name, as PySpark's. Pondra has one
+    TIMESTAMP, an instant: `_ntz`'s is the instant whose wall-clock time in the session's zone is the text's, so it shows
+    and reads as the text does."""
+    x, f = _col(c), None if fmt is None else _col(fmt)
+    return Column(_timestamp(x.sql, f), f"{name}({x._name})" if f is None else f"{name}({x._name}, {f._name})")
 
 
 def to_timestamp_ntz(col, format=None):  # noqa: A002
-    return _as_timestamp("to_timestamp_ntz", col, format, zoned=False)
+    return _as_timestamp("to_timestamp_ntz", col, format)
 
 
 def to_timestamp_ltz(col, format=None):  # noqa: A002
-    return _as_timestamp("to_timestamp_ltz", col, format, zoned=True)
+    return _as_timestamp("to_timestamp_ltz", col, format)
 
 
 def try_make_interval(years=None, months=None, weeks=None, days=None, hours=None, mins=None, secs=None):
@@ -2078,14 +2211,17 @@ def try_make_interval(years=None, months=None, weeks=None, days=None, hours=None
 def _make_timestamp(name, years, months, days, hours, mins, secs, timezone=None, zoned=True):
     """Spark's (`spark_<name>`, which Spark SQL's `<name>` is too): a timestamp of date and time parts, seconds to the
     microsecond, 60 being the next minute. It raises where the parts make none, and the `try_` forms give NULL. A time zone column reads the
-    parts as its local time; without one they are UTC's, and a session zone that isn't UTC is refused (pondra's timestamps
-    are UTC)."""
+    parts as its local time; without one, as the session's (`_ntz`: the instant whose wall-clock time in the session's zone is
+    the parts, so it shows them in any)."""
     cs = [_col(v) for v in (years, months, days, hours, mins, secs)]
-    if zoned:  # (a timestamp without a zone is the same in every session zone: `_ntz`)
-        _utc_session(name)
     if timezone is not None:
         cs.append(_col(timezone))
-    return Column(f"spark_{name}({', '.join(c.sql for c in cs)})", f"{name}({', '.join(c._name for c in cs)})")
+    args = [c.sql for c in cs]
+    if timezone is None and zoned and _session_zone() is not None:
+        args.append(_lit(_session_zone()).sql)
+    sql = f"spark_{name}({', '.join(args)})"
+    shown = cs[:6] if name == "try_make_timestamp" else cs  # (Spark names try_make_timestamp's column without its zone)
+    return Column(sql if zoned else _instant(sql), f"{name}({', '.join(c._name for c in shown)})")
 
 
 def make_timestamp(years, months, days, hours, mins, secs, timezone=None):
@@ -2099,12 +2235,12 @@ def try_make_timestamp(years, months, days, hours, mins, secs, timezone=None):
 
 
 def make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
-    """As make_timestamp: pondra's timestamps are UTC, so the session zone must be UTC too."""
+    """As make_timestamp: Pondra's one TIMESTAMP is Spark's TIMESTAMP_LTZ."""
     return _make_timestamp("make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
 def try_make_timestamp_ltz(years, months, days, hours, mins, secs, timezone=None):
-    """As try_make_timestamp, with the session zone UTC as make_timestamp_ltz."""
+    """As try_make_timestamp."""
     return _make_timestamp("try_make_timestamp_ltz", years, months, days, hours, mins, secs, timezone)
 
 
@@ -2159,38 +2295,57 @@ def listagg_distinct(col, delimiter=None):
     return _distinct_agg("listagg", col, delimiter)
 
 
-# Functions of the node whose answer is the UTC one: refused while the session's time zone is set to another.
-_UTC_ONLY = {"from_unixtime", "unix_timestamp", "unix_seconds", "unix_millis", "unix_micros"}
-
-
-def _utc_session(name):
-    """Refuses a session time zone that isn't UTC: pondra's timestamps are UTC, and PySpark reads a timestamp as
-    local time in the session's zone when it makes epoch seconds of it, or the reverse."""
-    from . import SparkSession
-    session = SparkSession._active
-    zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
-    if zone is not None and zone not in ("UTC", "Etc/UTC"):
-        raise NotImplementedError(f"{name}: the session time zone is {zone}, and pondra's timestamps are UTC; "
-                                  "convert the timestamps in spark.sql with the zone, or unset spark.sql.session.timeZone")
-
-
-FALLBACK.update({"shuffle", "to_json", "flatten", "from_unixtime", "unix_timestamp", "unix_seconds", "unix_millis", "unix_micros"})
+FALLBACK.update({"shuffle", "to_json", "flatten"})
 
 
 # PySpark's names for functions it names unlike their SQL: the math ones in upper case, the arguments a call
 # leaves out (`make_interval(…, 0)`, `overlay(…, -1)`), the one it hides (shuffle's seed), and an alias.
-_UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "hypot",
+_UPPER = {"acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh", "cot", "csc", "degrees", "expm1", "hypot",
           "pi", "radians", "regexp_like", "sec", "signum", "sin", "sinh", "tan", "tanh"}
 _FILL = {"make_dt_interval": ("0",) * 4, "make_interval": ("0",) * 7, "overlay": (None, None, None, "-1"),
          "regexp_instr": (None, None, "0"), "str_to_map": (None, ",", ":"),
-         "substr": (None, None, "2147483647"), "from_unixtime": (None, "yyyy-MM-dd HH:mm:ss"),
-         "unix_timestamp": (None, "yyyy-MM-dd HH:mm:ss")}
+         "substr": (None, None, "2147483647")}
 _SHOWN = {"shuffle": 1}
 # The arguments PySpark's signature takes as a literal (`str`, or `Any`), by their place in the call: a string there is
 # its text (`trunc(d, 'year')`, `lpad(s, 6, '#')`), where a column's name is the default.
 _LITS = {"array_join": (1, 2), "collate": (1,), "date_format": (1,), "format_string": (0,),
-         "from_unixtime": (1,), "instr": (1,), "lpad": (2,), "rpad": (2,), "substring_index": (1,), "translate": (1, 2),
-         "unix_timestamp": (1,)}
+         "instr": (1,), "lpad": (2,), "rpad": (2,), "substring_index": (1,), "translate": (1, 2)}
+# The arguments of the node's functions of a timestamp that read its wall-clock time (`_wall`), by their place.
+_WALLS = {"date_format": (0,), "date_part": (1,), "datepart": (1,), "extract": (1,), "unix_date": (0,)}
+
+
+def skewness(col):
+    """The population's skewness, as Spark's: the node's `spark_skewness` (NULL where every value is the same)."""
+    x = _col(col)
+    return Column(f"spark_skewness({x.sql})", f"skewness({x._name})")
+
+
+def kurtosis(col):
+    """The population's excess kurtosis, as Spark's: the node's `spark_kurtosis` (NULL where every value is the same)."""
+    x = _col(col)
+    return Column(f"spark_kurtosis({x.sql})", f"kurtosis({x._name})")
+
+
+def product(col):
+    """The values multiplied, as a DOUBLE (NULLs passed over), as Spark's: the node's `spark_product`."""
+    x = _col(col)
+    return Column(f"spark_product({x.sql})", f"product({x._name})")
+
+
+def conv(col, fromBase, toBase):
+    """A number's digits in base `fromBase` as digits in base `toBase` (a negative one writes it signed), as Spark's:
+    the node's `spark_conv`."""
+    x = _col(col)
+    return Column(f"spark_conv({x.sql}, {int(fromBase)}, {int(toBase)})", f"conv({x._name}, {int(fromBase)}, {int(toBase)})")
+
+
+def grouping_id(*cols):
+    """The grouping bits of `cols`, the first the highest, as a BIGINT; with none, of every column the group (a cube, a
+    rollup, grouping sets) is by, which `agg` puts in for `grouping_id()`."""
+    cs = [_col(c) for c in cols]
+    if not cs:
+        return Column("grouping_id()", "grouping_id()")
+    return Column(f"CAST(grouping({', '.join(c.sql for c in cs)}) AS BIGINT)", f"grouping_id({', '.join(c._name for c in cs)})")
 
 
 def __getattr__(name):
@@ -2201,7 +2356,6 @@ def __getattr__(name):
         raise AttributeError(name)
     FALLBACK.add(name)  # (a node without it refuses it by name: errors.for_node_error)
     label = name.upper() if name in _UPPER else name
-    call = lambda *cols: _f(label, *cols, sql=name, fill=_FILL.get(name, ()), shown=_SHOWN.get(name), lits=_LITS.get(name, ()))
-    if name in _UTC_ONLY:
-        return lambda *cols: (_utc_session(name), call(*cols))[1]
-    return call
+    walls = _WALLS.get(name, ())
+    return lambda *cols: _f(label, *(_walled(c) if i in walls else c for i, c in enumerate(cols)), sql=name, fill=_FILL.get(name, ()),
+                            shown=_SHOWN.get(name), lits=_LITS.get(name, ()))

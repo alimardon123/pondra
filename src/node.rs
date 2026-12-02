@@ -543,12 +543,12 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     if lives && app.log.is_some() {
         feeds::start(app.clone()); // (other clusters' topics feeding views: none, no work)
     }
-    if let (true, Some(seq), Some(log)) = (lives, &app.seq, &app.log) {
-        let (lake, log, seq, lock) = (lake.clone(), log.clone(), seq.clone(), app.lock.clone()); // windows, sessions and matches past the watermark, emitted once
+    if let (true, Some(_), Some(_)) = (lives, &app.seq, &app.log) {
+        let a = app.clone(); // windows, sessions and matches past the watermark, emitted once (windows and sessions on any node: `views::placed`)
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Err(e) = views::emit_all(&lake, &log, &seq, &lock).await {
+                if let Err(e) = views::emit_all(&a).await {
                     eprintln!("emission: {e:#}");
                 }
             }
@@ -1935,6 +1935,69 @@ mod tests {
                 let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
                 assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A bulk INSERT … SELECT's rows (`write::write_rows`, which COPY INTO and a member's share of a spread INSERT write through
+    /// too) are shaped as every other write's (`rules::shape`, step 9 piece 2d-ii): by position into the table's live columns,
+    /// a renamed one's and one added after a drop (stored `a~2`) too, the columns left out taking their DEFAULT, cast as an
+    /// INSERT's values are (2.6 into an INT is 3: the plan's cast made it 2), each CHECK met under SQL's names, a value that
+    /// won't go refused in Postgres's words, and `now()` in a DEFAULT the SELECT's own, one instant for every batch.
+    #[tokio::test]
+    async fn a_bulk_inserts_rows_are_shaped_as_every_writes() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| {
+                let (app, node, sql) = (app.clone(), node.clone(), sql.to_string());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.map(|_| ()).map_err(|e| (crate::codes::of(&e).to_string(), format!("{e:#}")))
+                }
+            };
+            // (each row's first column as text, NULL as `-`)
+            let text = |sql: &str| {
+                let (app, node, sql) = (app.clone(), node.clone(), sql.to_string());
+                async move {
+                    let b = app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let text = |c: &dyn Array| datafusion::arrow::compute::cast(c, &datafusion::arrow::datatypes::DataType::Utf8).unwrap();
+                    b.iter().flat_map(|b| { let c = text(b.column(0).as_ref()); (0..c.len()).map(move |i| match c.is_valid(i) { true => c.as_string::<i32>().value(i).to_string(), false => "-".into() }).collect::<Vec<_>>() }).collect::<Vec<_>>()
+                }
+            };
+            for sql in ["CREATE TABLE r (a BIGINT, b BIGINT, c TEXT, CONSTRAINT positive CHECK (b > 0))", "ALTER TABLE r DROP COLUMN a", "ALTER TABLE r RENAME COLUMN b TO n", "ALTER TABLE r RENAME COLUMN c TO b", "ALTER TABLE r ADD COLUMN a INT", "ALTER TABLE r ALTER COLUMN a SET DEFAULT 2.6"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            }
+            run("INSERT INTO r SELECT value + 1, 'x' FROM range(2)").await.unwrap();
+            run("INSERT INTO r SELECT 5, 'y', 4").await.unwrap();
+            assert_eq!(text("SELECT n || ':' || b || ':' || a FROM r ORDER BY n").await, ["1:x:3", "2:x:3", "5:y:4"]);
+            for (sql, code, words) in [
+                ("INSERT INTO r SELECT 0, 'z'", "23514", "violates check constraint \"positive\""),
+                ("INSERT INTO r SELECT 6, 'z', 3000000000", "22003", "out of range"),
+                ("INSERT INTO r SELECT 'six', 'z'", "22P02", "invalid input syntax for type bigint"),
+                ("INSERT INTO r SELECT 6, 'z', 1, 2", "42601", "more expressions than target columns"),
+            ] {
+                let (got, why) = run(sql).await.expect_err(sql);
+                assert!(got == code && why.contains(words), "{sql}: {got} {why}");
+            }
+            assert_eq!(text("SELECT count(*) FROM r").await, ["3"], "nothing written");
+            // (a jsonb column added after a drop: its refusal names it as SQL does, not as stored)
+            for sql in ["CREATE TABLE j (id BIGINT, doc JSONB)", "ALTER TABLE j DROP COLUMN doc", "ALTER TABLE j ADD COLUMN doc JSONB"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            }
+            run(r#"INSERT INTO j SELECT 1, '{"b": 1,  "a": 2}'"#).await.unwrap();
+            assert_eq!(text("SELECT CAST(doc AS TEXT) FROM j").await, [r#"{"a": 2, "b": 1}"#], "written as jsonb writes it");
+            let (got, why) = run("INSERT INTO j SELECT 2, '{nope'").await.expect_err("not JSON");
+            assert!(got == "22P02" && why.contains("json") && !why.contains("doc~"), "{got} {why}");
+            // (more than one batch: one instant, the SELECT's, and a uuid of each row's own)
+            run("CREATE TABLE w (id BIGINT, s TIMESTAMPTZ, at TIMESTAMPTZ DEFAULT now(), u UUID DEFAULT uuid())").await.unwrap();
+            run("INSERT INTO w SELECT value, now() FROM range(20000)").await.unwrap();
+            assert_eq!(text("SELECT count(*) FROM w WHERE s = at").await, ["20000"], "now() is the SELECT's");
+            assert_eq!(text("SELECT count(DISTINCT at) FROM w").await, ["1"]);
+            assert_eq!(text("SELECT count(DISTINCT u) FROM w").await, ["20000"]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

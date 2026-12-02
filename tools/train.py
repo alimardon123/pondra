@@ -58,6 +58,8 @@ CHANGES_WORKFLOW_NOTE = ("This pull request changes a workflow, which the workfl
                          "to land it on its own.")
 WORKFLOW_NOTE = ("This pull request's workflows aren't main's (main changed one since it branched), and GitHub "
                  "refused the train's push of its merge: merge main into it and label it train again.")
+UNFETCHED_NOTE = ("The train couldn't fetch this pull request: GitHub has no refs/pull/{n}/head for it, nor its head "
+                  "commit {sha}. Push to its branch (or open it again) and label it train again.")
 REFUSED = "refusing to allow"   # (GitHub's words when a push or a ref's move would change a workflow)
 ESCAPES = "--allow-escape-sequences"   # (the flag gh asks for before it prints a log's terminal colors)
 RED = ("failure", "timed_out", "startup_failure")  # job conclusions that count against the train
@@ -619,7 +621,12 @@ class Train:
     def merge(self, p, base, merged):
         """Merges a PR onto the train (its number goes to `merged`), or takes it out of the train: a conflict, or
         nothing that main doesn't already have."""
-        git("fetch", "origin", f"pull/{p.number}/head")
+        # (GitHub can leave an open pull request without its pull ref, #1095: its head commit is fetched instead, and
+        # one neither fetches leaves the train with a note, rather than failing every step of it)
+        if not git_ok("fetch", "origin", f"pull/{p.number}/head") and not (p.head and git_ok("fetch", "origin", p.head)):
+            self.unlabel(p, "train")
+            self.comment(p.number, UNFETCHED_NOTE.format(n=p.number, sha=(p.head or "?")[:7]))
+            return say(f"dropped #{p.number}: no ref to fetch it by")
         sha = git("rev-parse", "FETCH_HEAD")
         if not git_ok("diff", "--quiet", base, "FETCH_HEAD", "--", ".github/workflows/"):   # its workflows aren't main's
             fork = subprocess.run(["git", "merge-base", base, "FETCH_HEAD"], capture_output=True, text=True).stdout

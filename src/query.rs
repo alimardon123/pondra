@@ -1333,11 +1333,20 @@ pub fn capped(plan: datafusion::logical_expr::LogicalPlan, cap: Option<u64>) -> 
     }
 }
 
-/// The size from which a query's answer goes to its door in pieces (`PONDRA_STREAM_MB`, 8 MB of Arrow), read
-/// once. 0 sends every answer in pieces (the tests compare the two ways).
+/// The size from which a query's answer goes to its door in pieces (`PONDRA_STREAM_MB`, 1 MB of Arrow: what `Results` keeps
+/// at most, so an answer too big to keep goes from its plan, not held whole first), read once. 0 sends every answer in
+/// pieces (the tests compare the two ways). Measured by `answer_bytes`.
 pub fn stream_bytes() -> usize {
     static MB: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::value("PONDRA_STREAM_MB"));
     *MB << 20
+}
+
+/// An answer's bytes as the query memory counts them (`collect_or_send`: each buffer once, where a page's batches share
+/// their strings' buffers): the one measure of whether it goes in pieces (`statement::big`) and whether the results cache
+/// keeps it (`Results::BIGGEST`), at every door (12-01 audit L9).
+pub fn answer_bytes(batches: &[RecordBatch]) -> usize {
+    let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new();
+    batches.iter().map(|b| counted.count_batch(b)).sum()
 }
 
 /// An answer's batches, collected from a plan's partitions. They are counted in the query memory
@@ -1461,7 +1470,8 @@ fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::
 /// as it is, and writes it itself.
 async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, mut maker: Maker) -> Result<Vec<RecordBatch>> {
     let schema = stream.schema();
-    let mut prefix: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(out.into_iter().map(|b| maker.lean(b))).into();
+    let out = out.into_iter().map(|b| maker.lean(b)).collect();
+    let mut prefix: std::collections::VecDeque<RecordBatch> = maker.pieces(out).into();
     let first = match prefix.pop_front() {
         Some(piece) => Some((maker.part(Some(&piece))?, piece.num_rows() as u64)),
         None => None,
@@ -1571,7 +1581,7 @@ async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<R
             }
         }
         held.try_grow(size).map_err(|_| too_big(pool))?;
-        for piece in crate::answer::pieces(ready) {
+        for piece in maker.pieces(ready) {
             rows += piece.num_rows() as u64;
             step_to(maker, tx, Some(&piece)).await?;
         }
@@ -1614,6 +1624,16 @@ impl Maker {
         match self {
             Maker::Encoded(enc, _) => enc.lean(b),
             Maker::Rows(_) => b,
+        }
+    }
+
+    /// `lean`ed batches as the pieces they go in: a format's put together up to a piece (`answer::pieces`: fewer, bigger
+    /// bodies to write), rows as they are. Postgres's door writes each row as its own DataRow, so one batch of them or four
+    /// make the same bytes, and putting them together would only copy every byte once more.
+    fn pieces(&self, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+        match self {
+            Maker::Encoded(..) => crate::answer::pieces(batches),
+            Maker::Rows(_) => batches,
         }
     }
 

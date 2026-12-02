@@ -90,7 +90,7 @@ impl Results {
 
     fn put(&self, key: String, version: u64, body: bytes::Bytes) {
         if body.len() > Self::BIGGEST {
-            return;
+            return; // (the body as kept, its JSON or CSV too: what the cache holds. Whether an answer may be kept is `query::answer_bytes`)
         }
         let bytes = body.len();
         let left = self.0.lock().unwrap().put(key, Cached { version, at: crate::clock::Instant::now(), body, refreshing: None }, bytes);
@@ -379,6 +379,21 @@ impl App {
         };
         let _guard = self.lock.lock().await;
         crate::write::record(&self.lake, f, seq).await
+    }
+
+    /// Every write acknowledged so far in the bucket: what a session that asks for durable acks (`SET ack = 'durable'`,
+    /// `set::durable`) waits for after each write, whatever the node's `--ack` (`replica::Ack`). The leader waits for its
+    /// last commit to reach the bucket, at once when acks wait for it anyway; a follower asks its leader to
+    /// (`/cluster/durable`), whose commits its own writes are.
+    pub async fn durable(&self) -> anyhow::Result<()> {
+        if self.seq.is_none() {
+            let node = &self.lake.node; // (through the node's own dial, `calls::Dial`, as `dial::call` is)
+            let r = node.dial.call(node, &self.members.leader().addr, crate::calls::Call::post("/cluster/durable", bytes::Bytes::new())).await?;
+            anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
+            return Ok(());
+        }
+        self.lake.cat.wait_durable(self.lake.cat.committed()).await;
+        Ok(())
     }
 
     /// Another engine's append (`iceberg_rest::update`), recorded by the leader under the lake's lock.

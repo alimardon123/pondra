@@ -1,7 +1,7 @@
 //! Spark's `months_between` and its `make_timestamp` family, as `spark_months_between`, `spark_make_timestamp`, … (Pondra's
 //! own SQL keeps the names free; Spark SQL's and `F`'s are these, through `Spark::names`), so both doors answer by one rule
 //! (12-01 audit M2).
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Int32Type, TimeUnit, TimestampMicrosecondType};
@@ -136,11 +136,7 @@ fn made(parts: [i32; 5], micros: i128, zone: Option<&str>) -> std::result::Resul
         None => local.and_utc(),
         Some(zone) => {
             let tz = zone.parse::<Tz>().map_err(|_| format!("{zone} isn't a time zone (a region's name, Europe/Berlin, or an offset, +01:00)"))?;
-            match tz.from_local_datetime(&local).earliest() {
-                Some(at) => at.to_utc(),
-                // (in a gap: as the time before it, which Java's ZonedDateTime moves past the gap)
-                None => (local - tz.from_utc_datetime(&(local - chrono::Duration::days(1))).offset().fix()).and_utc(),
-            }
+            super::zones::instant(local, &tz) // (in a gap: as the time before it, which Java's ZonedDateTime moves past the gap)
         }
     };
     Ok(at.timestamp_micros())
