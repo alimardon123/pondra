@@ -664,29 +664,51 @@ pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str) -> 
 /// anything else (another lake's table, a file, a system table). From the statement's names, not
 /// its plan, where a keyed table is a query of its own.
 async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> {
-    let Some(names) = crate::spmd::tables(sql) else { return Ok((vec![source.to_string()], true)) };
-    let (mut here, mut elsewhere, mut seen) = (vec![], false, std::collections::BTreeSet::new());
-    let mut names = names;
-    while let Some(n) = names.pop() {
-        let Ok((None, local)) = crate::ddl::resolve(lake, &n).await else {
-            elsewhere = true;
-            continue;
-        };
-        if !seen.insert(local.clone()) {
-            continue;
-        }
-        if lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some() {
-            here.push(local);
-        } else if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await? {
-            match crate::spmd::tables(&v.sql) {
-                Some(t) => names.extend(t), // (a stored view: the tables it reads)
-                None => elsewhere = true,
-            }
-        } else {
-            elsewhere = true;
+    let Some(walked) = read_through(lake, sql).await? else { return Ok((vec![source.to_string()], true)) };
+    let (mut here, mut elsewhere) = (vec![], walked.unread);
+    for (other, local) in walked.objects {
+        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some() {
+            true => here.push(local),
+            false => elsewhere = true,
         }
     }
     Ok((here, elsewhere))
+}
+
+/// What a query reads, by its names (`spmd::tables`), walked through the stored views of this lake it reads: each object
+/// once, as `ddl::resolve` gives it (another lake's with its lake), the views walked into and not listed themselves.
+pub(crate) struct ReadThrough {
+    pub objects: Vec<(Option<Arc<Lake>>, String)>,
+    /// A name that resolves to nothing, or a view whose names can't be read.
+    pub unread: bool,
+}
+
+/// `ReadThrough` of `sql`; None when its names can't be read. The one walk from a view to its tables: a view's reruns
+/// (`reads`) and `pondra.describe`'s `reads` rows take it (12-02 audit L10).
+pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> {
+    let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
+    let (mut objects, mut unread, mut seen) = (vec![], false, std::collections::BTreeSet::new());
+    while let Some(n) = names.pop() {
+        let Ok((other, inner)) = crate::ddl::resolve(lake, &n).await else {
+            unread = true;
+            continue;
+        };
+        let lake_name = other.as_deref().map_or_else(|| crate::ddl::lake_name(lake), crate::ddl::lake_name);
+        if !seen.insert((lake_name, inner.clone())) {
+            continue;
+        }
+        if other.is_none() {
+            if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&inner)).await? {
+                match crate::spmd::tables(&v.sql) {
+                    Some(t) => names.extend(t), // (a stored view: the tables it reads)
+                    None => unread = true,
+                }
+                continue;
+            }
+        }
+        objects.push((other, inner));
+    }
+    Ok(Some(ReadThrough { objects, unread }))
 }
 
 // ---------------------------------------------------------------- the runs (the leader's)
@@ -750,6 +772,7 @@ struct Turn {
     due: bool,
     waited: std::sync::atomic::AtomicU64, // µs: the run's waits (`waiting`), left out of what it took
     upto: std::sync::atomic::AtomicU64, // the commit the run is as of
+    took: Duration, // what its last run took (`views::run_bound`)
 }
 
 impl Drop for Turn {
@@ -809,8 +832,9 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>) -> Opti
     if due {
         p.timed = p.started;
     }
+    let took = p.took;
     drop(pace);
-    Some(Turn { kept, view: view.to_string(), due, waited: Default::default(), upto: Default::default() })
+    Some(Turn { kept, view: view.to_string(), due, waited: Default::default(), upto: Default::default(), took })
 }
 
 /// Why a view's runs keep failing on this node (two in a row), if they do: making it says so
@@ -823,9 +847,10 @@ pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
 
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
 /// its own on the queries' runtime (a run that reads many rows never holds up the others, the
-/// leader's other work, or appends and commits). A run is no loop: one that fails or panics is tried
-/// again at a later turn.
-pub async fn run_all(lake: &Arc<Lake>, seq: &Arc<crate::log::Sequencer>, lock: &Arc<tokio::sync::Mutex<()>>) -> Result<()> {
+/// leader's other work, or appends and commits), or on a member of the cluster (`run`). A run is no
+/// loop: one that fails or panics is tried again at a later turn.
+pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) -> Result<()> {
+    let lake = &app.lake;
     let views: Vec<(String, View)> = lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.rerun.is_some()).map(|(k, v)| (k[2..].to_string(), v)).collect();
     let kept = lake.state::<Kept>()?;
     {
@@ -840,11 +865,9 @@ pub async fn run_all(lake: &Arc<Lake>, seq: &Arc<crate::log::Sequencer>, lock: &
     look(lake).await?;
     for (name, v) in views {
         let Some(turn) = turn(lake, &name, v.rerun.as_ref().expect("filtered"), last_change(lake, &follows(&v))) else { continue };
-        let (lake, seq, lock) = (lake.clone(), seq.clone(), lock.clone());
-        let node = lake.node.clone();
-        node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
-            let _slot = waiting(&turn.waited, crate::views::slot(&lake)).await; // (waiting for a slot is not the run's time)
-            let r = crate::views::bounded(run(&lake, &seq, &lock, &name, &v, &turn)).await;
+        let (app, seq) = (app.clone(), seq.clone());
+        lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
+            let r = crate::views::bounded(run(&app, &seq, &name, &v, &turn)).await;
             turn.ended(&r);
         });
     }
@@ -922,29 +945,37 @@ async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[String]) -> R
 /// One run: the groups commits (done, now] touched (or every row, run whole), worked out again as
 /// of `now`, in place of theirs. The first run works every group out, and so does one whose
 /// changes its source no longer holds whole (`past::kept_since`). `due`: a timed view runs though
-/// nothing changed here, and commits only if its answer did.
-async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex<()>, view: &str, v: &View, turn: &Turn) -> Result<()> {
-    let (due, waited) = (turn.due, &turn.waited);
+/// nothing changed here, and commits only if its answer did. A run with something new to read goes
+/// to a member of the cluster when one takes it (`views::placed`): the member works out what comes
+/// out different (`worked`), and only its commit is here (`commit_away`), so a busy view's reads and
+/// sorts leave the leader, which takes every write. Else it runs here once a slot is free (`here`).
+async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: &View, turn: &Turn) -> Result<()> {
+    let lake = &app.lake;
     let r = v.rerun.as_ref().context("not run again")?;
-    let producer = producer(view);
-    // (each step's time since the run began, to stderr: where a slow view's runs go)
-    let t0 = Instant::now();
-    let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view}: {w} {:.3} s", t0.elapsed().as_secs_f64()) };
-    let done: Option<u64> = lake.cat.get(&producer_key(&producer)).await?;
-    let mut now = lake.visible();
-    if now == 0 {
-        seq.number().await?; // (a lake with no commit yet: its first, so the run has one to be as of)
-        return Ok(());
+    let done: Option<u64> = lake.cat.get(&producer_key(&producer(view))).await?;
+    let now = lake.visible();
+    if now > 0 && done.is_none_or(|d| d < now) {
+        // (`at`: a commit after the one `now` is in, which the member's reads take in first)
+        let away = crate::views::Away::rerun(view, v, lake.cat.committed(), done, now, turn.due);
+        if let Some(ran) = crate::views::placed(app, &away, crate::views::run_bound(turn.took)).await? {
+            turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
+            return match ran.changed {
+                Some(c) => commit_away(lake, seq, &app.lock, view, r, done, now, c, &turn.waited).await,
+                None => Ok(()), // (nothing it reads changed there: no commit)
+            };
+        }
     }
-    turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
-    let mut fresh = done.is_some_and(|d| d >= now); // (nothing committed since its last run)
-    if fresh && !due {
-        return Ok(());
-    }
-    let touched = match (done, &r.full) {
+    let _slot = waiting(&turn.waited, crate::views::slot(lake)).await; // (waiting for a slot is not the run's time)
+    here(lake, seq, &app.lock, view, v, turn).await
+}
+
+/// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
+/// commit); else the keys commits (done, now] touched, or None for every group.
+async fn to_run(lake: &Lake, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<Option<Vec<RecordBatch>>>> {
+    Ok(Some(match (done, &r.full) {
         (Some(d), Some(f)) if !fresh => {
             if !due && !moved_since(lake, d, now, &f.reads).await? {
-                return Ok(()); // (nothing it reads changed: no run, no commit)
+                return Ok(None); // (nothing it reads changed: no run, no commit)
             }
             None
         }
@@ -956,39 +987,165 @@ async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex
                 whole &= crate::past::kept_since(&meta).is_none_or(|(kept, _)| kept <= d);
             }
             match whole {
-                true if !moved_since(lake, d, now, &tables).await? => return Ok(()),
+                true if !moved_since(lake, d, now, &tables).await? => return Ok(None),
                 true => Some(touched(lake, v, d, now).await?),
                 false => None, // (its changes no longer whole: every group)
             }
         }
         _ => None, // (every group)
-    };
-    tr(&format!("touched {} keys", touched.as_ref().map_or(0, |t| t.iter().map(|b| b.num_rows()).sum::<usize>())));
-    let scanned = match &touched {
+    }))
+}
+
+/// The touched keys as a scan (`scan`), and whether there are none (only the run's progress moves).
+fn as_scan(touched: &Option<Vec<RecordBatch>>) -> Result<(Option<Touched>, bool)> {
+    let scanned = match touched {
         Some(t) if t.iter().all(|b| b.num_rows() == 0) => None,
         Some(t) => Some(scan(t.clone())?),
         None => None,
     };
     let none = touched.is_some() && scanned.is_none();
-    loop {
-        let new = match none {
-            true => vec![],
-            false => worked_out(lake, v, now, scanned.as_ref()).await?,
+    Ok((scanned, none))
+}
+
+/// What a run as of `now` changes: the rows worked out, the version of the view's rows it compared
+/// them with (`seen`), the view's table then, and what came out different (`diff`).
+async fn changes(lake: &Lake, view: &str, v: &View, r: &Rerun, now: u64, scanned: Option<&Touched>, none: bool, tr: &(dyn Fn(&str) + Sync)) -> Result<(Vec<RecordBatch>, u64, TableMeta, (RecordBatch, RecordBatch))> {
+    let new = match none {
+        true => vec![],
+        false => worked_out(lake, v, now, scanned).await?,
+    };
+    tr(&format!("worked out {} rows", new.iter().map(|b| b.num_rows()).sum::<usize>()));
+    let seen = lake.visible();
+    let before: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
+    let read = match none {
+        true => vec![],
+        false => old_rows(lake, view, &r.keys, scanned, seen).await?,
+    };
+    tr(&format!("old rows {}", read.iter().map(|b| b.num_rows()).sum::<usize>()));
+    let changed = diff(&before, &r.keys, &read, &new)?;
+    tr("diff");
+    Ok((new, seen, before, changed))
+}
+
+/// A run's change worked out on a member of the cluster (`worked`) for its leader to commit
+/// (`commit_away`): the view's rows it replaces and the rows in their place (`diff`), each as an
+/// Arrow IPC stream, and the version of the view's rows it read them from (`seen`).
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Changed {
+    seen: u64,
+    pub rows: usize,
+    old: String,
+    new: String,
+}
+
+impl Changed {
+    fn of(seen: u64, (old, new): (RecordBatch, RecordBatch)) -> Result<Changed> {
+        use base64::Engine;
+        let code = |b: RecordBatch| -> Result<String> { Ok(base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[b])?)) };
+        Ok(Changed { seen, rows: old.num_rows() + new.num_rows(), old: code(old)?, new: code(new)? })
+    }
+
+    fn parts(self) -> Result<(u64, RecordBatch, RecordBatch)> {
+        use base64::Engine;
+        let read = |s: &str| -> Result<RecordBatch> {
+            let mut batches = crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(s)?)?;
+            ensure!(batches.len() == 1, "a run's change came as {} batches", batches.len());
+            Ok(batches.remove(0))
         };
-        tr(&format!("worked out {} rows", new.iter().map(|b| b.num_rows()).sum::<usize>()));
+        Ok((self.seen, read(&self.old)?, read(&self.new)?))
+    }
+}
+
+/// A member's part of the leader's run of `view` (`views::taken`, `run`): what commits (`done`,
+/// `now`] change in its rows, worked out here, or None when nothing (no commit). The leader commits
+/// it (`commit_away`).
+pub(crate) async fn worked(lake: &Lake, view: &str, v: &View, done: Option<u64>, now: u64, due: bool) -> Result<Option<Changed>> {
+    let r = v.rerun.as_ref().context("not run again")?;
+    if lake.visible() < now {
+        return Err(coded("53300", format!("this node's reads are behind the leader's version {now}: the leader runs {view}'s turn elsewhere")));
+    }
+    let t0 = Instant::now();
+    let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view} (for the leader): {w} {:.3} s", t0.elapsed().as_secs_f64()) };
+    let Some(touched) = to_run(lake, v, r, done, now, false, due).await? else { return Ok(None) };
+    let (scanned, none) = as_scan(&touched)?;
+    let (_, seen, _, changed) = changes(lake, view, v, r, now, scanned.as_ref(), none, &tr).await?;
+    Ok(Some(Changed::of(seen, changed)?))
+}
+
+/// The leader's part of a run a member worked out (`worked`): under the lake's lock, committed when
+/// the view is still the one the run is for and its rows still stand as the member read them (no
+/// commit has changed its table since `seen`, and its columns are the same). Else the run fails, and
+/// is tried again at its next turn (only another run of its own moves those rows: a leader's before
+/// this one, after a failover).
+async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex<()>, view: &str, r: &Rerun, done: Option<u64>, now: u64, c: Changed, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
+    let (seen, old, new) = c.parts()?;
+    let _guard = waiting(waited, lock.lock()).await;
+    if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
+        return Ok(());
+    }
+    let meta: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
+    crate::change::companion(lake, view, &meta).await?; // (its `$deleted`, which every run names)
+    let meta = lake.cat.meta(&table_key(view)).await?.context("view without table")?;
+    let (olds, news) = diff(&meta, &r.keys, &[], &[])?; // (the shapes its change has, by its columns now)
+    let shaped = old.schema().fields() == olds.schema().fields() && new.schema().fields() == news.schema().fields();
+    ensure!(shaped && !moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?, "materialized view {view}: its rows moved while a member worked out its run; the next run works them out again");
+    commit(lake, seq, view, &meta, old, new, done, now, waited).await
+}
+
+/// A run's change (`diff`) committed as of `now`, following its last run's `done`: its old rows out
+/// and the new ones in as upserts, and its progress (`rerun:{view}`'s seq) with them, whether or not
+/// anything came out different. Under the lake's lock.
+async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, meta: &Arc<TableMeta>, old: RecordBatch, new: RecordBatch, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
+    let producer = producer(view);
+    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
+    if pending.is_empty() {
+        // (nothing came out different: only its progress moves, both parts' together)
+        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None };
+        let s = meta.schema()?;
+        pending = vec![empty(view.to_string(), s.clone()), empty(crate::sys::deleted(view), s)];
+    }
+    // Both parts under the same seq and `prev`: they always move together, so a run that lost
+    // the race (another leader's, or a retry) is refused whole.
+    for a in &mut pending {
+        let name = if a.table == view { producer.clone() } else { format!("{producer}:deleted") };
+        a.src = crate::log::Src { producer: name, seq: now, prev: Some(done.unwrap_or(0)), door: false };
+    }
+    if let crate::log::Outcome::Acks(acks) = waiting(waited, crate::change::submit(lake, seq, &pending)).await? {
+        if acks.iter().any(|a| a.conflict) {
+            eprintln!("materialized view {view}: another run committed first; the next one reads on from it");
+        }
+    }
+    Ok(())
+}
+
+/// A run here (`run`).
+async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex<()>, view: &str, v: &View, turn: &Turn) -> Result<()> {
+    let (due, waited) = (turn.due, &turn.waited);
+    let r = v.rerun.as_ref().context("not run again")?;
+    // (each step's time since the run began, to stderr: where a slow view's runs go)
+    let t0 = Instant::now();
+    let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view}: {w} {:.3} s", t0.elapsed().as_secs_f64()) };
+    let done: Option<u64> = lake.cat.get(&producer_key(&producer(view))).await?;
+    let mut now = lake.visible();
+    if now == 0 {
+        // (a lake with no commit yet: its first, so the run has one to be as of. The run goes on as of it: one that ended
+        // here counted as run, and a view with a lag waited that long for its first, its CREATE with it)
+        now = seq.number().await?.version;
+    }
+    turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
+    let mut fresh = done.is_some_and(|d| d >= now); // (nothing committed since its last run)
+    if fresh && !due {
+        return Ok(());
+    }
+    let Some(touched) = to_run(lake, v, r, done, now, fresh, due).await? else { return Ok(()) };
+    tr(&format!("touched {} keys", touched.as_ref().map_or(0, |t| t.iter().map(|b| b.num_rows()).sum::<usize>())));
+    let (scanned, none) = as_scan(&touched)?;
+    loop {
         // The view's rows as they are, and what came out different, worked out before the lake's
         // lock: a by-key run's take a second or two, and every other view's run waited for them.
         // Under the lock they stand when no commit has changed the view's table since (only its own
         // runs write it), else they are worked out again there.
-        let seen = lake.visible();
-        let before: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
-        let read = match none {
-            true => vec![],
-            false => old_rows(lake, view, &r.keys, scanned.as_ref(), seen).await?,
-        };
-        tr(&format!("old rows {}", read.iter().map(|b| b.num_rows()).sum::<usize>()));
-        let changed = diff(&before, &r.keys, &read, &new)?;
-        tr("diff");
+        let (new, seen, before, changed) = changes(lake, view, v, r, now, scanned.as_ref(), none, &tr).await?;
         // Under the lake's lock, as a change is (invariant 56): this view still the one this run is
         // for (dropped and made again meanwhile, it's another), and its rows as they are.
         let guard = waiting(waited, lock.lock()).await;
@@ -1015,25 +1172,8 @@ async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex
             turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
-        let (mut pending, _) = crate::change::appends(lake, seq, view, &meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
-        if pending.is_empty() {
-            // (nothing came out different: only its progress moves, both parts' together)
-            let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None };
-            let s = meta.schema()?;
-            pending = vec![empty(view.to_string(), s.clone()), empty(crate::sys::deleted(view), s)];
-        }
-        // Both parts under the same seq and `prev`: they always move together, so a run that lost
-        // the race (another leader's, or a retry) is refused whole.
-        for a in &mut pending {
-            let name = if a.table == view { producer.clone() } else { format!("{producer}:deleted") };
-            a.src = crate::log::Src { producer: name, seq: now, prev: Some(done.unwrap_or(0)), door: false };
-        }
         tr("appends");
-        if let crate::log::Outcome::Acks(acks) = waiting(waited, crate::change::submit(lake, seq, &pending)).await? {
-            if acks.iter().any(|a| a.conflict) {
-                eprintln!("materialized view {view}: another run committed first; the next one reads on from it");
-            }
-        }
+        commit(lake, seq, view, &meta, old, new, done, now, waited).await?;
         tr("committed");
         return Ok(());
     }

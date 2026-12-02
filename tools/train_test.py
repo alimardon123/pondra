@@ -177,7 +177,7 @@ class FakeGitHub(GitHub):
         pr = self.prs[n]
         return {"number": n, "title": pr["title"], "draft": pr["draft"], "base": {"ref": pr.get("base", "main")},
                 "labels": [{"name": name} for name in pr["labels"]],
-                "head": {"repo": {"full_name": REPO}, "sha": self.bare_rev(f"refs/pull/{n}/head")}}
+                "head": {"repo": {"full_name": REPO}, "sha": pr.get("sha") or self.bare_rev(f"refs/pull/{n}/head")}}
 
     def unlabel(self, n, name):
         labels = self.prs[n]["labels"]
@@ -256,6 +256,18 @@ class Scenario:
         write_commit(self.work, edits, title)
         git(self.work, "push", "-q", self.bare, f"HEAD:refs/pull/{n}/head")
         self.gh.prs[n] = {"title": title, "draft": draft, "labels": list(labels), "files": list(edits), "open": True}
+
+    def lose_pull_ref(self, n, branch=True):
+        """GitHub loses PR n's refs/pull/<n>/head (#1095) but still lists its head commit: on its branch too, or
+        `branch` False, nowhere it can be fetched from. Fetches by a commit's name are served, as GitHub serves them."""
+        self.gh.prs[n]["sha"] = self.gh.bare_rev(f"refs/pull/{n}/head")
+        if branch:
+            self.gh.git("update-ref", f"refs/heads/pr{n}", self.gh.prs[n]["sha"])
+        self.gh.git("update-ref", "-d", f"refs/pull/{n}/head")
+        self.gh.git("config", "uploadpack.allowReachableSHA1InWant", "true")
+        if not branch:
+            self.gh.git("reflog", "expire", "--expire=now", "--all")
+            self.gh.git("gc", "-q", "--prune=now")   # (its commit gone from the origin)
 
     def open_release_pr(self, n, title, edits, labels=("train", "ci"), base="release/0.80"):
         """Opens PR n against a release branch (made from main the first time), as `open_pr` does, and makes its merge
@@ -421,6 +433,31 @@ def conflict_rides_alone(path):
                                   "into it, then label it train again." + FOOTER], f"comments {sc.comments(2)}")
         expect(sc.gh.dispatches == [("train", "train")], f"dispatches {sc.gh.dispatches}")
         expect("dropped #2: conflicts" in out, out)
+
+
+@case
+def no_pull_ref_fetches_its_head(path):
+    """A PR GitHub gave no pull ref (#1095) is fetched by its head commit and rides with the other; one whose head
+    can't be fetched either leaves the train with a note, and the train cuts without it, not stalled."""
+    with Scenario(path) as sc:
+        sc.open_pr(1, "first", {"one.txt": "1\n"})
+        sc.open_pr(2, "second", {"two.txt": "2\n"})
+        sc.lose_pull_ref(1)
+        out = sc.step()
+        expect(sc.train_heads() == [1, 2], f"train merged {sc.train_heads()}: {out}")
+        expect(sc.labels(1) == ["riding", "train"], f"labels of #1: {sc.labels(1)}")
+    with Scenario(os.path.join(path, "gone")) as sc:
+        sc.open_pr(1, "first", {"one.txt": "1\n"})
+        sc.open_pr(2, "second", {"two.txt": "2\n"})
+        sc.lose_pull_ref(1, branch=False)
+        out = sc.step()
+        expect(sc.train_heads() == [2], f"train merged {sc.train_heads()}: {out}")
+        expect(sc.labels(1) == [], f"labels of #1: {sc.labels(1)}")
+        sha = sc.gh.prs[1]["sha"][:7]
+        expect(sc.comments(1) == [f"The train couldn't fetch this pull request: GitHub has no refs/pull/1/head for it, "
+                                  f"nor its head commit {sha}. Push to its branch (or open it again) and label it train "
+                                  "again." + FOOTER], f"comments {sc.comments(1)}")
+        expect("dropped #1: no ref to fetch it by" in out, out)
 
 
 @case

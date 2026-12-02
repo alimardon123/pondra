@@ -545,16 +545,16 @@ impl Stmt {
     }
 }
 
-/// Puts a materialized view's expectations (JSON) in its options, through OR REPLACE's and IF NOT
+/// Puts what a materialized view's list gave (its checks as JSON, its key) in its options, through OR REPLACE's and IF NOT
 /// EXISTS's wrappers; false for a statement that isn't a materialized view's.
-fn expect_in(d: &mut crate::ddl::Ddl, expect: &str) -> bool {
+fn expect_in(d: &mut crate::ddl::Ddl, key: &str, value: &str) -> bool {
     use crate::ddl::Ddl;
     match d {
         Ddl::CreateMaterialized { options, .. } => {
-            options.insert("expect".into(), expect.into());
+            options.insert(key.into(), value.into());
             true
         }
-        Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => expect_in(then, expect),
+        Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => expect_in(then, key, value),
         _ => false,
     }
 }
@@ -704,10 +704,16 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     // CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) ON VIOLATION DROP ROW, …): its
     // expectations (ADR-036 §2), which the parser doesn't take.
     match crate::views::constraints(sql) {
-        Ok(Some((rest, expect))) => {
-            let expect = serde_json::to_string(&expect).unwrap_or_default();
+        Ok(Some((rest, expect, key))) => {
+            let mut given = vec![];
+            if !expect.is_empty() {
+                given.push(("expect", serde_json::to_string(&expect).unwrap_or_default()));
+            }
+            if let Some(key) = key {
+                given.push((crate::views::KEY, key.join(", "))); // (its PRIMARY KEY, M10: with WITH (scd = …), `views::options`)
+            }
             return Some(match parse(&rest) {
-                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match expect_in(&mut d[0], &expect) {
+                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match given.iter().all(|(k, v)| expect_in(&mut d[0], k, v)) {
                     true => Stmt::Ddl(d),
                     false => Stmt::Invalid("CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS SELECT …".into()),
                 },
@@ -715,7 +721,10 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             });
         }
         Ok(None) => {}
-        Err(e) => return Some(Stmt::Invalid(format!("{e:#}"))),
+        Err(e) => return Some(match e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()) {
+            Some(c) => Stmt::Refused(c.0, format!("{e:#}")), // (its SQLSTATE kept: EXPECT … ON VIOLATION is 42601)
+            None => Stmt::Invalid(format!("{e:#}")),
+        }),
     }
     if head == "undrop" {
         return Some(undrop(first_word(sql)));
@@ -902,6 +911,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 }).collect(),
                 _ => Default::default(),
             };
+            if let Err(e) = crate::views::retired(&options) {
+                return Some(Stmt::of_error(&e, format!("{e:#}"))); // (an older option, with the form that took its place: M16)
+            }
             let sql = view_sql(&v);
             let text = crate::authored::candidate(&object(&v.name), true, &sql); // (its query as written: `authored.rs`)
             let made = Ddl::CreateMaterialized { name: object(&v.name), sql, options, text };
@@ -1190,7 +1202,8 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
             let mut taken = vec![];
             let mut off: Vec<String> = vec![];
             for (k, v) in options {
-                if crate::rules::create::storage_parameter(k, v)? {
+                // (RESET's, sent as SET's '': back to Postgres's default, kept nowhere either, 12-02 audit L9)
+                if (v.is_empty() && crate::rules::create::is_storage_parameter(k)) || crate::rules::create::storage_parameter(k, v)? {
                     taken.push(k.as_str());
                     continue; // (Postgres's own, for its heap: kept nowhere, as CREATE TABLE … WITH takes them)
                 }
@@ -1526,7 +1539,7 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
 /// columns left out at the end given their DEFAULT, held forms, the checks, and for `How::Insert` no key twice. `home` is the
 /// table's own lake: the one a DEFAULT's `nextval` takes its values from.
 async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How) -> Result<crate::rules::Shaped> {
-    crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node(home)).await
+    crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node::new(home)).await
 }
 
 /// A query's rows as `rules::shape` takes them: by position, or none (`all` None), in the table's columns already.
@@ -1694,9 +1707,11 @@ pub(crate) async fn sent(lake: &Lake, job: &str) -> Result<bool> { Ok(lake.cat.g
 /// key (`spmd`). (Round-robin repartitioning would interleave them, so it is off.)
 pub fn in_order(ctx: &SessionContext) { ctx.state_ref().write().config_mut().options_mut().optimizer.enable_round_robin_repartition = false; }
 
-/// `df`'s rows written as Parquet into the table's folder, by position as the table's columns (or,
-/// for a new table, the query's, with plain Utf8 strings): the columns, and the files. A value the query gives is cast
-/// to its column's type as INSERT casts it, so a bulk INSERT, COPY INTO and a share refuse what INSERT refuses (`cast_given`).
+/// `df`'s rows written as Parquet into the table's folder, by position as the table's columns (or, for a new table, the
+/// query's, with plain Utf8 strings): the columns, and the files. Each batch is shaped as every other write's rows are
+/// (`rules::shape`, `shaped_stream`): the columns the query leaves out at the end take their DEFAULT, the values it gives
+/// are cast to their columns' types as INSERT casts them, and the table's held forms, NOT NULLs and CHECKs meet each row
+/// under SQL's names. So a bulk INSERT, COPY INTO and a member's share refuse what INSERT refuses, in its words.
 pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
     let meta = lake.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
     write_rows_as(lake, ctx, table, meta, df, stamp).await
@@ -1706,84 +1721,84 @@ pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: data
 pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
-    let rules = meta.as_ref().map(|m| m.rules()).transpose()?.filter(|t| t.ruled()); // (None: a new table, or one with no rule)
-    // (a table's live columns, in order, written under their stored names: ADR-022)
-    let target: Vec<(String, DataType)> = match &meta {
-        Some(m) => m.live().map(|(s, _, t)| Ok((s.to_string(), crate::answer::dtype(t)?))).collect::<Result<_>>()?,
-        // (a new table takes the types the query gives as it runs, as `create_spec` does)
-        None => crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect(),
-    };
-    if df.schema().fields().len() > target.len() {
-        return Err(crate::codes::coded("42601", format!("INSERT has more expressions than target columns ({} given, {table} has {})", df.schema().fields().len(), target.len())));
-    }
-    let given = df.schema().columns(); // (the table's first columns; any after them are null)
-    let null = || datafusion::prelude::lit(datafusion::scalar::ScalarValue::Null);
-    // (a column the query leaves out: its DEFAULT, else NULL)
-    let default = |stored: &str| -> Result<Expr> {
-        match meta.as_ref().and_then(|m| m.col(stored)?.default.as_ref()) {
-            Some(e) => Ok(ctx.parse_sql_expr(e, df.schema())?),
-            None => Ok(null()),
+    let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
+    // (the query's start: a left-out column's `DEFAULT now()` is the `now()` its SELECT gives)
+    let at = df.clone().into_parts().0.execution_props().query_execution_start_time;
+    let (columns, df, rules) = match &meta {
+        Some(m) => {
+            // (a table's live columns, in order: their stored names, under which the files hold them (ADR-022), SQL's, and their types)
+            let live: Vec<(&str, &str, DataType)> = m.live().map(|(s, n, t)| Ok((s, n, crate::answer::dtype(t)?))).collect::<Result<_>>()?;
+            if given.len() > live.len() {
+                return Err(crate::codes::coded("42601", format!("INSERT has more expressions than target columns ({} given, {table} has {})", given.len(), live.len())));
+            }
+            // (each named as the column it fills, so `shape` takes it by name: a query's column called `_row_id` is a value, not
+            // the id an UPDATE's rows keep, `fit::fit_with`)
+            let picks = given.iter().zip(&live).map(|(c, (_, n, _))| Expr::Column(c.clone()).alias(*n)).collect::<Vec<_>>();
+            let names: Arc<[String]> = live.iter().take(given.len()).map(|(_, n, _)| n.to_string()).collect();
+            let columns = live.iter().map(|(s, _, t)| (s.to_string(), t.to_string())).collect();
+            (columns, df.select(picks)?, Some((m.rules()?, names)))
+        }
+        None => {
+            // (a new table takes the types the query gives as it runs, as `create_spec` does, its text as plain Utf8)
+            let target: Vec<(String, DataType)> = crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect();
+            let picks = given.iter().zip(&target).map(|(c, (n, t))| cast_to(Expr::Column(c.clone()), t.clone()).alias(n)).collect::<Vec<_>>();
+            (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
         }
     };
-    // (the plan selects a given column as it comes, and cast_given casts it batch by batch: the same types, and the stream's
-    // schema is the one the casts give, so the names and nullability stay as written)
-    let picks = target.iter().enumerate().map(|(i, (name, t))| Ok(match given.get(i) {
-        Some(c) => Expr::Column(c.clone()).alias(name),
-        None => cast_to(default(name)?, t.clone()).alias(name),
-    })).collect::<Result<Vec<_>>>()?;
-    let casts = target.iter().enumerate().map(|(i, (name, t))| Ok(cast_to(match given.get(i) {
-        Some(c) => Expr::Column(c.clone()),
-        None => default(name)?,
-    }, t.clone()).alias(name))).collect::<Result<Vec<_>>>()?;
-    let schema: SchemaRef = Arc::new(df.clone().select(casts)?.schema().as_arrow().clone());
-    let schema = match &meta {
-        Some(m) => crate::column_types::parsing(schema, |n| m.held_of(n)), // (an INET column's text is read as one, in `cast_given`)
-        None => schema,
-    };
-    let given_n = given.len();
-    let df = df.select(picks)?;
-    let columns = target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect();
     let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
-    let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| cast_given(rows, schema.clone(), given_n)).map(|rows| checked_stream(rows, rules.clone(), table)).map(|rows| match stamp {
+    let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| match &rules {
+        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, rows),
+        None => refusals(rows),
+    }).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
         None => Ok(rows),
     });
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
-    let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry read above)
+    let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
     Ok((columns, files))
 }
 
-/// `rows` with its first `given` columns cast to the table's types, batch by batch, by `query::strict`, the cast INSERT
-/// makes of a value: a value that won't go is the stream's error, with Postgres's words and SQLSTATE. The columns after
-/// them are already of their types (a DEFAULT, or NULL, cast in the plan). `schema` is the stream's: every column's type.
-/// A value a CSV reader refuses as its column's type (`read_csv`'s `types`) gets the same words (`casts::parse_refusal`).
-fn cast_given(rows: datafusion::execution::SendableRecordBatchStream, schema: SchemaRef, given: usize) -> datafusion::execution::SendableRecordBatchStream {
+/// A bulk write's rows, each batch shaped for `t` (`rules::shape`) as rows whose columns are `names`, the table's first ones
+/// (the others left out, so those with a DEFAULT take it, worked out with `now()` at `at`), then put under the stored names
+/// the files hold (ADR-022). A value the query's reader refuses as its column's type (`read_csv`'s `types`) gets the words a
+/// cast's refusal gets (`refusals`).
+fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, rows: datafusion::execution::SendableRecordBatchStream) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
-    let out = schema.clone();
-    let cast = rows.map(move |b| -> datafusion::error::Result<RecordBatch> {
-        let mut columns = b.map_err(|e| crate::casts::parse_refusal(&e.to_string()).unwrap_or(e))?.columns().to_vec();
-        for (column, field) in columns.iter_mut().zip(schema.fields()).take(given) {
-            // (a refusal is the DataFusion error `casts::into` made, kept as it is: `codes::of` finds its code)
-            *column = crate::rules::fit::strict_to(column, field).map_err(|e| match e.downcast::<datafusion::error::DataFusionError>() {
-                Ok(d) => d,
-                Err(e) => datafusion::error::DataFusionError::External(e.into()),
-            })?;
+    let stored: Vec<_> = t.schema.fields().iter().map(|f| match t.column(f.name()) {
+        Some(c) => Arc::new(f.as_ref().clone().with_name(&c.stored)), // (by lookup, each at once: `b` stored as `a` while `a` is `a~2`)
+        None => f.clone(),
+    }).collect();
+    let out = Arc::new(datafusion::arrow::datatypes::Schema::new(stored));
+    let (schema, table) = (out.clone(), table.to_string());
+    let shaped = refusals(rows).then(move |b| {
+        let (lake, t, table, names, out) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone());
+        async move {
+            let rows = crate::rules::Rows::Named(b?, t.left_out(&names));
+            let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at)).await.map_err(refused)?;
+            Ok(RecordBatch::try_new(out, shaped.into_rows().columns().to_vec())?)
         }
-        Ok(RecordBatch::try_new(schema.clone(), columns)?)
     });
-    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(out, cast))
+    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, shaped))
 }
 
-/// A bulk INSERT's rows (under their stored names), checked as they stream into files: `rules::checked` on each batch
-/// (held forms, then the checks), over `t` (None: nothing to check).
-fn checked_stream(rows: datafusion::execution::SendableRecordBatchStream, t: Option<Arc<crate::rules::Table>>, table: &str) -> datafusion::execution::SendableRecordBatchStream {
+/// `rows`, a value its reader refuses as its column's type (`read_csv`'s `types`) refused in the words a cast's refusal has
+/// (`casts::parse_refusal`).
+fn refusals(rows: datafusion::execution::SendableRecordBatchStream) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
-    let Some(t) = t else { return rows };
-    let (schema, table) = (rows.schema(), table.to_string());
-    let checked = rows.map(move |b| crate::rules::checked(&t, &table, b?, false, crate::defaults::base()).map_err(|e| datafusion::error::DataFusionError::External(e.into())));
-    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, checked))
+    let schema = rows.schema();
+    let worded = rows.map(|b| b.map_err(|e| crate::casts::parse_refusal(&e.to_string()).unwrap_or(e)));
+    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, worded))
+}
+
+/// A write rule's refusal as a stream's error: a DataFusion error (a cast's, `casts::into`) as it is, so `codes::of` finds
+/// its code; any other inside it.
+fn refused(e: anyhow::Error) -> datafusion::error::DataFusionError {
+    match e.downcast::<datafusion::error::DataFusionError>() {
+        Ok(d) => d,
+        Err(e) => datafusion::error::DataFusionError::External(e.into()),
+    }
 }
 
 /// Leader: record an INSERT's files in one commit through the log (`adopt::file`), creating the
@@ -3272,7 +3287,7 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
 
 /// Was this writer fenced out of the catalog by a newer one? (`pondra sql`'s guest asks it of an answer's words too.)
 pub(crate) fn fenced(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<crate::kv::Error>().is_some_and(|e| e.closed()) || format!("{e:#}").contains("newer DB client")
+    e.downcast_ref::<crate::kv::Error>().is_some_and(|e| e.closed()) || crate::kv::says_fenced(&format!("{e:#}"))
 }
 
 /// How many times this command has already started over (it runs itself again, keeping its job).

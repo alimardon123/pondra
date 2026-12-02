@@ -77,6 +77,13 @@ def _json_rows(out):
 
 
 
+def _cell_condition(column, value):
+    """One cell's condition as SQL: `"region" = 'north'`, `"day" IS NULL`; a column's name always quoted, so a word SQL
+    keeps (`order`) is a column too, as the node's MCP door writes it (12-02 audit L8)."""
+    name = '"' + column.replace('"', '""') + '"'
+    return f"{name} IS NULL" if value is None else f"{name} = {_literal(value)}"
+
+
 class PondraError(RuntimeError):
     """An error from a node: its words, and `sqlstate`, Postgres's code for it (`23514` a CHECK,
     `42P01` no such table, `40001` a conflict worth trying again…; `XX000` anything else).
@@ -521,6 +528,18 @@ class Pondra:
             args.append(f"limit => {int(limit)}")
         return self._run(f"SELECT * FROM pondra.measures({', '.join(args)})").rows()
 
+    def rows_behind(self, measure, where=None, limit=None, **cell):
+        """The rows one number of a measure is made of, each with its table, `_row_id` and `_version`: `db.rows_behind("sales.revenue", region="north")`, the cell's keywords as the WHERE (`None` is IS NULL), `where` a condition added to it and `limit` the rows, as SQL's `pondra.rows_behind(sales.revenue) WHERE … LIMIT …` gives them. `measure` is `"view.measure"` (the measure last, after the view's name as FROM writes it: `"crm.sales.revenue"`), or `"view.*"` for every measure of the view."""
+        conditions = [_cell_condition(k, v) for k, v in cell.items()]
+        if where is not None:
+            conditions.append(f"({where})")
+        sql = f"SELECT * FROM pondra.rows_behind({_literal(str(measure))})"
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        return self._run(sql).rows()
+
     def _frame_rows(self, frame, format=None):
         """A frame's rows: a pyarrow Table, or (no pyarrow here) a list of dicts, or the text table
         `format="table"` asks for. A name the lake doesn't have is looked for among this
@@ -681,12 +700,13 @@ class Pondra:
         `query` (SQL or a frame) runs over the tables as they are when the view is read.
         `materialized=True`: kept up to date instead (`CREATE MATERIALIZED VIEW`), filled from the
         rows already there, then with each batch of new rows, committed with them (with GROUP BY,
-        kept per key); `options` make it emit what is final: `window="w", size_secs=60,
-        lateness_secs=10` (and `slide_secs=10`: sliding), `session="ts", gap_secs=1800`, or
-        `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
+        kept per key; a query ending EMIT FINAL keeps each window or session once, when it's over);
+        `options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `lateness="10 seconds"`,
+        `idle="1 minute"`, `refresh="full"`, `lag="5 minutes"`, `primary_key="id", scd=2, sequence_by="at"`,
+        or `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
         The view, as a frame."""
         if materialized is None and options:  # (up to 0.22, db.view made every view a materialized one)
-            warnings.warn("db.view(…) with window/session/join options: pass materialized=True (a view is a stored query unless asked)", DeprecationWarning, stacklevel=2)
+            warnings.warn("db.view(…) with a materialized view's options: pass materialized=True (a view is a stored query unless asked)", DeprecationWarning, stacklevel=2)
             materialized = True
         frame = query if isinstance(query, Frame) else Frame(self, query)
         return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, **options)

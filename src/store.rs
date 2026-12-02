@@ -1639,6 +1639,7 @@ const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
 const MANY_UNFLUSHED: u64 = 32; // commits waiting that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(60); // a leader's catalog's snapshot, a minute after the last at most (`Catalog::snapshot_due`)
 
 const RECENT: Duration = Duration::from_secs(30); // replayed to (re)connecting followers…
 const RECENT_BYTES: usize = 64 << 20; // …within this much memory (past it, a reconnecting
@@ -3260,6 +3261,12 @@ impl Overlay {
     }
 }
 
+tokio::task_local! {
+    /// A statement that makes nothing (`EXPLAIN CREATE MATERIALIZED VIEW`, M11): the catalog writes it would make, kept
+    /// here in place of being made (`Catalog::write`), for it to say what they would have been (`explain_view`).
+    pub static DRY: Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+}
+
 /// The catalog is a key-value store inside the lake (`kv`: SlateDB on a node).
 /// One process holds the writer (the store fences out any other); any number can read.
 pub struct Catalog {
@@ -3267,6 +3274,7 @@ pub struct Catalog {
     order: tokio::sync::Mutex<u64>, // leader: next commit id; held while writing, so ids follow write order
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
+    snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
     writes: Option<mpsc::UnboundedSender<Write>>, // leader: writes waiting to commit, in order
     unstarted: Mutex<Option<mpsc::UnboundedReceiver<Write>>>, // (until `Lake::open` starts `commits`)
     committed: AtomicU64,           // leader: the last committed write (what reads see)
@@ -3581,7 +3589,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -3648,7 +3656,7 @@ impl Catalog {
     /// waits for no follower's copies (`replica::recover`): a leader that ran beside one follower, then went, was waited
     /// for 20 s by the next (12-01, CI's upgrade check).
     pub fn counted(&self, live: Vec<String>) -> Vec<String> {
-        match self.auto && live.len() < 2 {
+        match self.auto && !crate::replica::Ack::auto_replicates(live.len() + 1) {
             true => vec![],
             false => live,
         }
@@ -3659,7 +3667,7 @@ impl Catalog {
     /// follower leaving mid-commit only makes that commit wait for it.)
     fn need(&self) -> usize {
         let need = self.replicas.saturating_sub(1);
-        match self.auto && self.acks.lock().unwrap().1.len() < 2 {
+        match self.auto && !crate::replica::Ack::auto_replicates(self.acks.lock().unwrap().1.len() + 1) {
             true => 0,
             false => need,
         }
@@ -4288,6 +4296,42 @@ impl Catalog {
         }
     }
 
+    /// Leader: the catalog as it stands, written to the bucket as one object (`kv::snapshot`) that a reader of one view (a
+    /// `pondra sql` SELECT, with no node) opens the lake from in a few requests, while nothing newer is there. Only with
+    /// nothing in flight, every write made committed and in the bucket (else the next try), and only when it changed since
+    /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
+    /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
+    pub async fn snapshot(&self, term: u64) -> Result<bool> {
+        if !self.kv.is_writer() {
+            return Ok(false);
+        }
+        let (write, c) = {
+            let id = self.order.lock().await;
+            let c = *id - 1;
+            let quiet = self.committed.load(Relaxed) >= c && *self.durable.borrow() >= c;
+            if !quiet || self.snapshotted.lock().unwrap().0 == Some((c, term)) {
+                return Ok(false);
+            }
+            self.snapshotted.lock().unwrap().1 = Instant::now(); // (tried: a minute to the next, whatever comes of it)
+            match self.kv.snapshot(c, term).await.map_err(|e| self.fenced(e))? {
+                Some(write) => (write, c),
+                None => return Ok(false),
+            }
+        };
+        write.await?;
+        self.snapshotted.lock().unwrap().0 = Some((c, term));
+        Ok(true)
+    }
+
+    /// Leader: `snapshot` when it is due, a minute after the last try (or the catalog's open) at most: once after a leader
+    /// starts (its open shut the last one out), then as the catalog changes. An idle catalog writes none.
+    pub async fn snapshot_due(&self, term: u64) -> Result<()> {
+        if self.snapshotted.lock().unwrap().1.elapsed() >= SNAPSHOT_EVERY {
+            self.snapshot(term).await?;
+        }
+        Ok(())
+    }
+
     /// Leader: the commits the catalog holds that no flush has persisted (0 for a reader).
     fn unflushed(&self) -> u64 {
         match self.is_writer() {
@@ -4297,7 +4341,7 @@ impl Catalog {
     }
 
     /// Leader: the catalog's level-0 files waiting for compaction.
-    pub fn waiting(&self) -> usize { self.kv.waiting() }
+    pub fn crowded(&self) -> bool { self.kv.crowded() }
 
     /// A leader that lives for one statement (`pondra sql`): runs the compactor until fewer than `below` level-0 files
     /// wait (`cap` at most), so a flush doesn't wait on it. Each one-off writer's stop leaves one level-0 file, and none
@@ -4351,6 +4395,11 @@ impl Catalog {
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
     pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
+        if DRY.try_with(|kept| kept.lock().unwrap().extend(puts.iter().cloned())).is_ok() {
+            let (done, said) = oneshot::channel();
+            let _ = done.send(()); // (made nothing, on any node: `DRY`)
+            return Ok(said);
+        }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
         crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64); // (records put or deleted)
         if self.frozen.load(Relaxed) && !crate::frozen::may_write(puts.iter().map(|(k, _)| k).chain(deletes)) {
@@ -5466,6 +5515,54 @@ pub(crate) mod tests {
         assert_eq!(tables.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec![table_key("t").as_str()]);
 
         reader.cat.close().await?;
+        writer.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A leader's snapshot of its catalog (`Catalog::snapshot`, `kv::snapshot`) holds what a read of the whole store finds
+    /// at its commit, byte for byte: entries flushed, in the WAL, changed and deleted, inline data too. A reader trusts it
+    /// while its term is the latest and nothing was written after it, and not once a commit or a newer term is there. One
+    /// is written only when the catalog changed, and the newest two are kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_holds_the_whole_catalog_and_is_trusted_only_while_nothing_is_newer() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-snapshot-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let commit = |puts: Vec<(&str, &str)>, deletes: &[&str]| {
+            let puts = puts.into_iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+            let deletes: Vec<String> = deletes.iter().map(|k| k.to_string()).collect();
+            let writer = writer.clone();
+            async move {
+                writer.cat.commit(puts, &deletes).await?;
+                writer.cat.wait_durable(writer.cat.committed()).await; // (in the bucket: nothing in flight)
+                anyhow::Ok(())
+            }
+        };
+        let many: Vec<(String, String)> = (0..400).map(|i| (format!("t/s{i:04}"), format!("{{\"i\":{i}}}"))).collect();
+        commit(many.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(), &[]).await?;
+        writer.cat.checkpoint().await?; // (some flushed, the rest in the WAL)
+        commit(vec![("t/s0001", "{\"i\":-1}"), ("d/00000000000000000009", "\u{1}inline")], &["t/s0002"]).await?;
+        assert!(writer.cat.snapshot(7).await?, "the leader's first");
+        assert!(!writer.cat.snapshot(7).await?, "nothing changed since");
+        let store = writer.store.clone();
+        let opened = |term: u64| crate::kv::snapshot::opened(&store, Box::pin(async move { Some(term) }), |mark| crate::kv::slate::written_after(store.clone(), mark));
+        let all = || b"".to_vec()..vec![0xff];
+        let whole = writer.cat.kv.scan_whole(all()).await?;
+        assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));
+        let read = opened(7).await.expect("trusted: nothing newer");
+        assert_eq!(read.scan(all(), false).await?, whole, "what a whole read finds, byte for byte");
+        assert_eq!(read.get("t/s0001", false).await?.as_deref(), Some(&b"{\"i\":-1}"[..]));
+        assert!(opened(8).await.is_none(), "a newer term");
+        commit(vec![("t/later", "{}")], &[]).await?;
+        assert!(opened(7).await.is_none(), "a commit after it");
+        for round in 0..2 {
+            commit(vec![("t/round", if round == 0 { "0" } else { "1" })], &[]).await?;
+            assert!(writer.cat.snapshot(7).await?, "round {round}: changed");
+        }
+        let kept: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
+        assert_eq!(kept.len(), 2, "the newest two: {kept:?}");
+        let read = opened(7).await.expect("the newest");
+        assert_eq!(read.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "as it stands now");
         writer.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
