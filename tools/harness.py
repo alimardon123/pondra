@@ -27993,6 +27993,27 @@ def sparksql():
         and sr["regexp_replace"] == [["<100>-<200>", "abcaXc"]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
         and sr["F names"] == ["locate(bar, foobarbar, 5)", "sort_array(array(2, 1, NULL), false)"] \
         and sr["Pondra's SQL"] == [{"n": 1, "f": 2, "l": "ab"}] and "locate takes 2 or 3 arguments, not 1" in sr["refused"]
+    # (a select's generators, one rule for both doors: the node writes `spark_generator(kind, names, src)` out as the
+    # columns its source's type gives, `sparksql/generate.rs`; 12-02 audit M7)
+    gens = spark.sql("SELECT 1 AS id, map('a', 1, 'b', 2) AS m, array(named_struct('x', 1, 'y', 'p'), named_struct('x', 2, 'y', 'q')) AS s")
+    got["generators"] = tried(lambda: {
+        "spark.sql": [[r.asDict() for r in spark.sql(t, g=gens).collect()] for t in (
+            "SELECT id, explode(m) FROM {g}", "SELECT posexplode(m) AS (p, k, v) FROM {g}", "SELECT inline(s) FROM {g}",
+            "SELECT stack(2, 1, 2, 3) AS (a, b)", "SELECT explode_outer(map()) FROM {g}")],
+        "F": [[r.asDict() for r in df.collect()] for df in (
+            gens.select("id", F.explode("m")), gens.select(F.posexplode("m").alias("p", "k", "v")), gens.select(F.inline("s")),
+            gens.select(F.stack(F.lit(2), F.lit(1), F.lit(2), F.lit(3)).alias("a", "b")), gens.select(F.posexplode(F.array(F.lit(7), F.lit(8)))))],
+        "refused": [_raises_text(lambda: spark.sql("SELECT explode(array(1)) AS (a, b)").collect()),
+                    _raises_text(lambda: spark.sql("SELECT explode(array(1)), explode(array(2))").collect())],
+    })
+    gn = got["generators"]
+    kv = [{"key": "a", "value": 1}, {"key": "b", "value": 2}]
+    checks["a select's generators answer alike through spark.sql and F, one rule (12-02 audit M7): explode of a map its key and value, posexplode's pos first, inline an array of structs' fields, stack's columns, an alias naming them, explode_outer of an empty map a row of NULLs; an alias of another count, or two generators in a select, refused"] = \
+        isinstance(gn, dict) and gn["spark.sql"] == [[{"id": 1, **r} for r in kv], [{"p": 0, "k": "a", "v": 1}, {"p": 1, "k": "b", "v": 2}],
+                                                     [{"x": 1, "y": "p"}, {"x": 2, "y": "q"}], [{"a": 1, "b": 2}, {"a": 3, "b": None}], [{"key": None, "value": None}]] \
+        and gn["F"] == [[{"id": 1, **r} for r in kv], [{"p": 0, "k": "a", "v": 1}, {"p": 1, "k": "b", "v": 2}], [{"x": 1, "y": "p"}, {"x": 2, "y": "q"}],
+                        [{"a": 1, "b": 2}, {"a": 3, "b": None}], [{"pos": 0, "col": 7}, {"pos": 1, "col": 8}]] \
+        and "UDTF_ALIAS_NUMBER_MISMATCH" in gn["refused"][0] and "only one generator" in gn["refused"][1]
     # (Spark's from_xml, schema_of_xml and to_xml: F's and spark.sql's one each, the node's spark_<name>; schema_of_xml of a
     # literal is from_xml's schema)
     xd = spark.createDataFrame([(1, "<p><a>1</a><a>2</a><b x='y'>t</b></p>"), (2, "<p>"), (3, None)], ["k", "v"])
