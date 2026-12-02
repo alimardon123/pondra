@@ -1,0 +1,1 @@
+{"engine": "flink", "events": 10000000, "state": "rocksdb", "jvm_args": "-Xmx20g", "startup_s": 16.7, "failed": {}, "secs": 1026.23, "cpu_s": 7736.2, "peak_rss_mb": 14880.8, "events_per_s": 9744}

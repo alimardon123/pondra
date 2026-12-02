@@ -140,7 +140,7 @@ fn alter_table(text: &str) -> Option<(String, Vec<AlterTableOperation>)> {
 /// A table constraint as a view keeps it: NOT ENFORCED, or refused by name with the one to write.
 fn fact(k: &TableConstraint, view: &str) -> Result<Constraint> {
     if let TableConstraint::Check(_) = k {
-        bail!("a view's CHECK: a materialized view's checks are its expectations (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)");
+        bail!("a view's CHECK: a materialized view's checks are written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)");
     }
     let informal = match k {
         TableConstraint::PrimaryKey(p) => informational(&p.characteristics),
@@ -235,7 +235,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
     match change {
         Change::Add(c, if_not_exists) => {
             if expect.contains(&c.name) {
-                bail!("constraint \"{}\" for relation \"{view}\" already exists (an expectation of its own)", c.name);
+                bail!("constraint \"{}\" for relation \"{view}\" already exists (a check of its own)", c.name);
             }
             if facts.iter().any(|f| f.name == c.name) {
                 ensure!(*if_not_exists, "constraint \"{}\" for relation \"{view}\" already exists", c.name);
@@ -256,7 +256,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
             }
             Ok(Some(facts.iter().filter(|f| f.name != *name).cloned().collect()))
         }
-        Change::AddCheck(name, _) => bail!("constraint \"{name}\" of relation \"{view}\": a view's CHECK is its expectations (CREATE MATERIALIZED VIEW)"),
+        Change::AddCheck(name, _) => bail!("constraint \"{name}\" of relation \"{view}\": a materialized view's CHECK is written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"),
     }
 }
 
