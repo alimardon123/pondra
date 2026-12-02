@@ -497,7 +497,7 @@ pub fn mcp_tools() -> Vec<Value> {
         "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "the table or view, as SQL names it, e.g. sales or crm.sales"},
             "column": {"type": "string", "description": "the column to read"},
             "text": {"type": "string", "description": "words in the value, any case"},
-            "limit": {"type": "integer", "description": "at most this many values, 20 by default, 200 at most"}}, "required": ["object", "column", "text"]},
+            "limit": {"type": "integer", "description": "at most this many values (the first found, in order), 20 by default, 200 at most"}}, "required": ["object", "column", "text"]},
         "description": "The distinct values of a column that contain the text (any case), to find how a value is written before filtering on it ('acme' finds 'ACME Corp.'). \
             Each row: value. It runs SELECT DISTINCT column … ILIKE '%text%' as your query does, so it shows only what you may read."}),
         j!({"name": "describe", "annotations": {"readOnlyHint": true},
@@ -565,7 +565,10 @@ fn values_call(args: &Value) -> Result<String> {
     let object = object.split('.').map(quote_ident).collect::<Vec<_>>().join(".");
     let column = quote_ident(column);
     let escaped = text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    Ok(format!("SELECT DISTINCT {column} AS value FROM {object} WHERE CAST({column} AS VARCHAR) ILIKE {} ESCAPE '\\' ORDER BY 1 LIMIT {limit}", quote(&format!("%{escaped}%"))))
+    // (the first `limit` values found, then put in order: a DISTINCT with a LIMIT and no ORDER BY stops reading once it has
+    // them, where one ordered reads the whole column every call, 12-02 audit L11. A text index, when there is one, will
+    // stop sooner still.)
+    Ok(format!("SELECT value FROM (SELECT DISTINCT {column} AS value FROM {object} WHERE CAST({column} AS VARCHAR) ILIKE {} ESCAPE '\\' LIMIT {limit}) AS found ORDER BY 1", quote(&format!("%{escaped}%"))))
 }
 
 /// `describe`'s argument as its call: `pondra.describe('name')`, the name a literal with `'` doubled.
@@ -762,11 +765,11 @@ mod tests {
     fn the_values_tool_quotes_what_it_is_given() {
         let sql = |args: Value| mcp_sql("values", &args).map_err(|e| e.to_string());
         assert_eq!(sql(j!({"object": "crm.sales", "column": "region", "text": "ac"})),
-                   Ok("SELECT DISTINCT \"region\" AS value FROM \"crm\".\"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%ac%' ESCAPE '\\' ORDER BY 1 LIMIT 20".to_string()));
+                   Ok("SELECT value FROM (SELECT DISTINCT \"region\" AS value FROM \"crm\".\"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%ac%' ESCAPE '\\' LIMIT 20) AS found ORDER BY 1".to_string()));
         assert_eq!(sql(j!({"object": "o\"k", "column": "c\"ol", "text": "it's", "limit": 500})),
-                   Ok("SELECT DISTINCT \"c\"\"ol\" AS value FROM \"o\"\"k\" WHERE CAST(\"c\"\"ol\" AS VARCHAR) ILIKE '%it''s%' ESCAPE '\\' ORDER BY 1 LIMIT 200".to_string()));
+                   Ok("SELECT value FROM (SELECT DISTINCT \"c\"\"ol\" AS value FROM \"o\"\"k\" WHERE CAST(\"c\"\"ol\" AS VARCHAR) ILIKE '%it''s%' ESCAPE '\\' LIMIT 200) AS found ORDER BY 1".to_string()));
         assert_eq!(sql(j!({"object": "sales", "column": "region", "text": "50%_off\\"})),
-                   Ok("SELECT DISTINCT \"region\" AS value FROM \"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%50\\%\\_off\\\\%' ESCAPE '\\' ORDER BY 1 LIMIT 20".to_string()));
+                   Ok("SELECT value FROM (SELECT DISTINCT \"region\" AS value FROM \"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%50\\%\\_off\\\\%' ESCAPE '\\' LIMIT 20) AS found ORDER BY 1".to_string()));
         assert!(sql(j!({"object": "sales", "text": "x"})).unwrap_err().contains("column"));
         assert!(sql(j!({"object": "sales", "column": "region", "text": "x", "limit": 0})).is_err());
         assert!(is_tool("values"));
