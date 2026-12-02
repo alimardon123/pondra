@@ -2728,7 +2728,7 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures"] and {"users", "docs", "sales.orders"} <= tables \
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -24576,11 +24576,13 @@ def registry():
     checks["every kind is checked: made here, or named in ELSEWHERE (a kind added without a check fails here)"] = object_kinds == made_kinds | set(ELSEWHERE)
     names = [k["kind"] for k in kinds]
     object_names = {k["kind"] for k in kinds if k["is"] == "object"}
-    checks["pondra.kinds and GET /kinds are one list: objects, parts and patterns, each answering its questions"] = \
+    checks["pondra.kinds and GET /kinds are one list: objects, parts, patterns and formats, each answering its questions"] = \
         sorted((r["kind"], r["is"]) for r in listed_kinds) == sorted((k["kind"], k["is"]) for k in kinds) and len(set(names)) == len(names) \
         and all(k["statements"] and k["on_clone"] in ("copy", "pin", "leave") for k in kinds if k["is"] == "object") \
         and all(k["inside"] and set(k["inside"]) <= object_names for k in kinds if k["is"] == "part") \
         and all(k["lists"] for k in kinds if k["is"] == "pattern") \
+        and {k["kind"] for k in kinds if k["is"] == "format"} >= {"mermaid", "ossie"} \
+        and all(k["about"] and k["statements"] and all(s.startswith("SHOW CREATE ") for s in k["statements"]) for k in kinds if k["is"] == "format") \
         and {k["kind"] for k in kinds if k["is"] == "object" and k["on_clone"] == "leave"} == {"secret", "share", "recipient"}
     checks["pondra.functions lists each function under the set that gives it"] = \
         q("SELECT source FROM pondra.functions WHERE name = 'quote_ident' AND kind = 'scalar'") == [{"source": "postgres"}] \
@@ -25989,6 +25991,256 @@ def measures():
     checks["pondra measures (shell) prints the query it writes, then the same rows; Python's db.measures gives them too"] = \
         shell.returncode == 0 and shell.stderr.strip().splitlines()[:1] == [HAND_1] and filled(shell_rows) == filled(by_hand) and len(shell_rows) > 0 \
         and filled(py_rows) == filled(by_hand)
+    # the rows behind a number (L6): each cell of a measure is its rows, which aggregate back to it; MCP and Python ask the same
+    def where_of(cell):
+        """The cell as a WHERE: `region = 'north' AND day IS NULL` (strings quoted, None is IS NULL)."""
+        def value(v):
+            return "'" + v.replace("'", "''") + "'" if isinstance(v, str) else str(v)
+        return " AND ".join(f"{k} IS NULL" if v is None else f"{k} = {value(v)}" for k, v in cell.items())
+    def behind_of(measure, cell, agg="sum(amount) AS s, count(*) AS n, count(_row_id) AS ids, count(_version) AS v, min(_table) AS t"):
+        return answer_or_error(f"SELECT {agg} FROM pondra.rows_behind(sales.{measure}) WHERE {where_of(cell)}")
+    def cell_of(region):
+        return {"region": None} if region is None else {"region": region}
+    close = lambda got, want: isinstance(got, (int, float)) and isinstance(want, (int, float)) and abs(got - want) <= 1e-9 * max(1.0, abs(want))
+    rb_cells = answer_or_error("SELECT region, MEASURE(revenue) AS r FROM sales GROUP BY region")
+    rb_got = [(c, behind_of("revenue", cell_of(c.get("region")))) for c in rb_cells] if isinstance(rb_cells, list) else []  # (HTTP's rows leave a NULL out)
+    info["rows_behind"] = [rb_cells, [(c, g) for c, g in rb_got]]
+    checks["rows behind: for every region, the rows behind revenue add up to MEASURE(revenue), each row with its table, _row_id and _version"] = \
+        len(rb_got) > 0 and all(isinstance(g, list) and len(g) == 1 and g[0].get("s") is not None and abs(g[0]["s"] - c["r"]) < 1e-6
+                                and g[0]["n"] == g[0]["ids"] == g[0]["v"] > 0 and g[0]["t"] == "orders" for c, g in rb_got)
+    pc_rows = answer_or_error("SELECT _measure, sum(amount) AS s, count(DISTINCT customer_id) AS c FROM pondra.rows_behind(sales.per_customer) WHERE region = 'north' GROUP BY _measure")
+    pc_hand = answer_or_error("SELECT MEASURE(revenue) AS r, MEASURE(customers) AS c FROM sales WHERE region = 'north'")
+    info["rows_behind"] += [pc_rows, pc_hand]
+    checks["rows behind a ratio: per_customer's rows give revenue and customers again"] = \
+        isinstance(pc_rows, list) and len(pc_rows) == 1 and pc_rows[0]["_measure"] == "revenue, customers" and isinstance(pc_hand, list) \
+        and abs(pc_rows[0]["s"] - pc_hand[0]["r"]) < 1e-6 and pc_rows[0]["c"] == pc_hand[0]["c"]
+    one = answer_or_error("SELECT _row_id, _version, amount FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' ORDER BY _row_id LIMIT 1")
+    again = answer_or_error(f"SELECT amount FROM orders AT (VERSION => {one[0]['_version']}) WHERE _row_id = {one[0]['_row_id']}") if isinstance(one, list) and one else None
+    info["rows_behind"] += [one, again]
+    checks["rows behind: a row's _version reads it again as it was"] = \
+        isinstance(again, list) and len(again) == 1 and again[0]["amount"] == one[0]["amount"]
+    mixed_made = http("CREATE VIEW mixed AS SELECT c.region, sum(o.amount * c.id) AS MEASURE odd FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
+    behind_refusals = [
+        ("SELECT * FROM pondra.rows_behind('sales', 'revenue')", "takes one name, the measure after its view (sales.revenue)"),
+        ("SELECT * FROM pondra.rows_behind(sales.nothing)", "sales has no measure nothing"),
+        ("SELECT * FROM pondra.rows_behind(orders.revenue)", "no view with measures or WITH query named orders that"),
+        # the last part of the name is the measure: public.sales is never read as the whole view
+        ("SELECT * FROM pondra.rows_behind(public.sales)", "public.sales is a view with measures: pondra.rows_behind(public.sales.*) gives"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, cell => {'nope': 1})", "has no argument cell: filter its rows with WHERE"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, limit => 0)", "has no argument limit: cut its rows with LIMIT after the call"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, colour => 1)", "has no argument colour"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue, query => 'SELECT 1')", "name the query with WITH"),
+        ("SELECT * FROM pondra.rows_behind(mixed.odd)", "reads the rows of"),
+        ("SELECT * FROM pondra.rows_behind(sales.revenue) WHERE nope = 1", "nope"),
+    ]
+    behind_refused = [(s, http(s), phrase) for s, phrase in behind_refusals]
+    _try(lambda: q("DROP VIEW mixed"))
+    info["rows_behind"] += [mixed_made, behind_refused]
+    checks["rows behind: refused by name, never a server error"] = \
+        mixed_made[0] == 200 and all((400 <= st_code < 500 or st_code == 501) and phrase in text for _, (st_code, text), phrase in behind_refused)  # (0A000 is 501)
+    north_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
+    # (one day's cell, so the agent's answer holds every row: a longer one is cut at 32 KB, the rest a page away)
+    first_day = answer_or_error("SELECT CAST(min(day) AS VARCHAR) AS d FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
+    first_day = first_day[0]["d"] if isinstance(first_day, list) and first_day else "2026-01-01"
+    day_sql = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = '{first_day}'")
+    mcp_rb = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rows_behind", "arguments": {
+        "view": "sales", "measure": "revenue", "cell": {"region": "north", "day": first_day}}}}).encode(), headers={"content-type": "application/json"})["result"]
+    mcp_rb_answer = {} if mcp_rb["isError"] else mcp_dicts(json.loads(mcp_rb["content"][0]["text"]))
+    mcp_rb_rows = mcp_rb_answer.get("rows", [])
+    info["rows_behind"] += [mcp_rb_answer.get("sql"), len(mcp_rb_rows), north_sql, day_sql]
+    checks["MCP's rows_behind tool answers the call it ran and the same rows as SQL"] = \
+        isinstance(day_sql, list) and isinstance(mcp_rb_rows, list) and len(mcp_rb_rows) == day_sql[0]["n"] and len(mcp_rb_rows) > 0 \
+        and abs(sum(r["amount"] for r in mcp_rb_rows) - day_sql[0]["s"]) < 1e-6 \
+        and mcp_rb_answer.get("sql") == f"SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = '{first_day}' LIMIT 100"
+    pyc = pondra.connect(f"http://127.0.0.1:{A.port}")
+    py_rb = _try(lambda: pyc.rows_behind("sales.revenue", region="north"))
+    frame_rb = _try(lambda: pyc.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region").rows_behind(region="north"))
+    info["rows_behind"] += [len(py_rb) if isinstance(py_rb, list) else py_rb, len(frame_rb) if isinstance(frame_rb, list) else frame_rb]
+    checks["Python's db.rows_behind gives the same rows"] = \
+        isinstance(py_rb, list) and isinstance(north_sql, list) and len(py_rb) == north_sql[0]["n"] \
+        and abs(sum(r["amount"] for r in py_rb) - north_sql[0]["s"]) < 1e-6
+    checks["Python's Frame.rows_behind on a query's frame gives the same number of rows as the view's cell"] = \
+        isinstance(frame_rb, list) and isinstance(py_rb, list) and len(frame_rb) == len(py_rb) > 0
+    many_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region IN ('north', 'south')")
+    many_hand = answer_or_error(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region IN ('north', 'south')")
+    checks["rows behind many numbers at once: one WHERE IN gives the rows of both regions, summed as the hand query sums them"] = \
+        isinstance(many_sql, list) and isinstance(many_hand, list) and len(many_sql) == 1 and len(many_hand) == 1 \
+        and abs(many_sql[0]["s"] - many_hand[0]["s"]) < 1e-6 and many_sql[0]["n"] == many_hand[0]["n"] > 0
+    with_paid = answer_or_error("WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid' GROUP BY region) SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(q.r) WHERE region = 'north'")
+    paid_hand = answer_or_error(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND o.status = 'paid' AND c.region = 'north'")
+    checks["rows behind a WITH query over a view: the view's measure under the query's WHERE, summed as the hand query sums it"] = \
+        isinstance(with_paid, list) and isinstance(paid_hand, list) and len(with_paid) == 1 and len(paid_hand) == 1 \
+        and abs(with_paid[0]["s"] - paid_hand[0]["s"]) < 1e-6 and with_paid[0]["n"] == paid_hand[0]["n"] > 0
+    view_names = answer_or_error("SELECT _measure, count(*) AS n FROM pondra.rows_behind(sales.*) GROUP BY _measure ORDER BY _measure")
+    view_short = answer_or_error("SELECT _measure, count(*) AS n FROM pondra.rows_behind(sales) GROUP BY _measure ORDER BY _measure")
+    view_long = answer_or_error("SELECT _measure, count(*) AS n FROM pondra.rows_behind(public.sales.*) GROUP BY _measure ORDER BY _measure")
+    checks["rows behind each measure of a view (sales.*): every measure's rows, named by _measure, 'revenue' among them; sales alone and public.sales.* the same"] = \
+        isinstance(view_names, list) and len(view_names) > 0 and any("revenue" in r["_measure"] for r in view_names) \
+        and view_short == view_names and view_long == view_names
+    long_name = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(public.sales.revenue) WHERE region = 'north'")
+    short_name = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
+    info["rows_behind"] += [view_names, view_short, view_long, long_name, short_name]
+    checks["rows behind a measure named after its view's whole name (public.sales.revenue): the same rows as sales.revenue"] = \
+        isinstance(long_name, list) and long_name == short_name and long_name[0]["n"] > 0
+    # a TPC-H Q1-shaped view: every cell of every measure is its rows, which aggregate back to the measure
+    q("CREATE TABLE lineitem (l_returnflag VARCHAR, l_linestatus VARCHAR, l_quantity DOUBLE, l_extendedprice DOUBLE, l_discount DOUBLE, l_tax DOUBLE, l_shipdate DATE)")
+    day0 = datetime.date(1998, 8, 1)
+    flags, stats = "ANR", "OF"
+    li = []
+    for i in range(300):
+        ship = (day0 + datetime.timedelta(days=(i * 37) % 92)).isoformat()
+        price = f"{900 + (i * 17) % 1000}.{(i % 4) * 25:02d}"
+        li.append(f"('{flags[i % 3]}', '{stats[(i // 3) % 2]}', {(i * 13) % 50 + 1}.0, {price}, {(i % 11) / 100}, {(i % 9) / 100}, DATE '{ship}')")
+    insert("lineitem", li)
+    q1_view = ("CREATE VIEW q1 AS SELECT l_returnflag AS returnflag, l_linestatus AS linestatus, sum(l_quantity) AS MEASURE sum_qty, "
+               "sum(l_extendedprice) AS MEASURE sum_base_price, sum(l_extendedprice * (1 - l_discount)) AS MEASURE sum_disc_price, "
+               "sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS MEASURE sum_charge, avg(l_quantity) AS MEASURE avg_qty, "
+               "avg(l_extendedprice) AS MEASURE avg_price, avg(l_discount) AS MEASURE avg_disc, count(*) AS MEASURE count_order "
+               "FROM lineitem WHERE l_shipdate <= DATE '1998-09-02'")
+    q(q1_view)
+    q1_measures = {"sum_qty": "sum(l_quantity)", "sum_base_price": "sum(l_extendedprice)", "sum_disc_price": "sum(l_extendedprice * (1 - l_discount))",
+                   "sum_charge": "sum(l_extendedprice * (1 - l_discount) * (1 + l_tax))", "avg_qty": "avg(l_quantity)", "avg_price": "avg(l_extendedprice)",
+                   "avg_disc": "avg(l_discount)", "count_order": "count(*)"}
+    q1_cells = answer_or_error("SELECT returnflag, linestatus, " + ", ".join(f"MEASURE({m}) AS {m}" for m in q1_measures) + " FROM q1 GROUP BY returnflag, linestatus")
+    q1_pairs = []
+    for cell_row in (q1_cells if isinstance(q1_cells, list) else []):
+        where = f"returnflag = '{cell_row['returnflag']}' AND linestatus = '{cell_row['linestatus']}'"
+        for m, expr in q1_measures.items():
+            got = answer_or_error(f"SELECT {expr} AS v FROM pondra.rows_behind(q1.{m}) WHERE {where}")
+            q1_pairs.append((m, cell_row[m], got[0]["v"] if isinstance(got, list) and got else got))
+    info["rows_behind_q1"] = [q1_cells, q1_pairs[:8]]
+    checks["rows behind a TPC-H Q1-shaped view: every cell of every measure is its rows, aggregated again"] = \
+        isinstance(q1_cells, list) and len(q1_cells) > 0 and len(q1_pairs) == len(q1_measures) * len(q1_cells) \
+        and all(close(got, want) for _, want, got in q1_pairs)
+    _try(lambda: q("DROP VIEW q1"))
+    _try(lambda: q("DROP TABLE lineitem"))
+    # the rows behind a query (L6): a WITH query that selects, filters, joins and groups gives its column's rows, as the view does
+    Q_SQL = "SELECT c.region, sum(o.amount) AS revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void' GROUP BY c.region"
+    Q_STATUS = "SELECT o.status, sum(o.amount) AS total, count(*) AS orders_n FROM orders o GROUP BY o.status"
+    q_own = answer_or_error(Q_SQL)
+    q_north = [r for r in q_own if isinstance(q_own, list) and r.get("region") == "north"]
+    q_behind = answer_or_error(f"WITH q AS ({Q_SQL}) SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(q.revenue) WHERE region = 'north'")
+    view_behind = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'")
+    checks["rows behind a query: the same rows as the view's, for the same cell"] = \
+        isinstance(q_behind, list) and isinstance(view_behind, list) and len(q_north) == 1 and len(q_behind) == 1 and len(view_behind) == 1 \
+        and abs(q_behind[0]["s"] - view_behind[0]["s"]) < 1e-6 and q_behind[0]["n"] == view_behind[0]["n"] and q_behind[0]["n"] > 0 \
+        and abs(q_behind[0]["s"] - q_north[0]["revenue"]) < 1e-6
+    status_own = answer_or_error(Q_STATUS)
+    paid_own = [r for r in status_own if isinstance(status_own, list) and r.get("status") == "paid"]
+    status_by_measure = answer_or_error(f"WITH q AS ({Q_STATUS}) SELECT _measure, count(*) AS n FROM pondra.rows_behind(q.*) WHERE status = 'paid' GROUP BY _measure")
+    checks["rows behind a query with no column named: each aggregate's rows, named together"] = \
+        isinstance(status_by_measure, list) and len(status_by_measure) == 1 and status_by_measure[0]["_measure"] == "total, orders_n" \
+        and len(paid_own) == 1 and status_by_measure[0]["n"] == paid_own[0]["orders_n"]
+    query_refusals = [
+        ("WITH t AS (SELECT o.status, o.amount FROM orders o) SELECT t.status, sum(t.amount) AS s FROM t GROUP BY t.status", "a WITH"),
+        ("SELECT o.status, sum(o.amount) AS s FROM orders o GROUP BY o.status UNION ALL SELECT o.status, sum(o.amount) AS s FROM orders o GROUP BY o.status", "no SELECT of its own"),
+        ("SELECT DISTINCT o.status, sum(o.amount) AS s FROM orders o GROUP BY o.status", "a DISTINCT"),
+        ("SELECT o.status, sum(o.amount) AS s, rank() OVER (ORDER BY sum(o.amount)) AS r FROM orders o GROUP BY o.status", "a window function"),
+        ("SELECT o.status, sum(o.amount) AS s FROM orders o WHERE o.customer_id IN (SELECT id FROM customers) GROUP BY o.status", "a subquery"),
+        ("SELECT o.status, sum(o.amount) AS s FROM orders o, customers c GROUP BY o.status", "a FROM list"),
+        ("SELECT o.status, sum(o.amount) AS s FROM orders o RIGHT JOIN customers c ON o.customer_id = c.id GROUP BY o.status", "a join other than"),
+        ("SELECT o.status, sum(o.amount) AS s FROM orders o GROUP BY o.status, o.customer_id", "which is not one of the columns it shows"),
+        ("SELECT o.status FROM orders o GROUP BY o.status", "no aggregate"),
+    ]
+    behind_query = lambda s: f"WITH q AS ({s}) SELECT * FROM pondra.rows_behind(q.*)"
+    query_refused = [(s, http(behind_query(s)), phrase) for s, phrase in query_refusals]
+    view_with_query = http("SELECT * FROM pondra.rows_behind(sales.revenue, query => 'SELECT 1')")
+    info["rows_behind_query"] = [q_own, q_behind, view_behind, status_own, status_by_measure, [(s, r) for s, r, _ in query_refused], view_with_query]
+    checks["rows behind a query: anything but select, filter, join and group is refused by name, never a server error"] = \
+        all((400 <= st_code < 500 or st_code == 501) and "selects, filters, joins and groups" in text and phrase in text
+            for _, (st_code, text), phrase in query_refused) \
+        and 400 <= view_with_query[0] < 500 and "name the query with WITH" in view_with_query[1]  # (501 is 0A000)
+    mcp_q = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rows_behind", "arguments": {
+        "query": Q_SQL, "measure": "revenue", "cell": {"region": "north"}, "limit": 1000}}}).encode(), headers={"content-type": "application/json"})["result"]
+    mcp_q_answer = {} if mcp_q["isError"] else mcp_dicts(json.loads(mcp_q["content"][0]["text"]))
+    mcp_q_rows = mcp_q_answer.get("rows", []) if isinstance(mcp_q_answer, dict) else []
+    info["rows_behind_query"] += [mcp_q_answer.get("sql") if isinstance(mcp_q_answer, dict) else None, len(mcp_q_rows)]
+    checks["MCP's rows_behind takes a query"] = \
+        not mcp_q["isError"] and isinstance(mcp_q_rows, list) and len(mcp_q_rows) > 0 and all(r.get("_measure") == "revenue" for r in mcp_q_rows) \
+        and mcp_q_answer.get("sql") == f"WITH q AS ({Q_SQL}) SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north' LIMIT 1000"
+    # SHOW CREATE SCHEMA … WITH (format = 'mermaid'): a schema's keys and links as one erDiagram, its columns at level
+    # logical (S1-8a, Trellis T3); the same text over the Postgres port; the options refused by name
+    for s in ["CREATE SCHEMA shop",
+              "CREATE TABLE shop.customers (id BIGINT, email VARCHAR, PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED)",
+              "CREATE TABLE shop.orders (id BIGINT, customer_id BIGINT, amount DOUBLE, PRIMARY KEY (id) NOT ENFORCED, "
+              "FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED)",
+              "CREATE TABLE shop.notes (body VARCHAR)",
+              "CREATE VIEW shop.sales AS SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders"]:
+        q(s)
+    def definition(s):
+        a = answer_or_error(s)
+        return a[0].get("definition") if isinstance(a, list) and a else a
+    concept = definition("SHOW CREATE SCHEMA shop WITH (format = 'mermaid')")
+    logical = definition("SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical')")
+    plain = definition("SHOW CREATE SCHEMA shop")
+    concept_pg = _try(lambda: over_pg("SHOW CREATE SCHEMA shop WITH (format = 'mermaid')")[1])
+    info["mermaid"] = [concept, logical, plain, concept_pg]
+    concept_lines = concept.splitlines() if isinstance(concept, str) else []
+    checks["SHOW CREATE SCHEMA … WITH (format = 'mermaid'): its keyed tables and their links, as one erDiagram"] = \
+        concept_lines[:1] == ["erDiagram"] and "    customers" in concept_lines and "    orders" in concept_lines \
+        and "    notes" not in concept_lines and "    sales" not in concept_lines \
+        and any(l.startswith("    orders }o..|| customers : \"") for l in concept_lines) \
+        and isinstance(concept_pg, list) and [r.get("definition") for r in concept_pg] == [concept]
+    checks["… level = 'logical': every table and view with its columns, keys, links and measures"] = \
+        isinstance(logical, str) and "    notes {\n        varchar body\n    }" in logical \
+        and "    customers {\n        bigint id PK\n        varchar email UK\n    }" in logical \
+        and "        bigint customer_id FK\n" in logical and "revenue \"measure sum(amount)\"" in logical \
+        and isinstance(plain, str) and plain.startswith("CREATE SCHEMA")
+    mermaid_refusals = [
+        ("SHOW CREATE SCHEMA shop WITH (level = 'logical')", "a level is a diagram's"),
+        ("SHOW CREATE SCHEMA shop WITH (format = 'png')", "the formats are 'sql', 'mermaid'"),
+        ("SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'physical')", "levels are 'conceptual', 'logical'"),
+        ("SHOW CREATE TABLE shop.orders WITH (format = 'mermaid')", "writes a SCHEMA"),
+        ("SHOW CREATE SCHEMA shop WITH (colour = 'red')", "its options are format"),
+    ]
+    mermaid_refused = [(s, http(s), phrase) for s, phrase in mermaid_refusals]
+    info["mermaid"] += [mermaid_refused]
+    found_format = answer_or_error("SELECT \"is\", kind FROM pondra.find('ER diagram')")
+    info["mermaid"] += [found_format]
+    checks["pondra.find('ER diagram') finds the mermaid format, which pondra.kinds lists"] = \
+        isinstance(found_format, list) and {"is": "format", "kind": "mermaid"} in found_format \
+        and q("SELECT statements FROM pondra.kinds WHERE kind = 'ossie'") == [{"statements": "SHOW CREATE SCHEMA, SHOW CREATE VIEW"}]
+    checks["SHOW CREATE … WITH (…): a level with SQL, an unknown format or level, a kind a format doesn't write, refused by name"] = \
+        all((400 <= st_code < 500 or st_code == 501) and phrase in text for _, (st_code, text), phrase in mermaid_refused)  # (0A000 is 501)
+    # SHOW CREATE … WITH (format = 'ossie'): the schema as one Apache Ossie semantic model (S1-8b); a measure view over one
+    # table is written over the table, each measure a metric of its aggregate; each dataset carries its statements
+    import yaml
+    ossie_text = definition("SHOW CREATE SCHEMA shop WITH (format = 'ossie')")
+    ossie_view = definition("SHOW CREATE VIEW shop.sales WITH (format = 'ossie')")
+    model = _try(lambda: yaml.safe_load(ossie_text))
+    one = _try(lambda: yaml.safe_load(ossie_view))
+    info["ossie"] = [ossie_text, ossie_view]
+    by_name = {d["name"]: d for d in model.get("datasets", [])} if isinstance(model, dict) else {}
+    sales_ds = by_name.get("sales", {})
+    checks["SHOW CREATE SCHEMA … WITH (format = 'ossie'): datasets, keys, a relationship, a measure view written over its table"] = \
+        isinstance(model, dict) and model.get("version") == "0.3.0.dev0" and model.get("name") == "shop" \
+        and sorted(by_name) == ["customers", "notes", "orders", "sales"] \
+        and by_name["customers"].get("primary_key") == ["id"] and by_name["customers"].get("unique_keys") == [["email"]] \
+        and [(r["from"], r["to"], r["from_columns"], r["to_columns"]) for r in model.get("relationships", [])] == [("orders", "customers", ["customer_id"], ["id"])] \
+        and str(sales_ds.get("source", "")).endswith(".shop.orders") \
+        and [(m["name"], m["expression"]["sql"]) for m in sales_ds.get("metrics", [])] == [("revenue", "sum(source.amount)")] \
+        and [f["name"] for f in sales_ds.get("fields", [])] == ["customer_id"] \
+        and all(str(d.get("nonportable_extensions", [{}])[0].get("data", {}).get("sql", "")).startswith("CREATE ") for d in by_name.values())
+    checks["SHOW CREATE VIEW … WITH (format = 'ossie'): one view's model"] = \
+        isinstance(one, dict) and [d["name"] for d in one.get("datasets", [])] == ["sales"]
+    # pondra.from_ossie: a model read back as statements, each row saying what became of one thing (S1-8c); into another
+    # schema, its views give the same answers as the views it was written from; as it was, Pondra's own statements
+    q("INSERT INTO shop.customers VALUES (1, 'a@x'), (2, 'b@x'), (3, 'c@x')")
+    q("INSERT INTO shop.orders VALUES (1, 1, 10.5), (2, 1, 4.5), (3, 2, 7.0), (4, NULL, 1.0)")
+    back = answer_or_error("SELECT kind, item, outcome, reason, statement FROM pondra.from_ossie($$" + str(ossie_text) + "$$, into => 'shop2')")
+    ran = [(r.get("statement"), _try(lambda r=r: q(r["statement"]))) for r in (back if isinstance(back, list) else []) if r.get("statement")]
+    by_customer = "SELECT customer_id, MEASURE(revenue) AS r FROM {}.sales GROUP BY customer_id"
+    was, now = answer_or_error(by_customer.format("shop")), answer_or_error(by_customer.format("shop2"))
+    as_written = answer_or_error("SELECT item, statement FROM pondra.from_ossie($$" + str(ossie_text) + "$$) WHERE kind = 'dataset' AND item = 'shop.customers'")
+    shown = definition("SHOW CREATE TABLE shop.customers")
+    info["ossie"] += [back, [s for s, r in ran if r is None], was, now, as_written]
+    checks["pondra.from_ossie: a schema's model read into another schema gives the same answers, every row kept"] = \
+        isinstance(back, list) and len(back) > 0 and all(r.get("outcome") == "kept" for r in back) \
+        and not [s for s, r in ran if r is None] and isinstance(now, list) and len(now) == 3 and same(was, now, ["customer_id", "r"])
+    checks["pondra.from_ossie: read as it was written, a dataset is Pondra's own statements"] = \
+        isinstance(as_written, list) and len(as_written) == 1 and isinstance(shown, str) and as_written[0].get("statement") == shown.rstrip(";")
+    ossie_refused = http("SHOW CREATE TABLE shop.orders WITH (format = 'ossie')")
+    checks["… format = 'ossie' writes a schema or a view, and says so"] = ossie_refused[0] == 501 and "writes a SCHEMA or VIEW" in ossie_refused[1]
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
@@ -26749,6 +27001,62 @@ def sparksql():
     got["range"] = tried(lambda: {"spark": [list(r) for r in spark.sql("SELECT id FROM RANGE(1, 7, 2, 3)").collect()], "Pondra's SQL": q("SELECT value FROM range(2)")})
     checks["Spark SQL's range(…) in a FROM, RANGE too, is its rows as id (a fourth argument, the partitions, says nothing here); Pondra's range keeps value"] = \
         got["range"] == {"spark": [[1], [3], [5]], "Pondra's SQL": [{"value": 0}, {"value": 1}]}
+    # (Spark's reverse, concat, skewness, kurtosis, product, conv, grouping_id, decode and validate_utf8: F's and spark.sql's
+    # are one each, the node's spark_<name> (PySpark's docstring examples); Pondra's own concat skips a NULL, as before)
+    ones = spark.createDataFrame([(1,), (1,), (2,)], ["c"])
+    cubed = spark.createDataFrame([(1, "a", "a"), (3, "a", "a"), (4, "b", "c")], ["c1", "c2", "c3"])
+    got["small functions"] = tried(lambda: {
+        "reverse": [list(r) for r in spark.createDataFrame([("Spark SQL", [2, 1, 3])], ["s", "a"]).select(F.reverse("s"), F.reverse("a")).collect()]
+                   + [list(r) for r in spark.sql("SELECT reverse('abc') AS s, reverse(array(1, 2)) AS a").collect()],
+        "concat": [list(r) for r in spark.createDataFrame([(1, 2, [1, 2], None)], "a bigint, b bigint, x array<bigint>, n array<bigint>").select(
+                       F.concat("a", "b"), F.concat("x", "x"), F.concat("x", "n")).collect()]
+                  + [list(r) for r in spark.sql("SELECT concat(array(1), array(2, 3)) AS a, concat('a', NULL) AS b").collect()],
+        "moments": [list(r) for r in ones.select(F.skewness("c"), F.kurtosis("c")).collect()]
+                   + [list(r) for r in spark.sql("SELECT kurtosis(c) AS k, skewness(c) AS s FROM VALUES (1), (1), (2) AS t(c)").collect()],
+        "product": [list(r) for r in spark.createDataFrame([(1,), (4,), (7,), (None,)], "v bigint").agg(F.product("v")).collect()]
+                   + [list(r) for r in spark.sql("SELECT product(v) AS p FROM VALUES (2), (5), (8) AS t(v)").collect()],
+        "conv": [list(r) for r in spark.createDataFrame([("010101",)], ["n"]).select(F.conv("n", 2, 16), F.conv(F.lit("-1"), 10, 16)).collect()]
+                + [list(r) for r in spark.sql("SELECT conv('ff', 16, 10) AS a, conv('-10', 16, -10) AS b").collect()],
+        "grouping_id": [list(r) for r in cubed.cube("c2", "c3").agg(F.grouping_id(), F.sum("c1")).orderBy("c2", "c3").collect()]
+                       + [list(r) for r in spark.sql("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM VALUES (1, 'a', 'a') AS t(c1, c2, c3) "
+                                                     "GROUP BY CUBE(c2, c3) ORDER BY 2").collect()],
+        "names": ones.select(F.skewness("c"), F.kurtosis("c")).columns + cubed.cube("c2", "c3").agg(F.grouping_id()).columns
+                 + spark.sql("SELECT grouping_id() FROM VALUES (1) AS t(a) GROUP BY CUBE(a)").columns,
+        "decode": [list(r) for r in spark.createDataFrame([(b"abcd",)], ["a"]).select(F.decode("a", "UTF-8"), F.validate_utf8(F.lit("SparkSQL")), F.try_validate_utf8(F.lit("x"))).collect()]
+                  + [list(r) for r in spark.sql("SELECT decode(X'E9', 'ISO-8859-1') AS a, decode(2, 1, 'one', 2, 'two') AS b, decode(NULL, 6, 'x', NULL, 'nul') AS c, "
+                                                "decode(5, 1, 'one', 'other') AS d, try_validate_utf8(X'FF') AS e").collect()],
+        "bad bytes": _raises_text(lambda: spark.sql("SELECT decode(X'FF', 'UTF-8') AS a").collect()),
+        "Pondra's SQL": q("SELECT concat('a', NULL) AS c, spark_reverse(make_array(1, 2)) AS r"),
+    })
+    sm = got["small functions"]
+    checks["Spark's reverse of text and arrays, concat of numbers and arrays (NULL in any part is NULL), skewness and kurtosis (Spark's -1.5), product, conv, grouping_id (of a cube's columns, a BIGINT), decode by charset (refusing bad bytes) and its CASE form, validate_utf8: F's and spark.sql's are Spark's; Pondra's concat skips a NULL"] = \
+        isinstance(sm, dict) and sm["reverse"] == [["LQS krapS", [3, 1, 2]], ["cba", [2, 1]]] \
+        and sm["concat"] == [["12", [1, 2, 1, 2], None], [[1, 2, 3], None]] \
+        and [[round(v, 12) for v in r] for r in sm["moments"]] == [[0.707106781187, -1.5], [-1.5, 0.707106781187]] and sm["moments"][0][1] == -1.5 \
+        and sm["product"] == [[28.0], [80.0]] and sm["conv"] == [["15", "FFFFFFFFFFFFFFFF"], ["255", "-16"]] \
+        and sm["grouping_id"][:4] == [[None, None, 3, 8], [None, "a", 2, 4], [None, "c", 2, 4], ["a", None, 1, 4]] \
+        and sm["grouping_id"][7:] == [["a", 0, 0], ["a", 1, 1], [None, 2, 0], [None, 3, 1]] \
+        and sm["names"] == ["skewness(c)", "kurtosis(c)", "c2", "c3", "grouping_id()", "grouping_id()"] \
+        and sm["decode"] == [["abcd", "SparkSQL", "x"], ["é", "two", "nul", "other", None]] and "UTF-8" in sm["bad bytes"] \
+        and sm["Pondra's SQL"] == [{"c": "a", "r": [2, 1]}]
+    # (Spark's xpath functions: an XPath 1.0 path on XML text, F's and spark.sql's one each, the node's spark_xpath…)
+    xs = spark.createDataFrame([("<a><b>b1</b><b>b2</b><b>b3</b><c x='9'>c1</c></a>",), ("<a><b>1</b><b>2</b></a>",), ("",), (None,)], ["x"])
+    got["xpath"] = tried(lambda: {
+        "rows": [list(r) for r in xs.select(F.xpath(xs.x, F.lit("a/b/text()")), F.xpath(xs.x, F.lit("a/*")), F.xpath_string(xs.x, F.lit("a/c")),
+                                            F.xpath_boolean(xs.x, F.lit("a/c/@x = 9")), F.xpath_double("x", F.lit("count(a/b) div 2")),
+                                            F.xpath_int(xs.x, F.lit("count(//b)"))).collect()],
+        "names": xs.select(F.xpath(xs.x, F.lit("a/b/text()")), F.xpath_number("x", F.lit("sum(a/b)"))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT xpath('<a><b>1</b><b>2</b></a>', 'a/b/text()') AS a, xpath_long('<a><b>1</b><b>2</b></a>', 'sum(a/b)') AS b, "
+                                                 "xpath_short('<a>70000</a>', 'a') AS c, xpath_float('<a/>', '1 div 4') AS d, xpath_string('<a>x</a>', 'name(*)') AS e").collect()],
+        "not XML": _raises_text(lambda: spark.sql("SELECT xpath_string('<a>', 'a') AS a").collect()),
+        "Pondra's SQL": q("SELECT spark_xpath_int('<a><b>4</b></a>', 'a/b * 2') AS i"),
+    })
+    xp = got["xpath"]
+    checks["Spark's xpath, xpath_string, xpath_boolean, xpath_double, xpath_number, xpath_int, xpath_long, xpath_short and xpath_float evaluate an XPath 1.0 path on XML text (an element's value is NULL, an empty text NULL, text that isn't XML an error, a short Java's cast): F's and spark.sql's are Spark's; Pondra's SQL has spark_xpath…"] = \
+        isinstance(xp, dict) and xp["rows"] == [[["b1", "b2", "b3"], [None, None, None, None], "c1", True, 1.5, 3], [["1", "2"], [None, None], "", False, 1.0, 2],
+                                                [None] * 6, [None] * 6] \
+        and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
+        and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
@@ -26758,6 +27066,38 @@ def sparksql():
     checks["selectExpr, expr and filter read Spark SQL (id / 2 is 0.5, \"ann\" a string, substring from the end), and a column's / is Spark's (11-30 audit H2)"] = \
         got["selectExpr"] == [{"id": 1, "h": 0.5, "is_ann": True}, {"id": 2, "h": 1.0, "is_ann": False}] \
         and got["expr"] == [{"id": 1, "h": 0.5, "tail": "nn"}, {"id": 2, "h": 1.0, "tail": "ob"}] and got["column /"] == [{"h": 0.5}]
+    # (the session's time zone, as Spark's: text and parts read in it, an instant's fields, format, date and row in it, its
+    # epoch counts its own; in the spring gap a time moves past it and in the autumn overlap it is the earlier, as Java's)
+    def zoned():
+        was, SparkSession._active = SparkSession._active, spark  # (F's functions read the active session's zone, as PySpark's)
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        try:
+            texts = spark.createDataFrame([("2015-07-22 10:00:00",), ("2021-03-14 02:30:00",), ("2021-11-07 01:30:00",)], ["s"])
+            ts = texts.select(F.to_timestamp("s").alias("ts"))
+            parts = spark.createDataFrame([(2014, 12, 28, 6, 30, 45.887, "CET")], ["y", "mo", "d", "h", "mi", "s", "tz"])
+            return {
+                "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
+                "rows": [str(r[0]) for r in ts.collect()],
+                "fields": [[r[0], r[1], r[2], str(r[3])] for r in ts.select(F.hour("ts"), F.dayofmonth("ts"), F.date_format("ts", "yyyy-MM-dd HH:mm"), F.to_date("ts")).collect()],
+                "date_trunc": [str(r[0]) for r in ts.select(F.date_trunc("day", "ts")).collect()],
+                "from_unixtime": [r[0] for r in spark.createDataFrame([(1428476400,)], ["u"]).select(F.from_unixtime("u")).collect()],
+                "unix_timestamp": [r[0] for r in spark.createDataFrame([("2015-04-08",)], ["d"]).select(F.unix_timestamp("d", "yyyy-MM-dd")).collect()],
+                "make_timestamp": [str(v) for v in parts.select(F.make_timestamp("y", "mo", "d", "h", "mi", "s", "tz"), F.make_timestamp("y", "mo", "d", "h", "mi", "s")).collect()[0]],
+                "a date cast": [str(r[0]) for r in ts.select(F.col("ts").cast("date")).collect()],
+            }
+        finally:
+            spark.conf.unset("spark.sql.session.timeZone")
+            SparkSession._active = was
+    got["session zone"] = tried(zoned)
+    sz = got["session zone"]
+    checks["in the session's time zone (America/Los_Angeles) to_timestamp reads text, make_timestamp its parts and unix_timestamp a pattern there, an instant's hour, day, format, date, date_trunc and row are its wall-clock time there, and its epoch seconds its own; 02:30 in the spring gap is 03:30, 01:30 in the autumn overlap the earlier, as Spark's"] = \
+        isinstance(sz, dict) and sz["epoch"] == [1437584400, 1615717800, 1636273800] \
+        and sz["rows"] == ["2015-07-22 10:00:00", "2021-03-14 03:30:00", "2021-11-07 01:30:00"] \
+        and sz["fields"] == [[10, 22, "2015-07-22 10:00", "2015-07-22"], [3, 14, "2021-03-14 03:30", "2021-03-14"], [1, 7, "2021-11-07 01:30", "2021-11-07"]] \
+        and sz["date_trunc"] == ["2015-07-22 00:00:00", "2021-03-14 00:00:00", "2021-11-07 00:00:00"] \
+        and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
+        and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
+        and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))

@@ -14,7 +14,7 @@
 //   for await (const row of db.watch("events")) { … }   // new rows as they commit
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
-import { Frame, literal, quote, scan } from "./frame.js";
+import { Frame, cellCondition, literal, quote, scan } from "./frame.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
@@ -317,6 +317,19 @@ export class Pondra {
     if (order !== undefined) args.push(`order => ${names(order)}`);
     if (limit !== undefined) args.push(`limit => ${Math.trunc(Number(limit))}`);
     return this.sql(`SELECT * FROM pondra.measures(${args.join(", ")})`);
+  }
+
+  /** The rows one number of a measure is made of, each with its table, _row_id and _version, as Python's
+   * `db.rows_behind` gives them: `await db.rowsBehind("sales.revenue", { region: "north" })`. The cell's columns
+   * are the WHERE (null is IS NULL); `where` adds a condition and `limit` the rows, as SQL's
+   * `pondra.rows_behind(sales.revenue) WHERE … LIMIT …` does. `measure` is "view.measure" (the measure last, after the view's name as FROM writes it), or "view.*" for every measure. */
+  async rowsBehind(measure, cell = {}, { where, limit } = {}) {
+    const conditions = Object.entries(cell ?? {}).map(([k, v]) => cellCondition(k, v));
+    if (where !== undefined) conditions.push(`(${where})`);
+    let sql = `SELECT * FROM pondra.rows_behind(${literal(String(measure))})`;
+    if (conditions.length) sql += ` WHERE ${conditions.join(" AND ")}`;
+    if (limit !== undefined) sql += ` LIMIT ${Math.trunc(Number(limit))}`;
+    return this.sql(sql);
   }
 
   /** A stored procedure (`CREATE PROCEDURE`), called, as Python's `con.call`: `await db.call("load_day", "2026-09-27")`. */
