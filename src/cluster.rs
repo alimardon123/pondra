@@ -347,7 +347,7 @@ impl Cluster {
                     Err(_) if self.may_lead && if self.heard.load(std::sync::atomic::Ordering::Relaxed) { !self.leader_ok() } else { !alive(&store, &self.leader, Some(self.node.at(&lake))).await || deaf(&store, &self.leader, Some(self.node.at(&lake))).await } => match latest(&store).await {
                         Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]), // follow it
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
-                        Ok(_) if slow && self.still_there(&store, ear.as_ref(), &mut there_since).await => {} // a leader there, slow to reach
+                        Ok(_) if slow && still_there(&store, &self.leader, &mut ear, &mut there_since).await => {} // a leader there, slow to reach
                         Ok(_) => {
                             claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.ok(); // we win the term, or someone else does
                             self.node.life.restart("the leader stopped answering (and no peer hears it): the next term was claimed", &[]);
@@ -395,32 +395,6 @@ impl Cluster {
 
     /// Does the leader of our term answer? (A read-only node follows its commit stream only then.)
     pub async fn leader_alive(&self) -> bool { answers(&self.leader, &self.node).await }
-
-    /// A leader no follower hears, past its lease, whose beats weren't refused (`slow`): is it still there? Its bell was rung
-    /// at the first slow beat (`terms::Ear::ring_slow`): a leader that marked itself since is there, busy, and this
-    /// follower doesn't take its term, for up to `THERE` past the lease (`since`); one silent for `HEARD` is frozen or gone,
-    /// and passed. (A leader busy with a big fill on small machines, its link full of the fill's reads, kept missing beats
-    /// while it worked, and a follower took its term and ended the fill: 12-01 on Google Cloud, 2 vCPUs a node.) Its lock
-    /// file can't tell: a frozen process holds it as a busy one does. One no follower reaches for longer than `THERE` is
-    /// passed all the same, so writes through them don't stall for good; one that doesn't answer its bell (an older
-    /// release's, a replicating one's: no `ear`) is passed at its lease, as before.
-    async fn still_there(&self, store: &Store, ear: Option<&Ear>, since: &mut Option<Instant>) -> bool {
-        let Some(ear) = ear else { return false };
-        let first = since.is_none();
-        if since.get_or_insert_with(Instant::now).elapsed() >= THERE {
-            return false;
-        }
-        match ear.gone(store).await {
-            Some(true) => false, // (rung, and silent for `HEARD`)
-            None => true,        // (rung, its answer not in yet: looked at again next beat)
-            Some(false) => {
-                if first {
-                    eprintln!("the leader at {} answered none of this node's beats for the lease, but it answered its bell: its term is kept up to {} s more", self.leader.addr, THERE.as_secs());
-                }
-                true
-            }
-        }
-    }
 
     /// Does another member still hear our leader (same term)?
     async fn peer_sees_leader(&self) -> bool {
@@ -535,10 +509,10 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         let (since, mut said) = (tokio::time::Instant::now(), 0);
         // (its last commit; a leader older than this one tells only its log's end, which a table's commit doesn't move)
-        let ask = |path: &'static str| {
+        let ask = |path: String| {
             let (node, leader, lake) = (lake.node.clone(), leader.addr.clone(), lake.clone());
             async move {
-                let r = crate::dial::call(&node, &leader, Call::get(path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
+                let r = crate::dial::call(&node, &leader, Call::get(&path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
                 if let status @ (401 | 403) = r.status {
                     refused(&lake, &leader, status, r.text().await.unwrap_or_default());
                     return Err(Some(status));
@@ -554,10 +528,11 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
             // (only a leader that has no such route is asked for its log's end: one that refused this node, before it had
             // the nodes' key, would have passed it at once with a catalog that lacked the leader's users, and the node
             // was open to anyone. CI's run 41359432087, attempt 2)
-            match ask("/cluster/committed").await {
+            // (its term's: the node that claimed it answers only once it leads, with what its followers held too)
+            match ask(format!("/cluster/committed?term={}", leader.n)).await {
                 Ok(c) => break Some((true, c)),
                 Err(Some(404)) => {
-                    if let Ok(upto) = ask("/cluster/visible").await {
+                    if let Ok(upto) = ask("/cluster/visible".into()).await {
                         break Some((false, upto));
                     }
                 }
@@ -799,9 +774,81 @@ fn relock(t: &Term, node: &Arc<crate::node_state::NodeState>) {
     }
 }
 
+/// A leader (`Cluster::leader`) no follower hears, past its lease, whose beats weren't refused (`slow`): is it still there? Its bell was rung
+/// at the first slow beat (`terms::Ear::ring_slow`): a leader that marked itself since is there, busy, and this
+/// follower doesn't take its term, for up to `THERE` past the lease (`since`); one silent for `HEARD` is frozen or gone,
+/// and passed. (A leader busy with a big fill on small machines, its link full of the fill's reads, kept missing beats
+/// while it worked, and a follower took its term and ended the fill: 12-01 on Google Cloud, 2 vCPUs a node.) Its lock
+/// file can't tell: a frozen process holds it as a busy one does. One no follower reaches for longer than `THERE` is
+/// passed all the same, so writes through them don't stall for good; one that doesn't answer its bell (an older
+/// release's, a replicating one's: no `ear`) is passed at its lease, as before.
+/// Its bell is rung again each `HEARD` while it answers (`Ear::old`): a leader that marked itself once, then hung, is
+/// passed about `HEARD` later, not at `THERE` (12-02 audit L2).
+async fn still_there(store: &Store, leader: &Term, ear: &mut Option<Ear>, since: &mut Option<Instant>) -> bool {
+    let Some(rung) = ear.as_ref() else { return false };
+    let first = since.is_none();
+    if since.get_or_insert_with(Instant::now).elapsed() >= THERE {
+        return false;
+    }
+    match rung.gone(store).await {
+        Some(true) => false, // (rung, and silent for `HEARD`)
+        None => true,        // (rung, its answer not in yet: looked at again next beat)
+        Some(false) => {
+            if first {
+                eprintln!("the leader at {} answered none of this node's beats for the lease, but it answered its bell: its term is kept up to {} s more", leader.addr, THERE.as_secs());
+            }
+            if rung.old() {
+                // (rung again, it must mark itself again; a ring the bucket refused keeps the last answer)
+                if let Some(again) = Ear::ring_slow(store, leader).await {
+                    *ear = Some(again);
+                }
+            }
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+
+    /// A leader followers can't reach but that answers its bell keeps its term; one that answered once and then hung is
+    /// passed about `HEARD` after its last answer, not at `THERE` (12-02 audit L2: one mark after the first ring kept it
+    /// for 60 s).
+    #[tokio::test(start_paused = true)] // (on paused time: its waits pass at once, on the clock the ear reads)
+    async fn a_slow_leader_that_hangs_after_answering_its_bell_is_passed_in_seconds() {
+        use super::{listen, mark_alive, Ear, Store, Term};
+        use std::time::Duration;
+        let store: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let leader = Term { n: 9_101, addr: "10.0.0.1:8080".into(), lock: String::new(), bell: true };
+        mark_alive(&store, leader.n).await.unwrap();
+        // (the leader: it marks itself when rung, as `terms::mark_every` does each second)
+        let marks = tokio::spawn({
+            let (store, n) = (store.clone(), leader.n);
+            async move {
+                let mut bell = None;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if listen(&store, &mut bell).await {
+                        mark_alive(&store, n).await.unwrap();
+                    }
+                }
+            }
+        });
+        let (mut ear, mut since) = (Ear::ring_slow(&store, &leader).await, None);
+        assert!(ear.is_some(), "rung");
+        let t0 = tokio::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(20) {
+            assert!(super::still_there(&store, &leader, &mut ear, &mut since).await, "it answers its bell: kept, {:?} in", t0.elapsed());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        marks.abort(); // (it hangs: no mark from now on)
+        let hung = tokio::time::Instant::now();
+        while super::still_there(&store, &leader, &mut ear, &mut since).await {
+            assert!(hung.elapsed() < Duration::from_secs(15), "a hung leader is passed in about HEARD, not THERE");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 
     /// A member whose host doesn't answer a connect (blackholed: here a listener whose queue is full, so the system drops
     /// the next connect's SYN) is passed in seconds, as not reached, not after the system's ~2 min of SYN retries.

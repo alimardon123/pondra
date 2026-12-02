@@ -34,7 +34,7 @@ spark4)  # Spark's driver on this client VM (a 4th machine), workers on the 3 no
 ch) bash tools/cloud/clickhouse_cluster.sh up $H 10 && bash tools/cloud/clickhouse_cluster.sh load $H 10 && bash tools/cloud/clickhouse_cluster.sh run $H 10 --runs 3 --out ch_cluster.json
     bash tools/cloud/clickhouse_cluster.sh down $H ;;
 flink) bash tools/cloud/flink.sh install $H && bash tools/cloud/flink.sh up $H &&
-       FLINK_PYTHON=~/venv-flink/bin/python ~/nx-venv/bin/python tools/bench/nexmark.py --engines flink --flink-remote $n1:7121 --flink-parallelism 6 > nx_flink3.json
+       FLINK_PYTHON=~/venv-flink/bin/python ~/nx-venv/bin/python tools/bench/nexmark.py --engines flink --alone --flink-remote $n1:7121 --flink-parallelism 6 > nx_flink3.json
        bash tools/cloud/flink.sh down $H ;;
 pondra-nx) pondra_up && ~/nx-venv/bin/python tools/bench/nexmark.py --engines pondra --pondra-nodes $nodes > nx_pondra3.json
        bash tools/cloud/cluster.sh stop $H ;;

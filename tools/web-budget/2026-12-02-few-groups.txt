@@ -1,0 +1,7 @@
++74_800
+
+A partial aggregate's few groups found with a table of its own (#1124, few_groups.rs: TPC-H q1 0.89-0.92x at SF10).
+Measured on CI's modules at brotli 11 as web_check.mjs runs it: this PR's module (run 46818642851) is wasm 61,628,243 B,
+45,564 B over main e0fe5356's 61,582,679 (the train's run 46816954306); brotli 9,891,706 against 9,814,992, 76.7 KB
+over. Brotli moved by more than the bytes the module added, so most of it is where the code landed, as on 11-09 (62 KB),
+not the module's own size. The budget was 9,820,000: this is the 71.7 KB over it plus 3 KB of room.

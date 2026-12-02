@@ -105,7 +105,8 @@ the row, as a load does, and `MERGE` does the same jobs and more. Two rows of on
 ## Empty a table
 
 `TRUNCATE t` deletes every row and keeps the table, its columns and its options. To remove the table
-too, use `DROP TABLE`.
+too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables in one commit: all of them or none, as in
+Postgres.
 
 ```sql
 CREATE TABLE scratch (a BIGINT);
@@ -339,6 +340,31 @@ delete 1 1
 How far back `after` reaches is set by `pondra serve --changelog-secs`, which keeps the log that many
 seconds as a replayable feed. Without it, the log is kept for `--retain-secs` (60 seconds).
 
+### The changes in SQL
+
+`changes(t)` reads the same changes in a `FROM`, so a query can filter, join and count them:
+
+```sql
+CREATE TABLE shelf (sku VARCHAR, qty INT);
+INSERT INTO shelf VALUES ('tea', 1), ('jam', 2);
+UPDATE shelf SET qty = 20 WHERE sku = 'jam';
+DELETE FROM shelf WHERE sku = 'tea';
+SELECT _change_type, sku, qty FROM changes(shelf) ORDER BY _version, _change_type DESC, sku;
+```
+
+```text
+_change_type      sku  qty
+insert            tea  1
+insert            jam  2
+update_preimage   jam  2
+update_postimage  jam  20
+delete            tea  1
+```
+
+`WHERE _version > 41` reads only the commits after 41, so a job that keeps the last `_version` it
+saw carries on from there. It needs `SELECT` on every column of the table, and a view keeps no
+changes of its own: read its tables' instead.
+
 ## Views follow
 
 A materialized view that only filters or projects a table follows `UPDATE` and `DELETE` of it: a row
@@ -480,6 +506,11 @@ A transaction runs as `READ COMMITTED` unless it asks for another level, as in P
 | `REPEATABLE READ` | the newest commit when the transaction's first statement starts | nothing waits. If another commit changed a row after that snapshot, the `COMMIT` is refused with `40001` |
 | `SERIALIZABLE` | refused (`0A000`): `REPEATABLE READ` is snapshot isolation, which allows write skew | |
 
+Under `REPEATABLE READ` every read stays at the snapshot, also after the table's newer rows have moved
+into its files. A keyed table that keeps no past (one with a TTL, a merge table, or one published as
+Delta or Iceberg) can't be read as it was then once that happens, so the statement is refused with
+`40001`.
+
 Ask for a level with `BEGIN ISOLATION LEVEL REPEATABLE READ`, with `SET TRANSACTION ISOLATION LEVEL`
 before the transaction's first statement, or for a whole session with
 `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL`. `READ UNCOMMITTED` runs as `READ COMMITTED`,
@@ -567,10 +598,12 @@ A savepoint outside a transaction is refused (`25P01`), and an unknown name is `
 
 ### Tables in a transaction
 
-`CREATE`, `ALTER` and `DROP` aren't part of a transaction here. Each runs at once as its own commit, and
-`ROLLBACK` doesn't undo it. The client gets a notice that says so. This lets a tool that wraps a
-`CREATE TABLE` and the `INSERT`s after it in one transaction, such as dbt, pandas' `to_sql` or SQLAlchemy,
-work as it does with Postgres:
+A plain `CREATE TABLE` in a transaction belongs to the transaction, as in Postgres. The transaction's own
+statements read and write the new table at once. Other sessions see neither the table nor its rows until
+`COMMIT`, which writes both in one commit. `ROLLBACK`, or a `ROLLBACK TO` a savepoint taken before the
+`CREATE`, leaves no table. A `DROP TABLE` of it in the same transaction forgets it and its rows. This is
+what dbt's seeds, pandas' `to_sql` and other tools that wrap a `CREATE TABLE` and its `INSERT`s in one
+transaction expect:
 
 ```python
 with db.transaction():
@@ -580,9 +613,52 @@ print(db.sql("SELECT count(*) AS n FROM fees").rows())
 ```
 
 ```text
-CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
 [{'n': 1}]
 ```
+
+If another session made a table of the same name and committed first, the `COMMIT` is refused with
+`42P07` and nothing of the transaction is written.
+
+A `DROP TABLE` in a transaction belongs to it too. From then on the transaction's statements see no such
+table, while other sessions read it as it was until `COMMIT`, which drops it in the same commit as the
+rest of the transaction. `ROLLBACK` keeps the table. So a migration that replaces a table works as on
+Postgres, and other sessions see the old table or the new one, never neither:
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS prices;
+CREATE TABLE prices (sku VARCHAR, price BIGINT);
+INSERT INTO prices VALUES ('tea', 3);
+COMMIT;
+```
+
+The drop takes no lock, so other sessions keep writing to the table until `COMMIT`. Rows they add meanwhile go
+with it, and `UNDROP TABLE` brings it back whole. If another session drops the table, renames it or makes a
+new one under its name first, the `COMMIT` is refused with `40001` and nothing of the transaction is written:
+run it again.
+
+A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
+other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
+transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `ALTER`, views and the rest each run
+at once as a commit of their own, and `ROLLBACK` doesn't undo them.
+The client gets a notice that says so:
+
+```text
+CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
+```
+
+DDL that runs at once first runs the transaction's drops and makes its tables at once too, as before: the
+notice names them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
+
+A `COPY … FROM STDIN` in a transaction keeps its rows until `COMMIT`, as an `INSERT` does. So pgbench's load
+(`pgbench -i -I dtgp`) and a client's `BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions
+see the table as it was until `COMMIT`, and a `COPY` that fails fails the transaction. Into a keyed table it
+is kept as an upsert of its rows, as it writes them outside a transaction: a key's row is written whole (a
+column the `COPY` doesn't give takes its default), and a key it gives twice keeps its last row. Nothing is
+read or locked for it until `COMMIT`, so it takes about as long as outside a transaction. Its rows wait
+in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bigger load is refused
+(`53200`), and runs outside a transaction, where its rows stream. A `COPY` into a merge table or one with an
+enforced `UNIQUE` runs at once, with a notice that says so.
 
 Two kinds of DDL are refused (`0A000`): DDL on a table the transaction has already written to, and any
 DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.

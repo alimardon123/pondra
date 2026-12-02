@@ -584,6 +584,11 @@ pub mod task {
         pub fn is_panic(&self) -> bool {
             false
         }
+
+        /// Tokio's panic's payload; here there is none (`is_panic`), so only its message.
+        pub fn into_panic(self) -> Box<dyn std::any::Any + Send + 'static> {
+            Box::new(self.to_string())
+        }
     }
 
     impl fmt::Display for JoinError {
