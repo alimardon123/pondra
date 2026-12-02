@@ -143,9 +143,9 @@ What Pondra refuses:
 
 `CREATE MATERIALIZED VIEW v [WITH (…)] AS SELECT … [EMIT FINAL]`. Most views need no option: the
 view is kept current with every row its table takes in. `EMIT FINAL` keeps each window or session
-once, when it is over ([windows](#windows-emit-final)). Expectations go before `AS`:
-`CREATE MATERIALIZED VIEW v (CONSTRAINT c EXPECT (amount > 0) ON VIOLATION DROP ROW) AS …`
-([expectations](/pondra/guides/flows/#expectations)). An option the view doesn't know is an error that
+once, when it is over ([windows](#windows-emit-final)). Checks go before `AS`:
+`CREATE MATERIALIZED VIEW v (CHECK (amount > 0) ON VIOLATION DROP ROW) AS …`
+([checks](/pondra/guides/flows/#checks)). An option the view doesn't know is an error that
 lists the ones it does.
 
 | Group | Option | Value | Default | Meaning |
@@ -171,8 +171,9 @@ with `EMIT FINAL`. The view keeps each group once, when the **watermark** (the n
 the source, less `lateness`) has passed it. A bucket that comes back round (`hour(ts)`) is refused.
 A row for a group already kept is late: the view keeps what it had, and `pondra.flows` counts it
 (`late_rows`). `GROUP BY key, SESSION(ts, INTERVAL '30 minutes')` keeps sessions instead
-([sessions](/pondra/guides/windows/#session-windows)), and a sliding window is a window frame over the
-groups kept ([sliding windows](/pondra/guides/windows/#sliding-windows)).
+([sessions](/pondra/guides/windows/#session-windows)), and `GROUP BY key, HOP(ts, INTERVAL '1 minute',
+INTERVAL '5 minutes')` keeps a window five minutes long every minute, with `window_start` and `window_end`
+([sliding windows](/pondra/guides/windows/#sliding-windows)).
 
 ```sql
 CREATE TABLE readings (ts TIMESTAMP, sensor VARCHAR, temp DOUBLE);

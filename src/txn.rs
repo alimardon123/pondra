@@ -331,6 +331,10 @@ fn ended(s: &str) -> bool { crate::temp::here().is_some_and(|n| n.at.book.lock()
 /// The session's open transaction's snapshot, if it has one: every read in it is as of then.
 pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
 
+/// The snapshot of this session's REPEATABLE READ transaction, if one is open: each of its statements reads every table as
+/// it was then, whatever was tiered since (`query::table_read`).
+pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable).then_some(t.snapshot)).flatten() }
+
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::here().is_some_and(|n| held(&n.at, &n.name)) }
 
@@ -872,7 +876,7 @@ fn word_of(stmt: &Stmt) -> &'static str {
         Stmt::Delete(..) => "DELETE",
         Stmt::Truncate(_) => "TRUNCATE TABLE",
         Stmt::Merge(_) => "MERGE",
-        Stmt::AddColumn(..) | Stmt::SetOptions(..) => "ALTER TABLE",
+        Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => "ALTER TABLE",
         Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::Theirs => "COPY",
         Stmt::UndropFile(_) => "UNDROP FILE",
         Stmt::Ddl(ds) => match ds.first() {
@@ -967,7 +971,7 @@ fn once() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
 fn is_ddl(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Create(c) => !c.temporary,
-        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) => true,
+        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => true,
         _ => false,
     }
 }
@@ -1040,7 +1044,7 @@ fn pending(c: &Changes) -> bool { !c.new.is_empty() || !c.old.is_empty() }
 fn ddl_tables(stmt: &Stmt) -> Vec<String> {
     match stmt {
         Stmt::Create(c) => vec![crate::text::object(&c.name)],
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) => vec![t.clone()],
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) => vec![t.clone()],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_names).collect(),
         _ => vec![],
     }
@@ -1246,9 +1250,8 @@ async fn stored_table(lake: &Lake, name: &str) -> Result<Arc<TableMeta>> {
 
 /// What a change of `name` may not do, refused by name before anything is worked out (ADR-067 §3): a view's table is changed
 /// through the table it follows; a merge table's rows add up as they're read, so UPDATE, DELETE and MERGE aren't taken (an
-/// INSERT adds rows, which it takes as they are); an UPDATE doesn't set a key column (the row would move to another key:
-/// delete it and insert it with its new key). Called by a transaction's statements, by autocommit and by the leader's
-/// changes (`change::rows_of`).
+/// INSERT adds rows, which it takes as they are). (An UPDATE that sets a key column moves its rows to other keys: `moved_keys`.)
+/// Called by a transaction's statements, by autocommit and by the leader's changes (`change::rows_of`).
 pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stmt) -> Result<()> {
     if lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.is_some() {
         return Err(crate::codes::coded("0A000", format!("{name} is a view's: change the table it follows")));
@@ -1257,12 +1260,43 @@ pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stm
     if !meta.merge.is_empty() && !adds {
         return Err(crate::codes::coded("0A000", format!("{name} {MERGE_TABLE}")));
     }
-    if let Stmt::Update(_, set, _) = stmt {
-        if let Some((column, _)) = set.iter().find(|(c, _)| meta.key.contains(c)) {
-            return Err(crate::codes::coded("0A000", format!("UPDATE of {name}'s key column {column} isn't taken here: delete the row, then insert it with its new key")));
-        }
-    }
     Ok(())
+}
+
+/// Does the statement set a column of the table's key (`meta`, as SQL names it): an UPDATE's SET, a MERGE's WHEN MATCHED …
+/// UPDATE or an upsert's DO UPDATE? Then it moves rows to other keys (`moved_keys`).
+pub fn sets_key(meta: &TableMeta, stmt: &Stmt) -> bool {
+    match stmt {
+        _ if meta.key.is_empty() => false,
+        Stmt::Update(_, set, _) => set.iter().any(|(c, _)| meta.key.contains(c)),
+        Stmt::Merge(m) => m.sets(&meta.key),
+        _ => false,
+    }
+}
+
+/// A change that sets a key column moves its rows to other keys: in one commit the old key's row is deleted and the new key's
+/// written (`change::upserts`), the row keeping its id. A new key must be one no other row holds, and no two new rows may give
+/// one key (23505, Postgres's words), checked as the SQL standard checks a key, once the statement is done: a key one of its
+/// own old rows had is free (a swap, `SET id = id + 1`, a key it leaves as it was). `stored` is the table as it is stored;
+/// `old` and `new` are the change's rows, under SQL's names. In a transaction, a key its own kept rows hold is held and one it
+/// took away is free (`ByKey::kept`), as a plain INSERT's statement asks, and COMMIT checks them again (`write_changes`). Its
+/// new keys are its locks by now (`write_keys`), so a key another writer committed while it waited is held.
+async fn moved_keys(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], in_txn: bool) -> Result<()> {
+    let key: Vec<String> = stored.key.iter().map(|c| stored.name_of(c).to_string()).collect(); // (SQL's names)
+    let parts = new.iter().filter(|b| b.num_rows() > 0).map(|b| Ok(b.project(&key.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<RecordBatch>>>()?;
+    let Some(schema) = parts.first().map(|b| b.schema()) else { return Ok(()) };
+    let all = datafusion::arrow::compute::concat_batches(&schema, &parts.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?)?;
+    let mut freed = HashSet::new();
+    for b in old.iter().filter(|b| b.num_rows() > 0) {
+        freed.extend(key_texts(b, &key)?);
+    }
+    let texts = key_texts(&all, &key)?;
+    let theirs = match in_txn {
+        true => with_txn(|t| t.by_key.get(name).map(|by| by.kept(&texts))).flatten(),
+        false => None,
+    };
+    let kept: Vec<Option<bool>> = texts.iter().enumerate().map(|(i, k)| if freed.contains(k) { Some(false) } else { theirs.as_ref().and_then(|t| t[i]) }).collect();
+    crate::constraints::key_check_over(lake, name, stored, &all, &kept, false).await
 }
 
 /// A merge table adds an inserted row to its key's rows as they are read (`TableMeta::merge`): a writer a filter on the
@@ -1330,7 +1364,13 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
             }
             (vec![], vec![rows.into_rows()], at, keys)
         }
-        None => change(&l, &writer, &stored, stmt, snapshot, scope).await?,
+        None => {
+            let changed = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
+            if stored.key_checked() && sets_key(&meta, stmt) {
+                moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?; // (at its statement, as Postgres checks it: a SAVEPOINT can roll it back)
+            }
+            changed
+        }
     };
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
@@ -1383,6 +1423,9 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
     let (old, new, _, _) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
+    if stored.key_checked() && sets_key(&meta, stmt) {
+        moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
+    }
     if upsert {
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, &name, false).await?;
