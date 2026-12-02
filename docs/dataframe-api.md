@@ -182,8 +182,8 @@ con.table("users").delete(where=col("active").not_())                           
 per_minute = (con.table("clicks")
               .group_by(col("ts").dt.truncate("1m").alias("w"), "user")
               .agg(pondra.len().alias("n")))
-per_minute.to_view("clicks_per_minute", materialized=True, window="w", size_secs=60)    # CREATE MATERIALIZED VIEW … WITH (…)
-for rows in con.table("clicks_per_minute_final").watch():                              # the view's rows as they come
+per_minute.to_view("clicks_per_minute", materialized=True, lateness="10 seconds", emit="final")  # CREATE MATERIALIZED VIEW … WITH (…) AS … EMIT FINAL
+for rows in con.table("clicks_per_minute").watch():                                              # each minute once, as it is over
     ...
 ```
 

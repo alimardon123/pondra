@@ -11,7 +11,7 @@
 //! Pondra's SQL too.
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, DataType, Expr, FunctionArguments, SelectItem, SetExpr, TableFactor, UnaryOperator, VisitorMut};
-use datafusion::sql::sqlparser::dialect::{GenericDialect, SparkSqlDialect};
+use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, SparkSqlDialect};
 use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -26,8 +26,10 @@ mod raise;
 mod sentences;
 mod moments;
 mod round;
+mod rules;
 mod text;
 mod xpath;
+mod xml;
 mod zones;
 pub use functions::{spark_functions, SPARK};
 
@@ -48,6 +50,19 @@ pub(crate) fn pass() -> crate::passes::Pass {
 /// statement; on the tree, nothing before the front's own print rewrites the text (step 8).
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.inline", order: 5, looks: &["sparksql.calls"], run: tree } }
 
+/// The look for `spark_schema_of_xml(…)` in a text, which `schemas_tree_pass` writes as its schema.
+pub(crate) fn schemas_pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_xml")) }
+}
+
+/// The front's tree pass that writes `spark_schema_of_xml` of a literal as its answer (`xml::fold`), after Spark SQL is
+/// inlined (whose `schema_of_xml` is it) and before the query is planned: `from_xml`'s schema is then a literal, as Spark's.
+pub(crate) fn schemas_tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.schemas", order: 6, looks: &["sparksql.schemas"], run: schemas_tree } }
+
+fn schemas_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    Box::pin(async move { xml::fold(stmts) })
+}
+
 fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
         let done = crate::languages::inline_tree(stmts)?;
@@ -60,12 +75,56 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Sta
 
 /// Spark SQL's statements as Pondra's: each read with Spark's grammar, and what Spark means by it turned into Pondra's SQL.
 pub fn statements(text: &str) -> Result<Vec<ast::Statement>> {
-    let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&SparkSqlDialect {}, text).context("Spark SQL")?);
+    let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, text).context("Spark SQL")?);
     let mut t = Turn { names: &spark_functions().names };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
     }
     Ok(stmts)
+}
+
+/// Spark's grammar, as sqlparser's `SparkSqlDialect` reads it, with its strings as Spark reads them (its
+/// `unescapeSQLString`): a backslash takes the character after it (`'\\d'` is `\d`, `'it\'s'`, `'\n'` a new line), but
+/// `\%` and `\_` keep theirs, for LIKE. Printed as Pondra's SQL, whose strings take a backslash as it is, the text holds.
+#[derive(Debug)]
+struct Spark;
+
+impl Dialect for Spark {
+    fn dialect(&self) -> std::any::TypeId { SparkSqlDialect.dialect() } // (Spark's, wherever sqlparser asks which grammar)
+    fn supports_string_literal_backslash_escape(&self) -> bool { true }
+    fn ignores_wildcard_escapes(&self) -> bool { true }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool { SparkSqlDialect.is_delimited_identifier_start(ch) }
+    fn is_identifier_start(&self, ch: char) -> bool { SparkSqlDialect.is_identifier_start(ch) }
+    fn is_identifier_part(&self, ch: char) -> bool { SparkSqlDialect.is_identifier_part(ch) }
+    fn supports_filter_during_aggregation(&self) -> bool { SparkSqlDialect.supports_filter_during_aggregation() }
+    fn supports_group_by_expr(&self) -> bool { SparkSqlDialect.supports_group_by_expr() }
+    fn supports_group_by_with_modifier(&self) -> bool { SparkSqlDialect.supports_group_by_with_modifier() }
+    fn supports_lambda_functions(&self) -> bool { SparkSqlDialect.supports_lambda_functions() }
+    fn supports_select_wildcard_except(&self) -> bool { SparkSqlDialect.supports_select_wildcard_except() }
+    fn supports_struct_literal(&self) -> bool { SparkSqlDialect.supports_struct_literal() }
+    fn supports_nested_comments(&self) -> bool { SparkSqlDialect.supports_nested_comments() }
+    fn supports_create_table_using(&self) -> bool { SparkSqlDialect.supports_create_table_using() }
+    fn supports_long_type_as_bigint(&self) -> bool { SparkSqlDialect.supports_long_type_as_bigint() }
+    fn supports_values_as_table_factor(&self) -> bool { SparkSqlDialect.supports_values_as_table_factor() }
+    fn require_interval_qualifier(&self) -> bool { SparkSqlDialect.require_interval_qualifier() }
+    fn supports_bang_not_operator(&self) -> bool { SparkSqlDialect.supports_bang_not_operator() }
+    fn supports_select_item_multi_column_alias(&self) -> bool { SparkSqlDialect.supports_select_item_multi_column_alias() }
+    fn supports_cte_without_as(&self) -> bool { SparkSqlDialect.supports_cte_without_as() }
+    fn supports_map_literal_with_angle_brackets(&self) -> bool { SparkSqlDialect.supports_map_literal_with_angle_brackets() }
+    /// Spark's `exists(array, x -> …)`, a function where SQL's `EXISTS` takes a query (`exists` is `rules::HIGHER`'s).
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<std::result::Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
+        use datafusion::sql::sqlparser::{keywords::Keyword, tokenizer::Token};
+        let word = |n: usize, k: Keyword| matches!(&parser.peek_nth_token_ref(n).token, Token::Word(w) if w.keyword == k);
+        let query = [Keyword::SELECT, Keyword::WITH, Keyword::VALUES].into_iter().any(|k| word(2, k)) || parser.peek_nth_token_ref(2).token == Token::LParen;
+        if !word(0, Keyword::EXISTS) || parser.peek_nth_token_ref(1).token != Token::LParen || query {
+            return None;
+        }
+        parser.next_token();
+        Some(parser.parse_function(ast::ObjectName::from(vec![ast::Ident::new("exists")])))
+    }
+    fn parse_infix(&self, parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<std::result::Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
+        SparkSqlDialect.parse_infix(parser, expr, precedence)
+    }
 }
 
 struct Turn<'a> {
@@ -194,6 +253,12 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             }
             None => None,
         },
+        // (`struct(a, 1)`, which Spark's grammar reads as a struct literal: its fields named as Spark names them, `a` and `col2`)
+        Expr::Struct { values, fields } if fields.is_empty() && !values.is_empty() => Some(rules::struct_of(values)),
+        // (`overlay(x PLACING r FROM p [FOR n])`: Spark's, of text or bytes, `rules.rs`)
+        Expr::Overlay { expr: x, overlay_what, overlay_from, overlay_for } => {
+            Some(expr(&format!("spark_overlay({x}, {overlay_what}, {overlay_from}{})", overlay_for.as_ref().map_or(String::new(), |n| format!(", {n}"))))?)
+        }
         Expr::Extract { field, expr: x, .. } => spark("date_part").map(|f| expr(&format!("{f}('{field}', {x})"))).transpose()?,
         // (the parser reads `floor(x)` and `ceil(x)` as expressions of their own, not calls)
         Expr::Floor { expr: x, field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) } => spark("floor").map(|f| expr(&format!("{f}({x})"))).transpose()?,
@@ -432,7 +497,7 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             }
             _ => format!("{call} AS {}", v.lateral_col_alias[0]),
         };
-        let mut inner = *Parser::new(&SparkSqlDialect {}).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
+        let mut inner = *Parser::new(&Spark).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
         if let SetExpr::Select(sel) = inner.body.as_mut() {
             sel.from[0].relation = rel.clone();
         }
@@ -466,6 +531,11 @@ mod tests {
         assert_eq!(q("SELECT floor(d) AS f, CEIL(d) FROM t"), r#"SELECT spark_floor(d) AS f, spark_ceil(d) AS "CEIL(d)" FROM t"#);
         assert_eq!(q("SELECT year(d) AS y, dayofweek(d) AS w, DayName(d) AS n FROM t"), "SELECT spark_year(d) AS y, spark_dayofweek(d) AS w, spark_dayname(d) AS n FROM t"); // (Spark's date fields)
         assert_eq!(q("SELECT mask(a) AS m, try_element_at(a, 1) AS e FROM t"), "SELECT spark_mask(a) AS m, spark_try_element_at(a, 1) AS e FROM t"); // (Spark's functions of DataFusion-less names)
+        // (Spark's rules by its names, `rules.rs`; exists of an array is its function, of a query SQL's EXISTS; a struct's fields as Spark names them)
+        assert_eq!(q("SELECT count_if(a > 1) AS n, exists(b, x -> x > 1) AS e FROM t WHERE EXISTS (SELECT 1)"), "SELECT spark_count_if(a > 1) AS n, spark_exists(b, x -> x > 1) AS e FROM t WHERE EXISTS (SELECT 1)");
+        assert_eq!(q("SELECT struct(a, 1) AS s FROM t"), "SELECT named_struct('a', a, 'col2', 1) AS s FROM t");
+        assert_eq!(q("SELECT struct(1 AS x, t.b) AS s FROM t"), "SELECT named_struct('x', 1, 'b', t.b) AS s FROM t");
+        assert_eq!(super::statements(r"SELECT '\\d+' AS a, 'it\'s' AS b, 'a\_b' AS c").unwrap()[0].to_string(), r"SELECT '\d+' AS a, 'it''s' AS b, 'a\_b' AS c"); // (Spark's escapes read)
         assert_eq!(q("SELECT element_at(a, 1) AS e FROM t"), "SELECT spark_element_at(a, 1) AS e FROM t"); // (DataFusion's element_at is a map's only)
         assert_eq!(q("SELECT startswith(a, b) AS s, contains(a, b) AS c FROM t"), "SELECT spark_startswith(a, b) AS s, spark_contains(a, b) AS c FROM t"); // (and of bytes too)
         assert_eq!(q("SELECT try_add(a, b) AS s, try_divide(a, 0) AS d, try_avg(a) AS v FROM t"), "SELECT spark_try_add(a, b) AS s, spark_try_divide(a, 0) AS d, spark_try_avg(a) AS v FROM t"); // (and these: `TryArith`, `TryAvg`)

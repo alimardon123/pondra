@@ -849,9 +849,12 @@ CREATE MATERIALIZED VIEW per_minute WITH (lateness = '10 seconds') AS
 
 ### Sliding windows
 
-A window frame over the minutes a view keeps adds up the last five minutes at every minute, and each row is counted once, in its own minute. [Windows and sessions](/pondra/guides/windows/#sliding-windows)
+`GROUP BY … HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')` keeps a five-minute window every minute, and `EMIT FINAL` keeps each once it is over, with `window_start` and `window_end`; each row is added once, to its own minute. A window frame over the minutes a view keeps adds up the last five as you read them. [Windows and sessions](/pondra/guides/windows/#sliding-windows)
 
 ```sql
+CREATE MATERIALIZED VIEW last_five_minutes AS
+  SELECT user, count(*) AS n FROM clicks
+  GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL;
 CREATE MATERIALIZED VIEW minutes AS
   SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n FROM clicks
   GROUP BY 1, 2;
@@ -907,9 +910,9 @@ CREATE MATERIALIZED VIEW region_totals AS
   GROUP BY region;
 ```
 
-### Expectations
+### Checks
 
-`CHECK … ON VIOLATION DROP ROW` leaves out rows that break it, `EXPECT` keeps them and counts them, and a plain `CHECK` refuses the write that brings one. [Flows](/pondra/guides/flows/#expectations)
+`CHECK` must hold: a plain `CHECK` refuses the write that brings a row that breaks it, and `CHECK … ON VIOLATION DROP ROW` leaves the row out. `EXPECT` should hold: it keeps the row and counts it. [Flows](/pondra/guides/flows/#checks)
 
 ```sql
 CREATE MATERIALIZED VIEW checked_orders (CONSTRAINT positive CHECK (amount > 0)
@@ -917,8 +920,8 @@ CREATE MATERIALIZED VIEW checked_orders (CONSTRAINT positive CHECK (amount > 0)
   SELECT id, buyer, amount FROM raw_orders;
 CREATE MATERIALIZED VIEW strict_orders (CONSTRAINT small CHECK (amount < 1000)) AS
   SELECT id, amount FROM raw_orders;
-SELECT view, expectation, on_violation, failed_rows FROM pondra.expectations
-  ORDER BY expectation;
+SELECT object, rule, on_violation, failed_rows FROM pondra.checks
+  ORDER BY rule;
 ```
 
 ### History per key

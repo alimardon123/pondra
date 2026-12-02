@@ -738,6 +738,18 @@ pub(crate) fn lakes_own(p: &dyn TableProvider) -> bool {
 pub fn names_deleted(text: &str) -> bool { text.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "_deleted") }
 
 /// A table as its users see it: append tables as files + log; keyed tables their current rows.
+/// A table as a statement reads it (`table_view`); in a REPEATABLE READ transaction (`held`: its snapshot) one whose files
+/// took rows of a commit after the snapshot (a tier round or a file commit since: `rows_at`) or let go of rows it had then
+/// (a purge since) as it was at the snapshot (`past::in_snapshot`): its files read now, with the log to the snapshot, would
+/// show those commits' rows. READ COMMITTED reads the newest of them, which its statement may (ADR-067 §3).
+#[allow(clippy::too_many_arguments)]
+async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, held: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    match held.filter(|n| meta.rows_at > *n || meta.purged() > *n) {
+        Some(n) => crate::past::in_snapshot(lake, ctx, name, meta, n, sys, scope).await,
+        None => table_view(lake, ctx, name, meta, sys, upto, scope).await,
+    }
+}
+
 /// `sys`: with its system columns (`sys::with_sys`). `upto`: the log only that far (a distributed query reads every
 /// node's copy at one snapshot).
 pub async fn table_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
@@ -1800,6 +1812,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
         let stmt = crate::engine::kept_query(&state, sql).map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?; // (the statement's own parse: `engine::kept_query`)
         crate::mentioned::Mentioned::of(sql, &stmt, normalize)
     };
+    let made = crate::txn::made_tables_in(lake); // (the tables this session's transaction made: its own entries, `txn::made_in`)
     'tries: for _ in 0..3 {
         let (mut named, mut asked) = (Named::default(), std::collections::BTreeSet::new());
         let mut pending: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
@@ -1827,6 +1840,11 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                 continue 'tries; // (a commit between the rounds changed what an earlier one read)
             }
             for (key, raw) in round.iter().zip(got) {
+                // (a table this session's transaction made is its own entry, read by `session_reading`)
+                if let Some(t) = key.strip_prefix("t/").filter(|t| made.iter().any(|m| m == t)) {
+                    named.tables.insert(crate::store::table_key(t), bytes::Bytes::new());
+                    continue;
+                }
                 let Some(raw) = raw else { continue };
                 match key.split_once('/') {
                     Some(("t", _)) => {
@@ -1898,6 +1916,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
+    let held = upto.is_none().then(crate::txn::repeatable).flatten(); // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`)
     let upto = upto.or_else(crate::txn::snapshot); // (in a transaction: as of its snapshot, its writes over it)
     use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
     // (a principal under `MAX_MEMORY`: its statements' memory through its own pool over the lake's, `users::capped_session`)
@@ -1972,9 +1991,14 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         default.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
     }
     let named_only = found.is_some(); // (each entry is a table it names)
+    let made = crate::txn::made_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`)
     let entries = match found {
         Some((tables, _)) => tables,
-        None => lake.cat.scan_raw("t/", "t0").await?,
+        None => {
+            let mut every = lake.cat.scan_raw("t/", "t0").await?;
+            every.extend(made.iter().map(|t| (table_key(t), bytes::Bytes::new())));
+            every
+        }
     };
     lake.cat.settle().await?; // (the log read as far as these entries: `Catalog::settle`)
     let upto = upto.or_else(|| Some(lake.visible())); // (one end for every table it reads, fixed once their entries are read: a table read twice, or two a transaction wrote, read one commit)
@@ -1988,11 +2012,14 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         };
         let target = target.as_ref().filter(|(t, ..)| t == name);
         if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
-            let meta = lake.cat.parsed(&key, &raw)?; // (only the tables it names: decoding every one was half of a small query's time)
+            let meta = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
+                Some(m) => m, // (a table this session's transaction made: nobody else's yet)
+                None => lake.cat.parsed(&key, &raw)?, // (only the tables it names: decoding every one was half of a small query's time)
+            };
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
-                let mut t = named(&ctx, table_view(lake, &ctx, name, &meta, true, upto, scope).await?, &meta, target_deleted)?;
+                let mut t = named(&ctx, table_read(lake, &ctx, name, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -2006,7 +2033,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                     continue;
                 }
             }
-            let view = table_view(lake, &ctx, name, &meta, touched || named_sys, upto, scope).await?;
+            let view = table_read(lake, &ctx, name, &meta, touched || named_sys, upto, held, scope).await?;
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
@@ -2135,8 +2162,12 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
             system.register_table("history".into(), history)?;
         }
-        if text.to_lowercase().contains("pondra.flows") || text.to_lowercase().contains("pondra.expectations") {
-            // (a materialized view's flow and its expectations: `views::system`)
+        if text.to_lowercase().contains("pondra.expectations") {
+            // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
+            return Err(crate::codes::coded("42P01", "pondra.expectations is pondra.checks now: a row per check, with its object, rule, condition, on_violation and failed_rows"));
+        }
+        if text.to_lowercase().contains("pondra.flows") || text.to_lowercase().contains("pondra.checks") {
+            // (a materialized view's flow and its checks: `views::system`)
             let counts = match lake.cat.meta(&crate::store::table_key(crate::views::EXPECTED)).await? {
                 Some(meta) => ctx.read_table(table_view(lake, &ctx, crate::views::EXPECTED, &meta, false, upto, scope).await?)?.collect().await?,
                 None => vec![],

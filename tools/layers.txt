@@ -128,6 +128,7 @@ find engine
 describe engine
 measure_query engine
 finish engine
+few_groups engine
 fresh engine
 friendly engine
 front engine

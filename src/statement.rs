@@ -36,7 +36,9 @@ impl How<'_> {
 pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let sent = req.sql.clone();
     let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
-    let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))?;
+    // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
+    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`)
+    let answer = crate::spmd::SPREAD.scope(spread, Box::pin(crate::context::scope(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
     if crate::set::durable() && !crate::txn::open() && is_write(&sent) {
         // (a session that asked for durable acks: its write is answered once it is in the bucket, not once the nodes
         // the node's `--ack` counts hold it; one in a transaction at its COMMIT)

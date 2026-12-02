@@ -141,32 +141,27 @@ What Pondra refuses:
 
 ## Materialized views
 
-`CREATE MATERIALIZED VIEW v [WITH (…)] AS SELECT … [EMIT FINAL]`. Without options, the view is
-kept current with every row its table takes in. `EMIT FINAL` keeps each group of a time bucket once
-it is over ([windows](#windows-emit-final)). The other options make windows, sessions and joins of
-two streams the older way. An option the view doesn't know is an error that lists the ones it does.
+`CREATE MATERIALIZED VIEW v [WITH (…)] AS SELECT … [EMIT FINAL]`. Most views need no option: the
+view is kept current with every row its table takes in. `EMIT FINAL` keeps each window or session
+once, when it is over ([windows](#windows-emit-final)). Checks go before `AS`:
+`CREATE MATERIALIZED VIEW v (CHECK (amount > 0) ON VIOLATION DROP ROW) AS …`
+([checks](/pondra/guides/flows/#checks)). An option the view doesn't know is an error that
+lists the ones it does.
 
-| Option | Value | Default | Meaning |
-|---|---|---|---|
-| `lateness` | a time, such as `'10 seconds'` | `'0 seconds'` | `EMIT FINAL`: how far out of order a row may arrive and still count |
-| `idle` | a time | none | `EMIT FINAL`: once no newer row has come for this long, the watermark moves on with the clock |
-| `emit` | `'final'` | | the same as `EMIT FINAL` at the statement's end, for clients that build the statement |
-| `refresh` | `'incremental'`, `'by key'` or `'full'` | chosen | how the view is kept current: from each write's rows, in its commit; by working out again the groups a commit touched, right after it ([kept by key](/pondra/guides/views/#medians-and-distinct-counts-kept-by-key)); or by running its query whole again ([run whole](/pondra/guides/views/#anything-else-run-whole)). Unset, the first of these that can keep it |
-| `lag` | a time, such as `'1 minute'` | none | a view kept by key or run whole runs at most once this long; one that calls `now()` runs this often (a minute unless given). Refused on an incremental view |
-| `window` | column name | | the view's window-start column, made by `date_bin(…)` in `GROUP BY`; each window goes to `{view}_final` once, when it is final |
-| `size_secs` | seconds | 60 | how long a window is |
-| `slide_secs` | seconds | none | a new window every this many seconds: a divisor of `size_secs`, less than it. Make the view's `date_bin` this long |
-| `lateness_secs` | seconds | 0 | how far out of order a row may arrive and still count |
-| `session` | column name | | the source's event-time column: the view groups each key's rows into sessions |
-| `gap_secs` | seconds | 1800 | a session ends when its key has no row for this long |
-| `join` | `'streams'` | | pair rows of two tables as they arrive on either side |
-| `time` | `'col'` or `'col1, col2'` | | the event-time column both tables have, or one for each table |
-| `within_secs` | seconds | none | pair a row only with rows this close to it in time; needs `time` |
-| `expect` | a JSON list of `{"name", "check", "on"}` | none | a condition each of the view's rows should meet; `on` is `"keep"`, `"drop"` or `"fail"` ([expectations](/pondra/guides/flows/#expectations)) |
-| `start` | `'earliest'` or `'latest'` | `'earliest'` | for a view over a Kafka topic: where to start reading |
-| `history` | `'col'` or `'col1, col2'` | | keep every version of each key, with `__start_at` and `__end_at` when read ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)) |
-| `sequence_by` | column name | | a history view's order of versions: a time, or a number that grows |
-| `delete_when` | a condition | none | a history view's version that ends its key, not shown |
+| Group | Option | Value | Default | Meaning |
+|---|---|---|---|---|
+| windows | `lateness` | a time, such as `'10 seconds'` | `'0 seconds'` | `EMIT FINAL`: how far out of order a row may arrive and still count |
+| | `idle` | a time | none | `EMIT FINAL`: once no newer row has come for this long, the watermark moves on with the clock |
+| | `emit` | `'final'` | | the same as `EMIT FINAL` at the statement's end, for clients that build the statement |
+| cost | `refresh` | `'incremental'`, `'by key'` or `'full'` | chosen | how the view is kept current: from each write's rows, in its commit; by working out again the groups a commit touched, right after it ([kept by key](/pondra/guides/views/#medians-and-distinct-counts-kept-by-key)); or by running its query whole again ([run whole](/pondra/guides/views/#anything-else-run-whole)). Unset, the first of these that can keep it |
+| | `lag` | a time, such as `'1 minute'` | none | a view kept by key or run whole runs at most once this long; one that calls `now()` runs this often (a minute unless given). Refused on an incremental view |
+| history | `history` | `'col'` or `'col1, col2'` | | keep every version of each key, with `__start_at` and `__end_at` when read ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)) |
+| | `sequence_by` | column name | | a history view's order of versions: a time, or a number that grows |
+| | `delete_when` | a condition | none | a history view's version that ends its key, not shown |
+| Kafka | `start` | `'earliest'` or `'latest'` | `'earliest'` | for a view over a Kafka topic: where to start reading |
+| stream joins | `join` | `'streams'` | | pair rows of two tables as they arrive on either side ([stream joins](#stream-joins)) |
+| | `time` | `'col'` or `'col1, col2'` | | the event-time column both tables have, or one for each table |
+| | `within_secs` | seconds | none | pair a row only with rows this close to it in time; needs `time` |
 
 ### Windows: EMIT FINAL
 
@@ -175,8 +170,10 @@ two streams the older way. An option the view doesn't know is an error that list
 with `EMIT FINAL`. The view keeps each group once, when the **watermark** (the newest event time in
 the source, less `lateness`) has passed it. A bucket that comes back round (`hour(ts)`) is refused.
 A row for a group already kept is late: the view keeps what it had, and `pondra.flows` counts it
-(`late_rows`). `GROUP BY key, SESSION(ts, INTERVAL '30 minutes')` keeps sessions instead, as
-`session` and `gap_secs` below do.
+(`late_rows`). `GROUP BY key, SESSION(ts, INTERVAL '30 minutes')` keeps sessions instead
+([sessions](/pondra/guides/windows/#session-windows)), and `GROUP BY key, HOP(ts, INTERVAL '1 minute',
+INTERVAL '5 minutes')` keeps a window five minutes long every minute, with `window_start` and `window_end`
+([sliding windows](/pondra/guides/windows/#sliding-windows)).
 
 ```sql
 CREATE TABLE readings (ts TIMESTAMP, sensor VARCHAR, temp DOUBLE);
@@ -221,93 +218,6 @@ minute               sensor  total  n
 
 The 10:03 row moved the watermark to 10:02:50: the minutes before 10:02 are over. `SHOW CREATE
 MATERIALIZED VIEW per_minute` gives the statement back, `EMIT FINAL` and its options with it.
-
-### Windows and sessions as options
-
-Before `EMIT FINAL`, windows were options, and they still work. A window closes when the watermark
-passes its end. The watermark is the newest event time in the source, less `lateness_secs`. The
-view keeps every window, open or not; each one goes once to `{view}_final`. A row that arrives after
-its window closed still updates the view, but not what was emitted.
-
-#### Tumbling and sliding windows
-
-```sql
-CREATE TABLE gauges (ts TIMESTAMP, sensor VARCHAR, temp DOUBLE);
-CREATE MATERIALIZED VIEW per_minute_open WITH (window = 'w', size_secs = 60, lateness_secs = 10) AS
-  SELECT date_bin(INTERVAL '1 minute', ts) AS w, sensor, sum(temp) AS total, count(*) AS n
-  FROM gauges GROUP BY 1, 2;
-INSERT INTO gauges VALUES
-  (TIMESTAMP '2026-01-01 10:00:05', 'a', 20.0), (TIMESTAMP '2026-01-01 10:00:40', 'a', 22.0),
-  (TIMESTAMP '2026-01-01 10:01:30', 'a', 30.0), (TIMESTAMP '2026-01-01 10:03:00', 'a', 25.0);
-SELECT * FROM per_minute_open ORDER BY w;
-```
-
-The view has a row for every window, still open or not. `per_minute_open_final` has the ones that are
-final, a moment after the watermark passes them: here the first two, because the 10:03 row moved
-the watermark past them.
-
-```python
-wait_for("SELECT w FROM per_minute_open_final", 2)
-```
-
-```sql
-SELECT w, sensor, total, n FROM per_minute_open_final ORDER BY w;
-```
-
-```text
-w                    sensor  total  n
-2026-01-01T10:00:00  a       42.0   2
-2026-01-01T10:01:00  a       30.0   1
-```
-
-A window made with these options keeps `sum`, `count`, `min` and `max`. For `avg`, `stddev` or
-`HAVING`, write it as `GROUP BY` a time bucket `… EMIT FINAL` (see
-[Windows](/pondra/guides/windows/#windows-each-group-once-its-over)).
-
-For sliding windows, add `slide_secs`, and make the view's `date_bin` that long. This makes a
-five-minute window every minute, and each row is added once, not once per window:
-
-```sql
-CREATE TABLE visits (ts TIMESTAMP, visitor VARCHAR);
-CREATE MATERIALIZED VIEW per_five WITH (window = 'w', size_secs = 300, slide_secs = 60) AS
-  SELECT date_bin(INTERVAL '1 minute', ts) AS w, visitor, count(*) AS n
-  FROM visits GROUP BY 1, 2;
-```
-
-#### Session windows
-
-A session is one key's rows with no gap of `gap_secs` between them. The view gets a row for each
-session, once, with `session_start` and `session_end` (the last row plus the gap). The view's
-`GROUP BY` columns are the keys.
-
-```sql
-CREATE TABLE pageviews (visitor VARCHAR, ts TIMESTAMP, amount BIGINT);
-CREATE MATERIALIZED VIEW visitor_sessions WITH (session = 'ts', gap_secs = 30, lateness_secs = 5) AS
-  SELECT visitor, count(*) AS n, sum(amount) AS spent FROM pageviews GROUP BY visitor;
-INSERT INTO pageviews VALUES
-  ('a', TIMESTAMP '2026-01-01 10:00:00', 2), ('a', TIMESTAMP '2026-01-01 10:00:10', 3),
-  ('a', TIMESTAMP '2026-01-01 10:05:00', 1), ('b', TIMESTAMP '2026-01-01 10:10:00', 1);
-```
-
-Sessions close a moment after the watermark passes them:
-
-```python
-wait_for("SELECT visitor FROM visitor_sessions", 2)
-```
-
-```sql
-SELECT visitor, n, spent, session_start, session_end FROM visitor_sessions ORDER BY visitor, session_start;
-```
-
-```text
-visitor  n  spent  session_start        session_end
-a        2  5      2026-01-01T10:00:00  2026-01-01T10:00:40
-a        1  1      2026-01-01T10:05:00  2026-01-01T10:05:30
-```
-
-The rows at 10:05 and 10:10 closed the sessions before them: `b`'s session is still open.
-
-A row that falls inside a session already emitted is late, and is left out.
 
 ### Stream joins
 
@@ -437,8 +347,8 @@ name and an Arrow type), `key` (a list), `merge` (an object of column to functio
 
 ```bash
 curl -s -X POST localhost:8080/tables/points -d '{"columns": [["id", "Int64"], ["seen", "Timestamp(Microsecond, None)"], ["label", "Utf8"]], "key": ["id"], "order_by": "seen", "publish": ["iceberg"]}'
-curl -s -X POST 'localhost:8080/views/readings_per_hour?window=w&size_secs=3600' -d "SELECT date_bin(INTERVAL '1 hour', ts) AS w, sum(temp) AS total FROM readings GROUP BY 1"
+curl -s -X POST 'localhost:8080/views/readings_per_hour?lateness=1%20minute' -d "SELECT date_bin(INTERVAL '1 hour', ts) AS hour, sum(temp) AS total FROM readings GROUP BY 1 EMIT FINAL"
 ```
 
-From Python, `db.view("name", "SELECT …", materialized=True, window="w", size_secs=60)` sends the
-same options.
+From Python, `db.view("name", "SELECT …", materialized=True, lateness="1 minute", emit="final")` sends
+the same options.
