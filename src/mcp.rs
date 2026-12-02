@@ -215,8 +215,9 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
         "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
         name if crate::find::is_tool(name) => match crate::find::mcp_sql(name, &params["arguments"]) {
-            // (`measures` answers the query it wrote beside its rows, for the agent to read and to run changed)
-            Ok(sql) => query_shown(app, who, &sql, name == "measures").await,
+            // (`measures` answers the query it wrote beside its rows, for the agent to read and to run changed;
+            // `rows_behind` the call it ran)
+            Ok(sql) => query_shown(app, who, &sql, matches!(name, "measures" | "rows_behind")).await,
             Err(e) => Err(e),
         },
         other => {
