@@ -272,8 +272,9 @@ and an attached lake that signs in on its own is listed only for whoever runs th
 | `definition` | the statement that makes it again, as `SHOW CREATE` gives it without the comments (a branch's is the `CREATE DATABASE … CLONE` that made it); null for what is never shown (a secret's values, a user's password, a recipient's token) and for an attached lake's schemas, routines and tasks, which its own nodes show |
 | `label`, `synonyms`, `instructions`, `hierarchy` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
 
-`pondra.kinds` lists every kind of object, part and pattern, one row each. `is` says which one it is
-(`object`, `part` or `pattern`). `family` says which kinds share a name (a table and a view can't both
+`pondra.kinds` lists every kind of object, part, pattern and format, one row each. `is` says which one it is
+(`object`, `part`, `pattern` or `format`: a way `SHOW CREATE … WITH (format = …)` writes a thing, whose `statements` are
+the `SHOW CREATE` it takes). `family` says which kinds share a name (a table and a view can't both
 be `orders`), and `statements` and `privileges` say what the kind takes and what `GRANT` gives on it.
 `on_clone` says what `CREATE DATABASE … CLONE` does with an object (`copy`, `pin` or `leave`), and
 `in_project`, `undrop` and `secret` say whether a project may declare it, whether `UNDROP` brings it

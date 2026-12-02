@@ -4,7 +4,7 @@
 //! added there is found as soon as its lister yields it.
 
 use crate::text::{join, PUBLIC};
-use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, sql_type, Object, PARTS, PATTERNS, all_kinds};
+use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, sql_type, Object, PARTS, PATTERNS, all_kinds, publishers};
 use crate::store::{table_key, Lake};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::prelude::SessionContext;
@@ -288,11 +288,12 @@ fn fields(list: &[(&'static str, Option<&str>)]) -> Vec<(&'static str, String)> 
     list.iter().filter_map(|&(label, text)| text.map(|t| (label, t.to_lowercase()))).collect()
 }
 
-/// Every kind, part and pattern, each as a concept of its own: found by its name, its `also` and its line.
+/// Every kind, part, pattern and format, each as a concept of its own: found by its name, its `also` and its line.
 fn concepts() -> Vec<Candidate> {
     let entries = all_kinds().map(|k| ("object", k.name, k.also, k.about))
         .chain(PARTS.iter().map(|p| ("part", p.name, p.also, p.about)))
-        .chain(PATTERNS.iter().map(|p| ("pattern", p.name, p.also, p.about)));
+        .chain(PATTERNS.iter().map(|p| ("pattern", p.name, p.also, p.about)))
+        .chain(publishers().iter().map(|p| ("format", p.format, p.also, p.about)));
     entries.map(|(is, name, also, about)| {
         let also = also.join(", ");
         let found = Found { rank: 0, is, kind: name.into(), lake: None, schema: None, object: None, name: name.into(), about: Some(about.into()), matched: "" };
@@ -380,9 +381,9 @@ fn calls(sql: &str) -> Result<Vec<(Range<usize>, String, Option<String>)>> {
     Ok(out)
 }
 
-/// Is `name` a kind, a part or a pattern: what `pondra.find`'s kind may name?
+/// Is `name` a kind, a part, a pattern or a format: what `pondra.find`'s kind may name?
 fn known_kind(name: &str) -> bool {
-    kind(name).is_some() || PARTS.iter().any(|p| p.name == name) || PATTERNS.iter().any(|p| p.name == name)
+    kind(name).is_some() || PARTS.iter().any(|p| p.name == name) || PATTERNS.iter().any(|p| p.name == name) || publishers().iter().any(|p| p.format == name)
 }
 
 /// Found rows as a subquery of VALUES (one batch). With no rows, one row of NULLs that `WHERE false`
@@ -399,14 +400,15 @@ fn found_rows(all: &[Found]) -> String {
     format!("(SELECT * FROM (VALUES {values}) AS find(\"rank\", \"is\", kind, lake, schema, object, name, about, matched){only})")
 }
 
-/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values`, `describe` and `measures` now.
+/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values`, `describe`, `measures` and
+/// `rows_behind` now.
 pub fn mcp_tools() -> Vec<Value> {
     vec![j!({"name": "find", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "words to look for"},
             "kind": {"type": "string", "description": "only this kind: table, view, column, key, link, …"}}, "required": ["text"]},
         "description": "Find tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, \
             and the concepts Pondra has under other products' names (\"field\" finds column, \"relationship\" finds link). \
-            Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
+            Each row: rank, is (object, part, pattern or format), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
         j!({"name": "questions", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema"}}, "required": []},
         "description": "The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. \
@@ -432,11 +434,22 @@ pub fn mcp_tools() -> Vec<Value> {
             "limit": {"type": "integer", "description": "at most this many rows"}}, "required": ["view", "measures"]},
         "description": "A view's measures, broken down by its columns: the numbers as their owners defined them, never written out again. \
             Answers sql, the query it ran (SELECT region, MEASURE(revenue) AS revenue FROM sales WHERE … GROUP BY region ORDER BY … LIMIT n), and its rows. \
-            In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."})]
+            In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."}),
+        j!({"name": "rows_behind", "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "properties": {"view": {"type": "string", "description": "the view with measures, as SQL names it (sales, crm.sales)"},
+            "measure": {"type": "string", "description": "the measure whose number is asked about, by its name (revenue); with query, one of its columns; none: each measure (each column that holds an aggregate)"},
+            "query": {"type": "string", "description": "instead of a view: a query that selects, filters, joins and groups (SELECT region, sum(amount) AS revenue FROM orders GROUP BY region)"},
+            "cell": {"type": "object", "description": "the number's place: each of the columns it is broken down by, with its value ({\"region\": \"north\"}); none for the total"},
+            "where": {"type": "string", "description": "the condition the number was asked with, on the view's columns, as SQL"},
+            "limit": {"type": "integer", "description": "at most this many rows, 100 by default"}}, "required": []},
+        "description": "The rows a number of a measure (or of a query's aggregate) is made of, to check it before quoting it: the measure's table's rows in that cell, as the view joins and filters them. \
+            Each row: _measure (the measures it is behind; a ratio gives its numerator's rows and its denominator's), the view's columns, the columns the measure reads, \
+            _table, _row_id and _version (the commit that wrote it: read it again as it was with FROM t AT (VERSION => v)). \
+            Answers sql, the query it ran: SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' LIMIT 100."})]
 }
 
 /// Is `name` one of the catalog's tools?
-pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe" | "measures") }
+pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe" | "measures" | "rows_behind") }
 
 /// The SQL a catalog tool runs, from its arguments.
 pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
@@ -446,6 +459,7 @@ pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
         "values" => values_call(args),
         "describe" => describe_call(args),
         "measures" => crate::measure_query::Ask::of_json(args).and_then(|a| crate::measure_query::sql(&a)),
+        "rows_behind" => crate::measure_query::Behind::of_json(args).map(|a| crate::measure_query::Behind { limit: a.limit.or(Some(100)), ..a }.call()),
         other => bail!("no catalog tool {other}"),
     }
 }

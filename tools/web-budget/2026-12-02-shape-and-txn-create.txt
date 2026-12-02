@@ -1,0 +1,7 @@
++14_100
+
+A bulk INSERT's rows shaped as every write's (#1104, step 9 piece 2d-ii: `write_rows` runs `rules::shape`) and a plain
+CREATE TABLE in a transaction kept as the transaction's until COMMIT (#1105, step 10 T1), together, measured on the
+train's web jobs at brotli 11 as web_check.mjs runs it: run 303617b6 with both 9,804,702 B against 2be73a9f's
+9,790,615 B without them (#1102 between them is tools/train.py only), +14,087 B. This file covers both PRs; the room
+above main stays as it was.
