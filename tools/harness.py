@@ -9897,6 +9897,13 @@ def found():
     checks["FROM-first with WHERE and ORDER BY; a comment before CREATE FUNCTION"] = \
         q("FROM orders WHERE region = 'eu' ORDER BY id") == [{"id": 1, "region": "eu", "amount": 99}, {"id": 4, "region": "eu", "amount": 40}] \
         and q("SELECT twice(21) AS n") == [{"n": 42}]
+    # An INSERT's rows FROM first, with or without its columns named, and a UNION's side: the rows, never a row of NULLs.
+    q("CREATE TABLE ff (id BIGINT, region VARCHAR)")
+    q("INSERT INTO ff FROM (SELECT 7 AS id, 'us' AS region)")
+    q("INSERT INTO ff (region, id) FROM (SELECT 'jp' AS region, 8 AS id)")
+    q("INSERT INTO ff SELECT 9, 'uk' UNION ALL FROM (SELECT 10 AS id, 'de' AS region)")
+    checks["INSERT INTO t FROM …, its columns named or not, and UNION ALL FROM …: DuckDB's FROM first writes its rows"] = \
+        q("SELECT * FROM ff ORDER BY id") == [{"id": 7, "region": "us"}, {"id": 8, "region": "jp"}, {"id": 9, "region": "uk"}, {"id": 10, "region": "de"}]
     # COPY … TO STDOUT with a header counts the rows, not the header.
     with psycopg.connect(f"host=127.0.0.1 port={pgport} dbname=pondra user=u", autocommit=True) as c:
         cur = c.cursor()
