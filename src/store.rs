@@ -3260,6 +3260,12 @@ impl Overlay {
     }
 }
 
+tokio::task_local! {
+    /// A statement that makes nothing (`EXPLAIN CREATE MATERIALIZED VIEW`, M11): the catalog writes it would make, kept
+    /// here in place of being made (`Catalog::write`), for it to say what they would have been (`explain_view`).
+    pub static DRY: Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+}
+
 /// The catalog is a key-value store inside the lake (`kv`: SlateDB on a node).
 /// One process holds the writer (the store fences out any other); any number can read.
 pub struct Catalog {
@@ -4351,6 +4357,11 @@ impl Catalog {
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
     pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
+        if DRY.try_with(|kept| kept.lock().unwrap().extend(puts.iter().cloned())).is_ok() {
+            let (done, said) = oneshot::channel();
+            let _ = done.send(()); // (made nothing, on any node: `DRY`)
+            return Ok(said);
+        }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
         crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64); // (records put or deleted)
         if self.frozen.load(Relaxed) && !crate::frozen::may_write(puts.iter().map(|(k, _)| k).chain(deletes)) {
