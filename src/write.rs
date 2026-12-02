@@ -653,7 +653,10 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             });
         }
         Ok(None) => {}
-        Err(e) => return Some(Stmt::Invalid(format!("{e:#}"))),
+        Err(e) => return Some(match e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()) {
+            Some(c) => Stmt::Refused(c.0, format!("{e:#}")), // (its SQLSTATE kept: EXPECT … ON VIOLATION is 42601)
+            None => Stmt::Invalid(format!("{e:#}")),
+        }),
     }
     if head == "undrop" {
         return Some(undrop(first_word(sql)));
