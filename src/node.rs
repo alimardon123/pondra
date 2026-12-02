@@ -2012,6 +2012,17 @@ mod tests {
                     assert!(got == "0A000" && why.contains("volatile function"), "{sql}: {got} {why}");
                 }
                 assert_eq!(rows(t).await, ["1:4:m", "2:5:five", "3:41:big", "11:2:n"], "{t}: refused, nothing written");
+                // (but ON false matches nothing: its NOT MATCHED BY SOURCE clauses take every target row and read no source row,
+                // and one NOT MATCHED clause reads each source row once, so a source that draws is taken; pondra.spark's
+                // insertInto(overwrite=True) of a frame with rand(): 12-02 audit M5)
+                run(format!("CREATE TABLE {t}o (id BIGINT{key}, v BIGINT, s TEXT)")).await.unwrap();
+                run(format!("INSERT INTO {t}o VALUES (1, 1, 'old')")).await.unwrap();
+                let drawn = format!("MERGE INTO {t}o USING (SELECT id, random() AS r FROM (VALUES (2), (3)) AS v(id)) AS s ON false WHEN NOT MATCHED THEN INSERT VALUES (s.id, CAST(s.r * 0 AS BIGINT), 'drawn') WHEN NOT MATCHED BY SOURCE THEN DELETE");
+                run(drawn.clone()).await.unwrap_or_else(|e| panic!("{drawn}: {e:?}"));
+                assert_eq!(rows(&format!("{t}o")).await, ["2:0:drawn", "3:0:drawn"]);
+                let two = drawn.replace("WHEN NOT MATCHED THEN", "WHEN NOT MATCHED AND s.r < 0.5 THEN INSERT VALUES (s.id, 1, 'low') WHEN NOT MATCHED THEN");
+                let (got, why) = run(two.clone()).await.expect_err("two NOT MATCHED clauses read a drawn row twice");
+                assert!(got == "0A000" && why.contains("volatile function"), "{two}: {got} {why}");
                 // (where the clauses run one by one, a WHEN of one side's columns is still worked out only on rows of its kind:
                 // never under the join, on a matched row's 0 or an unmatched one's)
                 for sql in [

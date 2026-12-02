@@ -27238,6 +27238,12 @@ def sparksql():
     # (Spark's raise_error and assert_true: NULL, or the query fails with the message; call_function and call_udf call a
     # function by its name, PySpark's or one spark.udf.register made)
     ab = spark.createDataFrame([(0, 1)], ["a", "b"])
+
+    def sqlstate(f):
+        try:
+            f()
+        except Exception as e:
+            return e.getSqlState() if hasattr(e, "getSqlState") else getattr(e, "sqlstate", None)  # (P0001 isn't a class pondra.spark names)
     got["raise and call"] = tried(lambda: {
         "assert": [list(r) for r in ab.select("*", F.assert_true(ab.a < ab.b, ab.a), F.assert_true(ab.a < ab.b, "error")).collect()],
         "names": ab.select(F.assert_true(ab.a < ab.b, ab.a), F.assert_true(ab.a < ab.b, "error"), F.raise_error("boom")).columns,
@@ -27245,16 +27251,19 @@ def sparksql():
         "default": _raises_text(lambda: ab.select(F.assert_true(ab.a > ab.b)).collect()),
         "raise": _raises_text(lambda: spark.range(1).select(F.raise_error("My error message")).collect()),
         "spark.sql": _raises_text(lambda: spark.sql("SELECT assert_true(1 > 2, 'nope') AS t").collect()),
+        "codes": [sqlstate(lambda: spark.range(1).select(F.raise_error("could not serialize access")).collect()),
+                  sqlstate(lambda: ab.select(F.assert_true(ab.a > ab.b)).collect())],
         "call": [list(r) for f in (lambda: F.call_function("avg", F.col("b")), lambda: F.call_function("abs", "a")) for r in ab.select(f()).collect()],
         "call names": ab.select(F.call_function("avg", F.col("b"))).columns + ab.select(F.call_function("abs", "a")).columns,
         "Pondra's SQL": q("SELECT spark_assert_true(1 < 2, 'x') IS NULL AS t"),
     })
     rc = got["raise and call"]
-    checks["Spark's assert_true is NULL where its condition holds and fails with its message where it doesn't (Spark's '<condition>' is not true! with none), raise_error fails with its message, call_function calls PySpark's function of that name; Pondra's SQL has spark_assert_true"] = \
+    checks["Spark's assert_true is NULL where its condition holds and fails with its message where it doesn't (Spark's '<condition>' is not true! with none), raise_error fails with its message (each SQLSTATE P0001, whatever its words: 12-02 audit M6), call_function calls PySpark's function of that name; Pondra's SQL has spark_assert_true"] = \
         isinstance(rc, dict) and rc["assert"] == [[0, 1, None, None]] \
         and rc["names"] == ["assert_true((a < b), a)", "assert_true((a < b), error)", "raise_error(boom)"] \
         and "My error msg" in rc["fails"] and "'(a > b)' is not true!" in rc["default"] and "My error message" in rc["raise"] \
         and "nope" in rc["spark.sql"] and rc["call"] == [[1.0], [0]] and rc["call names"] == ["avg(b)", "abs(a)"] \
+        and rc["codes"] == ["P0001", "P0001"] \
         and rc["Pondra's SQL"] == [{"t": True}]
     # (Spark's sentences: each sentence an array of its words, as Java's breaks find them)
     st = spark.createDataFrame([("Hi there! How are you? I'm fine.",), ("It cost 1,000.50 dollars. e.g. this runs on",), (None,)], ["s"])
@@ -27377,6 +27386,9 @@ def sparksql():
                 "unix_timestamp": [r[0] for r in spark.createDataFrame([("2015-04-08",)], ["d"]).select(F.unix_timestamp("d", "yyyy-MM-dd")).collect()],
                 "make_timestamp": [str(v) for v in parts.select(F.make_timestamp("y", "mo", "d", "h", "mi", "s", "tz"), F.make_timestamp("y", "mo", "d", "h", "mi", "s")).collect()[0]],
                 "a date cast": [str(r[0]) for r in ts.select(F.col("ts").cast("date")).collect()],
+                "Spark SQL text": [tried(f) for f in (lambda: spark.sql("SELECT TIMESTAMP '2024-01-01 10:00:00' AS t"),
+                                                      lambda: texts.select(F.expr("to_timestamp(s)")), lambda: texts.selectExpr("s"),
+                                                      lambda: texts.filter("s > '2016'"))],
             }
         finally:
             spark.conf.unset("spark.sql.session.timeZone")
@@ -27391,6 +27403,8 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
+    checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) is refused in a session zone other than UTC, which the node's Spark front doesn't read yet, rather than read as UTC's and shown in the zone (12-02 audit H2)"] = \
+        isinstance(sz, dict) and all("doesn't read the session's time zone yet" in str(e) for e in sz["Spark SQL text"])
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))

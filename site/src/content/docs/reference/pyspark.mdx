@@ -801,7 +801,7 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
   node's CSV reader drops a file's empty lines, which PySpark keeps as rows), Spark SQL's `inline` (its columns are named by
   its type, which `spark.sql`'s text doesn't know: `F.inline` has them), and a `select` of two columns of one name.
-- `spark.sql` reads the session time zone as UTC: its text and parts are UTC's, and so are a timestamp's fields there.
+- Spark SQL text (`spark.sql`'s queries, `F.expr`, `selectExpr` and a filter's text) doesn't read the session time zone yet: in one other than UTC it raises `NotImplementedError`, rather than read its text and parts as UTC's. Write it with `F`'s functions, which read the zone, or set the zone to UTC.
 - `string_agg` of binary gives text, where PySpark gives binary.
 - A node's errors carry PySpark's names, from `pondra.spark.errors`: `AnalysisException` (a name
   that doesn't resolve, as `spark.table("missing")`), `ParseException` and `IllegalArgumentException`,
