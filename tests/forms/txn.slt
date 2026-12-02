@@ -162,6 +162,57 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
+# A RENAME TO of a table the transaction hasn't written is its own until COMMIT: it reads the table by the new name,
+# ROLLBACK forgets it, and COMMIT renames it. A write to the renamed table takes the rename at once first, so ROLLBACK
+# then undoes the write alone.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a RENAME TO a2
+
+query IT
+SELECT id, v FROM a2 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a RENAME TO a2
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM a2 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a2 RENAME TO a
+
+statement ok
+INSERT INTO a VALUES (7, 'seven')
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, v FROM a ORDER BY id
+----
+1 x
+3 kept
+
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.
 statement ok

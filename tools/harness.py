@@ -18119,6 +18119,112 @@ def begin():
         all({k: t3b[d][k] for k in ("renamed", "dropped", "typed", "moved", "rolled", "quiet")} == {k: want3b[k] for k in ("renamed", "dropped", "typed", "moved", "rolled", "quiet")} for d in ("leader", "follower"))
     checks["… a keyed table's key column renamed: its kept rows, the UPDATEs after and a key lookup go by the new name (the old one: 42703); another session's RENAME COLUMN while the transaction's rows are kept refuses its COMMIT (40001), where their values went nowhere before"] = \
         all({k: t3b[d][k] for k in ("keyed", "raced")} == {k: want3b[k] for k in ("keyed", "raced")} for d in ("leader", "follower"))
+    # (step 10, T3c) ALTER TABLE … RENAME TO in a transaction takes effect at COMMIT, so dbt's table swap (CREATE TABLE
+    # x__dbt_tmp AS …, x RENAME TO x__dbt_backup, x__dbt_tmp RENAME TO x, COMMIT) is one commit: others read the old x until
+    # then and the new one after, never none, and ROLLBACK, or a failed statement, leaves both as they were. The transaction
+    # reads each table by its new name. A write to a renamed table takes the rename at once first (as DDL that runs at once
+    # does, with a notice), and is then kept as any write; another session's write meanwhile
+    # lands, and is renamed with it; another session's RENAME of it meanwhile refuses the COMMIT (40001). Three renames that
+    # swap two names are one commit too, and so are they when DDL that runs at once comes after them (through a name of their own).
+    t3c = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}3c_{door}_{tag}"
+        for n, made, rows in (("x", "(id INT, v TEXT)", "(1, 'old')"), ("rb", "(id INT)", "(1)"), ("wr", "(id INT)", "(1)"),
+                              ("kw", "(id INT PRIMARY KEY, v INT)", "(1, 10)"), ("ra", "(id INT)", "(1)"), ("p", "(id INT)", "(1)"), ("q", "(id INT)", "(2)"),
+                              ("pc", "(id INT)", "(1)"), ("qc", "(id INT)", "(2)")):
+            q(f"CREATE TABLE {t(n)} {made}", hp)
+            q(f"INSERT INTO {t(n)} VALUES {rows}", hp)
+        def err(conn, sql):
+            try:
+                conn.execute(sql)
+                return None
+            except psycopg.Error as e:
+                return e.sqlstate
+        def rows(conn, n):
+            try:
+                return sorted(tuple(x) for x in conn.execute(f"SELECT * FROM {n}").fetchall())
+            except psycopg.Error as e:
+                return e.sqlstate
+        def gone(conn, n):  # (in the transaction: a failed read fails it, so under a savepoint let go of after)
+            conn.execute("SAVEPOINT probe")
+            got = rows(conn, n)
+            conn.execute("ROLLBACK TO SAVEPOINT probe")
+            return got
+        r = {}
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            seen, stop = [], threading.Event()
+            def watch():  # (unprepared: the new x's columns are of other types, which a statement prepared before refuses, 0A000, as in Postgres)
+                with psycopg.connect(d, autocommit=True, prepare_threshold=None) as w:
+                    while not stop.is_set():
+                        seen.append(str(rows(w, t("x"))))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('x')}__dbt_tmp AS SELECT 2 AS id, 'new' AS v")
+            c.execute(f"ALTER TABLE {t('x')} RENAME TO {t('x')}__dbt_backup")
+            c.execute(f"ALTER TABLE {t('x')}__dbt_tmp RENAME TO {t('x')}")
+            mid = (rows(c, t("x")), rows(c, f"{t('x')}__dbt_backup"), gone(c, f"{t('x')}__dbt_tmp"), rows(o, t("x")), rows(o, f"{t('x')}__dbt_backup"))
+            watcher = threading.Thread(target=watch)
+            watcher.start()
+            time.sleep(0.3)
+            c.execute("COMMIT")
+            time.sleep(0.3)
+            stop.set()
+            watcher.join()
+            r["swap"] = (mid, rows(o, t("x")), rows(o, f"{t('x')}__dbt_backup"), rows(o, f"{t('x')}__dbt_tmp"), sorted(set(seen)))
+            r["quiet"] = not any("ALTER TABLE" in m or "RENAME" in m for m in notes)
+            o.execute(f"DROP TABLE {t('x')}__dbt_backup")
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('rb')} RENAME TO {t('rb')}2")
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('rb')} RENAME TO {t('rb')}2")
+            failed = err(c, "SELECT 1 / 0")
+            c.execute("COMMIT")  # (a failed transaction's COMMIT rolls it back)
+            c.execute("BEGIN")
+            c.execute("SAVEPOINT s")
+            c.execute(f"ALTER TABLE {t('rb')} RENAME TO {t('rb')}2")
+            c.execute("ROLLBACK TO SAVEPOINT s")
+            c.execute("COMMIT")
+            r["rolled"] = (failed, rows(o, t("rb")), rows(o, f"{t('rb')}2"))
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('wr')} RENAME TO {t('wr')}2")
+            c.execute(f"INSERT INTO {t('wr')}2 VALUES (2)")  # (the rename at once first, with a notice: then kept, as any table's write)
+            mid = (rows(o, f"{t('wr')}2"), any("before this write" in m for m in notes))
+            c.execute("COMMIT")
+            r["written"] = (mid, rows(o, f"{t('wr')}2"))
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('kw')} RENAME TO {t('kw')}2")
+            o.execute(f"UPDATE {t('kw')} SET v = 11 WHERE id = 1")
+            o.execute(f"INSERT INTO {t('kw')} VALUES (2, 20)")
+            mid = ([tuple(x) for x in c.execute(f"SELECT v FROM {t('kw')}2 WHERE id = 1").fetchall()], rows(c, f"{t('kw')}2"), gone(c, t("kw")))
+            c.execute("COMMIT")
+            r["meanwhile"] = (mid, rows(o, f"{t('kw')}2"), rows(o, t("kw")))
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('ra')} RENAME TO {t('ra')}2")
+            o.execute(f"ALTER TABLE {t('ra')} RENAME TO {t('ra')}3")
+            r["raced"] = (err(c, "COMMIT"), rows(o, f"{t('ra')}2"), rows(o, f"{t('ra')}3"))
+            c.execute("ROLLBACK")
+            for one, two, after in (("p", "q", None), ("pc", "qc", f"COMMENT ON TABLE {t('pc')} IS 'swapped'")):
+                c.execute("BEGIN")
+                c.execute(f"ALTER TABLE {t(one)} RENAME TO {t(one)}_tmp")
+                c.execute(f"ALTER TABLE {t(two)} RENAME TO {t(one)}")
+                c.execute(f"ALTER TABLE {t(one)}_tmp RENAME TO {t(two)}")
+                if after:
+                    c.execute(after)
+                mid = (rows(c, t(one)), rows(c, t(two)), rows(o, t(one)), rows(o, t(two)))
+                c.execute("COMMIT")
+                r["swapped" if after is None else "swapped, then at once"] = (mid, rows(o, t(one)), rows(o, t(two)))
+        t3c[door] = r
+    info["t3c"] = t3c
+    want3c = {"swap": (([(2, "new")], [(1, "old")], "42P01", [(1, "old")], "42P01"), [(2, "new")], [(1, "old")], "42P01", ["[(1, 'old')]", "[(2, 'new')]"]),
+              "quiet": True, "rolled": ("22012", [(1,)], "42P01"), "written": (([(1,)], True), [(1,), (2,)]),
+              "meanwhile": (([(11,)], [(1, 11), (2, 20)], "42P01"), [(1, 11), (2, 20)], "42P01"), "raced": ("40001", "42P01", [(1,)]),
+              "swapped": (([(2,)], [(1,)], [(1,)], [(2,)]), [(2,)], [(1,)]), "swapped, then at once": (([(2,)], [(1,)], [(2,)], [(1,)]), [(2,)], [(1,)])}
+    checks["ALTER TABLE … RENAME TO in a transaction takes effect at COMMIT (T3c, leader and follower): dbt's table swap is one commit, others read the old table until it and the new one after, never none; ROLLBACK, a failed statement and ROLLBACK TO leave the table as it was; the transaction reads both by their new names; no notice"] = \
+        all({k: t3c[d][k] for k in ("swap", "quiet", "rolled")} == {k: want3c[k] for k in ("swap", "quiet", "rolled")} for d in ("leader", "follower"))
+    checks["… a write to a renamed table takes the rename at once first, with a notice, and is then the transaction's; another session's UPDATE and INSERT meanwhile land and are renamed with it (a key lookup by the new name reads them); another session's RENAME of it meanwhile refuses the COMMIT (40001); three renames that swap two names are one commit, and so are they with DDL that runs at once after them"] = \
+        all({k: t3c[d][k] for k in ("written", "meanwhile", "raced", "swapped", "swapped, then at once")} == {k: want3c[k] for k in ("written", "meanwhile", "raced", "swapped", "swapped, then at once")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step

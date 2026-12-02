@@ -2034,14 +2034,17 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         };
         let target = target.as_ref().filter(|(t, ..)| t == name);
         if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
-            let meta = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
-                Some(m) => crate::txn::read_in(lake, name, m).await?, // (a table this session's transaction made: nobody else's yet; or altered: its ALTERs over the table now)
-                None => lake.cat.parsed(&key, &raw)?, // (only the tables it names: decoding every one was half of a small query's time)
+            let (meta, stored) = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
+                // (a table this session's transaction made: nobody else's yet; or altered: its ALTERs over the table now; or renamed:
+                // the table now, its rows under its old name until COMMIT, `txn::stored_as`)
+                Some(m) => (crate::txn::read_in(lake, name, m).await?, crate::txn::stored_as(lake, name)),
+                None => (lake.cat.parsed(&key, &raw)?, None), // (only the tables it names: decoding every one was half of a small query's time)
             };
+            let stored = stored.as_deref().unwrap_or(name);
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
-                let mut t = named(&ctx, table_read(lake, &ctx, name, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
+                let mut t = named(&ctx, table_read(lake, &ctx, stored, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -2055,7 +2058,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                     continue;
                 }
             }
-            let view = table_read(lake, &ctx, name, &meta, touched || named_sys, upto, held, scope).await?;
+            let view = table_read(lake, &ctx, stored, &meta, touched || named_sys, upto, held, scope).await?;
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;

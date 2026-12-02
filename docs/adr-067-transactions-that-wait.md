@@ -193,6 +193,19 @@ round, DDL in a transaction was refused by name).
      its COMMIT (40001) when the table gives one of those names to another column, or to none, as another session's RENAME
      or DROP COLUMN at once meanwhile does. Before, those rows' values went nowhere (NULL in the renamed column). A move
      that what reads the table by position follows runs at once, as an ADD COLUMN's does. The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
+   - **Amended 12-02 (step 10, T3c: l3/step10-t3c-plan.md):** ALTER TABLE … RENAME TO of a table the transaction hasn't
+     written, made or altered is the transaction's too (`txn::Renamed`, in its savepoints too), so dbt's table swap
+     (`x → x__dbt_backup, x__dbt_tmp → x`, then COMMIT) is one commit. Its checks run as it comes, against the lake and the
+     transaction's own names (`ddl::renamable`); its statements then read the table by its new name (its rows as the lake
+     has them under the old one, `txn::stored_as`) and no table by the old one, and everyone else reads it by its old name
+     until COMMIT. A rename of a renamed table renames it on (`a → b → c` is `a → c`). A write to it (and a COPY) runs the
+     transaction's renames at once first, with a notice, as DDL that runs at once does (`txn::renamed_first`), and is then
+     kept as any write. It takes no lock: at COMMIT, under the lake's lock, it must be the table the RENAME read (`txn::Read`) and
+     its new name free but for what the commit drops or renames (40001 otherwise); its checks run again, its rows go to
+     files and its appends are held (`ddl::still`), and its entries move in the commit with the rest (`ddl::move_entry`;
+     a key one rename deletes and another puts is put, so `a → b, b → a` swaps them; each share changed once). DDL that
+     runs at once runs the transaction's drops, then its renames (a swap through a name of its own), tables and ALTERs at
+     once first. A view's rename runs at once.
    - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.

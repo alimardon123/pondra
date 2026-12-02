@@ -1739,33 +1739,65 @@ async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
 /// old name reads whatever takes that name next (dbt's rename-and-replace); a share hands out the
 /// renamed table, under the name it had there.
 async fn rename(lake: &Lake, name: &str, to: &str) -> Result<Value> {
-    let name = local(lake, name).ok_or_else(|| anyhow::anyhow!("{name} is an attached lake's: rename it from a node of that lake"))?;
-    let to = match to.split('.').collect::<Vec<_>>()[..] {
-        [t] => join(split(&name).0, t), // (Postgres: the same schema)
-        _ => local(lake, to).ok_or_else(|| anyhow::anyhow!("{to}: a table is renamed within its lake"))?,
-    };
-    let to = new_name(lake, &to).await?;
-    let taken = lake.cat.get::<TableMeta>(&table_key(&to)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(&to)).await?.is_some()
-        || lake.cat.get::<Value>(&crate::views::view_key(&to)).await?.is_some();
-    ensure!(!taken, "{to} exists already");
+    let (name, to) = rename_names(lake, name, to).await?;
+    ensure!(!taken(lake, &to).await?, "{to} exists already");
     unclaimed(lake, &to).await?;
     if let Some(v) = lake.cat.get::<StoredView>(&query_key(&name)).await? {
         made_from(lake, &name, "rename").await?;
         lake.cat.commit(vec![(query_key(&to), json(&v))], &[query_key(&name)]).await?;
         return Ok(j!({"view": name, "renamed": to}));
     }
-    table_only(lake, &name, "renamed").await?;
-    ensure!(!crate::sys::hidden(&name), "{name} is written by Pondra alone");
-    ensure!(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some(), "no table or view {name}");
-    no_followers(lake, &name, "they follow it by name").await?;
+    renamable(lake, &name).await?;
     // Its rows in the log go to files, so none is left under the old name; its changed rows' old
     // versions (`{name}$deleted`) too, or they would show again. Appends wait meanwhile, then go to
     // whatever has the name, or are refused if nothing does.
     let _held = still(lake, &[name.clone(), crate::sys::deleted(&name)]).await?;
-    let (mut puts, gone) = move_entry(lake, &name, &to, |_| {}).await?;
-    puts.extend(crate::shares::tables_moved(lake, &[(name.as_str(), Some(to.as_str()))]).await?.0); // (shared under the name it had)
+    let (puts, gone) = moved(lake, &[(&name, &to)], &[]).await?;
     lake.cat.commit(puts, &gone).await?;
     Ok(j!({"table": name, "renamed": to}))
+}
+
+/// The names `ALTER TABLE name RENAME TO to` means: this lake's `name`, and `to`, in `name`'s schema unless it names one (as
+/// Postgres has it). At once (`rename`) and in a transaction (`txn::kept_ddl`).
+pub(crate) async fn rename_names(lake: &Lake, name: &str, to: &str) -> Result<(String, String)> {
+    let name = local(lake, name).ok_or_else(|| anyhow::anyhow!("{name} is an attached lake's: rename it from a node of that lake"))?;
+    let to = match to.split('.').collect::<Vec<_>>()[..] {
+        [t] => join(split(&name).0, t), // (Postgres: the same schema)
+        _ => local(lake, to).ok_or_else(|| anyhow::anyhow!("{to}: a table is renamed within its lake"))?,
+    };
+    let to = new_name(lake, &to).await?;
+    Ok((name, to))
+}
+
+/// Does the lake have a table or view called `name`? (A sequence's or an index's name: `unclaimed`.)
+pub(crate) async fn taken(lake: &Lake, name: &str) -> Result<bool> {
+    Ok(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
+        || lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some())
+}
+
+/// What a table's rename asks of it, at once (`rename`) and at a transaction's COMMIT (`txn::write_changes`): a table of its
+/// own (not part of a materialized view), not one Pondra writes alone, that nothing follows by name.
+pub(crate) async fn renamable(lake: &Lake, name: &str) -> Result<()> {
+    table_only(lake, name, "renamed").await?;
+    ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
+    ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some(), "no table or view {name}");
+    no_followers(lake, name, "they follow it by name").await
+}
+
+/// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
+/// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
+/// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
+/// appends held (`still`) first.
+pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut puts, mut gone) = (vec![], vec![]);
+    for (from, to) in renames {
+        let (p, g) = move_entry(lake, from, to, |_| {}).await?;
+        puts.extend(p);
+        gone.extend(g);
+    }
+    let moves: Vec<(&str, Option<&str>)> = dropped.iter().map(|d| (*d, None)).chain(renames.iter().map(|(f, t)| (*f, Some(*t)))).collect();
+    puts.extend(crate::shares::tables_moved(lake, &moves).await?.0);
+    Ok((puts, gone))
 }
 
 /// A table's entries under another name (`rename`, `replace`): its entry and its `$deleted` entry move, each with the folder it
