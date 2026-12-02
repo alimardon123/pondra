@@ -234,6 +234,71 @@ impl ScalarUDFImpl for SparkDecode {
     }
 }
 
+/// Spark's `encode(s, charset)`: the text's bytes in the charset (`CHARSETS`, as Spark's), an error where a character
+/// has none there, as Spark 4's encode raises. Java's UTF-16 writes its byte-order mark first, big-endian; its UTF-32 none.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkEncode {
+    signature: Signature,
+}
+
+impl SparkEncode {
+    pub(super) fn new() -> Self {
+        SparkEncode { signature: signature() }
+    }
+}
+
+impl ScalarUDFImpl for SparkEncode {
+    fn name(&self) -> &str {
+        "spark_encode"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [_, c] if text(c) || c.is_null() => Ok(vec![DataType::Utf8, DataType::Utf8]), // (anything else is its text, as Spark casts it)
+            [_, c] => plan_err!("encode(s, charset): a charset's name, not {}", super::functions::spark_type(c)),
+            _ => plan_err!("encode takes two arguments: encode(s, charset)"),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Binary)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let [texts, charsets] = [0, 1].map(|i| args.args[i].to_array(n));
+        let (texts, charsets) = (texts?, charsets?);
+        let (texts, charsets) = (texts.as_string::<i32>(), charsets.as_string::<i32>());
+        let mut out = datafusion::arrow::array::BinaryBuilder::new();
+        for r in 0..n {
+            if texts.is_null(r) || charsets.is_null(r) {
+                out.append_null();
+                continue;
+            }
+            match encoded(texts.value(r), charsets.value(r)) {
+                Ok(b) => out.append_value(b),
+                Err(why) => return exec_err!("{why}"),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(out.finish())))
+    }
+}
+
+/// A text's bytes in `charset`, as Java writes them.
+fn encoded(s: &str, charset: &str) -> std::result::Result<Vec<u8>, String> {
+    let none = |c: char| format!("encode(…, '{charset}'): {c:?} has no bytes in {charset} (Spark's encode refuses it)");
+    let narrow = |top: u32| s.chars().map(|c| if (c as u32) <= top { Ok(c as u8) } else { Err(none(c)) }).collect();
+    match charset.to_ascii_uppercase().as_str() {
+        "UTF-8" => Ok(s.as_bytes().to_vec()),
+        "US-ASCII" => narrow(0x7F),
+        "ISO-8859-1" => narrow(0xFF),
+        "UTF-16" | "UTF-16BE" => Ok((if charset.eq_ignore_ascii_case("UTF-16") { vec![0xFE, 0xFF] } else { vec![] }).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect()),
+        "UTF-16LE" => Ok(s.encode_utf16().flat_map(u16::to_le_bytes).collect()),
+        "UTF-32" => Ok(s.chars().flat_map(|c| (c as u32).to_be_bytes()).collect()),
+        _ => Err(format!("encode(…, '{charset}'): the charsets are {}, as Spark's", CHARSETS.join(", "))),
+    }
+}
+
 /// Spark's `validate_utf8(s)` and `try_validate_utf8(s)`: the text, where its bytes are UTF-8; else an error, or NULL.
 /// Text here is UTF-8 always, so a text is itself; bytes are read as UTF-8 (`is_valid_utf8` and `make_valid_utf8` are
 /// datafusion_spark's).
@@ -411,5 +476,19 @@ mod tests {
         assert_eq!(decoded(&[0, 0x61], "UTF-16").as_deref(), Ok("a"));
         assert_eq!(decoded(&[0, 0, 0, 0x61], "UTF-32").as_deref(), Ok("a"));
         assert!(decoded(b"a", "EBCDIC").unwrap_err().contains("US-ASCII"));
+    }
+
+    #[test]
+    fn encode_writes_spark_s_charsets_as_java_does() {
+        assert_eq!(encoded("abc", "utf-8"), Ok(b"abc".to_vec()));
+        assert_eq!(encoded("é", "ISO-8859-1"), Ok(vec![0xE9]));
+        assert!(encoded("é", "US-ASCII").unwrap_err().contains("no bytes in US-ASCII"));
+        assert_eq!(encoded("a", "UTF-16"), Ok(vec![0xFE, 0xFF, 0, 0x61])); // (Java's mark first, big-endian)
+        assert_eq!(encoded("a", "UTF-16LE"), Ok(vec![0x61, 0]));
+        assert_eq!(encoded("a", "UTF-32"), Ok(vec![0, 0, 0, 0x61]));
+        for c in CHARSETS {
+            assert_eq!(decoded(&encoded("ab", c).unwrap(), c).as_deref(), Ok("ab"), "{c}");
+        }
+        assert!(encoded("a", "EBCDIC").unwrap_err().contains("US-ASCII"));
     }
 }

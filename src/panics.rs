@@ -49,7 +49,8 @@ async fn caught<T>(busy: crate::node_state::Busy, depth: usize, f: impl Future<O
 /// query task ahead of it (a writer beside 400 dashboard clients landed 2,860 rows a second of
 /// 22,000). A request runs where it came in while no other has run for [`LONG`]: the hop wakes a
 /// parked thread each way, which cost pgbench's four clients, whose statements take a millisecond
-/// or two, a sixth of their transactions. Dropped, as when its client goes, it stops the work.
+/// or two, a sixth of their transactions. Its plan's partition tasks run on the queries' runtime
+/// either way (`spawns::off_node`). Dropped, as when its client goes, it stops the work.
 ///
 /// A `stoppable` request is one the node may stop for memory (`oom.rs`), where the node has a line to
 /// stop it at: then it answers [`crate::oom::OOM`] and its future is dropped, its memory let go, and its

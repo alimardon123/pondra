@@ -190,9 +190,17 @@ pub(crate) fn parse_expr(sql: &str) -> Result<Expr> { Ok(Parser::new(&GenericDia
 
 pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
 
-/// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's).
-pub(crate) static FROM_FIRST: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)(?:^|[(;]|\bas)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b").expect("a regex"));
+/// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's, an INSERT's rows
+/// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
+/// columns, so an INSERT's rows were all NULL (12-01: `INSERT INTO t FROM (SELECT 2 AS id)` wrote a row of NULLs).
+pub(crate) static FROM_FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r#"(?is)(?:^|[(;]|\bas|\b(?:union|intersect|except)(?:\s+(?:all|distinct))?"#,
+        r#"|\binsert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*(?:\s*\([^()]*\))?)"#,
+        r"\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b"
+    ))
+    .expect("a regex")
+});
 
 /// DuckDB's `FROM t` with no SELECT is `SELECT * FROM t` (DataFusion took it as no columns at all).
 fn select_star(body: &mut ast::SetExpr) {
@@ -930,6 +938,15 @@ impl VisitorMut for Expander<'_> {
             Err(e) => return ControlFlow::Break(e),
             Ok(false) => {}
         }
+        if let TableFactor::Table { name, args: Some(_), .. } = &*t {
+            if self.find(name, Kind::Table).is_none() {
+                match crate::change_feed::table_factor(self.name, t) { // (`changes(t)`, M4, unless a table macro of that name is the caller's)
+                    Ok(true) => return ControlFlow::Continue(()),
+                    Err(e) => return ControlFlow::Break(e),
+                    Ok(false) => {}
+                }
+            }
+        }
         match crate::ext_names::table(t) {
             Ok(Some(files)) => {
                 if let TableFactor::Table { name, args, .. } = t {
@@ -1010,4 +1027,27 @@ pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Resul
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_from_first_query_is_seen_wherever_duckdb_takes_one() {
+        let seen = |s: &str| super::FROM_FIRST.is_match(s);
+        for s in [
+            "FROM t",
+            "SELECT * FROM (FROM t)",
+            "CREATE TABLE c AS FROM t",
+            "INSERT INTO t FROM (SELECT 1 AS a)",
+            "insert into s.t (a, b) from u",
+            "INSERT OR REPLACE INTO \"my t\".x FROM u",
+            "SELECT 1 UNION ALL FROM t",
+            "SELECT 1 EXCEPT FROM t",
+        ] {
+            assert!(seen(s), "{s}");
+        }
+        for s in ["SELECT a FROM t", "DELETE FROM t", "UPDATE t SET a = 1 FROM u", "INSERT INTO t SELECT a FROM u", "INSERT INTO t (a) SELECT a FROM u", "SELECT * EXCEPT (a) FROM t"] {
+            assert!(!seen(s), "{s}");
+        }
+    }
 }

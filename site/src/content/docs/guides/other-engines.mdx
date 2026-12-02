@@ -176,7 +176,10 @@ Spark does the same through the catalog: `INSERT INTO lake.default.events SELECT
 `df.writeTo("lake.default.events").append()`.
 
 Each commit lands once: a writer whose snapshot is stale gets `409` and retries on top of the new
-version, and a commit sent twice is applied once.
+version, and a commit sent twice is applied once. The table the writer loads again still lists the
+snapshot it started from, even when a later version merged or rewrote that snapshot's files, for
+half of `--retain-secs` after that version, while those files are surely kept: the writer looks it
+up before it tries again.
 
 **Checked, from each file's footer:** its row count is the one its manifest says, its columns have
 the table's types, a `NOT NULL` column holds no NULL, and in a partitioned table the file holds one

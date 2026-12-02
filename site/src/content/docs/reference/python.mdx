@@ -283,7 +283,7 @@ others read by name, and returns it as a frame. `query` is SQL or a frame.
 | `materialized=True` | keep it up to date with each new row (`CREATE MATERIALIZED VIEW`) instead of running the query when it is read |
 | `temporary=True` | the view is this connection's only, until `close()` |
 | `replace` | for a stored view, `False` refuses to replace one that exists |
-| `**options` | the options of a materialized view: `window`, `size_secs`, `slide_secs`, `lateness_secs`, `session`, `gap_secs`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
+| `**options` | the options of a materialized view: `lateness`, `idle`, `emit`, `refresh`, `lag`, `history`, `sequence_by`, `delete_when`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```python
 db.view("big_orders", "SELECT * FROM orders WHERE amount > 5")
