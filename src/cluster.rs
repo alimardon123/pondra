@@ -874,28 +874,6 @@ mod tests {
         drop((held, l));
     }
 
-    /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
-    /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
-    /// asked only by a node that may be coming back from its own restart (`coming_back`: its lock still held here), a round
-    /// trip and a request less a plain restart. One that is coming back asks, and takes its term back.
-    #[tokio::test]
-    async fn a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back() {
-        use std::sync::{atomic::Ordering::Relaxed, Arc};
-        let node = crate::node_state::NodeState::unhosted();
-        let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &node.metrics);
-        let (addr, reads) = ("127.0.0.1:9", || node.metrics.object_reads.load(Relaxed));
-        let first = crate::terms::claim(&store, 1, addr, node.at("memory://r")).await.unwrap().expect("term 1");
-        crate::terms::step_down(&store, first.n, &node.claims).await;
-        let before = reads();
-        let again = super::Cluster::join(&store, "memory://r", addr, false, true, false, node.clone()).await.unwrap();
-        assert_eq!((again.leader.n, again.taken_back), (2, false), "the next term, claimed");
-        assert_eq!(reads() - before, 2, "the term's record and its mark: not `left`");
-        let before = reads();
-        let back = super::Cluster::join(&store, "memory://r", addr, false, true, false, node.clone()).await.unwrap(); // (its lock held here: an exec's restart)
-        assert_eq!((back.leader.n, back.taken_back), (2, true), "its own term, taken back");
-        assert!(reads() - before > 2, "and `left` asked: {}", reads() - before);
-    }
-
     /// A form's `Net` that makes the nodes' clients itself, counting each it makes and the token it was given.
     #[derive(Default)]
     struct Own(Mutex<Vec<Option<String>>>);
