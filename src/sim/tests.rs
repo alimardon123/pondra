@@ -1283,6 +1283,47 @@ async fn a_join_in_a_spread_step_prunes_the_scans_below_it_as_on_one_node() {
     }
 }
 
+/// A join within a shuffled job's step checks its keys before a costly filter on its probe side, as on one node (step 11.8c:
+/// `KeysBelow::in_step` and `KeysUnused` around the step's pushdown, `spmd::filtered`): the sales filter of six conditions,
+/// under the member's share of sales (`ShareExec`), gets a `KeysExec` under it in the step that reads sales and joins the
+/// red items of a small table, and the answer is one node's. (Planned whole, a spread query puts none: a join's keys would
+/// reach rows of an earlier step.)
+#[tokio::test(start_paused = true)]
+async fn a_join_in_a_spread_step_checks_its_keys_before_a_costly_filter_as_on_one_node() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE item (id BIGINT, color VARCHAR)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO sales SELECT i, i % 13, i % 5 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+        }
+        // (a small table, the join's build side: sales, under its costly filter, is the probe)
+        c.sql(0, "INSERT INTO item SELECT i, CASE WHEN i IN (17, 23, 31) THEN 'red' ELSE 'blue' END FROM generate_series(0, 39) AS s(i)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "sales").await == Some(4000) && count(&c, m, "item").await == Some(40) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s.store, count(*) AS n, sum(s.qty) AS q FROM sales s JOIN item i ON s.item = i.id WHERE i.color = 'red' \
+                 AND s.qty <> 4 AND s.store <> 12 AND s.item % 7 <> 5 AND s.qty + s.store <> 100 AND s.store * 2 <> 30 AND s.qty * 3 <> 7 \
+                 GROUP BY s.store ORDER BY s.store";
+        let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+        let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+        assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let steps: Vec<String> = rows(&answer).iter().filter(|r| r["plan_type"].as_str().is_some_and(|t| t.starts_with("step "))).map(|r| r["plan"].as_str().unwrap().to_string()).collect();
+        assert!(steps.iter().any(|p| p.contains("ExchangeExec")), "seed {seed}: a shuffled job: {steps:#?}");
+        let keys: Vec<&str> = steps.iter().flat_map(|p| p.lines()).filter(|l| l.contains("KeysExec")).collect();
+        assert!(!keys.is_empty() && keys.iter().all(|l| l.contains("DynamicFilter")), "seed {seed}: the join's keys checked under the sales filter: {steps:#?}");
+    }
+}
+
 /// A shuffle's kept buckets are a cache on each member's memory line (step 11.6), the first to give back: asked for memory
 /// while a spread join runs one step after another, a member writes kept buckets to its disk before any other cache gives
 /// a byte, and the join answers as it does on one node, its steps reading what was written from that disk. Whether a look

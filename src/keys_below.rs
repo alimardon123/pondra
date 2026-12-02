@@ -414,6 +414,13 @@ impl PhysicalOptimizerRule for KeysBelow {
     }
 }
 
+/// Whether `plan` passes its input's rows as they are, for the search down a join's probe side: a member's share of a
+/// table too (`spmd::ShareExec`), which a spread step's scans sit under (`KeysBelow::in_step`).
+fn passes(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>()
+        || plan.is::<crate::spmd::ShareExec>()
+}
+
 /// `plan` with a `KeysExec` under the first grouping aggregate reached through operators that pass rows as they
 /// are; None when there is none.
 fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -429,8 +436,7 @@ fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Execu
         let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(a.input().clone(), vec![]));
         return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys])?));
     }
-    let passes = plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>();
-    if !passes {
+    if !passes(plan) {
         return Ok(None);
     }
     let [child] = plan.children()[..] else { return Ok(None) };
@@ -450,8 +456,7 @@ fn under_filter(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Executio
             return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys])?));
         }
     }
-    let passes = plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>();
-    if !passes {
+    if !passes(plan) {
         return Ok(None);
     }
     let [child] = plan.children()[..] else { return Ok(None) };
