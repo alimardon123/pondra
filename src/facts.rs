@@ -72,7 +72,9 @@ fn create(s: &str) -> Option<Stmt> {
     let (items, close) = list(s, open)?;
     let materialized = c.get(3).is_some();
     // A materialized view's CHECK items are its expectations (`views::constraints`), not facts.
-    let is_fact = |item: &str| ITEM.captures(item).is_some_and(|k| !k[2].eq_ignore_ascii_case("CHECK") || !materialized);
+    // (and its PRIMARY KEY, unless said NOT ENFORCED, is the key it keeps its rows by, with its SCD type: M10)
+    let kept_key = |item: &str, k: &regex::Captures| materialized && k[2].to_ascii_uppercase().starts_with("PRIMARY") && !item.to_ascii_uppercase().contains("NOT ENFORCED");
+    let is_fact = |item: &str| ITEM.captures(item).is_some_and(|k| (!k[2].eq_ignore_ascii_case("CHECK") || !materialized) && !kept_key(item, &k));
     let (facts, rest): (Vec<&str>, Vec<&str>) = items.into_iter().partition(|i| is_fact(*i));
     if facts.is_empty() {
         return None;

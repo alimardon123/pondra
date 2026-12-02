@@ -231,7 +231,7 @@ pub fn producers(name: &str) -> Vec<String> {
 }
 
 /// `CREATE MATERIALIZED VIEW … WITH (lateness = '10 seconds', idle = '1 minute') AS … EMIT FINAL`,
-/// `WITH (refresh = 'full', lag = '5 minutes')`, `WITH (history = 'id', sequence_by = 'at')` or
+/// `WITH (refresh = 'full', lag = '5 minutes')`, `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)` or
 /// `WITH (join = 'streams', time = 'ts', within_secs = 600)`, as `POST /views/{v}?…` takes them too;
 /// a view made before keeps the retired ones it was made with (`retired`). A materialized view's
 /// options (`options`).
@@ -272,7 +272,10 @@ pub enum Refresh {
 /// The options a user writes in a materialized view's `WITH (…)`, as the docs list them: the others `options` reads are
 /// its own (`emit`, from EMIT FINAL; `expect`, from its CONSTRAINTs), a sliding window's, or retired (`retired`), kept for
 /// the views made with them.
-pub const WRITTEN: [&str; 10] = ["lateness", "idle", "refresh", "lag", "history", "sequence_by", "delete_when", "join", "time", "within_secs"];
+pub const WRITTEN: [&str; 11] = ["scd", "sequence_by", "delete_when", "track", "lateness", "idle", "refresh", "lag", "join", "time", "within_secs"];
+
+/// The option its list's `PRIMARY KEY (…)` gives (M10): not one a user writes in WITH.
+pub const KEY: &str = "__key";
 
 /// A materialized view's options as a user writes them (SQL's `WITH (…)`, `POST /views/{v}?…`), refused where an older
 /// form is retired (M16), naming the form that took its place. A view made with one before keeps working: `options` still
@@ -294,11 +297,19 @@ pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if kv.contains_key("expect") {
         return refused("expect is retired: name each check before AS: CREATE MATERIALIZED VIEW v (CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW) AS …".into());
     }
+    if let Some(k) = kv.get("history") {
+        let by = kv.get("sequence_by").map_or("at".to_string(), |s| crate::objects::ident(s.trim()));
+        let gone = kv.get("delete_when").map_or(String::new(), |d| format!(", delete_when = {}", crate::text::literal(d)));
+        return refused(format!("history is retired: give the view its key and SCD type 2, every version of each key kept: CREATE MATERIALIZED VIEW v (PRIMARY KEY ({})) WITH (scd = 2, sequence_by = {by}{gone}) AS …", k.trim()));
+    }
+    if kv.contains_key(KEY) {
+        return refused(format!("{KEY} is no option: the key goes in the view's list, CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, …) AS …"));
+    }
     Ok(())
 }
 
 pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Options> {
-    const KNOWN: [&str; 18] = ["lateness", "idle", "emit", "window", "size_secs", "slide_secs", "lateness_secs", "session", "gap_secs", "join", "time", "within_secs", "expect", "history", "sequence_by", "delete_when", "refresh", "lag"];
+    const KNOWN: [&str; 21] = ["lateness", "idle", "emit", "window", "size_secs", "slide_secs", "lateness_secs", "session", "gap_secs", "join", "time", "within_secs", "expect", "history", "sequence_by", "delete_when", "refresh", "lag", "scd", "track", KEY];
     if let Some(k) = kv.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         bail!("{k}: a materialized view's options are {}", WRITTEN.join(", "));
     }
@@ -339,12 +350,13 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
         None => vec![],
     };
     let list = |v: &str| v.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect::<Vec<_>>();
-    let history = kv.get("history").map(|k| Ok::<_, anyhow::Error>(History {
-        key: list(k),
-        sequence_by: kv.get("sequence_by").cloned().context("history = '…' keeps versions in an order: sequence_by = 'a column' (a time, or a number that grows)")?,
+    let key = scd_key(kv)?.or_else(|| kv.get("history").cloned()); // (`history = 'id'`: a view made before M10)
+    let history = key.map(|k| Ok::<_, anyhow::Error>(History {
+        key: list(&k),
+        sequence_by: kv.get("sequence_by").cloned().context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
         deletes: kv.contains_key("delete_when"),
     })).transpose()?;
-    ensure!(history.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with history = 'key columns'");
+    ensure!(history.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
     let refresh = match kv.get("refresh").map(|r| r.trim().to_lowercase().replace(['_', '-'], " ")) {
         Some(r) if r == "incremental" => Some(Refresh::Incremental),
         Some(r) if r == "by key" => Some(Refresh::ByKey),
@@ -356,10 +368,53 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     ensure!(lag_secs.is_none() || refresh != Some(Refresh::Incremental), "lag spaces out the runs of a view that runs its query again: an incremental view is current in each write's commit");
     Ok(Options { emit, sessions, join, expect, history, delete_when: kv.get("delete_when").cloned(), once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, from: vec![], written: None })
 }
+// A history view's deletes: a column of its rows saying which versions end their key, around its query as written.
+const HISTORY_HEAD: &str = "SELECT *, coalesce((";
+const HISTORY_MID: &str = "), false) AS \"__delete\" FROM (";
+const HISTORY_TAIL: &str = ") AS __history";
+
+/// A history view's stored query, apart: its `delete_when` condition and its query as written (`SHOW CREATE`). None: no
+/// deletes column around it.
+pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
+    let rest = sql.strip_prefix(HISTORY_HEAD)?.strip_suffix(HISTORY_TAIL)?;
+    let at = rest.find(HISTORY_MID)?;
+    Some((&rest[..at], &rest[at + HISTORY_MID.len()..]))
+}
+
+/// A view's key and SCD type (M10, approved 12-02 02:11): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when
+/// = gone)` keeps every version of each key, as `history = 'id'` did, so its key. Type 1 (the newest row of each key, the
+/// default once there is a key) and type 0 (its first), a version from each commit without `sequence_by`, and `track`
+/// come with step 11's keeping by key: refused until then (0A000), each naming what keeps such rows today.
+fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<String>> {
+    let Some(key) = kv.get(KEY) else {
+        if kv.contains_key("scd") || kv.contains_key("track") {
+            return Err(coded("42601", "scd says how much of each key's past a view keeps: give it its key, CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …"));
+        }
+        return Ok(None);
+    };
+    if kv.contains_key("history") {
+        return Err(coded("42601", "history and a PRIMARY KEY say the same: give the key alone, with scd = 2"));
+    }
+    let soon = |what: &str| Err(coded("0A000", format!("{what} comes with keeping views by key (step 11)")));
+    match kv.get("scd").map(|s| s.trim()) {
+        Some("2") => {}
+        None | Some("1") => return soon(&format!("A view of the newest row of each key (scd = 1, the default with a key): until then a keyed table keeps it, CREATE TABLE t (…, PRIMARY KEY ({key})) SEQUENCE BY at, or scd = 2 keeps every version")),
+        Some("0") => return soon("A view of each key's first row (scd = 0): until then scd = 2 keeps every version, the first among them"),
+        Some(other) => return Err(coded("22023", format!("scd = {other}: 0 (each key's first row), 1 (its newest) or 2 (every version)"))),
+    }
+    if kv.contains_key("track") {
+        return soon("track (a new version only when these columns change): until then leave it out");
+    }
+    if !kv.contains_key("sequence_by") {
+        return soon("A version from each commit, without sequence_by: until then sequence_by = a column of the query (a time, or a number that grows) orders them");
+    }
+    Ok(Some(key.clone()))
+}
+
 /// `CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) [ON VIOLATION DROP ROW | FAIL], …) AS …`:
 /// the statement without its expectations, and them (`EXPECT (…)` too, Databricks' word; a column
 /// named in the list stays). None: no such list.
-pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
+pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>, Option<Vec<String>>)>> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     let head = sql.trim_start().chars().take(64).collect::<String>().to_uppercase();
     if !head.starts_with("CREATE") || !head.contains("MATERIALIZED") {
@@ -412,7 +467,7 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
     };
     items.push(item);
     let text = |a: usize, b: usize| tokens[solid[a]..=solid[b]].iter().map(|t| t.to_string()).collect::<String>();
-    let (mut columns, mut expect) = (vec![], vec![]);
+    let (mut columns, mut expect, mut key) = (vec![], vec![], None::<Vec<String>>);
     for it in items.into_iter().filter(|it| !it.is_empty()) {
         let (mut k, mut name) = (it[0], None);
         if word(k) == "CONSTRAINT" {
@@ -422,6 +477,16 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
                 _ => bail!("CONSTRAINT <name> CHECK (…)"),
             });
             k += 2;
+        }
+        // (`PRIMARY KEY (id)`: the key it keeps its rows by, its SCD type in WITH (scd = …): M10. Said NOT ENFORCED, it is a
+        // fact about its rows instead, which `facts::parse` took)
+        if word(k) == "PRIMARY" && word(k + 1) == "KEY" {
+            let last = *it.last().unwrap_or(&k);
+            ensure!(is(k + 2, Token::LParen) && is(last, Token::RParen) && last > k + 3, "PRIMARY KEY (…): the key's columns in parentheses");
+            ensure!(key.is_none(), "a materialized view has one PRIMARY KEY");
+            let cols = text(k + 3, last - 1);
+            key = Some(cols.split(',').map(|c| crate::text::object_of(c.trim())).filter(|c| !c.is_empty()).collect());
+            continue;
         }
         let on = match word(k).as_str() {
             "CHECK" => OnViolation::Fail,
@@ -460,12 +525,12 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
         let name = name.unwrap_or_else(|| check_name(&view, &check, on, &expect));
         expect.push(Expect { name, check, on });
     }
-    if expect.is_empty() {
+    if expect.is_empty() && key.is_none() {
         return Ok(None);
     }
     let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
     let rest = tokens[solid[close] + 1..].iter().map(|t| t.to_string()).collect::<String>();
-    Ok(Some((format!("{}{list}{rest}", text(0, open - 1)), expect)))
+    Ok(Some((format!("{}{list}{rest}", text(0, open - 1)), expect, key)))
 }
 
 /// A check's name when it is given none (M1): Postgres's, the view's name, the condition's first column, and `check`
@@ -691,7 +756,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     let wrapped;
     let sql = match &delete_when {
         Some(w) => {
-            wrapped = format!("SELECT *, coalesce(({w}), false) AS \"__delete\" FROM ({sql}) AS __history");
+            wrapped = format!("{HISTORY_HEAD}{w}{HISTORY_MID}{sql}{HISTORY_TAIL}");
             wrapped.as_str()
         }
         None => sql,
@@ -838,7 +903,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         ensure!(merge.is_empty(), "a history view keeps every version of each key as it comes: no GROUP BY");
         let has = |c: &str| columns.iter().any(|(n, _)| n == c);
         if let Some(c) = h.key.iter().chain([&h.sequence_by]).find(|c| !has(c)) {
-            bail!("{c}: history = '{}' and sequence_by = '{}' name columns the view's query gives", h.key.join(", "), h.sequence_by);
+            bail!("{c}: PRIMARY KEY ({}) and sequence_by = {} name columns the view's query gives", h.key.join(", "), h.sequence_by);
         }
         ensure!(!has("__start_at") && !has("__end_at"), "__start_at and __end_at are a history view's own columns: name yours something else");
     }
@@ -2666,10 +2731,10 @@ mod tests {
     /// number after it when taken; M19: EXPECT takes no ON VIOLATION, which names the CHECK form.
     #[test]
     fn checks_are_named_from_their_condition_and_expect_takes_no_on_violation() {
-        let (_, got) = constraints("CREATE MATERIALIZED VIEW sales.silver (CHECK (amount > 0) ON VIOLATION DROP ROW, EXPECT (o.buyer IS NOT NULL), CHECK (amount < 1000), CONSTRAINT mine CHECK (1 = 1)) AS SELECT * FROM t").unwrap().unwrap();
+        let (_, got, _) = constraints("CREATE MATERIALIZED VIEW sales.silver (CHECK (amount > 0) ON VIOLATION DROP ROW, EXPECT (o.buyer IS NOT NULL), CHECK (amount < 1000), CONSTRAINT mine CHECK (1 = 1)) AS SELECT * FROM t").unwrap().unwrap();
         let named: Vec<(&str, OnViolation)> = got.iter().map(|e| (e.name.as_str(), e.on)).collect();
         assert_eq!(named, [("silver_amount_check", OnViolation::Drop), ("silver_buyer_expect", OnViolation::Keep), ("silver_amount_check1", OnViolation::Fail), ("mine", OnViolation::Fail)]);
-        let (_, got) = constraints("CREATE MATERIALIZED VIEW v (CHECK (1 = 1)) AS SELECT 1").unwrap().unwrap();
+        let (_, got, _) = constraints("CREATE MATERIALIZED VIEW v (CHECK (1 = 1)) AS SELECT 1").unwrap().unwrap();
         assert_eq!(got[0].name, "v_check", "a condition with no column");
         let e = constraints("CREATE MATERIALIZED VIEW v (CONSTRAINT c EXPECT (x > 0) ON VIOLATION DROP ROW) AS SELECT 1 AS x").unwrap_err().to_string();
         assert!(e.contains("CHECK (…) ON VIOLATION DROP ROW"), "{e}");
@@ -2696,6 +2761,42 @@ mod tests {
         let old = options(&kv(&[("window", "w"), ("size_secs", "60"), ("lateness_secs", "10")])).unwrap();
         assert!(old.emit.is_some_and(|e| (e.size_secs, e.lateness_secs) == (60, 10)) && options(&kv(&[("session", "ts")])).unwrap().sessions.is_some());
         assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are lateness, idle, refresh, lag"));
+    }
+
+    /// M10: a view's PRIMARY KEY comes out of its list beside its checks, and with scd = 2 and sequence_by keeps every version
+    /// of each key, as `history = 'id'` did (still read from a view made with it); what step 11 brings is refused by code,
+    /// and the older option names the new form.
+    #[test]
+    fn a_views_key_with_scd_2_keeps_every_version() {
+        let (rest, expect, key) = constraints("CREATE MATERIALIZED VIEW c (PRIMARY KEY (id, \"Region\"), CHECK (x > 0)) WITH (scd = 2, sequence_by = at) AS SELECT 1").unwrap().unwrap();
+        assert_eq!((key, expect.len()), (Some(vec!["id".to_string(), "Region".to_string()]), 1));
+        assert!(rest.starts_with("CREATE MATERIALIZED VIEW c WITH") || rest.starts_with("CREATE MATERIALIZED VIEW c  WITH"), "{rest}");
+        assert!(constraints("CREATE MATERIALIZED VIEW c (PRIMARY KEY (a), PRIMARY KEY (b)) AS SELECT 1").is_err(), "one key");
+        let kv = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        let h = options(&kv(&[(KEY, "id, region"), ("scd", "2"), ("sequence_by", "at"), ("delete_when", "op = 'D'")])).unwrap().history.unwrap();
+        assert_eq!((h.key, h.sequence_by.as_str(), h.deletes), (vec!["id".to_string(), "region".to_string()], "at", true));
+        let old = options(&kv(&[("history", "id"), ("sequence_by", "at")])).unwrap().history.unwrap();
+        assert_eq!(old.key, ["id"], "a view made with history = 'id' is read as before");
+        let code = |pairs: &[(&str, &str)]| {
+            let e = options(&kv(pairs)).err().expect("refused");
+            (e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()).map(|c| c.0), format!("{e:#}"))
+        };
+        for (pairs, want, says) in [
+            (&[("scd", "2"), ("sequence_by", "at")][..], "42601", "give it its key"),
+            (&[(KEY, "id"), ("history", "id"), ("scd", "2"), ("sequence_by", "at")], "42601", "say the same"),
+            (&[(KEY, "id")], "0A000", "scd = 1"),
+            (&[(KEY, "id"), ("scd", "1")], "0A000", "keyed table keeps it"),
+            (&[(KEY, "id"), ("scd", "0"), ("sequence_by", "at")], "0A000", "first row"),
+            (&[(KEY, "id"), ("scd", "3")], "22023", "0 (each key's first row)"),
+            (&[(KEY, "id"), ("scd", "2"), ("sequence_by", "at"), ("track", "city")], "0A000", "track"),
+            (&[(KEY, "id"), ("scd", "2")], "0A000", "without sequence_by"),
+        ] {
+            let (got, text) = code(pairs);
+            assert!(got == Some(want) && text.contains(says), "{pairs:?}: {got:?} {text}");
+        }
+        let said = retired(&kv(&[("history", "id"), ("sequence_by", "at"), ("delete_when", "op = 'D'")])).unwrap_err();
+        assert!(format!("{said:#}").contains("CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''')"), "{said:#}");
+        assert!(retired(&kv(&[(KEY, "id")])).is_err(), "the key goes in the list, not WITH");
     }
 
     /// One query reads two history views (an entity's history from several sources: the flows guide): each is read under
