@@ -528,7 +528,7 @@ print(spark.range(1).select(
 
 | Name | Does |
 |---|---|
-| `F.to_date(col)`, `F.to_timestamp(col[, format])` | text as a date, and as a timestamp (in Spark's pattern, `yyyy-MM-dd HH:mm:ss`, where one is given). A timestamp is an instant, as Spark's: in a session time zone other than UTC, text, a date and `make_timestamp`'s parts are read in it, and a timestamp's fields (`hour`, `dayofmonth`…), `date_format`, `to_date`, `date_trunc`, a cast to a date or text, and the rows `show` and `collect` give are its wall-clock time there (an epoch count is its own). In the spring gap a time moves past it, and in the autumn overlap it is the earlier instant, as Java reads them. A timestamp in a struct or an array is shown in UTC |
+| `F.to_date(col)`, `F.to_timestamp(col[, format])` | text as a date, and as a timestamp (in Spark's pattern, `yyyy-MM-dd HH:mm:ss`, where one is given). A timestamp is an instant, as Spark's: in a session time zone other than UTC, text, a date and `make_timestamp`'s parts are read in it, and a timestamp's fields (`hour`, `dayofmonth`…), `date_format`, `to_date`, `date_trunc`, a cast to a date or text, and the rows `show` and `collect` give are its wall-clock time there (an epoch count is its own). In the spring gap a time moves past it, and in the autumn overlap it is the earlier instant, as Java reads them. Spark SQL text (`spark.sql`, `F.expr`, `selectExpr` and a filter's text) reads the zone as `F` does. A timestamp in a struct or an array is shown in UTC |
 | `F.year`, `F.quarter`, `F.month`, `F.dayofmonth` (`F.day`), `F.dayofyear`, `F.weekofyear` | the part of a date (or a timestamp, or text of one): the week is ISO's. `year(d)` and the rest in `spark.sql` are the same functions |
 | `F.hour`, `F.minute`, `F.second` | the part of a timestamp |
 | `F.dayofweek(col)`, `F.dayname(col)` | the day of the week, Sunday is 1; its short name, `Mon` to `Sun` |
@@ -801,7 +801,7 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
   node's CSV reader drops a file's empty lines, which PySpark keeps as rows), Spark SQL's `inline` (its columns are named by
   its type, which `spark.sql`'s text doesn't know: `F.inline` has them), and a `select` of two columns of one name.
-- Spark SQL text (`spark.sql`'s queries, `F.expr`, `selectExpr` and a filter's text) doesn't read the session time zone yet: in one other than UTC it raises `NotImplementedError`, rather than read its text and parts as UTC's. Write it with `F`'s functions, which read the zone, or set the zone to UTC.
+- In a session time zone other than UTC, text compared with a timestamp (`ts > '2024-01-01 10:00:00'`, in `F` or Spark SQL) is read as UTC's, where Spark reads it in the zone: write `TIMESTAMP '…'` or `to_timestamp('…')`, which are read in it.
 - `string_agg` of binary gives text, where PySpark gives binary.
 - A node's errors carry PySpark's names, from `pondra.spark.errors`: `AnalysisException` (a name
   that doesn't resolve, as `spark.table("missing")`), `ParseException` and `IllegalArgumentException`,

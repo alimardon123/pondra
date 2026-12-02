@@ -37,7 +37,7 @@ pub use functions::{spark_functions, SPARK};
 /// Pondra's statements, `spark_sql('…')` its table function in a FROM, and `spark_expr('…')` its expression function (an
 /// expression where Pondra's statement has one: pondra.spark's `F.expr`, `selectExpr` and `filter` text). `databricks`
 /// names it too, as DataFusion's dialect setting does.
-pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
+pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, zoned: Some(statements_in), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
 
 /// The front's look of this module (`passes.rs`): `spark_sql` or `spark_expr` in the text means its tree pass may have a
 /// query or an expression to inline.
@@ -75,8 +75,20 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Sta
 
 /// Spark SQL's statements as Pondra's: each read with Spark's grammar, and what Spark means by it turned into Pondra's SQL.
 pub fn statements(text: &str) -> Result<Vec<ast::Statement>> {
+    turned(text, None)
+}
+
+/// Spark SQL's statements as Pondra's, in the session's time zone `zone` (pondra.spark's `spark.sql`, `F.expr` and a
+/// filter's text send it where it isn't UTC: `spark_sql('…', 'America/Los_Angeles')`): text and parts are read in it,
+/// and an instant's fields, format and date are its wall-clock time there, as F's functions read them (`zones::before`).
+pub fn statements_in(text: &str, zone: &str) -> Result<Vec<ast::Statement>> {
+    zones::zone(zone).map_err(|why| crate::codes::coded("22023", format!("Spark SQL: {why}")))?;
+    turned(text, Some(zone))
+}
+
+fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
     let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, text).context("Spark SQL")?);
-    let mut t = Turn { names: &spark_functions().names };
+    let mut t = Turn { names: &spark_functions().names, zone };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
     }
@@ -129,6 +141,7 @@ impl Dialect for Spark {
 
 struct Turn<'a> {
     names: &'a HashMap<String, String>, // Spark's name (or alias) → the name its own version has here
+    zone: Option<&'a str>, // the session's time zone, where it was given (`statements_in`)
 }
 
 impl VisitorMut for Turn<'_> {
@@ -159,13 +172,13 @@ impl VisitorMut for Turn<'_> {
         if let Err(e) = selects(&mut q.body, &mut grouping_ids) {
             return ControlFlow::Break(e);
         }
-        let names = self.names;
+        let (names, zone) = (self.names, self.zone);
         let _ = selects(&mut q.body, &mut |s| {
             for item in s.projection.iter_mut() {
                 let SelectItem::UnnamedExpr(e) = item else { continue };
                 let was = e.to_string();
                 let mut now = e.clone();
-                if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names }) {
+                if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone }) {
                     continue; // (said when the walk reaches it)
                 }
                 if now.to_string() == was || matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
@@ -176,7 +189,8 @@ impl VisitorMut for Turn<'_> {
                     Expr::Function(f) if ["explode", "explode_outer"].contains(&crate::text::object(&f.name).as_str()) => "col".into(),
                     _ => was,
                 };
-                *item = SelectItem::ExprWithAlias { expr: now, alias: ast::Ident::with_quote('"', name) };
+                // (the expression as written: the walk turns it once, as a named one; a zone's wrap isn't turned twice)
+                *item = SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::with_quote('"', name) };
             }
             Ok(())
         });
@@ -204,11 +218,30 @@ impl VisitorMut for Turn<'_> {
         ControlFlow::Continue(())
     }
 
+    /// Spark's meaning of an expression, its parts turned already (`turn`); in a session zone, what reads it first
+    /// (`zones::before`), and an answer of wall-clock time as its instant after (`zones::after`).
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        let mut instant = None;
+        if let Some(z) = self.zone {
+            match zones::before(e, z) {
+                Ok(Some(to)) => {
+                    *e = to;
+                    return ControlFlow::Continue(());
+                }
+                Ok(None) => instant = zones::after(e).then_some(z),
+                Err(err) => return ControlFlow::Break(err),
+            }
+        }
         match turn(e, self.names) {
             Ok(Some(to)) => *e = to,
             Ok(None) => {}
             Err(err) => return ControlFlow::Break(err),
+        }
+        if let Some(z) = instant {
+            match zones::called("spark_instant", e, z) {
+                Ok(to) => *e = to,
+                Err(err) => return ControlFlow::Break(err),
+            }
         }
         ControlFlow::Continue(())
     }
@@ -562,6 +595,30 @@ mod tests {
         let hex = super::statements(r"SELECT X'\'' AS b").unwrap_err(); // (Spark's \' read into a hex literal: its quote would print past its end)
         assert_eq!((crate::codes::of(&hex), q("SELECT X'0aFF' AS b")), ("42601", "SELECT X'0aFF' AS b".to_string()));
         assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too)
+    }
+
+    /// In a session's time zone (`statements_in`, `spark_sql('…', zone)`), Spark SQL reads text, parts and fields as F's
+    /// functions write them (`zones::before`): text and a timestamp's literal and cast are read in it, a field, a format, a
+    /// date and a cast to text of an instant read its wall-clock time there, date_trunc's fields are read back in it, and
+    /// make_timestamp's parts are in it. A zone that is none is refused; without one, nothing reads a zone.
+    #[test]
+    fn a_session_zone_is_read_as_f_reads_it() {
+        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let (z, w) = ("'America/Los_Angeles'", "spark_wall(ts, 'America/Los_Angeles')");
+        assert_eq!(q("SELECT TIMESTAMP '2024-01-01 10:00:00' AS t, CAST(s AS TIMESTAMP) AS c, to_timestamp(s, 'yyyy-MM-dd') AS p, try_to_timestamp(s) AS r FROM t"),
+            format!("SELECT spark_timestamp('2024-01-01 10:00:00', {z}) AS t, spark_timestamp(s, {z}) AS c, spark_timestamp(s, {z}, 'yyyy-MM-dd') AS p, \
+                     (CASE WHEN TRY_CAST(s AS TIMESTAMP) IS NULL THEN NULL ELSE spark_timestamp(s, {z}) END) AS r FROM t"));
+        assert_eq!(q("SELECT year(ts) AS y, CAST(ts AS DATE) AS d, string(ts) AS s, date_add(ts, 1) AS a, EXTRACT(DAY FROM ts) AS e, date_trunc('DAY', ts) AS r FROM t"),
+            format!("SELECT spark_year({w}) AS y, CAST({w} AS DATE) AS d, CAST({w} AS VARCHAR) AS s, date_add({w}, 1) AS a, spark_date_part('DAY', {w}) AS e, \
+                     spark_instant(spark_date_trunc('DAY', {w}), {z}) AS r FROM t"));
+        assert_eq!(q("SELECT unix_timestamp(s, 'yyyy-MM-dd') AS u, from_unixtime(n) AS f, current_date() AS c, make_timestamp(2014, 12, 28, 6, 30, 45.887) AS m, \
+                      from_utc_timestamp(s, 'Asia/Seoul') AS g FROM t"),
+            format!("SELECT unix_seconds(spark_timestamp(s, {z}, 'yyyy-MM-dd')) AS u, date_format(spark_wall(to_timestamp_seconds(CAST(n AS BIGINT)), {z}), 'yyyy-MM-dd HH:mm:ss') AS f, \
+                     CAST(spark_wall(now(), {z}) AS DATE) AS c, spark_make_timestamp(2014, 12, 28, 6, 30, 45.887, {z}) AS m, spark_wall(spark_timestamp(s, {z}), 'Asia/Seoul') AS g FROM t"));
+        // (a column Spark names by its text keeps that name)
+        assert_eq!(q("SELECT hour(ts) FROM t"), format!("SELECT hour({w}) AS \"hour(ts)\" FROM t"));
+        assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
+        assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
     }
 
     /// The front inlines `spark_sql('…')` on the statement's tree (its tree pass, step 8): a text the door never placed,

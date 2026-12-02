@@ -120,7 +120,7 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
           counts in the query memory: invariant 414); keys_below.rs (a join's keys cut the rows an aggregate under it
           groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481); or_ranges.rs (an OR of ranges of one column that meet as one
-          range: invariant 438); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
+          range: invariant 438); in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
           pondra://host:port, ADR-072 §8, invariant 299); replace.rs (CREATE OR REPLACE TABLE: a staged table filled, then put
           in the old one's place in one commit: invariant 425); round 36 statement.rs (one statement's
           path behind every door: a door reads its wire into a request and writes the answer back in
@@ -3149,7 +3149,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
    q <= 20) OR (q >= 20 AND q <= 30)` is `q >= 1 AND q <= 30`, two comparisons a row instead of six and no ORs.
    DataFusion derives such ORs for a scan from a query's ORed conditions (TPC-H q19, TPC-DS q13, q48, q85) and works
-   them out on every row. `RangesOnce` rewrites each filter's predicate just before `AndsOnce`. A row's answer is the
+   them out on every row. `RangesOnce` rewrites each filter's predicate just before `Turns` (480). A row's answer is the
    same (a value is in the union exactly when it is in the one range; a NULL is NULL either way); only columns whose
    values order as the kernels order them (not floats: -0 and NaN), bounds of the column's own type, parts that
    overlap or touch at a value one has, and no part no value is in. In-process at SF1 against main, interleaved,
@@ -3277,6 +3277,20 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
    `cargo test --lib undrop::`
+480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only
+   the columns it reads, as DuckDB's selection vectors do. DataFusion works an AND out a level at a time and copies a
+   batch, all its columns, for the next level only where one condition alone keeps a fifth of the rows or fewer;
+   otherwise every condition runs on every row. `InTurn` runs the conditions on the whole batch while they keep more
+   than a fifth of its rows (a mask, ANDed), then on the rows left (their indices, each condition's own columns taken).
+   A row's answer is the same, no condition runs on a row it didn't before (no error the written order hid shows up),
+   and the conditions keep their written order. `Turns`, last of the physical rules, wraps each filter of two or more
+   conditions in an `InTurnExec`, which is that filter to everything that looks at a plan (its downcasts through
+   `downcast_delegate`, its name, its EXPLAIN text, its properties and estimates) and runs it with `InTurn` for its
+   predicate. It replaces `AndsOnce`'s right-deep ANDs. q6's five conditions: 14.2-17.8 ns a row as DataFusion plans
+   them, 8.5-10.0 right-deep, 4.9-5.6 in turn. In a node, hot, TPC-H SF10: q6 0.65x, q12 0.64x, q19 0.82x, the other
+   12 it touches level; TPC-DS SF1 0.98x in all (q28 0.53x); SF10 the same within the noise (the 34 that swung, cold:
+   0.97x, 0.87x to 1.03x each); every answer the same (`logs/round36/in-turn-2026-12-01.txt`).
+   `cargo test --lib in_turn::`
 481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
    a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
    of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a

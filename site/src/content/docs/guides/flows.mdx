@@ -169,14 +169,15 @@ The order sent after `DETACH` (id 7) isn't in `eu_orders`: only the three eu ord
 
 A history view keeps every version of each key as it arrives, and gives each its `__start_at` and
 `__end_at` when you read it: Databricks' `APPLY CHANGES … STORED AS SCD TYPE 2`, or a slowly
-changing dimension of type 2. Versions are put in order by `sequence_by` as they are read, so one
-that arrives late still lands in its place, and a version `delete_when` holds for ends its key's
-history without being shown.
+changing dimension of type 2. The key goes before `AS` as `(PRIMARY KEY (id))`, with
+`scd = 2`; versions are put in order by `sequence_by` as they are read, so one that arrives late
+still lands in its place, and a version `delete_when` holds for ends its key's history without
+being shown.
 
 ```sql
 CREATE TABLE customer_changes (id BIGINT, name VARCHAR, city VARCHAR, op VARCHAR, at BIGINT);
 INSERT INTO customer_changes VALUES (1, 'ann', 'paris', 'U', 1), (1, 'ann', 'rome', 'U', 3), (2, 'bob', 'nyc', 'U', 1);
-CREATE MATERIALIZED VIEW customers WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''')
+CREATE MATERIALIZED VIEW customers (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''')
   AS SELECT id, name, city, op, at FROM customer_changes;
 INSERT INTO customer_changes VALUES (1, 'ann', 'oslo', 'U', 2), (2, 'bob', NULL, 'D', 5);
 ```
@@ -207,7 +208,7 @@ order the versions by the log's own sequence, and end a key at its delete:
 CREATE TABLE lb_accounts_history (id BIGINT, plan VARCHAR, _pg_change_type VARCHAR, _sort_by BIGINT);
 INSERT INTO lb_accounts_history VALUES (1, 'basic', 'insert', 1), (2, 'basic', 'insert', 1),
   (1, 'basic', 'update_preimage', 2), (1, 'pro', 'update_postimage', 2), (2, 'basic', 'delete', 3);
-CREATE MATERIALIZED VIEW accounts WITH (history = 'id', sequence_by = '_sort_by', delete_when = '_pg_change_type = ''delete''')
+CREATE MATERIALIZED VIEW accounts (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = _sort_by, delete_when = '_pg_change_type = ''delete''')
   AS SELECT id, plan, _pg_change_type, _sort_by FROM lb_accounts_history WHERE _pg_change_type <> 'update_preimage';
 ```
 
@@ -237,11 +238,11 @@ CREATE TABLE loyalty (customer_id BIGINT, tier VARCHAR, joined_at BIGINT);
 INSERT INTO crm VALUES (1, 'ann', 1), (2, 'bob', 1), (1, 'ann lee', 4);
 INSERT INTO address_loads VALUES (1, 'paris', 1), (2, 'nyc', 1), (1, 'paris', 2), (2, 'nyc', 2), (1, 'rome', 3), (2, 'nyc', 3);
 INSERT INTO loyalty VALUES (2, 'gold', 2);
-CREATE MATERIALIZED VIEW crm_history WITH (history = 'customer_id', sequence_by = 'updated_at')
+CREATE MATERIALIZED VIEW crm_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = updated_at)
   AS SELECT customer_id, name, updated_at FROM crm;
-CREATE MATERIALIZED VIEW address_history WITH (history = 'customer_id', sequence_by = 'loaded_at')
+CREATE MATERIALIZED VIEW address_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = loaded_at)
   AS SELECT customer_id, city, loaded_at FROM address_loads;
-CREATE MATERIALIZED VIEW loyalty_history WITH (history = 'customer_id', sequence_by = 'joined_at')
+CREATE MATERIALIZED VIEW loyalty_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = joined_at)
   AS SELECT customer_id, tier, joined_at FROM loyalty;
 ```
 
@@ -324,3 +325,22 @@ cost is that every stage's SQL runs as the rows arrive. A view that must see eve
 as a top N over all time or a filter on a total, runs its query whole again after a change instead
 ([Views kept current](/pondra/guides/views/#anything-else-run-whole)).
 </Aside>
+
+### Check a view against its query
+
+`view_check('name')` runs a materialized view's query now and gives the rows where the view, as
+kept, differs from it: `insert`, a row the query gives that the view lacks, and `delete`, one the
+view keeps that the query doesn't (rows its `ON VIOLATION DROP ROW` checks leave out are left out of
+the query too). A view that is right gives none, so a test of a flow can ask for that:
+
+```sql
+SELECT count(*) AS differ FROM view_check('silver');
+```
+
+```text
+differ
+0
+```
+
+A view that keeps what is over (`EMIT FINAL`, sessions, matches), pairs streams in a time window, or
+keeps every version of a key holds rows a fresh run doesn't give, so it is refused (`0A000`).

@@ -161,7 +161,17 @@ round, DDL in a transaction was refused by name).
      so does a DROP TABLE of it in the transaction. DDL that runs at once (and a COPY FROM STDIN that runs at once, into such a table)
      makes the transaction's tables at once first, as before, the notice naming them; their kept rows stay the
      transaction's. `TRUNCATE a, b, …` truncates each table as a DELETE of all its rows, in the transaction's one
-     commit (T4; outside one, each table is a commit of its own). The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
+     commit (T4; outside one, each table is a commit of its own).
+   - **Amended 12-02 (step 10, T2):** a DROP TABLE of this lake's tables (not a view, an external table or one Pondra
+     writes alone) is the transaction's too. Its checks run as it comes (a view's own table, one a view or task reads:
+     refused as outside a transaction); its statements then read no such table (42P01) and list none, and everyone else
+     reads it as it was until COMMIT; the rows the transaction kept for it go. It takes no lock: at COMMIT, under the lake's
+     lock, the leader drops it as a DROP TABLE outside a transaction does (`ddl::dropping`: its checks again, its rows into
+     files and its appends held), in the commit that writes the rest (`Flush::puts`), if it is still the table the DROP read
+     (not dropped, renamed or made again meanwhile: 40001 otherwise, `txn::Dropped`). Rows another session added meanwhile go
+     with it, and UNDROP brings it back whole. A CREATE TABLE of the name after it is the transaction's new table, which the
+     same commit puts in its place. ROLLBACK, and ROLLBACK TO a savepoint before it, forget the drop. DDL that runs at once
+     runs the transaction's drops at once first, then its tables, as before. The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
    - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.

@@ -36,13 +36,12 @@ def expr(sql):
     if text == "*":  # (every column, no expression: `count(expr("*"))`)
         e = sql_expr(text)
         return Column(e.sql, e.name or text)
-    _zone_unread("expr")
     m = _ALIAS.fullmatch(sql)
     if m and _balanced(m.group(1)):
         text, name = m.group(1).strip(), m.group(2)
         if name[0] in "`\"":  # (a quoted name, as written: Spark's backticks, or double quotes)
             name = name[1:-1].replace(name[0] * 2, name[0])
-    return Column(f"spark_expr({_literal(text)})", name or _spark_text(text))
+    return Column(f"spark_expr({_zoned(text)})", name or _spark_text(text))
 
 
 def _spark_text(sql):
@@ -888,15 +887,13 @@ def _session_zone():
     return None if zone is None or zone in _UTC else zone
 
 
-def _zone_unread(what):
-    """Spark SQL text (`spark.sql`, `expr`, `selectExpr`, a filter's text) is read by the node's Spark front, which doesn't
-    apply the session's zone yet: in one that isn't UTC, its text and parts would be read as UTC's and its fields be UTC's,
-    and then be shown in the zone (the 12-02 audit's H2). So it is refused there, until the node's front reads the zone."""
+def _zoned(text):
+    """Spark SQL text as the node's Spark front reads it (`spark_sql`, `spark_expr`): with the session's zone, where it
+    isn't UTC, as its second string, so the front reads text, parts and fields in it as F's functions do
+    (src/sparksql/zones.rs, `before`)."""
+    from ..frame import _literal
     z = _session_zone()
-    if z is not None:
-        raise NotImplementedError(f"{what} with spark.sql.session.timeZone {z}: Spark SQL text doesn't read the session's time zone "
-                                  "yet, so its timestamps would be UTC's; write it with F's functions, which read the zone, or set "
-                                  "the zone to UTC")
+    return _literal(text) if z is None else f"{_literal(text)}, {_literal(z)}"
 
 
 def _wall(sql):

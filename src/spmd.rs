@@ -627,12 +627,13 @@ fn totals(meta: &TableMeta) -> (u64, u64) {
 /// rarely the same size — a merged one against the last hour's — and round-robin would leave one
 /// node reading twice what another does. Too few manifests to go round: their files are dealt
 /// instead. A table of files outside the lake whose reader takes byte ranges is dealt as its format splits it
-/// (`splits`, step 11.9): a big file goes by ranges to several members, not whole to one.
+/// (`splits`, step 11.9): a big file goes by ranges to several members, not whole to one. So is a big file of the
+/// lake's own (`cut`, step 11.12a): its ranges dealt in turn, so the rows a filter keeps of it spread over the members.
 async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Vec<Part>> {
+    let least = crate::optimize::config(Default::default()).options().optimizer.repartition_file_min_size as u64;
     if let Some(spec) = meta.ext.as_ref().filter(|s| crate::ext::ranged(s)) {
         let mut parts = vec![Part { table: table.into(), purged: meta.purged(), ..Default::default() }; n];
-        let least = crate::optimize::config(Default::default()).options().optimizer.repartition_file_min_size as u64;
-        share(&mut parts, splits(&spec.format, meta, n, least));
+        deal_out(&mut parts, &mut vec![0; n], splits(&spec.format, meta, n, least).into_iter());
         return Ok(parts);
     }
     let mut manifests = crate::manifest::list(lake, meta).await?;
@@ -649,11 +650,46 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
         let i = lightest(&load);
         (load[i], _) = (load[i] + m.bytes.max(1), parts[i].manifests.push(m));
     }
-    for f in files {
-        let i = lightest(&load);
-        (load[i], _) = (load[i] + f.bytes.max(1), parts[i].files.push(f));
-    }
+    let cuts = meta.ext.is_none() && meta.key.is_empty() && !meta.changed; // (an append table's: read plain, `query::Pruned`)
+    deal_out(&mut parts, &mut load, files.into_iter().flat_map(|f| cut(f, n, least, cuts)));
     Ok(parts)
+}
+
+/// `splits` dealt over `parts`, in order, each to whichever has the fewest bytes so far (`load`, the bytes each has): a
+/// file whole, or a range of one, the file listed once in the part.
+fn deal_out(parts: &mut [Part], load: &mut [u64], splits: impl Iterator<Item = crate::table_formats::Split>) {
+    for s in splits {
+        let i = load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
+        load[i] += s.bytes().max(1);
+        let p = &mut parts[i];
+        match s.range {
+            None => p.files.push(s.file),
+            Some(_) => {
+                if !p.files.iter().any(|f| f.path == s.file.path) {
+                    p.files.push(s.file.clone());
+                }
+                p.splits.push(s);
+            }
+        }
+    }
+}
+
+/// A file of the lake's own as `deal` deals it over `n` members: whole, or cut into equal byte ranges, each at least
+/// `least` bytes (the size DataFusion cuts a file at on one node) and at most `4 n` of them, when it is at least twice
+/// `least`, `n` is more than one and its table is read plain (`cuts`). Dealt whole, a big file sorted by a column a
+/// filter keeps a window of was one member's work: TPC-DS q72's inventory, 6 files of 120 MB by date, a year of which
+/// kept rows in 2, which went to 2 of 3 members (18.1 M rows, 9.0 M and none). A file with deleted rows or a lineage
+/// isn't cut (its rows go by their place in the whole file), nor one of a format that reads no file by ranges.
+fn cut(f: DataFile, n: usize, least: u64, cuts: bool) -> Vec<crate::table_formats::Split> {
+    let ranges = crate::file_formats::of(&f).is_ok_and(|ff| ff.ranges());
+    let k = match cuts && ranges && n > 1 && least > 0 && f.lineage.is_none() && f.deletes.is_empty() {
+        true => (f.bytes / least).min(4 * n as u64),
+        false => 1,
+    };
+    match k {
+        0 | 1 => vec![crate::table_formats::Split { file: f, range: None }],
+        k => (0..k).map(|i| crate::table_formats::Split { range: Some((i * f.bytes / k, (i + 1) * f.bytes / k)), file: f.clone() }).collect(),
+    }
 }
 
 /// An outside table's files as its format cuts them (`table_formats::splits`) for `n` members: about four splits a
@@ -662,23 +698,6 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
 fn splits(format: &str, meta: &TableMeta, n: usize, least: u64) -> Vec<crate::table_formats::Split> {
     let total: u64 = meta.files.iter().map(|f| f.bytes).sum();
     crate::table_formats::splits(crate::table_formats::named(format), meta, total.div_ceil(4 * n.max(1) as u64).max(least))
-}
-
-/// `splits` dealt over `parts`, each to whichever part has the fewest bytes so far: a part lists each of its files once,
-/// and the ranges it reads of those cut.
-fn share(parts: &mut [Part], splits: Vec<crate::table_formats::Split>) {
-    let mut load = vec![0u64; parts.len()];
-    for s in splits {
-        let i = load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
-        load[i] += s.bytes().max(1);
-        let p = &mut parts[i];
-        if !p.files.iter().any(|f| f.path == s.file.path) {
-            p.files.push(s.file.clone());
-        }
-        if s.range.is_some() {
-            p.splits.push(s);
-        }
-    }
 }
 
 /// This node's part of a query: a gather's partial result, or a shuffle step (with the plan's
@@ -3085,7 +3104,7 @@ mod tests {
         let bytes = meta.files[0].bytes;
         let dealt = |least| {
             let mut parts = vec![Part { table: table.clone(), ..Default::default() }; 3];
-            share(&mut parts, splits("parquet", meta, 3, least));
+            deal_out(&mut parts, &mut vec![0; 3], splits("parquet", meta, 3, least).into_iter());
             parts
         };
         let whole = dealt(bytes + 1);
@@ -3105,6 +3124,35 @@ mod tests {
         assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "every row once over the three parts");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// A big file of the lake's own is dealt by byte ranges taken in turn (step 11.12a): each member reads a range of every
+    /// stretch of it, so a filter that keeps a window of a file sorted by its column spreads over them. Twelve ranges of
+    /// 120 MB over three members (four each, interleaved, the file listed once in each part); none under the least; a
+    /// small file, one with deleted rows or a lineage, or a keyed or changed table's, whole.
+    #[test]
+    fn a_big_lake_file_is_dealt_by_ranges_in_turn() {
+        let mb = 1u64 << 20;
+        let file = |path: &str, bytes| DataFile { path: path.into(), bytes, rows: bytes / 8, ..Default::default() };
+        let dealt = |files: Vec<DataFile>, cuts: bool| {
+            let (mut parts, mut load) = (vec![Part::default(); 3], vec![0u64; 3]);
+            deal_out(&mut parts, &mut load, files.into_iter().flat_map(|f| cut(f, 3, 10 * mb, cuts)));
+            parts
+        };
+        let parts = dealt(vec![file("data/inv/a.parquet", 120 * mb), file("data/inv/b.parquet", 5 * mb)], true);
+        let ranges: Vec<Vec<(u64, u64)>> = parts.iter().map(|p| p.splits.iter().map(|s| s.range.expect("a range")).collect()).collect();
+        let tenth = |i: u64| (i * 120 * mb / 12, (i + 1) * 120 * mb / 12);
+        assert_eq!(ranges, [[tenth(0), tenth(3), tenth(6), tenth(9)], [tenth(1), tenth(4), tenth(7), tenth(10)], [tenth(2), tenth(5), tenth(8), tenth(11)]], "in turn");
+        assert_eq!(parts.iter().map(|p| p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec!["data/inv/a.parquet", "data/inv/b.parquet"], vec!["data/inv/a.parquet"], vec!["data/inv/a.parquet"]], "listed once a part; the small file whole");
+        assert_eq!(cut(file("x", 25 * mb), 3, 10 * mb, true).len(), 2, "none under the least");
+        assert_eq!(cut(file("x", 19 * mb), 3, 10 * mb, true).len(), 1, "under twice the least: whole");
+        assert_eq!(cut(file("x", 120 * mb), 1, 10 * mb, true).len(), 1, "one member: whole");
+        let deleted = DataFile { deletes: vec![crate::scan::Delete::Positions { path: "d".into(), file: "x".into(), rows: 1, bytes: 1 }], ..file("x", 120 * mb) };
+        let adopted = DataFile { lineage: Some(Lineage { first: 0, version: 1, ms: 0 }), ..file("x", 120 * mb) };
+        for (f, why) in [(deleted, "deleted rows"), (adopted, "a lineage")] {
+            assert_eq!(cut(f, 3, 10 * mb, true).len(), 1, "{why}: whole");
+        }
+        assert!(dealt(vec![file("data/k/a.parquet", 120 * mb)], false).iter().all(|p| p.splits.is_empty()), "a keyed or changed table's: whole");
     }
 
     #[test]

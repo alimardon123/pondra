@@ -94,6 +94,7 @@ async fn own(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     let sql = &crate::find::functions_in(lake, sql, scope).await?; // (`pondra.find('revenue')`: the catalog searched, as rows)
     let sql = &crate::describe::functions_in(lake, sql, scope).await?; // (`pondra.describe('sales.revenue')`: all that is known of it, as rows)
     let sql = &crate::git::status_in(lake, sql).await?; // (`pondra.git_status('sales')`: a Git folder's local changes, as rows)
+    let sql = &crate::view_check::calls_in(lake, sql).await?; // (`view_check('v')`: where a materialized view and its query differ, M3)
     if let Some(q) = crate::routines::show(sql) {
         return Ok(Own::Answer(q));
     }
