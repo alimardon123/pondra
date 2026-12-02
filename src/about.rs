@@ -264,7 +264,7 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
 }
 
 /// One of a table's own options (`ALTER TABLE t SET (…)`), or another engine's property (`write.delete.mode`).
-fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') }
+fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') || crate::rules::create::is_storage_parameter(k) } // (Postgres's own, `fillfactor`, as SET takes them: 12-02 audit L9)
 
 /// `SET TAG name [= 'value'], …` and `UNSET TAG name, …`, after the object: each name as an identifier is (a bare one
 /// in lower case), each value a quoted string. Databricks' `SET TAGS ('name' = 'value', 'name')` and `UNSET TAGS

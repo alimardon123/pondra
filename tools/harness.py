@@ -19925,11 +19925,12 @@ def ddlgaps():
     store = [pg_state("CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int, tbalance int, filler char(84)) WITH (fillfactor=100)"),
              pg_state("ALTER TABLE pgbench_tellers SET (fillfactor = 90, autovacuum_enabled = false)"),
              pg_state("INSERT INTO pgbench_tellers (tid, bid, tbalance) VALUES (1, 1, 0)"),
-             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)")]
+             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)"),
+             pg_state("ALTER TABLE pgbench_tellers RESET (fillfactor, autovacuum_enabled)")]  # (12-02 audit L9: RESET takes what SET takes)
     low = err("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)")
     info["storage"] = [store, low, count("pgbench_tellers")]
-    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
-        store[:4] == [None, None, None, "22023"] and store[4] is not None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
+    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET and RESET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
+        store[:4] == [None, None, None, "22023"] and store[4] is not None and store[5] is None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
         and count("pgbench_tellers") == 1
     node.kill()
     ok = all(checks.values())
