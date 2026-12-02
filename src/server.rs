@@ -116,7 +116,7 @@ pub fn router(app: App) -> Router {
         .route("/cluster/replica", get(replica))
         .route("/cluster/leader", get(|State(app): State<App>| async move { crate::cluster::of(&app).map(|c| Json(c.leader_status())).ok_or(StatusCode::NOT_FOUND) }))
         .route("/cluster/visible", get(|State(app): State<App>| async move { Json(app.lake.visible()) })) // (a follower's read-your-writes: `write::seen_here`)
-        .route("/cluster/committed", get(|State(app): State<App>| async move { Json(app.lake.cat.committed()) })) // (the leader's last commit: `write::seen_here`, `cluster::catch_up`)
+        .route("/cluster/committed", get(committed))
         .route("/cluster/kafka", get(|State(app): State<App>| async move { Json(crate::kafka::me(&app.lake)) }))
         .merge(crate::iceberg_rest::rest())
         .merge(crate::sharing::routes()) // (recipients sign in there with their own tokens: `sharing.rs`)
@@ -271,6 +271,19 @@ async fn said_no(app: &App, path: &str, headers: &axum::http::HeaderMap, r: crat
     match r.kind {
         crate::signin::Kind::Locked(wait) => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", wait.to_string())], r.words).into_response(),
         crate::signin::Kind::Password | crate::signin::Kind::Token | crate::signin::Kind::Malformed | crate::signin::Kind::Plain => challenge(app, path, headers, (StatusCode::UNAUTHORIZED, r.words).into_response()).await,
+    }
+}
+
+/// The leader's last commit (`write::seen_here`, `cluster::catch_up`). Asked for a term's (`?term=`), by a node catching up
+/// with that term's leader, a node that doesn't lead it yet answers 503, and the asker waits: the node that claimed the
+/// term may still be answering as the follower it was, while its requests finish, from a catalog without the commits its
+/// followers held that the bucket didn't have yet, which it takes up only as it leads. A follower restarted into the term
+/// caught up with that and answered from it: its reads went back 96 batches (L2's CI run 46757248474, `cutoff`).
+async fn committed(State(app): State<App>, Query(q): Query<HashMap<String, u64>>) -> axum::response::Response {
+    let leads = |n: u64| app.seq.is_some() && app.members.leader().n == n;
+    match q.get("term") {
+        Some(&n) if !leads(n) => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], format!("this node doesn't lead term {n} (yet)")).into_response(),
+        _ => Json(app.lake.cat.committed()).into_response(),
     }
 }
 
