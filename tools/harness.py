@@ -3361,7 +3361,10 @@ def sessions():
 def finals_on_three():
     """`finals`' cluster part: rows appended to three nodes, exactly once, while the leader is
     killed twice; each group kept once, equal to the ad hoc query, on every node; each session
-    once, every row in one; and the members ran some of the views' runs (`views::placed`)."""
+    once, every row in one; and the members ran some of the views' runs (`views::placed`). A
+    node's count of those is its process's, from 0 again once it is killed or rejoins under a new
+    leader (`run::exec_again`), so it is read as the rows go in: at the end alone, the members'
+    counts held only the runs after the second kill, none on some runs (#1103's CI, 12-01)."""
     import datetime
     lake, at = new_lake(), A.port + 1
     nodes = [Node(lake, at + i, tier_secs=1).start() for i in range(3)]
@@ -3370,8 +3373,17 @@ def finals_on_three():
     q("CREATE MATERIALIZED VIEW per_minute WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, visitor, count(*) AS n, sum(amount) AS total FROM clicks GROUP BY 1, 2 EMIT FINAL")
     # (each visitor's rows of one append are 4 s apart at most, and 6 s or more from its next append's: a session each)
     q("CREATE MATERIALIZED VIEW visits WITH (lateness = '2 seconds') AS SELECT visitor, count(*) AS n FROM clicks GROUP BY visitor, SESSION(ts, INTERVAL '5 seconds') EMIT FINAL")
-    base, seqs, killed = 1_790_000_000 // 60 * 60, {}, 0
+    base, seqs, killed, taken = 1_790_000_000 // 60 * 60, {}, 0, 0
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def taken_now():  # (the runs the members took, as their processes count them now)
+        n = 0
+        for i in range(3):
+            try:
+                n += metrics_of(at + i).get('pondra_view_runs_away_total{side="taken"}', 0)
+            except Exception:
+                pass  # (a node killed or rejoining: its count is gone with its process)
+        return n
 
     def append(rows, k):
         name = f"p{k % 3}"
@@ -3387,6 +3399,8 @@ def finals_on_three():
 
     for k in range(120):  # 20 minutes of event time
         append([{"visitor": f"v{(k + j) % 4}", "ts": iso(base + k * 10 + j), "amount": k * 10 + j} for j in range(5)], k)
+        if k % 10 == 9:
+            taken = max(taken, taken_now())
         if k in (40, 80):
             lead = next(i for i in range(3) if call(at + i, "GET", "/stats", timeout=5)["role"] == "leader")
             nodes[lead].kill()
@@ -3400,7 +3414,7 @@ def finals_on_three():
     every = {"s": 480, "d": 480, "n": 600}  # (120 appends, a session for each of 4 visitors in each; 600 rows)
     seen = lambda i: q(f"SELECT count(*) AS s, count(DISTINCT (visitor, session_start)) AS d, sum(n) AS n FROM visits WHERE session_start < '{iso(base + 1200)}'", i)[0]
     sessions = [until(lambda i=i: seen(i), every, 60) for i in range(3)]
-    taken = sum(metrics_of(at + i).get('pondra_view_runs_away_total{side="taken"}', 0) for i in range(3))
+    taken = max(taken, taken_now())
     for n in nodes:
         n.kill()
     ok = killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got) and all(s == every for s in sessions) and taken > 0
