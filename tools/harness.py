@@ -17402,10 +17402,100 @@ def begin():
         return notes
     with psycopg.connect(dsn, autocommit=True) as c:  # dbt's seed, and COMMIT
         notes = seed(c, f"seed_c_{tag}", "COMMIT")
-    checks["dbt's seed over psycopg: BEGIN, CREATE TABLE, three INSERTs, COMMIT: three rows, and the notice"] = ids(f"seed_c_{tag}") == [1, 2, 3] and any("CREATE TABLE ran at once" in m for m in notes)
-    with psycopg.connect(dsn, autocommit=True) as c:  # … and with ROLLBACK: the table stays, empty, and the notice says ROLLBACK won't undo it
+    # (step 10, T1: a plain CREATE TABLE in a transaction is the transaction's, as in Postgres: no notice, and ROLLBACK undoes it)
+    checks["dbt's seed over psycopg: BEGIN, CREATE TABLE, three INSERTs, COMMIT: three rows, and no notice"] = ids(f"seed_c_{tag}") == [1, 2, 3] and not any("ran at once" in m for m in notes)
+    with psycopg.connect(dsn, autocommit=True) as c:  # … and with ROLLBACK: no table
         notes = seed(c, f"seed_r_{tag}", "ROLLBACK")
-    checks["the same seed with ROLLBACK: the table is there and empty, and the notice says ROLLBACK won't undo it"] = ids(f"seed_r_{tag}") == [] and any("ROLLBACK won't undo it" in m for m in notes)
+    gone = q(f"SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'seed_r_{tag}'")
+    checks["the same seed with ROLLBACK: no table, and no notice"] = gone == [{"n": 0}] and not any("ran at once" in m for m in notes)
+    # ... its statements read and write it, another session sees neither it nor its rows until COMMIT, ROLLBACK TO a savepoint
+    # before it forgets it, so does a DROP TABLE of it, and a COMMIT that finds its name taken meanwhile is refused (42P07),
+    # writing nothing. On the leader and on a follower (its COMMIT goes to the leader, which makes the table again).
+    t1 = {}
+    for port, door in ((pga, "leader"), (pgb, "follower")):
+        name, d = f"made_{door}_{tag}", f"host=127.0.0.1 port={port} user=u dbname=lake"
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {name} (id INT, v VARCHAR)")
+            c.execute(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')")
+            own = c.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+            try:
+                o.execute(f"SELECT count(*) FROM {name}")
+                other = "seen"
+            except psycopg.Error as e:
+                other = e.sqlstate
+            c.execute("SAVEPOINT s")
+            c.execute(f"CREATE TABLE {name}_2 (x INT)")
+            c.execute("ROLLBACK TO SAVEPOINT s")
+            c.execute(f"CREATE TABLE {name}_3 (x INT)")
+            c.execute(f"INSERT INTO {name}_3 VALUES (7)")
+            c.execute(f"DROP TABLE {name}_3")
+            c.execute("COMMIT")
+            after = [r[0] for r in o.execute(f"SELECT id FROM {name} ORDER BY id").fetchall()]
+            gone = [o.execute(f"SELECT count(*) FROM information_schema.tables WHERE table_name = '{t}'").fetchone()[0] for t in (f"{name}_2", f"{name}_3")]
+        t1[door] = {"own": own, "other": other, "after": after, "gone": gone}
+    name = f"raced_{tag}"
+    with psycopg.connect(dsn, autocommit=True) as c, psycopg.connect(dsn, autocommit=True) as o:
+        for conn, i in ((c, 1), (o, 2)):
+            conn.execute("BEGIN")
+            conn.execute(f"CREATE TABLE {name} (id INT)")
+            conn.execute(f"INSERT INTO {name} VALUES ({i})")
+        c.execute("COMMIT")
+        try:
+            o.execute("COMMIT")
+            raced = "committed"
+        except psycopg.Error as e:
+            raced = e.sqlstate
+    t1["raced"] = {"second": raced, "rows": ids(name)}
+    # ... a COMMIT with no rows makes it, empty; its transaction lists it (information_schema), nobody else does; a failed
+    # statement after it fails the transaction, and its COMMIT (a ROLLBACK then) leaves nothing
+    with psycopg.connect(dsn, autocommit=True) as c, psycopg.connect(dsn, autocommit=True) as o:
+        listed = lambda conn, t: conn.execute(f"SELECT count(*) FROM information_schema.tables WHERE table_name = '{t}'").fetchone()[0]
+        c.execute("BEGIN")
+        c.execute(f"CREATE TABLE empty_{tag} (x INT)")
+        seen = (listed(c, f"empty_{tag}"), listed(o, f"empty_{tag}"))
+        c.execute("COMMIT")
+        empty = o.execute(f"SELECT count(*) FROM empty_{tag}").fetchone()[0]
+        c.execute("BEGIN")
+        c.execute(f"CREATE TABLE failed_{tag} (x INT)")
+        try:
+            c.execute(f"INSERT INTO failed_{tag} VALUES ('not a number')")
+            failed = "inserted"
+        except psycopg.Error as e:
+            failed = e.sqlstate
+        word = c.execute("COMMIT").statusmessage
+        left = listed(o, f"failed_{tag}")
+    t1["alone"] = {"listed": seen, "empty": empty, "failed": failed, "word": word, "left": left}
+    # ... DDL that runs at once, and a COPY FROM STDIN into it, make it at once first, as before step 10 (the notice names it):
+    # nothing refused that ran before. On the leader and on a follower (which reads the table before the COPY writes it)
+    for port, door in ((pga, "leader"), (pgb, "follower")):
+        d = f"host=127.0.0.1 port={port} user=u dbname=lake"
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE altered_{door}_{tag} (x INT)")
+            c.execute(f"ALTER TABLE altered_{door}_{tag} ADD COLUMN y INT")
+            c.execute(f"INSERT INTO altered_{door}_{tag} VALUES (1, 2)")
+            c.execute("ROLLBACK")
+            altered = (o.execute(f"SELECT count(*) FROM altered_{door}_{tag}").fetchone()[0], [x.name for x in o.execute(f"SELECT * FROM altered_{door}_{tag}").description])
+            named = any(f"So did the CREATE TABLE of altered_{door}_{tag}" in m for m in notes)
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE copied_{door}_{tag} (x INT)")
+            c.execute(f"INSERT INTO copied_{door}_{tag} VALUES (1)")
+            with c.cursor().copy(f"COPY copied_{door}_{tag} FROM STDIN") as cp:
+                for i in (2, 3):
+                    cp.write_row((i,))
+            c.execute("COMMIT")
+            copied = [r[0] for r in o.execute(f"SELECT x FROM copied_{door}_{tag} ORDER BY x").fetchall()]
+        t1[f"at once, {door}"] = {"altered": altered, "named": named, "copied": copied}
+    info["t1"] = t1
+    checks["CREATE TABLE in a transaction is its own until COMMIT (leader and follower): read and written there, unseen elsewhere (42P01), undone by ROLLBACK TO and by DROP TABLE, and a second COMMIT of one name refused (42P07)"] = \
+        all(t1[d] == {"own": 2, "other": "42P01", "after": [1, 2], "gone": [0, 0]} for d in ("leader", "follower")) and t1["raced"] == {"second": "42P07", "rows": [1]}
+    checks["… a COMMIT with no rows makes it, empty; only its transaction lists it before; a failed INSERT into it fails the transaction, whose COMMIT is a ROLLBACK and leaves no table"] = \
+        t1["alone"] == {"listed": (1, 0), "empty": 0, "failed": "22P02", "word": "ROLLBACK", "left": 0}
+    checks["… DDL that runs at once (an ALTER of it) and a COPY FROM STDIN into it make it at once first, as before, the notice naming it: ROLLBACK leaves it, altered and empty; COMMIT writes its INSERT's and COPY's rows"] = \
+        all(t1[f"at once, {d}"] == {"altered": (0, ["x", "y"]), "named": True, "copied": [1, 2, 3]} for d in ("leader", "follower"))
     q(f"CREATE TABLE inc_{tag} (id INT, v INT)"); q(f"INSERT INTO inc_{tag} VALUES (1, 10), (2, 20)")
     with psycopg.connect(dsn, autocommit=True) as c:  # dbt's incremental model: a temp table, a DELETE … USING it, an INSERT from it, COMMIT
         for s in ["BEGIN", f"CREATE TEMP TABLE tmp_{tag} AS SELECT 2 AS id, 200 AS v UNION ALL SELECT 3, 300",

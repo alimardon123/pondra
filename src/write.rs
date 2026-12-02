@@ -104,7 +104,7 @@ async fn shown_as_stored(lake: &Lake, name: &str, m: &TableMeta, sql: &[String],
 }
 
 /// A CREATE TABLE of a table that's there, refused as Postgres refuses it (42P07).
-fn already(name: &str) -> anyhow::Error {
+pub(crate) fn already(name: &str) -> anyhow::Error {
     crate::codes::coded("42P07", format!("table {name} already exists (CREATE TABLE IF NOT EXISTS leaves it as it is; CREATE OR REPLACE TABLE makes it anew)"))
 }
 
@@ -131,6 +131,42 @@ pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> 
 pub(crate) enum Def {
     Made(Value),
     Later(String, Box<TableMeta>, Value),
+}
+
+/// Can `table_def` make this definition's table without writing anything (`Def::Later`)? A new table with no key, identity,
+/// constraint, partitions, publishing (asked, or the node's `--publish`) or file format but Parquet's: what a transaction's
+/// CREATE TABLE keeps until its COMMIT (`txn::kept_ddl`, `entry_for`).
+pub(crate) fn deferrable(spec: &str) -> Result<bool> {
+    Ok(match serde_json::from_str::<TableSpec>(spec)? {
+        TableSpec::Columns(_) => default_publish().is_empty(),
+        TableSpec::Full { key, identity, constraints, partition_by, publish, file_format, shown, .. } => {
+            key.is_empty()
+                && identity.is_empty()
+                && constraints.is_empty()
+                && partition_by.as_deref().is_none_or(str::is_empty)
+                && publish.unwrap_or_else(default_publish).is_empty()
+                && file_format.is_none_or(|f| f.is_empty() || f.eq_ignore_ascii_case("parquet"))
+                && shown.is_none()
+        }
+    })
+}
+
+/// A new table's entry as `create_table` makes it, its checks done, but not written (`Def::Later`): its name as the lake
+/// has it, the entry, and the answer its CREATE gives. A transaction's CREATE TABLE keeps one until COMMIT (`txn::kept_ddl`),
+/// made on its node, and the leader makes it again under the lake's lock and writes it in the commit that appends its rows
+/// (`txn::write_changes`). None: a definition `table_def` must write (`deferrable`). 42P07: the name is taken.
+pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String, TableMeta, Value)>> {
+    if !deferrable(spec)? {
+        return Ok(None);
+    }
+    let name = new_table(lake, name).await?;
+    if lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
+        return Err(already(&name)); // (before `table_def`, which would take it as the same definition sent again)
+    }
+    match table_def(lake, &name, spec, true).await? {
+        Def::Later(name, meta, out) => Ok(Some((name, *meta, out))),
+        Def::Made(_) => bail!("{name}: written at once, where it was to be kept"), // (not for a new, deferrable table)
+    }
 }
 
 /// `create_table`; with `defer`, a new table with no sequence, key, constraint, partitions or publishing to make, nothing
@@ -1174,7 +1210,11 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
 /// stay `VALUES`, so they still go through the log.
 pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str, scope: &crate::rights::Scope) -> Result<String> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
-    let meta = other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?; // (as parsed: `Catalog::parsed`)
+    let made = other.is_none().then(|| crate::txn::made_in(lake, &name)).flatten(); // (a table this session's transaction made)
+    let meta = match made {
+        Some(m) => m,
+        None => other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?, // (as parsed: `Catalog::parsed`)
+    };
     whole_rows_of(lake, table, &meta, names, query, scope).await
 }
 
@@ -1967,6 +2007,9 @@ async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
         return Ok(true);
     }
     let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { return Ok(true) };
+    if other.is_none() && crate::txn::made_in(lake, &name).is_some() {
+        return Ok(true); // (made by this session's transaction)
+    }
     Ok(other.as_deref().unwrap_or(lake).cat.get::<TableMeta>(&table_key(&name)).await?.is_some())
 }
 
@@ -1982,7 +2025,7 @@ fn no_table(table: &str) -> anyhow::Error {
 /// could read it from before the write (`smoke.py`'s CREATE TABLE … AS SELECT into another
 /// database counted 0 rows, once, on macOS). It waits until the view holds the write's own mark
 /// (`mark`: its job's progress, or the table made), 5 s at most.
-async fn seen_there(other: &Lake, mark: Option<String>) {
+pub(crate) async fn seen_there(other: &Lake, mark: Option<String>) {
     let Some(key) = mark else { return };
     let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(5);
     while !matches!(other.cat.get::<Value>(&key).await, Ok(Some(_))) && crate::clock::Instant::now() < deadline {
@@ -2046,6 +2089,13 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
+    // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
+    // (asked only of DDL: the rest doesn't make its future, ~46 KB copied for each single-row INSERT, 12-01 callgrind)
+    if crate::txn::keeps(&stmt) {
+        if let Some(out) = Box::pin(crate::txn::kept_ddl(app, &stmt, files, by)).await? {
+            return Ok(out);
+        }
+    }
     if let Some(note) = Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
