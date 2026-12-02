@@ -444,10 +444,28 @@ pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, 
             false => ask(&lake.node, node, "insert", &(s, table, stamp)).await,
         }
     });
-    let written = futures::future::join_all(runs).await.into_iter().collect::<Result<Vec<_>>>()?;
-    ensure!(written.windows(2).all(|w| w[0].0 == w[1].0), "nodes wrote {table} with different columns");
-    let columns = written.first().map(|w| w.0.clone()).unwrap_or_default();
-    Ok(Some((columns, written.into_iter().flat_map(|w| w.1).collect())))
+    gathered(lake, table, futures::future::join_all(runs).await).map(Some)
+}
+
+/// The shares of a write of `table` gathered for its one commit: their columns (every share's the same) and files. One
+/// failed, or they wrote different columns: nothing is committed, so the files the others wrote are deleted now, as a
+/// failed write's own are (`tier::Putting`), not left for the sweep a day later (12-02 audit L1).
+fn gathered(lake: &Lake, table: &str, shares: Vec<Result<(Columns, Vec<DataFile>)>>) -> Result<(Columns, Vec<DataFile>)> {
+    let (wrote, failed): (Vec<_>, Vec<_>) = shares.into_iter().partition(Result::is_ok);
+    let wrote: Vec<(Columns, Vec<DataFile>)> = wrote.into_iter().flatten().collect();
+    let refused = match failed.into_iter().find_map(Result::err) {
+        Some(e) => Some(e),
+        None if !wrote.windows(2).all(|w| w[0].0 == w[1].0) => Some(anyhow::anyhow!("nodes wrote {table} with different columns")),
+        None => None,
+    };
+    if let Some(e) = refused {
+        let gone: Vec<(String, u64)> = wrote.into_iter().flat_map(|w| w.1).map(|f| (f.path, f.bytes)).collect();
+        lake.hot().forget(&gone);
+        lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
+        return Err(e);
+    }
+    let columns = wrote.first().map(|w| w.0.clone()).unwrap_or_default();
+    Ok((columns, wrote.into_iter().flat_map(|w| w.1).collect()))
 }
 
 tokio::task_local! {
@@ -1080,7 +1098,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let write = slices[mine].shuffle.as_ref().and_then(|sh| sh.write.as_ref()).map(|w| w.table.clone());
     // (the last step's replies and parts: a query's finish runs over the parts, a write's files are in the replies)
     let end = async |last: Last| match &write {
-        Some(table) => written(last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
+        Some(table) => written(lake, last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
         None => {
             let parts = last.into_iter().flat_map(|(_, parts)| parts).collect();
             let (rows, finish) = timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), parts)).await?;
@@ -1177,11 +1195,8 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 
 /// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
 /// member's columns alike, as a split INSERT's (`insert`).
-fn written(last: Last, table: &str) -> Result<(Columns, Vec<DataFile>)> {
-    let wrote = last.iter().map(|(reply, _)| Ok(serde_json::from_str::<(Columns, Vec<DataFile>)>(answered(reply).1)?)).collect::<Result<Vec<_>>>()?;
-    ensure!(wrote.windows(2).all(|w| w[0].0 == w[1].0), "nodes wrote {table} with different columns");
-    let columns = wrote.first().map(|w| w.0.clone()).unwrap_or_default();
-    Ok((columns, wrote.into_iter().flat_map(|w| w.1).collect()))
+fn written(lake: &Lake, last: Last, table: &str) -> Result<(Columns, Vec<DataFile>)> {
+    gathered(lake, table, last.iter().map(|(reply, _)| Ok(serde_json::from_str::<(Columns, Vec<DataFile>)>(answered(reply).1)?)).collect())
 }
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
@@ -1861,12 +1876,13 @@ fn hoist(plan: Arc<dyn ExecutionPlan>) -> Result<(Arc<dyn ExecutionPlan>, Vec<Ho
     Ok((plan.data, found))
 }
 
-/// A join that keeps its left side by looking at all of its right one (left, semi, anti), planned
+/// A join that keeps its left side by looking at all of its right one (left, semi, anti, full), planned
 /// to collect the left side, where that doesn't split correctly: shuffled by its key instead, both
 /// sides (a side read whole keeps just its own keys' rows: `own`). Without it the whole query goes
 /// to the plan that shuffles every join — TPC-H q17's and q21's `EXISTS` moved all of `lineitem`
-/// two or three times over for one such join. Only a join that fails as it is changes, so a plan
-/// that split before splits the same way now.
+/// two or three times over for one such join, and TPC-DS q97's full join of two grouped sides sent
+/// both sales tables across by their date key to meet 366 dates. Only a join that fails as it is
+/// changes, so a plan that split before splits the same way now.
 fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::common::JoinType::*;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
@@ -1874,7 +1890,7 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
     Ok(plan.transform_up(|p| {
         let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
         let fails = || spread(j.left(), &mut vec![]).is_some() && spread(j.right(), &mut vec![]).is_some() && spread(&p, &mut vec![]).is_none();
-        if *j.partition_mode() != PartitionMode::CollectLeft || !matches!(j.join_type(), Left | LeftSemi | LeftAnti | LeftMark) || j.null_aware || !fails() {
+        if *j.partition_mode() != PartitionMode::CollectLeft || !matches!(j.join_type(), Left | LeftSemi | LeftAnti | LeftMark | Full) || j.null_aware || !fails() {
             return Ok(Transformed::no(p));
         }
         let left = if j.left().name() == "CoalescePartitionsExec" { j.left().children()[0] } else { j.left() };
@@ -2785,13 +2801,17 @@ impl ShareExec {
             true => datafusion::physical_plan::union::UnionExec::try_new(vec![input.clone(), Arc::new(datafusion::physical_plan::empty::EmptyExec::new(input.schema()))])?,
             false => input,
         };
-        let mut share = ShareExec { range, ..ShareExec::of(input, table, rows, false) };
-        if let Some(c) = columns.filter(|c| c.len() == share.input.schema().fields().len()) {
-            let mut stats = share.stats.as_ref().clone();
+        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, false) }.with_columns(columns))
+    }
+
+    /// Each column's distinct values and range as given (the catalog's), when they are one a column.
+    fn with_columns(mut self, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> ShareExec {
+        if let Some(c) = columns.filter(|c| c.len() == self.input.schema().fields().len()) {
+            let mut stats = self.stats.as_ref().clone();
             stats.column_statistics = c;
-            share.stats = Arc::new(stats);
+            self.stats = Arc::new(stats);
         }
-        Ok(share)
+        self
     }
 
     /// Its rows, and no size in bytes, as one node's scan of the files reports none (`scan::own`): the table's bytes are
@@ -2832,7 +2852,14 @@ impl datafusion::catalog::TableProvider for WholeTable {
     }
     async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[datafusion::logical_expr::Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let input = self.inner.scan(state, projection, filters, limit).await?;
-        Ok(Arc::new(ShareExec::of(input, &self.name, self.rows, true)))
+        // (with each column's distinct values and range, as one node plans with them: without, a join with a table read
+        // whole can't tell how many rows it keeps, and members build the side one node would probe — the whole customer
+        // table on every member, TPC-DS q19 and q73)
+        let columns = self.inner.statistics().map(|s| match projection {
+            Some(p) => p.iter().filter_map(|&i| s.column_statistics.get(i).cloned()).collect(),
+            None => s.column_statistics,
+        });
+        Ok(Arc::new(ShareExec::of(input, &self.name, self.rows, true).with_columns(columns)))
     }
 }
 
@@ -2895,6 +2922,51 @@ impl ShareExec {
 mod tests {
     use super::*;
     use datafusion::prelude::SessionConfig;
+
+    /// A spread write whose share failed, or whose shares wrote different columns, commits nothing: the files its other
+    /// shares wrote are deleted, not left for the sweep a day later (12-02 audit L1). One that ends well keeps them all.
+    #[tokio::test]
+    async fn a_spread_write_that_fails_deletes_what_its_other_shares_wrote() -> Result<()> {
+        use object_store::{path::Path, ObjectStoreExt};
+        let dir = std::env::temp_dir().join(format!("pondra-shares-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, NodeState::unhosted()).await?;
+        let put = async |path: &str| {
+            lake.store.put(&Path::from(path), bytes::Bytes::from_static(b"PAR1").into()).await.unwrap();
+            DataFile { path: path.into(), rows: 1, bytes: 4, ..Default::default() }
+        };
+        let there = async |paths: &[&str]| {
+            let mut n = 0;
+            for p in paths {
+                n += lake.store.head(&Path::from(*p)).await.is_ok() as usize;
+            }
+            n
+        };
+        let settled = async |paths: &[&str], want: usize| {
+            for _ in 0..200 {
+                if there(paths).await == want {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let columns = |t: &str| vec![("i".to_string(), t.to_string())];
+        let failed = ["t/a.parquet", "t/b.parquet"];
+        let shares = vec![Ok((columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok((columns("Int64"), vec![put(failed[1]).await]))];
+        assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string() == "a node stopped"), "the failed share's error");
+        assert!(settled(&failed, 0).await, "the other shares' files are deleted: {} left", there(&failed).await);
+        let unlike = ["t/c.parquet", "t/d.parquet"];
+        let shares = vec![Ok((columns("Int64"), vec![put(unlike[0]).await])), Ok((columns("Utf8"), vec![put(unlike[1]).await]))];
+        assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string().contains("different columns")));
+        assert!(settled(&unlike, 0).await, "shares that wrote different columns: none kept");
+        let fine = ["t/e.parquet", "t/f.parquet"];
+        let (cols, files) = gathered(&lake, "t", vec![Ok((columns("Int64"), vec![put(fine[0]).await])), Ok((columns("Int64"), vec![put(fine[1]).await]))])?;
+        assert_eq!((cols, files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()), (columns("Int64"), fine.to_vec()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(there(&fine).await, 2, "a write that ends well keeps its files");
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
 
     /// A stage hands its rows on ungrouped only past DataFusion's 80% as many groups, a query on one node past 30%, and a
     /// share the user set stays theirs (11-03 audit M4).
@@ -3155,6 +3227,75 @@ mod tests {
             planned.push(estimate(&pushed)?);
         }
         assert_eq!(planned[0], planned[1], "every node plans from the same size");
+        Ok(())
+    }
+
+    /// A full join planned to collect its left side, over two sides each node holds its own keys of (grouped after a
+    /// shuffle), doesn't split as it is: each node would answer the other nodes' unmatched rows too. It is shuffled by its
+    /// key instead, both sides, and splits: else the whole query went to the plan that shuffles every join (TPC-DS q97 sent
+    /// both sales tables across by their date key to meet 366 dates, 2.3 times as slow).
+    #[test]
+    fn a_full_join_that_fails_collected_is_shuffled_by_its_key() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}, repartition::RepartitionExec};
+        let keyed = |table: &str| -> Arc<dyn ExecutionPlan> {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), table, 1000, None, None).unwrap());
+            let k = Arc::new(Column::new_with_schema("k", &schema).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+            Arc::new(RepartitionExec::try_new(share, Partitioning::Hash(vec![k], 4)).unwrap())
+        };
+        let collected = |how: JoinType| -> Arc<dyn ExecutionPlan> {
+            let (left, right) = (keyed("store"), keyed("catalog"));
+            let on = vec![(Arc::new(Column::new_with_schema("k", &left.schema()).unwrap()) as _, Arc::new(Column::new_with_schema("k", &right.schema()).unwrap()) as _)];
+            Arc::new(HashJoinExec::try_new(Arc::new(CoalescePartitionsExec::new(left)), right, on, None, &how, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false).unwrap())
+        };
+        for how in [JoinType::Full, JoinType::Left] {
+            assert_eq!(spread(&collected(how), &mut vec![]), None, "{how}: collected, it doesn't split");
+            let shuffled = by_key(collected(how), 4).unwrap();
+            assert!(displayable(shuffled.as_ref()).indent(false).to_string().contains("mode=Partitioned"), "{how}: shuffled by its key");
+            assert_eq!(spread(&shuffled, &mut vec![]), Some(Spread::Keyed), "{how}: each node its own keys");
+        }
+        // (an inner join collected splits as it is, and stays)
+        assert!(displayable(by_key(collected(JoinType::Inner), 4).unwrap().as_ref()).indent(false).to_string().contains("mode=CollectLeft"));
+    }
+
+    /// A table every member reads whole reports each column's distinct values and range, as one node's scan of it does.
+    /// Without them a join with it can't tell how many rows it keeps, and the members built the whole customer table where
+    /// one node builds the few sales that reach it (TPC-DS q19, q73 at SF10: 500 K rows built on each member).
+    #[tokio::test]
+    async fn a_table_read_whole_reports_its_columns_as_one_node_does() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
+        use datafusion::catalog::TableProvider;
+        #[derive(Debug)]
+        struct Counted(Arc<dyn TableProvider>, Statistics);
+        #[async_trait::async_trait]
+        impl TableProvider for Counted {
+            fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef { self.0.schema() }
+            fn table_type(&self) -> datafusion::datasource::TableType { self.0.table_type() }
+            fn statistics(&self) -> Option<Statistics> { Some(self.1.clone()) }
+            async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[datafusion::logical_expr::Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                self.0.scan(state, projection, filters, limit).await
+            }
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true), Field::new("id", DataType::Int64, false)]));
+        let mut stats = Statistics::new_unknown(&schema);
+        stats.num_rows = Precision::Inexact(500_000);
+        stats.column_statistics[1] = ColumnStatistics {
+            distinct_count: Precision::Inexact(500_000),
+            min_value: Precision::Inexact(ScalarValue::Int64(Some(1))),
+            max_value: Precision::Inexact(ScalarValue::Int64(Some(500_000))),
+            ..Default::default()
+        };
+        let rows = Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]])?);
+        let whole = WholeTable { inner: Arc::new(Counted(rows, stats.clone())), name: "customer".into(), rows: 500_000 };
+        let ctx = SessionContext::new();
+        let scan = whole.scan(&ctx.state(), Some(&vec![1]), &[], None).await?;
+        assert_eq!(scan.name(), "WholeExec");
+        let got = datafusion::physical_plan::statistics::StatisticsContext::new().compute(scan.as_ref(), &datafusion::physical_plan::statistics::StatisticsArgs::new())?;
+        assert_eq!(got.num_rows, Precision::Inexact(500_000), "the catalog's rows");
+        assert_eq!(got.column_statistics, vec![stats.column_statistics[1].clone()], "its id column's, as projected");
         Ok(())
     }
 

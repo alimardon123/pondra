@@ -1,0 +1,6 @@
++10_500
+
+Spark's from_xml, schema_of_xml and to_xml as one Rust rule each both doors call (#1122: src/sparksql/xml.rs, reading XML
+with the xpath functions' reader), measured on CI's module at brotli 11 as web_check.mjs runs it: this PR's module (run
+46806845122, main 3417479a merged in) is wasm 61,641,655 B and brotli 9,827,446 B. The budget was 9,820,000, so this is
+the 7.4 KB over it plus 3 KB of room.

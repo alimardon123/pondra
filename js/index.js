@@ -410,15 +410,16 @@ export class Pondra {
   /** A view others read by name, as SQL's `CREATE VIEW` and Python's `db.view` make one: `query` (SQL, or a
    * frame) runs over the tables as they are when the view is read. `{ materialized: true }`: kept up to
    * date instead (`CREATE MATERIALIZED VIEW`), filled from the rows already there, then with each batch of
-   * new rows (with GROUP BY, kept per key); its other options make it emit what is final: `{ window: "w",
-   * size_secs: 60, lateness_secs: 10 }` (and `slide_secs`: sliding), `{ session: "ts", gap_secs: 1800 }`, or
-   * `{ join: "streams", time: "ts", within_secs: 600 }`. `{ temporary: true }`: this connection's only.
+   * new rows (with GROUP BY, kept per key; a query ending EMIT FINAL keeps each window or session once, when
+   * it's over); its other options as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `{ lateness: "10 seconds" }`,
+   * `{ refresh: "full", lag: "5 minutes" }`, or `{ join: "streams", time: "ts", within_secs: 600 }`.
+   * `{ temporary: true }`: this connection's only.
    * Resolves to the node's answer for the CREATE (`{ view: name }`), and a refusal rejects here, naming what
    * the node refused (a table the query names that isn't there, say). Read the view with `db.table(name)`. */
   async view(name, query, { materialized, temporary = false, replace, ...options } = {}) {
     const opts = Object.entries(options);
     if (materialized === undefined && opts.length) { // (up to 0.22, view() made every view a materialized one)
-      console.warn("view(…) with window/session/join options: pass { materialized: true } (a view is a stored query unless asked)");
+      console.warn("view(…) with a materialized view's options: pass { materialized: true } (a view is a stored query unless asked)");
       materialized = true;
     }
     if (!materialized && opts.length) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);

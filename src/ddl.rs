@@ -183,7 +183,8 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
         // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there)
         let about: std::collections::HashMap<String, String> =
             l.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
-        let materialized: std::collections::HashMap<String, String> = l.cat.scan::<Value>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default()))).collect();
+        let mut materialized: std::collections::HashMap<String, String> = l.cat.scan::<Value>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default()))).collect();
+        materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
         for (k, m) in l.cat.scan::<TableMeta>("t/", "t0").await? {
             let name = &k[2..];
             if crate::sys::hidden(name) {
@@ -365,7 +366,14 @@ pub enum Ddl {
     AlterColumn { table: String, column: String, change: Change }, // ALTER TABLE … RENAME/DROP/ALTER COLUMN (ADR-022)
     RenameTable { name: String, to: String }, // ALTER TABLE | VIEW … RENAME TO (ADR-030)
     Swap { name: String, with: String }, // ALTER TABLE … SWAP WITH … (write-audit-publish)
-    ReplaceTable { name: String, staged: String }, // CREATE OR REPLACE TABLE: the staged table takes name's place in one commit (`replace::replace`, audit M3)
+    // CREATE OR REPLACE TABLE: the staged table takes name's place in one commit (`replace::replace`, audit M3); a rewrite's
+    // (ALTER TABLE … ADD PRIMARY KEY) says what it read, so a change since refuses it (`replace::Rewrite`)
+    ReplaceTable {
+        name: String,
+        staged: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewrite: Option<crate::replace::Rewrite>,
+    },
     CreateRoutine { name: String, routine: crate::expander::Routine, replace: bool }, // CREATE MACRO, CREATE PROCEDURE (ADR-023)
     DropRoutine { name: String, if_exists: bool },
     CreateSecret { name: String, params: std::collections::BTreeMap<String, String>, replace: bool, if_not_exists: bool }, // (ADR-026: `ext.rs`)
@@ -514,7 +522,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::DropView { name, if_exists } => Ddl::DropView { name: here(name), if_exists },
         Ddl::RenameTable { name, to } => Ddl::RenameTable { name: here(name), to },
         Ddl::Swap { name, with } => Ddl::Swap { name: here(name), with: here(with) },
-        Ddl::ReplaceTable { name, staged } => Ddl::ReplaceTable { name: here(name), staged: here(staged) },
+        Ddl::ReplaceTable { name, staged, rewrite } => Ddl::ReplaceTable { name: here(name), staged: here(staged), rewrite },
         Ddl::CreateRoutine { name, routine, replace } => Ddl::CreateRoutine { name: here(name), routine, replace },
         Ddl::DropRoutine { name, if_exists } => Ddl::DropRoutine { name: here(name), if_exists },
         Ddl::Unless { name, kind, then } => Ddl::Unless { name: here(name), kind, then },
@@ -808,7 +816,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::AlterColumn { table, column, change } => alter_column(lake, &table, &column, change).await,
         Ddl::RenameTable { name, to } => rename(lake, &name, &to).await,
         Ddl::Swap { name, with } => swap(lake, &name, &with).await,
-        Ddl::ReplaceTable { name, staged } => crate::replace::replace(lake, &name, &staged).await,
+        Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref()).await,
         Ddl::CreateRoutine { name, routine, replace } => crate::routines::create(lake, &name, routine, replace).await,
         Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists).await,
         Ddl::CreateSecret { name, params, replace, if_not_exists } => crate::ext::create(lake, &name, params, replace, if_not_exists).await,
@@ -1766,6 +1774,12 @@ async fn swap(lake: &Lake, name: &str, with: &str) -> Result<Value> {
     Ok(j!({"table": a, "swapped": b}))
 }
 
+/// The share that hands table `n` out, if one does: its recipients read its files by name, so a swap or a rewrite
+/// (`replace::add_key`) of it is refused.
+pub(crate) async fn share_of(lake: &Lake, n: &str) -> Result<Option<String>> {
+    Ok(crate::shares::shares(lake).await?.into_iter().find(|(_, s)| s.tables.iter().any(|x| x.table == n)).map(|(s, _)| s))
+}
+
 /// What a swap needs of one of its tables: a table, not a view or part of a materialized view,
 /// that nothing keeps rows derived from, and that no other engine reads or a share hands out.
 async fn swappable(lake: &Lake, n: &str) -> Result<()> {
@@ -1776,7 +1790,7 @@ async fn swappable(lake: &Lake, n: &str) -> Result<()> {
     // (a stored view reads by name, so it keeps working after a swap; what keeps rows derived from the table does not)
     no_followers(lake, n, "they keep rows derived from what it holds").await?;
     // (a share publishes its table as Delta, so its share is named before its publishing)
-    if let Some((s, _)) = crate::shares::shares(lake).await?.into_iter().find(|(_, s)| s.tables.iter().any(|x| x.table == n)) {
+    if let Some(s) = share_of(lake, n).await? {
         bail!("{n} is in share {s}: its recipients read its files by name");
     }
     ensure!(meta.publish.is_empty(), "{n} is published ({}): other engines read its folder, which a swap doesn't move", meta.publish.join(", "));
