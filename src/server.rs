@@ -1061,10 +1061,18 @@ async fn create_task(State(app): State<App>, Path(name): Path<String>, who: Opti
 }
 
 /// `POST /views/{name}` with the view's SQL, e.g. `SELECT user, sum(amount) AS total, count(*) AS n
-/// FROM events GROUP BY user`; `?window=w&size_secs=60&lateness_secs=10` also emits each
-/// window of column `w` once, final, to `{name}_final`; `?session=ts&gap_secs=30&lateness_secs=5`
-/// makes it a session view (`views.rs`): `CREATE MATERIALIZED VIEW … WITH (…)` in SQL.
-async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
+/// FROM events GROUP BY user`: `CREATE MATERIALIZED VIEW … WITH (…)` in SQL, its options in the query
+/// string (`?refresh=full&lag=1%20minute`). A query that ends EMIT FINAL writes each group once, when
+/// it's over (`?lateness=10%20seconds`); the older window and session options are refused as SQL's are.
+async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(mut options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
+    crate::views::retired(&options)?; // (M16: each names the form that took its place)
+    let sql = match crate::once::final_query(&sql) {
+        Some(q) => {
+            options.insert("emit".into(), "final".into());
+            q
+        }
+        None => sql,
+    };
     let by = signed_of(who);
     let (text, sql) = (Some(sql.clone()), crate::routines::expand(&app.lake, &sql, &by.scope).await?); // (as they are now: ADR-023; as written, if it reads so: `authored.rs`)
     let d = crate::ddl::Ddl::CreateMaterialized { name, sql, options, text };

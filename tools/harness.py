@@ -3255,20 +3255,25 @@ def until(f, want, secs=60):
 
 
 def windows():
-    """Event-time windows that emit once: 1-minute windows, 10 s allowed lateness. The watermark
-    is the newest event time less the lateness, so a window closes as soon as the data has moved
-    10 s past its end — not when a later window starts. Rows up to 10 s out of order still count;
-    each window reaches `{view}_final` once, final; a later row updates the view but not what was
-    emitted; a restart of the leader emits nothing twice."""
+    """Event-time windows that emit once, made over HTTP (`POST /views/{v}?lateness=10%20seconds`, the
+    query ending EMIT FINAL): 1-minute windows, 10 s allowed lateness. The watermark is the newest
+    event time less the lateness, so a window closes as soon as the data has moved 10 s past its end,
+    not when a later window starts. Rows up to 10 s out of order still count; each window is kept
+    once, final; a later row for one is counted late, not kept again; a restart of the leader keeps
+    nothing twice. The older options (`window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`)
+    are refused, each naming the form that took its place (M16)."""
     import datetime
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=1).start()
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)")
-    per_minute = b"SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n FROM clicks GROUP BY 1, 2"
+    per_minute = b"SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL"
     for _ in range(2):  # (asked twice, the same: the second changes nothing)
-        call(A.port, "POST", "/views/per_minute?window=w&size_secs=60&lateness_secs=10", per_minute)
-    other = [_raises(lambda o=o: call(A.port, "POST", f"/views/per_minute{o}", per_minute)) for o in ("", "?window=w&size_secs=30&lateness_secs=10")]
+        call(A.port, "POST", "/views/per_minute?lateness=10%20seconds", per_minute)
+    other = [_raises(lambda o=o: call(A.port, "POST", f"/views/per_minute{o}", per_minute)) for o in ("", "?lateness=30%20seconds")]
+    plain = per_minute.replace(b" EMIT FINAL", b"")
+    retired = {o: _raises_text(lambda o=o: call(A.port, "POST", f"/views/old?{o}", plain)) for o in ("window=w&size_secs=60", "session=ts&gap_secs=30", "window=w&size_secs=60&lateness_secs=10")}
+    retired["SQL"] = _raises_text(lambda: q("CREATE MATERIALIZED VIEW old WITH (window = 'w', size_secs = 60) AS " + plain.decode()))
     base = 1_790_000_000 // 60 * 60
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     seq = 0
@@ -3279,34 +3284,39 @@ def windows():
     for m in range(5):  # minutes 0-4, in order: a 20 clicks and b 10 in each, in its first 30 s
         send([{"user": "a" if i % 3 else "b", "ts": iso(base + m * 60 + i)} for i in range(30)])
     minutes = lambda rows: sorted({(datetime.datetime.fromisoformat(r["w"]).replace(tzinfo=datetime.timezone.utc).timestamp() - base) // 60 for r in rows})
-    emitted = lambda: minutes(q("SELECT w FROM per_minute_final"))
+    emitted = lambda: minutes(q("SELECT w FROM per_minute"))
     first = until(emitted, [0, 1, 2, 3])  # newest 4:29, watermark 4:19: minutes 0-3 have ended
     send([{"user": "a", "ts": iso(base + 4 * 60 + 55)}])  # the watermark moves to 4:45…
     send([{"user": "a", "ts": iso(base + 4 * 60 + 40)}])  # …and a row 15 s out of order still counts: minute 4 is open
     send([{"user": "a", "ts": iso(base + 5)}])  # late, for minute 0 (already final)
     time.sleep(3)
     middle = emitted()
+    late = {r["name"]: r.get("late_rows") for r in q("SELECT name, late_rows FROM pondra.flows")}.get("per_minute")
     send([{"user": "b", "ts": iso(base + 5 * 60 + 10)}])  # 5:10: the watermark reaches 5:00, the end of minute 4
     until(emitted, [0, 1, 2, 3, 4])
     node.kill()
-    node = Node(lake, A.port, tier_secs=1).start()  # (a new leader: nothing emitted twice)
+    node = Node(lake, A.port, tier_secs=1).start()  # (a new leader: nothing kept twice)
     time.sleep(3)
-    final = q("SELECT w, user, n FROM per_minute_final ORDER BY w, user")
+    final = q("SELECT w, user, n FROM per_minute ORDER BY w, user")
     view0 = q(f"SELECT n FROM per_minute WHERE user = 'a' AND w = '{iso(base)}'")
     node.kill()
     want = lambda r: (22 if (minutes([r]) == [4]) else 20) if r["user"] == "a" else 10
     checks = {
         "a window closes when event time passes its end, not when the next one starts": first == [0, 1, 2, 3] and middle == [0, 1, 2, 3],
         "each window once, final, with rows up to the lateness out of order": minutes(final) == [0, 1, 2, 3, 4] and len(final) == 10 and all(r["n"] == want(r) for r in final),
-        "late row: in the view, not re-emitted": view0 == [{"n": 21}],
+        "a late row: counted in pondra.flows, the window kept as it was": view0 == [{"n": 20}] and late == 1,
         "the same view asked for again changes nothing; with other options, it is refused": all(other),
+        "window, size_secs, session, gap_secs and lateness_secs: refused over HTTP and SQL, each naming the form that took its place":
+            all("retired" in t for t in retired.values()) and "EMIT FINAL" in retired["window=w&size_secs=60"] and "EMIT FINAL" in retired["SQL"]
+            and "SESSION(ts, INTERVAL" in retired["session=ts&gap_secs=30"] and "30 seconds" in retired["session=ts&gap_secs=30"]
+            and "lateness = " in retired["window=w&size_secs=60&lateness_secs=10"] and "10 seconds" in retired["window=w&size_secs=60&lateness_secs=10"],
     }
     ok = all(checks.values())
     print(json.dumps({"windows": checks, "ok": ok}, indent=1))
     if not ok:
-        print(first, middle, final, view0, other)
+        print(first, middle, final, view0, late, other, retired)
         sys.exit(1)
-    return "event-time windows: closed by the data's own time, each emitted once, final; rows out of order within the lateness count; late rows update the view only; a leader restart emits nothing twice"
+    return "event-time windows over HTTP (EMIT FINAL): closed by the data's own time, each kept once, final; rows out of order within the lateness count; late rows counted; a leader restart keeps nothing twice; the older options refused by name"
 
 
 def sessions():
@@ -3320,8 +3330,8 @@ def sessions():
     node = Node(lake, A.port, tier_secs=1).start()
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE visits (user VARCHAR, ts TIMESTAMP, amount BIGINT)")
-    call(A.port, "POST", "/views/user_sessions?session=ts&gap_secs=30&lateness_secs=5",
-         b"SELECT user, count(*) AS n, sum(amount) AS spent FROM visits GROUP BY user")
+    call(A.port, "POST", "/views/user_sessions?lateness=5%20seconds",
+         b"SELECT user, count(*) AS n, sum(amount) AS spent FROM visits GROUP BY user, SESSION(ts, INTERVAL '30 seconds') EMIT FINAL")
     base = 1_790_000_000 // 60 * 60
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     seq = 0
@@ -3419,7 +3429,7 @@ def finals():
     once, when event time passes it, equal to the same query run ad hoc over the rows it had; any
     bucket that only grows (`date_bin`, a date, minutes since the epoch), one that comes back round
     refused; a late row counted in `pondra.flows`, the groups kept unchanged; `lateness`; `idle`
-    keeps a quiet source's last group; `SESSION(ts, INTERVAL …)` as the options form; `SHOW CREATE`
+    keeps a quiet source's last group; `SESSION(ts, INTERVAL …)`; `SHOW CREATE`
     runs again; `DROP`, `OR REPLACE`; a leader restart keeps nothing twice, nor three nodes whose
     leader is killed twice."""
     import datetime
@@ -3449,8 +3459,6 @@ def finals():
     send([("a" if i % 3 else "b", m * 60 + i, m + i) for m in range(2) for i in range(30)])
     for k in ("per_day", "by_epoch", "quiet", "visits"):
         q(made[k])
-    q(made["visits"].replace("visits", "visits_by_options").replace(" EMIT FINAL", "").replace(", SESSION(ts, INTERVAL '20 seconds')", "")
-      .replace("lateness = '5 seconds'", "session = 'ts', gap_secs = 20, lateness_secs = 5"))
     send([("a" if i % 3 else "b", m * 60 + i, m + i) for m in range(2, 4) for i in range(30)])
     minutes = lambda t, col="minute": sorted({int(datetime.datetime.fromisoformat(r[col]).replace(tzinfo=datetime.timezone.utc).timestamp() - base) // 60 for r in q(f"SELECT {col} FROM {t}")})
     first = until(lambda: minutes("per_minute"), [0, 1, 2])  # newest 3:29, lateness 10 s: minutes 0-2 are over
@@ -3475,8 +3483,8 @@ def finals():
     epoch = q("SELECT m, n FROM by_epoch ORDER BY m")
     per_m = q(f"SELECT CAST(floor(date_part('epoch', ts) / 60) AS DOUBLE) AS m, count(*) AS n FROM clicks WHERE visitor <> 'late' AND ts < '{iso(base + 240)}' GROUP BY 1 ORDER BY 1")
     sessions = lambda t: q(f"SELECT visitor, session_start, session_end, n, spent FROM {t} ORDER BY 1, 2")
-    both = until(lambda: sessions("visits") == sessions("visits_by_options") and len(sessions("visits")) == 10, True)
-    kept_sessions = {t: sessions(t) for t in ("visits", "visits_by_options")}
+    both = until(lambda: len(sessions("visits")) == 10, True)
+    kept_sessions = {"visits": sessions("visits")}
     sliding = q("SELECT minute, sum(n) OVER (ORDER BY minute RANGE BETWEEN INTERVAL '2 minutes' PRECEDING AND CURRENT ROW) AS three FROM quiet ORDER BY minute")
     refused = {
         "comes back round": _raises_text(lambda: q("CREATE MATERIALIZED VIEW hourly AS SELECT hour(ts) AS h, count(*) AS n FROM clicks GROUP BY 1 EMIT FINAL")),
@@ -3509,7 +3517,7 @@ def finals():
         "a late row: counted in pondra.flows, the groups kept unchanged": late.get("per_minute") == 1 and late.get("by_epoch") == 1 and late.get("per_day") == 1
             and not any(r["visitor"] == "late" for r in kept),
         "idle keeps a quiet source's last group; without it the group waits": quiet == [0, 1, 2, 3, 4] and waits == [0, 1, 2, 3],
-        "SESSION(ts, INTERVAL …) EMIT FINAL == the options form; a row behind the watermark whose session isn't over is kept": both is True
+        "SESSION(ts, INTERVAL …) EMIT FINAL: each session once; a row behind the watermark whose session isn't over is kept": both is True
             and any(r["visitor"] == "c" for r in kept_sessions["visits"]),
         "a sliding window is a window frame over the kept minutes": [r["three"] for r in sliding] == want_sliding and len(sliding) == 5,
         "a bucket that comes back round, no bucket, DROP TABLE: refused by name": "comes back round" in refused["comes back round"]
@@ -4304,16 +4312,16 @@ def schemas():
     # materialized views in SQL
     q("CREATE MATERIALIZED VIEW dbo.per_k AS SELECT k, count(*) AS n, sum(v) AS s FROM dbo.t GROUP BY k", 1)
     q("CREATE TABLE clicks (w_ts TIMESTAMP, u VARCHAR)")
-    q("CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60) AS SELECT date_bin(INTERVAL '1 minute', w_ts) AS w, count(*) AS n FROM clicks GROUP BY 1", 2)
+    q("CREATE MATERIALIZED VIEW per_min AS SELECT date_bin(INTERVAL '1 minute', w_ts) AS w, count(*) AS n FROM clicks GROUP BY 1 EMIT FINAL", 2)
     q("INSERT INTO dbo.t VALUES (1, 5.0)")
     q("INSERT INTO dbo.t VALUES (1, 1.0), (3, 3.0)", 2)
     want = q("SELECT k, count(*) AS n, sum(v) AS s FROM dbo.t GROUP BY k ORDER BY k")  # (the rows already there too: ADR-022)
     got = until(lambda: q("SELECT k, n, s FROM dbo.per_k ORDER BY k"), want, 30)
-    checks["CREATE MATERIALIZED VIEW: the rows already there and those written after; WITH (window …) emits to _final; bad options refused"] = got == want and len(want) == 3 \
-        and n("per_min_final") == 0 and err("CREATE MATERIALIZED VIEW m2 WITH (windw = 'w') AS SELECT k FROM t") is not None
-    # a view of a view (a flow, ADR-036): of a GROUP BY view's partial rows a rollup, or run whole (ADR-059); of a _final, as of a table
-    over = [err("CREATE MATERIALIZED VIEW m3 AS SELECT k FROM dbo.per_k"), err("CREATE MATERIALIZED VIEW m4 AS SELECT w FROM per_min_final")]
-    checks["a materialized view of a GROUP BY view that isn't a rollup runs whole; of a _final, made"] = over == [None, None] \
+    checks["CREATE MATERIALIZED VIEW: the rows already there and those written after; EMIT FINAL keeps each window once; bad options refused"] = got == want and len(want) == 3 \
+        and n("per_min") == 0 and err("CREATE MATERIALIZED VIEW m2 WITH (windw = 'w') AS SELECT k FROM t") is not None
+    # a view of a view (a flow, ADR-036): of a GROUP BY view's partial rows a rollup, or run whole (ADR-059); of an EMIT FINAL view, as of a table
+    over = [err("CREATE MATERIALIZED VIEW m3 AS SELECT k FROM dbo.per_k"), err("CREATE MATERIALIZED VIEW m4 AS SELECT w FROM per_min")]
+    checks["a materialized view of a GROUP BY view that isn't a rollup runs whole; of an EMIT FINAL view, made"] = over == [None, None] \
         and q("SELECT k FROM m3 ORDER BY k") == q("SELECT k FROM dbo.per_k ORDER BY k") and q("SELECT refresh FROM pondra.flows WHERE name = 'm3'") == [{"refresh": "full"}]
     q("DROP MATERIALIZED VIEW m3")
     # clients see the schemas
@@ -24618,7 +24626,7 @@ def registry():
         ("view", "eu_orders", "CREATE VIEW eu_orders AS SELECT id, amount FROM sales.orders WHERE region = 'eu'"),
         ("materialized view", "pages", "CREATE MATERIALIZED VIEW pages (CONSTRAINT some_page EXPECT (page IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT ts, page FROM clicks"),
         ("materialized view", "per_page", "CREATE MATERIALIZED VIEW per_page AS SELECT page, count(*) AS n FROM clicks GROUP BY page"),
-        ("materialized view", "per_minute", "CREATE MATERIALIZED VIEW per_minute WITH (window = 'minute', size_secs = 60, lateness_secs = 5) AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM clicks GROUP BY 1"),
+        ("materialized view", "per_minute", "CREATE MATERIALIZED VIEW per_minute WITH (lateness = '5 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM clicks GROUP BY 1 EMIT FINAL"),
         ("macro", "twice", "CREATE MACRO twice(x) AS x * 2"),
         ("function", "net", "CREATE FUNCTION net(x DOUBLE, rate DOUBLE DEFAULT 0.2) RETURNS DOUBLE IMMUTABLE RETURN x * (1 - rate)"),
         ("table function", "big_orders", "CREATE FUNCTION big_orders(least DOUBLE) RETURNS TABLE (id BIGINT, amount DOUBLE) LANGUAGE sql AS $$ SELECT id, CAST(amount AS DOUBLE) FROM sales.orders WHERE amount > least $$"),
