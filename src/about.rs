@@ -122,7 +122,7 @@ pub(crate) const COLUMNS: &[(&str, crate::lists::Cell)] = {
 pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
     keys.sort_by_key(|k| k.name);
-    let on = |k: &Key| and_listed(&k.on.iter().map(|p| format!("{}s", p.word())).collect::<Vec<_>>());
+    let on = |k: &Key| and_listed(&k.on.iter().map(|p| match p { Part::Object => "every other kind".into(), p => format!("{}s", p.word()) }).collect::<Vec<_>>());
     keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text", Holds::Texts => "a list of text", Holds::Levels => "columns, coarsest first: 'a > b; c > d'" }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
 

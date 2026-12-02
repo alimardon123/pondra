@@ -284,9 +284,9 @@ lists the keys:
 |---|---|---|---|
 | `format` | text | columns | how a value is shown (currency, percent, accounting) |
 | `hierarchy` | columns, coarsest first: 'a > b; c > d' | tables and views | its drill levels, coarsest first, which dashboards and agents break a number down along |
-| `instructions` | text | columns, tables, views and schemas | guidance for agents (only paid orders count; the fiscal year starts in April) |
-| `label` | text | columns, tables, views and schemas | the name people see (Net revenue) |
-| `synonyms` | a list of text | columns, tables, views and schemas | other words people use for it, which find matches |
+| `instructions` | text | columns, tables, views, schemas and every other kind | guidance for agents (only paid orders count; the fiscal year starts in April) |
+| `label` | text | columns, tables, views, schemas and every other kind | the name people see (Net revenue) |
+| `synonyms` | a list of text | columns, tables, views, schemas and every other kind | other words people use for it, which find matches |
 | `unit` | text | columns | what a number counts (USD, ms, orders) |
 | `over_time` | text | columns | how a measure adds up over time; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
 | `private` | text | columns | a measure only other measures read; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
