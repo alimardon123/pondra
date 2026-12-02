@@ -1012,6 +1012,45 @@ mod tests {
         .await
     }
 
+    /// An UPDATE of a key column moves the row (step 10): its old key gone and its new one written in one commit, the row keeping
+    /// its id; onto a key another row holds, 23505 and nothing changed; every key moved by one statement, taken (the key is
+    /// checked once the statement is done); every row onto one key, 23505; the key it left, free.
+    #[tokio::test]
+    async fn an_update_of_a_key_column_moves_the_row() {
+        use crate::auth::Principal;
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let code = |r: anyhow::Result<serde_json::Value>| r.err().map(|e| (crate::codes::of(&e).to_string(), format!("{e:#}"))).expect("refused");
+            let rows = || async {
+                let b = app.query("SELECT id, _row_id FROM m ORDER BY v", Some("0"), &node.scope).await.unwrap();
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i)))).collect::<Vec<_>>()
+            };
+            run("CREATE TABLE m (id BIGINT PRIMARY KEY, v VARCHAR)").await.unwrap();
+            run("INSERT INTO m VALUES (1, 'a'), (2, 'b'), (3, 'c')").await.unwrap();
+            let was = rows().await;
+            let (c, said) = code(run("UPDATE m SET id = 2 WHERE id = 1").await);
+            assert_eq!(c, "23505", "{said}");
+            assert!(said.contains("Key (id)=(2) already exists"), "{said}");
+            assert_eq!(rows().await, was, "refused: as it was");
+            run("UPDATE m SET id = id + 1").await.unwrap();
+            let ids: Vec<i64> = was.iter().map(|(_, id)| *id).collect();
+            assert_eq!(rows().await, vec![(2, ids[0]), (3, ids[1]), (4, ids[2])], "every key moved, each row keeping its id");
+            let (c, said) = code(run("UPDATE m SET id = 9").await);
+            assert_eq!(c, "23505", "{said}");
+            run("UPDATE m SET id = 10 WHERE v = 'a'").await.unwrap();
+            run("INSERT INTO m VALUES (2, 'd')").await.unwrap();
+            let b = app.query("SELECT id FROM m ORDER BY id", Some("0"), &node.scope).await.unwrap();
+            let all: Vec<i64> = b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+            assert_eq!(all, vec![2, 3, 4, 10], "the key it left is free, and one row a key");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A guest's lake keeps no answer for its later pages (`pages::keep`): the guest ends with its statement, so an
     /// `agent` answer `pondra sql` prints names no `pages` id nobody could read (12-01 audit L12).
     #[tokio::test]

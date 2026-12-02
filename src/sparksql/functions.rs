@@ -1046,6 +1046,22 @@ mod tests {
         assert!(refused.contains("year(bigint): Spark's year takes a date, a timestamp or text of one"), "{refused}");
     }
 
+    /// `spark_wall` reads a timestamp's wall-clock time in a zone, and leaves anything else as it was: a date, text, and a
+    /// number that a cast to text reads (`CAST(n AS STRING)` in a session zone, through F or Spark SQL's text).
+    #[tokio::test]
+    async fn a_wall_clock_time_is_a_timestamp_s_only() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [
+            ("SELECT CAST(spark_wall(TIMESTAMP '2024-01-02 07:00:00', 'America/Los_Angeles') AS VARCHAR)", "2024-01-01T23:00:00"),
+            ("SELECT CAST(spark_wall(5, 'America/Los_Angeles') AS VARCHAR)", "5"),
+            ("SELECT spark_wall(DATE '2024-01-02', 'PST')", "2024-01-02"),
+            ("SELECT spark_wall('2024-01-02 07:00', 'PST')", "2024-01-02 07:00"),
+            ("SELECT spark_wall(true, 'PST')", "true"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
+        }
+    }
+
     /// The first value of a query's first column as text (`NULL` where it is NULL).
     async fn text_of(ctx: &datafusion::prelude::SessionContext, sql: &str) -> datafusion::common::Result<String> {
         use datafusion::arrow::array::Array;
