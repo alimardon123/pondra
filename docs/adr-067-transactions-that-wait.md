@@ -194,8 +194,9 @@ round, DDL in a transaction was refused by name).
      (`x → x__dbt_backup, x__dbt_tmp → x`, then COMMIT) is one commit. Its checks run as it comes, against the lake and the
      transaction's own names (`ddl::renamable`); its statements then read the table by its new name (its rows as the lake
      has them under the old one, `txn::stored_as`) and no table by the old one, and everyone else reads it by its old name
-     until COMMIT. A rename of a renamed table renames it on (`a → b → c` is `a → c`). A write to it is refused (0A000)
-     until COMMIT. It takes no lock: at COMMIT, under the lake's lock, it must be the table the RENAME read (`txn::Read`) and
+     until COMMIT. A rename of a renamed table renames it on (`a → b → c` is `a → c`). A write to it (and a COPY) runs the
+     transaction's renames at once first, with a notice, as DDL that runs at once does (`txn::renamed_first`), and is then
+     kept as any write. It takes no lock: at COMMIT, under the lake's lock, it must be the table the RENAME read (`txn::Read`) and
      its new name free but for what the commit drops or renames (40001 otherwise); its checks run again, its rows go to
      files and its appends are held (`ddl::still`), and its entries move in the commit with the rest (`ddl::move_entry`;
      a key one rename deletes and another puts is put, so `a → b, b → a` swaps them; each share changed once). DDL that

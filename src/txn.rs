@@ -762,11 +762,22 @@ pub fn stored_as(lake: &Lake, name: &str) -> Option<String> {
     with_txn(|t| t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)).then(|| t.renamed.iter().find(|r| r.to == name).map(|r| r.from.clone())).flatten()).flatten()
 }
 
-/// The refusal for a write to `name`, a table transaction `t` renamed (`keep`, `keep_load`): the rename takes effect at COMMIT,
-/// and until then its rows are another table's (0A000).
+/// A write to `name`, a table this session's transaction renamed (T3c: `statement`, and a COPY's, `pg.rs`), takes the
+/// transaction's renames, and what it kept before them, at once first (`made_at_once`), as DDL that runs at once does: the write
+/// is then kept as any table's, and nothing that ran before T3c is refused. The notice to send, saying what ran; None for any
+/// other name.
+pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<String>> {
+    if !with_txn(|t| t.renamed.iter().any(|r| r.to == name)).unwrap_or(false) {
+        return Ok(None);
+    }
+    Ok(Box::pin(made_at_once(app)).await?.map(|ran| crate::rules::txn::ran_before_write(name, &ran)))
+}
+
+/// A write kept for `name`, a table transaction `t` renamed and not yet at once (`keep`, `keep_load`): never, as each write
+/// takes the renames at once first (`renamed_first`); its rows would be another table's until COMMIT (0A000).
 fn renamed_unwritten(t: &Txn, name: &str) -> Result<()> {
     match t.renamed.iter().find(|r| r.to == name) {
-        Some(r) => Err(crate::codes::coded("0A000", format!("{name} is {} renamed in this transaction, which takes effect at COMMIT: write its rows after COMMIT, or rename it after writing them", r.from))),
+        Some(r) => Err(crate::codes::coded("0A000", format!("{name} is {} renamed in this transaction, which takes effect at COMMIT: its rows are written after COMMIT", r.from))),
         None => Ok(()),
     }
 }
@@ -2019,6 +2030,9 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
     ensure!(other.is_none(), "{table} is an attached lake's: a transaction writes this lake's tables");
+    if let Some(note) = renamed_first(app, &name).await? {
+        crate::routines::heard(crate::answer::Notice::notice(note));
+    }
     let stored = stored_table(lake, &name).await?;
     let meta = stored.logical_ref();
     refuse_change(lake, &name, &meta, stmt).await?;

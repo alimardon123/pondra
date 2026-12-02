@@ -17926,7 +17926,8 @@ def begin():
     # (step 10, T3c) ALTER TABLE … RENAME TO in a transaction takes effect at COMMIT, so dbt's table swap (CREATE TABLE
     # x__dbt_tmp AS …, x RENAME TO x__dbt_backup, x__dbt_tmp RENAME TO x, COMMIT) is one commit: others read the old x until
     # then and the new one after, never none, and ROLLBACK, or a failed statement, leaves both as they were. The transaction
-    # reads each table by its new name. A write to a renamed table is 0A000 until COMMIT; another session's write meanwhile
+    # reads each table by its new name. A write to a renamed table takes the rename at once first (as DDL that runs at once
+    # does, with a notice), and is then kept as any write; another session's write meanwhile
     # lands, and is renamed with it; another session's RENAME of it meanwhile refuses the COMMIT (40001). Three renames that
     # swap two names are one commit too, and so are they when DDL that runs at once comes after them (through a name of their own).
     t3c = {}
@@ -17992,8 +17993,10 @@ def begin():
             r["rolled"] = (failed, rows(o, t("rb")), rows(o, f"{t('rb')}2"))
             c.execute("BEGIN")
             c.execute(f"ALTER TABLE {t('wr')} RENAME TO {t('wr')}2")
-            r["written"] = (err(c, f"INSERT INTO {t('wr')}2 VALUES (2)"), rows(o, t("wr")))
-            c.execute("ROLLBACK")
+            c.execute(f"INSERT INTO {t('wr')}2 VALUES (2)")  # (the rename at once first, with a notice: then kept, as any table's write)
+            mid = (rows(o, f"{t('wr')}2"), any("before this write" in m for m in notes))
+            c.execute("COMMIT")
+            r["written"] = (mid, rows(o, f"{t('wr')}2"))
             c.execute("BEGIN")
             c.execute(f"ALTER TABLE {t('kw')} RENAME TO {t('kw')}2")
             o.execute(f"UPDATE {t('kw')} SET v = 11 WHERE id = 1")
@@ -18019,12 +18022,12 @@ def begin():
         t3c[door] = r
     info["t3c"] = t3c
     want3c = {"swap": (([(2, "new")], [(1, "old")], "42P01", [(1, "old")], "42P01"), [(2, "new")], [(1, "old")], "42P01", ["[(1, 'old')]", "[(2, 'new')]"]),
-              "quiet": True, "rolled": ("22012", [(1,)], "42P01"), "written": ("0A000", [(1,)]),
+              "quiet": True, "rolled": ("22012", [(1,)], "42P01"), "written": (([(1,)], True), [(1,), (2,)]),
               "meanwhile": (([(11,)], [(1, 11), (2, 20)], "42P01"), [(1, 11), (2, 20)], "42P01"), "raced": ("40001", "42P01", [(1,)]),
               "swapped": (([(2,)], [(1,)], [(1,)], [(2,)]), [(2,)], [(1,)]), "swapped, then at once": (([(2,)], [(1,)], [(2,)], [(1,)]), [(2,)], [(1,)])}
     checks["ALTER TABLE … RENAME TO in a transaction takes effect at COMMIT (T3c, leader and follower): dbt's table swap is one commit, others read the old table until it and the new one after, never none; ROLLBACK, a failed statement and ROLLBACK TO leave the table as it was; the transaction reads both by their new names; no notice"] = \
         all({k: t3c[d][k] for k in ("swap", "quiet", "rolled")} == {k: want3c[k] for k in ("swap", "quiet", "rolled")} for d in ("leader", "follower"))
-    checks["… a write to a renamed table is 0A000 until COMMIT; another session's UPDATE and INSERT meanwhile land and are renamed with it (a key lookup by the new name reads them); another session's RENAME of it meanwhile refuses the COMMIT (40001); three renames that swap two names are one commit, and so are they with DDL that runs at once after them"] = \
+    checks["… a write to a renamed table takes the rename at once first, with a notice, and is then the transaction's; another session's UPDATE and INSERT meanwhile land and are renamed with it (a key lookup by the new name reads them); another session's RENAME of it meanwhile refuses the COMMIT (40001); three renames that swap two names are one commit, and so are they with DDL that runs at once after them"] = \
         all({k: t3c[d][k] for k in ("written", "meanwhile", "raced", "swapped", "swapped, then at once")} == {k: want3c[k] for k in ("written", "meanwhile", "raced", "swapped", "swapped, then at once")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each

@@ -642,10 +642,10 @@ ALTER TABLE totals__dbt_tmp RENAME TO totals;
 COMMIT;
 ```
 
-Three renames that swap two names are one commit the same way. A renamed table takes no writes until
-`COMMIT` (`0A000`: write its rows before the rename, or after `COMMIT`). Other sessions' writes to it
-meanwhile land, and are renamed with it. If another session drops or renames it, or takes its new name,
-first, the `COMMIT` is refused with `40001`.
+Three renames that swap two names are one commit the same way. A write to a renamed table runs the
+transaction's renames at once first, as DDL that runs at once does, with a notice; the write stays the
+transaction's. Other sessions' writes to it meanwhile land, and are renamed with it. If another session
+drops or renames it, or takes its new name, first, the `COMMIT` is refused with `40001`.
 
 A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
 other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
