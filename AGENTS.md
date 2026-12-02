@@ -119,7 +119,7 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           finish.rs (a grouped view's last step, applied as it is read: invariant 252) and rerun.rs (a
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
           counts in the query memory: invariant 414); keys_below.rs (a join's keys cut the rows an aggregate under it
-          groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); or_ranges.rs (an OR of ranges of one column that meet as one
+          groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481); or_ranges.rs (an OR of ranges of one column that meet as one
           range: invariant 438); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
           pondra://host:port, ADR-072 §8, invariant 299); replace.rs (CREATE OR REPLACE TABLE: a staged table filled, then put
           in the old one's place in one commit: invariant 425); round 36 statement.rs (one statement's
@@ -3276,6 +3276,27 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
    `cargo test --lib undrop::`
+481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
+   a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
+   of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
+   third of the query. `FewGroupsExec` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
+   bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
+   probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
+   rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
+   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a key string
+   longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
+   the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
+   to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   physical rules, wraps a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
+   filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
+   them or one string (one fixed-width key DataFusion finds about as fast); the wrapper is that aggregate to
+   everything that looks at a plan, as `in_turn::InTurnExec` is its filter. TPC-H SF10 hot, both nodes up and
+   interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
+   and q21 (which it takes or hands on) 0.98-1.01x; q3, q7, q9, q12, q16, q20 and q22 level within their A/A spread.
+   TPC-DS SF1 0.995x over the 99, the ten it flagged level when run 41 times in both orders, every answer the same;
+   SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
+   one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
+   `cargo test --lib few_groups::`
 
 ```bash
 cargo build --release
