@@ -47,6 +47,16 @@ def since(v, first):
     return version(v) >= version(first)
 
 
+_RELEASES = {}
+
+
+def release_of(bin):
+    """The release a binary says it is (`pondra --version`): what `build` may write with it."""
+    if bin not in _RELEASES:
+        _RELEASES[bin] = subprocess.run([bin, "--version"], capture_output=True, text=True, timeout=60).stdout.split()[-1]
+    return _RELEASES[bin]
+
+
 # ---------------------------------------------------------------- releases
 
 def releases(first):
@@ -253,9 +263,14 @@ def build(n, v, work):
     q("CREATE VIEW sv AS SELECT who, sum(amount) AS total FROM ev GROUP BY who")
     q("CREATE MATERIALIZED VIEW by_who AS SELECT who, count(*) AS n, sum(amount) AS total FROM ev GROUP BY who")
     q("CREATE MATERIALIZED VIEW big AS SELECT id, who, amount FROM ev WHERE amount > 50")
-    q("CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60, lateness_secs = 0) AS "
-      "SELECT date_bin(INTERVAL '60 seconds', ts) AS w, page, count(*) AS n FROM clicks GROUP BY 1, 2")
-    n.post("/views/visits?session=ts&gap_secs=30&lateness_secs=0", "SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id")
+    minute = "SELECT date_bin(INTERVAL '60 seconds', ts) AS w, page, count(*) AS n FROM clicks GROUP BY 1, 2"
+    if since(release_of(n.bin), "0.34.0"):  # (the older options are retired, M16: the forms that took their place, the same rows)
+        q(f"CREATE MATERIALIZED VIEW per_min AS {minute}")
+        q(f"CREATE MATERIALIZED VIEW per_min_final WITH (lateness = '0 seconds') AS {minute} EMIT FINAL")
+        q("CREATE MATERIALIZED VIEW visits WITH (lateness = '0 seconds') AS SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id, SESSION(ts, INTERVAL '30 seconds') EMIT FINAL")
+    else:  # (a window view keeps per_min_final beside it)
+        q(f"CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60, lateness_secs = 0) AS {minute}")
+        n.post("/views/visits?session=ts&gap_secs=30&lateness_secs=0", "SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id")
     q("CREATE MATERIALIZED VIEW tq WITH (join = 'streams') AS SELECT t.sym, t.px, q.bid FROM trades t JOIN quotes q ON t.sym = q.sym")
     n.post("/tasks/copier", {"source": "clicks", "target": "clicks_copy", "sql": "SELECT user_id, page FROM clicks"})
     q("CREATE MACRO plus1(x) AS x + 1")
