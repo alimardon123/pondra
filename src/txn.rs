@@ -374,6 +374,40 @@ pub fn made_tables_in(lake: &Lake) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// Does a COPY FROM STDIN into `table` keep its rows in this session's open transaction (step 10, T4: `copied`), as an
+/// INSERT's are? For a table whose rows take no locks and no merging: no key, no enforced UNIQUE, not a merge table, with row
+/// ids (as an INSERT in a transaction asks: `stored_table`). Then the transaction's id, which each chunk's rows are kept
+/// under. None: no transaction open (or `at_once`), or another table, whose COPY runs at once as before, its notice saying so.
+pub async fn copy_kept(lake: &Lake, table: &str) -> Result<Option<String>> {
+    if once() {
+        return Ok(None);
+    }
+    let Some(id) = with_txn(|t| t.id.clone()) else { return Ok(None) };
+    let stored = match made_in(lake, table) {
+        Some(m) => m,
+        None => match lake.cat.meta(&table_key(table)).await? {
+            Some(m) => m,
+            None => return Ok(None), // (no table: the COPY's own refusal says so)
+        },
+    };
+    let plain = stored.ids && stored.key.is_empty() && stored.merge.is_empty() && !crate::constraints::checked(&stored);
+    Ok(plain.then_some(id))
+}
+
+/// A COPY FROM STDIN's rows, shaped by its writer for `made_for`, kept in this session's open transaction `id` as an INSERT's
+/// are (`keep`), so its COMMIT writes them with the rest and ROLLBACK drops them (`copy_kept` says which COPY's). They wait in
+/// memory, so the COPY's (`kept`: its bytes so far) may hold a quarter of the node's memory for queries; past it the COPY is
+/// refused (53200), naming what streams instead.
+pub async fn copied(table: &str, rows: crate::rules::Shaped, made_for: &Arc<crate::rules::Table>, id: &str, kept: &mut usize) -> Result<()> {
+    *kept += rows.rows().get_array_memory_size();
+    let room = crate::store::memory_limit() / 4;
+    if *kept > room {
+        return Err(crate::codes::coded("53200", format!("a COPY in a transaction keeps its rows in memory until COMMIT, and this one's passed {} MB, a quarter of the node's memory for queries: COPY outside the transaction, where its rows stream to the table, or {}", room >> 20, crate::env::raise_memory())));
+    }
+    let at = snapshot().context(NO_SESSION)?;
+    keep(table, &[], vec![], vec![rows.into_rows()], made_for, at, None, id)
+}
+
 /// Might `kept_ddl` keep this statement? DDL only, and not under `at_once`: asked before its future is made.
 pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_)) && !once() }
 
@@ -840,6 +874,7 @@ fn word_of(stmt: &Stmt) -> &'static str {
         Stmt::Insert(..) | Stmt::InsertInto(..) => "INSERT",
         Stmt::Update(..) => "UPDATE",
         Stmt::Delete(..) => "DELETE",
+        Stmt::Truncate(_) => "TRUNCATE TABLE",
         Stmt::Merge(_) => "MERGE",
         Stmt::AddColumn(..) | Stmt::SetOptions(..) => "ALTER TABLE",
         Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::Theirs => "COPY",
