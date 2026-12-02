@@ -2096,11 +2096,16 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    statement can use it, even with USAGE granted, so a clone of one schema can't read another's files
    by URL. `environments_check.py`: "the key ali was lent reads its base for ali's tables alone…".
 278. **A brand-new database is made as the files are now** (`apply::new_database`, `Project::holds`):
-   nothing in the project's schemas and nothing applied (or only first applies that failed), never a
-   clone. Its migrations are recorded as run, never run, and `seeds/` load once, each under the job
-   `seed:{project}:{file}`. `project_check.py`: "a new database made after the rename (apply local,
-   its lake gone): the migration recorded, not run, and the seed's rows loaded"; prod (which holds
-   another schema first) gets its seed on its first apply.
+   nothing in the project's schemas and nothing of the project applied (or only its first applies, which
+   failed), never a clone. Only the project's own applies count: another team's applies to the same
+   database don't make it old to this one. Its migrations are recorded as run, never run, and `seeds/`
+   load once, each under the job `seed:{project}:{file}`. `project_check.py`: "a new database made after
+   the rename (apply local, its lake gone): the migration recorded, not run, and the seed's rows loaded";
+   prod (which holds another schema first) gets its seed on its first apply; "a second project's first
+   apply: its seed loaded…". A materialized view fed by a topic is one to an apply, `pondra export` and
+   `pondra.objects`, not a table of its name (the registry's `objects::KeptViews`: an extension whose record keeps a
+   materialized view, `feeds::KEPT`, says where and how it is written; `apply::current` and the listings read
+   them beside `v/`): before, every apply of a project with one made it again and was refused.
 279. **An apply's kinds are the registry's, and each changes only as its data allows** (`apply::Kind` over
    `objects::KINDS`: `project`, `order`): every kind `GET /kinds` says a project may declare goes through
    export and apply, so a new kind fails `project_check.py` until a project declares it. A sequence changes
