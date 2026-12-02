@@ -15719,6 +15719,27 @@ def sso():
         info["USERS any: the other tokens"] = {w: [who, rd[0], str(rd[1])[:120]] for w, (who, rd) in others.items()}
         checks["…without groups, or naming nosuchrole or boss (a login user), cy signs in but reads nothing of t"] = \
             all(who == (200, cy) and rd[0] == 404 and "not found" in str(rd[1]) for who, rd in others.values())  # (as of a table that isn't there)
+        # 6b. A branch made by someone the provider vouches for, with no user here, is theirs, as a made user's is (ADR-058):
+        # its owner, its superuser there (it writes in it), and the one who drops it besides an admin.
+        here = read_t(bearer, "SELECT current_database() AS d")[1][0]["d"]
+        info["setup, branch"] = [reply(P, "POST", "/sql", q.encode(), headers=bearer)[0] for q in ("CREATE ROLE devs", f'GRANT CLONE ON DATABASE "{here}" TO devs')]
+        cy_dev, bo_dev = token_for(cy, {"groups": ["devs"]}), token_for(bo, {"groups": ["devs"]})
+        branch = {"made": read_t(bearer_of(cy_dev), f'CREATE DATABASE cyb CLONE "{here}"'),
+                  "owner": read_t(bearer, "SELECT owner, location FROM pondra.databases WHERE name = 'cyb'")}
+        if branch["owner"][0] == 200 and branch["owner"][1]:
+            there = Node(branch["owner"][1][0]["location"], P + 51, admin_token=token).start()  # (the branch's own node, as a developer runs it)
+            try:
+                branch["superuser there"] = read_t(bearer, "SELECT superuser FROM pondra.users WHERE name = 'cy@acme.com'")
+            finally:
+                stop(there)
+        branch.update({"another drops": read_t(bearer_of(bo_dev), "DROP DATABASE cyb PURGE"),
+                       "drops": read_t(bearer_of(cy_dev), "DROP DATABASE cyb PURGE"),
+                       "gone": read_t(bearer, "SELECT count(*) AS n FROM pondra.databases WHERE name = 'cyb'")})
+        info["USERS any: cy's branch"] = {k: [v[0], str(v[1])[:200]] for k, v in branch.items()}
+        checks["USERS 'any': a branch cy makes (CLONE through the role its groups name) is cy's: its owner, its superuser there, dropped by cy and not by bo"] = \
+            branch["made"][0] == 200 and branch["owner"][0] == 200 and [r["owner"] for r in branch["owner"][1]] == [cy] \
+            and branch.get("superuser there") == (200, [{"superuser": True}]) and branch["another drops"][0] != 200 \
+            and "cy@acme.com's branch" in str(branch["another drops"][1]) and branch["drops"][0] == 200 and branch["gone"] == (200, [{"n": 0}])
 
         # 7. Keys. A provider's keys are kept an hour, and asked again when a token names a kid they lack, at most once a
         # minute: a new key signs in once a minute has passed since the node last asked, and a key the provider drops
