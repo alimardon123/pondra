@@ -6,8 +6,10 @@ The tables (region, nation, supplier, customer, orders, lineitem) come in B part
 nation and region too, which tpchgen writes in one part. After each batch, per engine and mode: `kept`
 has Q5 as a materialized view from before batch 1, and the batch's cost runs from its first insert until
 the view's answer equals DuckDB's for batches 1..i; `rerun` has no view, the batch is inserted and then Q5
-runs once. Each batch records its rows, wall seconds, the engine process's CPU seconds and whether the
-answer was DuckDB's; each mode its peak resident memory and its totals.
+runs once; `load` only inserts, the cost every mode pays, so `kept` less `load` is the work of keeping the
+answer and `rerun` less `load` that of finding it again. Each batch records its rows, wall seconds, the engine
+process's CPU seconds (and of them `insert_s`, `insert_cpu_s`, until the last insert is taken; Feldera takes
+it once its views have it) and whether the answer was DuckDB's; each mode its peak resident memory and totals.
 
 Pondra: one node per mode on port 8291, the parts appended over HTTP as Arrow IPC. Feldera: pipelines
 ivm-q5-kept and ivm-q5-rerun on the pipeline manager at --feldera-api, the parts pushed as Parquet, the
@@ -16,7 +18,7 @@ only when asked for. Fairness: each engine's own process is metered; Feldera's c
 (`compile_s`); every part is read, cast and serialised before its batch's clock starts, in the same row
 order for every engine. Pondra gets Arrow IPC, Feldera Parquet, DuckDB Arrow in memory.
 
-  ivm_batches.py [--sf 10] [--batches 10] [--engines pondra,feldera,duckdb] [--modes kept,rerun] [--data DIR]
+  ivm_batches.py [--sf 10] [--batches 10] [--engines pondra,feldera,duckdb] [--modes kept,rerun,load] [--data DIR]
                  [--feldera-api URL] [--feldera-workers N]    (PONDRA_BIN: the Pondra binary)
 
 Written by a Haiku worker, reviewed by the thread
@@ -142,7 +144,9 @@ def poll(read, want, deadline):
 
 
 def answer_fn(mode, want, kept_read, rerun_read):
-    """A batch's answer: `kept` polls the view for up to 600 s, `rerun` runs the query once."""
+    """A batch's answer: `kept` polls the view for up to 600 s, `rerun` runs the query once, `load` reads none."""
+    if mode == "load":
+        return lambda i: (None, None)
     if mode == "kept":
         return lambda i: poll(kept_read, want[i - 1], time.time() + 600)
     return lambda i: once(rerun_read, want[i - 1])
@@ -157,13 +161,15 @@ def drive(label, B, prep_i, insert, answer, cpu):
         parts = prep_i(i)
         c0, t0 = cpu(), time.time()
         insert(parts)
+        c1, t1 = cpu(), time.time()
         got, ok = answer(i)
-        rec = {"batch": i, "rows": sum(n for _, n, _ in parts), "wall_s": round(time.time() - t0, 3), "cpu_s": round(cpu() - c0, 3), "same": ok}
-        if not ok:
+        rec = {"batch": i, "rows": sum(n for _, n, _ in parts), "wall_s": round(time.time() - t0, 3), "cpu_s": round(cpu() - c0, 3),
+               "insert_s": round(t1 - t0, 3), "insert_cpu_s": round(c1 - c0, 3), "same": ok}
+        if ok is False:
             rec["got"] = got
         out.append(rec)
         print(f"{label} batch {i}: {rec['wall_s']} s, same={ok}", file=sys.stderr, flush=True)
-        if not ok:
+        if ok is False:
             break
     return out
 
@@ -257,7 +263,7 @@ def main():
     ap.add_argument("--sf", type=float, default=10)
     ap.add_argument("--batches", type=int, default=10)
     ap.add_argument("--engines", default="pondra,feldera,duckdb")
-    ap.add_argument("--modes", default="kept,rerun")
+    ap.add_argument("--modes", default="kept,rerun,load")
     ap.add_argument("--data", help="tpchgen's parts (default /tmp/ivm-tpch-sf{SF}-b{B}; made if missing)")
     ap.add_argument("--feldera-api", default="http://127.0.0.1:8080")
     ap.add_argument("--feldera-workers", type=int, default=os.cpu_count())
