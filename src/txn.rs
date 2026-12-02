@@ -3140,6 +3140,9 @@ pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) ->
         return Ok(None);
     }
     let Some(p) = crate::serve::point(lake, sql.trim().trim_end_matches(';'), scope).await? else { return Ok(None) };
+    if own_in(lake, &p.table).is_some() {
+        return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
+    }
     let Some(key) = p.key.iter().cloned().collect::<Option<Vec<String>>>() else { return Ok(None) };
     let Ok(key) = key_text(&p.meta, &key) else { return Ok(None) }; // (a key the text can't say: SQL answers it)
     let schema = p.schema()?;
