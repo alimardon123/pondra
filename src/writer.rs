@@ -171,7 +171,7 @@ impl Writer {
         // (its DEFAULTs run as its caller, so an identity's or a default's `nextval` moves its sequence for whoever may move
         // it, `seq::may_move`: a door that holds its caller in hand, not in scope, as Postgres's COPY between its messages
         // does, has it here)
-        let node = crate::defaults::Node(&self.app.lake);
+        let node = crate::defaults::Node::new(&self.app.lake);
         let shape = crate::rules::shape(&self.rules, &self.table, rows, self.how, &node);
         let shaped = match &self.who {
             Some(who) => crate::auth::WHO.scope(who.clone(), shape).await,

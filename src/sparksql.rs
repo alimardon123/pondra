@@ -27,6 +27,7 @@ mod sentences;
 mod moments;
 mod round;
 mod text;
+mod xpath;
 mod zones;
 pub use functions::{spark_functions, SPARK};
 
