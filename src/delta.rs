@@ -55,6 +55,10 @@ struct Published {
     /// knows the versions before for another table's (`sharing::log_of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<(u64, u64)>,
+    /// Each kept Delta version (as many as `HISTORY`) and the version of ours its publish read (`publish_named`'s `at`): the
+    /// table as Pondra held it then, which the version showed up to a tier round behind (redesign step 14a).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ours: BTreeMap<u64, u64>,
 }
 
 /// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
@@ -116,6 +120,10 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
     };
     // (a staged table of a CREATE OR REPLACE TABLE is published once it has taken the old table's place: `replace::replace`)
     let tables: Vec<_> = tables.into_iter().filter(|(key, _)| crate::sys::staged_for(&key[2..]).is_none()).collect();
+    // (the version of ours each table's new version stands for, the newest commit this node's reads include: read after
+    // their entries, so every file they name was committed at or before it, and a version restored to it never loses a row
+    // the copy showed, L1 12-02)
+    let at = lake.visible();
     let changed: Vec<_> = tables.iter().filter(|(key, meta)| named.iter().any(|n| key[2..] == *n.table) || kept.seen.lock().unwrap().get(key) != Some(&print(meta))).collect();
     // Each table's formats publish at once (Delta's PUTs must not add to Iceberg's freshness every
     // round: `freshness.py --s3`), and the table's puts extend together only if all its formats
@@ -128,8 +136,8 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
         // (not as Iceberg while its struct columns' files wait to be checked for their fields' ids: `tier::unchecked`)
         let formats = futures::future::join_all(meta.publish.iter().filter(|f| refused(meta, f).is_none() && !(*f == "iceberg" && crate::tier::unchecked(meta))).map(|format| async move {
             match format.as_str() {
-                "delta" => publish(lake, table, meta).await,
-                _ => crate::iceberg::publish(lake, table, meta, named.iter().find(|n| n.table == table)).await,
+                "delta" => publish(lake, table, meta, at).await,
+                _ => crate::iceberg::publish(lake, table, meta, named.iter().find(|n| n.table == table), at).await,
             }
         }))
         .await;
@@ -237,6 +245,18 @@ pub fn state_key(table: &str, format: &str) -> String {
     }
 }
 
+/// The id a table's copy in `format` is known by (Iceberg's `table-uuid`, Delta's table id), made at its first version there
+/// and kept in its record from then on (`x/`, `i/`): a rename moves the record (`ddl::move_entry`), and a CREATE OR REPLACE
+/// keeps Iceberg's (`iceberg::reset`). It is worked out, not drawn, from where the lake is, the table's name and when it was
+/// made (`TableMeta::made`), so a first version written again (an attempt that crashed before it was recorded, the next
+/// leader's) is the same bytes (redesign step 14a). A table from before `made` was kept gets a random one, as before.
+pub(crate) fn outside_id(lake: &str, table: &str, made: Option<(u64, u64)>, format: &str) -> String {
+    let Some((n, ms)) = made else { return uuid::Uuid::new_v4().to_string() };
+    let said = crate::crypto::sha256(format!("{lake}\u{1f}{table}\u{1f}{n}\u{1f}{ms}\u{1f}{format}").as_bytes());
+    let bytes: [u8; 16] = said[..16].try_into().expect("16 of 32 bytes");
+    uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string()
+}
+
 /// A table's published copies, as a drop or a replace takes them out: their states (`keys`) go in the caller's commit and
 /// their objects (`delete`) after it, so other engines read the copies until the commit, and no state is left naming
 /// objects that are gone.
@@ -299,8 +319,9 @@ pub fn decimal(t: &str) -> Option<(u8, i8)> {
     Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
 }
 
-/// The table's next Delta commit, if its files changed; returns the new publish state to record.
-async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(String, Vec<u8>)>> {
+/// The table's next Delta commit, if its files changed; returns the new publish state to record. `at`: the version of ours it
+/// stands for (`Published::ours`).
+async fn publish(lake: &Lake, table: &str, meta: &TableMeta, at: u64) -> Result<Option<(String, Vec<u8>)>> {
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
     let (dir, key) = (format!("data/{}/", meta.folder(table)), state_key(table, "delta"));
     let mut state: Published = lake.cat.get(&key).await?.unwrap_or_default();
@@ -340,7 +361,7 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
     }
     let (mut version, ms) = (state.version.map_or(0, |v| v + 1), crate::log::now_ms());
     if state.id.is_empty() || anew {
-        state.id = uuid::Uuid::new_v4().to_string();
+        state.id = outside_id(&lake.url, table, meta.made, "delta");
     }
     state.made = meta.made;
     let vectors = state.vectors || !dvs.is_empty();
@@ -381,6 +402,10 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
     state.vectors = vectors;
     state.rows = rows_now;
     state.version = Some(version);
+    state.ours.insert(version, at);
+    while state.ours.len() as u64 > HISTORY {
+        state.ours.pop_first();
+    }
     state.schema = schema;
     state.manifests = now;
     state.inline = parts.inline.iter().map(|f| (name(&dir, f), (f.bytes, ms))).collect();
@@ -663,5 +688,20 @@ mod tests {
         let s: Value = serde_json::from_str(&table_schema(&meta, true).unwrap()).unwrap();
         let got: Vec<(u64, &str, &str)> = s["fields"].as_array().unwrap().iter().map(|f| (f["metadata"][MAPPING_ID].as_u64().unwrap(), f["name"].as_str().unwrap(), f["metadata"]["delta.columnMapping.physicalName"].as_str().unwrap())).collect();
         assert_eq!(got, [(4, "d", "d"), (1, "a", "a"), (2, "bee", "b")]);
+    }
+
+    /// A table's id in another format is worked out from its lake, name and making, so writing its first version again
+    /// gives the same one; each format's is its own, a table made again gets another, and one from before `made` a random one.
+    #[test]
+    fn an_outside_id_is_the_same_for_the_same_table() {
+        let id = |lake: &str, table: &str, made: Option<(u64, u64)>, format: &str| outside_id(lake, table, made, format);
+        let one = id("s3://b/lake", "sales", Some((7, 1_700_000_000_000)), "iceberg");
+        assert_eq!(one, id("s3://b/lake", "sales", Some((7, 1_700_000_000_000)), "iceberg"));
+        assert!(uuid::Uuid::parse_str(&one).is_ok(), "{one}");
+        for other in [id("s3://b/lake", "sales", Some((7, 1_700_000_000_000)), "delta"), id("s3://b/lake", "sales", Some((9, 1_700_000_000_001)), "iceberg"),
+                      id("s3://b/other", "sales", Some((7, 1_700_000_000_000)), "iceberg"), id("s3://b/lake", "orders", Some((7, 1_700_000_000_000)), "iceberg")] {
+            assert_ne!(one, other);
+        }
+        assert_ne!(id("s3://b/lake", "sales", None, "iceberg"), id("s3://b/lake", "sales", None, "iceberg"), "made before `made` was kept: random");
     }
 }
