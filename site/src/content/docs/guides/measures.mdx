@@ -263,7 +263,7 @@ ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORC
 <Ways sql={`SELECT region, revenue, tickets FROM sales FULL JOIN support USING (region) GROUP BY region ORDER BY region`} />
 
 ```text
-DRILL_OUTPUT
+[{"region":"east","tickets":1},{"region":"north","revenue":60.0,"tickets":2},{"region":"south","revenue":40.0}]
 ```
 
 - **The join you write is kept.** `FULL JOIN` keeps a region either view has, as above. `JOIN` keeps only the
@@ -287,7 +287,7 @@ join check read the same facts, so they always agree. The matrix lists only the 
 <Ways sql={`SELECT * FROM pondra.bus_matrix() WHERE regions IS NOT NULL`} />
 
 ```text
-BUS_OUTPUT
+[{"view":"sales","measures":"revenue, customers, per_customer","regions":"region"},{"view":"support","measures":"tickets","regions":"region"}]
 ```
 
 ## Ask for measures by name
