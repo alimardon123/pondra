@@ -25,7 +25,7 @@ it), q10 (it writes files), q12 (processing-time windows: answers depend on the 
 
   nexmark.py [--events 10000000] [--engines pondra,flink,feldera,feldera-own] [--only q3,q9] [--alone] [--check] [--flink-state rocksdb|heap]
              [--flink-remote HOST:PORT --flink-parallelism P] [--pondra-nodes HOST:PORT,...]
-             [--feldera-api http://127.0.0.1:8080] [--feldera-workers N] [--feldera-storage] [--feldera-own DIR]
+             [--feldera-api http://127.0.0.1:8080] [--feldera-workers N] [--feldera-storage] [--feldera-own DIR] [--chunk 500000]
   (Flink: PyFlink 2.3 in $FLINK_PYTHON, or /home/claude/venv-flink; its state in RocksDB as Flink's own Nexmark
   setup keeps it, or on the heap, faster alone, which at 10M events on 15 GB failed with all twenty at once)
   On a cluster (tools/cloud/flink.sh's, cluster.sh's): --flink-remote is the JobManager's REST address, P its slots;
@@ -405,12 +405,16 @@ def side_input():
 _EVENTS = {}
 
 
-def events(n, fmt="arrow", chunk=500_000):
+CHUNK = 500_000  # (events a request: --chunk)
+
+
+def events(n, fmt="arrow"):
     """The stream in event order, a chunk a file: `[(table, path)]`, made before any clock starts and kept for this
     process's later runs. `arrow`: an Arrow IPC stream (Pondra's /append); `parquet`: uncompressed Parquet, strings
     as large_string (Feldera's ingress)."""
     if (n, fmt) in _EVENTS:
         return _EVENTS[(n, fmt)]
+    chunk = CHUNK
     import pyarrow as pa
     d = tempfile.mkdtemp(prefix=f"nexmark-{fmt}-")
     atexit.register(shutil.rmtree, d, True)
@@ -737,6 +741,7 @@ if __name__ == "__main__":
     ap.add_argument("--flink-state", default="rocksdb", choices=["rocksdb", "heap"], help="where Flink keeps state (rocksdb: as Flink's own Nexmark setup)")
     ap.add_argument("--flink-remote", metavar="HOST:PORT", help="Flink: a running cluster's REST address (flink.sh's JobManager, port 7121), not a local MiniCluster")
     ap.add_argument("--flink-parallelism", type=int, help="Flink: the job's parallelism (a local run's default is 2; a cluster's is its slots, required with --flink-remote)")
+    ap.add_argument("--chunk", type=int, default=CHUNK, help="events a request (Feldera's manager gives up on one after 30 s: 100M events with its state on disk needed 100000)")
     ap.add_argument("--feldera-api", default=FELDERA_API, help="Feldera: a running pipeline-manager's address (tools/cloud/feldera.sh)")
     ap.add_argument("--feldera-workers", type=int, help="Feldera: a pipeline's worker threads (default: this machine's cores)")
     ap.add_argument("--feldera-own", metavar="DIR", default=os.path.expanduser("~/feldera-0.392.0"),
@@ -744,6 +749,7 @@ if __name__ == "__main__":
     ap.add_argument("--feldera-storage", action="store_true", help="Feldera: state on disk too (its advice for state bigger than memory)")
     ap.add_argument("--pondra-nodes", metavar="HOST:PORT,...", help="Pondra: a running cluster's HTTP addresses (port 8080), not one local node; PONDRA_ADMIN_TOKEN is sent to each")
     a = ap.parse_args()
+    CHUNK = a.chunk
     if a.flink_remote and not a.flink_parallelism:
         ap.error("--flink-remote needs --flink-parallelism (the cluster's slots)")
     names, nodes = a.only.split(","), (a.pondra_nodes.split(",") if a.pondra_nodes else None)
