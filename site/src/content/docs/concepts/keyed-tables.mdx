@@ -74,7 +74,7 @@ the row that is there instead of replacing it, or to add to it, use
 
 ```sql
 CREATE TABLE accounts (id BIGINT, owner VARCHAR, balance BIGINT);
-COPY accounts FROM STDIN;
+INSERT INTO accounts VALUES (1, 'ann', 100), (2, 'bob', 50);
 ALTER TABLE accounts ADD PRIMARY KEY (id);
 ```
 
