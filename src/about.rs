@@ -159,6 +159,10 @@ pub struct Change {
     pub tag: Vec<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untag: Vec<String>,
+    /// How a materialized view is kept, not what it means (`views::KEPT`: lateness, idle): set (a value) or taken off
+    /// (none). `read` makes them `Ddl::KeepView`, which `views::keep` carries out (M5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<(String, Option<String>)>,
 }
 
 impl Change {
@@ -189,6 +193,16 @@ pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
         true => e,
         false => crate::codes::coded("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)
     })?;
+    if !c.kept.is_empty() {
+        let v = &c.name;
+        if let Some(m) = c.set.iter().map(|(k, _)| k).chain(&c.reset).next() {
+            let o = &c.kept[0].0;
+            return Err(crate::codes::coded("0A000", format!("{m} is what {v} means and {o} how it is kept: change them in two statements, ALTER MATERIALIZED VIEW {v} SET ({m} = …) and ALTER MATERIALIZED VIEW {v} SET ({o} = …)")));
+        }
+        let set = c.kept.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))).collect();
+        let reset = c.kept.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
+        return Ok(Stmt::Ddl(vec![crate::ddl::Ddl::KeepView { name: c.name, set, reset }]));
+    }
     if c.on == On::Table && c.column.is_none() && !c.reset.is_empty() && c.reset.iter().all(|k| option(k)) {
         return Ok(Stmt::SetOptions(c.name, c.reset.into_iter().map(|k| (k, String::new())).collect())); // (`ALTER TABLE t RESET (ttl)`: `SET (ttl = '')`, `write::alter_spec`)
     }
@@ -225,6 +239,10 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
         tagged(w, &mut c)?;
     } else if w.is("set") {
         for (key, value) in options(w.rest()).map_err(|e| anyhow::anyhow!("{e} ({form})"))? {
+            if how_kept(&c, &key) {
+                c.kept.push((key.clone(), Some(time_text(&key, &value)?)));
+                continue;
+            }
             let k = key_named(keys, &key, &c)?;
             c.set.push((key, valued(k, value)?));
         }
@@ -236,6 +254,13 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
             let mut key = w.part()?;
             while table && w.sym('.') {
                 key = format!("{key}.{}", w.part()?); // (another engine's property: write.delete.mode)
+            }
+            if how_kept(&c, &key) {
+                c.kept.push((key, None));
+                if !w.sym(',') {
+                    break;
+                }
+                continue;
             }
             match table && option(&key) {
                 true => {} // (one of its options: `read` sends the list as SET's, each '')
@@ -263,8 +288,24 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
     Ok(c)
 }
 
+/// How a materialized view is kept (`views::KEPT`), said of the view itself: `ALTER MATERIALIZED VIEW v SET (lateness = …)`.
+fn how_kept(c: &Change, key: &str) -> bool { c.on == On::MaterializedView && c.column.is_none() && crate::views::KEPT.contains(&key) }
+
+/// A time a view is kept by, as written: a quoted span (`'30 seconds'`) or a number of seconds.
+fn time_text(key: &str, value: &ast::Expr) -> Result<String> {
+    match value {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) => return Ok(s.clone()),
+            ast::Value::Number(n, _) => return Ok(n.clone()),
+            _ => {}
+        },
+        _ => {}
+    }
+    Err(crate::codes::coded("22023", format!("{key} takes a time, such as {key} = '30 seconds', not {value}")))
+}
+
 /// One of a table's own options (`ALTER TABLE t SET (…)`), or another engine's property (`write.delete.mode`).
-fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') }
+fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') || crate::rules::create::is_storage_parameter(k) } // (Postgres's own, `fillfactor`, as SET takes them: 12-02 audit L9)
 
 /// `SET TAG name [= 'value'], …` and `UNSET TAG name, …`, after the object: each name as an identifier is (a bare one
 /// in lower case), each value a quoted string. Databricks' `SET TAGS ('name' = 'value', 'name')` and `UNSET TAGS
@@ -320,7 +361,7 @@ fn tagged(w: &mut Words, c: &mut Change) -> Result<()> {
 
 /// A key given twice in one statement is refused.
 fn twice(c: &Change) -> Result<()> {
-    let mut seen: Vec<&str> = c.set.iter().map(|(k, _)| k.as_str()).chain(c.reset.iter().map(String::as_str)).collect();
+    let mut seen: Vec<&str> = c.set.iter().map(|(k, _)| k.as_str()).chain(c.reset.iter().map(String::as_str)).chain(c.kept.iter().map(|(k, _)| k.as_str())).collect();
     seen.sort_unstable();
     match seen.windows(2).find(|p| p[0] == p[1]) {
         Some(p) => bail!("{} is given twice", p[0]),
@@ -939,6 +980,21 @@ mod tests {
 
     fn read(sql: &str) -> Result<Change> { read_in(&mut Words::of(sql).unwrap(), KEYS) }
     fn said(sql: &str) -> String { read(sql).map(|_| String::new()).unwrap_or_else(|e| format!("{e:#}")) }
+
+    /// How a materialized view is kept (M5): `SET (lateness = …, idle = …)` and `RESET (…)` of the view itself are its,
+    /// not what it means; with a key of its meaning in the same list, refused, naming the two statements.
+    #[test]
+    fn a_views_lateness_and_idle_are_how_it_is_kept() {
+        let c = read("ALTER MATERIALIZED VIEW ops.per_minute SET (lateness = '30 seconds', idle = 60)").unwrap();
+        assert_eq!((c.kept.clone(), c.set.is_empty()), (vec![("lateness".to_string(), Some("30 seconds".to_string())), ("idle".to_string(), Some("60".to_string()))], true));
+        let c = read("ALTER MATERIALIZED VIEW m RESET (idle, lateness)").unwrap();
+        assert_eq!((c.kept, c.reset.is_empty()), (vec![("idle".to_string(), None), ("lateness".to_string(), None)], true));
+        assert!(said("ALTER MATERIALIZED VIEW m SET (lateness = '1 minute', lateness = '2 minutes')").contains("lateness is given twice"));
+        assert!(said("ALTER MATERIALIZED VIEW m SET (lateness = soon)").contains("lateness takes a time, such as lateness = '30 seconds', not soon"));
+        assert!(!said("ALTER VIEW v SET (lateness = '1 minute')").is_empty(), "a plain view keeps nothing");
+        let stmt = |sql: &str| super::read(&mut Words::of(sql).unwrap()).map_err(|e| format!("{e:#}"));
+        assert!(matches!(stmt("ALTER MATERIALIZED VIEW m SET (lateness = '30 seconds')"), Ok(crate::write::Stmt::Ddl(d)) if matches!(&d[0], crate::ddl::Ddl::KeepView { name, set, reset } if name == "m" && set.len() == 1 && reset.is_empty())));
+    }
 
     /// The forms, the keys and their values, and what is refused, by name.
     #[test]

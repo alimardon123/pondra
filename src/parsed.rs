@@ -101,7 +101,7 @@ pub(crate) fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
 }
 
 /// Pondra's SQL, a language of the registry's (`languages.rs`): the core's, read as the front reads a statement (`pondra`).
-pub(crate) static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "pondra", names: &[], parse: statements, inline: None, expr: None, about: "Pondra's SQL" };
+pub(crate) static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "pondra", names: &[], parse: statements, zoned: None, inline: None, expr: None, about: "Pondra's SQL" };
 
 fn statements(sql: &str) -> anyhow::Result<Vec<Statement>> {
     Ok(pondra(sql)?)

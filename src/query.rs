@@ -1273,8 +1273,8 @@ where
         },
         Ok(answer) = &mut handed => {
             // Its answer goes in pieces as its plan makes them (`send_rest`): the rest of the statement (its transaction's
-            // state, its audit line) is polled on the queries' runtime while its client reads; the plan's partition tasks
-            // stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
+            // state, its audit line) is polled on the queries' runtime while its client reads, as the plan's partition tasks
+            // are wherever the prefix spawned them (`spawns::off_node`). The node may still stop it for memory (`oom.rs`).
             let (said, late) = (ear.take(), ear.clone());
             let rest = crate::panics::work(node, true, go);
             node.tasks.aside(crate::auth::caller(), async move {
@@ -2066,6 +2066,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         if let Some(t) = t {
             ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
         }
+    }
+    for name in crate::change_feed::names(&text) {
+        ctx.register_table(datafusion::common::TableReference::bare(name.clone()), crate::change_feed::table(lake, &name, upto, scope).await?)?; // (`changes(t)`, M4: its feed, read as the query runs)
     }
     let attached = lake.attached.read().unwrap().clone();
     for (ns, other) in attached {
