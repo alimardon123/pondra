@@ -2881,7 +2881,7 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
     // `ddl::rename` does; their entries move in the commit below, where a key one rename deletes and another puts is put
     // (`a → b, b → a`), and so may a table it made under a name one frees.
     let freed = |name: &str| dropping(name) || c.renamed.iter().any(|r| r.from == name);
-    let (mut moved, mut moved_gone, mut held) = (vec![], vec![], vec![]);
+    let mut held = vec![];
     for r in &c.renamed {
         if !lake.cat.get::<TableMeta>(&table_key(&r.from)).await?.is_some_and(|m| r.read.is(&r.from, &m)) || !freed(&r.to) && crate::ddl::taken(lake, &r.to).await? {
             return Err(renamed_away(&r.from, &r.to));
@@ -2889,15 +2889,14 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         crate::ddl::unclaimed(lake, &r.to).await?;
         crate::ddl::renamable(lake, &r.from).await?;
         held.push(crate::ddl::still(lake, &[r.from.clone(), crate::sys::deleted(&r.from)]).await?);
-        let (puts, gone) = crate::ddl::move_entry(lake, &r.from, &r.to, |_| {}).await?;
-        moved.extend(puts);
-        moved_gone.extend(gone);
     }
-    if !c.renamed.is_empty() {
-        // (shared under the names they had: each share changed once, for the tables this commit drops and the ones it renames)
-        let moves: Vec<(&str, Option<&str>)> = drops.iter().map(|d| (d.name.as_str(), None)).chain(c.renamed.iter().map(|r| (r.from.as_str(), Some(r.to.as_str())))).collect();
-        moved.extend(crate::shares::tables_moved(lake, &moves).await?.0);
-    }
+    let (moved, moved_gone) = match c.renamed.is_empty() {
+        true => Default::default(),
+        false => {
+            let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
+            crate::ddl::moved(lake, &renames, &drops.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()).await?
+        }
+    };
     // The tables it made (step 10, T1): made again here, under the lake's lock, from their definitions, and written in the
     // commit that appends their rows (`Flush::defined`), so both land or neither. One there already under this transaction's
     // mark is its own, written by this COMMIT sent before (a retry over HTTP): its rows are the duplicates their producers'

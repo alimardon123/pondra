@@ -17967,13 +17967,13 @@ def begin():
             c.execute(f"ALTER TABLE {t('x')} RENAME TO {t('x')}__dbt_backup")
             c.execute(f"ALTER TABLE {t('x')}__dbt_tmp RENAME TO {t('x')}")
             mid = (rows(c, t("x")), rows(c, f"{t('x')}__dbt_backup"), gone(c, f"{t('x')}__dbt_tmp"), rows(o, t("x")), rows(o, f"{t('x')}__dbt_backup"))
-            w = threading.Thread(target=watch)
-            w.start()
+            watcher = threading.Thread(target=watch)
+            watcher.start()
             time.sleep(0.3)
             c.execute("COMMIT")
             time.sleep(0.3)
             stop.set()
-            w.join()
+            watcher.join()
             r["swap"] = (mid, rows(o, t("x")), rows(o, f"{t('x')}__dbt_backup"), rows(o, f"{t('x')}__dbt_tmp"), sorted(set(seen)))
             r["quiet"] = not any("ALTER TABLE" in m or "RENAME" in m for m in notes)
             o.execute(f"DROP TABLE {t('x')}__dbt_backup")
@@ -18006,16 +18006,16 @@ def begin():
             o.execute(f"ALTER TABLE {t('ra')} RENAME TO {t('ra')}3")
             r["raced"] = (err(c, "COMMIT"), rows(o, f"{t('ra')}2"), rows(o, f"{t('ra')}3"))
             c.execute("ROLLBACK")
-            for a, b, then in (("p", "q", None), ("pc", "qc", f"COMMENT ON TABLE {t('pc')} IS 'swapped'")):
+            for one, two, after in (("p", "q", None), ("pc", "qc", f"COMMENT ON TABLE {t('pc')} IS 'swapped'")):
                 c.execute("BEGIN")
-                c.execute(f"ALTER TABLE {t(a)} RENAME TO {t(a)}_tmp")
-                c.execute(f"ALTER TABLE {t(b)} RENAME TO {t(a)}")
-                c.execute(f"ALTER TABLE {t(a)}_tmp RENAME TO {t(b)}")
-                if then:
-                    c.execute(then)
-                mid = (rows(c, t(a)), rows(c, t(b)), rows(o, t(a)), rows(o, t(b)))
+                c.execute(f"ALTER TABLE {t(one)} RENAME TO {t(one)}_tmp")
+                c.execute(f"ALTER TABLE {t(two)} RENAME TO {t(one)}")
+                c.execute(f"ALTER TABLE {t(one)}_tmp RENAME TO {t(two)}")
+                if after:
+                    c.execute(after)
+                mid = (rows(c, t(one)), rows(c, t(two)), rows(o, t(one)), rows(o, t(two)))
                 c.execute("COMMIT")
-                r["swapped" if then is None else "swapped, then at once"] = (mid, rows(o, t(a)), rows(o, t(b)))
+                r["swapped" if after is None else "swapped, then at once"] = (mid, rows(o, t(one)), rows(o, t(two)))
         t3c[door] = r
     info["t3c"] = t3c
     want3c = {"swap": (([(2, "new")], [(1, "old")], "42P01", [(1, "old")], "42P01"), [(2, "new")], [(1, "old")], "42P01", ["[(1, 'old')]", "[(2, 'new')]"]),

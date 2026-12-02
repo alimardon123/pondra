@@ -1747,8 +1747,7 @@ async fn rename(lake: &Lake, name: &str, to: &str) -> Result<Value> {
     // versions (`{name}$deleted`) too, or they would show again. Appends wait meanwhile, then go to
     // whatever has the name, or are refused if nothing does.
     let _held = still(lake, &[name.clone(), crate::sys::deleted(&name)]).await?;
-    let (mut puts, gone) = move_entry(lake, &name, &to, |_| {}).await?;
-    puts.extend(crate::shares::tables_moved(lake, &[(name.as_str(), Some(to.as_str()))]).await?.0); // (shared under the name it had)
+    let (puts, gone) = moved(lake, &[(&name, &to)], &[]).await?;
     lake.cat.commit(puts, &gone).await?;
     Ok(j!({"table": name, "renamed": to}))
 }
@@ -1778,6 +1777,22 @@ pub(crate) async fn renamable(lake: &Lake, name: &str) -> Result<()> {
     ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some(), "no table or view {name}");
     no_followers(lake, name, "they follow it by name").await
+}
+
+/// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
+/// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
+/// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
+/// appends held (`still`) first.
+pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut puts, mut gone) = (vec![], vec![]);
+    for (from, to) in renames {
+        let (p, g) = move_entry(lake, from, to, |_| {}).await?;
+        puts.extend(p);
+        gone.extend(g);
+    }
+    let moves: Vec<(&str, Option<&str>)> = dropped.iter().map(|d| (*d, None)).chain(renames.iter().map(|(f, t)| (*f, Some(*t)))).collect();
+    puts.extend(crate::shares::tables_moved(lake, &moves).await?.0);
+    Ok((puts, gone))
 }
 
 /// A table's entries under another name (`rename`, `replace`): its entry and its `$deleted` entry move, each with the folder it
