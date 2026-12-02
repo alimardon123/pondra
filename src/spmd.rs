@@ -2168,9 +2168,10 @@ fn sends_whole(p: &Arc<dyn ExecutionPlan>) -> bool {
     use Spread::*;
     let kids = p.children();
     let line = displayable(p.as_ref()).one_line().to_string();
-    match (spread(kids[0], &mut vec![]), spread(kids[1], &mut vec![]).unwrap_or(Split)) {
+    let mut sent = vec![];
+    match (spread(kids[0], &mut sent), spread(kids[1], &mut sent).unwrap_or(Split)) {
         (None | Some(Whole), _) => false,
-        (Some(Ranged), Ranged) if meets(p) => false,
+        (Some(Ranged), Ranged) if meets(p, &sent) => false,
         (Some(l), r) => join(&line, l, r, false).is_none(),
     }
 }
@@ -2916,7 +2917,7 @@ mod tests {
         use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}};
         let share = |table: &str, columns: &[&str], range: &str| -> Arc<dyn ExecutionPlan> {
             let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(*c, DataType::Int64, true)).collect::<Vec<_>>()));
-            Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema).with_partitions(2)), table, 1000, 8000, Some(range.into()), None).unwrap())
+            Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema).with_partitions(2)), table, 1000, Some(range.into()), None).unwrap())
         };
         // (DataFusion's join of a small left side: collected whole, the right side probing)
         let join = |left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>, l: &str, r: &str| -> Arc<dyn ExecutionPlan> {
