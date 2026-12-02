@@ -86,6 +86,21 @@ pub struct Once {
     pub lateness_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// `GROUP BY …, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')`: windows `size_secs` long, a new one every `slide_secs`
+    /// (`once::hop`). Its bucket is then the slide (`date_bin`), each a pane; a window is the panes it covers, added up once
+    /// its last is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop: Option<Hop>,
+}
+
+/// A sliding window of an `EMIT FINAL` view (`Once::hop`), and the query as it was written, with its `HOP(…)`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Hop {
+    pub slide_secs: u64,
+    pub size_secs: u64,
+    /// The view's column of each window's end (a key, as its start, `Once::column`, is).
+    pub end: String,
+    pub written: String,
 }
 
 /// An expectation, as Databricks' pipelines have them: a condition each of a view's rows should
@@ -168,7 +183,7 @@ pub struct Join {
 /// Sliding windows (`slide_secs`, a divisor of `size_secs`): a new window every `slide_secs`, each
 /// `size_secs` long. The view then keeps `slide_secs`-long panes (its `date_bin` is the slide), and
 /// each window emitted combines the panes it covers (sums and counts added, min of mins, max of
-/// maxes): a row is added once, not once per window it falls in.
+/// maxes): a row is added once, not once per window it falls in. Retired (M16): `HOP(…)` in an EMIT FINAL view's GROUP BY, `Once::hop`.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Emit {
     pub window: String,
@@ -269,14 +284,66 @@ pub enum Refresh {
     Full,
 }
 
+/// A time a view's option gives (`lateness = '10 seconds'`, `idle = '1 minute'`, or a number of seconds), in seconds.
+fn seconds(k: &str, v: &str) -> Result<u64> {
+    match v.trim().parse::<u64>() {
+        Ok(n) => Ok(n),
+        Err(_) if v.split_whitespace().next().is_some_and(|n| n.parse() == Ok(0u64)) => Ok(0),
+        Err(_) => crate::layout::seconds(v).with_context(|| format!("{k}")),
+    }
+}
+
+/// How a materialized view is kept that `ALTER MATERIALIZED VIEW v SET (…) | RESET (…)` changes in place (M5): what it
+/// holds changes with `CREATE OR REPLACE`.
+pub const KEPT: [&str; 2] = ["lateness", "idle"];
+
+/// `ALTER MATERIALIZED VIEW name SET (lateness = '30 seconds', idle = '1 minute') | RESET (lateness, idle)` (M5): a view that
+/// keeps what is over (EMIT FINAL: groups, sessions, matches; or a window made before, M16) waits that much longer, or less,
+/// for late rows from its next round, and moves time on with the clock after that long quiet (`idle`). What it kept stays
+/// kept; RESET takes the lateness to none and idle off. Any other view keeps its rows as they come: refused, 0A000.
+pub async fn keep(lake: &Lake, name: &str, set: &[(String, String)], reset: &[String]) -> Result<serde_json::Value> {
+    let (key, mut v) = match lake.cat.get::<View>(&view_key(&crate::once::open(name))).await? {
+        Some(v) => (view_key(&crate::once::open(name)), v),
+        None => (view_key(name), lake.cat.get::<View>(&view_key(name)).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?),
+    };
+    let mut lateness = set.iter().find(|(k, _)| k == "lateness").map(|(k, v)| seconds(k, v)).transpose()?;
+    let mut idle = set.iter().find(|(k, _)| k == "idle").map(|(k, v)| seconds(k, v)).transpose()?.map(|s| (s > 0).then_some(s));
+    if reset.iter().any(|k| k == "lateness") {
+        lateness = Some(0);
+    }
+    if reset.iter().any(|k| k == "idle") {
+        idle = Some(None);
+    }
+    let kept = "keeps its rows as they come: lateness and idle are for a view that keeps what is over, its query ending EMIT FINAL";
+    let (late, quiet): (&mut u64, Option<&mut Option<u64>>) = match (&mut v.once, &mut v.sessions, &mut v.matches, &mut v.emit) {
+        (Some(o), ..) => (&mut o.lateness_secs, Some(&mut o.idle_secs)),
+        (_, Some(s), ..) => (&mut s.lateness_secs, Some(&mut s.idle_secs)),
+        (_, _, Some(m), _) => (&mut m.lateness_secs, Some(&mut m.idle_secs)),
+        (_, _, _, Some(e)) => (&mut e.lateness_secs, None),
+        _ => return Err(coded("0A000", format!("{name} {kept}"))),
+    };
+    if let Some(l) = lateness {
+        *late = l;
+    }
+    match (idle, quiet) {
+        (Some(i), Some(q)) => *q = i,
+        (Some(_), None) => return Err(coded("0A000", format!("{name} keeps windows made with the older options: idle is for a view whose query ends EMIT FINAL (make it again so)"))),
+        (None, _) => {}
+    }
+    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
+    forget(lake);
+    let said: Vec<String> = set.iter().map(|(k, _)| k.clone()).chain(reset.iter().cloned()).collect();
+    Ok(serde_json::json!({"view": name, "changed": said}))
+}
+
 /// The options a user writes in a materialized view's `WITH (…)`, as the docs list them: the others `options` reads are
-/// its own (`emit`, from EMIT FINAL; `expect`, from its CONSTRAINTs), a sliding window's, or retired (`retired`), kept for
+/// its own (`emit`, from EMIT FINAL; `expect`, from its CONSTRAINTs) or retired (`retired`), kept for
 /// the views made with them.
 pub const WRITTEN: [&str; 10] = ["lateness", "idle", "refresh", "lag", "history", "sequence_by", "delete_when", "join", "time", "within_secs"];
 
 /// A materialized view's options as a user writes them (SQL's `WITH (…)`, `POST /views/{v}?…`), refused where an older
 /// form is retired (M16), naming the form that took its place. A view made with one before keeps working: `options` still
-/// reads them, as a view's DDL from another node does. A sliding window keeps `window`, `size_secs` and `slide_secs`.
+/// reads them, as a view's DDL from another node does.
 pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
     let secs = |k: &str, d: u64| kv.get(k).and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| crate::objects::span(d), crate::objects::span);
     let refused = |m: String| Err(coded("0A000", m));
@@ -287,7 +354,11 @@ pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
         let time = kv.get("session").map_or("ts", |t| t.trim());
         return refused(format!("session and gap_secs are retired: put the session in the GROUP BY and end the query EMIT FINAL, each session then written once, when it's over: SELECT user_id, count(*) AS n FROM t GROUP BY user_id, SESSION({time}, INTERVAL '{}') EMIT FINAL", secs("gap_secs", 1800)));
     }
-    if (kv.contains_key("window") || kv.contains_key("size_secs")) && !kv.contains_key("slide_secs") {
+    if kv.contains_key("slide_secs") {
+        let w = kv.get("window").map_or("w", |w| w.trim());
+        return refused(format!("window, size_secs and slide_secs are retired: put the sliding window in the GROUP BY and end the query EMIT FINAL, each window then written once, when it's over, with its window_start and window_end (SELECT window_start AS {w}, count(*) AS n FROM t GROUP BY HOP(ts, INTERVAL '{}', INTERVAL '{}') EMIT FINAL)", secs("slide_secs", 60), secs("size_secs", 60)));
+    }
+    if kv.contains_key("window") || kv.contains_key("size_secs") {
         let w = kv.get("window").map_or("w", |w| w.trim());
         return refused(format!("window and size_secs are retired: end the query EMIT FINAL, its window the GROUP BY's (SELECT date_bin(INTERVAL '{}', ts) AS {w}, count(*) AS n FROM t GROUP BY 1 EMIT FINAL), each window then written once, when it's over (lateness = '10 seconds' waits for late rows); without EMIT FINAL the view keeps each window's rows as they come", secs("size_secs", 60)));
     }
@@ -304,11 +375,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     }
     let num = |k: &str, d: u64| kv.get(k).map_or(Ok(d), |v| v.parse::<u64>().map_err(|_| anyhow::anyhow!("{k} is a number of seconds")));
     // (`lateness = '10 seconds'`, `idle = '1 minute'`: times as SQL writes them; `lateness_secs` the older form)
-    let time = |k: &str| kv.get(k).map(|v| match v.trim().parse::<u64>() {
-        Ok(n) => Ok(n),
-        Err(_) if v.split_whitespace().next().is_some_and(|n| n.parse() == Ok(0u64)) => Ok(0),
-        Err(_) => crate::layout::seconds(v).with_context(|| format!("{k}")),
-    }).transpose();
+    let time = |k: &str| kv.get(k).map(|v| seconds(k, v)).transpose();
     ensure!(!(kv.contains_key("lateness") && kv.contains_key("lateness_secs")), "lateness and lateness_secs say the same: give one");
     let lateness_secs = match time("lateness")? { Some(l) => l, None => num("lateness_secs", 0)? };
     let idle_secs = time("idle")?.filter(|&s| s > 0);
@@ -700,7 +767,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         let windows = |e: &Option<Emit>| e.as_ref().map(|e| (e.window.clone(), e.size_secs, e.lateness_secs, e.slide_secs));
         let gaps = |s: &Option<Sessions>| s.as_ref().map(|s| (s.time.clone(), s.gap_secs, s.lateness_secs, s.idle_secs));
         let joins = |j: &Option<Join>| j.as_ref().map(|j| (j.time.clone(), j.within_secs));
-        let onces = |o: &Option<Once>| o.as_ref().map(|o| (o.bucket.clone(), o.lateness_secs, o.idle_secs));
+        let onces = |o: &Option<Once>| o.as_ref().map(|o| (o.bucket.clone(), o.lateness_secs, o.idle_secs, o.hop.clone()));
         let kept = v.rerun.as_ref().map(|r| if r.full.is_some() { Refresh::Full } else { Refresh::ByKey }).unwrap_or(Refresh::Incremental);
         let same = (v.query() == sql || v.query() == as_written) && windows(&v.emit) == windows(&emit) && gaps(&v.sessions) == gaps(&sessions) && joins(&v.join) == joins(&join) && v.expect == expect && onces(&v.once) == onces(&keep)
             && refresh.is_none_or(|r| r == kept) && v.rerun.as_ref().and_then(|r| r.lag_secs) == lag_secs;
@@ -879,6 +946,13 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         // (`EMIT FINAL`: its groups kept here, as any GROUP BY view's; each once in `o.into`, made with it)
         ensure!(!partial, "{source} is a GROUP BY view, whose table keeps partial rows: make {} from {source}'s own source", o.into);
         ensure!(meta.key.contains(&o.column), "EMIT FINAL: {} is the view's window, so it is one of its GROUP BY columns", o.column);
+        if o.hop.is_some() {
+            // (each window added up from its panes, `once::windows`)
+            let adds = |c: &str| meta.key.iter().any(|k| k == c) || matches!(meta.merge.get(c).map(String::as_str), Some("count" | "sum" | "min" | "max"));
+            if !(finish.is_none() && meta.columns().all(|(c, _)| c == "_deleted" || adds(c))) {
+                return Err(coded("0A000", "HOP adds each window up from its panes: count, sum, min and max (an average: its sum and count, divided as you read it)"));
+            }
+        }
         let columns: Vec<(String, String)> = shown.iter().filter(|(c, _)| c != "_deleted").cloned().collect(); // (finished, if it is)
         let shown_names: Vec<String> = shown.iter().map(|(c, _)| c.clone()).collect();
         let mut sql_types = crate::write::query_types(lake, written, &shown_names, scope).await;
@@ -2715,7 +2789,9 @@ mod tests {
         assert!(said(&[("expect", "[]")]).contains("CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW"));
         let e = retired(&kv(&[("window", "w")])).unwrap_err();
         assert_eq!(e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()).map(|c| c.0), Some("0A000"));
-        for fine in [&[("lateness", "10 seconds"), ("idle", "1 minute")][..], &[("refresh", "full"), ("lag", "5 minutes")], &[("window", "w"), ("size_secs", "300"), ("slide_secs", "60")]] {
+        let sliding = said(&[("window", "w"), ("size_secs", "300"), ("slide_secs", "60")]);
+        assert!(sliding.contains("HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL") && sliding.contains("window_start AS w"), "{sliding}");
+        for fine in [&[("lateness", "10 seconds"), ("idle", "1 minute")][..], &[("refresh", "full"), ("lag", "5 minutes")]] {
             assert_eq!(said(fine), "", "{fine:?}");
         }
         let old = options(&kv(&[("window", "w"), ("size_secs", "60"), ("lateness_secs", "10")])).unwrap();

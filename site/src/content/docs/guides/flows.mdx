@@ -324,3 +324,22 @@ cost is that every stage's SQL runs as the rows arrive. A view that must see eve
 as a top N over all time or a filter on a total, runs its query whole again after a change instead
 ([Views kept current](/pondra/guides/views/#anything-else-run-whole)).
 </Aside>
+
+### Check a view against its query
+
+`view_check('name')` runs a materialized view's query now and gives the rows where the view, as
+kept, differs from it: `insert`, a row the query gives that the view lacks, and `delete`, one the
+view keeps that the query doesn't (rows its `ON VIOLATION DROP ROW` checks leave out are left out of
+the query too). A view that is right gives none, so a test of a flow can ask for that:
+
+```sql
+SELECT count(*) AS differ FROM view_check('silver');
+```
+
+```text
+differ
+0
+```
+
+A view that keeps what is over (`EMIT FINAL`, sessions, matches), pairs streams in a time window, or
+keeps every version of a key holds rows a fresh run doesn't give, so it is refused (`0A000`).

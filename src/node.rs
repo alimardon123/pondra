@@ -1086,6 +1086,45 @@ mod tests {
         .await
     }
 
+    /// An UPDATE of a key column moves the row (step 10): its old key gone and its new one written in one commit, the row keeping
+    /// its id; onto a key another row holds, 23505 and nothing changed; every key moved by one statement, taken (the key is
+    /// checked once the statement is done); every row onto one key, 23505; the key it left, free.
+    #[tokio::test]
+    async fn an_update_of_a_key_column_moves_the_row() {
+        use crate::auth::Principal;
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let code = |r: anyhow::Result<serde_json::Value>| r.err().map(|e| (crate::codes::of(&e).to_string(), format!("{e:#}"))).expect("refused");
+            let rows = || async {
+                let b = app.query("SELECT id, _row_id FROM m ORDER BY v", Some("0"), &node.scope).await.unwrap();
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i)))).collect::<Vec<_>>()
+            };
+            run("CREATE TABLE m (id BIGINT PRIMARY KEY, v VARCHAR)").await.unwrap();
+            run("INSERT INTO m VALUES (1, 'a'), (2, 'b'), (3, 'c')").await.unwrap();
+            let was = rows().await;
+            let (c, said) = code(run("UPDATE m SET id = 2 WHERE id = 1").await);
+            assert_eq!(c, "23505", "{said}");
+            assert!(said.contains("Key (id)=(2) already exists"), "{said}");
+            assert_eq!(rows().await, was, "refused: as it was");
+            run("UPDATE m SET id = id + 1").await.unwrap();
+            let ids: Vec<i64> = was.iter().map(|(_, id)| *id).collect();
+            assert_eq!(rows().await, vec![(2, ids[0]), (3, ids[1]), (4, ids[2])], "every key moved, each row keeping its id");
+            let (c, said) = code(run("UPDATE m SET id = 9").await);
+            assert_eq!(c, "23505", "{said}");
+            run("UPDATE m SET id = 10 WHERE v = 'a'").await.unwrap();
+            run("INSERT INTO m VALUES (2, 'd')").await.unwrap();
+            let b = app.query("SELECT id FROM m ORDER BY id", Some("0"), &node.scope).await.unwrap();
+            let all: Vec<i64> = b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+            assert_eq!(all, vec![2, 3, 4, 10], "the key it left is free, and one row a key");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A guest's lake keeps no answer for its later pages (`pages::keep`): the guest ends with its statement, so an
     /// `agent` answer `pondra sql` prints names no `pages` id nobody could read (12-01 audit L12).
     #[tokio::test]
@@ -1607,6 +1646,49 @@ mod tests {
         .await
     }
 
+    /// 12-02 audit M1: a view with measures its asker may not read is no view with measures to them. `pondra.rows_behind`
+    /// and `pondra.measures` of it, and a read of its measures, are answered as for a name nobody made, never written over
+    /// the tables under it, which the asker may read: those would show the view's measures and the rows its own rights
+    /// hide. One who may read it reads all three.
+    #[tokio::test]
+    async fn a_view_one_may_not_read_shows_no_measures() {
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "INSERT INTO orders VALUES ('north', 5), ('south', 7)",
+                        "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders WHERE amount > 6"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let granted = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("orders".into()), columns: vec![], rows: None }])));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: granted, ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            // (as every door runs a statement, `statement::run`: MCP's query tool's way)
+            let read = |sql: &'static str, who: crate::auth::Principal| {
+                let app = &app;
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+                    anyhow::Ok(crate::statement::whole(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)
+                }
+            };
+            let forms = [("SELECT * FROM pondra.rows_behind(sales.revenue)", "SELECT * FROM pondra.rows_behind(nope.revenue)"),
+                         ("SELECT * FROM pondra.measures('sales', ['revenue'])", "SELECT * FROM pondra.measures('nope', ['revenue'])"),
+                         ("SELECT region, MEASURE(revenue) FROM sales GROUP BY region", "SELECT region, MEASURE(revenue) FROM nope GROUP BY region")];
+            for (sql, none) in forms {
+                // (to ann, the view is as one that isn't there: the same answer as a name nobody made)
+                let e = read(sql, ann.clone()).await.expect_err(sql);
+                let not_there = read(none, node.clone()).await.expect_err(none);
+                assert_eq!(crate::codes::of(&e), crate::codes::of(&not_there), "{sql}: {e:#}; {none}: {not_there:#}");
+                assert!(!format!("{e:#}").contains("amount > 6"), "{sql}: {e:#}");
+                let rows: usize = read(sql, node.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).iter().map(|b| b.num_rows()).sum();
+                assert_eq!(rows, 1, "{sql}: one who may read the view");
+            }
+            let rows: usize = read("SELECT * FROM orders", ann.clone()).await.unwrap().iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 2, "the table, as granted");
+        })
+        .await
+    }
+
     /// 11-29 audit H1 (#904): AT before a CREATE OR REPLACE reads the table it replaced, another object, as UNDROP takes it
     /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
     /// naming the replace; one who may read every table reads it; the new table reads as before.
@@ -2043,6 +2125,17 @@ mod tests {
                     assert!(got == "0A000" && why.contains("volatile function"), "{sql}: {got} {why}");
                 }
                 assert_eq!(rows(t).await, ["1:4:m", "2:5:five", "3:41:big", "11:2:n"], "{t}: refused, nothing written");
+                // (but ON false matches nothing: its NOT MATCHED BY SOURCE clauses take every target row and read no source row,
+                // and one NOT MATCHED clause reads each source row once, so a source that draws is taken; pondra.spark's
+                // insertInto(overwrite=True) of a frame with rand(): 12-02 audit M5)
+                run(format!("CREATE TABLE {t}o (id BIGINT{key}, v BIGINT, s TEXT)")).await.unwrap();
+                run(format!("INSERT INTO {t}o VALUES (1, 1, 'old')")).await.unwrap();
+                let drawn = format!("MERGE INTO {t}o USING (SELECT id, random() AS r FROM (VALUES (2), (3)) AS v(id)) AS s ON false WHEN NOT MATCHED THEN INSERT VALUES (s.id, CAST(s.r * 0 AS BIGINT), 'drawn') WHEN NOT MATCHED BY SOURCE THEN DELETE");
+                run(drawn.clone()).await.unwrap_or_else(|e| panic!("{drawn}: {e:?}"));
+                assert_eq!(rows(&format!("{t}o")).await, ["2:0:drawn", "3:0:drawn"]);
+                let two = drawn.replace("WHEN NOT MATCHED THEN", "WHEN NOT MATCHED AND s.r < 0.5 THEN INSERT VALUES (s.id, 1, 'low') WHEN NOT MATCHED THEN");
+                let (got, why) = run(two.clone()).await.expect_err("two NOT MATCHED clauses read a drawn row twice");
+                assert!(got == "0A000" && why.contains("volatile function"), "{two}: {got} {why}");
                 // (where the clauses run one by one, a WHEN of one side's columns is still worked out only on rows of its kind:
                 // never under the join, on a matched row's 0 or an unmatched one's)
                 for sql in [
