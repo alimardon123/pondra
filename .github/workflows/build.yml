@@ -291,13 +291,17 @@ jobs:
         working-directory: site
 
   # The page form's module (web/, designs/l2-b4-web.md), built for wasm32 as tools/web_build.sh builds it, and its
-  # requests in Node checked against their answers, its sizes said (tools/web_check.mjs).
+  # requests in Node checked against their answers, its sizes said (tools/web_check.mjs); on a pull request, what it
+  # adds to main's module and the budget file that pays for it (tools/web_growth.py, which reads main's web job's log).
   web:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.web == 'true' }}
     runs-on: ubuntu-24.04
+    permissions: { actions: read, contents: read }
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 40 # (main's commits back to one whose module was built, for tools/web_growth.py)
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
@@ -316,7 +320,14 @@ jobs:
           v=$(grep -A1 '^name = "wasm-bindgen"$' web/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
           [ "$(wasm-bindgen --version 2>/dev/null | awk '{print $2}')" = "$v" ] || cargo install wasm-bindgen-cli --version "$v" --locked
       - run: bash tools/web_build.sh
-      - run: node tools/web_check.mjs --sizes
+      - run: |
+          set -o pipefail
+          node tools/web_check.mjs --sizes | tee web-sizes.json
+      - name: what it adds to main's page, and the budget file that pays for it
+        if: ${{ !cancelled() && needs.plan.outputs.event == 'pull_request' && hashFiles('web-sizes.json') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/web_growth.py web-sizes.json
       - uses: actions/upload-artifact@v6 # (the forms check's page: not pondra-…, which release.yml takes)
         if: ${{ !cancelled() }} # (kept when its check fails too, to compare a module byte for byte; the forms check takes it only from a web job that passed)
         with:
