@@ -1,0 +1,33 @@
+# A view with measures may ASOF JOIN (S3-6): each row finds at most one row, the latest at or before its time, so no
+# row is counted twice, keyed or not. A customer's tier as of each order's time, at every form.
+statement ok
+CREATE TABLE tiers (customer BIGINT, tier VARCHAR, since TIMESTAMP)
+
+statement ok
+INSERT INTO tiers VALUES (1, 'silver', TIMESTAMP '2026-01-01 00:00:00'), (1, 'gold', TIMESTAMP '2026-02-01 00:00:00'), (2, 'silver', TIMESTAMP '2026-01-01 00:00:00')
+
+statement ok
+CREATE TABLE bought (customer BIGINT, amount DOUBLE, at TIMESTAMP)
+
+statement ok
+INSERT INTO bought VALUES (1, 10, TIMESTAMP '2026-01-15 00:00:00'), (1, 20, TIMESTAMP '2026-02-15 00:00:00'), (2, 5, TIMESTAMP '2026-03-01 00:00:00')
+
+statement ok
+CREATE VIEW tiered AS SELECT t.tier, sum(b.amount) AS MEASURE revenue FROM bought b ASOF JOIN tiers t MATCH_CONDITION (b.at >= t.since) ON b.customer = t.customer
+
+query TR rowsort
+SELECT tier, MEASURE(revenue) FROM tiered
+----
+gold 20
+silver 15
+
+query R
+SELECT MEASURE(revenue) FROM tiered
+----
+35
+
+query TR rowsort
+SELECT * FROM tiered
+----
+gold 20
+silver 15

@@ -304,7 +304,10 @@ pub fn shape(d: &Definition, query: &ast::Query) -> Result<()> {
     ensure!(!s.projection.iter().any(is_wildcard), "name the dimensions of a view with measures (no *)");
     ensure!(s.from.len() == 1, "a view with measures reads one FROM item: write its tables as JOIN ... ON");
     for join in &s.from[0].joins {
-        let Some(c) = constraint_of(&join.join_operator) else { bail!("a view with measures joins with JOIN, INNER JOIN or LEFT JOIN, not RIGHT, FULL, CROSS, SEMI, ANTI or ASOF") };
+        if matches!(join.join_operator, ast::JoinOperator::AsOf { .. }) {
+            continue; // (each row finds at most one: `joins_checked`)
+        }
+        let Some(c) = constraint_of(&join.join_operator) else { bail!("a view with measures joins with JOIN, INNER JOIN, LEFT JOIN or ASOF JOIN, not RIGHT, FULL, CROSS, SEMI or ANTI") };
         ensure!(matches!(c, ast::JoinConstraint::On(_) | ast::JoinConstraint::Using(_)), "a join in a view with measures names its keys: ON or USING");
     }
     let mut seen = HashSet::new();
@@ -1408,6 +1411,12 @@ pub fn joins_checked(d: &Definition, keys: &dyn Fn(&ObjectName) -> Option<Vec<Ve
         None => &[],
     };
     for join in joins {
+        // (an ASOF JOIN finds each row at most one row, the latest at or before its time: no row is counted twice, keyed
+        // or not, so a customer as of the order's time joins a measure view (S3-6); its LEFT JOIN form, `asof.rs`, too)
+        let marked = matches!(constraint_of(&join.join_operator), Some(ast::JoinConstraint::On(on)) if on.to_string().contains("pondra_asof"));
+        if matches!(join.join_operator, ast::JoinOperator::AsOf { .. }) || marked {
+            continue;
+        }
         let TableFactor::Table { name, alias, .. } = &join.relation else { bail!("a view with measures joins tables by their keys: {} is not a table", join.relation) };
         let full = text::object(name);
         let Some(found) = keys(name).filter(|k| !k.is_empty()) else { bail!("{full} has no key (a PRIMARY KEY or UNIQUE; NOT ENFORCED is enough): a join to it could count rows twice") };
@@ -1705,5 +1714,10 @@ mod tests {
         let no_keys = |_: &ObjectName| -> Option<Vec<Vec<String>>> { None };
         let err = joins_checked(&sales(), &no_keys).expect_err("no key").to_string();
         assert!(err.contains("has no key"), "{err}");
+        // (an ASOF JOIN finds each row at most one row, so it needs no key: S3-6)
+        let asof = "SELECT t.tier, sum(b.amount) AS MEASURE revenue FROM bought b ASOF JOIN tiers t MATCH_CONDITION (b.at >= t.since) ON b.customer = t.customer";
+        let d = Definition::parse(&stored(asof)).expect("parses").expect("has measures");
+        joins_checked(&d, &no_keys).expect("ASOF needs no key");
+        shaped(asof).expect("ASOF is a join a view with measures takes");
     }
 }
