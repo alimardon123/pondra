@@ -17712,7 +17712,7 @@ def begin():
     # runs the ALTER at once first (the notice names it). On the leader and on a follower.
     t3 = {}
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
-        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}_{door}_{tag}"
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}3_{door}_{tag}"  # (T2's names are {n}_{door}_{tag})
         for n, made, rows in (("ac", "(id INT)", "(1), (2)"), ("rb", "(id INT)", "(1), (2)"), ("ad", "(id INT, v INT NOT NULL)", "(1, 10)"), ("rc", "(id INT)", "(1), (2)"),
                               ("ao", "(id INT)", "(1), (2)"), ("pl", "(a INT, b INT)", "(5, 6)"), ("kd", "(id INT PRIMARY KEY, v INT)", "(1, 10), (2, 20)")):
             q(f"CREATE TABLE {t(n)} {made}", hp)
