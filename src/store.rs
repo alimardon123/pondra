@@ -6124,6 +6124,8 @@ pub(crate) mod tests {
         let d = back.described();
         assert_eq!(["total", "a"].map(|c| d.col(c).and_then(|c| c.about.as_deref()) == Some(&about)), [true; 2], "{:?}", back.finish);
         assert!(f.set_output_about("total", About::new()) && f.finish.as_ref().is_some_and(|f| f.about.is_empty()), "taken off");
+        let older: Finish = serde_json::from_str(r#"{"sql": "SELECT 1", "columns": [["total", "Float64"]]}"#).unwrap();
+        assert!(older.about.is_empty() && !serde_json::to_string(&older).unwrap().contains("about"), "a record from before reads with none, and writes the same");
         let mut five = t.clone();
         five.record.listed = false;
         assert!(!String::from_utf8(json(&five)).unwrap().contains("synonyms"), "format 5's fields leave it out");
