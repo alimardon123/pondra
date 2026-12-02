@@ -45,14 +45,13 @@ const sizes = args.includes('--sizes');
 // raised one constant, and each knocked the next off the train).
 // - The gate is the module's own wasm bytes (tools/web-wasm/): they grow only by what a change adds, so the changes in one
 //   train add up, and a raise names what its bytes buy, measured on CI, with at least 32 KB of room above main.
-// - Its brotli (at 11, as a server sends it: tools/web-budget/) is a ceiling, not a gate a change meets byte by byte: a
-//   change of layout alone moves it by tens of KB (62 KB 11-09; 12-02, 63 KB for 27 KB of wasm, and 108 KB for six PRs'
-//   297 KB), against the 3 KB of room it had, so trains failed by luck and main stood still for three hours. It fails only
-//   past the ceiling and LAYOUT more; a raise of the ceiling is a decision about the page, not a change's measure.
+// - Its brotli (at 11, as a server sends it: tools/web-budget/) is a ceiling on the page, not the line a change measures
+//   itself by: a change of layout alone moves it by tens of KB (62 KB 11-09; 12-02, 63 KB for 27 KB of wasm, and 108 KB
+//   for six PRs' 297 KB), against the 3 KB of room it had, so trains failed by luck and main stood still for three hours.
+//   It keeps 128 KB of room for that (tools/web-budget/2026-12-02-layout-room.txt); a raise is a decision about the page.
 // Either line moves down only with cuts measured in the module's own wasm bytes.
 const WASM_BUDGET = budgetOf(resolve(dirname(fileURLToPath(import.meta.url)), 'web-wasm'));
 const BROTLI_BUDGET = budgetOf(resolve(dirname(fileURLToPath(import.meta.url)), 'web-budget'));
-const LAYOUT = 128 * 1024;
 // The pondra binary the node's checks start (without it they are left out): its `serve`, on a folder and port of the run's.
 const NODE_BIN = args.includes('--node-bin') ? resolve(args[args.indexOf('--node-bin') + 1]) : null;
 // Where the module runs. Nothing below depends on it but the lake's hidden server (`lakeChecks`): Node's fetch shows
@@ -2398,9 +2397,9 @@ if (sizes) {
     result.ok = false;
     result.failed.push(`the module is ${wasm.length} wasm bytes, over its line of ${WASM_BUDGET} (tools/web-wasm/)`);
   }
-  if (result.brotli_bytes > BROTLI_BUDGET + LAYOUT) {
+  if (result.brotli_bytes > BROTLI_BUDGET) {
     result.ok = false;
-    result.failed.push(`the module's brotli is ${result.brotli_bytes} bytes, over its ceiling of ${BROTLI_BUDGET} and ${LAYOUT} for layout (tools/web-budget/)`);
+    result.failed.push(`the module's brotli is ${result.brotli_bytes} bytes, over its ceiling of ${BROTLI_BUDGET} (tools/web-budget/)`);
   }
 }
 console.log(JSON.stringify(result));
