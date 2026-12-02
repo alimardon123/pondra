@@ -1653,6 +1653,61 @@ mod tests {
         .await
     }
 
+    /// L2's numbers, 12-02: a key lookup sent as SQL with its key as a parameter is answered as a lookup, ahead of the
+    /// front and a script (`statement::point_first`), and answers what SQL answers it, as one with its key written in
+    /// does: a key holding a comma is that key's, not the one before the comma. What SQL reads otherwise than the text
+    /// written in its place (a number for a text key, NULL, an expression) is SQL's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_sent_with_its_key_as_a_parameter_answers_as_sql_does() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT, note VARCHAR)", "INSERT INTO kv VALUES ('a', 1, 'x'), ('a,b', 2, 'y'), ('O''Brien', 3, NULL)",
+                        "CREATE TABLE ids (id BIGINT PRIMARY KEY, name VARCHAR)", "INSERT INTO ids VALUES (1, 'one'), (-2, 'minus two')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (as the HTTP door asks: `{"sql": …, "params": {…}}`, its answer in JSON)
+            let json = |sql: String, params: serde_json::Value| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+                    let req = crate::routines::Request { sql, params, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await?.expect("an answer");
+                    let parts: Vec<bytes::Bytes> = answer.encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            for (sql, params, written) in [
+                ("SELECT v, note FROM kv WHERE k = $1", j!({"1": "a,b"}), "SELECT v, note FROM kv WHERE k = 'a,b'"),
+                ("SELECT * FROM kv WHERE k = $1", j!({"1": "O'Brien"}), "SELECT * FROM kv WHERE k = 'O''Brien'"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": -2}), "SELECT name FROM ids WHERE id = -2"),
+                ("SELECT name AS n, ids.id FROM ids WHERE id = $id", j!({"id": 1}), "SELECT name AS n, ids.id FROM ids WHERE id = 1"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": 7}), "SELECT name FROM ids WHERE id = 7"),
+            ] {
+                let want = json(format!("{written} AND true"), j!({})).await.unwrap_or_else(|e| panic!("{written}: {e:#}")); // (planned: SQL's answer)
+                assert_eq!(json(sql.into(), params.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), want, "{sql} {params}");
+                assert!(plans.holds(sql), "{sql}: answered as a lookup, its text as sent");
+                assert_eq!(json(written.into(), j!({})).await.unwrap(), want, "{written}");
+            }
+            assert_eq!(json("SELECT v FROM kv WHERE k = 'a'".into(), j!({})).await.unwrap(), j!([{"v": 1}]), "the key before the comma, its own");
+            for params in [j!({"1": 1}), j!({"1": null}), j!({"1": {"sql": "'a' || ''"}}), j!({"2": "a"})] {
+                let sql = "SELECT v FROM kv WHERE k = $1";
+                match (json(sql.into(), params.clone()).await, json(format!("{sql} AND true"), params.clone()).await) {
+                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{params}: as SQL answers it"),
+                    (Err(_), Err(_)) => {} // (refused, as SQL refuses it)
+                    (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// 12-02 audit M1: a view with measures its asker may not read is no view with measures to them. `pondra.rows_behind`
     /// and `pondra.measures` of it, and a read of its measures, are answered as for a name nobody made, never written over
     /// the tables under it, which the asker may read: those would show the view's measures and the rows its own rights
