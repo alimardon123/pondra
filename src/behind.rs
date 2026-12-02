@@ -114,19 +114,10 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
         q
     });
     let mut out = format!("SELECT * FROM ({}) AS behind", selects.collect::<Vec<_>>().join(" UNION ALL "));
-    // the cell: each dimension's value, by its name; then the condition, on the view's columns
+    // the condition, on the view's columns. (A cell is the WHERE after the call, as every door writes it, `Behind::call`:
+    // a call read from SQL holds none, 12-02 audit L8.)
+    debug_assert!(a.cell.is_empty(), "a cell is the WHERE after the call");
     let mut conditions = vec![];
-    for (key, value) in &a.cell {
-        let dimension = d.dimensions.iter().map(|(n, _)| n).find(|n| *n == key).or_else(|| d.dimensions.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(key)));
-        let Some(dimension) = dimension else {
-            let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-            return Err(coded("42703", format!("pondra.rows_behind: {what} has no column {key} to group by (its columns: {names})")));
-        };
-        conditions.push(match value {
-            Some(v) => format!("{} = {v}", ident(dimension)),
-            None => format!("{} IS NULL", ident(dimension)),
-        });
-    }
     if let Some(w) = a.filter.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
         conditions.push(format!("({})", condition(w)?));
     }
@@ -493,22 +484,22 @@ mod tests {
         ])
     }
 
-    fn ask(measure: &str, cell: &[(&str, Option<&str>)]) -> Behind {
-        Behind { view: "sales".into(), measure: measure.into(), cell: cell.iter().map(|(k, v)| (k.to_string(), v.map(str::to_string))).collect(), ..Behind::default() }
+    fn ask(measure: &str, _cell: &[(&str, Option<&str>)]) -> Behind {
+        Behind { view: "sales".into(), measure: measure.into(), ..Behind::default() }
     }
 
     /// The measure's rows: the view's FROM and WHERE, its columns and the measure's, its table, `_row_id` and `_version`;
-    /// the cell and the condition on the view's columns.
+    /// the condition on the view's columns (a cell is one, written by `Behind::call`).
     #[test]
     fn the_rows_behind_a_cell() {
         let d = view("SELECT c.region, o.day, sum(o.amount) AS MEASURE revenue@ FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void'");
-        let mut a = ask("revenue", &[("region", Some("'north'")), ("day", None)]);
-        a.filter = Some("day > DATE '2026-11-01'".into());
+        let mut a = ask("revenue", &[]);
+        a.filter = Some("region = 'north' AND day IS NULL AND day > DATE '2026-11-01'".into());
         a.limit = Some(5);
         assert_eq!(sql(&d, &a, &tables()).unwrap(),
             "SELECT * FROM (SELECT 'revenue' AS _measure, c.region AS region, o.day AS day, o.amount AS amount, 'orders' AS _table, o._row_id AS _row_id, \
              o._version AS _version FROM orders o JOIN customers c ON o.customer_id = c.id WHERE (o.status <> 'void')) AS behind \
-             WHERE region = 'north' AND day IS NULL AND (day > DATE '2026-11-01') LIMIT 5");
+             WHERE (region = 'north' AND day IS NULL AND day > DATE '2026-11-01') LIMIT 5");
     }
 
     /// A ratio gives the rows behind each measure it names: a set of rows for each FILTER, the measures reading the same
@@ -536,9 +527,9 @@ mod tests {
         let q = "SELECT c.region, sum(o.amount) AS revenue, count(*) AS n FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void' GROUP BY 1";
         let d = definition_of(q).unwrap();
         assert_eq!((d.dimensions.len(), d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()), (1, vec!["revenue", "n"]));
-        let a = Behind { query: Some(q.into()), cell: vec![("region".into(), Some("'north'".into()))], ..Behind::default() };
+        let a = Behind { query: Some(q.into()), filter: Some("region = 'north'".into()), ..Behind::default() };
         let all = sql(&d, &a, &tables()).unwrap();
-        assert!(all.starts_with("SELECT * FROM (SELECT 'revenue, n' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table, o._row_id") && all.ends_with("AS behind WHERE region = 'north'"), "{all}");
+        assert!(all.starts_with("SELECT * FROM (SELECT 'revenue, n' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table, o._row_id") && all.ends_with("AS behind WHERE (region = 'north')"), "{all}");
         let one = sql(&d, &Behind { measure: "n".into(), ..a }, &tables()).unwrap();
         assert!(one.starts_with("SELECT * FROM (SELECT 'n' AS _measure, c.region AS region, 'orders' AS _table, o._row_id"), "{one}");
         let by_name = definition_of("SELECT region AS r, sum(amount) AS revenue FROM orders GROUP BY r").unwrap();
@@ -611,7 +602,6 @@ mod tests {
         let d = view("SELECT c.region, sum(o.amount * c.id) AS MEASURE odd@, count(*) AS MEASURE n@, sum(o.amount) AS MEASURE revenue@ FROM orders o JOIN customers c ON o.customer_id = c.id");
         let err = |a: Behind| sql(&d, &a, &tables()).unwrap_err().to_string();
         assert!(err(ask("nope", &[])).contains("sales has no measure nope (its measures: odd, n, revenue)"));
-        assert!(err(ask("revenue", &[("nope", Some("1"))])).contains("has no column nope to group by (its columns: region)"));
         assert!(err(ask("odd", &[])).contains("reads the rows of orders and customers"));
         assert!(err(Behind { filter: Some("region = 'x' UNION SELECT 1".into()), ..ask("revenue", &[]) }).contains("the condition is one condition"));
         assert!(err(Behind { limit: Some(0), ..ask("revenue", &[]) }).contains("limit is 1 or more"));

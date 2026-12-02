@@ -3142,7 +3142,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    semi join below that already cut the rows), and the others go on. In-process at SF1 against main, interleaved:
    q20 71.0 -> 36.7 ms (CPU 231 -> 104 ms; DuckDB 2.0 31 ms), TPC-DS q59 127.6 -> 89.7 ms, TPC-H 0.97x and TPC-DS's
    20 queries with one 0.99x in all, none slower past the A/A band; of TPC-H only q20's plan changes, and TPC-DS's 99
-   answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices.
+   answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
+   planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
    `cargo test --lib keys_below::`
 
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
