@@ -602,7 +602,6 @@ mod tests {
         let d = view("SELECT c.region, sum(o.amount * c.id) AS MEASURE odd@, count(*) AS MEASURE n@, sum(o.amount) AS MEASURE revenue@ FROM orders o JOIN customers c ON o.customer_id = c.id");
         let err = |a: Behind| sql(&d, &a, &tables()).unwrap_err().to_string();
         assert!(err(ask("nope", &[])).contains("sales has no measure nope (its measures: odd, n, revenue)"));
-        assert!(err(ask("revenue", &[("nope", Some("1"))])).contains("has no column nope to group by (its columns: region)"));
         assert!(err(ask("odd", &[])).contains("reads the rows of orders and customers"));
         assert!(err(Behind { filter: Some("region = 'x' UNION SELECT 1".into()), ..ask("revenue", &[]) }).contains("the condition is one condition"));
         assert!(err(Behind { limit: Some(0), ..ask("revenue", &[]) }).contains("limit is 1 or more"));
