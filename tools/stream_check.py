@@ -81,8 +81,8 @@ def main():
     rows = [{"user": u, "ts": BASE * 1_000_000 + s * 1_000_000, "tier": f"t{k}"} for u, ss in changes.items() for k, s in enumerate(ss)]
     call(port, "POST", "/append/tiers?producer=tiers&seq=1", arrow(pa.Table.from_pylist(rows, schema=pa.schema([("user", pa.string()), ("ts", pa.timestamp("us")), ("tier", pa.string())]))),
          headers={"content-type": "application/vnd.apache.arrow.stream"}, timeout=600)
-    views = {"window view": ("per_minute", "window=w&size_secs=60&lateness_secs=30", "SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n, sum(amount) AS spent FROM {t} GROUP BY 1, 2"),
-             "session view": ("visits", "session=ts&gap_secs=30&lateness_secs=30", "SELECT user, count(*) AS n, sum(amount) AS spent FROM {t} GROUP BY user"),
+    views = {"window view": ("per_minute", "lateness=30%20seconds", "SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n, sum(amount) AS spent FROM {t} GROUP BY 1, 2 EMIT FINAL"),
+             "session view": ("visits", "lateness=30%20seconds", "SELECT user, count(*) AS n, sum(amount) AS spent FROM {t} GROUP BY user, SESSION(ts, INTERVAL '30 seconds') EMIT FINAL"),
              "as-of view": ("tiered", "", "SELECT c.id, c.user, c.ts, t.tier FROM {t} c ASOF JOIN tiers t MATCH_CONDITION (c.ts >= t.ts) ON c.user = t.user")}
     for what, (name, params, view) in views.items():  # all three on `clicks`, and each alone on a table of its own
         call(port, "POST", f"/views/{name}?{params}", view.format(t="clicks").encode())
@@ -99,7 +99,7 @@ def main():
     want = lambda: (total, spent)
     done, waited = {}, {}
     while time.time() - last < 600 and len(done) < 2:
-        for name, table in (("windows", "per_minute_final"), ("sessions", "visits")):
+        for name, table in (("windows", "per_minute"), ("sessions", "visits")):
             got = q(f"SELECT sum(n) AS n, sum(spent) AS s FROM {table} WHERE user <> 'closer'")[0]
             if name not in done and (got.get("n"), got.get("s")) == want():
                 done[name], waited[name] = True, round(time.time() - last, 2)

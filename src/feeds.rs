@@ -28,6 +28,17 @@ pub fn feed_key(view: &str) -> String { format!("fd/{view}") } // (`f/` is the f
 /// The feeds' records in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "fd/", owner: "feeds", holds: "a view's feed: where its consumers read from (feed_key)" }];
 
+/// A view's feed keeps it (`objects::KeptViews`): its statement, its topic named as SQL named it.
+pub const KEPT: crate::objects::KeptView = crate::objects::KeptView {
+    prefix: "fd/",
+    written: |name, record| {
+        let f: Feed = serde_json::from_value(record.clone()).ok()?;
+        let query = crate::ext_names::readable(&f.sql);
+        let with = if f.latest { " WITH (start = 'latest')" } else { "" };
+        Some((format!("CREATE MATERIALIZED VIEW {name}{with} AS\n{query}"), query))
+    },
+};
+
 /// Leader: make the view's table and its feed (`CREATE MATERIALIZED VIEW` over a topic).
 pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");

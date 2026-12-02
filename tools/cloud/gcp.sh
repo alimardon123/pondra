@@ -2,17 +2,18 @@
 # Machines on Google Cloud for the cluster benchmark (round 34): N node VMs and one client VM in a
 # zone, a firewall that lets them reach each other and nobody else, and a bucket for the lake.
 #
-#   gcp.sh up N [--zone us-central1-a] [--machine n2-standard-8] [--client-machine e2-standard-4]
+#   gcp.sh up N [--zone us-central1-a] [--machine n2-standard-8] [--client-machine e2-standard-4] [--client-disk-gb 30]
 #               [--disk-gb 200] [--local-ssd] [--name pondra-bench] [--project P] [--network default]
 #               [--vm-account EMAIL] [--ssh-pub-key FILE] [--ssh-from CIDR | --iap] [--max-hours 12] [--dry-run]
-#   gcp.sh sync [--name pondra-bench] [--dry-run]     this kit, the binary and the host lists to the client VM
+#   gcp.sh sync [--name pondra-bench] [--dry-run]     this kit, the benches, the binary and the host lists to the client VM
 #   gcp.sh down [--name pondra-bench] [--zone Z] [--bucket] [--dry-run]
 #   gcp.sh login                                      a session's gcloud and ssh key, from $GCP_SA_KEY (gcp_setup.sh)
 #
 # `up` writes, in this folder: hosts.txt (`user@external_ip private_ip` per node, what cluster.sh
 # reads), hosts.internal.txt (the same over private addresses, for the client VM), client.txt
 # (the client in the same form) and env.sh (`LAKE=gs://<project>-<name>/lake`, and a random
-# PONDRA_ADMIN_TOKEN that the nodes answer). No cloud key is written anywhere: the VMs have the
+# PONDRA_ADMIN_TOKEN that the nodes answer). `up 0` makes the client alone: one machine for benches that run
+# every engine on it (tools/cloud/feldera_round.sh). No cloud key is written anywhere: the VMs have the
 # storage scope, and a node opens `gs://` with the VM's own account. `--dry-run` prints every command instead of running it.
 #
 # `--iap` is for a shell that can't reach port 22 (a cloud session's only way out is HTTPS): ssh goes
@@ -25,7 +26,7 @@ unset CLOUDSDK_AUTH_ACCESS_TOKEN
 
 zone=us-central1-a machine=n2-standard-8 client_machine=e2-standard-4 name=pondra-bench
 network=default ssh_from=0.0.0.0/0 pubkey= project= max_hours=12 disk_gb=200
-ssd= dry=0 del_bucket=0 n= iap=0 vm_account=
+ssd= dry=0 del_bucket=0 n= iap=0 vm_account= client_disk_gb=30
 cmd=${1:?usage: gcp.sh up N | sync | down | login [options]}; shift
 [ "$cmd" = up ] && { n=${1:?usage: gcp.sh up N [options]}; shift; }
 while [ $# -gt 0 ]; do
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
     --zone) zone=$2; shift ;;
     --machine) machine=$2; shift ;;
     --client-machine) client_machine=$2; shift ;;
+    --client-disk-gb) client_disk_gb=$2; shift ;;
     --name) name=$2; shift ;;
     --project) project=$2; shift ;;
     --network) network=$2; shift ;;
@@ -138,9 +140,9 @@ EOF
     --metadata enable-oslogin=FALSE --metadata-from-file startup-script=$tmp/startup.sh,ssh-keys=$tmp/ssh-keys"
   names=; for i in $(seq 1 "$n"); do names="$names $name-$i"; done
   # shellcheck disable=SC2086
-  g compute instances create $names --machine-type "$machine" --boot-disk-size "${disk_gb}GB" $ssd $common
+  if [ -n "$names" ]; then g compute instances create $names --machine-type "$machine" --boot-disk-size "${disk_gb}GB" $ssd $common; fi
   # shellcheck disable=SC2086
-  g compute instances create "$name-client" --machine-type "$client_machine" --boot-disk-size 30GB $common
+  g compute instances create "$name-client" --machine-type "$client_machine" --boot-disk-size "${client_disk_gb}GB" $common
 
   if [ $dry = 1 ]; then
     [ $iap = 1 ] && say "ssh_config: Host $name-*, ProxyCommand gcloud compute start-iap-tunnel %h 22 --listen-on-stdin"
@@ -194,11 +196,11 @@ sync() {  # what the client VM needs to run scale.py: it runs inside the VPC, th
   run ssh $(cfg) "$login" 'mkdir -p pondra/tools/bench pondra/target/dist .ssh'
   run scp $(cfg) -q client_key "$login:.ssh/id_ed25519"
   run scp $(cfg) -rq "$here" "$login:pondra/tools/"
-  run scp $(cfg) -rq "$root/tools/bench/tpch-queries" "$login:pondra/tools/bench/"
+  run scp $(cfg) -rq "$root/tools/bench" "$root/tools/harness.py" "$login:pondra/tools/"  # (the benches, and the node harness they start Pondra with)
   run scp $(cfg) -q "$bin" "$login:pondra/target/dist/pondra"
   run scp $(cfg) -pq hosts.txt hosts.internal.txt env.sh "$login:pondra/"  # (-p: env.sh stays 0600 there)
   # (the client's ssh to the nodes over private addresses: its key, and their host keys asked for once)
-  run ssh $(cfg) "$login" 'chmod 600 ~/.ssh/id_ed25519; ssh-keyscan -H $(cut -d" " -f2 pondra/hosts.txt) >> ~/.ssh/known_hosts 2>/dev/null'
+  run ssh $(cfg) "$login" 'chmod 600 ~/.ssh/id_ed25519; [ ! -s pondra/hosts.txt ] || ssh-keyscan -H $(cut -d" " -f2 pondra/hosts.txt) >> ~/.ssh/known_hosts 2>/dev/null'
   }
   c=$(cfg); say "then: ssh ${c:+$c }$login, cd pondra"
 }
