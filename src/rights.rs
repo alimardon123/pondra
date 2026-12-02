@@ -375,6 +375,9 @@ fn as_role(role: Role, action: Action) -> Result<Principal, Refusal> {
 /// May the request being served, with `role` (`may_as`), run this write? Every action the write asks of its table, as
 /// `asks` lists them.
 pub fn may_run(role: Role, stmt: &Stmt) -> anyhow::Result<()> {
+    if let Stmt::Truncate(tables) = stmt {
+        return tables.iter().try_for_each(|t| may_run(role, &Stmt::Delete(t.clone(), None))); // (every table's, before any is written)
+    }
     if crate::temp::own(stmt) {
         return Ok(()); // (the session's own tables and views: any role may keep them)
     }
@@ -634,11 +637,12 @@ pub fn asks(stmt: &Stmt) -> (String, Vec<Action>) {
         Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::CopyInto(t, ..) => (catalog_name(t), vec![Action::Insert]), // (COPY INTO's rows are an INSERT's)
         Stmt::Update(t, ..) => (catalog_name(t), vec![Action::Update]),
         Stmt::Delete(t, _) => (catalog_name(t), vec![Action::Delete]),
+        Stmt::Truncate(ts) => (ts.first().map(|t| catalog_name(t)).unwrap_or_default(), vec![Action::Delete]), // (each one's: `may_run`)
         Stmt::Merge(m) => (catalog_name(&m.target), m.privileges().iter().filter_map(Action::of).collect()),
         // (a `$` table is Pondra's: a superuser's CREATE or definition of one is refused as a row write to it is. A replace's
         // staged table is defined by the leader's own steps, which no door checks: `write::create_as`)
         Stmt::Create(c) => (catalog_name(&crate::text::object(&c.name)), vec![Action::Define]),
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) => (catalog_name(t), vec![Action::Define]),
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) => (catalog_name(t), vec![Action::Define]),
         // (an extension's statement: the right its entry names, `statements::role`, an admin's for each today)
         // (UNDROP of a kind one of them drops: that DROP's right)
         Stmt::Ddl(ds) if ds.iter().any(|d| matches!(d, crate::ddl::Ddl::Entry { .. }) || crate::statements::undrops_entry(d)) => (String::new(), Action::of_role(crate::statements::role(ds)).into_iter().collect()),
