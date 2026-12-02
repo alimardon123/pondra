@@ -267,6 +267,58 @@ pub enum Refresh {
     Full,
 }
 
+/// A time a view's option gives (`lateness = '10 seconds'`, `idle = '1 minute'`, or a number of seconds), in seconds.
+fn seconds(k: &str, v: &str) -> Result<u64> {
+    match v.trim().parse::<u64>() {
+        Ok(n) => Ok(n),
+        Err(_) if v.split_whitespace().next().is_some_and(|n| n.parse() == Ok(0u64)) => Ok(0),
+        Err(_) => crate::layout::seconds(v).with_context(|| format!("{k}")),
+    }
+}
+
+/// How a materialized view is kept that `ALTER MATERIALIZED VIEW v SET (…) | RESET (…)` changes in place (M5): what it
+/// holds changes with `CREATE OR REPLACE`.
+pub const KEPT: [&str; 2] = ["lateness", "idle"];
+
+/// `ALTER MATERIALIZED VIEW name SET (lateness = '30 seconds', idle = '1 minute') | RESET (lateness, idle)` (M5): a view that
+/// keeps what is over (EMIT FINAL: groups, sessions, matches; or a window made before, M16) waits that much longer, or less,
+/// for late rows from its next round, and moves time on with the clock after that long quiet (`idle`). What it kept stays
+/// kept; RESET takes the lateness to none and idle off. Any other view keeps its rows as they come: refused, 0A000.
+pub async fn keep(lake: &Lake, name: &str, set: &[(String, String)], reset: &[String]) -> Result<serde_json::Value> {
+    let (key, mut v) = match lake.cat.get::<View>(&view_key(&crate::once::open(name))).await? {
+        Some(v) => (view_key(&crate::once::open(name)), v),
+        None => (view_key(name), lake.cat.get::<View>(&view_key(name)).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?),
+    };
+    let mut lateness = set.iter().find(|(k, _)| k == "lateness").map(|(k, v)| seconds(k, v)).transpose()?;
+    let mut idle = set.iter().find(|(k, _)| k == "idle").map(|(k, v)| seconds(k, v)).transpose()?.map(|s| (s > 0).then_some(s));
+    if reset.iter().any(|k| k == "lateness") {
+        lateness = Some(0);
+    }
+    if reset.iter().any(|k| k == "idle") {
+        idle = Some(None);
+    }
+    let kept = "keeps its rows as they come: lateness and idle are for a view that keeps what is over, its query ending EMIT FINAL";
+    let (late, quiet): (&mut u64, Option<&mut Option<u64>>) = match (&mut v.once, &mut v.sessions, &mut v.matches, &mut v.emit) {
+        (Some(o), ..) => (&mut o.lateness_secs, Some(&mut o.idle_secs)),
+        (_, Some(s), ..) => (&mut s.lateness_secs, Some(&mut s.idle_secs)),
+        (_, _, Some(m), _) => (&mut m.lateness_secs, Some(&mut m.idle_secs)),
+        (_, _, _, Some(e)) => (&mut e.lateness_secs, None),
+        _ => return Err(coded("0A000", format!("{name} {kept}"))),
+    };
+    if let Some(l) = lateness {
+        *late = l;
+    }
+    match (idle, quiet) {
+        (Some(i), Some(q)) => *q = i,
+        (Some(_), None) => return Err(coded("0A000", format!("{name} keeps windows made with the older options: idle is for a view whose query ends EMIT FINAL (make it again so)"))),
+        (None, _) => {}
+    }
+    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
+    forget(lake);
+    let said: Vec<String> = set.iter().map(|(k, _)| k.clone()).chain(reset.iter().cloned()).collect();
+    Ok(serde_json::json!({"view": name, "changed": said}))
+}
+
 pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Options> {
     const KNOWN: [&str; 18] = ["lateness", "idle", "emit", "window", "size_secs", "slide_secs", "lateness_secs", "session", "gap_secs", "join", "time", "within_secs", "expect", "history", "sequence_by", "delete_when", "refresh", "lag"];
     if let Some(k) = kv.keys().find(|k| !KNOWN.contains(&k.as_str())) {
@@ -274,11 +326,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     }
     let num = |k: &str, d: u64| kv.get(k).map_or(Ok(d), |v| v.parse::<u64>().map_err(|_| anyhow::anyhow!("{k} is a number of seconds")));
     // (`lateness = '10 seconds'`, `idle = '1 minute'`: times as SQL writes them; `lateness_secs` the older form)
-    let time = |k: &str| kv.get(k).map(|v| match v.trim().parse::<u64>() {
-        Ok(n) => Ok(n),
-        Err(_) if v.split_whitespace().next().is_some_and(|n| n.parse() == Ok(0u64)) => Ok(0),
-        Err(_) => crate::layout::seconds(v).with_context(|| format!("{k}")),
-    }).transpose();
+    let time = |k: &str| kv.get(k).map(|v| seconds(k, v)).transpose();
     ensure!(!(kv.contains_key("lateness") && kv.contains_key("lateness_secs")), "lateness and lateness_secs say the same: give one");
     let lateness_secs = match time("lateness")? { Some(l) => l, None => num("lateness_secs", 0)? };
     let idle_secs = time("idle")?.filter(|&s| s > 0);

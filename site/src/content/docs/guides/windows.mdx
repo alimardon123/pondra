@@ -120,7 +120,14 @@ name        late_rows
 per_minute  1
 ```
 
-If the count keeps growing, raise `lateness`: each group is then kept that much later.
+If the count keeps growing, raise `lateness`: each group is then kept that much later. The view
+keeps what it has kept, and its open groups wait the new time:
+
+```sql
+ALTER MATERIALIZED VIEW per_minute SET (lateness = '1 minute');
+```
+
+`RESET (lateness)` takes it back to none.
 
 ### When the stream goes quiet
 
