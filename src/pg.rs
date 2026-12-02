@@ -972,13 +972,13 @@ impl Backend {
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
             // (into a table this transaction made, which nobody else sees: made at once first, as before, `txn::made_at_once`)
-            let made = match crate::txn::made_in(&self.app.lake, &table) {
+            let ran = match crate::txn::made_in(&self.app.lake, &table) {
                 Some(_) => Box::pin(crate::txn::made_at_once(&self.app)).await.map_err(self.err())?,
-                None => vec![],
+                None => None,
             };
             let mut note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it".to_string();
-            if !made.is_empty() {
-                note += &format!(". So did the CREATE TABLE of {} before it in this transaction", made.join(", "));
+            if let Some(ran) = ran {
+                note += &format!(". So did {ran} before it in this transaction");
             }
             let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
         }
