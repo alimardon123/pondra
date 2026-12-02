@@ -53,11 +53,9 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 ## Parts
 
-**check**, inside a table: CHECK: a condition every row written must meet. Other products call it constraint.
+**check**, inside a table, materialized view: CHECK: a condition every row must hold (its write fails, or a view's ON VIOLATION DROP ROW leaves the row out); a view's EXPECT: one its rows should hold (kept and counted). Other products call it constraint, expectation, data quality check, assertion.
 
 **column**, inside a table, view, materialized view, external table: a named, typed field of every row. Other products call it field, attribute.
-
-**expectation**, inside a materialized view: a condition a view's new rows are counted against, and kept, dropped or failed by. Other products call it data quality check, assertion.
 
 **key**, inside a table, view, materialized view: PRIMARY KEY or UNIQUE: the columns that name a row. Other products call it primary key, identifier.
 

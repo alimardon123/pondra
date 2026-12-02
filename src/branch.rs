@@ -235,13 +235,14 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from);
         return Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await; // (an ATTACH plans nothing)
     }
-    // The maker's record, as this lake has it: the branch makes it a superuser (`make`). Only a
-    // user of this database has one; a token's name has none, and so no owner.
+    // The maker's record, as this lake has it, which the branch makes a superuser (`make`): a user
+    // of this database's, or, for someone an identity provider vouches for with no user here
+    // (`USERS 'any'`), a login of that name. A token's name is stamped on none (`stamp`): no owner.
     let owner = match &of.owner {
-        Some(n) => lake.cat.get::<crate::users::User>(&crate::users::user_key(n)).await?,
+        Some(n) => Some(lake.cat.get::<crate::users::User>(&crate::users::user_key(n)).await?.unwrap_or(crate::users::User { login: true, ..Default::default() })),
         None => None,
     };
-    let owner_name = owner.as_ref().and(of.owner.clone());
+    let owner_name = of.owner.clone();
     // Pins first, then the branch's first commit, which reads its base at a version that holds
     // its pin: every file it lists is then kept.
     let mut lakes = inherited.lakes.clone();
@@ -456,7 +457,8 @@ pub async fn door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> R
         true => may(lake, d, &asker.scope).await?,
         false => user_door(lake, d, asker).await?,
     }
-    stamp(lake, d, &asker.name).await
+    stamp(d, asker);
+    Ok(())
 }
 
 /// A node's lake (`pondra://host:port`) is opened with this node's admin token, so ATTACH and CREATE DATABASE name one only
@@ -527,14 +529,15 @@ async fn drop_as(lake: &Lake, name: &str, if_exists: bool, me: &str) -> Result<(
     }
 }
 
-/// Who makes a branch: a user of this database (not a token's name) is stamped on the statement where
-/// it comes in (`me`, its sender's name). `create` reads that user's record, and `make` makes it the branch's superuser.
-async fn stamp(lake: &Lake, d: &mut Ddl, me: &str) -> Result<()> {
-    let Ddl::CreateDatabase { clone: Some(of), .. } = d else { return Ok(()) };
-    if !me.is_empty() && lake.cat.get::<crate::users::User>(&crate::users::user_key(me)).await?.is_some() {
-        of.owner = Some(me.to_string());
+/// Who makes a branch is stamped on the statement where it comes in (`asker`, its sender): a person, a
+/// user of this database or someone an identity provider vouches for with no user here (`USERS 'any'`),
+/// whose name it is. A token's (`admin`, `writer`, `reader`, the operator's) is no one's, so its branch has
+/// no owner. `create` reads the maker's record, and `make` makes it the branch's superuser.
+fn stamp(d: &mut Ddl, asker: &crate::auth::Principal) {
+    let Ddl::CreateDatabase { clone: Some(of), .. } = d else { return };
+    if !asker.name.is_empty() && !asker.operator && !crate::users::BUILT_IN.contains(&asker.name.as_str()) {
+        of.owner = Some(asker.name.clone());
     }
-    Ok(())
 }
 
 /// Branches as readers of the lake they are made from (`pins`): their pins hold its files, a pin on lease lapses
