@@ -686,7 +686,7 @@ mod tests {
 
     /// SQL's call names a view's measure (`sales.revenue`), each of a view's measures (`sales.*`), or a WITH query's column in
     /// scope (`q.revenue`); a WITH query over the view is the view's measure with its WHERE. The call becomes its rows, and
-    /// the query's own WHERE filters them.
+    /// the query's own WHERE is the cell it reads (taken into the call, S3-8).
     #[test]
     fn the_name_a_call_gives() {
         let d = std::sync::Arc::new(view("SELECT c.region, o.day, sum(o.amount) AS MEASURE revenue@, count(*) AS MEASURE n@ FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void'"));
@@ -698,7 +698,7 @@ mod tests {
             Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
         };
         let one = run("SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' LIMIT 5").unwrap();
-        assert!(one.starts_with("SELECT * FROM (SELECT * FROM (SELECT 'revenue' AS _measure, c.region AS region") && one.ends_with(") AS rows_behind WHERE region = 'north' LIMIT 5"), "{one}");
+        assert!(one.starts_with("SELECT * FROM (SELECT * FROM (SELECT 'revenue' AS _measure, c.region AS region") && one.ends_with(") AS behind WHERE (region = 'north')) AS rows_behind LIMIT 5"), "{one}");
         let quoted = run("SELECT * FROM pondra.rows_behind('crm.sales.revenue')").unwrap();
         assert!(quoted.contains("SELECT 'revenue' AS _measure"), "{quoted}");
         let each = run("SELECT * FROM pondra.rows_behind(sales.*)").unwrap();
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(run("SELECT * FROM pondra.rows_behind(crm.sales.*)").unwrap(), each);
         let q = run("WITH q AS (SELECT c.region, sum(o.amount) AS revenue FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY 1) \
                      SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north'").unwrap();
-        assert!(q.contains("SELECT 'revenue' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table") && q.ends_with("AS rows_behind WHERE region = 'north'"), "{q}");
+        assert!(q.contains("SELECT 'revenue' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table") && q.ends_with("AS behind WHERE (region = 'north')) AS rows_behind"), "{q}");
         let over = run("WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE day > DATE '2026-11-01' GROUP BY region) SELECT * FROM pondra.rows_behind(q.r)").unwrap();
         assert!(over.contains("SELECT 'revenue' AS _measure") && over.contains("AS behind WHERE (day > DATE '2026-11-01')"), "{over}");
         let refused = |sql: &str| run(sql).unwrap_err().to_string();
