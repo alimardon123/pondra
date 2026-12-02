@@ -90,15 +90,17 @@ def prep(data, i, encode):
     return [(t, n, encode(tab)) for t, n, tab in batch(data, i)]
 
 
+def chunked(encode):
+    """`encode` over a table's pieces of at most a million rows, one request each: Pondra takes a body of at most 1 GiB,
+    and Feldera's manager gives up on an ingress request after 30 s (an SF10 lineitem part is 6 M rows)."""
+    return lambda tab: [encode(tab.slice(i, 1_000_000)) for i in range(0, max(tab.num_rows, 1), 1_000_000)]
+
+
 def ipc(tab):
-    """A table as Arrow IPC streams of at most a million rows each: one append per stream."""
-    chunks = []
-    for c in tab.to_batches(max_chunksize=1_000_000):
-        sink = pa.BufferOutputStream()
-        with pa.ipc.new_stream(sink, tab.schema) as w:
-            w.write_batch(c)
-        chunks.append(sink.getvalue().to_pybytes())
-    return chunks
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, tab.schema) as w:
+        w.write_table(tab)
+    return sink.getvalue().to_pybytes()
 
 
 def parquet(tab):
@@ -208,7 +210,7 @@ def run_pondra(mode, data, want):
                     harness.call(PORT, "POST", f"/append/{t}?producer=ivm-{t}&seq={seq[t]}", c, timeout=600, headers=ARROW)
 
         answer = answer_fn(mode, want, lambda: harness.sql(PORT, ANSWER), lambda: harness.sql(PORT, TEXT))
-        res = drive(f"pondra {mode}", len(want), lambda i: prep(data, i, ipc), insert, answer, lambda: procstat.cpu_s(node.p.pid))
+        res = drive(f"pondra {mode}", len(want), lambda i: prep(data, i, chunked(ipc)), insert, answer, lambda: procstat.cpu_s(node.p.pid))
         return {**totals(res), "peak_rss_mb": round(procstat.peak_mb(node.p.pid), 1)}
     finally:
         node.kill()
@@ -226,11 +228,11 @@ def run_feldera(mode, data, want, api, workers, meta):
         peak = procstat.Peak(read=lambda: p.stats()[1])  # (resident MB of the pipeline, every 0.25 s)
 
         def insert(parts):
-            p.wait([p.push(t, payload) for t, _, payload in parts])
+            p.wait([p.push(t, c) for t, _, chunks in parts for c in chunks])
 
         answer = answer_fn(mode, want, lambda: p.query(ANSWER), lambda: p.query(TEXT))
         try:
-            res = drive(f"feldera {mode}", len(want), lambda i: prep(data, i, parquet), insert, answer, lambda: p.stats()[0])
+            res = drive(f"feldera {mode}", len(want), lambda i: prep(data, i, chunked(parquet)), insert, answer, lambda: p.stats()[0])
         finally:
             mb = peak.stop()
     finally:
