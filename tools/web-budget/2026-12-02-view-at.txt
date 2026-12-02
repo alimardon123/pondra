@@ -1,0 +1,6 @@
++5_200
+
+A view read AT (…) (#1126, V4 piece 1: past::view, past_names::at_moment, query::view_at), measured on CI's modules at
+brotli 11 as web_check.mjs runs it: this PR's run 46830086904 (merged with main 84d05ea7) is wasm 61,650,279 B, brotli
+9,828,158 B, against main 84d05ea7's 61,622,053 B and 9,823,350 B (run of 143283794430): 4,808 B over, 2,158 B past the
+line of 9,826,000. This puts the line at 9,831,200 B, 3,042 B above that module, the README's 3 KB of room.
