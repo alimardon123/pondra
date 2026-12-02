@@ -137,6 +137,7 @@ mod one_row;
 mod set_all;
 mod optimize;
 mod or_ranges;
+mod few_groups;
 mod zeros_in;
 mod held;
 mod keys_below;
