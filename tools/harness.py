@@ -7987,15 +7987,22 @@ def planned():
         ts, tc = server.load_table(f"default.{t}"), own.load_table(f"default.{t}")
         ids = [s.snapshot_id for s in tc.metadata.snapshots]
         same[t] = (len(ids), all(by_id(ts.scan(snapshot_id=i).to_arrow()) == by_id(tc.scan(snapshot_id=i).to_arrow()) for i in ids))
-        flt = GreaterThanOrEqual("id", 50)
-        counted[t] = (ts.scan(row_filter=flt).count(), tc.scan(row_filter=flt).count(), q(f"SELECT count(*) AS n FROM {t} WHERE id >= 50")[0]["n"])
+        flt = GreaterThanOrEqual("id", 150)  # (the first INSERT's files pruned from the server's plan)
+        counted[t] = (ts.scan(row_filter=flt).count(), tc.scan(row_filter=flt).count(), q(f"SELECT count(*) AS n FROM {t} WHERE id >= 150")[0]["n"])
     checks["every snapshot of each table, read by id: the server's plan gives the rows the client's own planning of the manifests gives"] = \
         all(n >= 3 and ok for n, ok in same.values())
-    checks["a filter's count: each file's residual is the filter, so the count is the rows', as the client's own and Pondra's"] = all(len(set(c)) == 1 for c in counted.values())
+    checks["a filter's count: the files it can't match pruned, each other's residual the filter, so the count is the rows', as the client's own and Pondra's"] = \
+        all(len(set(c)) == 1 and c[0] > 0 for c in counted.values())
     plan = call(A.port + 1, "POST", "/v1/namespaces/default/tables/p/plan", b"{}")
     parts = {tuple(t["data-file"]["partition"]) for t in plan["file-scan-tasks"]}
     hours = {tuple(t["data-file"]["partition"]) for t in call(A.port + 1, "POST", "/v1/namespaces/default/tables/h/plan", b"{}")["file-scan-tasks"]}
     import re as _re
+    planned_with = lambda t, f: call(A.port + 1, "POST", f"/v1/namespaces/default/tables/{t}/plan", json.dumps({"filter": f}).encode())["file-scan-tasks"]
+    high, one_day = planned_with("p", {"type": "gt-eq", "term": "id", "value": 150}), planned_with("p", {"type": "eq", "term": "day", "value": "2024-01-31"})
+    either = planned_with("p", {"type": "or", "left": {"type": "eq", "term": "day", "value": "2024-01-31"}, "right": {"type": "not-eq", "term": "id", "value": 1}})
+    checks["a filter prunes the plan by the files' ranges and partitions; one it can't decide for every row (!= in an OR) keeps every file"] = \
+        0 < len(high) < len(plan["file-scan-tasks"]) and 0 < len(one_day) < len(plan["file-scan-tasks"]) and all(t["data-file"]["partition"] == ["2024-01-31"] for t in one_day) \
+        and len(either) == len(plan["file-scan-tasks"])
     checks["a date's partition is named as a date, a day of a time as a date, a tag as itself"] = plan["status"] == "completed" and parts >= {("2024-01-30",), ("2024-02-09",)} \
         and all(len(h) == 2 and h[0] in ("x", "y") and _re.fullmatch(r"\d{4}-\d{2}-\d{2}", h[1]) for h in hours)
     if not A.s3:  # (the manifests of a table on disk, taken away: only the plan from the catalog's record still reads it)
@@ -8010,7 +8017,7 @@ def planned():
     ok = all(checks.values())
     print(json.dumps({"planned": checks, "ok": ok}, indent=1))
     if not ok:
-        print(want, same, counted, sorted(parts)[:5], sorted(hours)[:5])
+        print(want, same, counted, sorted(parts)[:5], sorted(hours)[:5], len(plan["file-scan-tasks"]), len(high), len(one_day), len(either))
         sys.exit(1)
     return f"planned: PyIceberg plans its scans on the server, from the catalog: all {len(checks)} checks pass"
 

@@ -916,7 +916,8 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
     let (layout, filter) = (Layout::of(&meta), Some(&asked["filter"]).filter(|f| !f.is_null()));
     if id == current {
         if let Some(parts) = in_step(lake, table, &meta, &st).await.map_err(failed)? {
-            return from_record(lake, &layout, parts, filter).await.map_err(failed);
+            let case = asked["case-sensitive"].as_bool().unwrap_or(true);
+            return from_record(lake, &meta, &layout, &parts, filter, case).await.map_err(failed);
         }
     }
     let (_, list) = st.snapshots.iter().find(|(s, _)| s["snapshot-id"].as_i64() == id).ok_or_else(|| bad(format!("{table} has no snapshot {}", id.map_or("at all".into(), |i| i.to_string()))))?;
@@ -931,11 +932,15 @@ async fn in_step(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> 
     Ok((same && !st.moved(&lake.full(&format!("data/{}", meta.folder(table)))) && !st.inline_changed(&parts.inline)).then_some(parts))
 }
 
-/// The plan from the catalog's record of the table's files (`plan`): each file's delete files are those it names.
-async fn from_record(lake: &Lake, layout: &Layout, parts: Parts, filter: Option<&Value>) -> Result<Value> {
-    let sealed = futures::future::try_join_all(parts.manifests.iter().map(|m| crate::manifest::files(lake, m))).await?;
+/// The plan from the catalog's record of the table's files (`plan`): those the filter may match by their ranges and
+/// partitions, as a query's are found (`manifest::pruned`, the inline files being the table's own); each file's delete
+/// files those it names.
+async fn from_record(lake: &Lake, meta: &TableMeta, layout: &Layout, parts: &Parts, filter: Option<&Value>, case: bool) -> Result<Value> {
+    let schema = meta.schema()?;
+    let filters: Vec<datafusion::prelude::Expr> = filter.and_then(|f| pruning(meta, &schema, f, case)).into_iter().collect();
+    let files = crate::manifest::pruned(lake, meta, Some(&parts.manifests), &filters, &schema).await?;
     let mut plan = Plan::default();
-    for f in sealed.iter().flatten().chain(&parts.inline) {
+    for f in &files {
         crate::file_formats::published(f)?; // (a file kept in another format: no client reads it as Parquet)
         let spec = layout.id_of(f.spec);
         let fields = layout.parts_of(spec);
@@ -950,6 +955,60 @@ async fn from_record(lake: &Lake, layout: &Layout, parts: Parts, filter: Option<
         plan.task(content_file("data", spec, &partition, &lake.full(&f.path), f.rows, f.bytes), named, filter);
     }
     Ok(plan.answer())
+}
+
+/// A scan's filter (Iceberg's JSON expression) as a filter on the table's stored columns, to prune its files by:
+/// each side of an AND that can be said (so the files kept are a superset of those it matches), anything else said in
+/// full (`said`) or not at all. None: every file.
+fn pruning(meta: &TableMeta, schema: &datafusion::arrow::datatypes::SchemaRef, e: &Value, case: bool) -> Option<datafusion::prelude::Expr> {
+    if e["type"] == "and" {
+        return match (pruning(meta, schema, &e["left"], case), pruning(meta, schema, &e["right"], case)) {
+            (Some(l), Some(r)) => Some(l.and(r)),
+            (l, r) => l.or(r),
+        };
+    }
+    said(meta, schema, e, case)
+}
+
+/// `e` in full as a filter on stored columns, if it can be said: a comparison a file's range decides the same way for
+/// Iceberg as for SQL (=, <, <=, >, >=, IN: a NULL matches none), of a column by its name and a value of its type, and an
+/// AND or an OR of such. Not NOT, !=, NOT IN (Iceberg's match a NULL), a NaN's or a prefix's test, a transform's term.
+fn said(meta: &TableMeta, schema: &datafusion::arrow::datatypes::SchemaRef, e: &Value, case: bool) -> Option<datafusion::prelude::Expr> {
+    use datafusion::prelude::{lit, Expr};
+    if *e == Value::Bool(false) || e["type"] == "false" {
+        return Some(lit(false));
+    }
+    let kind = e["type"].as_str()?;
+    if let Some(op) = match kind {
+        "and" => Some(Expr::and as fn(Expr, Expr) -> Expr),
+        "or" => Some(Expr::or as fn(Expr, Expr) -> Expr),
+        _ => None,
+    } {
+        return Some(op(said(meta, schema, &e["left"], case)?, said(meta, schema, &e["right"], case)?));
+    }
+    let name = e["term"].as_str()?;
+    let list = meta.column_list();
+    let c = list.stored_order().find(|c| if case { c.name == name } else { c.name.eq_ignore_ascii_case(name) })?;
+    let t = schema.field_with_name(&c.stored).ok()?.data_type().clone();
+    let value = |v: &Value| -> Option<Expr> {
+        let text = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return None,
+        };
+        Some(lit(datafusion::common::ScalarValue::try_from_string(text, &t).ok()?))
+    };
+    let column = Expr::Column(datafusion::common::Column::new_unqualified(c.stored.clone()));
+    Some(match kind {
+        "eq" => column.eq(value(&e["value"])?),
+        "lt" => column.lt(value(&e["value"])?),
+        "lt-eq" => column.lt_eq(value(&e["value"])?),
+        "gt" => column.gt(value(&e["value"])?),
+        "gt-eq" => column.gt_eq(value(&e["value"])?),
+        "in" => column.in_list(e["values"].as_array()?.iter().map(value).collect::<Option<Vec<_>>>()?, false),
+        _ => return None,
+    })
 }
 
 /// The plan from the Iceberg manifests a snapshot lists (its manifest list `list`, a path in the lake): a position-delete
@@ -1730,7 +1789,7 @@ mod tests {
             v["file-scan-tasks"].as_array_mut().unwrap().sort_by_key(|t| t["data-file"]["file-path"].as_str().unwrap().to_string());
             v
         };
-        let record = sorted(from_record(&lake, &layout, parts, Some(&filter)).await.unwrap());
+        let record = sorted(from_record(&lake, &meta, &layout, &parts, Some(&filter), true).await.unwrap());
         let listed = sorted(from_manifests(&lake, &layout, &st.snapshots.last().unwrap().1, Some(&filter)).await.unwrap());
         assert_eq!(record["delete-files"].as_array().unwrap().len(), 2, "{record}");
         let named = |v: &Value| v["file-scan-tasks"].as_array().unwrap().iter().map(|t| t["delete-file-references"].clone()).collect::<Vec<_>>();
@@ -1743,5 +1802,31 @@ mod tests {
         assert_eq!(record["delete-files"], listed["delete-files"]);
         meta.files.push(file("e", "2024-02-02", None));
         assert!(in_step(&lake, "t", &meta, &st).await.unwrap().is_none(), "a file since: the version's manifests answer");
+    }
+
+    /// A scan's filter prunes files only by what a file's range decides the same way for Iceberg as for SQL: an AND's
+    /// sides each, an OR whole, not a NOT or a !=; a value of the column's type, a name as asked (or any case).
+    #[test]
+    fn a_scans_filter_prunes_only_where_iceberg_and_sql_agree() {
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::{lit, Expr};
+        let meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into()), ("day".into(), "Date32".into())], ..Default::default() });
+        let schema = meta.schema().unwrap();
+        let p = |e: Value, case: bool| pruning(&meta, &schema, &e, case);
+        let id = || Expr::Column(datafusion::common::Column::new_unqualified("id"));
+        let eq = json!({"type": "eq", "term": "id", "value": 5});
+        let prefix = json!({"type": "starts-with", "term": "id", "value": "1"});
+        assert_eq!(p(eq.clone(), true), Some(id().eq(lit(5i64))));
+        assert_eq!(p(json!({"type": "and", "left": eq, "right": prefix}), true), Some(id().eq(lit(5i64))), "the side it can say");
+        assert_eq!(p(json!({"type": "or", "left": eq, "right": prefix}), true), None, "an OR whole or not at all");
+        assert_eq!(p(json!({"type": "not", "child": eq}), true), None, "Iceberg's NOT matches a NULL");
+        assert_eq!(p(json!({"type": "not-eq", "term": "id", "value": 5}), true), None);
+        assert_eq!(p(json!({"type": "in", "term": "id", "values": [1, 2]}), true), Some(id().in_list(vec![lit(1i64), lit(2i64)], false)));
+        assert_eq!(p(json!({"type": "lt", "term": "day", "value": "2024-01-31"}), true).map(|e| e.to_string()), Some(Expr::Column(datafusion::common::Column::new_unqualified("day")).lt(lit(ScalarValue::Date32(Some(19753)))).to_string()));
+        assert_eq!(p(json!({"type": "eq", "term": "ID", "value": 5}), true), None, "case-sensitive: no such column");
+        assert_eq!(p(json!({"type": "eq", "term": "ID", "value": 5}), false), Some(id().eq(lit(5i64))));
+        assert_eq!(p(json!({"type": "eq", "term": "id", "value": "x"}), true), None, "not a value of its type");
+        assert_eq!(p(json!(false), true), Some(lit(false)));
+        assert_eq!(p(json!(true), true), None);
     }
 }
