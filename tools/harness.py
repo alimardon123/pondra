@@ -4452,17 +4452,21 @@ def schemas():
     q("CREATE VIEW from_first AS FROM warehouse.stock")
     from_first = [q("FROM warehouse.stock ORDER BY id"), q("SELECT count(*) AS n FROM (FROM warehouse.stock)", 1), q("FROM from_first ORDER BY id", 2)]
     before_change = q("SELECT max(_version) AS v FROM warehouse.stock")[0]["v"]
+    before_time = q("SELECT CAST(max(_updated_at) AS BIGINT) AS us FROM warehouse.stock")[0]["us"]
     change = q("UPDATE warehouse.stock SET qty = qty + 1 WHERE id = 1", 2)  # (from a follower: that lake's leader carries it out, ADR-028)
     checks["FROM t is SELECT * FROM t (alone, a subquery, a view's); UPDATE on an attached lake, from any node, is its leader's"] = \
         from_first[0] == [{"id": 1, "qty": 100}, {"id": 2, "qty": 200}, {"id": 3, "qty": 300}] and from_first[1] == [{"n": 3}] and from_first[2] == from_first[0] \
         and change.get("updated") == 1 and until(lambda: sql(A.port + 6, "SELECT qty FROM stock WHERE id = 1"), [{"qty": 101}], 15) == [{"qty": 101}]
-    # an attached lake's table read as it was (11-03 audit L7: "no table warehouse.stock"), by either name; a view AT is
-    # refused by name (0A000), not "no table"
+    # an attached lake's table read as it was (11-03 audit L7: "no table warehouse.stock"), by either name; a view over it
+    # read at a time reads it then (V4), and by this lake's version is refused, naming it (0A000), not "no table"
     pasts = [until(lambda i=i, s=s: _try(lambda: q(f"SELECT qty FROM {s} AT (VERSION => {before_change}) WHERE id = 1", i)), [{"qty": 100}], 15)
              for i, s in ((0, "warehouse.stock"), (2, "warehouse.public.stock"))]
+    view_then = _try(lambda: q(f"SELECT qty FROM from_first AT (TIMESTAMP => to_timestamp_micros({before_time})) WHERE id = 1"))
     view_at = err("SELECT * FROM from_first AT (VERSION => 1)")
-    checks["an attached lake's table AT (VERSION => n), as lake.t and lake.schema.t, on any node; a view AT is refused by name"] = \
-        pasts == [[{"qty": 100}]] * 2 and "from_first is a view" in (view_at or "")
+    checks["an attached lake's table AT (VERSION => n), as lake.t and lake.schema.t, on any node; a view over it AT (TIMESTAMP => …) reads it then, by this lake's version is refused by name"] = \
+        pasts == [[{"qty": 100}]] * 2 and view_then == [{"qty": 100}] and "warehouse.stock, another database's table" in (view_at or "")
+    if view_then != [{"qty": 100}] or "another database's table" not in (view_at or ""):
+        print(f"schemas: a view over an attached lake's table AT (…): then {view_then}, by version {view_at}", file=sys.stderr, flush=True)
     q("DROP VIEW from_first")
     q("DETACH warehouse")
     gone = [until(lambda i=i: reach(i), False, 15) for i in range(3)]
@@ -12558,6 +12562,8 @@ def users():
         "boss_info_views": as_(A.port, boss, "SELECT table_name, definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
         "columns": as_(A.port, vee, "SHOW COLUMNS FROM sales.v_orders"), "base_columns": as_(A.port, vee, "SHOW COLUMNS FROM sales.orders"),
         "select": as_(A.port, vee, "SELECT * FROM sales.v_orders"), "mat_rows": as_(A.port, vee, "SELECT item, n FROM sales.m_orders ORDER BY item"),
+        "select_at": as_(A.port, vee, "SELECT * FROM sales.v_orders AT (OFFSET => 0)"), "boss_select_at": as_(A.port, boss, "SELECT id, item FROM sales.v_orders AT (OFFSET => 0) ORDER BY id"),
+        "boss_select": as_(A.port, boss, "SELECT id, item FROM sales.v_orders ORDER BY id"),
         "pg_views": pg_as("vee", vee_pw, "SELECT definition FROM pg_views WHERE viewname = 'v_orders'"),
         "boss_pg_views": pg_as("boss", "boss-password-1", "SELECT definition FROM pg_views WHERE viewname = 'v_orders'"),
         "pg_matviews": pg_as("vee", vee_pw, "SELECT definition FROM pg_matviews WHERE matviewname = 'm_orders'"),
@@ -12595,6 +12601,9 @@ def users():
         and "item = 'tea'" in str({r.get("table_name"): r.get("definition") for r in rows(w50["boss_info_views"])}.get("v_orders")) \
         and [r.get("column_name") for r in rows(w50["columns"])] == ["id", "item"] and "card" not in str(w50["base_columns"]) \
         and "permission denied" in str(w50["select"]) and w50["mat_rows"] == [{"item": "cake", "n": 1}, {"item": "tea", "n": 1}]
+    checks["W50 and V4: a view read AT (…) reads its base table as a plain read of it does: refused there for a user granted the view alone, its rows for an admin"] = \
+        "permission denied" in str(w50["select_at"]) and "orders" in str(w50["select_at"]) and "v_orders" not in str(w50["select_at"]) \
+        and rows(w50["boss_select_at"]) == rows(w50["boss_select"]) != []
     checks["W50: over the Postgres port a granted view and materialized view are listed by information_schema.tables, the view's columns read, and its base table not"] = \
         w50["pg_info_tables"] == [("m_orders",), ("v_orders",)] and w50["pg_columns"] == [("id",), ("item",)]
     # A view replaced keeps its grants: a grant names the view, not its query (CREATE OR REPLACE VIEW, as Databricks keeps them)

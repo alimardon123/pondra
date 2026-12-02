@@ -13,6 +13,10 @@ pub(crate) struct Spec {
     pub(crate) table: String,
     pub(crate) at: String,   // version, timestamp or offset
     pub(crate) expr: String, // as written: worked out when the query runs (`now()` is then)
+    /// The view read at a moment whose query reads it (`at_moment`): read as that view reads it, by a name no query
+    /// writes (a query that writes one is refused, `past::table`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) within: Option<String>,
 }
 
 impl Spec {
@@ -165,10 +169,81 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
     let table = crate::text::local_in(lake, &table).unwrap_or(table); // (an attached lake's `l.s.t`: as that lake has it, `past::table`)
     ensure!(a.given.len() == 1 && a.named.len() == 1 && ["version", "timestamp", "offset"].contains(&a.named[0].0.as_str()), "{shape}");
     let (at, expr) = (a.named[0].0.clone(), a.named[0].1.to_string());
-    let spec = B64.encode(serde_json::to_vec(&Spec { table, at, expr })?);
+    let spec = B64.encode(serde_json::to_vec(&Spec { table, at, expr, within: None })?);
     let ast::TableFactor::Table { name, args, .. } = t else { unreachable!() };
     (*name, *args) = (ast::ObjectName::from(vec![ast::Ident::with_quote('"', format!("at:{spec}"))]), None);
     Ok(true)
+}
+
+/// What a name a view reads is, to a view read at a moment (`at_moment`, asked of the lake by `past::view`).
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page has no past)
+pub(crate) enum Inside {
+    /// A table or a materialized view, read as it was.
+    Table,
+    /// A view, as its query already read at the moment.
+    View(String),
+}
+
+/// A view's query `q` read at one moment (`v AT (…)`: `at` => `expr`, worked out once into a value, for the view
+/// `within`): each name `found` holds as a table read as it was (`"at:…"`), under the name's last part unless it has an
+/// alias, and each view as its query in parentheses; a table's own `AT` at its own moment, and a CTE's name as written
+/// (the lake was asked of each, `past::view`). The names of the tables as they were, which the caller registers: each
+/// `within` the view, so none is a name its reader's query registers too.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page has no past)
+pub(crate) fn at_moment(q: &mut ast::Query, at: &str, expr: &str, within: &str, found: &std::collections::HashMap<String, Inside>) -> Result<Vec<String>> {
+    use std::ops::ControlFlow;
+    struct Put<'a> {
+        at: &'a str,
+        expr: &'a str,
+        within: &'a str,
+        found: &'a std::collections::HashMap<String, Inside>,
+        named: Vec<String>,
+    }
+    impl ast::VisitorMut for Put<'_> {
+        type Break = anyhow::Error;
+        fn post_visit_table_factor(&mut self, t: &mut ast::TableFactor) -> ControlFlow<Self::Break> {
+            let ast::TableFactor::Table { name, args: None, alias, .. } = t else { return ControlFlow::Continue(()) };
+            let table = crate::text::object(name);
+            if table.starts_with("at:") {
+                // (a table's own AT wins: it is read as this view reads it, by a name of its own)
+                let named = Spec::of(&table).and_then(|spec| Ok(format!("at:{}", B64.encode(serde_json::to_vec(&Spec { within: Some(self.within.into()), ..spec })?))));
+                let named = match named {
+                    Ok(n) => n,
+                    Err(e) => return ControlFlow::Break(e),
+                };
+                *name = ast::ObjectName::from(vec![ast::Ident::with_quote('"', named.clone())]);
+                self.named.push(named);
+                return ControlFlow::Continue(());
+            }
+            let Some(found) = self.found.get(&table) else { return ControlFlow::Continue(()) }; // (as written)
+            let last = name.0.last().and_then(|p| p.as_ident()).cloned().unwrap_or_else(|| ast::Ident::new("t"));
+            let named_as = alias.take().or(Some(ast::TableAlias { explicit: true, name: last, columns: vec![], at: None }));
+            match found {
+                Inside::Table => {
+                    let spec = Spec { table, at: self.at.into(), expr: self.expr.into(), within: Some(self.within.into()) };
+                    let named = match serde_json::to_vec(&spec) {
+                        Ok(json) => format!("at:{}", B64.encode(json)),
+                        Err(e) => return ControlFlow::Break(e.into()),
+                    };
+                    (*name, *alias) = (ast::ObjectName::from(vec![ast::Ident::with_quote('"', named.clone())]), named_as);
+                    self.named.push(named);
+                }
+                Inside::View(sql) => {
+                    let subquery = match crate::expander::parse_query(sql) {
+                        Ok(q) => q,
+                        Err(e) => return ControlFlow::Break(e),
+                    };
+                    *t = ast::TableFactor::Derived { lateral: false, subquery: Box::new(subquery), alias: named_as, sample: None };
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut put = Put { at, expr, within, found, named: vec![] };
+    match crate::walk::visit_mut(q, &mut put) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(put.named),
+    }
 }
 
 /// Does this (expanded) SQL read a table as it was? Such a query runs on its node alone.
@@ -203,4 +278,30 @@ pub fn restore_moment(sql: &str) -> Option<(&str, &str)> {
     }
     let moment = RESTORE.captures(sql)?.get(3)?;
     Some((&sql[..moment.start()], moment.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A view's query read at a moment: its tables by names of their own as they were, under their names or aliases;
+    /// a view in it inlined; a table's own AT kept at its moment, within the view; a CTE's name and a file's as written.
+    #[test]
+    fn a_views_query_is_read_at_one_moment() {
+        let own = format!("at:{}", B64.encode(serde_json::to_vec(&Spec { table: "c".into(), at: "version".into(), expr: "3".into(), within: None }).unwrap()));
+        let sql = format!(r#"WITH w AS (SELECT id FROM s.b) SELECT a.id, x.n, c.k FROM a JOIN w ON a.id = w.id JOIN inner_v x ON x.id = a.id JOIN "{own}" AS c ON c.k = a.id"#);
+        let mut q = crate::expander::parse_query(&sql).unwrap();
+        let found = std::collections::HashMap::from([("a".to_string(), Inside::Table), ("s.b".to_string(), Inside::Table), ("inner_v".to_string(), Inside::View("SELECT 1 AS id, 2 AS n".into()))]);
+        let named = at_moment(&mut q, "version", "7", "v", &found).unwrap();
+        let text = q.to_string();
+        let specs: Vec<Spec> = named.iter().map(|n| Spec::of(n).unwrap()).collect();
+        let had = |t: &str, expr: &str| specs.iter().any(|s| s.table == t && s.expr == expr && s.within.as_deref() == Some("v"));
+        assert!(had("a", "7") && had("s.b", "7") && had("c", "3") && specs.len() == 3, "{text}");
+        for n in &named {
+            assert!(text.contains(&format!("\"{n}\"")), "{text}");
+        }
+        assert!(!text.contains(&format!("\"{own}\"")), "its own AT by a name of its own, within the view: {text}");
+        assert!(text.contains("AS a ") && text.contains("AS b)") && text.contains("(SELECT 1 AS id, 2 AS n) x "), "{text}");
+        assert!(text.contains("JOIN w ON"), "a CTE's name as written: {text}");
+    }
 }

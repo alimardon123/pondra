@@ -947,6 +947,80 @@ mod tests {
         (app, marks)
     }
 
+    /// V4 of the views design (his yes 12-02): a view read AT (…) is its query as it is now, each table and view in it read
+    /// at the one moment, worked out once: as of each commit and as of its time, the rows its query gives written with
+    /// each table AT (…), through a view over a view, a join, an update, a delete and a tiering. A table's own AT in a
+    /// view wins; a view of files is refused by name.
+    #[tokio::test]
+    async fn a_view_is_read_at_a_moment_as_its_tables_were() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let text = crate::routines::expand_front(&app.lake, &sql, &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).text; // (`t AT (…)` in a view's query)
+                    let stmt = crate::write::parse(&text).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await; // (each commit its own millisecond: AT TIMESTAMP below)
+                }
+            };
+            let query = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let rows = |sql: String| {
+                let query = &query;
+                async move {
+                    let b = query(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE a (id BIGINT, v BIGINT)".into()).await;
+            run("CREATE TABLE b (id BIGINT, w BIGINT)".into()).await;
+            run("CREATE VIEW ab AS SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id".into()).await;
+            run("CREATE VIEW top AS SELECT id, v + w AS s FROM ab WHERE v > 0".into()).await;
+            let mut seen = vec![]; // (each commit, and a time after it and before the next)
+            for sql in ["INSERT INTO a VALUES (1, 10), (2, 20)", "INSERT INTO b VALUES (1, 100), (2, 200)", "UPDATE a SET v = 11 WHERE id = 1", "tier",
+                "INSERT INTO a VALUES (3, 30)", "INSERT INTO b VALUES (3, 300)", "DELETE FROM b WHERE id = 2", "UPDATE b SET w = 101 WHERE id = 1"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                seen.push((lake.visible(), crate::log::now_ms()));
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+            let written = |at: &str| format!("SELECT a.id, a.v + b.w AS s FROM a AT ({at}) AS a JOIN b AT ({at}) AS b ON a.id = b.id WHERE a.v > 0 ORDER BY id");
+            for (v, ms) in &seen {
+                let want = rows(written(&format!("VERSION => {v}"))).await;
+                assert_eq!(rows(format!("SELECT id, s FROM top AT (VERSION => {v}) ORDER BY id")).await, want, "as of version {v}");
+                assert_eq!(rows(format!("SELECT id, s FROM top AT (TIMESTAMP => to_timestamp_millis({ms})) ORDER BY id")).await, want, "as of the time after version {v}");
+            }
+            let (first, last) = (seen[1].0, seen.last().unwrap().0);
+            assert_ne!(rows(written(&format!("VERSION => {first}"))).await, rows(written(&format!("VERSION => {last}"))).await, "the rows moved");
+            // (a table's own AT wins: b as of its second commit, a as of the view's)
+            run(format!("CREATE VIEW held AS SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id")).await;
+            let held = |at: &str| format!("SELECT a.id, a.v, b.w FROM a AT ({at}) AS a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id ORDER BY id");
+            assert_eq!(rows(format!("SELECT * FROM held AT (VERSION => {}) ORDER BY id", seen[2].0)).await, rows(held(&format!("VERSION => {}", seen[2].0))).await);
+            assert_eq!(rows(format!("SELECT * FROM held AT (VERSION => {last}) ORDER BY id")).await, rows(held(&format!("VERSION => {last}"))).await);
+            // (both the view and its table's own AT, in one query: each by a name of its own)
+            let both = |h: &str| format!("SELECT h.id, h.w, b.w AS now_w FROM {h} AS h JOIN b AT (VERSION => {last}) AS b ON h.id = b.id ORDER BY h.id");
+            let inline = format!("({})", held(&format!("VERSION => {last}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(both(&format!("held AT (VERSION => {last})"))).await, rows(both(&inline)).await, "the view's table and the query's own, each read");
+            // (a view over a view the reader names too, in one query: each read once, at its own moment)
+            let twice = format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN top AT (VERSION => {first}) AS x ON t.id = x.id ORDER BY t.id");
+            let then = format!("({})", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(twice).await, rows(format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN {then} AS x ON t.id = x.id ORDER BY t.id")).await);
+            // (one its reader holds nothing on: none, as a plain read says)
+            let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
+            assert!(e.contains("no table nothing_here"), "{e}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// `ALTER TABLE … ADD PRIMARY KEY` (step 10, T5): a key two rows give is refused (23505) and so is a NULL one (23502), the
     /// table as it was; then the table is made again as a keyed one with its rows, its ALWAYS identity numbering on by its own
     /// sequence, and from then on a plain INSERT of a key it holds is refused. A second key is refused (42P16), and so is a column
