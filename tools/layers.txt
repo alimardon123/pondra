@@ -142,6 +142,7 @@ history engine
 host engine
 hot engine
 in_task engine
+in_turn engine
 index engine
 intervals engine
 json_rows engine
