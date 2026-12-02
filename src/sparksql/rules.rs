@@ -91,7 +91,7 @@ pub(crate) fn names() -> impl Iterator<Item = (String, String)> {
 
 /// The front's look of this module (`passes.rs`): a rule's name in the text.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.rules", order: 6, words: RULES.iter().map(|(n, _)| *n).chain(HIGHER.iter().copied()).collect(), marks: vec![], run: crate::passes::Run::Wants(called) }
+    crate::passes::Pass { name: "sparksql.rules", order: 7, words: RULES.iter().map(|(n, _)| *n).chain(HIGHER.iter().copied()).collect(), marks: vec![], run: crate::passes::Run::Wants(called) }
 }
 
 /// Whether a text names a rule's call.

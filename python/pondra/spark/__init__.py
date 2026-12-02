@@ -552,6 +552,8 @@ class SparkSession:
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
         order = None
         if _client._is_query(query):
+            from . import functions as F
+            F._zone_unread("spark.sql")
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
             query = f"SELECT * FROM spark_sql({_literal(query)})"  # (the node runs it as the query itself, its sort included)
         caller = sys._getframe(1)
@@ -1307,6 +1309,9 @@ class DataFrame:
 
     # rows
     def filter(self, condition):
+        if not isinstance(condition, Column):
+            from . import functions as F
+            F._zone_unread("filter")
         c = condition if isinstance(condition, Column) else Column(f"spark_expr({_literal(condition)})", condition)  # (text: Spark SQL)
         c = self._bound([c])[0]
         if self._join:

@@ -73,6 +73,10 @@ aren't the charset's) and `encode(text, charset)` `spark_encode` (an error for a
 Spark's `xpath(xml, path)`, `xpath_string`, `xpath_boolean`, `xpath_double`, `xpath_number`, `xpath_float`,
 `xpath_int`, `xpath_long` and `xpath_short` are `spark_xpath`, …: an XPath 1.0 path evaluated on XML text, its nodes'
 values as an array, or its answer as text, a boolean or a number.
+Its `from_xml(xml, schema)`, `schema_of_xml(xml)` and `to_xml(struct)` are `spark_from_xml`, `spark_schema_of_xml` and
+`spark_to_xml`; a `spark_schema_of_xml` of a literal is written as its schema before the query is planned, so `from_xml`
+takes it, as Spark's does.
+
 Spark's functions that are Pondra's SQL around their arguments are written out where they are called, the same for
 `spark.sql` and pondra.spark's `F`: `spark_count_if(x)` is `count(CASE WHEN x THEN 1 END)`, and so are `spark_lcase`,
 `spark_ucase`, `spark_isnull`, `spark_isnotnull`, `spark_equal_null`, `spark_nullifzero`, `spark_positive`, `spark_sign`

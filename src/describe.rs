@@ -19,7 +19,7 @@ use crate::text::PUBLIC;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 /// One row of `pondra.describe`: `is` says what it is (the object, a part of it, or a table it reads).
 #[derive(Debug, Default, PartialEq)]
@@ -69,17 +69,16 @@ pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) 
     Ok(out)
 }
 
-/// The `pondra.describe(…)` calls in `sql`: where each is, and the name it gives. One that doesn't read as
-/// `pondra.describe('name')` is refused.
+/// The `pondra.describe(…)` calls in `sql`'s code (`find::calls_of`): where each is, and the name it gives. One that
+/// doesn't read as `pondra.describe('name')` is refused.
 fn calls(sql: &str) -> Result<Vec<(Range<usize>, String)>> {
-    static OPEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.describe\s*\(").expect("a regex"));
-    static WHOLE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^pondra\.describe\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
+    use datafusion::sql::sqlparser::tokenizer::Token;
     let mut out = vec![];
-    for open in OPEN.find_iter(sql) {
-        let Some(c) = WHOLE.captures(&sql[open.start()..]) else {
+    for (at, args) in crate::find::calls_of(sql, "describe") {
+        let [Token::SingleQuotedString(name)] = &args[..] else {
             return Err(crate::codes::coded("42601", "pondra.describe('name'): a table or view, as SQL names it (crm.sales), or one of its parts (crm.sales.revenue), in quotes"));
         };
-        out.push((open.start()..open.start() + c[0].len(), c[1].replace("''", "'")));
+        out.push((at, name.clone()));
     }
     Ok(out)
 }
@@ -343,6 +342,13 @@ mod tests {
         let got = calls("SELECT name FROM pondra.describe('crm.it''s') WHERE \"is\" = 'part'").unwrap();
         assert_eq!(got.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["crm.it's"]);
         assert!(calls("SELECT * FROM pondra.describe(sales)").is_err());
+        // (in a string, a quoted name or a comment the words are no call, 12-02 audit M3: the text is left as written)
+        for sql in ["INSERT INTO notes VALUES ('see pondra.describe(sales)')", "SELECT 1 -- pondra.describe('v.revenue')", "SELECT 1 AS \"pondra.describe('x')\" /* pondra.describe( */"] {
+            assert!(calls(sql).unwrap().is_empty(), "{sql}");
+        }
+        let sql = "SELECT 'pondra.describe(x)', d.* FROM pondra.describe('sales') d";
+        let got = calls(sql).unwrap();
+        assert_eq!((got.len(), &sql[got[0].0.clone()]), (1, "pondra.describe('sales')"));
     }
 
     /// Each row in the columns' order: its numbers as numbers, its tags as `SET TAG` writes them.

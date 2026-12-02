@@ -192,10 +192,10 @@ QUERIES = {
               "FROM TABLE(HOP(TABLE bid, DESCRIPTOR(date_time), INTERVAL '2' SECOND, INTERVAL '10' SECOND)) GROUP BY auction, window_start, window_end) AS CountBids "
               "GROUP BY CountBids.starttime, CountBids.endtime) AS MaxBids "
               "ON AuctionBids.starttime = MaxBids.starttime AND AuctionBids.endtime = MaxBids.endtime AND AuctionBids.num >= MaxBids.maxn",
-        pondra=["CREATE MATERIALIZED VIEW q5_counts WITH (window = 'w', size_secs = 10, slide_secs = 2) AS "
-                "SELECT date_bin(INTERVAL '2 seconds', date_time) AS w, auction, count(*) AS num FROM bid GROUP BY 1, 2",
-                "CREATE MATERIALIZED VIEW q5 AS SELECT c.w, c.auction, c.num FROM q5_counts_final c "
-                "JOIN (SELECT w, max(num) AS maxn FROM q5_counts_final GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn"],
+        pondra=["CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid "
+                "GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL",
+                "CREATE MATERIALIZED VIEW q5 AS SELECT c.w, c.auction, c.num FROM q5_counts c "
+                "JOIN (SELECT w, max(num) AS maxn FROM q5_counts GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn"],
         feldera=["CREATE MATERIALIZED VIEW q5 AS SELECT AuctionBids.auction, AuctionBids.num FROM (SELECT B1.auction, count(*) AS num, window_start AS starttime, window_end AS endtime "
                  "FROM TABLE(HOP(TABLE bid, DESCRIPTOR(date_time), INTERVAL 2 SECOND, INTERVAL 10 SECOND)) AS B1 GROUP BY B1.auction, window_start, window_end) AS AuctionBids "
                  "JOIN (SELECT max(CountBids.num) AS maxn, CountBids.starttime, CountBids.endtime FROM (SELECT count(*) AS num, window_start AS starttime, window_end AS endtime "
