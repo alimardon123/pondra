@@ -16,7 +16,7 @@ catalog` prints what the lake's catalog holds.
 | `pondra [LAKE]` | a SQL shell on a lake (`./lake` if you name none) |
 | `pondra serve [PATH]` | run a node on a lake, or serve every lake in a folder as a database |
 | `pondra service install\|status\|uninstall` | keep a node running on this machine, at boot and after a stop ([deploy](/pondra/guides/deploy/#as-a-service-on-one-machine)) |
-| `pondra sql --dir LAKE "SQL"` | run one statement against the lake, with no server |
+| `pondra sql [--lake LAKE] "SQL"` | run one statement against the lake, or with none in memory, with no server |
 | `pondra measures --dir LAKE VIEW MEASURE…` | a view's measures by name, with `--by`, `--where`, `--order` and `--limit`; prints the query it writes first |
 | `pondra token --dir LAKE` | make a token for a user of the lake (`pondra` unless `--user` names another) and print it, once, with no node or token needed |
 | `pondra run FILE LAKE` | run a SQL file, its `$name` parameters taking the values you pass |
@@ -242,21 +242,24 @@ pondra serve data/sales --flight 0.0.0.0:8815
 
 ## pondra sql
 
-`pondra sql --dir LAKE "SQL"` runs one statement against the lake, with no server. A query reads
+`pondra sql --lake LAKE "SQL"` runs one statement against the lake, with no server. A query reads
 the lake (and files on this machine: `SELECT * FROM 'x.parquet'`) and prints its rows as a table.
+With no `--lake`, the statement runs in a lake held in memory, as DuckDB's and Polars' one-shot runs
+do: files are read as they are, and a write says on stderr that what it wrote is gone once it ends
+(`--lake DIR` keeps it). `pondra sql --help` ends with examples to run.
 A write (`CREATE`, `INSERT`, `UPDATE`, `DELETE`) runs here too: the leader records it over HTTP,
 or through the bucket if this machine cannot reach the leader, or this process does if nobody
 leads. A write prints its outcome as JSON.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--dir DIR` (or `--lake`) | required | the lake |
+| `--lake LAKE` (or `--dir`) | `:memory:` | the lake: a folder, `s3://bucket/prefix`, or `:memory:` for one held in this process's memory |
 | `--attach NAME=DIR` | none | another lake to read as `name.table`. Repeat it for more |
 | `--format FORMAT` | `table` | how the answer is printed. `table` is for people; for a program, `agent` (the columns once, then each row as an array, within 32 KB, with `total`, and `next` when cut: as [HTTP's](/pondra/reference/http/#run-sql) `?format=agent`), `json`, `ndjson`, `csv`, `tsv`, `typed`, `arrow`, `parquet` or `xlsx`, alone on stdout, and what the statement printed on stderr |
 
 ```bash
-pondra sql --dir shell-lake "SELECT id, amount * 2 AS double_amount FROM orders ORDER BY id"
-pondra sql --dir shell-lake "INSERT INTO orders VALUES (3, 1.0)"
+pondra sql --lake shell-lake "SELECT id, amount * 2 AS double_amount FROM orders ORDER BY id"
+pondra sql --lake shell-lake "INSERT INTO orders VALUES (3, 1.0)"
 ```
 
 ```text
