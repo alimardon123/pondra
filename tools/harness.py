@@ -26425,7 +26425,7 @@ def measures():
 
     # 23. the rows behind a measure at another context, or over time (S3-8): the query's WHERE is the cell, and the rows are
     # the ones its context makes. Each set sums to the measure's value at that cell.
-    WEEK = "DATE '2026-01-20'"
+    WEEK = "DATE '2026-01-21'"  # (north has rows on the 14th, none on the 13th)
     rb_week = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales_at.week_ago) WHERE region = 'north' AND day = {WEEK}")
     rb_week_h = q(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region = 'north' AND o.ordered_at::date = {WEEK} - INTERVAL '7 days'")
     rb_week_m = answer_or_error(f"SELECT MEASURE(week_ago) AS w FROM sales_at WHERE region = 'north' AND day = {WEEK} GROUP BY region")
