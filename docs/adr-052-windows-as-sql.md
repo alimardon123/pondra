@@ -61,7 +61,9 @@ functions (`TUMBLE(…)`, `HOP(…)`), which Alimardon found neither simple nor 
    *Retired 2026-12-02 (M16, Alimardon's ask: fewer options, no older ways):* a statement that gives
    `window`, `size_secs`, `session`, `gap_secs`, `lateness_secs` or `expect` is refused (0A000),
    naming the form that took its place; views made with them keep working, and `SHOW CREATE` shows
-   them without them. `slide_secs` waits on his choice of a GROUP BY form for sliding windows.
+   them without them. Sliding windows (his pick 12-02 02:51): a GROUP BY form comes first, `GROUP BY
+   auction, HOP(ts, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL` beside `SESSION`, and then `slide_secs`
+   is refused naming it; until then it is accepted and left out of the docs.
 
 ## Consequences
 
