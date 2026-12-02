@@ -102,7 +102,7 @@ pub struct Spec {
     pub options: BTreeMap<String, String>,
 }
 
-/// History kept per key (SCD type 2, ADR-036 §8): `WITH (history = 'id', sequence_by = 'ts'
+/// History kept per key (SCD type 2, ADR-036 §8): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = ts
 /// [, delete_when = 'op = ''D'''])`. The view keeps every version of each key as it arrives (an
 /// append view: writers on any node need no coordination); a read gives each version its
 /// `__start_at` (its `sequence_by`) and `__end_at` (the next version's, NULL for the current one),

@@ -2034,14 +2034,17 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         };
         let target = target.as_ref().filter(|(t, ..)| t == name);
         if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
-            let meta = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
-                Some(m) => m, // (a table this session's transaction made: nobody else's yet)
-                None => lake.cat.parsed(&key, &raw)?, // (only the tables it names: decoding every one was half of a small query's time)
+            let (meta, stored) = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
+                // (a table this session's transaction made: nobody else's yet; or altered: its ALTERs over the table now; or renamed:
+                // the table now, its rows under its old name until COMMIT, `txn::stored_as`)
+                Some(m) => (crate::txn::read_in(lake, name, m).await?, crate::txn::stored_as(lake, name)),
+                None => (lake.cat.parsed(&key, &raw)?, None), // (only the tables it names: decoding every one was half of a small query's time)
             };
+            let stored = stored.as_deref().unwrap_or(name);
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
-                let mut t = named(&ctx, table_read(lake, &ctx, name, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
+                let mut t = named(&ctx, table_read(lake, &ctx, stored, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -2055,7 +2058,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                     continue;
                 }
             }
-            let view = table_read(lake, &ctx, name, &meta, touched || named_sys, upto, held, scope).await?;
+            let view = table_read(lake, &ctx, stored, &meta, touched || named_sys, upto, held, scope).await?;
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
@@ -2083,7 +2086,10 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(&ctx, view, &meta, false)?)?; // (another engine's names for its columns)
     }
     for name in crate::past_names::names(&text) {
-        let (table, t, attached) = crate::past::table(lake, &ctx, &name, upto, named_sys, scope).await?; // (`t AT (…)`: ADR-043)
+        let (table, t, attached) = match crate::past::view(lake, &name, scope).await? {
+            Some(v) => (v.name.clone(), view_at(lake, &ctx, &v, upto, named_sys, scope, &asked).await?, false), // (`v AT (…)`: V4)
+            None => crate::past::table(lake, &ctx, &name, upto, named_sys, scope, false).await?, // (`t AT (…)`: ADR-043)
+        };
         let t = if attached { across(scope, &table, t, false, &None, &asked) } else { guarded(scope, &table, t, false, &asked) }; // (an attached lake's: the grants naming it)
         if let Some(t) = t {
             ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
@@ -2368,6 +2374,25 @@ fn retried<T>(node: &crate::node_state::NodeState, stopped: bool, r: Result<T>) 
 fn merging_a_sort(e: &anyhow::Error) -> bool {
     let words = format!("{e:#}");
     words.contains("SortPreservingMergeExec") || words.contains("ExternalSorterMerge")
+}
+
+/// A view read at a moment (`past::view`): its query planned over the tables in it as they were, each registered for
+/// that as a view's tables are, by the grants naming it or, where its reader holds none, for the view alone
+/// (`session_reading`'s `unlisted`), and taken out after.
+async fn view_at(lake: &Lake, ctx: &SessionContext, v: &crate::past::ViewAt, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope, asked: &Arc<str>) -> Result<Arc<dyn TableProvider>> {
+    use datafusion::common::TableReference;
+    for name in &v.inside {
+        let (table, t, attached) = crate::past::table(lake, ctx, name, upto, sys, scope, true).await?;
+        let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
+        let t = seen.unwrap_or_else(|| Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None }));
+        ctx.register_table(TableReference::bare(name.clone()), t)?;
+    }
+    let planned = self::sql(ctx, &crate::sys::planned(&v.sql)?).await;
+    for name in &v.inside {
+        ctx.deregister_table(TableReference::bare(name.clone()))?;
+    }
+    let df = anyhow::Context::with_context(planned, || format!("{} AT (…)", v.name))?;
+    Ok(Arc::new(datafusion::catalog::view::ViewTable::new(df.into_unoptimized_plan(), Some(crate::ext_names::readable(&v.sql)))))
 }
 
 /// The stored views (`CREATE VIEW`) `sql` names, and the ones they name; every one for a listing.
