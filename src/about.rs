@@ -986,7 +986,7 @@ mod tests {
         let c = read("ALTER MATERIALIZED VIEW m RESET (idle, lateness)").unwrap();
         assert_eq!((c.kept, c.reset.is_empty()), (vec![("idle".to_string(), None), ("lateness".to_string(), None)], true));
         assert!(said("ALTER MATERIALIZED VIEW m SET (lateness = '1 minute', lateness = '2 minutes')").contains("lateness is given twice"));
-        assert!(said("ALTER MATERIALIZED VIEW m SET (lateness = interval)").contains("lateness takes a time"));
+        assert!(said("ALTER MATERIALIZED VIEW m SET (lateness = soon)").contains("lateness takes a time, such as lateness = '30 seconds', not soon"));
         assert!(!said("ALTER VIEW v SET (lateness = '1 minute')").is_empty(), "a plain view keeps nothing");
         let stmt = |sql: &str| super::read(&mut Words::of(sql).unwrap()).map_err(|e| format!("{e:#}"));
         assert!(matches!(stmt("ALTER MATERIALIZED VIEW m SET (lateness = '30 seconds')"), Ok(crate::write::Stmt::Ddl(d)) if matches!(&d[0], crate::ddl::Ddl::KeepView { name, set, reset } if name == "m" && set.len() == 1 && reset.is_empty())));
