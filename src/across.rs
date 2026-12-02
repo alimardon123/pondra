@@ -676,7 +676,7 @@ mod tests {
         assert!(refused("SELECT region, revenue FROM sales JOIN o USING (region) GROUP BY region").contains("reads its view alone"));
         // the bus matrix: a row per view, a column per key, each cell the dimension that links to it
         let m = matrix(&views, &|n| n != "other");
-        assert_eq!(rows(&ctx, &format!("SELECT \"view\", measures, regions FROM ({m})")).await, ["loose|calls|", "sales|revenue, orders|region", "support|tickets|area"]);
+        assert_eq!(rows(&ctx, &format!("SELECT \"view\", measures, regions FROM ({m})")).await, ["|loose|calls||", "|sales|revenue, orders|region|", "|support|tickets|area|"]);
         assert!(!m.contains("areas"), "{m}");
         assert_eq!(rows(&ctx, &matrix(&views, &|_| false)).await.len(), 0);
     }
