@@ -44,6 +44,9 @@ WHERE o.status <> 'void';
 ```
 
 A view with measures is an ordinary view. You list it, grant it, comment on it and drop it the same way.
+Its `FROM` may be a subquery, and its parts may be a `WITH` before its `SELECT` (`WITH paid AS (…) SELECT …
+FROM paid`): each is read where it is named. A measure reads the same in a subquery, a `UNION`, a `WITH`,
+`CREATE TABLE … AS`, `INSERT … SELECT`, `MERGE`, a macro, a function and a procedure as it does alone.
 
 ## Query a measure at any grain
 
@@ -624,6 +627,7 @@ what to write instead:
 | `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) GROUP BY region` (no fact on `support`) | `views with measures join on dimensions that link to one key: support.region has no link to regions.code, as sales.region has: ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED` | Add the fact the message names |
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) WHERE status = 'paid' GROUP BY region` | `WHERE sales.status: status is a dimension of sales alone, …` | Filter `sales` alone first, in a `WITH` query |
+| `CREATE VIEW … AS WITH RECURSIVE r AS (…) SELECT n, count(*) AS MEASURE c FROM r` | `a view with measures has no WITH RECURSIVE: make the recursive part a view of its own` | A plain view of the recursive query, and the view with measures over it |
 
 <Aside type="caution">
 A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,

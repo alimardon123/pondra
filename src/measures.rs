@@ -241,6 +241,7 @@ impl Definition {
 
     /// The definition of a parsed query, or None when its SELECT has no measure. A set operation can't hold one.
     pub fn of(query: &ast::Query) -> Result<Option<Definition>> {
+        let query = &*inlined(query)?; // (its WITH written into its FROM: V6)
         let SetExpr::Select(select) = &*query.body else {
             ensure!(!has_marks(query), "a view with measures is one SELECT (no UNION, INTERSECT or EXCEPT)");
             return Ok(None);
@@ -295,7 +296,7 @@ fn has_marks(query: &ast::Query) -> bool {
 /// Refuses the shapes a view with measures can't take; each refusal says what to write instead.
 pub fn shape(d: &Definition, query: &ast::Query) -> Result<()> {
     let s = &d.select;
-    ensure!(query.with.is_none(), "a view with measures has no WITH: make its parts views of their own");
+    let query = &*inlined(query)?; // (a WITH is its parts, each read where it is named: V6)
     ensure!(query.order_by.is_none() && query.limit_clause.is_none() && query.fetch.is_none(), "a view with measures has no ORDER BY, LIMIT or FETCH: put them in the query that reads it");
     ensure!(s.distinct.is_none(), "a view with measures has no DISTINCT: a distinct count is a measure, count(DISTINCT x) AS MEASURE n");
     ensure!(!is_grouped(s), "a view with measures has no GROUP BY: its dimensions are its grouping");
@@ -322,6 +323,49 @@ pub fn shape(d: &Definition, query: &ast::Query) -> Result<()> {
     }
     inline(d)?; // refuses measures that name each other in a loop
     crate::at::checked(d)
+}
+
+/// A query's WITH written into its FROM (V6, approved 12-02 02:49): each part a subquery where it is read, under its
+/// name (and its columns, `WITH p(a, b) AS …`), a later part reading an earlier one, so a view with measures may name
+/// its parts in a WITH as it may in a derived table. The view keeps its text as written; its definition is read from
+/// this. WITH RECURSIVE is refused, naming what to write.
+pub(crate) fn inlined(query: &ast::Query) -> Result<Cow<'_, ast::Query>> {
+    let Some(with) = &query.with else { return Ok(Cow::Borrowed(query)) };
+    if !has_marks(query) {
+        return Ok(Cow::Borrowed(query)); // (a plain query keeps its WITH: only a view with measures reads it so)
+    }
+    if with.recursive {
+        return Err(crate::codes::coded("0A000", "a view with measures has no WITH RECURSIVE: make the recursive part a view of its own"));
+    }
+    struct Put<'a> {
+        parts: &'a [(String, ast::TableAlias, ast::Query)],
+    }
+    impl VisitorMut for Put<'_> {
+        type Break = ();
+        fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
+            let TableFactor::Table { name, alias, args: None, .. } = t else { return ControlFlow::Continue(()) };
+            let [part] = name.0.as_slice() else { return ControlFlow::Continue(()) };
+            let Some(named) = part.as_ident().map(text::ident) else { return ControlFlow::Continue(()) };
+            let Some((_, as_named, q)) = self.parts.iter().find(|(n, ..)| *n == named) else { return ControlFlow::Continue(()) };
+            let alias = match alias.take() {
+                Some(a) if a.columns.is_empty() => ast::TableAlias { columns: as_named.columns.clone(), ..a },
+                Some(a) => a,
+                None => as_named.clone(),
+            };
+            *t = TableFactor::Derived { lateral: false, subquery: Box::new(q.clone()), alias: Some(alias), sample: None };
+            ControlFlow::Continue(())
+        }
+    }
+    let mut parts: Vec<(String, ast::TableAlias, ast::Query)> = vec![];
+    for cte in &with.cte_tables {
+        let mut q = (*cte.query).clone();
+        let _ = crate::walk::visit_mut(&mut q, &mut Put { parts: &parts });
+        parts.push((text::ident(&cte.alias.name), cte.alias.clone(), q));
+    }
+    let mut out = query.clone();
+    out.with = None;
+    let _ = crate::walk::visit_mut(&mut out, &mut Put { parts: &parts });
+    Ok(Cow::Owned(out))
 }
 
 /// Whether a SELECT groups its rows (GROUP BY ALL, or with expressions).
