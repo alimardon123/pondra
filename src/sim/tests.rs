@@ -956,9 +956,10 @@ async fn chain<T>(faults: &Faults, f: impl std::future::Future<Output = T>) -> (
 /// A change that makes one of these chains longer fails here: each call more is 30 to 100 ms more on R2.
 #[tokio::test(start_paused = true)]
 async fn a_cold_open_waits_on_few_bucket_calls_one_after_another() {
-    // (the most each may wait on: the chains measured on 11-28; a change that shortens one lowers its cap here)
+    // (the most each may wait on: the chains measured on 11-28, the cold SELECT's on 12-02, from the catalog's snapshot;
+    // a change that shortens one lowers its cap here)
     // (`PONDRA_SIM_TRIPS=1` shows each chain's calls, each with when it went)
-    const CAPS: [(&str, u128); 4] = [("a cold pondra sql SELECT", 8), ("a node's start", 18), ("its first SELECT", 0), ("its second SELECT", 0)];
+    const CAPS: [(&str, u128); 4] = [("a cold pondra sql SELECT", 2), ("a node's start", 18), ("its first SELECT", 0), ("its second SELECT", 0)];
     for seed in seeds() {
         let c = Cluster::new(seed, 1);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
@@ -984,6 +985,39 @@ async fn a_cold_open_waits_on_few_bucket_calls_one_after_another() {
             assert!(n <= cap, "seed {seed}: {what} waited on {n} bucket calls one after another, more than its {cap}; the calls, each with when it went:\n{}\n{}", calls.join("\n"), c.met());
         }
         println!("seed {seed}: bucket calls one after another, 50 ms each: a cold pondra sql SELECT {guest}, a node's start {start}, its first SELECT {first}, its second {second}");
+    }
+}
+
+/// The catalog's snapshot (l1-wip/catalog-plan.md, piece 2): a `pondra sql` SELECT on a lake nobody serves opens its
+/// catalog from the snapshot the last writer left at its stop, never reading the store's own files; and never from one that
+/// something newer passed. Here a node leads after it (its open shuts the snapshot out), commits, and is killed before a
+/// snapshot of its own: the next read answers with that commit's row.
+#[tokio::test(start_paused = true)]
+async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(0, "INSERT INTO t VALUES (1), (2), (3)", "rows").await.unwrap();
+        c.guest_faults(1).far(TRIP); // (each call listed: `Faults::trips`)
+        let n = |a: &serde_json::Value| rows(a).first().and_then(|r| r["n"].as_i64());
+        let select = "SELECT count(*) AS n FROM t";
+        let began = crate::clock::now();
+        let read = c.guest(1, select, "read").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
+        assert_eq!(n(&read), Some(3), "seed {seed}: {read}\n{}", met(&calls));
+        assert!(calls.iter().any(|t| t.contains("Get lake/catalog/snapshot/")), "seed {seed}: the snapshot read\n{}", met(&calls));
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: the store's own files read\n{}", met(&calls));
+        let from_snapshot = calls.len();
+        // (a node leads, commits and is killed, well within the minute before its first snapshot)
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap();
+        c.kill(0);
+        let began = crate::clock::now();
+        let read = c.guest(1, select, "read again").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        assert_eq!(n(&read), Some(4), "seed {seed}: the read after a node's commit\n{}", met(&calls));
+        println!("seed {seed}: a cold read: {from_snapshot} bucket calls from the snapshot, {} once it was stale", calls.len());
     }
 }
 
@@ -1280,6 +1314,47 @@ async fn a_join_in_a_spread_step_prunes_the_scans_below_it_as_on_one_node() {
         let read: f64 = scans.iter().map(|l| counted(l)).sum();
         assert!(read <= 1000.0, "seed {seed}: the file of the red items' range, not all four: {read} rows read");
         println!("seed {seed}: a join in a spread step filtered its scans of sales: {read} of 4000 rows read");
+    }
+}
+
+/// A join within a shuffled job's step checks its keys before a costly filter on its probe side, as on one node (step 11.8c:
+/// `KeysBelow::in_step` and `KeysUnused` around the step's pushdown, `spmd::filtered`): the sales filter of six conditions,
+/// under the member's share of sales (`ShareExec`), gets a `KeysExec` under it in the step that reads sales and joins the
+/// red items of a small table, and the answer is one node's. (Planned whole, a spread query puts none: a join's keys would
+/// reach rows of an earlier step.)
+#[tokio::test(start_paused = true)]
+async fn a_join_in_a_spread_step_checks_its_keys_before_a_costly_filter_as_on_one_node() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE item (id BIGINT, color VARCHAR)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO sales SELECT i, i % 13, i % 5 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+        }
+        // (a small table, the join's build side: sales, under its costly filter, is the probe)
+        c.sql(0, "INSERT INTO item SELECT i, CASE WHEN i IN (17, 23, 31) THEN 'red' ELSE 'blue' END FROM generate_series(0, 39) AS s(i)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "sales").await == Some(4000) && count(&c, m, "item").await == Some(40) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT s.store, count(*) AS n, sum(s.qty) AS q FROM sales s JOIN item i ON s.item = i.id WHERE i.color = 'red' \
+                 AND s.qty <> 4 AND s.store <> 12 AND s.item % 7 <> 5 AND s.qty + s.store <> 100 AND s.store * 2 <> 30 AND s.qty * 3 <> 7 \
+                 GROUP BY s.store ORDER BY s.store";
+        let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+        let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+        assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let steps: Vec<String> = rows(&answer).iter().filter(|r| r["plan_type"].as_str().is_some_and(|t| t.starts_with("step "))).map(|r| r["plan"].as_str().unwrap().to_string()).collect();
+        assert!(steps.iter().any(|p| p.contains("ExchangeExec")), "seed {seed}: a shuffled job: {steps:#?}");
+        let keys: Vec<&str> = steps.iter().flat_map(|p| p.lines()).filter(|l| l.contains("KeysExec")).collect();
+        assert!(!keys.is_empty() && keys.iter().all(|l| l.contains("DynamicFilter")), "seed {seed}: the join's keys checked under the sales filter: {steps:#?}");
     }
 }
 
@@ -1755,8 +1830,9 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
         let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
         assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
-        // (the filters on the sales that ran, each reading its rows once, in every step and member of a spread EXPLAIN ANALYZE
-        // or in one node's; a held copy's second use runs none)
+        // (the filters on the sales that ran, in every step and member of a spread EXPLAIN ANALYZE or in one node's, and the
+        // rows they kept; a held copy's second use runs none. A member whose share is partly in memory and partly in its
+        // files filters each part apart, so the rows, not the filters, show the sales read once)
         let read = |spread: u8| {
             let c = &c;
             async move {
@@ -1764,16 +1840,20 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
                 assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
                 let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
                 let plans: Vec<String> = rows(&answer).iter().map(|r| r["plan"].as_str().unwrap_or_default().to_string()).collect();
-                let sales = plans.iter().flat_map(|p| p.lines()).filter(|l| l.trim_start().starts_with("FilterExec: qty@") && l.contains("selectivity=")).count();
-                (sales, plans.iter().any(|p| p.contains("ReuseExec")), plans.iter().filter(|p| p.contains("ExchangeExec")).count())
+                let filters: Vec<&str> = plans.iter().flat_map(|p| p.lines()).filter(|l| l.trim_start().starts_with("FilterExec: qty@") && l.contains("selectivity=")).collect();
+                let kept: u64 = filters.iter().map(|l| l.split("output_rows=").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).expect("a filter's output_rows")).sum();
+                (filters.len(), kept, plans.iter().any(|p| p.contains("ReuseExec")), plans.iter().filter(|p| p.contains("ExchangeExec")).count())
             }
         };
-        let (here, held_here, _) = read(0).await;
-        let (spread, held_spread, exchanged) = read(1).await;
-        assert!(held_here && here == 1, "seed {seed}: one node holds r once for both sides (the sales read {here} times)");
+        // (the sales rows r keeps, once: a read of them twice, once a side, keeps each twice. Filters are not counted: a scan
+        // whose files are partly in memory and partly not filters each part apart, on one node as on a member)
+        let once = rows(&c.sql(0, "SELECT count(*) AS n FROM sales WHERE qty < 1 AND store < 2").await.unwrap())[0]["n"].as_u64().unwrap();
+        let (here, kept_here, held_here, _) = read(0).await;
+        let (spread, kept_spread, held_spread, exchanged) = read(1).await;
+        assert!(held_here && kept_here == once, "seed {seed}: one node holds r once for both sides ({kept_here} sales rows kept by {here} filters, {once} once)");
         assert!(exchanged > 0, "seed {seed}: a shuffled job");
         assert!(held_spread, "seed {seed}: each member holds its share of r");
-        assert!((1..=3).contains(&spread), "seed {seed}: the sales read once by each member ({spread} times over 3), as on one node");
-        println!("seed {seed}: a CTE named twice in a spread union read the sales {spread} times over 3 members, one node {here}");
+        assert!(kept_spread == once, "seed {seed}: the sales read once over the members ({kept_spread} rows kept by {spread} filters, {once} once)");
+        println!("seed {seed}: a CTE named twice in a spread union kept {kept_spread} sales rows in {spread} filters over 3 members, one node {kept_here}");
     }
 }

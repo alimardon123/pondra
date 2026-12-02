@@ -631,19 +631,20 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     }
     let (about, noted) = match &c.column {
         Some(col) => {
-            let Some(stored) = m.stored(col).map(str::to_string) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
-            let about = changed(m.col(&stored).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default(), &c);
-            m.listed_now(); // (an entry written before the lake rose to format 6 is read in format 5's shape, which has no place for it)
-            m.set_about(&stored, about.clone());
+            // (a column as SQL reads it: a finished view's answers, a renamed key or a sum answered as `total` its own)
+            let Some(was) = m.output_about(col) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
+            let about = changed(was, &c);
+            m.set_output_about(col, about.clone());
+            let stored = m.stored(col).unwrap_or(col).to_string();
             (about, crate::objects::comment_key("column", &format!("{name}/{stored}"))) // (a table's columns by their stored names)
         }
         None => {
-            levels_there(&c, &name, &|col| m.stored(col).is_some())?;
+            levels_there(&c, &name, &|col| m.output_about(col).is_some())?;
             m.about = changed(std::mem::take(&mut m.about), &c);
             (m.about.clone(), crate::objects::comment_key("relation", &name))
         }
     };
-    kept_on_entry(lake, !m.about.is_empty()).await?; // (its columns' is on their records: format 6 keeps it whole)
+    kept_on_entry(lake, !m.about.is_empty() || m.finish.as_ref().is_some_and(|f| !f.about.is_empty())).await?; // (its columns' is on their records: format 6 keeps it whole)
     commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
 }
@@ -737,11 +738,9 @@ pub async fn carry(lake: &Lake, name: &str, (own, columns): (About, Vec<(String,
         m.listed_now(); // (its columns' meaning is held in the list alone: `TableMeta::listed_now`)
     }
     for (column, about) in columns {
-        if let Some(stored) = m.stored(&column).map(str::to_string) {
-            m.set_about(&stored, about);
-        }
+        m.set_output_about(&column, about); // (a column no longer there: dropped with it)
     }
-    let own = kept(own, &|c| m.stored(c).is_some());
+    let own = kept(own, &|c| m.output_about(c).is_some());
     m.about = own;
     lake.cat.commit(vec![(table_key(name), crate::store::json(&m))], &[]).await?;
     Ok(())
@@ -865,10 +864,34 @@ fn inline_in(keys: &[&Key], view: &str, q: &mut ast::Query) -> Result<Vec<Change
     Ok(out)
 }
 
-const ELSEWHERE: &str = "WITH (…) after an output's name says what the output means in a view's definition only: CREATE VIEW v AS SELECT x AS name WITH (label = '…'), … FROM …";
+const ELSEWHERE: &str = "WITH (…) after an output's name says what the output means in a view's or a materialized view's definition only: CREATE VIEW v AS SELECT x AS name WITH (label = '…'), … FROM …";
 
-/// Refuses `WITH (…)` after an output anywhere but where `inline` takes it, a view's own SELECT. A materialized view's
-/// and a temporary view's aren't taken, nor a view's that names its columns in a list after its name.
+/// What a materialized view's outputs say inline (V5), as `inline` takes a view's: each a change of its column's meaning,
+/// carried to the leader in the view's options (`OPTION`, as its key facts are) and put on its columns once it is made.
+pub(crate) fn inline_materialized(view: &str, q: &mut ast::Query) -> Result<Vec<Change>> {
+    Ok(inline(view, q)?.into_iter().map(|c| Change { on: On::MaterializedView, ..c }).collect())
+}
+
+/// The option a materialized view's inline meaning rides in, from the statement to the leader (`taken` takes it out).
+pub(crate) const OPTION: &str = "about";
+
+/// The inline meaning a materialized view's options carry, taken out of them so its own options never see it.
+pub(crate) fn taken(options: &mut std::collections::BTreeMap<String, String>) -> Result<Vec<Change>> {
+    let Some(text) = options.remove(OPTION) else { return Ok(vec![]) };
+    serde_json::from_str(&text).context("what a view's outputs say")
+}
+
+/// Leader, once materialized view `name` is made (and what it meant carried over, for OR REPLACE): what its outputs
+/// said inline, put on its columns as `ALTER MATERIALIZED VIEW … ALTER COLUMN c SET (…)` puts it.
+pub(crate) async fn said_on(lake: &Lake, name: &str, said: Vec<Change>) -> Result<()> {
+    for c in said {
+        apply(lake, Change { name: name.to_string(), ..c }).await?;
+    }
+    Ok(())
+}
+
+/// Refuses `WITH (…)` after an output anywhere but where `inline` takes it, a view's or a materialized view's own SELECT.
+/// A temporary view's isn't taken, nor a view's that names its columns in a list after its name.
 pub(crate) fn placed(stmts: &[ast::Statement]) -> Result<()> {
     for s in stmts {
         let text = s.to_string();
@@ -876,9 +899,6 @@ pub(crate) fn placed(stmts: &[ast::Statement]) -> Result<()> {
             continue;
         }
         let ast::Statement::CreateView(v) = s else { return Err(crate::codes::coded("42601", ELSEWHERE)) };
-        if v.materialized {
-            return Err(crate::codes::coded("0A000", "WITH (…) after a materialized view's output isn't taken yet: ALTER MATERIALIZED VIEW m ALTER COLUMN c SET (…) once it is made"));
-        }
         if v.temporary {
             return Err(crate::codes::coded("0A000", "a temporary view's outputs can't say what they mean: nothing keeps what a session's view says, so make it a view (CREATE VIEW) to say it"));
         }
@@ -972,7 +992,17 @@ mod tests {
         for sql in ["SELECT x AS a WITH (label = 'x') FROM t", "SELECT sum(x) AS MEASURE m WITH (label = 'x') FROM t", "CREATE VIEW v AS SELECT * FROM (SELECT x AS a WITH (label = 'x') FROM t) s"] {
             assert_eq!(refused(sql), ("42601", ELSEWHERE.to_string()), "{sql}");
         }
-        assert_eq!(refused("CREATE MATERIALIZED VIEW m AS SELECT x AS a WITH (label = 'x') FROM t").0, "0A000");
+        // (a materialized view's outputs say it too, V5: taken out as a view's are, each change of the view's column)
+        let mut mv = parsed("CREATE MATERIALIZED VIEW m AS SELECT x AS a WITH (label = 'Amount', unit = 'EUR'), y FROM t");
+        placed(&mv).unwrap();
+        let ast::Statement::CreateView(v) = &mut mv[0] else { panic!("a view") };
+        let said: Vec<Change> = inline_in(KEYS, "m", &mut v.query).unwrap().into_iter().map(|c| Change { on: On::MaterializedView, ..c }).collect();
+        assert_eq!(v.query.to_string(), "SELECT x AS a, y FROM t");
+        assert_eq!((said.len(), said[0].on, said[0].column.as_deref()), (1, On::MaterializedView, Some("a")));
+        assert_eq!(said[0].set, vec![("label".to_string(), Value::from("Amount")), ("unit".to_string(), Value::from("EUR"))]);
+        let mut options = std::collections::BTreeMap::from([(OPTION.to_string(), serde_json::to_string(&said).unwrap()), ("lateness".to_string(), "1 minute".to_string())]);
+        assert_eq!(super::taken(&mut options).unwrap().len(), 1);
+        assert_eq!(options.keys().collect::<Vec<_>>(), ["lateness"], "the view's own options never see it");
         assert_eq!(refused("CREATE TEMP VIEW v AS SELECT x AS a WITH (label = 'x') FROM t").0, "0A000");
         assert!(refused("CREATE VIEW v (b) AS SELECT x AS a WITH (label = 'x') FROM t").1.starts_with("a view that names its columns in a list"));
         assert!(placed(&parsed("CREATE VIEW v AS WITH w AS (SELECT 1 AS a) SELECT a FROM w")).is_ok(), "a WITH of its own is no meaning");
