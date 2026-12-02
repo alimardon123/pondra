@@ -239,7 +239,7 @@ async fn fresh(l: &Lake, o: &Object, scope: &crate::rights::Scope) -> Result<Opt
     }
 }
 
-/// The tables a view or materialized view reads, through the views it reads (as `rerun.rs` follows them), each a row,
+/// The tables a view or materialized view reads, through the views it reads (`rerun::read_through`), each a row,
 /// for a caller who may see code (they are in its definition) and only those the caller may see (`all`).
 async fn reads(l: &Lake, o: &Object, all: &[Object], scope: &crate::rights::Scope) -> Result<Vec<Row>> {
     if !scope.shows_code() {
@@ -252,21 +252,11 @@ async fn reads(l: &Lake, o: &Object, all: &[Object], scope: &crate::rights::Scop
         _ => None,
     };
     let Some(sql) = sql else { return Ok(vec![]) };
-    let mut names = crate::spmd::tables(&sql).unwrap_or_default();
-    let (mut out, mut seen) = (vec![], std::collections::HashSet::new());
-    while let Some(n) = names.pop() {
-        let Ok((other, inner)) = crate::ddl::resolve(l, &n).await else { continue };
+    // (the views of this lake it reads walked into, as its reruns walk them; another lake's object named as it is)
+    let Some(walked) = crate::rerun::read_through(l, &sql).await? else { return Ok(vec![]) };
+    let mut out = vec![];
+    for (other, inner) in walked.objects {
         let lake = other.as_deref().map_or_else(|| crate::ddl::lake_name(l), crate::ddl::lake_name);
-        if !seen.insert((lake.clone(), inner.clone())) {
-            continue;
-        }
-        // (a view of this lake: the tables it reads; another lake's object is named as it is)
-        if other.is_none() {
-            if let Some(v) = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&inner)).await? {
-                names.extend(crate::spmd::tables(&v.sql).unwrap_or_default());
-                continue;
-            }
-        }
         if let Some(t) = all.iter().find(|t| t.lake == lake && t.local() == inner && t.kind != "schema") {
             out.push(Row { is: "reads", kind: t.kind.to_string(), lake: t.lake.clone(), schema: t.schema.clone(), object: t.name.clone(), name: t.name.clone(), comment: t.comment.clone(), ..Row::default() });
         }
