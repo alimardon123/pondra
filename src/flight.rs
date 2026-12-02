@@ -946,7 +946,14 @@ impl FlightSqlService for Sql {
         // (no statement text: COMMIT and ROLLBACK take none, only BEGIN's modes do)
         let (app, w) = (self.0.clone(), worded(&req));
         let home = crate::temp::named(&app.lake, Some(session));
-        let out = worked(w, app.lake.clone(), home.clone(), Box::pin(async move { crate::txn::protocol(&app, word).await.map_err(w.err()) })).await;
+        let out = worked(w, app.lake.clone(), home.clone(), Box::pin(async move {
+            let ended = crate::txn::protocol(&app, word).await.map_err(w.err())?;
+            if word == "COMMIT" {
+                crate::statement::durably(&app).await.map_err(w.err())?; // (a session that asked for durable acks)
+            }
+            Ok(ended)
+        }))
+        .await;
         // (the session ends with its transaction, committed or not)
         if let Some(n) = &home {
             n.at.end(&n.name);

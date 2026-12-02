@@ -39,12 +39,29 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
     // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
     // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`)
     let answer = crate::spmd::SPREAD.scope(spread, Box::pin(crate::context::scope(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
-    if crate::set::durable() && !crate::txn::open() && is_write(&sent) {
-        // (a session that asked for durable acks: its write is answered once it is in the bucket, not once the nodes
-        // the node's `--ack` counts hold it; one in a transaction at its COMMIT)
+    acked(app, &sent).await?;
+    Ok(answer)
+}
+
+/// A statement a door answers, answered once its writes are in the bucket when its session asked for durable acks (`SET
+/// ack = 'durable'`), not once the nodes the node's `--ack` counts hold them: a write, a prepared one at its EXECUTE, one
+/// in a transaction at its COMMIT (`durably`). Every door calls it where it answers a statement: `run` (HTTP, MCP,
+/// Flight's statements) and the Postgres door's every statement; its COPY and Flight's EndTransaction call `durably`.
+/// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
+pub(crate) async fn acked(app: &App, sql: &str) -> Result<()> {
+    if crate::set::durable() && (is_write(sql) || crate::set::executed(sql).is_some_and(|run| is_write(&run))) {
+        durably(app).await?;
+    }
+    Ok(())
+}
+
+/// A write just answered, once every write acknowledged so far is in the bucket, when its session asked for durable acks
+/// (`set::durable`); in a transaction, nothing until its COMMIT.
+pub(crate) async fn durably(app: &App) -> Result<()> {
+    if crate::set::durable() && !crate::txn::open() {
         app.durable().await.map_err(|e| e.context("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable')"))?;
     }
-    Ok(answer)
+    Ok(())
 }
 
 async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {

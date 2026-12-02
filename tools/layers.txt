@@ -102,6 +102,7 @@ branch engine
 backup engine
 casts engine
 change engine
+change_feed engine
 follow engine
 constraints engine
 copy engine
@@ -168,6 +169,7 @@ pages engine
 panics engine
 past engine
 past_names engine
+view_check engine
 path engine
 protect engine
 query engine
