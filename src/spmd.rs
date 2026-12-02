@@ -1948,6 +1948,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         "DataSourceExec" | "EmptyExec" | "PlaceholderRowExec" => Some(Whole),
         "ProjectionExec" | "FilterExec" | "UnnestExec" | "CoalesceBatchesExec" | "CooperativeExec" | "LocalLimitExec" => one,
         "HeldInExec" | "HeldOutExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" => one, // (a window's memory counted: its rows as they are; a sort's output as it is; a median's held values)
+        "ReuseExec" => one, // (a copy held for its uses on this node, its own share: `stays`)
         "async_func" => one, // (AsyncFuncExec: a Python or Flight function, row by row: each node its own rows, through its own workers)
         // (within a node — and a limit within one node, over rows spread across them all, is wrong)
         "CoalescePartitionsExec" | "SortPreservingMergeExec" => (!has("fetch=")).then_some(one?),
@@ -1991,6 +1992,13 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         _ => None,
     }
     .or_else(|| refused(format!("{} over {kids:?}", line.trim())))
+}
+
+/// Does `p` run within one step on every node, each node its own share or a whole copy, nothing exchanged in it: a
+/// subplan named more than once that a node may hold from the step that runs it to the steps that read it (`reuse`).
+pub(crate) fn stays(p: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut exchanges = vec![];
+    spread(p, &mut exchanges).is_some() && exchanges.is_empty()
 }
 
 /// A join over rows spread across the nodes (the left side builds, the right probes). Whatever a

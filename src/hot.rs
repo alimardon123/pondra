@@ -1005,6 +1005,16 @@ impl HotSource {
     }
 }
 
+/// What a hot scan reads, where its text doesn't say (`reuse::source`): the arrays of its columns, by where they are held,
+/// its batches in each partition, its fetch and its filters. Two scans of one identity give the same rows.
+pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
+    let s = source.downcast_ref::<HotSource>()?;
+    let columns = s.projection_indices();
+    let held: Vec<Vec<usize>> = s.files.iter().map(|f| columns.iter().filter_map(|&c| f.columns.get(c)).map(|c| Arc::as_ptr(c) as usize).collect()).collect();
+    let predicate = s.predicate.as_ref().map(|p| p.to_string());
+    Some(format!("hot {held:?} {:?} {:?} {predicate:?}", s.parts, s.fetch))
+}
+
 impl std::fmt::Debug for HotSource {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "HotSource({} partitions)", self.parts.len()) }
 }
