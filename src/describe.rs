@@ -19,7 +19,7 @@ use crate::text::PUBLIC;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 /// One row of `pondra.describe`: `is` says what it is (the object, a part of it, or a table it reads).
 #[derive(Debug, Default, PartialEq)]
@@ -69,17 +69,16 @@ pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) 
     Ok(out)
 }
 
-/// The `pondra.describe(…)` calls in `sql`: where each is, and the name it gives. One that doesn't read as
-/// `pondra.describe('name')` is refused.
+/// The `pondra.describe(…)` calls in `sql`'s code (`find::calls_of`): where each is, and the name it gives. One that
+/// doesn't read as `pondra.describe('name')` is refused.
 fn calls(sql: &str) -> Result<Vec<(Range<usize>, String)>> {
-    static OPEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.describe\s*\(").expect("a regex"));
-    static WHOLE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^pondra\.describe\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
+    use datafusion::sql::sqlparser::tokenizer::Token;
     let mut out = vec![];
-    for open in OPEN.find_iter(sql) {
-        let Some(c) = WHOLE.captures(&sql[open.start()..]) else {
+    for (at, args) in crate::find::calls_of(sql, "describe") {
+        let [Token::SingleQuotedString(name)] = &args[..] else {
             return Err(crate::codes::coded("42601", "pondra.describe('name'): a table or view, as SQL names it (crm.sales), or one of its parts (crm.sales.revenue), in quotes"));
         };
-        out.push((open.start()..open.start() + c[0].len(), c[1].replace("''", "'")));
+        out.push((at, name.clone()));
     }
     Ok(out)
 }
@@ -243,7 +242,7 @@ async fn fresh(l: &Lake, o: &Object, scope: &crate::rights::Scope) -> Result<Opt
     }
 }
 
-/// The tables a view or materialized view reads, through the views it reads (as `rerun.rs` follows them), each a row,
+/// The tables a view or materialized view reads, through the views it reads (`rerun::read_through`), each a row,
 /// for a caller who may see code (they are in its definition) and only those the caller may see (`all`).
 async fn reads(l: &Lake, o: &Object, all: &[Object], scope: &crate::rights::Scope) -> Result<Vec<Row>> {
     if !scope.shows_code() {
@@ -256,21 +255,11 @@ async fn reads(l: &Lake, o: &Object, all: &[Object], scope: &crate::rights::Scop
         _ => None,
     };
     let Some(sql) = sql else { return Ok(vec![]) };
-    let mut names = crate::spmd::tables(&sql).unwrap_or_default();
-    let (mut out, mut seen) = (vec![], std::collections::HashSet::new());
-    while let Some(n) = names.pop() {
-        let Ok((other, inner)) = crate::ddl::resolve(l, &n).await else { continue };
+    // (the views of this lake it reads walked into, as its reruns walk them; another lake's object named as it is)
+    let Some(walked) = crate::rerun::read_through(l, &sql).await? else { return Ok(vec![]) };
+    let mut out = vec![];
+    for (other, inner) in walked.objects {
         let lake = other.as_deref().map_or_else(|| crate::ddl::lake_name(l), crate::ddl::lake_name);
-        if !seen.insert((lake.clone(), inner.clone())) {
-            continue;
-        }
-        // (a view of this lake: the tables it reads; another lake's object is named as it is)
-        if other.is_none() {
-            if let Some(v) = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&inner)).await? {
-                names.extend(crate::spmd::tables(&v.sql).unwrap_or_default());
-                continue;
-            }
-        }
         if let Some(t) = all.iter().find(|t| t.lake == lake && t.local() == inner && t.kind != "schema") {
             out.push(Row { is: "reads", kind: t.kind.to_string(), lake: t.lake.clone(), schema: t.schema.clone(), object: t.name.clone(), name: t.name.clone(), comment: t.comment.clone(), ..Row::default() });
         }
@@ -346,6 +335,13 @@ mod tests {
         let got = calls("SELECT name FROM pondra.describe('crm.it''s') WHERE \"is\" = 'part'").unwrap();
         assert_eq!(got.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["crm.it's"]);
         assert!(calls("SELECT * FROM pondra.describe(sales)").is_err());
+        // (in a string, a quoted name or a comment the words are no call, 12-02 audit M3: the text is left as written)
+        for sql in ["INSERT INTO notes VALUES ('see pondra.describe(sales)')", "SELECT 1 -- pondra.describe('v.revenue')", "SELECT 1 AS \"pondra.describe('x')\" /* pondra.describe( */"] {
+            assert!(calls(sql).unwrap().is_empty(), "{sql}");
+        }
+        let sql = "SELECT 'pondra.describe(x)', d.* FROM pondra.describe('sales') d";
+        let got = calls(sql).unwrap();
+        assert_eq!((got.len(), &sql[got[0].0.clone()]), (1, "pondra.describe('sales')"));
     }
 
     /// Each row in the columns' order: its numbers as numbers, its tags as `SET TAG` writes them.

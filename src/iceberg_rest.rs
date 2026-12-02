@@ -435,7 +435,7 @@ async fn replaced(app: &crate::app::App, who: &crate::auth::Principal, target: &
             }))
         })
     };
-    let replaced = crate::replace::replacing_with(&run, lake, &c, name, &job, false, &mut |_: &str| {}, &who.scope, fill).await;
+    let replaced = crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c), name, &job, false, &mut |_: &str| {}, &who.scope, fill).await;
     if let Err(e) = replaced {
         let filled = said.lock().unwrap().take();
         return Err(match filled {

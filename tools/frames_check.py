@@ -18,7 +18,8 @@
 8. Polars' `unique(keep=…)` and `maintain_order`: taken where the frame is sorted, refused by name where
    it isn't; `group_by(maintain_order=True)` refused by name.
 9. A cast of a fraction to an integer is cut toward zero, as Polars casts it (SQL's CAST rounds it: invariant 293).
-10. A full run ends with PySpark's own docstring examples against pondra.spark, no JVM (spark_golden/check.py).
+10. A full run ends with PySpark's own docstring examples against pondra.spark, no JVM (spark_golden/check.py),
+    and Spark SQL's own function examples through spark.sql (spark_golden/check_sql.py).
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
@@ -506,6 +507,8 @@ def main():
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0
+            golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check_sql.py"), "--port", str(A.port + 20)])
+            kept["Spark SQL's function examples through spark.sql (spark_golden/check_sql.py)"] = golden.returncode == 0
         ok = all(results.values()) and all(v is True for v in ways.values()) and all(kept.values())
         print(json.dumps({"pipelines_equal": sum(results.values()), "pipelines": len(results), "ways_equal": sum(v is True for v in ways.values()), "ways": len(ways), "ok": ok}))
         sys.exit(0 if ok else 1)

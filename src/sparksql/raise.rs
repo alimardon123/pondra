@@ -3,7 +3,7 @@
 //! fails the query with its message.
 use datafusion::arrow::array::{Array, AsArray, NullArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{exec_err, plan_err, Result};
+use datafusion::common::{plan_err, DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use std::sync::Arc;
 
@@ -54,7 +54,8 @@ impl ScalarUDFImpl for SparkRaise {
             }
         };
         match failed {
-            Some(r) => exec_err!("{}", said(r)),
+            // (Spark's USER_RAISED_EXCEPTION, P0001 as Postgres's RAISE: the user's own words never pick the code)
+            Some(r) => Err(DataFusionError::External(Box::new(crate::codes::Coded("P0001", said(r).to_string())))),
             None => Ok(ColumnarValue::Array(Arc::new(NullArray::new(n)))),
         }
     }
@@ -90,5 +91,8 @@ mod tests {
         assert!(matches!(fine, ColumnarValue::Array(a) if a.len() == 2 && a.data_type() == &DataType::Null));
         assert!(err(call(&asserts, vec![holds(vec![Some(true), Some(false)]), words(vec![Some("a"), Some("b")])])).contains('b'), "the failing row's message");
         assert!(err(call(&asserts, vec![holds(vec![None]), words(vec![None])])).contains("null"), "a NULL condition fails, a NULL message says null");
+        // (P0001 whatever the words, not the code a message's words would give: "could not serialize" isn't a retry, 40001)
+        let said = call(&raise, vec![words(vec![Some("could not serialize access")])]).expect_err("fails");
+        assert!(matches!(&said, DataFusionError::External(e) if e.downcast_ref::<crate::codes::Coded>().is_some_and(|c| c.0 == "P0001")), "{said:?}");
     }
 }

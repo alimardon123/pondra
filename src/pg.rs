@@ -791,7 +791,12 @@ impl Backend {
             // (stopping: the statement goes to another node, as a new connection does; `drain.rs`)
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))));
         }
-        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(self.run(user, sql, format))).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
+        let answered = async {
+            let answer = self.run(user, sql, format).await?;
+            crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
+            Ok(answer)
+        };
+        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(answered)).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
         if let Err(e) = &out {
@@ -960,9 +965,10 @@ impl Backend {
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         crate::writer::may(None, &crate::auth::catalog_name(&c.table), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
-        // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), into a table
-        // whose rows take no locks. Into another, they go to the log as they come, as before (as DDL does, ADR-067 §7), and a
-        // notice says it ran at once. READ ONLY and a failed transaction refuse the COPY (25006, 25P02).
+        // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
+        // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
+        // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
+        // transaction refuse the COPY (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
         let (other, table) = crate::ddl::resolve(&self.app.lake, &c.table).await.map_err(self.err())?;
         if other.is_some() {
@@ -971,13 +977,13 @@ impl Backend {
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
             // (into a table this transaction made, which nobody else sees: made at once first, as before, `txn::made_at_once`)
-            let made = match crate::txn::made_in(&self.app.lake, &table) {
+            let ran = match crate::txn::made_in(&self.app.lake, &table) {
                 Some(_) => Box::pin(crate::txn::made_at_once(&self.app)).await.map_err(self.err())?,
-                None => vec![],
+                None => None,
             };
             let mut note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it".to_string();
-            if !made.is_empty() {
-                note += &format!(". So did the CREATE TABLE of {} before it in this transaction", made.join(", "));
+            if let Some(ran) = ran {
+                note += &format!(". So did {ran} before it in this transaction");
             }
             let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
         }
@@ -1052,11 +1058,12 @@ impl Backend {
             // audit M1)
             let placed = p.copy.columns.is_empty().then(|| (p.copy.table.clone(), writer.meta().placed()));
             let rows = match &p.kept {
-                // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's: `txn::keep`)
+                // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
+                // table's each replacing its key's: `txn::copied`)
                 Some(id) => {
                     let shaped = writer.shape(crate::rules::Rows::Named(b, left_out)).await.map_err(|r| err(r.into()))?;
                     let rows = shaped.rows().num_rows() as u64;
-                    let kept = crate::log::placed_as(placed, crate::txn::copied(&p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes));
+                    let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes));
                     crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
                     rows
                 }
@@ -1731,6 +1738,8 @@ impl CopyHandler for Backend {
             self.copy_failed(&p, e);
         }
         loaded?;
+        // (a session that asked for durable acks: answered once its chunks are in the bucket, `statement::durably`)
+        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app)).await.map_err(self.err())?;
         // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
         client.feed(PgWireBackendMessage::CommandComplete(tag(&Kind::new("COPY"), Some(p.rows)).into())).await?;
         Ok(())
