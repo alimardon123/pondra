@@ -899,9 +899,9 @@ fn reaching_back(snapshots: &[(Value, String)], from: u64, now: u64, retain_ms: 
 
 /// A scan's plan as the REST catalog's `planTableScan` answers it: the files of the snapshot asked (the current one when
 /// none is), each a file-scan task naming the position-delete files that delete its rows, the scan's filter its residual
-/// (no file is pruned yet: the client filters the rows it reads). The current snapshot, while the table's files are those it
-/// published, is answered from the catalog's record of them (`in_step`), reading no Iceberg manifest; another from the
-/// manifests it lists. A client that plans on the server (PyIceberg 0.12, Iceberg's Java library from 1.11) so reads no
+/// (the client filters the rows it reads by it). The current snapshot, while the table's files are those it published, is
+/// answered from the catalog's record of them (`in_step`), reading no Iceberg manifest, its files pruned by the filter; another
+/// from the manifests it lists, every file. A client that plans on the server (PyIceberg 0.12, Iceberg's Java library from 1.11) so reads no
 /// manifest of ours.
 pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Value, Refusal> {
     if !asked["start-snapshot-id"].is_null() {
