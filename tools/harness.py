@@ -3260,7 +3260,7 @@ def windows():
     event time less the lateness, so a window closes as soon as the data has moved 10 s past its end,
     not when a later window starts. Rows up to 10 s out of order still count; each window is kept
     once, final; a later row for one is counted late, not kept again; a restart of the leader keeps
-    nothing twice. The older options (`window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`)
+    nothing twice. The older options (`window`, `size_secs`, `slide_secs`, `session`, `gap_secs`, `lateness_secs`)
     are refused, each naming the form that took its place (M16)."""
     import datetime
     lake = new_lake()
@@ -3272,7 +3272,7 @@ def windows():
         call(A.port, "POST", "/views/per_minute?lateness=10%20seconds", per_minute)
     other = [_raises(lambda o=o: call(A.port, "POST", f"/views/per_minute{o}", per_minute)) for o in ("", "?lateness=30%20seconds")]
     plain = per_minute.replace(b" EMIT FINAL", b"")
-    retired = {o: _raises_text(lambda o=o: call(A.port, "POST", f"/views/old?{o}", plain)) for o in ("window=w&size_secs=60", "session=ts&gap_secs=30", "window=w&size_secs=60&lateness_secs=10")}
+    retired = {o: _raises_text(lambda o=o: call(A.port, "POST", f"/views/old?{o}", plain)) for o in ("window=w&size_secs=60", "session=ts&gap_secs=30", "window=w&size_secs=60&lateness_secs=10", "window=w&size_secs=300&slide_secs=60")}
     retired["SQL"] = _raises_text(lambda: q("CREATE MATERIALIZED VIEW old WITH (window = 'w', size_secs = 60) AS " + plain.decode()))
     base = 1_790_000_000 // 60 * 60
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
@@ -3306,10 +3306,11 @@ def windows():
         "each window once, final, with rows up to the lateness out of order": minutes(final) == [0, 1, 2, 3, 4] and len(final) == 10 and all(r["n"] == want(r) for r in final),
         "a late row: counted in pondra.flows, the window kept as it was": view0 == [{"n": 20}] and late == 1,
         "the same view asked for again changes nothing; with other options, it is refused": all(other),
-        "window, size_secs, session, gap_secs and lateness_secs: refused over HTTP and SQL, each naming the form that took its place":
+        "window, size_secs, slide_secs, session, gap_secs and lateness_secs: refused over HTTP and SQL, each naming the form that took its place":
             all("retired" in t for t in retired.values()) and "EMIT FINAL" in retired["window=w&size_secs=60"] and "EMIT FINAL" in retired["SQL"]
             and "SESSION(ts, INTERVAL" in retired["session=ts&gap_secs=30"] and "30 seconds" in retired["session=ts&gap_secs=30"]
-            and "lateness = " in retired["window=w&size_secs=60&lateness_secs=10"] and "10 seconds" in retired["window=w&size_secs=60&lateness_secs=10"],
+            and "lateness = " in retired["window=w&size_secs=60&lateness_secs=10"] and "10 seconds" in retired["window=w&size_secs=60&lateness_secs=10"]
+            and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL" in retired["window=w&size_secs=300&slide_secs=60"],
     }
     ok = all(checks.values())
     print(json.dumps({"windows": checks, "ok": ok}, indent=1))
@@ -6237,7 +6238,8 @@ def streams():
     order, over two nodes; a payment pairs with its order whichever came first, when it's within
     10 minutes of it, each pair once (the leader keeps the view up to date right after commits,
     `join = 'streams'`), against a model — through a leader restart. Sliding windows: 5-minute
-    windows every minute (`slide_secs`), each emitted once with every click it covers."""
+    windows every minute (`GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL`), each kept
+    once with every click it covers, its window_end 5 minutes after its start, and SHOW CREATE writes the HOP back."""
     import datetime
     lake = new_lake()
     a = Node(lake, A.port, tier_secs=1).start()
@@ -6280,12 +6282,12 @@ def streams():
     pairs = until(got, sorted(want), secs=90)
     # Sliding windows: 5 minutes long, one a minute; a click at minute m is in windows m-4..m.
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)")
-    q("""CREATE MATERIALIZED VIEW per5 WITH (window = 'w', size_secs = 300, slide_secs = 60) AS
-         SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n FROM clicks GROUP BY 1, 2""")
+    q("""CREATE MATERIALIZED VIEW per5 AS
+         SELECT window_start AS w, user, count(*) AS n FROM clicks GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL""")
     clicks = [("a" if i % 3 else "b", base + i * 13) for i in range(100)]  # (21 minutes)
     q("INSERT INTO clicks VALUES " + ", ".join(f"('{u}', TIMESTAMP '{iso(t)}')" for u, t in clicks))
     q(f"INSERT INTO clicks VALUES ('z', TIMESTAMP '{iso(base + 3600)}')")  # (the watermark an hour on: every window closes)
-    final = lambda: {(r["w"][:19].replace("T", " "), r["user"]): r["n"] for r in q("SELECT w, user, n FROM per5_final")}
+    final = lambda: {(r["w"][:19].replace("T", " "), r["user"]): r["n"] for r in q("SELECT w, user, n FROM per5")}
     model = {}
     for u, t in clicks:
         m = (t - base) // 60
@@ -6293,9 +6295,13 @@ def streams():
             model[(iso(base + start * 60), u)] = model.get((iso(base + start * 60), u), 0) + 1
     emitted = until(lambda: len(final()), len(model), secs=60)
     windows = final()
+    ends = q("SELECT count(*) AS n FROM per5 WHERE window_end <> w + INTERVAL '5 minutes'")
+    shown = q("SHOW CREATE MATERIALIZED VIEW per5")
     a.kill(); b.kill()
     checks = {"stream join: each pair once, whichever side came first": pairs == sorted(want),
-              "sliding windows: every window, every click it covers": windows == model}
+              "sliding windows: every window, every click it covers": windows == model,
+              "a sliding window ends its size after it starts, and SHOW CREATE writes its HOP back":
+                  ends == [{"n": 0}] and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')" in json.dumps(shown) and "EMIT FINAL" in json.dumps(shown)}
     out = {"passed": all(checks.values()), "checks": checks, "pairs": len(want), "windows": len(model)}
     print(json.dumps({"streams": out}))
     if not out["passed"]:

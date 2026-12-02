@@ -171,8 +171,9 @@ with `EMIT FINAL`. The view keeps each group once, when the **watermark** (the n
 the source, less `lateness`) has passed it. A bucket that comes back round (`hour(ts)`) is refused.
 A row for a group already kept is late: the view keeps what it had, and `pondra.flows` counts it
 (`late_rows`). `GROUP BY key, SESSION(ts, INTERVAL '30 minutes')` keeps sessions instead
-([sessions](/pondra/guides/windows/#session-windows)), and a sliding window is a window frame over the
-groups kept ([sliding windows](/pondra/guides/windows/#sliding-windows)).
+([sessions](/pondra/guides/windows/#session-windows)), and `GROUP BY key, HOP(ts, INTERVAL '1 minute',
+INTERVAL '5 minutes')` keeps a window five minutes long every minute, with `window_start` and `window_end`
+([sliding windows](/pondra/guides/windows/#sliding-windows)).
 
 ```sql
 CREATE TABLE readings (ts TIMESTAMP, sensor VARCHAR, temp DOUBLE);

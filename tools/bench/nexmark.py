@@ -176,10 +176,10 @@ QUERIES = {
               "FROM TABLE(HOP(TABLE bid, DESCRIPTOR(date_time), INTERVAL '2' SECOND, INTERVAL '10' SECOND)) GROUP BY auction, window_start, window_end) AS CountBids "
               "GROUP BY CountBids.starttime, CountBids.endtime) AS MaxBids "
               "ON AuctionBids.starttime = MaxBids.starttime AND AuctionBids.endtime = MaxBids.endtime AND AuctionBids.num >= MaxBids.maxn",
-        pondra=["CREATE MATERIALIZED VIEW q5_counts WITH (window = 'w', size_secs = 10, slide_secs = 2) AS "
-                "SELECT date_bin(INTERVAL '2 seconds', date_time) AS w, auction, count(*) AS num FROM bid GROUP BY 1, 2",
-                "CREATE MATERIALIZED VIEW q5 AS SELECT c.w, c.auction, c.num FROM q5_counts_final c "
-                "JOIN (SELECT w, max(num) AS maxn FROM q5_counts_final GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn"],
+        pondra=["CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid "
+                "GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL",
+                "CREATE MATERIALIZED VIEW q5 AS SELECT c.w, c.auction, c.num FROM q5_counts c "
+                "JOIN (SELECT w, max(num) AS maxn FROM q5_counts GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn"],
         regular=True,
         duck="WITH c AS (SELECT p - INTERVAL (k * 2) SECOND AS w, auction, count(*) AS num "
              "FROM (SELECT time_bucket(INTERVAL 2 SECOND, date_time, TIMESTAMP '1970-01-01') AS p, auction FROM bid), range(5) r(k) GROUP BY 1, 2) "

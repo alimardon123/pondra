@@ -849,9 +849,12 @@ CREATE MATERIALIZED VIEW per_minute WITH (lateness = '10 seconds') AS
 
 ### Sliding windows
 
-A window frame over the minutes a view keeps adds up the last five minutes at every minute, and each row is counted once, in its own minute. [Windows and sessions](/pondra/guides/windows/#sliding-windows)
+`GROUP BY … HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')` keeps a five-minute window every minute, and `EMIT FINAL` keeps each once it is over, with `window_start` and `window_end`; each row is added once, to its own minute. A window frame over the minutes a view keeps adds up the last five as you read them. [Windows and sessions](/pondra/guides/windows/#sliding-windows)
 
 ```sql
+CREATE MATERIALIZED VIEW last_five_minutes AS
+  SELECT user, count(*) AS n FROM clicks
+  GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL;
 CREATE MATERIALIZED VIEW minutes AS
   SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n FROM clicks
   GROUP BY 1, 2;
