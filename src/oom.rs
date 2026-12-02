@@ -210,10 +210,15 @@ pub fn start() {
         return;
     }
     // DataFusion's spawned work runs as the request that spawned it, and charges it where there is a line, as the
-    // request's own polls do (`charge`: with no line, no request is charged). (A tracer a program embedding the library
-    // set first is kept: its error is ignored.)
-    let _ = datafusion::common::runtime::set_join_set_tracer(&TRACER);
+    // request's own polls do (`charge`: with no line, no request is charged), on the queries' runtime (`spawns::off_node`).
+    // (A tracer a program embedding the library set first is kept: its error is ignored.)
+    trace();
     WATCH.started.call_once(watch);
+}
+
+/// Sets DataFusion's tracer, once a process (`start`).
+pub(crate) fn trace() {
+    let _ = datafusion::common::runtime::set_join_set_tracer(&TRACER);
 }
 
 /// The watch's loop (`start`).
@@ -449,7 +454,8 @@ pub fn charge<F: Future>(used: Arc<AtomicI64>, f: F) -> impl Future<Output = F::
 }
 
 /// DataFusion's tracer (`datafusion::common::runtime`): a task or a blocking closure it spawns while a
-/// request runs is charged to that request, wherever it runs, and a task runs as its caller (`auth::carried`).
+/// request runs is charged to that request, wherever it runs, and a task runs as its caller (`auth::carried`), on the
+/// queries' runtime (`spawns::off_node`).
 struct Tracer;
 
 static TRACER: Tracer = Tracer;
@@ -463,10 +469,11 @@ impl datafusion::common::runtime::JoinSetTracer for Tracer {
         // (and its caller, as a task it spawns would lose it: a function that asks back mid-query, and an error's words, read
         // what the query's caller may, `rights::scope`; the node's own query stays the node's: `auth::carried`)
         let fut = crate::auth::carried(fut).boxed();
-        match REQUEST.try_with(Arc::clone) {
+        let fut = match REQUEST.try_with(Arc::clone) {
             Ok(used) => charge(used, fut).boxed(),
             Err(_) => fut,
-        }
+        };
+        crate::spawns::off_node(fut) // (on the queries' runtime, wherever its query runs: the node's own work never waits behind it)
     }
 
     fn trace_block(

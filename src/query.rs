@@ -1261,8 +1261,8 @@ where
         },
         Ok(answer) = &mut handed => {
             // Its answer goes in pieces as its plan makes them (`send_rest`): the rest of the statement (its transaction's
-            // state, its audit line) is polled on the queries' runtime while its client reads; the plan's partition tasks
-            // stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
+            // state, its audit line) is polled on the queries' runtime while its client reads, as the plan's partition tasks
+            // are wherever the prefix spawned them (`spawns::off_node`). The node may still stop it for memory (`oom.rs`).
             let (said, late) = (ear.take(), ear.clone());
             let rest = crate::panics::work(node, true, go);
             node.tasks.aside(crate::auth::caller(), async move {
