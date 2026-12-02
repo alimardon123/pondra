@@ -2211,7 +2211,7 @@ async fn written_as(lake: &Lake, name: &str, text: &str, sql: &str, scope: &crat
 async fn finished_columns(lake: &Lake, partial: &datafusion::arrow::datatypes::SchemaRef, sql: &str) -> Result<Vec<(String, datafusion::arrow::datatypes::DataType)>> {
     let aux = lake.session();
     let none = aux.read_batch(datafusion::arrow::record_batch::RecordBatch::new_empty(partial.clone()))?;
-    let t = crate::finish::finished(&aux, none, &crate::finish::Finish { sql: sql.to_string(), columns: vec![] }).await?;
+    let t = crate::finish::finished(&aux, none, &crate::finish::Finish { sql: sql.to_string(), ..Default::default() }).await?;
     Ok(t.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect())
 }
 

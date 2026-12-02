@@ -631,19 +631,20 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     }
     let (about, noted) = match &c.column {
         Some(col) => {
-            let Some(stored) = m.stored(col).map(str::to_string) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
-            let about = changed(m.col(&stored).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default(), &c);
-            m.listed_now(); // (an entry written before the lake rose to format 6 is read in format 5's shape, which has no place for it)
-            m.set_about(&stored, about.clone());
+            // (a column as SQL reads it: a finished view's answers, a renamed key or a sum answered as `total` its own)
+            let Some(was) = m.output_about(col) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
+            let about = changed(was, &c);
+            m.set_output_about(col, about.clone());
+            let stored = m.stored(col).unwrap_or(col).to_string();
             (about, crate::objects::comment_key("column", &format!("{name}/{stored}"))) // (a table's columns by their stored names)
         }
         None => {
-            levels_there(&c, &name, &|col| m.stored(col).is_some())?;
+            levels_there(&c, &name, &|col| m.output_about(col).is_some())?;
             m.about = changed(std::mem::take(&mut m.about), &c);
             (m.about.clone(), crate::objects::comment_key("relation", &name))
         }
     };
-    kept_on_entry(lake, !m.about.is_empty()).await?; // (its columns' is on their records: format 6 keeps it whole)
+    kept_on_entry(lake, !m.about.is_empty() || m.finish.as_ref().is_some_and(|f| !f.about.is_empty())).await?; // (its columns' is on their records: format 6 keeps it whole)
     commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
 }
@@ -737,11 +738,9 @@ pub async fn carry(lake: &Lake, name: &str, (own, columns): (About, Vec<(String,
         m.listed_now(); // (its columns' meaning is held in the list alone: `TableMeta::listed_now`)
     }
     for (column, about) in columns {
-        if let Some(stored) = m.stored(&column).map(str::to_string) {
-            m.set_about(&stored, about);
-        }
+        m.set_output_about(&column, about); // (a column no longer there: dropped with it)
     }
-    let own = kept(own, &|c| m.stored(c).is_some());
+    let own = kept(own, &|c| m.output_about(c).is_some());
     m.about = own;
     lake.cat.commit(vec![(table_key(name), crate::store::json(&m))], &[]).await?;
     Ok(())
