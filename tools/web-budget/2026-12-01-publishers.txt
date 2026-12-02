@@ -1,0 +1,8 @@
++10_500
+SHOW CREATE … WITH (format = 'mermaid' | 'ossie') and the Ossie import
+(#1098, S1-8a/8b): the publishers' text builders reach the page's module.
+Measured on CI at brotli 11 as tools/web_check.mjs --sizes runs it: the
+train's run 46786604399, this pull request alone on main, had the module
+at 9,764,980 bytes against a budget of 9,761,600 with +4,000 here, 3,380 B
+over; this file is that, 7,380, plus 3 KB of room. (An earlier run had it
+883 B over against an older main.)

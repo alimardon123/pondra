@@ -52,7 +52,16 @@ impl Host for Asking {
         Ok(out)
     }
 
-    async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> { measure_views(&self.lake, sql).await }
+    async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
+        let all = measure_views(&self.lake, sql).await?;
+        if self.scope.whole() {
+            return Ok(all);
+        }
+        // (only the views the asker may read: one it may not is no view with measures to it, so a read of it, a
+        // `pondra.measures` or a `pondra.rows_behind` of it is answered as any read of it is, 42P01 or 42501, and never
+        // rewritten over its tables, which would show its measures and rows its own rights hide: 12-02 audit M1)
+        Ok(Arc::new(all.iter().filter(|(name, _)| self.scope.sees(crate::rights::Object::Table(name))).map(|(k, d)| (k.clone(), d.clone())).collect()))
+    }
 
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
         Some(match relation(&self.lake, name).await? {

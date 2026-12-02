@@ -907,9 +907,9 @@ CREATE MATERIALIZED VIEW region_totals AS
   GROUP BY region;
 ```
 
-### Expectations
+### Checks
 
-`CHECK … ON VIOLATION DROP ROW` leaves out rows that break it, `EXPECT` keeps them and counts them, and a plain `CHECK` refuses the write that brings one. [Flows](/pondra/guides/flows/#expectations)
+`CHECK` must hold: a plain `CHECK` refuses the write that brings a row that breaks it, and `CHECK … ON VIOLATION DROP ROW` leaves the row out. `EXPECT` should hold: it keeps the row and counts it. [Flows](/pondra/guides/flows/#checks)
 
 ```sql
 CREATE MATERIALIZED VIEW checked_orders (CONSTRAINT positive CHECK (amount > 0)
@@ -917,8 +917,8 @@ CREATE MATERIALIZED VIEW checked_orders (CONSTRAINT positive CHECK (amount > 0)
   SELECT id, buyer, amount FROM raw_orders;
 CREATE MATERIALIZED VIEW strict_orders (CONSTRAINT small CHECK (amount < 1000)) AS
   SELECT id, amount FROM raw_orders;
-SELECT view, expectation, on_violation, failed_rows FROM pondra.expectations
-  ORDER BY expectation;
+SELECT object, rule, on_violation, failed_rows FROM pondra.checks
+  ORDER BY rule;
 ```
 
 ### History per key
