@@ -358,19 +358,19 @@ async fn read_files(lake: &Lake, ctx: &SessionContext, files: Vec<&DataFile>, me
     if !lake.hot().on() {
         return files_once(lake, ctx, &files, meta, schema).await;
     }
-    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, Default::default())))?)
+    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, Default::default(), None)))?)
 }
 
-fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>) -> crate::hot::HotFiles {
+fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> crate::hot::HotFiles {
     let meta = { let mut t = TableMeta::with_list(meta.list().clone()); t.key = meta.key.clone(); t }; // (what reading a file takes of its table)
-    crate::hot::HotFiles { lake: lake.arc(), files, schema: schema.clone(), meta, known }
+    crate::hot::HotFiles { lake: lake.arc(), files, schema: schema.clone(), meta, known, cuts }
 }
 
 /// An append table that never changed, read through the hot columns, as a plan: its log tail and
 /// its files side by side, as `raw` reads them. Planned here, not as a query of its own: that
 /// query's optimizer passes are the ones the whole query runs over it again anyway, and they were
 /// a sixth of a dashboard query's time while rows streamed in.
-async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, known: Arc<std::collections::HashMap<String, crate::hot::Known>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
     use datafusion::datasource::memory::MemorySourceConfig;
     let schema = meta.read_schema()?;
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
@@ -380,7 +380,7 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
         parts.push(MemorySourceConfig::try_new_exec(&[tail], schema.clone(), projection.cloned())?);
     }
     if !files.is_empty() {
-        parts.push(hot_files(lake, files, meta, &schema, known).scan(state, projection, &[], None).await?);
+        parts.push(hot_files(lake, files, meta, &schema, known, cuts).scan(state, projection, &[], None).await?);
     }
     if parts.is_empty() {
         parts.push(MemorySourceConfig::try_new_exec(&[vec![]], schema, projection.cloned())?);
@@ -396,10 +396,21 @@ pub async fn files_once(lake: &Lake, ctx: &SessionContext, files: &[&DataFile], 
     // (a keyed table's positions are the older versions its newer files hold: what others read; its own reads take the newest anyway)
     let (deleted, own): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| !f.deletes.is_empty() && meta.key.is_empty());
     let mut parts = vec![];
-    // (planned from their entries, as `hot::HotFiles` plans them: no footer read to plan)
-    let (planned, footed): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| crate::scan::sized(f, schema));
+    // (planned from their entries, as `hot::HotFiles` plans them: no footer read to plan; and a spread query's share of a
+    // file by byte ranges, its session's, so whatever its sizes: only that scan reads a file by ranges, `query::Pruned`)
+    let cuts = ctx.state_ref().read().config().get_extension::<crate::scan::Ranges>();
+    let cut = |f: &DataFile| cuts.as_ref().is_some_and(|c| c.by.contains_key(&f.path));
+    let (planned, footed): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| cut(f) || crate::scan::sized(f, schema));
+    if let Some(c) = &cuts {
+        c.read.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if !planned.is_empty() {
-        parts.push(ctx.read_table(Arc::new(crate::scan::own(|p| lake.full(p), &planned, schema)?))?);
+        let files = crate::scan::own(|p| lake.full(p), &planned, schema)?;
+        let files = match &cuts {
+            Some(c) => crate::scan::cut(files, &planned, &c.by),
+            None => files,
+        };
+        parts.push(ctx.read_table(Arc::new(files))?);
     }
     if !footed.is_empty() {
         crate::metrics::add(&lake.node.metrics.footers_planned, footed.len() as u64);
@@ -967,6 +978,16 @@ impl std::fmt::Debug for Pruned {
 }
 
 impl Pruned {
+    /// Its share of its files by byte ranges (`splits`), by each file's path, for the reader of its files: another engine's
+    /// (`scan::read`), or the lake's own (`hot::HotFiles`, `files_once`). None: its files whole.
+    fn cuts(&self) -> Option<Arc<crate::scan::Ranges>> {
+        let by = self.splits.iter().flatten().filter_map(|s| s.range.map(|r| (s.file.path.clone(), r))).fold(std::collections::HashMap::<String, Vec<(u64, u64)>>::new(), |mut by, (path, r)| {
+            by.entry(path).or_default().push(r);
+            by
+        });
+        (!by.is_empty()).then(|| Arc::new(crate::scan::Ranges { by, read: Default::default() }))
+    }
+
     /// The statistics a scan plans with, and `hot::known` of them: the whole table's (from `facts`) for a scan of all of it;
     /// a slice's own, its rows the whole table's (`share`), worked out once here (the join order asks for them per input it costs).
     fn sized(&self) -> (datafusion::common::Statistics, Arc<std::collections::HashMap<String, crate::hot::Known>>) {
@@ -984,12 +1005,8 @@ impl Pruned {
     async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
-        // (a share of its files by range: given to the reader of another engine's files, `scan::Ranges`)
-        let ranges = self.splits.iter().flatten().filter_map(|s| s.range.map(|r| (s.file.path.clone(), r))).fold(std::collections::HashMap::<String, Vec<(u64, u64)>>::new(), |mut by, (path, r)| {
-            by.entry(path).or_default().push(r);
-            by
-        });
-        let ranges = (!ranges.is_empty()).then(|| Arc::new(crate::scan::Ranges { by: ranges, read: Default::default() }));
+        // (a share of its files by range: given to the reader of its files, `scan::Ranges`)
+        let ranges = self.cuts();
         if let Some(r) = &ranges {
             ctx.state_ref().write().config_mut().set_extension(r.clone());
         }
@@ -1057,7 +1074,7 @@ impl TableProvider for Pruned {
         let plan = match plain {
             true => {
                 let known = self.sized().1;
-                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, known).await.map_err(e)?
+                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, known, self.cuts()).await.map_err(e)?
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry.changed = changed; entry };
