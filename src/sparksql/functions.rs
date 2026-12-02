@@ -60,6 +60,11 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
     ctx.register_udaf(super::moments::SparkProduct::udaf());
+    ctx.register_udaf(super::sketches::SparkHllSketchAgg::udaf());
+    ctx.register_udaf(super::sketches::SparkHllUnionAgg::udaf());
+    ctx.register_udf(ScalarUDF::new_from_impl(super::sketches::SparkHllUnion::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::sketches::SparkHllSketchEstimate::new()));
+    ctx.register_udaf(super::sketches::SparkCountMinSketch::udaf());
     ctx
 }
 
@@ -97,6 +102,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["reverse", "decode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
+    names.extend(["hll_sketch_agg", "hll_union_agg", "hll_union", "hll_sketch_estimate", "count_min_sketch"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `sketches`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),

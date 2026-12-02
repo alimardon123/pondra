@@ -77,6 +77,7 @@ percent-encoding = "2" # (a page's `/files/…` names, decoded as the HTTP door'
 http = { version = "1", optional = true } # (an AWS catalog's requests signed by object_store's signer, which takes http's; already built for reqwest)
 datafusion-functions-json = "0.55" # json_get(…), ->, ->> over JSON strings (Kafka raw values, semi-structured columns)
 datafusion-spark = "55.1" # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
+datasketches = { version = "0.6", default-features = false, features = ["hll"] } # Apache DataSketches: Spark's HLL sketches (hll_sketch_agg…), the images Spark reads and writes
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 csv-core = "0.1.13" # (the CSV reader Arrow reads with: a COPY INTO refusal's line is found by reading the file as it does)

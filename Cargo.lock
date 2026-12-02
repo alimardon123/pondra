@@ -2229,6 +2229,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "datasketches"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17518a0e88b8a18c546a855d9db6455caaea7865774364bff759edf6a4731aca"
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4340,6 +4346,7 @@ dependencies = [
  "datafusion",
  "datafusion-functions-json",
  "datafusion-spark",
+ "datasketches",
  "flate2",
  "futures",
  "getrandom 0.3.4",

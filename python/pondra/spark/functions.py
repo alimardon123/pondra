@@ -2317,6 +2317,50 @@ def product(col):
     return Column(f"spark_product({x.sql})", f"product({x._name})")
 
 
+def hll_sketch_agg(col, lgConfigK=None):
+    """The HyperLogLog sketch of the group's values (an INT, BIGINT, STRING or BINARY), 2^lgConfigK registers (12 by
+    default): Apache DataSketches' HLL image, as Spark's, so Spark reads it and it reads Spark's. `spark_hll_sketch_agg`."""
+    x = _col(col)
+    k = _lit(12) if lgConfigK is None else _arg(lgConfigK)
+    return Column(f"spark_hll_sketch_agg({x.sql}, {k.sql})", f"hll_sketch_agg({x._name}, {12 if lgConfigK is None else _name_of(lgConfigK)})")
+
+
+def hll_union_agg(col, allowDifferentLgConfigK=None):
+    """The union of the group's sketches, at the first one's lgConfigK; sketches of different lgConfigK are an error unless
+    `allowDifferentLgConfigK`, as Spark's are. `spark_hll_union_agg`."""
+    x = _col(col)
+    allow = _lit(False) if allowDifferentLgConfigK is None else _arg(allowDifferentLgConfigK)
+    return Column(f"spark_hll_union_agg({x.sql}, {allow.sql})",
+                  f"hll_union_agg({x._name}, {_name_of(False if allowDifferentLgConfigK is None else allowDifferentLgConfigK)})")
+
+
+def hll_union(col1, col2, allowDifferentLgConfigK=None):
+    """The union of two sketches, at the smaller lgConfigK; NULL where either is. `spark_hll_union`."""
+    a, b = _col(col1), _col(col2)
+    allow = _lit(False) if allowDifferentLgConfigK is None else _arg(allowDifferentLgConfigK)
+    return Column(f"spark_hll_union({a.sql}, {b.sql}, {allow.sql})",
+                  f"hll_union({a._name}, {b._name}, {_name_of(False if allowDifferentLgConfigK is None else allowDifferentLgConfigK)})")
+
+
+def hll_sketch_estimate(col):
+    """How many distinct values a sketch saw, its estimate rounded to a BIGINT, as Spark's. `spark_hll_sketch_estimate`."""
+    x = _col(col)
+    return Column(f"spark_hll_sketch_estimate({x.sql})", f"hll_sketch_estimate({x._name})")
+
+
+def count_min_sketch(col, eps, confidence, seed=None):
+    """Spark's count-min sketch of the column's values (a whole number, text or bytes), the bytes Spark writes: ceil(2 / eps)
+    counters by ceil(-log2(1 - confidence)) rows, their hashes from `seed` (a random one where none is given, as
+    PySpark's). `spark_count_min_sketch`."""
+    import random
+    import sys
+    x = _col(col)
+    seed = random.randint(0, sys.maxsize) if seed is None else seed
+    e, c, s = (_arg(v) for v in (eps, confidence, seed))
+    return Column(f"spark_count_min_sketch({x.sql}, {e.sql}, {c.sql}, {s.sql})",
+                  f"count_min_sketch({x._name}, {_name_of(eps)}, {_name_of(confidence)}, {_name_of(seed)})")
+
+
 def conv(col, fromBase, toBase):
     """A number's digits in base `fromBase` as digits in base `toBase` (a negative one writes it signed), as Spark's:
     the node's `spark_conv`."""

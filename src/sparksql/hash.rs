@@ -38,7 +38,7 @@ fn hash_long(v: i64, seed: u32) -> u32 {
 
 /// Spark's `Murmur3_x86_32.hashUnsafeBytes`: whole words little-endian, then each byte left over as a word of its own,
 /// sign-extended (Spark's, not the reference Murmur3's tail), so a text's hash is Spark's.
-fn hash_bytes(b: &[u8], seed: u32) -> u32 {
+pub(super) fn hash_bytes(b: &[u8], seed: u32) -> u32 {
     let whole = b.len() - b.len() % 4;
     let mut h = seed;
     for w in b[..whole].chunks_exact(4) {

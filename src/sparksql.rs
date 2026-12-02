@@ -24,6 +24,7 @@ mod aes;
 mod hash;
 mod raise;
 mod sentences;
+mod sketches;
 mod moments;
 mod round;
 mod text;

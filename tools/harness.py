@@ -26940,6 +26940,41 @@ def sparksql():
         and br["mode"] == [["a", 1], ["b", 3], ["c", None]] \
         and br["mode names"] == ["g", "mode(v)", "mode() WITHIN GROUP (ORDER BY v DESC)"] and br["spark.sql"] == [[2]] \
         and br["Pondra's SQL"] == [{"b": 2.0, "m": 1}]
+    # (Spark's HLL sketches: Apache DataSketches' HLL images, hashed as Spark's are, so a sketch Spark 4.0.1 wrote is read here;
+    # and its count-min sketch, the bytes Spark 4.0.1 gives)
+    counted = spark.createDataFrame([(1, 4, "a"), (2, 5, "b"), (2, 5, ""), (3, 6, None)], "v1 int, v2 int, s string")
+    spark_made = "0201070C030003082BF2FB06862FF90D758166070000000000000000000000000000000000000000"  # (its hll_sketch_agg of 1, 2, 2, 3)
+    got["hll sketches"] = tried(lambda: {
+        "estimates": [list(r) for r in counted.agg(F.hll_sketch_estimate(F.hll_sketch_agg("v1")), F.hll_sketch_estimate(F.hll_sketch_agg("s", 4)),
+                                                   F.hll_sketch_estimate(F.hll_union(F.hll_sketch_agg("v1"), F.hll_sketch_agg("v2")))).collect()],
+        "names": counted.agg(F.hll_sketch_estimate(F.hll_sketch_agg("v1")), F.hll_union(F.hll_sketch_agg("v1"), F.hll_sketch_agg("v2", 10), True)).columns,
+        "union_agg": [list(r) for r in counted.groupBy("v1").agg(F.hll_sketch_agg("v2").alias("k")).agg(F.hll_sketch_estimate(F.hll_union_agg("k"))).collect()],
+        "union_agg names": counted.groupBy("v1").agg(F.hll_sketch_agg("v2").alias("k")).agg(F.hll_union_agg("k")).columns,
+        "spark's": [list(r) for r in spark.range(1).select(F.hll_sketch_estimate(F.to_binary(F.lit(spark_made), F.lit("hex")))).collect()],
+        "spark.sql": [list(r) for r in spark.sql("SELECT hll_sketch_estimate(hll_sketch_agg(id, 10)) AS n, typeof(hll_sketch_agg(id)) AS t FROM range(1000)").collect()],
+        "different": _raises_text(lambda: spark.sql("SELECT hll_union(hll_sketch_agg(1, 10), hll_sketch_agg(1, 12)) AS u").collect()),
+        "allowed": [list(r) for r in spark.sql("SELECT hll_sketch_estimate(hll_union(hll_sketch_agg(1, 10), hll_sketch_agg(2, 12), true)) AS n").collect()],
+        "lgConfigK": _raises_text(lambda: spark.sql("SELECT hll_sketch_agg(1, 3) AS s").collect()),
+        "Pondra's SQL": q("SELECT spark_hll_sketch_estimate(spark_hll_sketch_agg(v)) AS n FROM (VALUES (1), (2), (2)) AS t(v)"),
+        "count_min_sketch": [list(r) for r in spark.range(100).select(F.hex(F.count_min_sketch("id", 1.0, 0.3, 2)), F.hex(F.count_min_sketch(F.col("id"), F.lit(1.5), 0.2, 1111111111111111111))).collect()],
+        "count_min_sketch names": spark.range(1).select(F.count_min_sketch("id", 1.0, 0.3, 2)).columns,
+        "count_min_sketch of text": [r[0] for r in spark.sql("SELECT hex(count_min_sketch(s, 0.5, 0.9, 3)) AS h FROM VALUES ('a'), ('b'), (''), (NULL), ('héllo wörld') AS t(s)").collect()],
+    })
+    hl = got["hll sketches"]
+    checks["Spark's sketches: count_min_sketch gives Spark's bytes (a BIGINT seed's low 32 bits, text by its UTF-8 bytes); the HLL sketches are DataSketches' HLL images hashed as Spark's: hll_sketch_agg, hll_union_agg, hll_union and hll_sketch_estimate give Spark's estimates (range(1000) at lgConfigK 10 is 1031), read a sketch Spark wrote, refuse different lgConfigK unless allowed and an lgConfigK past 4 to 21; Pondra's SQL has them as spark_hll_*"] = \
+        isinstance(hl, dict) and hl["estimates"] == [[3, 2, 6]] \
+        and hl["names"] == ["hll_sketch_estimate(hll_sketch_agg(v1, 12))", "hll_union(hll_sketch_agg(v1, 12), hll_sketch_agg(v2, 10), true)"] \
+        and hl["union_agg names"] == ["hll_union_agg(k, false)"] \
+        and hl["union_agg"] == [[3]] and hl["spark's"] == [[3]] and hl["spark.sql"] == [[1031, "binary"]] \
+        and "lgConfigK" in hl["different"] and hl["allowed"] == [[2]] and "4 to 21" in hl["lgConfigK"] \
+        and hl["Pondra's SQL"] == [{"n": 2}] \
+        and hl["count_min_sketch"] == [["0000000100000000000000640000000100000002000000005D96391C00000000000000320000000000000032",
+                                        "00000001000000000000006400000001000000020000000044078BA100000000000000320000000000000032"]] \
+        and hl["count_min_sketch names"] == ["count_min_sketch(id, 1.0, 0.3, 2)"] \
+        and hl["count_min_sketch of text"] == ["0000000100000000000000040000000400000004000000005D9349A60000000047FD02CC000000000916444200000000671273F5"
+                                               "00000000000000010000000000000001000000000000000100000000000000010000000000000002000000000000000000000000"
+                                               "00000002000000000000000000000000000000010000000000000001000000000000000100000000000000010000000000000004"
+                                               "000000000000000000000000000000000000000000000000"]
     # (Spark's AES: the bytes Spark writes (PySpark's docstring: GCM under a 32-byte key and a zero IV, with an AAD and without),
     # each mode's round trip under each key length, try_aes_decrypt's NULL, and the errors Spark gives)
     sealed = spark.createDataFrame([("Spark", "abcdefghijklmnop12345678ABCDEFGH", "GCM", "DEFAULT", "000000000000000000000000",

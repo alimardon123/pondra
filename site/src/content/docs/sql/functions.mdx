@@ -68,7 +68,10 @@ Spark's `reverse` is `spark_reverse` (a text's characters, or an array's element
 well as text and bytes (NULL where any part is), its `decode(bytes, charset)` is `spark_decode` (an error for bytes that
 aren't the charset's), `validate_utf8` and `try_validate_utf8` are `spark_validate_utf8` and `spark_try_validate_utf8`, and
 `conv(n, from_base, to_base)` is `spark_conv`. Its `skewness` and `kurtosis` are the aggregates `spark_skewness` and
-`spark_kurtosis`, the population's, where DuckDB's are the sample's, and its `product` is `spark_product`.
+`spark_kurtosis`, the population's, where DuckDB's are the sample's, and its `product` is `spark_product`. Its HyperLogLog
+sketches are `spark_hll_sketch_agg(x[, lg_k])`, `spark_hll_union_agg(sketch[, allow])`, `spark_hll_union(a, b[, allow])` and
+`spark_hll_sketch_estimate(sketch)`: Apache DataSketches' HLL images, which Spark reads and writes. Its `count_min_sketch` is
+`spark_count_min_sketch(x, eps, confidence, seed)`, the bytes Spark's gives.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 
