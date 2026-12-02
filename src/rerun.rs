@@ -843,8 +843,9 @@ impl Turn {
 }
 
 /// `changed`: the newest commit that changed a table the view follows, and when it was made. `tick`, for a view that moves
-/// at a schedule's ticks or after tasks (`Moves`): the latest tick, or run of their graph, that it may move for.
-fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: Option<u64>) -> Option<Turn> {
+/// at a schedule's ticks or after tasks (`Moves`): the latest tick, or run of their graph, that it may move for. `first`:
+/// such a view has never run, so it runs now, filling it as CREATE waits for (`ddl::filled`), with every tick up to now.
+fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: Option<u64>, first: bool) -> Option<Turn> {
     let kept = lake.state::<Kept>().ok()?;
     let mut pace = kept.pace.lock().unwrap();
     let p = pace.entry(view.to_string()).or_default();
@@ -865,13 +866,16 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: O
     let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
     let moves = match r.moves.is_empty() {
         true => asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least)),
-        false => asked || ticked.is_some(), // (then only: never as its tables change)
+        false => asked || ticked.is_some() || first, // (then only: never as its tables change)
     };
     if p.running || !moves {
         return None;
     }
     p.early = !paced;
-    p.tick = ticked.unwrap_or(p.tick);
+    p.tick = match first {
+        true => tick.map_or(p.tick, |t| t.max(p.tick)), // (its first run reads every tick's rows there are now)
+        false => ticked.unwrap_or(p.tick),
+    };
     let every = r.lag_secs.map_or(TIMED, Duration::from_secs);
     let timely = match r.moves.is_empty() {
         true => p.timed.is_none_or(|t| t.elapsed() >= every),
@@ -921,7 +925,8 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
             (None, [_, ..]) => crate::runs::ended_well(lake, &r.moves.after).await?,
             (None, []) => None,
         };
-        let Some(turn) = turn(lake, &name, r, last_change(lake, &follows(&v)), tick) else { continue };
+        let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&name))).await?.is_none();
+        let Some(turn) = turn(lake, &name, r, last_change(lake, &follows(&v)), tick, first) else { continue };
         let (app, seq) = (app.clone(), seq.clone());
         lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
             let r = crate::views::bounded(run(&app, &seq, &name, &v, &turn)).await;
@@ -1696,16 +1701,16 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), joins: vec![] };
         let (a, b) = (made("a"), made("b"));
-        let t = turn(&lake, "v", &a, None, None).expect("a's first turn");
-        assert!(turn(&lake, "v", &b, None, None).is_none(), "while a's run is going, b's waits for it to end");
+        let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
+        assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
         lake.state::<Kept>()?.pace.lock().unwrap().get_mut("v").expect("a's pace").started = None; // (past a's pace)
-        let t = turn(&lake, "v", &a, None, None).expect("a's next turn");
+        let t = turn(&lake, "v", &a, None, None, false).expect("a's next turn");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
         assert_eq!(failing(&lake, "v", "a").as_deref(), Some("boom"));
-        let t = turn(&lake, "v", &b, None, None).expect("b's first turn, with none of a's backoff");
+        let t = turn(&lake, "v", &b, None, None, false).expect("b's first turn, with none of a's backoff");
         assert_eq!(failing(&lake, "v", "a"), None, "a is gone: its failures went with it");
         drop(t);
         lake.cat.close().await?;

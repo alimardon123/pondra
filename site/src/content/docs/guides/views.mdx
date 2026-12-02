@@ -160,6 +160,9 @@ when, before `AS`, in the words tasks take:
   readers never see half a load. It never moves on a commit alone, and `DROP TASK` refuses a task a
   view follows.
 
+Whatever it says, `CREATE` runs it once, so it answers at once with the rows there are now; from
+then on it moves as it says.
+
 `REFRESH MATERIALIZED VIEW v` runs it at once whatever it says, and `SHOW CREATE` and `pondra.flows`
 (`moves`) give the words back. A view kept in each write's commit moves with every commit; a
 schedule for it is refused (`0A000`) until a later release lets it hold still. `WITH (lag = '…')`,
