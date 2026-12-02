@@ -1468,6 +1468,38 @@ mod tests {
         .await
     }
 
+    /// 12-02 audit M1: a view with measures its asker may not read is no view with measures to them. `pondra.rows_behind`
+    /// and `pondra.measures` of it, and a read of its measures, are refused as any read of it is (42P01 or 42501), never
+    /// written over the tables under it, which the asker may read: those would show the view's measures and the rows its
+    /// own rights hide. One who may read it reads all three.
+    #[tokio::test]
+    async fn a_view_one_may_not_read_shows_no_measures() {
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "INSERT INTO orders VALUES ('north', 5), ('south', 7)",
+                        "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders WHERE amount > 6"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("orders".into()), columns: vec![], rows: None }])));
+            let read = |sql: &'static str, scope: crate::rights::Scope| {
+                let app = &app;
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, sql, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            for sql in ["SELECT * FROM pondra.rows_behind(sales.revenue)", "SELECT * FROM pondra.measures('sales', ['revenue'])", "SELECT region, MEASURE(revenue) FROM sales GROUP BY region"] {
+                let e = read(sql, ann.clone()).await.expect_err(sql);
+                assert!(["42P01", "42501"].contains(&crate::codes::of(&e)), "{sql}: {e:#}");
+                assert!(!format!("{e:#}").contains("amount > 6"), "{sql}: {e:#}");
+                let rows: usize = read(sql, node.scope.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).iter().map(|b| b.num_rows()).sum();
+                assert_eq!(rows, 1, "{sql}: one who may read the view");
+            }
+            let rows: usize = read("SELECT * FROM orders", ann.clone()).await.unwrap().iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 2, "the table, as granted");
+        })
+        .await
+    }
+
     /// 11-29 audit H1 (#904): AT before a CREATE OR REPLACE reads the table it replaced, another object, as UNDROP takes it
     /// back. A user granted SELECT on the name after the replace (whose new table left the salaries out) is refused it,
     /// naming the replace; one who may read every table reads it; the new table reads as before.
