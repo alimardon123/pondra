@@ -1283,6 +1283,50 @@ async fn a_join_in_a_spread_step_prunes_the_scans_below_it_as_on_one_node() {
     }
 }
 
+/// A spread query's member keeps its job a while after its last step ran there (for a step run again or a stand-in), and
+/// with it the plan its scans' loads wait on. Those loads go when the member's last step has run, not when the job is
+/// forgotten 30 s to a minute later: run twice, the join leaves every member holding its share of the table's files hot
+/// well before its sweep, as the coordinator does (on GCP, a query run again within the minute read its share from its
+/// files on every member but the coordinator).
+#[tokio::test(start_paused = true)]
+async fn a_spread_querys_members_hold_their_share_hot_once_their_steps_ran() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let hot = |m: usize| {
+            let c = &c;
+            async move {
+                let (_, metrics) = c.ask(m, "GET", "/metrics", vec![]).await.unwrap();
+                String::from_utf8_lossy(&metrics).lines().find(|l| l.starts_with("pondra_hot_bytes ")).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0)
+            }
+        };
+        let q = "SELECT a.v, count(*) AS n, sum(b.k) AS s FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v";
+        for _ in 0..2 {
+            let (status, answer) = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        }
+        // (well inside the 30 s a job done is kept: only its last step having run lets the loads go)
+        c.until("every member holds its share hot", Duration::from_secs(10), || async {
+            let mut all = true;
+            for m in 0..3 {
+                all &= hot(m).await > 0.0;
+            }
+            all
+        }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// A shuffle's kept buckets are a cache on each member's memory line (step 11.6), the first to give back: asked for memory
 /// while a spread join runs one step after another, a member writes kept buckets to its disk before any other cache gives
 /// a byte, and the join answers as it does on one node, its steps reading what was written from that disk. Whether a look
