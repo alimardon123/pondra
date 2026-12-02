@@ -1377,12 +1377,13 @@ mod tests {
     /// that each window once is now EMIT FINAL's; a sliding window keeps its options, its lateness written as a time.
     #[test]
     fn a_view_made_with_retired_options_is_shown_in_the_new_form() {
-        let view = |emit: serde_json::Value| serde_json::from_value::<crate::views::View>(serde_json::json!({
-            "source": "clicks", "sql": "SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM clicks GROUP BY 1", "emit": emit})).unwrap();
-        let tumbling = materialized_sql("per_minute", &view(serde_json::json!({"window": "w", "size_secs": 60, "lateness_secs": 10})), None);
+        // (the view as its catalog entry holds it, read back)
+        let shown = |name: &str, emit: serde_json::Value| materialized_sql(name, &serde_json::from_value(serde_json::json!({
+            "source": "clicks", "sql": "SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM clicks GROUP BY 1", "emit": emit})).unwrap(), None);
+        let tumbling = shown("per_minute", serde_json::json!({"window": "w", "size_secs": 60, "lateness_secs": 10}));
         assert!(tumbling.starts_with("CREATE MATERIALIZED VIEW per_minute AS\nSELECT date_bin") && tumbling.ends_with("(as per_minute_final has it): a view of its own, this query ending EMIT FINAL"), "{tumbling}");
         assert!(!tumbling.contains("size_secs") && !tumbling.contains("window ="), "{tumbling}");
-        let sliding = materialized_sql("per5", &view(serde_json::json!({"window": "w", "size_secs": 300, "slide_secs": 60, "lateness_secs": 10})), None);
+        let sliding = shown("per5", serde_json::json!({"window": "w", "size_secs": 300, "slide_secs": 60, "lateness_secs": 10}));
         assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 WITH (window = 'w', size_secs = 300, slide_secs = 60, lateness = '10 seconds') AS"), "{sliding}");
     }
 
