@@ -26437,7 +26437,7 @@ def measures():
     info["rows_behind_at"] = {"week": [rb_week, rb_week_h, rb_week_m], "share": [rb_share, rb_share_h], "balance": [rb_bal, rb_bal_m], "current": [rb_current[0], rb_current[1][:200]]}
     checks["rows behind at another context: a week ago's cell gives the rows of the week before, which sum to the measure's value"] = \
         isinstance(rb_week, list) and same(rb_week, rb_week_h) and isinstance(rb_week_m, list) and len(rb_week_m) <= 1 \
-        and (rb_week_m[0]["w"] if rb_week_m else None) == rb_week[0]["s"]
+        and (rb_week_m[0].get("w") if rb_week_m else None) == rb_week[0].get("s") is not None
     checks["rows behind at another context: a share gives the cell's rows and, beside them, every region's (AT (ALL region))"] = \
         isinstance(rb_share, list) and same(rb_share, rb_share_h)
     checks["rows behind over time: a balance's rows are the ones at the cell's last day, which sum to the balance"] = \

@@ -383,7 +383,7 @@ rows and, beside them, the rows of the total it divides by:
 <Ways sql={`SELECT _measure, count(*) AS n, sum(amount) AS amount FROM pondra.rows_behind(sales_share.share) WHERE region = 'north' GROUP BY _measure ORDER BY _measure`} />
 
 ```text
-SHARE_OUTPUT
+[{"_measure":"revenue","n":3,"amount":60.0},{"_measure":"revenue AT (ALL region)","n":4,"amount":100.0}]
 ```
 
 For `revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago`, the rows behind north's cell of
