@@ -26428,7 +26428,7 @@ def measures():
     WEEK = "DATE '2026-01-21'"  # (north has rows on the 14th, none on the 13th)
     rb_week = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales_at.week_ago) WHERE region = 'north' AND day = {WEEK}")
     rb_week_h = q(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region = 'north' AND o.ordered_at::date = {WEEK} - INTERVAL '7 days'")
-    rb_week_m = answer_or_error(f"SELECT MEASURE(week_ago) AS w FROM sales_at WHERE region = 'north' AND day = {WEEK} GROUP BY region")
+    rb_week_m = answer_or_error(f"SELECT MEASURE(week_ago) AS w FROM sales_at WHERE region = 'north' AND day = {WEEK}")  # (one row: the cell has none of its own)
     rb_share = answer_or_error("SELECT _measure, count(*) AS n, sum(amount) AS s FROM pondra.rows_behind(sales_at.share) WHERE region = 'north' GROUP BY _measure ORDER BY _measure")
     rb_share_h = [q(f"SELECT 'revenue' AS _measure, count(*) AS n, sum(o.amount) AS s {B} AND c.region = 'north'")[0], q(f"SELECT 'revenue AT (ALL region)' AS _measure, count(*) AS n, sum(o.amount) AS s {B}")[0]]
     rb_bal = answer_or_error("SELECT account, amount FROM pondra.rows_behind(bal_v.balance) WHERE region = 'north'")
