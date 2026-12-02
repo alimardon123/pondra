@@ -1,0 +1,6 @@
++12_500
+
+Spark's functions that are Pondra's SQL around their arguments (#1134: `sparksql/rules.rs`, its tree pass, Spark's string
+escapes), in the page as in the node. Measured on CI at brotli 11 as web_check.mjs runs it: main f22a910a's module
+9,829,450 B (run 46850289986), #1134 on it 9,841,277 B (run 46851807669), 11,827 B more, 9,277 B over the line. This puts
+the line at 9,844,500 B, 3,223 B above #1134's module, the README's 3 KB of room.

@@ -244,9 +244,10 @@ and `cluster_by` (lists), `partition_by`, `ttl` and `order_by` (strings). See
 [table options](/pondra/sql/table-options/#the-same-options-over-http). The answer is
 `{"table": name, "publish": […]}`.
 
-`POST /views/{name}?window=w&size_secs=60&lateness_secs=10` takes any of the options of
-[`CREATE MATERIALIZED VIEW`](/pondra/sql/table-options/#materialized-views) as query
-parameters. The answer is `{"view": name, "materialized": true}`.
+`POST /views/{name}?lateness=10%20seconds` takes the view's query as its body, and any of the
+options of [`CREATE MATERIALIZED VIEW`](/pondra/sql/table-options/#materialized-views) as query
+parameters. A query that ends `EMIT FINAL` keeps each window or session once, when it is over. The
+answer is `{"view": name, "materialized": true}`.
 
 `POST /tasks/{name}` takes JSON: `source` and `target` (table names), `sql` (the query over the
 source), `key` (the target's primary key, to make it an upsert table), `shards` (default 1) and
@@ -255,7 +256,7 @@ source), `key` (the target's primary key, to make it an upsert table), `shards` 
 ```bash
 curl -s -X POST http://localhost:8080/tables/points -d '{"columns": [["id", "Int64"], ["label", "Utf8"]], "key": ["id"]}'
 curl -s -X POST http://localhost:8080/tables/ticks -d '[["ts", "Timestamp(Microsecond, None)"], ["amount", "Float64"]]'
-curl -s -X POST 'http://localhost:8080/views/spend?window=w&size_secs=3600' -d "SELECT date_bin(INTERVAL '1 hour', ts) AS w, sum(amount) AS total FROM ticks GROUP BY 1"
+curl -s -X POST 'http://localhost:8080/views/spend?lateness=1%20minute' -d "SELECT date_bin(INTERVAL '1 hour', ts) AS hour, sum(amount) AS total FROM ticks GROUP BY 1 EMIT FINAL"
 curl -s -X POST http://localhost:8080/tasks/per_user -d '{"source": "events", "target": "per_user", "sql": "SELECT user, sum(amount) AS total FROM events GROUP BY user", "key": ["user"]}'
 ```
 
@@ -452,7 +453,7 @@ project answers `500`, with the reason.
 | `POST /sso/token` | none | `{"code", "verifier"}`: the command line's code, within a minute and with the verifier whose challenge started it, for `{"token", "until", "user"}`, as `POST /login` answers |
 | `GET /.well-known/oauth-protected-resource` | none | what an MCP client reads to sign in (RFC 9728): the resource and the providers' issuers as its `authorization_servers`; `404` while the lake has no identity provider |
 | `GET /objects` | read | the lake's objects, and the lakes attached to it, as `{"objects": [...], "files": ...}`. Each object has `catalog`, `schema`, `name` and `kind` (`table`, `view`, `materialized view`, or `files` for [a view of files](/pondra/sql/statements/)); a table adds its `rows`, `bytes`, `files`, `key`, `partition`, `cluster`, `publish`, `not_null` and `defaults`, a view its `sql`. `files` says where the lake's own files are, for `read_csv('…')`. What the console's catalog shows |
-| `GET /kinds` | read | every kind of object, part and pattern, one row each, as [`pondra.kinds`](/pondra/sql/system-tables/#every-object) lists them: `[{"kind", "is", "family", "inside", "statements", "privileges", "on_clone", "in_project", "undrop", "secret", "lists", "about", "also"}]`; a column that doesn't apply is `null`. The [glossary](/pondra/sql/glossary/) says what each one is |
+| `GET /kinds` | read | every kind of object, part, pattern and format, one row each, as [`pondra.kinds`](/pondra/sql/system-tables/#every-object) lists them: `[{"kind", "is", "family", "inside", "statements", "privileges", "on_clone", "in_project", "undrop", "secret", "lists", "about", "also"}]`; a column that doesn't apply is `null`. The [glossary](/pondra/sql/glossary/) says what each one is |
 | `GET /export` | read | the project files that describe this database: a map of path to text, `pondra.toml` and an `objects/` file for each object. `?database=NAME` exports an attached database as this node sees it (`pondra diff` reads it that way) |
 | `GET /metrics` | read | Prometheus metrics, as text. A lake's tables are its totals (`pondra_tables`, `pondra_table_files`, `pondra_table_rows`, `pondra_table_bytes`, `pondra_table_entry_bytes`), so a lake of thousands of tables is still a few lines |
 | `GET /metrics/tables` | read | the same table metrics for each table, labelled `table` (and `pondra_table_files` by `where`: `inline` or `sealed`), and `pondra_published_state_bytes` for each table published as Delta or Iceberg (labelled `format`): five lines a table, so scrape it on its own where you want each table's numbers |

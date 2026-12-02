@@ -1,0 +1,8 @@
++6_000
+
+Room for the merge train queued behind main 84d05ea7 (#1108 to #1116), whose pull requests each fit the line on the main
+they were checked on, a day older, but not together on this one. Measured on the train's web jobs at brotli 11 as
+web_check.mjs runs it: main 84d05ea7's module 9,823,350 B (run 46824285752), 2,650 B under the line; #1108 to #1110 on
+it 9,828,118 B (run 46837049765), #1108 to #1113 9,826,826 B (run 46835115437), 2,118 B and 826 B over. This puts the
+line at 9,832,000 B, 3,882 B above the larger, the README's 3 KB of room. (Each of them grows the core by a few hundred
+bytes to 2 KB; no one of them alone is the cause, so the room is the train's, not a pull request's.)
