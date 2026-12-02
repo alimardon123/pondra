@@ -69,6 +69,11 @@ well as text and bytes (NULL where any part is), its `decode(bytes, charset)` is
 aren't the charset's), `validate_utf8` and `try_validate_utf8` are `spark_validate_utf8` and `spark_try_validate_utf8`, and
 `conv(n, from_base, to_base)` is `spark_conv`. Its `skewness` and `kurtosis` are the aggregates `spark_skewness` and
 `spark_kurtosis`, the population's, where DuckDB's are the sample's, and its `product` is `spark_product`.
+Spark's time windows are `spark_windows(time, width[, slide[, start]])`, the list of windows (each a struct of `start` and
+`end`) a time falls in, which Spark's `window(…)` unnests to a row each; `spark_session_window(time, gap)`, a time's own
+session; the window function `spark_sessions(time, gap) OVER (PARTITION BY …)`, each row's session once the overlapping
+ones are merged, which a `GROUP BY session_window(…)` groups by; and `spark_window_time(window)`, the end less a
+microsecond. Lengths are Spark's text, `'10 minutes'`.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 
