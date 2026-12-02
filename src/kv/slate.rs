@@ -23,7 +23,7 @@ impl From<slatedb::Error> for Error {
     }
 }
 
-/// SlateDB, as the catalog's stores name it (`kv::Stores`, filled by `hosted.rs`). Its fenced writer's error says it
+/// SlateDB, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error says it
 /// "detected newer DB client".
 pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, fenced: "newer DB client" };
 

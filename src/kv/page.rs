@@ -43,7 +43,7 @@ pub(crate) struct Log {
     catching: tokio::sync::Mutex<()>, // one catch-up at a time
 }
 
-/// The page's log, as the catalog's stores name it (`kv::Stores`). Its fenced writer's error is `fenced`'s.
+/// The page's log, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error is `fenced`'s.
 pub(crate) const STORE: super::Backend = super::Backend { name: "log", writer: open_writer, reader: open_reader, fenced: "another writer took the page's catalog" };
 
 fn open_writer(store: Store, _: String, _: Option<std::path::PathBuf>, _: bool, _: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
