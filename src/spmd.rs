@@ -1859,12 +1859,13 @@ fn hoist(plan: Arc<dyn ExecutionPlan>) -> Result<(Arc<dyn ExecutionPlan>, Vec<Ho
     Ok((plan.data, found))
 }
 
-/// A join that keeps its left side by looking at all of its right one (left, semi, anti), planned
+/// A join that keeps its left side by looking at all of its right one (left, semi, anti, full), planned
 /// to collect the left side, where that doesn't split correctly: shuffled by its key instead, both
 /// sides (a side read whole keeps just its own keys' rows: `own`). Without it the whole query goes
 /// to the plan that shuffles every join — TPC-H q17's and q21's `EXISTS` moved all of `lineitem`
-/// two or three times over for one such join. Only a join that fails as it is changes, so a plan
-/// that split before splits the same way now.
+/// two or three times over for one such join, and TPC-DS q97's full join of two grouped sides sent
+/// both sales tables across by their date key to meet 366 dates. Only a join that fails as it is
+/// changes, so a plan that split before splits the same way now.
 fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::common::JoinType::*;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
@@ -1872,7 +1873,7 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
     Ok(plan.transform_up(|p| {
         let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
         let fails = || spread(j.left(), &mut vec![]).is_some() && spread(j.right(), &mut vec![]).is_some() && spread(&p, &mut vec![]).is_none();
-        if *j.partition_mode() != PartitionMode::CollectLeft || !matches!(j.join_type(), Left | LeftSemi | LeftAnti | LeftMark) || j.null_aware || !fails() {
+        if *j.partition_mode() != PartitionMode::CollectLeft || !matches!(j.join_type(), Left | LeftSemi | LeftAnti | LeftMark | Full) || j.null_aware || !fails() {
             return Ok(Transformed::no(p));
         }
         let left = if j.left().name() == "CoalescePartitionsExec" { j.left().children()[0] } else { j.left() };
@@ -2730,13 +2731,17 @@ impl ShareExec {
             true => datafusion::physical_plan::union::UnionExec::try_new(vec![input.clone(), Arc::new(datafusion::physical_plan::empty::EmptyExec::new(input.schema()))])?,
             false => input,
         };
-        let mut share = ShareExec { range, ..ShareExec::of(input, table, rows, bytes, false) };
-        if let Some(c) = columns.filter(|c| c.len() == share.input.schema().fields().len()) {
-            let mut stats = share.stats.as_ref().clone();
+        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, bytes, false) }.with_columns(columns))
+    }
+
+    /// Each column's distinct values and range as given (the catalog's), when they are one a column.
+    fn with_columns(mut self, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> ShareExec {
+        if let Some(c) = columns.filter(|c| c.len() == self.input.schema().fields().len()) {
+            let mut stats = self.stats.as_ref().clone();
             stats.column_statistics = c;
-            share.stats = Arc::new(stats);
+            self.stats = Arc::new(stats);
         }
-        Ok(share)
+        self
     }
 
     fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, whole: bool) -> ShareExec {
@@ -2775,7 +2780,14 @@ impl datafusion::catalog::TableProvider for WholeTable {
     }
     async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[datafusion::logical_expr::Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let input = self.inner.scan(state, projection, filters, limit).await?;
-        Ok(Arc::new(ShareExec::of(input, &self.name, self.size.0, self.size.1, true)))
+        // (with each column's distinct values and range, as one node plans with them: without, a join with a table read
+        // whole can't tell how many rows it keeps, and members build the side one node would probe — the whole customer
+        // table on every member, TPC-DS q19 and q73)
+        let columns = self.inner.statistics().map(|s| match projection {
+            Some(p) => p.iter().filter_map(|&i| s.column_statistics.get(i).cloned()).collect(),
+            None => s.column_statistics,
+        });
+        Ok(Arc::new(ShareExec::of(input, &self.name, self.size.0, self.size.1, true).with_columns(columns)))
     }
 }
 
@@ -3098,6 +3110,75 @@ mod tests {
             planned.push(estimate(&pushed)?);
         }
         assert_eq!(planned[0], planned[1], "every node plans from the same size");
+        Ok(())
+    }
+
+    /// A full join planned to collect its left side, over two sides each node holds its own keys of (grouped after a
+    /// shuffle), doesn't split as it is: each node would answer the other nodes' unmatched rows too. It is shuffled by its
+    /// key instead, both sides, and splits: else the whole query went to the plan that shuffles every join (TPC-DS q97 sent
+    /// both sales tables across by their date key to meet 366 dates, 2.3 times as slow).
+    #[test]
+    fn a_full_join_that_fails_collected_is_shuffled_by_its_key() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}, repartition::RepartitionExec};
+        let keyed = |table: &str| -> Arc<dyn ExecutionPlan> {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), table, 1000, 8000, None, None).unwrap());
+            let k = Arc::new(Column::new_with_schema("k", &schema).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+            Arc::new(RepartitionExec::try_new(share, Partitioning::Hash(vec![k], 4)).unwrap())
+        };
+        let collected = |how: JoinType| -> Arc<dyn ExecutionPlan> {
+            let (left, right) = (keyed("store"), keyed("catalog"));
+            let on = vec![(Arc::new(Column::new_with_schema("k", &left.schema()).unwrap()) as _, Arc::new(Column::new_with_schema("k", &right.schema()).unwrap()) as _)];
+            Arc::new(HashJoinExec::try_new(Arc::new(CoalescePartitionsExec::new(left)), right, on, None, &how, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false).unwrap())
+        };
+        for how in [JoinType::Full, JoinType::Left] {
+            assert_eq!(spread(&collected(how), &mut vec![]), None, "{how}: collected, it doesn't split");
+            let shuffled = by_key(collected(how), 4).unwrap();
+            assert!(displayable(shuffled.as_ref()).indent(false).to_string().contains("mode=Partitioned"), "{how}: shuffled by its key");
+            assert_eq!(spread(&shuffled, &mut vec![]), Some(Spread::Keyed), "{how}: each node its own keys");
+        }
+        // (an inner join collected splits as it is, and stays)
+        assert!(displayable(by_key(collected(JoinType::Inner), 4).unwrap().as_ref()).indent(false).to_string().contains("mode=CollectLeft"));
+    }
+
+    /// A table every member reads whole reports each column's distinct values and range, as one node's scan of it does.
+    /// Without them a join with it can't tell how many rows it keeps, and the members built the whole customer table where
+    /// one node builds the few sales that reach it (TPC-DS q19, q73 at SF10: 500 K rows built on each member).
+    #[tokio::test]
+    async fn a_table_read_whole_reports_its_columns_as_one_node_does() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
+        use datafusion::catalog::TableProvider;
+        #[derive(Debug)]
+        struct Counted(Arc<dyn TableProvider>, Statistics);
+        #[async_trait::async_trait]
+        impl TableProvider for Counted {
+            fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef { self.0.schema() }
+            fn table_type(&self) -> datafusion::datasource::TableType { self.0.table_type() }
+            fn statistics(&self) -> Option<Statistics> { Some(self.1.clone()) }
+            async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[datafusion::logical_expr::Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                self.0.scan(state, projection, filters, limit).await
+            }
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true), Field::new("id", DataType::Int64, false)]));
+        let mut stats = Statistics::new_unknown(&schema);
+        stats.num_rows = Precision::Inexact(500_000);
+        stats.column_statistics[1] = ColumnStatistics {
+            distinct_count: Precision::Inexact(500_000),
+            min_value: Precision::Inexact(ScalarValue::Int64(Some(1))),
+            max_value: Precision::Inexact(ScalarValue::Int64(Some(500_000))),
+            ..Default::default()
+        };
+        let rows = Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]])?);
+        let whole = WholeTable { inner: Arc::new(Counted(rows, stats.clone())), name: "customer".into(), size: (500_000, 1 << 20) };
+        let ctx = SessionContext::new();
+        let scan = whole.scan(&ctx.state(), Some(&vec![1]), &[], None).await?;
+        assert_eq!(scan.name(), "WholeExec");
+        let got = datafusion::physical_plan::statistics::StatisticsContext::new().compute(scan.as_ref(), &datafusion::physical_plan::statistics::StatisticsArgs::new())?;
+        assert_eq!(got.num_rows, Precision::Inexact(500_000), "the catalog's rows");
+        assert_eq!(got.column_statistics, vec![stats.column_statistics[1].clone()], "its id column's, as projected");
         Ok(())
     }
 
