@@ -143,7 +143,7 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, s
     }
     out.extend(d.checks.iter().map(|(n, cond)| part(o, "check", n.clone(), None, None, Some(format!("CHECK ({cond})")))));
     if o.kind == "materialized view" {
-        out.extend(expectations(l, &local).await?.iter().map(|e| part(o, "expectation", e.name.clone(), None, None, Some(expect_sql(e)))));
+        out.extend(expectations(l, &local).await?.iter().map(|e| part(o, "check", e.name.clone(), None, None, Some(expect_sql(e)))));
     }
     Ok(out)
 }

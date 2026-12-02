@@ -86,13 +86,10 @@ fn bround_f64(v: f64, scale: i64) -> f64 {
     if out == 0.0 { 0.0 } else { out }
 }
 
-/// A FLOAT rounded as Spark's `bround` (on a float's own shortest decimal, as Spark's `f.toString`).
+/// A FLOAT rounded as Spark's `bround`: widened to a DOUBLE first (Spark's `BigDecimal(f.toDouble)`), so 2.675 as a FLOAT,
+/// which is 2.67499995…, rounds to 2.67 (12-02 audit L16).
 fn bround_f32(v: f32, scale: i64) -> f32 {
-    if !v.is_finite() {
-        return v;
-    }
-    let out = half_even_text(&format!("{v:e}"), scale).and_then(|t| t.parse().ok()).unwrap_or(v);
-    if out == 0.0 { 0.0 } else { out }
+    bround_f64(f64::from(v), scale) as f32
 }
 
 /// The type of `bround(x, scale)`, as Spark's `RoundBase` types it: a whole number or a float keeps its type; a
@@ -126,7 +123,7 @@ fn scale_of(v: Option<&ScalarValue>) -> Result<Option<i64>> {
 
 /// Spark's `bround(x[, scale])` as `spark_bround`: `x` rounded half even (2.5 is 2, 3.5 is 4, -2.5 is -2) to `scale`
 /// places (0 without one; a negative one rounds to tens, hundreds, …). A whole number or a float keeps its type, and a
-/// DECIMAL's type is Spark's (`bround_type`); a float rounds on its shortest decimal, as Spark's does (`half_even_text`),
+/// DECIMAL's type is Spark's (`bround_type`); a DOUBLE rounds on its shortest decimal, as Spark's does (`half_even_text`),
 /// and a whole number that passes its type is an error, as Spark's ANSI mode has it.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkBround {
@@ -343,6 +340,7 @@ mod tests {
         assert_eq!(bround_f64(1.25e-10, 11), 1.2e-10);
         assert!(bround_f64(f64::NAN, 0).is_nan());
         assert_eq!(bround_f32(2.5, 0), 2.0);
+        assert_eq!(bround_f32(2.675, 2), 2.67); // (PySpark 4.0.1: bround(CAST(2.675 AS FLOAT), 2) is 2.67, not its shortest decimal's 2.68)
         assert_eq!(half_even_whole(25, -1), Some(20));
         assert_eq!(half_even_whole(35, -1), Some(40));
         assert_eq!(half_even_whole(-25, -1), Some(-20));

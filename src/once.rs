@@ -37,6 +37,12 @@ pub fn emit_final(sql: &str) -> Option<String> {
     END.captures(sql).map(|c| c[1].to_string())
 }
 
+/// A view's query that ends `EMIT FINAL` (`POST /views/{v}`'s body): the query without its last two words.
+pub fn final_query(sql: &str) -> Option<String> {
+    static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(.*?)\s+EMIT\s+FINAL\s*;?\s*$").expect("a regex"));
+    END.captures(sql).map(|c| c[1].to_string())
+}
+
 /// The view `d` makes keeps each group once (`emit = 'final'`); false if `d` makes none.
 pub fn mark(d: &mut Ddl) -> bool {
     match d {
@@ -54,7 +60,7 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: no window, session, join or history options with it")));
     }
     if !o.expect.is_empty() {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put expectations on a view of the rows before it")));
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
     if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none()) {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or with a lag")));

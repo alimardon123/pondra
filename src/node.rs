@@ -947,6 +947,71 @@ mod tests {
         (app, marks)
     }
 
+    /// `ALTER TABLE … ADD PRIMARY KEY` (step 10, T5): a key two rows give is refused (23505) and so is a NULL one (23502), the
+    /// table as it was; then the table is made again as a keyed one with its rows, its ALWAYS identity numbering on by its own
+    /// sequence, and from then on a plain INSERT of a key it holds is refused. A second key is refused (42P16), and so is a column
+    /// it hasn't (42703).
+    #[test]
+    fn an_added_primary_key_writes_the_table_again_under_it() {
+        // (its steps are statements run inside the ALTER's own (`add_key_on_node`), as a CREATE OR REPLACE's are: in a debug
+        // build two statements' frames pass the 8 MiB a node's thread has, as `page.rs`'s joined steps do)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(added_primary_key_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn added_primary_key_steps() {
+        use crate::auth::Principal;
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let code = |r: anyhow::Result<serde_json::Value>| r.err().map(|e| (crate::codes::of(&e).to_string(), format!("{e:#}"))).expect("refused");
+            run("CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY, k BIGINT, w VARCHAR)").await.unwrap();
+            run("ALTER TABLE t RENAME COLUMN w TO v").await.unwrap();
+            run("COMMENT ON COLUMN t.v IS 'what it says'").await.unwrap();
+            crate::format::require(&app.lake, crate::format::LISTS, "a table's columns").await.unwrap(); // (a column's meaning needs format 6)
+            run("ALTER TABLE t ALTER COLUMN v SET (label = 'Value')").await.unwrap();
+            run("INSERT INTO t (k, v) VALUES (1, 'a'), (2, 'b'), (2, 'c')").await.unwrap();
+            let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (k)").await);
+            assert_eq!(c, "23505", "{said}");
+            assert!(said.contains("could not create unique index \"t_pkey\": Key (k)=(2) is duplicated"), "{said}");
+            run("DELETE FROM t WHERE v = 'c'").await.unwrap();
+            run("INSERT INTO t (k, v) VALUES (NULL, 'n')").await.unwrap();
+            let (c, said) = code(run("ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (k)").await);
+            assert_eq!((c.as_str(), said.as_str()), ("23502", "column \"k\" of relation \"t\" contains null values"));
+            let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (nope)").await);
+            assert_eq!(c, "42703", "{said}");
+            let was = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert!(was.key.is_empty(), "refused: as it was");
+            assert!(was.list().columns.iter().find(|c| c.name == "v").is_some_and(|c| c.about.is_some()), "its label held, though its entry was written before the lake rose to format 6");
+            run("DELETE FROM t WHERE k IS NULL").await.unwrap();
+            run("ALTER TABLE t ADD PRIMARY KEY (k)").await.unwrap();
+            let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert_eq!(m.key, vec!["k".to_string()]);
+            let id = |m: &crate::store::TableMeta| m.list().columns.iter().find(|c| c.name == "id").and_then(|c| c.identity.clone()).map(|i| (i.always, i.sequence));
+            assert_eq!(id(&m), id(&was), "its identity, ALWAYS, by the same sequence");
+            assert!(m.list().columns.iter().find(|c| c.name == "v").is_some_and(|c| c.about.is_some()), "its column's label kept");
+            let comment = app.lake.cat.get::<String>(&crate::objects::comment_key("column", "t/v")).await.unwrap();
+            assert_eq!(comment.as_deref(), Some("what it says"), "its renamed column's comment, under the name it is stored by now");
+            run("INSERT INTO t (k, v) VALUES (3, 'd')").await.unwrap();
+            let (c, said) = code(run("INSERT INTO t (k, v) VALUES (1, 'x')").await);
+            assert_eq!(c, "23505", "a key it holds: {said}");
+            let b = app.query("SELECT id, k FROM t ORDER BY k", Some("0"), &node.scope).await.unwrap();
+            let ids: Vec<(i64, i64)> = b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i)))).collect();
+            assert_eq!(ids, vec![(1, 1), (2, 2), (5, 3)], "its rows, and the next number after the four taken");
+            let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (v)").await);
+            assert_eq!((c.as_str(), said.as_str()), ("42P16", "multiple primary keys for table \"t\" are not allowed"));
+            marks.abort();
+        })
+        .await
+    }
+
     /// A guest's lake keeps no answer for its later pages (`pages::keep`): the guest ends with its statement, so an
     /// `agent` answer `pondra sql` prints names no `pages` id nobody could read (12-01 audit L12).
     #[tokio::test]
@@ -1947,6 +2012,17 @@ mod tests {
                     assert!(got == "0A000" && why.contains("volatile function"), "{sql}: {got} {why}");
                 }
                 assert_eq!(rows(t).await, ["1:4:m", "2:5:five", "3:41:big", "11:2:n"], "{t}: refused, nothing written");
+                // (but ON false matches nothing: its NOT MATCHED BY SOURCE clauses take every target row and read no source row,
+                // and one NOT MATCHED clause reads each source row once, so a source that draws is taken; pondra.spark's
+                // insertInto(overwrite=True) of a frame with rand(): 12-02 audit M5)
+                run(format!("CREATE TABLE {t}o (id BIGINT{key}, v BIGINT, s TEXT)")).await.unwrap();
+                run(format!("INSERT INTO {t}o VALUES (1, 1, 'old')")).await.unwrap();
+                let drawn = format!("MERGE INTO {t}o USING (SELECT id, random() AS r FROM (VALUES (2), (3)) AS v(id)) AS s ON false WHEN NOT MATCHED THEN INSERT VALUES (s.id, CAST(s.r * 0 AS BIGINT), 'drawn') WHEN NOT MATCHED BY SOURCE THEN DELETE");
+                run(drawn.clone()).await.unwrap_or_else(|e| panic!("{drawn}: {e:?}"));
+                assert_eq!(rows(&format!("{t}o")).await, ["2:0:drawn", "3:0:drawn"]);
+                let two = drawn.replace("WHEN NOT MATCHED THEN", "WHEN NOT MATCHED AND s.r < 0.5 THEN INSERT VALUES (s.id, 1, 'low') WHEN NOT MATCHED THEN");
+                let (got, why) = run(two.clone()).await.expect_err("two NOT MATCHED clauses read a drawn row twice");
+                assert!(got == "0A000" && why.contains("volatile function"), "{two}: {got} {why}");
                 // (where the clauses run one by one, a WHEN of one side's columns is still worked out only on rows of its kind:
                 // never under the join, on a matched row's 0 or an unmatched one's)
                 for sql in [
