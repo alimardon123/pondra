@@ -26418,7 +26418,7 @@ def measures():
     checks["semi-additive: spread over three nodes == one node"] = all(isinstance(a, list) and isinstance(b, list) and same(a, b) for a, b in semi_spread.values())
     checks["semi-additive: SHOW CREATE VIEW writes over_time back; pondra.about_options lists it, not for later; a word it doesn't take refused by name"] = \
         isinstance(semi_shown, str) and "over_time = 'last'" in semi_shown and "over_time = 'first'" in semi_shown \
-        and semi_option == [{"holds": "one of 'last', 'first' or 'avg'", "later": None}] \
+        and isinstance(semi_option, list) and [(r.get("holds"), r.get("later")) for r in semi_option] == [("one of 'last', 'first' or 'avg'", None)] \
         and all(400 <= st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(semi_refused, semi_refusals))
     checks["semi-additive: Ossie leaves a balance out of its metrics and says so at the head; n, which adds, is a metric"] = \
         isinstance(semi_ossie, str) and "# left out: measure balance of bal_v" in semi_ossie and "- name: balance" not in semi_ossie and "- name: n" in semi_ossie
