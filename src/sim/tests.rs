@@ -956,9 +956,10 @@ async fn chain<T>(faults: &Faults, f: impl std::future::Future<Output = T>) -> (
 /// A change that makes one of these chains longer fails here: each call more is 30 to 100 ms more on R2.
 #[tokio::test(start_paused = true)]
 async fn a_cold_open_waits_on_few_bucket_calls_one_after_another() {
-    // (the most each may wait on: the chains measured on 11-28; a change that shortens one lowers its cap here)
+    // (the most each may wait on: the chains measured on 11-28, the cold SELECT's on 12-02, from the catalog's snapshot;
+    // a change that shortens one lowers its cap here)
     // (`PONDRA_SIM_TRIPS=1` shows each chain's calls, each with when it went)
-    const CAPS: [(&str, u128); 4] = [("a cold pondra sql SELECT", 8), ("a node's start", 18), ("its first SELECT", 0), ("its second SELECT", 0)];
+    const CAPS: [(&str, u128); 4] = [("a cold pondra sql SELECT", 2), ("a node's start", 18), ("its first SELECT", 0), ("its second SELECT", 0)];
     for seed in seeds() {
         let c = Cluster::new(seed, 1);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
@@ -984,6 +985,39 @@ async fn a_cold_open_waits_on_few_bucket_calls_one_after_another() {
             assert!(n <= cap, "seed {seed}: {what} waited on {n} bucket calls one after another, more than its {cap}; the calls, each with when it went:\n{}\n{}", calls.join("\n"), c.met());
         }
         println!("seed {seed}: bucket calls one after another, 50 ms each: a cold pondra sql SELECT {guest}, a node's start {start}, its first SELECT {first}, its second {second}");
+    }
+}
+
+/// The catalog's snapshot (l1-wip/catalog-plan.md, piece 2): a `pondra sql` SELECT on a lake nobody serves opens its
+/// catalog from the snapshot the last writer left at its stop, never reading the store's own files; and never from one that
+/// something newer passed. Here a node leads after it (its open shuts the snapshot out), commits, and is killed before a
+/// snapshot of its own: the next read answers with that commit's row.
+#[tokio::test(start_paused = true)]
+async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(0, "INSERT INTO t VALUES (1), (2), (3)", "rows").await.unwrap();
+        c.guest_faults(1).far(TRIP); // (each call listed: `Faults::trips`)
+        let n = |a: &serde_json::Value| rows(a).first().and_then(|r| r["n"].as_i64());
+        let select = "SELECT count(*) AS n FROM t";
+        let began = crate::clock::now();
+        let read = c.guest(1, select, "read").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
+        assert_eq!(n(&read), Some(3), "seed {seed}: {read}\n{}", met(&calls));
+        assert!(calls.iter().any(|t| t.contains("Get lake/catalog/snapshot/")), "seed {seed}: the snapshot read\n{}", met(&calls));
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: the store's own files read\n{}", met(&calls));
+        let from_snapshot = calls.len();
+        // (a node leads, commits and is killed, well within the minute before its first snapshot)
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap();
+        c.kill(0);
+        let began = crate::clock::now();
+        let read = c.guest(1, select, "read again").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        assert_eq!(n(&read), Some(4), "seed {seed}: the read after a node's commit\n{}", met(&calls));
+        println!("seed {seed}: a cold read: {from_snapshot} bucket calls from the snapshot, {} once it was stale", calls.len());
     }
 }
 
