@@ -228,6 +228,19 @@ struct Found {
     args: Vec<String>,
     from: String,
     with: String,
+    /// The select's other columns: a name, or a `*` (`t.*`: its qualifier), whose names are the FROM's.
+    others: Vec<Result<String, String>>,
+}
+
+/// A select item's name where it is plain (a column, an alias), or `Err` with a wildcard's qualifier ("" for `*`).
+fn named(item: &ast::SelectItem) -> Option<Result<String, String>> {
+    match item {
+        ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(i)) | ast::SelectItem::ExprWithAlias { alias: i, .. } => Some(Ok(i.value.clone())),
+        ast::SelectItem::UnnamedExpr(ast::Expr::CompoundIdentifier(parts)) => parts.last().map(|i| Ok(i.value.clone())),
+        ast::SelectItem::Wildcard(_) => Some(Err(String::new())),
+        ast::SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), _) => Some(Err(format!("{n}."))),
+        _ => None,
+    }
 }
 
 /// The first select of `stmts` (the innermost first) that holds a generator: found (`put` None), or its generator
@@ -257,14 +270,17 @@ impl ast::VisitorMut for Walk {
     type Break = Option<anyhow::Error>; // (None: done)
 
     fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<Self::Break> {
-        self.withs.push(q.with.as_ref().map_or((false, vec![]), |w| (w.recursive, w.cte_tables.iter().map(|t| t.to_string()).collect())));
+        // (a WITH's tables up to the first that holds a generator: the ones a table holding it may read, as a later one
+        // may read it, and its type isn't known yet)
+        let upto = |w: &ast::With| w.cte_tables.iter().map(|t| t.to_string()).take_while(|t| !crate::text::contains_ci(t, MARKER)).collect();
+        self.withs.push(q.with.as_ref().map_or((false, vec![]), |w| (w.recursive, upto(w))));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<Self::Break> {
         let with = {
-            // (a WITH's tables as far as they are written out: one that still holds a generator is the one being found)
-            let tables = self.withs.iter().flat_map(|(_, t)| t.iter().filter(|t| !crate::text::contains_ci(t, MARKER)).cloned()).collect::<Vec<_>>();
+            // (the WITHs' tables this select may read, `pre_visit_query`)
+            let tables = self.withs.iter().flat_map(|(_, t)| t.iter().cloned()).collect::<Vec<_>>();
             let recursive = self.withs.iter().any(|(r, _)| *r);
             if tables.is_empty() { String::new() } else { format!("WITH {}{} ", if recursive { "RECURSIVE " } else { "" }, tables.join(", ")) }
         };
@@ -281,7 +297,10 @@ impl ast::VisitorMut for Walk {
                 [one] => (one.clone(), false),
                 [..] => (at[0].clone(), true),
             };
-            anyhow::ensure!(!more, "[UNSUPPORTED_GENERATOR.MULTI_GENERATOR] only one generator allowed per select clause but found {}: write the others in a subquery", at.len());
+            if more {
+                let said = format!("[UNSUPPORTED_GENERATOR.MULTI_GENERATOR] only one generator allowed per select clause but found {}: write the others in a subquery", at.len());
+                return Err(crate::codes::coded("42K0E", said)); // (Spark's SQLSTATE)
+            }
             done = true;
             match put.take() {
                 Some(columns) => {
@@ -289,7 +308,8 @@ impl ast::VisitorMut for Walk {
                 }
                 None => {
                     let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
-                    found = Some(Found { kind, names, args, from: if from.is_empty() { from } else { format!(" FROM {from}") }, with: with.clone() });
+                    let others = s.projection.iter().enumerate().filter(|&(j, _)| j != i).filter_map(|(_, item)| named(item)).collect();
+                    found = Some(Found { kind, names, args, from: if from.is_empty() { from } else { format!(" FROM {from}") }, with: with.clone(), others });
                 }
             }
             Ok(())
@@ -371,6 +391,20 @@ impl Found {
             let theirs = made.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
             anyhow::bail!(crate::codes::coded("42802", format!("[UDTF_ALIAS_NUMBER_MISMATCH] {kind} gives {} columns ({theirs}), and the alias names {}", made.len(), self.names.len())));
         }
+        // (a name the select has already: Spark keeps both columns, and a select here keeps one of each name)
+        let mut have = vec![];
+        for other in &self.others {
+            match other {
+                Ok(name) => have.push(name.to_lowercase()),
+                Err(of) => have.extend(front.ask(&format!("{}SELECT {of}*{} LIMIT 0", self.with, self.from)).await?.schema().fields().iter().map(|f| f.name().to_lowercase())),
+            }
+        }
+        let given = made.iter().enumerate().map(|(i, (n, _))| self.names.get(i).unwrap_or(n).to_lowercase());
+        let mut two = given.filter(|n| have.contains(n)).collect::<Vec<_>>();
+        if !two.is_empty() {
+            two.dedup();
+            anyhow::bail!(crate::codes::coded("0A000", format!("two columns named {}: a select keeps one column of each name, and Spark keeps both; alias one of them so the names differ", two.join(", "))));
+        }
         made.into_iter().enumerate().map(|(i, (name, sql))| {
             let name = self.names.get(i).cloned().unwrap_or(name);
             Ok(ast::SelectItem::ExprWithAlias { expr: super::expr(&sql)?, alias: ast::Ident::with_quote('"', name) })
@@ -446,10 +480,17 @@ mod tests {
             r#"SELECT get_field(unnest(spark_generate(make_array(1, 2), 'posexplode')), 'pos') AS "pos", get_field(unnest(spark_generate(make_array(1, 2), 'posexplode')), 'col') AS "col""#);
         assert_eq!(text("SELECT spark_generator('explode', make_array('v'), make_array(1, 2))").await?, r#"SELECT unnest(make_array(1, 2)) AS "v""#);
         assert_eq!(text("SELECT spark_generator('stack', make_array(), 2, 1, 2, 3)").await?, r#"SELECT unnest(make_array(1, 3)) AS "col0", unnest(make_array(2, NULL)) AS "col1""#);
+        // (in a WITH's table that a later one reads: its type planned over the tables before it, as pondra.spark's frames are)
+        let got = text("WITH a AS (SELECT make_array(1, 2) AS xs), b AS (SELECT spark_generator('explode', make_array('v'), xs) FROM a), c AS (SELECT v FROM b) SELECT v FROM c").await?;
+        assert!(got.contains(r#"b AS (SELECT unnest(xs) AS "v" FROM a)"#), "{got}");
         for (sql, said) in [
             ("SELECT spark_generator('explode', make_array('a', 'b'), make_array(1))", "[UDTF_ALIAS_NUMBER_MISMATCH] explode gives 1 columns (col), and the alias names 2"),
             ("SELECT * FROM spark_sql('SELECT explode(array(1)), explode(array(2))')", "only one generator allowed per select clause but found 2"),
             ("SELECT spark_generator('explode', make_array(), 1)", "explode takes an array or a map, not Int64"),
+            ("SELECT * FROM spark_sql('SELECT stack(0, 1)')", "stack(0, …): its rows are a number, at least 1"),
+            ("SELECT * FROM spark_sql('SELECT stack(n, 1) FROM (SELECT 2 AS n) t')", "stack(n, …): its rows are a number, at least 1"),
+            // (a name the select has: Spark keeps both, a select here one)
+            ("SELECT *, spark_generator('inline', make_array(), s) FROM (SELECT [named_struct('a', 1)] AS s, 1 AS a) t", "two columns named a: a select keeps one column of each name"),
         ] {
             let e = text(sql).await.err().map(|e| format!("{e:#}")).unwrap_or_default();
             assert!(e.contains(said), "{sql}: {e}");

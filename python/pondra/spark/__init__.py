@@ -1241,7 +1241,7 @@ class DataFrame:
     # columns
     def select(self, *cols):
         cs = self._expand(self._bound(_cols(cols)))
-        _distinct(cs, self._names())
+        _distinct(cs, self._names(), lambda c: [f.name for f in self._step(c.sql)._f.schema])
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
 
@@ -1725,13 +1725,16 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
-def _distinct(cs, columns):
+def _distinct(cs, columns, generated=None):
     """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
-    for `*`). Whether two names are the same is found in the text; a `t.*` whose names aren't known isn't checked."""
+    for `*`). Whether two names are the same is found in the text, and a generator's names from the node (`generated`, beside
+    other columns); a `t.*` whose names aren't known isn't checked."""
     out = []
     for c in cs:
         if c.sql == "*":
             out += columns
+        elif c.sql.startswith("spark_generator(") and generated and len(cs) > 1:
+            out += generated(c)
         elif c.sql.endswith(".*") or c.sql.startswith("spark_generator("):  # (names the node gives)
             return
         else:

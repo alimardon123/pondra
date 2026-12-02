@@ -491,6 +491,17 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
                 let parts = if v.outer || name.ends_with("_outer") { posexplode_outer(&a.to_string()) } else { posexplode_of(&a.to_string()) };
                 parts.into_iter().zip(&v.lateral_col_alias).map(|((_, e), name)| format!("{e} AS {name}")).collect::<Vec<_>>().join(", ")
             }
+            // (an array's element: its `unnest`, as the turn writes explode, so a select's own generator rule, which plans
+            // the source's type, isn't needed here)
+            Expr::Function(f) => {
+                let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: explode of an array") };
+                let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: explode of one array") };
+                let rows = match crate::text::object(&f.name).as_str() {
+                    "explode_outer" => format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"),
+                    _ => format!("unnest({a})"),
+                };
+                format!("{rows} AS {}", v.lateral_col_alias[0])
+            }
             _ => format!("{call} AS {}", v.lateral_col_alias[0]),
         };
         let mut inner = *Parser::new(&Spark).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
@@ -550,7 +561,7 @@ mod tests {
             "SELECT id, k, v FROM (SELECT t.*, get_field(unnest(spark_generate(m, 'explode')), 'key') AS k, get_field(unnest(spark_generate(m, 'explode')), 'value') AS v FROM t) AS t");
         let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(m) e AS p, k, v");
         assert!(outer.contains("get_field(unnest(spark_generate(m, 'posexplode_outer')), 'pos') AS p") && outer.contains("'value') AS v"), "{outer}");
-        for refused in ["SELECT stack(0, a) FROM t", "SELECT stack(n, a) FROM t", "SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
+        for refused in ["SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
             assert!(super::statements(refused).is_err(), "{refused}");
         }
         assert_eq!(q("SELECT a.id, v.x FROM t a LATERAL VIEW OUTER explode(a.xs) v AS x"),
