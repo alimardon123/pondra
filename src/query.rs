@@ -749,6 +749,18 @@ pub(crate) fn lakes_own(p: &dyn TableProvider) -> bool {
 pub fn names_deleted(text: &str) -> bool { text.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "_deleted") }
 
 /// A table as its users see it: append tables as files + log; keyed tables their current rows.
+/// A table as a statement reads it (`table_view`); in a REPEATABLE READ transaction (`held`: its snapshot) one whose files
+/// took rows of a commit after the snapshot (a tier round or a file commit since: `rows_at`) or let go of rows it had then
+/// (a purge since) as it was at the snapshot (`past::in_snapshot`): its files read now, with the log to the snapshot, would
+/// show those commits' rows. READ COMMITTED reads the newest of them, which its statement may (ADR-067 §3).
+#[allow(clippy::too_many_arguments)]
+async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, held: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    match held.filter(|n| meta.rows_at > *n || meta.purged() > *n) {
+        Some(n) => crate::past::in_snapshot(lake, ctx, name, meta, n, sys, scope).await,
+        None => table_view(lake, ctx, name, meta, sys, upto, scope).await,
+    }
+}
+
 /// `sys`: with its system columns (`sys::with_sys`). `upto`: the log only that far (a distributed query reads every
 /// node's copy at one snapshot).
 pub async fn table_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
@@ -1921,6 +1933,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
+    let held = upto.is_none().then(crate::txn::repeatable).flatten(); // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`)
     let upto = upto.or_else(crate::txn::snapshot); // (in a transaction: as of its snapshot, its writes over it)
     use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
     // (a principal under `MAX_MEMORY`: its statements' memory through its own pool over the lake's, `users::capped_session`)
@@ -2023,7 +2036,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
-                let mut t = named(&ctx, table_view(lake, &ctx, name, &meta, true, upto, scope).await?, &meta, target_deleted)?;
+                let mut t = named(&ctx, table_read(lake, &ctx, name, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -2037,7 +2050,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                     continue;
                 }
             }
-            let view = table_view(lake, &ctx, name, &meta, touched || named_sys, upto, scope).await?;
+            let view = table_read(lake, &ctx, name, &meta, touched || named_sys, upto, held, scope).await?;
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;

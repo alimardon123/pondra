@@ -224,7 +224,7 @@ class Column:
         return Column(f"({self.sql} LIKE {_literal(pattern)})", f"{self._name} LIKE {pattern}")
 
     def rlike(self, pattern):
-        return Column(f"regexp_like({self.sql}, {_literal(pattern)})", f"RLIKE({self._name}, {pattern})")
+        return Column(f"spark_rlike({self.sql}, {_literal(pattern)})", f"RLIKE({self._name}, {pattern})")
 
     def contains(self, s):
         return Column(f"(strpos({self.sql}, {_literal(s)}) > 0)", f"contains({self._name}, {s})")

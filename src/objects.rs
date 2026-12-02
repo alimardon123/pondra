@@ -771,15 +771,10 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     let mut with: Vec<String> = vec![];
     let mut after = String::new();
     if let Some(e) = &v.emit {
-        match e.slide_secs {
-            Some(slide) => {
-                with.push(format!("window = {}, size_secs = {}, slide_secs = {slide}", literal(&e.window), e.size_secs));
-                with.extend((e.lateness_secs > 0).then(|| format!("lateness = '{}'", span(e.lateness_secs))));
-            }
-            // (a tumbling window's options are retired, M16: the view is its query's rows, kept as they come, and its
-            // `_final` table, each window once, is now a view of its own, the query ending EMIT FINAL)
-            None => after = format!("\n-- each window once, when it's over (as {name}_final has it): a view of its own, this query ending EMIT FINAL"),
-        }
+        // (a window's options are retired, M16: the view is its query's rows, kept as they come, and its `_final` table, each
+        // window once, is now a view of its own, the query ending EMIT FINAL; a sliding window's with its HOP in the GROUP BY)
+        let hop = e.slide_secs.map_or_else(String::new, |slide| format!(", its window HOP({}, INTERVAL '{}', INTERVAL '{}') in the GROUP BY", ident(e.time.as_deref().unwrap_or("ts")), span(slide), span(e.size_secs)));
+        after = format!("\n-- each window once, when it's over (as {name}_final has it): a view of its own, this query ending EMIT FINAL{hop}");
     }
     if let Some(jn) = &v.join {
         with.push("join = 'streams'".into());
@@ -1514,7 +1509,7 @@ mod tests {
     use super::*;
 
     /// A view made with the retired window options (M16) is shown without them: its query, kept as rows come, and a note
-    /// that each window once is now EMIT FINAL's; a sliding window keeps its options, its lateness written as a time.
+    /// that each window once is now EMIT FINAL's, a sliding one's with its HOP.
     #[test]
     fn a_view_made_with_retired_options_is_shown_in_the_new_form() {
         // (the view as its catalog entry holds it, read back)
@@ -1524,7 +1519,8 @@ mod tests {
         assert!(tumbling.starts_with("CREATE MATERIALIZED VIEW per_minute AS\nSELECT date_bin") && tumbling.ends_with("(as per_minute_final has it): a view of its own, this query ending EMIT FINAL"), "{tumbling}");
         assert!(!tumbling.contains("size_secs") && !tumbling.contains("window ="), "{tumbling}");
         let sliding = shown("per5", serde_json::json!({"window": "w", "size_secs": 300, "slide_secs": 60, "lateness_secs": 10}));
-        assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 WITH (window = 'w', size_secs = 300, slide_secs = 60, lateness = '10 seconds') AS"), "{sliding}");
+        assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 AS\nSELECT") && sliding.ends_with("this query ending EMIT FINAL, its window HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') in the GROUP BY"), "{sliding}");
+        assert!(!sliding.contains("slide_secs"), "{sliding}");
     }
 
     /// `COMMENT ON DATABASE` takes this lake's own name, and `own_comment` reads what it says (MCP's opening words end

@@ -3260,7 +3260,7 @@ def windows():
     event time less the lateness, so a window closes as soon as the data has moved 10 s past its end,
     not when a later window starts. Rows up to 10 s out of order still count; each window is kept
     once, final; a later row for one is counted late, not kept again; a restart of the leader keeps
-    nothing twice. The older options (`window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`)
+    nothing twice. The older options (`window`, `size_secs`, `slide_secs`, `session`, `gap_secs`, `lateness_secs`)
     are refused, each naming the form that took its place (M16)."""
     import datetime
     lake = new_lake()
@@ -3272,7 +3272,7 @@ def windows():
         call(A.port, "POST", "/views/per_minute?lateness=10%20seconds", per_minute)
     other = [_raises(lambda o=o: call(A.port, "POST", f"/views/per_minute{o}", per_minute)) for o in ("", "?lateness=30%20seconds")]
     plain = per_minute.replace(b" EMIT FINAL", b"")
-    retired = {o: _raises_text(lambda o=o: call(A.port, "POST", f"/views/old?{o}", plain)) for o in ("window=w&size_secs=60", "session=ts&gap_secs=30", "window=w&size_secs=60&lateness_secs=10")}
+    retired = {o: _raises_text(lambda o=o: call(A.port, "POST", f"/views/old?{o}", plain)) for o in ("window=w&size_secs=60", "session=ts&gap_secs=30", "window=w&size_secs=60&lateness_secs=10", "window=w&size_secs=300&slide_secs=60")}
     retired["SQL"] = _raises_text(lambda: q("CREATE MATERIALIZED VIEW old WITH (window = 'w', size_secs = 60) AS " + plain.decode()))
     base = 1_790_000_000 // 60 * 60
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
@@ -3306,10 +3306,11 @@ def windows():
         "each window once, final, with rows up to the lateness out of order": minutes(final) == [0, 1, 2, 3, 4] and len(final) == 10 and all(r["n"] == want(r) for r in final),
         "a late row: counted in pondra.flows, the window kept as it was": view0 == [{"n": 20}] and late == 1,
         "the same view asked for again changes nothing; with other options, it is refused": all(other),
-        "window, size_secs, session, gap_secs and lateness_secs: refused over HTTP and SQL, each naming the form that took its place":
+        "window, size_secs, slide_secs, session, gap_secs and lateness_secs: refused over HTTP and SQL, each naming the form that took its place":
             all("retired" in t for t in retired.values()) and "EMIT FINAL" in retired["window=w&size_secs=60"] and "EMIT FINAL" in retired["SQL"]
             and "SESSION(ts, INTERVAL" in retired["session=ts&gap_secs=30"] and "30 seconds" in retired["session=ts&gap_secs=30"]
-            and "lateness = " in retired["window=w&size_secs=60&lateness_secs=10"] and "10 seconds" in retired["window=w&size_secs=60&lateness_secs=10"],
+            and "lateness = " in retired["window=w&size_secs=60&lateness_secs=10"] and "10 seconds" in retired["window=w&size_secs=60&lateness_secs=10"]
+            and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL" in retired["window=w&size_secs=300&slide_secs=60"],
     }
     ok = all(checks.values())
     print(json.dumps({"windows": checks, "ok": ok}, indent=1))
@@ -6268,7 +6269,8 @@ def streams():
     order, over two nodes; a payment pairs with its order whichever came first, when it's within
     10 minutes of it, each pair once (the leader keeps the view up to date right after commits,
     `join = 'streams'`), against a model — through a leader restart. Sliding windows: 5-minute
-    windows every minute (`slide_secs`), each emitted once with every click it covers."""
+    windows every minute (`GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL`), each kept
+    once with every click it covers, its window_end 5 minutes after its start, and SHOW CREATE writes the HOP back."""
     import datetime
     lake = new_lake()
     a = Node(lake, A.port, tier_secs=1).start()
@@ -6311,12 +6313,12 @@ def streams():
     pairs = until(got, sorted(want), secs=90)
     # Sliding windows: 5 minutes long, one a minute; a click at minute m is in windows m-4..m.
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)")
-    q("""CREATE MATERIALIZED VIEW per5 WITH (window = 'w', size_secs = 300, slide_secs = 60) AS
-         SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n FROM clicks GROUP BY 1, 2""")
+    q("""CREATE MATERIALIZED VIEW per5 AS
+         SELECT window_start AS w, user, count(*) AS n FROM clicks GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL""")
     clicks = [("a" if i % 3 else "b", base + i * 13) for i in range(100)]  # (21 minutes)
     q("INSERT INTO clicks VALUES " + ", ".join(f"('{u}', TIMESTAMP '{iso(t)}')" for u, t in clicks))
     q(f"INSERT INTO clicks VALUES ('z', TIMESTAMP '{iso(base + 3600)}')")  # (the watermark an hour on: every window closes)
-    final = lambda: {(r["w"][:19].replace("T", " "), r["user"]): r["n"] for r in q("SELECT w, user, n FROM per5_final")}
+    final = lambda: {(r["w"][:19].replace("T", " "), r["user"]): r["n"] for r in q("SELECT w, user, n FROM per5")}
     model = {}
     for u, t in clicks:
         m = (t - base) // 60
@@ -6324,9 +6326,13 @@ def streams():
             model[(iso(base + start * 60), u)] = model.get((iso(base + start * 60), u), 0) + 1
     emitted = until(lambda: len(final()), len(model), secs=60)
     windows = final()
+    ends = q("SELECT count(*) AS n FROM per5 WHERE window_end <> w + INTERVAL '5 minutes'")
+    shown = q("SHOW CREATE MATERIALIZED VIEW per5")
     a.kill(); b.kill()
     checks = {"stream join: each pair once, whichever side came first": pairs == sorted(want),
-              "sliding windows: every window, every click it covers": windows == model}
+              "sliding windows: every window, every click it covers": windows == model,
+              "a sliding window ends its size after it starts, and SHOW CREATE writes its HOP back":
+                  ends == [{"n": 0}] and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')" in json.dumps(shown) and "EMIT FINAL" in json.dumps(shown)}
     out = {"passed": all(checks.values()), "checks": checks, "pairs": len(want), "windows": len(model)}
     print(json.dumps({"streams": out}))
     if not out["passed"]:
@@ -18293,6 +18299,33 @@ def waits():
     c3.execute("COMMIT")
     checks["a READ COMMITTED statement reads a commit made after BEGIN; REPEATABLE READ's reads don't move"] = (rc_before, rc_after, rr_before, rr_after) == (1000, 999, 1000, 1000)
 
+    # REPEATABLE READ's reads hold after tier rounds move later commits' rows into files (12-02: they were read once moved,
+    # round7's N3 under load): a key another session updated, a scan of its table, and an append table's new row, read again
+    # after 2 s of 0.5 s rounds. On the leader with the snapshot's rows in files already and with them still in the log
+    # (tiered with the update: the old version in the table's past), and through the follower. Its COMMIT is taken.
+    held = {}
+    for door, port, settle in (("leader", pga, True), ("leader, rows in the log", pga, False), ("follower", pgb, False)):
+        tag = door.split(",")[0] + ("_log" if not settle else "")
+        kt, apt, c0 = f"rr_k_{tag}", f"rr_a_{tag}", pg()
+        c0.execute(f"CREATE TABLE {kt} (id BIGINT PRIMARY KEY, v BIGINT)"); c0.execute(f"INSERT INTO {kt} VALUES (1, 0), (2, 0)")
+        c0.execute(f"CREATE TABLE {apt} (id BIGINT, v BIGINT)"); c0.execute(f"INSERT INTO {apt} VALUES (1, 0), (2, 0)")
+        if settle:
+            time.sleep(1.5)
+        cr = pg(port)
+        cr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        def read():
+            try:
+                return (cr.execute(f"SELECT v FROM {kt} WHERE id = 2").fetchone()[0], cr.execute(f"SELECT sum(v) FROM {kt}").fetchone()[0], tuple(cr.execute(f"SELECT count(*), sum(v) FROM {apt}").fetchone()))
+            except psycopg.Error as e:
+                return (getattr(e, "sqlstate", None), str(e)[:120])
+        before = read()
+        c0.execute(f"UPDATE {kt} SET v = 5 WHERE id = 2"); c0.execute(f"INSERT INTO {apt} VALUES (3, 7)")
+        time.sleep(2)
+        held[door] = {"before": before, "after": read(), "commit": code(cr, "COMMIT")}
+    info["rr_tiered"] = held
+    checks["REPEATABLE READ: a key another session updated, its table's sum and an append table's new row read as at the snapshot after tier rounds moved them into files (leader, rows in files or the log; follower)"] = \
+        all(h["before"] == h["after"] == (0, 0, (2, 0)) and h["commit"] == "ok" for h in held.values())
+
     # Each waiting for the other's row: the loop is refused at once; the other goes on when it ends.
     c1.execute("BEGIN"); c1.execute("UPDATE accounts SET balance = balance + 1 WHERE id = 10")
     c2.execute("BEGIN"); c2.execute("UPDATE accounts SET balance = balance + 1 WHERE id = 11")
@@ -27337,6 +27370,36 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (Spark's functions that are Pondra's SQL around their arguments, one rule each for F and spark.sql, the node's
+    # `sparksql/rules.rs`; Spark's string literals read as Spark reads them, and its encode; PySpark 4.0.1's answers)
+    one = spark.createDataFrame([(1,)], ["x"])
+    got["spark rules"] = tried(lambda: {
+        "spark.sql": [list(r) for r in spark.sql(
+            "SELECT lcase('SparkSql') AS a, locate('bar', 'foobarbar', 5) AS b, position('bar', 'foobarbar') AS c, get(array(1, 2, 3), -1) AS d, "
+            "sort_array(array('b', NULL, 'a'), false) AS e, equal_null(NULL, NULL) AS f, regexp_substr('Steven Jones', 'Ste(v|ph)en') AS g, "
+            "hex(encode('é', 'UTF-16')) AS h, regexp_replace('100-200', '\\\\d+', 'n') AS i, 'it\\'s' AS j, locate('', 'abc', 9) AS k").collect()],
+        "aggregates": [list(r) for r in spark.sql(
+            # (first, last and any_value of one value among NULLs: which row is first is the order the rows come in, which
+            # a node with several cores doesn't keep without an ORDER BY)
+            "SELECT count_if(col % 2 = 0) AS a, first(CASE WHEN col = 2 THEN col END, true) AS b, last(CASE WHEN col = 1 THEN col END, true) AS c, "
+            "any_value(CASE WHEN col = 3 THEN col END, true) AS d, "
+            "listagg(CAST(col AS STRING), '-') WITHIN GROUP (ORDER BY col DESC) AS e, every(col > -1) AS f, percentile(col, 0.5) AS g, std(col) AS h "
+            "FROM VALUES (NULL), (0), (1), (2), (3) AS tab(col)").collect()],
+        "regexp_replace": [list(r) for r in spark.sql("SELECT regexp_replace('100-200', '(\\\\d+)', '<$1>') AS a, regexp_replace('abcabc', 'b', 'X', 3) AS b").collect()],
+        "window": [list(r) for r in spark.sql("SELECT col, count_if(col > 0) OVER (ORDER BY col) AS n FROM VALUES (1), (0), (2) AS tab(col) ORDER BY col").collect()],
+        "F": [list(r) for r in one.select(F.locate("bar", F.lit("foobarbar"), 5), F.sort_array(F.array(F.lit(2), F.lit(1), F.lit(None)), asc=False),
+                                          F.hex(F.encode(F.lit("é"), "UTF-16"))).collect()],
+        "F names": one.select(F.locate("bar", F.lit("foobarbar"), 5), F.sort_array(F.array(F.lit(2), F.lit(1), F.lit(None)), asc=False)).columns,
+        "Pondra's SQL": q("SELECT spark_count_if(x > 1) AS n, spark_first(x, true) AS f, spark_lcase('AB') AS l FROM (VALUES (NULL), (2), (NULL)) t(x)"),
+        "refused": _raises_text(lambda: spark.sql("SELECT locate('a') AS a").collect()),
+    })
+    sr = got["spark rules"]
+    checks["Spark's functions that are Pondra's SQL around their arguments (lcase, locate and position, get, sort_array, equal_null, regexp_substr, regexp_replace of every match, count_if, first and last passing over NULLs, any_value, listagg WITHIN GROUP, every, percentile, std…) answer as Spark's through spark.sql, F and a window, one rule each; Spark's strings take its backslash escapes, and encode its charsets; Pondra's SQL has spark_count_if…"] = \
+        isinstance(sr, dict) and sr["spark.sql"] == [["sparksql", 7, 4, None, ["b", "a", None], True, "Steven", "FEFF00E9", "n-n", "it's", 1]] \
+        and len(sr["aggregates"]) == 1 and sr["aggregates"][0][:7] == [2, 2, 1, 3, "3-2-1-0", True, 1.5] and abs(sr["aggregates"][0][7] - 1.2909944487358056) < 1e-12 \
+        and sr["regexp_replace"] == [["<100>-<200>", "abcaXc"]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
+        and sr["F names"] == ["locate(bar, foobarbar, 5)", "sort_array(array(2, 1, NULL), false)"] \
+        and sr["Pondra's SQL"] == [{"n": 1, "f": 2, "l": "ab"}] and "locate takes 2 or 3 arguments, not 1" in sr["refused"]
     # (Spark's from_xml, schema_of_xml and to_xml: F's and spark.sql's one each, the node's spark_<name>; schema_of_xml of a
     # literal is from_xml's schema)
     xd = spark.createDataFrame([(1, "<p><a>1</a><a>2</a><b x='y'>t</b></p>"), (2, "<p>"), (3, None)], ["k", "v"])
