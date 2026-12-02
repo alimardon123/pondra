@@ -36,6 +36,7 @@ def expr(sql):
     if text == "*":  # (every column, no expression: `count(expr("*"))`)
         e = sql_expr(text)
         return Column(e.sql, e.name or text)
+    _zone_unread("expr")
     m = _ALIAS.fullmatch(sql)
     if m and _balanced(m.group(1)):
         text, name = m.group(1).strip(), m.group(2)
@@ -858,6 +859,17 @@ def _session_zone():
     zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
     zone = _SHORT_ZONES.get(zone, zone) if zone else None
     return None if zone is None or zone in _UTC else zone
+
+
+def _zone_unread(what):
+    """Spark SQL text (`spark.sql`, `expr`, `selectExpr`, a filter's text) is read by the node's Spark front, which doesn't
+    apply the session's zone yet: in one that isn't UTC, its text and parts would be read as UTC's and its fields be UTC's,
+    and then be shown in the zone (the 12-02 audit's H2). So it is refused there, until the node's front reads the zone."""
+    z = _session_zone()
+    if z is not None:
+        raise NotImplementedError(f"{what} with spark.sql.session.timeZone {z}: Spark SQL text doesn't read the session's time zone "
+                                  "yet, so its timestamps would be UTC's; write it with F's functions, which read the zone, or set "
+                                  "the zone to UTC")
 
 
 def _wall(sql):
@@ -2255,14 +2267,12 @@ def try_make_timestamp_ntz(years, months, days, hours, mins, secs):
 
 
 def current_timezone():
-    """The session's zone: set with spark.sql.session.timeZone. Unset, it is the machine's, which pondra doesn't read."""
+    """The session's zone, set with spark.sql.session.timeZone: UTC where it isn't set, as every function reads it (Spark's
+    is the machine's, which pondra doesn't read)."""
     from . import SparkSession
     session = SparkSession._active
     zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
-    if zone is None:
-        raise NotImplementedError("current_timezone(): the session's zone is the machine's, which pondra doesn't read; "
-                                  "set spark.sql.session.timeZone")
-    return Column(_lit(zone).sql, "current_timezone()")
+    return Column(_lit(zone or "UTC").sql, "current_timezone()")
 
 
 def date_from_unix_date(days):
