@@ -521,6 +521,19 @@ impl Stmt {
 
 /// Puts a materialized view's expectations (JSON) in its options, through OR REPLACE's and IF NOT
 /// EXISTS's wrappers; false for a statement that isn't a materialized view's.
+/// A materialized view's options (`view_when::strip`'s), given to its CREATE: false for any other statement.
+fn options_in(d: &mut crate::ddl::Ddl, more: &std::collections::BTreeMap<String, String>) -> bool {
+    use crate::ddl::Ddl;
+    match d {
+        Ddl::CreateMaterialized { options, .. } => {
+            options.extend(more.clone());
+            true
+        }
+        Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => options_in(then, more),
+        _ => false,
+    }
+}
+
 fn expect_in(d: &mut crate::ddl::Ddl, expect: &str) -> bool {
     use crate::ddl::Ddl;
     match d {
@@ -674,6 +687,22 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     // A view's key facts in its list, and ALTER VIEW … ADD | DROP CONSTRAINT (ADR-065 §2), which the parser doesn't take.
     if let Some(s) = crate::facts::parse(sql) {
         return Some(s);
+    }
+    // CREATE MATERIALIZED VIEW v … SCHEDULE '…' | AFTER task, … AS: when it moves (M17), which the parser doesn't take.
+    const MOVES: &str = "CREATE MATERIALIZED VIEW v SCHEDULE '1 minute' | AFTER task AS SELECT …";
+    match crate::view_when::strip(sql) {
+        Ok(Some((rest, when))) => {
+            return Some(match parse(&rest) {
+                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match options_in(&mut d[0], &when) {
+                    true => Stmt::Ddl(d),
+                    false => Stmt::Invalid(MOVES.into()),
+                },
+                Some(Stmt::Ddl(_)) | None => Stmt::Invalid(MOVES.into()),
+                Some(other) => other,
+            });
+        }
+        Ok(None) => {}
+        Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
     }
     // CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) ON VIOLATION DROP ROW, …): its
     // expectations (ADR-036 §2), which the parser doesn't take.
