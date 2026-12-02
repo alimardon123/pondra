@@ -44,6 +44,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
+    super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));

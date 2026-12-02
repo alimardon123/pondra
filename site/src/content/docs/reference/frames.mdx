@@ -248,6 +248,7 @@ Nothing runs until you ask for rows.
 | `show(n=20)` | print the first `n` rows as a text table |
 | `explain()` | Pondra's plan, and whether it would spread over the nodes. It works on a frame of any number of steps |
 | `watch()` | for a table or materialized view: its new rows as they commit |
+| `rows_behind(where=None, limit=None, **cell)` | the rows this frame's numbers are made of, each with its `_table`, `_row_id` and `_version`, as [`pondra.rows_behind`](/pondra/guides/measures/#the-rows-behind-a-number) gives them: each aggregate column is a measure of the frame's own rows. Each keyword of `cell` is a column and its value (`None` is `IS NULL`), `where` a condition added to them and `limit` the rows: `frame.rows_behind(region="north", limit=10)` |
 
 `rows()`, `item()` and `show()` work without pyarrow. `collect()`, `to_pandas()` and `to_polars()`
 need `pip install pyarrow`.
