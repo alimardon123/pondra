@@ -129,12 +129,11 @@ pub static PARTS: &[Part] = &[
     Part { name: "column", inside: &["table", "view", "materialized view", "external table"], about: "a named, typed field of every row", also: &["field", "attribute"] },
     Part { name: "key", inside: &["table", "view", "materialized view"], about: "PRIMARY KEY or UNIQUE: the columns that name a row", also: &["primary key", "identifier"] },
     Part { name: "link", inside: &["table", "view", "materialized view"], about: "FOREIGN KEY … NOT ENFORCED: a fact that one table's rows name another's", also: &["foreign key", "relationship", "reference"] },
-    Part { name: "check", inside: &["table"], about: "CHECK: a condition every row written must meet", also: &["constraint"] },
+    Part { name: "check", inside: &["table", "materialized view"], about: "CHECK: a condition every row must hold (its write fails, or a view's ON VIOLATION DROP ROW leaves the row out); a view's EXPECT: one its rows should hold (kept and counted)", also: &["constraint", "expectation", "data quality check", "assertion"] },
     Part { name: "parameter", inside: &["function", "macro", "table function", "procedure"], about: "an argument a routine takes, with its type and default", also: &["argument"] },
     Part { name: "label", inside: &["type"], about: "one value an enum type allows", also: &["enum value"] },
     Part { name: "measure", inside: &["view"], about: "an aggregate a view keeps, worked out at each query's own grain: MEASURE(m)", also: &["metric", "KPI", "semantic model", "calculated measure"] },
     Part { name: "question", inside: &["schema", "view"], about: "a question in words and the query that answers it, naming its numbers with MEASURE(…): what agents learn from", also: &["verified query", "sample question", "example query"] },
-    Part { name: "expectation", inside: &["materialized view"], about: "a condition a view's new rows are counted against, and kept, dropped or failed by", also: &["data quality check", "assertion"] },
 ];
 
 /// The patterns: ways of using objects and parts together, nothing stored, listed beside the kinds.
@@ -703,14 +702,15 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     s
 }
 
-/// An expectation as a view's `CREATE` writes it, after its name: a check that fails the flush, or
-/// an expectation that keeps or drops the rows that break it.
+/// A check as a view's `CREATE` writes it, after its name: `CHECK` must hold (its write fails, or with `ON VIOLATION DROP
+/// ROW` its row is left out), `EXPECT` should hold (its row is kept and counted). A view stored with `EXPECT … ON
+/// VIOLATION DROP ROW` is written in the CHECK form, which means the same (M19).
 pub(crate) fn expect_sql(e: &crate::views::Expect) -> String {
     use crate::views::OnViolation;
     match e.on {
         OnViolation::Fail => format!("CHECK ({})", e.check),
         OnViolation::Keep => format!("EXPECT ({})", e.check),
-        OnViolation::Drop => format!("EXPECT ({}) ON VIOLATION DROP ROW", e.check),
+        OnViolation::Drop => format!("CHECK ({}) ON VIOLATION DROP ROW", e.check),
     }
 }
 
@@ -726,10 +726,17 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         return format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{sql}");
     }
     let mut with: Vec<String> = vec![];
+    let mut after = String::new();
     if let Some(e) = &v.emit {
-        with.push(format!("window = {}, size_secs = {}", literal(&e.window), e.size_secs));
-        with.extend(e.slide_secs.map(|s| format!("slide_secs = {s}")));
-        with.extend((e.lateness_secs > 0).then(|| format!("lateness_secs = {}", e.lateness_secs)));
+        match e.slide_secs {
+            Some(slide) => {
+                with.push(format!("window = {}, size_secs = {}, slide_secs = {slide}", literal(&e.window), e.size_secs));
+                with.extend((e.lateness_secs > 0).then(|| format!("lateness = '{}'", span(e.lateness_secs))));
+            }
+            // (a tumbling window's options are retired, M16: the view is its query's rows, kept as they come, and its
+            // `_final` table, each window once, is now a view of its own, the query ending EMIT FINAL)
+            None => after = format!("\n-- each window once, when it's over (as {name}_final has it): a view of its own, this query ending EMIT FINAL"),
+        }
     }
     if let Some(jn) = &v.join {
         with.push("join = 'streams'".into());
@@ -746,7 +753,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
     let query = crate::authored::Authored::of(&v.authored, v.query()).map_or_else(|| crate::views::shown(v.query()), str::to_string); // (as written: `authored.rs`)
-    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}")
+    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}{after}")
 }
 
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.
@@ -1462,6 +1469,20 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view made with the retired window options (M16) is shown without them: its query, kept as rows come, and a note
+    /// that each window once is now EMIT FINAL's; a sliding window keeps its options, its lateness written as a time.
+    #[test]
+    fn a_view_made_with_retired_options_is_shown_in_the_new_form() {
+        // (the view as its catalog entry holds it, read back)
+        let shown = |name: &str, emit: serde_json::Value| materialized_sql(name, &serde_json::from_value(serde_json::json!({
+            "source": "clicks", "sql": "SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM clicks GROUP BY 1", "emit": emit})).unwrap(), None);
+        let tumbling = shown("per_minute", serde_json::json!({"window": "w", "size_secs": 60, "lateness_secs": 10}));
+        assert!(tumbling.starts_with("CREATE MATERIALIZED VIEW per_minute AS\nSELECT date_bin") && tumbling.ends_with("(as per_minute_final has it): a view of its own, this query ending EMIT FINAL"), "{tumbling}");
+        assert!(!tumbling.contains("size_secs") && !tumbling.contains("window ="), "{tumbling}");
+        let sliding = shown("per5", serde_json::json!({"window": "w", "size_secs": 300, "slide_secs": 60, "lateness_secs": 10}));
+        assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 WITH (window = 'w', size_secs = 300, slide_secs = 60, lateness = '10 seconds') AS"), "{sliding}");
+    }
 
     /// `COMMENT ON DATABASE` takes this lake's own name, and `own_comment` reads what it says (MCP's opening words end
     /// with it, A2); another name is no database here, and `IS NULL` takes it away.

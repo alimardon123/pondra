@@ -325,14 +325,14 @@ def names(con):
               "…materialized=True keeps it up to date, from SQL or a frame": kind("n_live") == "materialized",
               "…all three answer alike": all(con.table(v).sort("user").rows() == want for v in ("n_plain", "n_live", "n_frame"))}
     try:
-        con.table("orders").to_view("n_bad", window="w")
+        con.table("orders").to_view("n_bad", refresh="full")
         checks["options without materialized=True are refused"] = False
     except ValueError:
         checks["options without materialized=True are refused"] = True
     with warnings.catch_warnings(record=True) as said:
         warnings.simplefilter("always")
-        con.view("n_old", "SELECT date_bin(INTERVAL '1 day', ts) AS w, count(*) AS n FROM orders GROUP BY w", window="w", size_secs=86400)
-    checks["0.22's db.view(…, window=…): still materialized, with a warning"] = kind("n_old") == "materialized" and any(issubclass(w.category, DeprecationWarning) for w in said)
+        con.view("n_old", per_user, refresh="full")
+    checks["0.22's db.view(…, options): still materialized, with a warning"] = kind("n_old") == "materialized" and any(issubclass(w.category, DeprecationWarning) for w in said)
     con.write_table("w_rows", pd.DataFrame({"id": [1, 2, 3]}))
     con.write_table("w_rows", con.table("w_rows").filter(col("id") > 2), mode="append")
     checks["db.write_table: pandas data, then a frame, as a frame's write_table"] = con.table("w_rows").sort("id").rows() == [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 3}]
