@@ -30,6 +30,9 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
 };
 
 fn add(ctx: SessionContext) -> SessionContext {
+    // (what one value built whole outside the pool may hold, as string_agg's group: sequence's arrays, an XML document's
+    // nodes; 12-02 audit M8)
+    let cap = crate::string_agg::cap(ctx.state_ref().read().config());
     let more = spark_functions();
     more.scalar.iter().chain(&more.shared).for_each(|f| { ctx.register_udf(f.clone()); });
     more.aggregate.iter().for_each(|f| { ctx.register_udaf(f.clone()); });
@@ -44,7 +47,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
-    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(crate::string_agg::cap(ctx.state_ref().read().config())))); // (held to the session's share of query memory, as string_agg's group is)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
@@ -63,9 +66,9 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
     ctx.register_udaf(super::moments::SparkProduct::udaf());
-    super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a))); });
-    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new()));
-    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkSchemaOfXml::new()));
+    super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a, cap))); });
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new(cap)));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkSchemaOfXml::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkToXml::new()));
     ctx
 }
@@ -132,6 +135,23 @@ fn renamed(f: &Arc<ScalarUDF>) -> ScalarUDF {
     ScalarUDF::new_from_impl(Renamed { name: format!("spark_{}", f.name()), inner: f.clone() })
 }
 
+/// datafusion-spark's ANSI errors as Spark names them: an index past `elt`'s values is `[INVALID_ARRAY_INDEX]` and an
+/// overflow (`abs`, `negative`, `mod`…) `[ARITHMETIC_OVERFLOW]`, both SQLSTATE 22003, as PySpark 4.0.1's are.
+fn spark_error(e: datafusion::common::DataFusionError) -> datafusion::common::DataFusionError {
+    let m = e.message().into_owned();
+    let m = m.strip_prefix("Compute error: ").unwrap_or(&m); // (Arrow's kind of error, not Spark's words)
+    let said = if m.starts_with('[') {
+        return e;
+    } else if m.contains(" is out of bounds. The array has ") {
+        format!("[INVALID_ARRAY_INDEX] {m} Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.")
+    } else if m.to_lowercase().contains("overflow") {
+        format!("[ARITHMETIC_OVERFLOW] {m}")
+    } else {
+        return e;
+    };
+    datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", said)))
+}
+
 impl ScalarUDFImpl for Renamed {
     fn name(&self) -> &str {
         &self.name
@@ -159,10 +179,10 @@ impl ScalarUDFImpl for Renamed {
             args.config_options = Arc::new(ansi);
         }
         if self.inner.name() != SIZE {
-            return self.inner.invoke_with_args(args);
+            return self.inner.invoke_with_args(args).map_err(spark_error);
         }
         let (of, n) = (args.args[0].clone(), args.number_rows);
-        let sizes = self.inner.invoke_with_args(args)?.to_array(n)?;
+        let sizes = self.inner.invoke_with_args(args).map_err(spark_error)?.to_array(n)?;
         let of = of.to_array(n)?;
         let nulls = datafusion::arrow::buffer::NullBuffer::union(sizes.nulls(), of.logical_nulls().as_ref());
         let sizes = sizes.to_data().into_builder().nulls(nulls).build()?;
@@ -1130,9 +1150,13 @@ mod tests {
     #[tokio::test]
     async fn spark_s_functions_run_with_ansi_on() {
         let ctx = super::add(datafusion::prelude::SessionContext::new());
-        for (sql, said) in [("SELECT elt(4, 'a', 'b')", "out of bounds"), ("SELECT spark_abs(CAST(-2147483648 AS INT))", "overflow on abs")] {
-            let e = text_of(&ctx, sql).await.err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(e.contains(said), "{sql}: {e}");
+        for (sql, said) in [
+            ("SELECT elt(4, 'a', 'b')", "[INVALID_ARRAY_INDEX] The index 4 is out of bounds. The array has 2 elements. Use the SQL function `get()`"),
+            ("SELECT spark_abs(CAST(-2147483648 AS INT))", "[ARITHMETIC_OVERFLOW] Int32 overflow on abs"),
+        ] {
+            let e = text_of(&ctx, sql).await.err().map(|e| anyhow::anyhow!(e)).unwrap_or_else(|| anyhow::anyhow!(""));
+            assert!(e.to_string().contains(said), "{sql}: {e}");
+            assert_eq!(crate::codes::of(&e), "22003", "{sql}: Spark's SQLSTATE");
         }
         for (sql, said) in [
             ("SELECT elt(2, 'a', 'b')", "b"),
