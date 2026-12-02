@@ -87,8 +87,8 @@ fn release(h: &mut Held, mut rows: usize) {
     h.reservation.shrink(freed.min(h.reservation.size())); // (`shrink` panics past what it holds)
 }
 
-/// Plans every window between its counting pair. The last physical rule (`optimize::physical_rules`): nothing after it
-/// moves a window.
+/// Plans every window between its counting pair. The last physical rule that moves anything (`optimize::physical_rules`):
+/// nothing after it moves a window (only `few_groups::FewGroups` comes after, wrapping a partial aggregate where it is).
 #[derive(Debug)]
 pub struct Windows;
 
@@ -767,9 +767,12 @@ mod tests {
         Ok(())
     }
 
+    /// Nothing after it moves a window: only `few_groups::FewGroups`, which wraps a partial aggregate where it is.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
-        assert_eq!(crate::optimize::physical_rules().last().unwrap().name(), "held_windows");
+        let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
+        let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
+        assert_eq!(names[at + 1..], ["few_groups"], "{names:?}");
     }
 
     /// DataFusion's own physical rules, plus `LeanSorts` when `lean`, and `Windows` last as `physical_rules` ends

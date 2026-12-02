@@ -947,6 +947,71 @@ mod tests {
         (app, marks)
     }
 
+    /// `ALTER TABLE … ADD PRIMARY KEY` (step 10, T5): a key two rows give is refused (23505) and so is a NULL one (23502), the
+    /// table as it was; then the table is made again as a keyed one with its rows, its ALWAYS identity numbering on by its own
+    /// sequence, and from then on a plain INSERT of a key it holds is refused. A second key is refused (42P16), and so is a column
+    /// it hasn't (42703).
+    #[test]
+    fn an_added_primary_key_writes_the_table_again_under_it() {
+        // (its steps are statements run inside the ALTER's own (`add_key_on_node`), as a CREATE OR REPLACE's are: in a debug
+        // build two statements' frames pass the 8 MiB a node's thread has, as `page.rs`'s joined steps do)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(added_primary_key_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn added_primary_key_steps() {
+        use crate::auth::Principal;
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let code = |r: anyhow::Result<serde_json::Value>| r.err().map(|e| (crate::codes::of(&e).to_string(), format!("{e:#}"))).expect("refused");
+            run("CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY, k BIGINT, w VARCHAR)").await.unwrap();
+            run("ALTER TABLE t RENAME COLUMN w TO v").await.unwrap();
+            run("COMMENT ON COLUMN t.v IS 'what it says'").await.unwrap();
+            crate::format::require(&app.lake, crate::format::LISTS, "a table's columns").await.unwrap(); // (a column's meaning needs format 6)
+            run("ALTER TABLE t ALTER COLUMN v SET (label = 'Value')").await.unwrap();
+            run("INSERT INTO t (k, v) VALUES (1, 'a'), (2, 'b'), (2, 'c')").await.unwrap();
+            let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (k)").await);
+            assert_eq!(c, "23505", "{said}");
+            assert!(said.contains("could not create unique index \"t_pkey\": Key (k)=(2) is duplicated"), "{said}");
+            run("DELETE FROM t WHERE v = 'c'").await.unwrap();
+            run("INSERT INTO t (k, v) VALUES (NULL, 'n')").await.unwrap();
+            let (c, said) = code(run("ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (k)").await);
+            assert_eq!((c.as_str(), said.as_str()), ("23502", "column \"k\" of relation \"t\" contains null values"));
+            let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (nope)").await);
+            assert_eq!(c, "42703", "{said}");
+            let was = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert!(was.key.is_empty(), "refused: as it was");
+            assert!(was.list().columns.iter().find(|c| c.name == "v").is_some_and(|c| c.about.is_some()), "its label held, though its entry was written before the lake rose to format 6");
+            run("DELETE FROM t WHERE k IS NULL").await.unwrap();
+            run("ALTER TABLE t ADD PRIMARY KEY (k)").await.unwrap();
+            let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert_eq!(m.key, vec!["k".to_string()]);
+            let id = |m: &crate::store::TableMeta| m.list().columns.iter().find(|c| c.name == "id").and_then(|c| c.identity.clone()).map(|i| (i.always, i.sequence));
+            assert_eq!(id(&m), id(&was), "its identity, ALWAYS, by the same sequence");
+            assert!(m.list().columns.iter().find(|c| c.name == "v").is_some_and(|c| c.about.is_some()), "its column's label kept");
+            let comment = app.lake.cat.get::<String>(&crate::objects::comment_key("column", "t/v")).await.unwrap();
+            assert_eq!(comment.as_deref(), Some("what it says"), "its renamed column's comment, under the name it is stored by now");
+            run("INSERT INTO t (k, v) VALUES (3, 'd')").await.unwrap();
+            let (c, said) = code(run("INSERT INTO t (k, v) VALUES (1, 'x')").await);
+            assert_eq!(c, "23505", "a key it holds: {said}");
+            let b = app.query("SELECT id, k FROM t ORDER BY k", Some("0"), &node.scope).await.unwrap();
+            let ids: Vec<(i64, i64)> = b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i)))).collect();
+            assert_eq!(ids, vec![(1, 1), (2, 2), (5, 3)], "its rows, and the next number after the four taken");
+            let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (v)").await);
+            assert_eq!((c.as_str(), said.as_str()), ("42P16", "multiple primary keys for table \"t\" are not allowed"));
+            marks.abort();
+        })
+        .await
+    }
+
     /// A guest's lake keeps no answer for its later pages (`pages::keep`): the guest ends with its statement, so an
     /// `agent` answer `pondra sql` prints names no `pages` id nobody could read (12-01 audit L12).
     #[tokio::test]
@@ -1464,6 +1529,49 @@ mod tests {
             crate::statement::run_rows(&app, req, crate::statement::How::NONE, who).await.unwrap_or_else(|e| panic!("RESTORE: {e:#}"));
             assert_eq!(rows("SELECT id, v FROM k ORDER BY id".into()).await, want, "restored to version {at}");
             assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {last}) ORDER BY id")).await, model, "and its past before the restore stays");
+        })
+        .await
+    }
+
+    /// 12-02 audit M1: a view with measures its asker may not read is no view with measures to them. `pondra.rows_behind`
+    /// and `pondra.measures` of it, and a read of its measures, are answered as for a name nobody made, never written over
+    /// the tables under it, which the asker may read: those would show the view's measures and the rows its own rights
+    /// hide. One who may read it reads all three.
+    #[tokio::test]
+    async fn a_view_one_may_not_read_shows_no_measures() {
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "INSERT INTO orders VALUES ('north', 5), ('south', 7)",
+                        "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders WHERE amount > 6"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let granted = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("orders".into()), columns: vec![], rows: None }])));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: granted, ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            // (as every door runs a statement, `statement::run`: MCP's query tool's way)
+            let read = |sql: &'static str, who: crate::auth::Principal| {
+                let app = &app;
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+                    anyhow::Ok(crate::statement::whole(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)
+                }
+            };
+            let forms = [("SELECT * FROM pondra.rows_behind(sales.revenue)", "SELECT * FROM pondra.rows_behind(nope.revenue)"),
+                         ("SELECT * FROM pondra.measures('sales', ['revenue'])", "SELECT * FROM pondra.measures('nope', ['revenue'])"),
+                         ("SELECT region, MEASURE(revenue) FROM sales GROUP BY region", "SELECT region, MEASURE(revenue) FROM nope GROUP BY region")];
+            for (sql, none) in forms {
+                // (to ann, the view is as one that isn't there: the same answer as a name nobody made)
+                let e = read(sql, ann.clone()).await.expect_err(sql);
+                let not_there = read(none, node.clone()).await.expect_err(none);
+                assert_eq!(crate::codes::of(&e), crate::codes::of(&not_there), "{sql}: {e:#}; {none}: {not_there:#}");
+                assert!(!format!("{e:#}").contains("amount > 6"), "{sql}: {e:#}");
+                let rows: usize = read(sql, node.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).iter().map(|b| b.num_rows()).sum();
+                assert_eq!(rows, 1, "{sql}: one who may read the view");
+            }
+            let rows: usize = read("SELECT * FROM orders", ann.clone()).await.unwrap().iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 2, "the table, as granted");
         })
         .await
     }
