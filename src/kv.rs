@@ -69,8 +69,10 @@ pub(crate) const FENCED: &str = "fenced out by a newer writer";
 ///
 /// A follower sees the leader's commits on the leader's stream, and its store's reader polls the bucket beside it (for
 /// what the stream missed, and to let go of what it held inline: `store::FOLLOWER_POLL`), asking only for what the leader
-/// says changed (`published`, `heard`). A store that can say when it changed itself (a database's notifications) would
-/// answer through the same two methods.
+/// says changed (`published`, `heard`). Both are optional: a store that keeps their defaults works as it is, its
+/// readers polling on their own; one that overrides them lets an idle follower ask nothing until the leader says
+/// something changed. A store that can say when it changed itself (a database's notifications, as Postgres's LISTEN)
+/// would answer through the same two methods.
 #[async_trait::async_trait]
 pub(crate) trait Kv: crate::ledger::Charged {
     /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
