@@ -121,25 +121,31 @@ export const ICONS = {
 export const icon = (name, cls = 'ic', size = { tg: 13, kk: 12 }[cls] || 16) => h('span', { class: cls, 'aria-hidden': 'true', html: svg(name, size) });
 export const svg = (name, size = 16, sw = 1.7) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.t_other}</svg>`;
 /** A column type's kind — text, number, decimal, date, time, true/false, JSON-like, list, bytes —
- * and its icon, coloured by the kind (`--t-text`, …). */
+ * and its icon, coloured by the kind (`--t-text`, …). `t` is a type as the node names it: by its SQL name in the
+ * catalog (`information_schema`, `DESCRIBE`: `BIGINT`, `VARCHAR[]`), or Arrow's in an answer's columns (`Int64`). */
 export function typeKind(t = '') {
-  return /^(U?Int)/.test(t) ? 'num' : /^(Float|Decimal)/.test(t) ? 'dec' : /^(Utf8|LargeUtf8|Utf8View|Dictionary)/.test(t) ? 'text' : /^Date/.test(t) ? 'date'
-    : /^(Timestamp|Time|Duration|Interval)/.test(t) ? 'time' : /^Boolean/.test(t) ? 'bool' : /\[\]$|^(Large|FixedSize)?List/.test(t) ? 'list' : /^(Struct|Map)/.test(t) ? 'json' : /Binary/.test(t) ? 'bin' : 'other';
+  return /\[\d*\]$|^((Large|FixedSize)?List|VECTOR\()/.test(t) ? 'list' : /^(U?Int\d|(TINY|SMALL|BIG)?INT(EGER)?\b)/.test(t) ? 'num'
+    : /^(Float|Decimal|DOUBLE|REAL|DECIMAL)/.test(t) ? 'dec' : /^(Utf8|LargeUtf8|Utf8View|Dictionary|VARCHAR)/.test(t) ? 'text' : /^(Date|DATE)/.test(t) ? 'date'
+    : /^(Timestamp|Time|Duration|Interval|TIME|INTERVAL)/.test(t) ? 'time' : /^(Boolean|BOOLEAN)/.test(t) ? 'bool' : /^(Struct|Map|STRUCT|MAP)/.test(t) ? 'json'
+    : /Binary|^BYTEA/.test(t) ? 'bin' : 'other';
 }
 export const typeIcon = t => 't_' + typeKind(t);
 export const typeMark = t => h('span', { class: 'ty-i k-' + typeKind(t), 'aria-hidden': 'true', html: svg(typeIcon(t), 13, 2) });
 
-/** Arrow's name for a type, as SQL names it. */
+/** A type by its SQL name, as the node names it (`answer::sql_name`): Arrow's (an answer's columns) turned to it, and
+ * a SQL name (the catalog's) as it is. */
 export function sqlType(t = '') {
   const b = (t.match(/^\w+/) || [t])[0];
   if (t.endsWith('[]')) return sqlType(t.slice(0, -2)) + '[]';
-  if (b === 'Timestamp') return /,/.test(t) && !/None\)/.test(t) ? 'TIMESTAMPTZ' : 'TIMESTAMP';
-  if (/^Decimal/.test(b)) { const p = t.match(/\((\d+),\s*(-?\d+)\)/); return p ? `DECIMAL(${p[1]},${p[2]})` : 'DECIMAL'; }
+  if (b === 'Timestamp') { const tz = /,/.test(t) && !/None\)/.test(t), u = (t.match(/^Timestamp\((\w+)/) || [])[1]; return `TIMESTAMP${{ Second: '(0)', s: '(0)', Millisecond: '(3)', ms: '(3)', Nanosecond: '(9)', ns: '(9)' }[u] || ''}${tz ? ' WITH TIME ZONE' : ''}`; }
+  if (/^Decimal/.test(b)) { const p = t.match(/\((\d+),\s*(-?\d+)\)/); return p ? `DECIMAL(${p[1]}, ${p[2]})` : 'DECIMAL'; }
+  const fixed = t.match(/^FixedSizeList\((\d+) x (?:nullable |non-null )?(.+)\)$/); // (a VECTOR(n) is Float32's: one spelling, pgvector's)
+  if (fixed) return fixed[2] === 'Float32' ? `VECTOR(${fixed[1]})` : `${sqlType(fixed[2])}[${fixed[1]}]`;
   if (/^(Large|FixedSize)?List/.test(b)) { const i = t.match(/\((?:nullable |non-null )?(?:Field \{[^}]*data_type: )?(\w+[^,)]*)/); return (i ? sqlType(i[1]) : '') + '[]'; }
-  const m = { Int8: 'TINYINT', Int16: 'SMALLINT', Int32: 'INT', Int64: 'BIGINT', UInt8: 'UTINYINT', UInt16: 'USMALLINT', UInt32: 'UINT', UInt64: 'UBIGINT', Float16: 'HALF', Float32: 'REAL', Float64: 'DOUBLE', Utf8: 'VARCHAR', LargeUtf8: 'VARCHAR', Utf8View: 'VARCHAR', Boolean: 'BOOLEAN', Date32: 'DATE', Date64: 'DATE', Binary: 'BYTEA', LargeBinary: 'BYTEA', BinaryView: 'BYTEA', FixedSizeBinary: 'BYTEA', Null: 'NULL', Time32: 'TIME', Time64: 'TIME', Interval: 'INTERVAL', Duration: 'INTERVAL', Struct: 'STRUCT', Map: 'MAP', Dictionary: 'VARCHAR' };
+  const m = { Int8: 'TINYINT', Int16: 'SMALLINT', Int32: 'INT', Int64: 'BIGINT', UInt8: 'TINYINT UNSIGNED', UInt16: 'SMALLINT UNSIGNED', UInt32: 'INT UNSIGNED', UInt64: 'BIGINT UNSIGNED', Float16: 'REAL', Float32: 'REAL', Float64: 'DOUBLE', Utf8: 'VARCHAR', LargeUtf8: 'VARCHAR', Utf8View: 'VARCHAR', Boolean: 'BOOLEAN', Date32: 'DATE', Date64: 'DATE', Binary: 'BYTEA', LargeBinary: 'BYTEA', BinaryView: 'BYTEA', FixedSizeBinary: 'BYTEA', Null: 'NULL', Time32: 'TIME', Time64: 'TIME', Interval: 'INTERVAL', Duration: 'INTERVAL', Struct: 'STRUCT', Map: 'MAP', Dictionary: 'VARCHAR' };
   return m[b] || t;
 }
-export const numeric = t => /^(U?Int|Float|Decimal)/.test(t || '');
+export const numeric = t => /^(num|dec)$/.test(typeKind(t || ''));
 
 // ------------------------------------------------------------------ the API: registries and events
 const hooks = new Map();

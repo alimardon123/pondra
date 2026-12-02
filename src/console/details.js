@@ -30,12 +30,12 @@ export function statView(s) {
  * commonest values of each (at most 24 columns), each shown in its box's `.ps` as it comes. */
 const iso = v => typeof v === 'string' ? v.replace(/^(\d{4}-\d\d-\d\d)T(\d)/, '$1 $2') : v; // (a time as the grid shows it: a space, not a T)
 export async function profile(from, all, boxes, btn, params) {
-  const cols = all.slice(0, 24), q = ident, simple = c => !/^(List|LargeList|FixedSizeList|Struct|Map|Binary|LargeBinary|BinaryView)|\[\]$/.test(c.d), label = btn.lastChild.textContent;
+  const cols = all.slice(0, 24), q = ident, simple = c => !/^(List|LargeList|FixedSizeList|Struct|Map|Binary|LargeBinary|BinaryView|STRUCT|MAP|BYTEA|VECTOR)|\[\d*\]$/.test(c.d), label = btn.lastChild.textContent;
   const rows = async sql => { const r = await run(sql, undefined, params); return r.kind === 'rows' ? r.rows.map(a => Object.fromEntries(r.columns.map((c, i) => [c.name, a[i]]))) : []; };
   const t = { q: from };
   btn.disabled = true; btn.lastChild.textContent = 'Profiling…';
   try {
-    const distinct = c => /^Float/.test(c.d) ? `CAST(${q(c.n)} AS VARCHAR)` : q(c.n); // (DataFusion's approx_distinct takes no floats)
+    const distinct = c => /^(Float|DOUBLE|REAL)/.test(c.d) ? `CAST(${q(c.n)} AS VARCHAR)` : q(c.n); // (DataFusion's approx_distinct takes no floats)
     const parts = cols.flatMap((c, i) => [`count(${q(c.n)}) AS "v${i}"`, simple(c) ? `approx_distinct(${distinct(c)}) AS "d${i}"` : `NULL AS "d${i}"`,
       simple(c) ? `CAST(min(${q(c.n)}) AS VARCHAR) AS "lo${i}"` : `NULL AS "lo${i}"`, simple(c) ? `CAST(max(${q(c.n)}) AS VARCHAR) AS "hi${i}"` : `NULL AS "hi${i}"`]);
     const [a] = await rows(`SELECT count(*) AS n, ${parts.join(', ')} FROM ${t.q}`);
