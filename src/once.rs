@@ -54,7 +54,7 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: no window, session, join or history options with it")));
     }
     if !o.expect.is_empty() {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put expectations on a view of the rows before it")));
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
     if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none()) {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or with a lag")));

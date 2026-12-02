@@ -91,8 +91,9 @@ pub struct Once {
 /// An expectation, as Databricks' pipelines have them: a condition each of a view's rows should
 /// meet, checked as they are written. A row breaks it when the condition is false (NULL passes, as
 /// with Postgres's CHECK). `CONSTRAINT c CHECK (…)` fails the write that brings such a row;
-/// `EXPECT (…)` keeps it and counts it; `ON VIOLATION DROP ROW | FAIL` says which, for either.
-/// Counted in `pondra$expectations`, committed with the rows (`pondra.expectations`).
+/// `EXPECT (…)` keeps it and counts it, and takes no `ON VIOLATION` (M19); `CHECK (…) ON VIOLATION DROP ROW` leaves it out.
+/// Counted in `pondra$expectations`, committed with the rows (`pondra.checks`). A check given no name is named from its
+/// condition (`check_name`, M1).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Expect {
     pub name: String,
@@ -358,6 +359,12 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
     if !is(i, Token::LParen) {
         return Ok(None);
     }
+    // (its own name, the last part: what a check given no name is named after, `check_name`)
+    let view = match solid.get(i - 1).map(|&j| &tokens[j]) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_lowercase(),
+        Some(Token::Word(w)) => w.value.clone(),
+        _ => String::new(),
+    };
     let (open, mut items, mut item, mut depth) = (i, vec![], vec![], 0);
     let close = loop {
         i += 1;
@@ -409,6 +416,11 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
         }
         ensure!(end > start + 1 && is(end, Token::RParen), "{} (…): a condition", word(k));
         let rest: Vec<String> = (end + 1..=*it.last().unwrap_or(&end)).map(word).collect();
+        // (EXPECT should hold: its row is kept and counted, nothing else. Leaving the row out or failing the write is
+        // CHECK's, which must hold: M19, his yes 12-02)
+        if !rest.is_empty() && on == OnViolation::Keep {
+            return Err(coded("42601", "EXPECT (…) should hold: a row that breaks it is kept and counted, and takes no ON VIOLATION. CHECK (…) must hold: write CHECK (…) ON VIOLATION DROP ROW to leave such a row out, or CHECK (…) to fail its write"));
+        }
         let on = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             [] => on,
             ["ON", "VIOLATION", "DROP", "ROW"] => OnViolation::Drop,
@@ -416,7 +428,8 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
             _ => bail!("after {} (…): ON VIOLATION DROP ROW, or ON VIOLATION FAIL", word(k)),
         };
         let check = crate::grouping::expression(&text(start + 1, end - 1)).into_owned(); // (grouped once, here: every write runs it)
-        expect.push(Expect { name: name.unwrap_or_else(|| format!("expectation_{}", expect.len() + 1)), check, on });
+        let name = name.unwrap_or_else(|| check_name(&view, &check, on, &expect));
+        expect.push(Expect { name, check, on });
     }
     if expect.is_empty() {
         return Ok(None);
@@ -424,6 +437,26 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>)>> {
     let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
     let rest = tokens[solid[close] + 1..].iter().map(|t| t.to_string()).collect::<String>();
     Ok(Some((format!("{}{list}{rest}", text(0, open - 1)), expect)))
+}
+
+/// A check's name when it is given none (M1): Postgres's, the view's name, the condition's first column, and `check`
+/// (`orders_amount_check`), or `expect` for an EXPECT; a number after it when the view has one so named already.
+fn check_name(view: &str, check: &str, on: OnViolation, taken: &[Expect]) -> String {
+    use datafusion::sql::sqlparser::{ast::Expr, dialect::GenericDialect, parser::Parser};
+    let mut column = None;
+    if let Ok(e) = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()) {
+        let _ = crate::walk::visit_expressions(&e, |x| {
+            column = match x {
+                Expr::Identifier(i) => Some(crate::text::ident(i)),
+                Expr::CompoundIdentifier(p) => p.last().map(crate::text::ident),
+                _ => None,
+            };
+            if column.is_some() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+    }
+    let word = if on == OnViolation::Keep { "expect" } else { "check" };
+    let base = [Some(view.to_string()).filter(|v| !v.is_empty()), column, Some(word.to_string())].into_iter().flatten().collect::<Vec<_>>().join("_");
+    (0..).map(|n| if n == 0 { base.clone() } else { format!("{base}{n}") }).find(|c| !taken.iter().any(|e| e.name == *c)).unwrap_or(base)
 }
 
 /// A session view's bound: no session still open starts before this (µs).
@@ -661,7 +694,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         _ => None,
     };
     ensure!(history.is_none() || (sessions.is_none() && join.is_none() && emit.is_none()), "a history view keeps each version as it comes: not with windows, sessions or a stream join");
-    ensure!(expect.is_empty() || (sessions.is_none() && join.is_none() && emit.is_none()), "expectations check a view's rows as it writes them: a view that emits windows or sessions, or joins streams, writes them later. Put them on a view before it");
+    ensure!(expect.is_empty() || (sessions.is_none() && join.is_none() && emit.is_none()), "checks test a view's rows as it writes them: a view that emits windows or sessions, or joins streams, writes them later. Put them on a view before it");
     // (a view kept by key, or one that follows such a view row by row: its rows are replaced as their groups are worked out again)
     let replaced_by = replaced(lake, &source).await?;
     if let (Some(k), Some(_)) = (&replaced_by, &sessions) {
@@ -691,11 +724,11 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, from.clone(), query_written.clone(), scope);
     let whole = |why: String| rerun(crate::rerun::How::Full, Some(format!("{why}: the whole query is run again")));
     if let Some(how) = refresh.filter(|r| *r != Refresh::Incremental) {
-        ensure!(plain, "a view that runs its query again writes its rows as it works them out: not with windows, EMIT FINAL, history or expectations");
+        ensure!(plain, "a view that runs its query again writes its rows as it works them out: not with windows, EMIT FINAL, history or checks");
         return rerun(if how == Refresh::Full { crate::rerun::How::Full } else { crate::rerun::How::ByKey }, None).await;
     }
     if let Some(why) = only_whole {
-        ensure!(plain && refresh.is_none(), "{why}: make {name} from {source}'s own source, or let it run its query again (no refresh = 'incremental', windows, history or expectations)");
+        ensure!(plain && refresh.is_none(), "{why}: make {name} from {source}'s own source, or let it run its query again (no refresh = 'incremental', windows, history or checks)");
         return whole(why).await;
     }
     // A GROUP BY whose answers need a last step (avg, HAVING, …): its table keeps the partial
@@ -737,7 +770,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     };
     // (a query that looks across its source's rows, which each write's rows alone can't answer)
     if let Some(what) = crate::rerun::across(&plan, &source) {
-        ensure!(plain && refresh.is_none(), "{what}: a view kept from each write's rows can't answer it, and one that runs its query again (refresh = 'full') can't have windows, EMIT FINAL, history or expectations");
+        ensure!(plain && refresh.is_none(), "{what}: a view kept from each write's rows can't answer it, and one that runs its query again (refresh = 'full') can't have windows, EMIT FINAL, history or checks");
         // (windows within keys it selects: only the keys a change touches; `fits` holds only for them here)
         return match crate::rerun::keys(&plan) {
             Ok(keys) if fits => rerun(crate::rerun::How::ByKey, Some(format!("{what}, each {}'s apart: the ones a change touches are worked out again", keys.join(", ")))).await,
@@ -771,7 +804,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             return Err(coded("0A000", format!("{again}: its rows are replaced as it works them out, so a view of it takes rows back: row by row, or a GROUP BY of sums and counts (with count(*)), or one that runs its query again itself (WITH (refresh = 'full'))")));
         }
     }
-    ensure!(expect.is_empty() || merge.is_empty(), "{name} is a GROUP BY view: its table keeps partial rows, so expectations can't check its totals. Put them on the rows before it (a view of {source} without GROUP BY, which {name} then follows)");
+    ensure!(expect.is_empty() || merge.is_empty(), "{name} is a GROUP BY view: its table keeps partial rows, so checks can't test its totals. Put them on the rows before it (a view of {source} without GROUP BY, which {name} then follows)");
     if let Some(h) = &history {
         ensure!(merge.is_empty(), "a history view keeps every version of each key as it comes: no GROUP BY");
         let has = |c: &str| columns.iter().any(|(n, _)| n == c);
@@ -882,13 +915,13 @@ async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta
     let empty = RecordBatch::new_empty(meta.schema()?);
     let mut names = std::collections::HashSet::new();
     for e in expect {
-        ensure!(names.insert(e.name.to_lowercase()), "{name} has two expectations named {}", e.name);
-        crate::rules::fit::breaking(crate::defaults::base(), &empty, &e.check).with_context(|| format!("expectation {} of {name}: CHECK ({})", e.name, e.check))?;
+        ensure!(names.insert(e.name.to_lowercase()), "{name} has two checks named {}", e.name);
+        crate::rules::fit::breaking(crate::defaults::base(), &empty, &e.check).with_context(|| format!("check {} of {name}: CHECK ({})", e.name, e.check))?;
         if e.on == OnViolation::Fail {
             let sql = format!("SELECT count(*) AS n FROM ({planned}) AS _v WHERE NOT ({})", e.check);
             let rows = crate::engine::sql(&session_for(lake, &sql, "", None, scope).await?, &sql).await?.collect().await?;
             let n = rows.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>()).map_or(0, |c| c.value(0));
-            ensure!(n == 0, "{n} of the rows {source} has now would break expectation {} of {name}, CHECK ({}): fix them first, or make it ON VIOLATION DROP ROW", e.name, e.check);
+            ensure!(n == 0, "{n} of the rows {source} has now would break check {} of {name}, CHECK ({}): fix them first, or make it ON VIOLATION DROP ROW", e.name, e.check);
         }
     }
     Ok(())
@@ -2527,9 +2560,10 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
 }
 
 /// `pondra.flows` (a row per materialized view: what it follows, its kind, what else it reads,
-/// its expectations, and `error`: the last error of its runs on the node that runs them, once two
-/// in a row failed; NULL while they work) and `pondra.expectations` (a row per expectation, with the
-/// rows that broke it: `counts`, the rows of `pondra$expectations`). What a user may read only.
+/// its checks, and `error`: the last error of its runs on the node that runs them, once two
+/// in a row failed; NULL while they work) and `pondra.checks` (a row per check of each view: its object, rule,
+/// condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
+/// table's checks can be listed there too). What a user may read only.
 pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, std::sync::Arc<dyn datafusion::catalog::TableProvider>)>> {
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray};
     use datafusion::datasource::MemTable;
@@ -2577,27 +2611,40 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
         ("refresh", s(&|_, (_, v)| Some(v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string()))),
         ("reason", s(&|_, (_, v)| v.rerun.as_ref().map(|b| b.reason.clone()))),
         ("reads", s(&|_, (_, v)| code_for_caller(scope, || reads(v)).flatten())),
-        ("expectations", std::sync::Arc::new(views.iter().map(|(_, v)| v.expect.len() as i64).collect::<Int64Array>())),
+        ("checks", std::sync::Arc::new(views.iter().map(|(_, v)| v.expect.len() as i64).collect::<Int64Array>())),
         ("late_rows", std::sync::Arc::new(views.iter().map(|(_, v)| (v.once.is_some() || v.matches.is_some()).then(|| late(v))).collect::<Int64Array>())),
         ("error", s(&|_, (n, v)| code_for_caller(scope, || if v.rerun.is_some() { crate::rerun::failing(lake, n, identity(v)) } else { failing(lake, n, identity(v)) }).flatten())), // (an error names tables and keys: S27)
         ("definition", s(&|_, (_, v)| code_for_caller(scope, || shown(v.query())))),
     ])?;
     let all: Vec<(&String, &View, &Expect)> = views.iter().flat_map(|(n, v)| v.expect.iter().map(move |e| (n, v, e))).collect();
     let e = |f: &dyn Fn(&(&String, &View, &Expect)) -> String| std::sync::Arc::new(all.iter().map(|x| Some(f(x))).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
-    let expectations = RecordBatch::try_from_iter(vec![
-        ("view", e(&|(n, _, _)| n.to_string())),
-        ("expectation", e(&|(_, _, x)| x.name.clone())),
+    let checks = RecordBatch::try_from_iter(vec![
+        ("object", e(&|(n, _, _)| n.to_string())),
+        ("rule", e(&|(_, _, x)| x.name.clone())),
         ("condition", std::sync::Arc::new(all.iter().map(|(_, _, x)| code_for_caller(scope, || x.check.clone())).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef),
         ("on_violation", e(&|(_, _, x)| x.on.word().to_string())),
         ("failed_rows", std::sync::Arc::new(all.iter().map(|(_, v, x)| failed.get(&(v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x.name.clone())).copied().unwrap_or(0)).collect::<Int64Array>())),
     ])?;
     let mem = |b: RecordBatch| -> Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> { Ok(std::sync::Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
-    Ok(vec![("flows", mem(flows)?), ("expectations", mem(expectations)?)])
+    Ok(vec![("flows", mem(flows)?), ("checks", mem(checks)?)])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M1: a check given no name is named as Postgres names one, from the view and its condition's first column, with a
+    /// number after it when taken; M19: EXPECT takes no ON VIOLATION, which names the CHECK form.
+    #[test]
+    fn checks_are_named_from_their_condition_and_expect_takes_no_on_violation() {
+        let (_, got) = constraints("CREATE MATERIALIZED VIEW sales.silver (CHECK (amount > 0) ON VIOLATION DROP ROW, EXPECT (o.buyer IS NOT NULL), CHECK (amount < 1000), CONSTRAINT mine CHECK (1 = 1)) AS SELECT * FROM t").unwrap().unwrap();
+        let named: Vec<(&str, OnViolation)> = got.iter().map(|e| (e.name.as_str(), e.on)).collect();
+        assert_eq!(named, [("silver_amount_check", OnViolation::Drop), ("silver_buyer_expect", OnViolation::Keep), ("silver_amount_check1", OnViolation::Fail), ("mine", OnViolation::Fail)]);
+        let (_, got) = constraints("CREATE MATERIALIZED VIEW v (CHECK (1 = 1)) AS SELECT 1").unwrap().unwrap();
+        assert_eq!(got[0].name, "v_check", "a condition with no column");
+        let e = constraints("CREATE MATERIALIZED VIEW v (CONSTRAINT c EXPECT (x > 0) ON VIOLATION DROP ROW) AS SELECT 1 AS x").unwrap_err().to_string();
+        assert!(e.contains("CHECK (…) ON VIOLATION DROP ROW"), "{e}");
+    }
 
     /// One query reads two history views (an entity's history from several sources: the flows guide): each is read under
     /// a name of its own, which goes once it is planned, so the second isn't refused as the first's.

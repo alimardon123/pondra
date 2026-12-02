@@ -129,12 +129,11 @@ pub static PARTS: &[Part] = &[
     Part { name: "column", inside: &["table", "view", "materialized view", "external table"], about: "a named, typed field of every row", also: &["field", "attribute"] },
     Part { name: "key", inside: &["table", "view", "materialized view"], about: "PRIMARY KEY or UNIQUE: the columns that name a row", also: &["primary key", "identifier"] },
     Part { name: "link", inside: &["table", "view", "materialized view"], about: "FOREIGN KEY … NOT ENFORCED: a fact that one table's rows name another's", also: &["foreign key", "relationship", "reference"] },
-    Part { name: "check", inside: &["table"], about: "CHECK: a condition every row written must meet", also: &["constraint"] },
+    Part { name: "check", inside: &["table", "materialized view"], about: "CHECK: a condition every row must hold (its write fails, or a view's ON VIOLATION DROP ROW leaves the row out); a view's EXPECT: one its rows should hold (kept and counted)", also: &["constraint", "expectation", "data quality check", "assertion"] },
     Part { name: "parameter", inside: &["function", "macro", "table function", "procedure"], about: "an argument a routine takes, with its type and default", also: &["argument"] },
     Part { name: "label", inside: &["type"], about: "one value an enum type allows", also: &["enum value"] },
     Part { name: "measure", inside: &["view"], about: "an aggregate a view keeps, worked out at each query's own grain: MEASURE(m)", also: &["metric", "KPI", "semantic model", "calculated measure"] },
     Part { name: "question", inside: &["schema", "view"], about: "a question in words and the query that answers it, naming its numbers with MEASURE(…): what agents learn from", also: &["verified query", "sample question", "example query"] },
-    Part { name: "expectation", inside: &["materialized view"], about: "a condition a view's new rows are counted against, and kept, dropped or failed by", also: &["data quality check", "assertion"] },
 ];
 
 /// The patterns: ways of using objects and parts together, nothing stored, listed beside the kinds.
@@ -703,14 +702,15 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     s
 }
 
-/// An expectation as a view's `CREATE` writes it, after its name: a check that fails the flush, or
-/// an expectation that keeps or drops the rows that break it.
+/// A check as a view's `CREATE` writes it, after its name: `CHECK` must hold (its write fails, or with `ON VIOLATION DROP
+/// ROW` its row is left out), `EXPECT` should hold (its row is kept and counted). A view stored with `EXPECT … ON
+/// VIOLATION DROP ROW` is written in the CHECK form, which means the same (M19).
 pub(crate) fn expect_sql(e: &crate::views::Expect) -> String {
     use crate::views::OnViolation;
     match e.on {
         OnViolation::Fail => format!("CHECK ({})", e.check),
         OnViolation::Keep => format!("EXPECT ({})", e.check),
-        OnViolation::Drop => format!("EXPECT ({}) ON VIOLATION DROP ROW", e.check),
+        OnViolation::Drop => format!("CHECK ({}) ON VIOLATION DROP ROW", e.check),
     }
 }
 

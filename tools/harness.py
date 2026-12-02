@@ -17026,7 +17026,7 @@ def flows():
     gold up, big follows silver row by row; all made while two producers stream into two nodes,
     each filled from the rows already there. Each view == its query over orders, every row once,
     also after an UPDATE and a DELETE of orders; a row a FAIL expectation refuses fails its own
-    INSERT only; what can't follow is refused by name; pondra.flows and pondra.expectations."""
+    INSERT only; what can't follow is refused by name; pondra.flows and pondra.checks."""
     lake = new_lake()
     a = Node(lake, A.port, tier_secs=0.5).start()
     b = Node(lake, A.port + 1, tier_secs=0.5).start()
@@ -17100,13 +17100,22 @@ def flows():
     made = {v: err(f"CREATE MATERIALIZED VIEW {v} AS {s}") for v, (s, _) in whole.items()}
     checks["a view of a GROUP BY view's partial rows, count(*) of them, a WHERE on their totals or a total as a key: made, run whole"] = not any(made.values())
     say = {
-        "expectations on a GROUP BY view": err("CREATE MATERIALIZED VIEW bad4 (CONSTRAINT c CHECK (n > 0)) AS SELECT region, count(*) AS n FROM orders GROUP BY region"),
-        "a FAIL expectation rows already break": err("CREATE MATERIALIZED VIEW bad5 (CONSTRAINT c CHECK (amount > 0)) AS SELECT id, amount FROM orders"),
+        "checks on a GROUP BY view": err("CREATE MATERIALIZED VIEW bad4 (CONSTRAINT c CHECK (n > 0)) AS SELECT region, count(*) AS n FROM orders GROUP BY region"),
+        "a FAIL check rows already break": err("CREATE MATERIALIZED VIEW bad5 (CONSTRAINT c CHECK (amount > 0)) AS SELECT id, amount FROM orders"),
         "dropping a view others follow": err("DROP MATERIALIZED VIEW silver"),
     }
     checks["a rollup by all of a GROUP BY view's keys, made while rows stream in"] = again is None
     for what, e in say.items():
-        checks[f"refused: {what}"] = bool(e) and ("GROUP BY view" in e or "expectation" in e or "followed by" in e)
+        checks[f"refused: {what}"] = bool(e) and ("GROUP BY view" in e or "would break check" in e or "followed by" in e)
+    # (M1: a check given no name is named from its condition, as Postgres names one; M19: EXPECT takes no ON VIOLATION,
+    # and pondra.expectations is pondra.checks)
+    q("CREATE MATERIALIZED VIEW tallies_named (CHECK (amount > 0) ON VIOLATION DROP ROW, EXPECT (id IS NOT NULL), CHECK (amount < 100) ON VIOLATION DROP ROW) AS SELECT id, amount FROM tallies")
+    named = [r["rule"] for r in q("SELECT rule FROM pondra.checks WHERE object = 'tallies_named' ORDER BY rule")]
+    checks["checks given no name are named from their condition: view, first column, check or expect (M1)"] = named == ["tallies_named_amount_check", "tallies_named_amount_check1", "tallies_named_id_expect"]
+    old = err("CREATE MATERIALIZED VIEW tallies_old (CONSTRAINT pos EXPECT (amount > 0) ON VIOLATION DROP ROW) AS SELECT id, amount FROM tallies")
+    checks["EXPECT (…) ON VIOLATION is refused, naming CHECK (…) ON VIOLATION DROP ROW (M19)"] = bool(old) and old.startswith("400") and "write CHECK (" in old and ") ON VIOLATION DROP ROW to leave such a row out" in old
+    gone = err("SELECT * FROM pondra.expectations")
+    checks["pondra.expectations is refused, naming pondra.checks (M19)"] = bool(gone) and "pondra.checks" in gone
     time.sleep(1)
     stop.set()
     for t in threads:
@@ -17135,9 +17144,9 @@ def flows():
     checks["…== their queries over gold, on every node"] = ran()
     sent_all = sum(sent)
     checks["every row sent is there once, beside the refused INSERT"] = q("SELECT count(*) AS n FROM orders")[0]["n"] == sent_all
-    ex = {r["expectation"]: r for r in q("SELECT * FROM pondra.expectations ORDER BY view, expectation")}
+    ex = {r["rule"]: r for r in q("SELECT * FROM pondra.checks ORDER BY object, rule")}
     bad = q("SELECT count(*) FILTER (WHERE amount <= 0) AS neg, count(*) FILTER (WHERE buyer IS NULL) AS nobuyer FROM orders WHERE status <> 'test'")[0]
-    checks["pondra.expectations counts each expectation's failed rows, filled and streamed"] = ex.get("positive", {}).get("failed_rows") == bad["neg"] and ex.get("has_buyer", {}).get("failed_rows") == bad["nobuyer"] and ex.get("small", {}).get("on_violation") == "fail"
+    checks["pondra.checks counts each check's failed rows, filled and streamed"] = ex.get("positive", {}).get("failed_rows") == bad["neg"] and ex.get("has_buyer", {}).get("failed_rows") == bad["nobuyer"] and ex.get("small", {}).get("on_violation") == "fail"
     pipe = {r["name"]: r for r in q("SELECT name, follows, kind, refresh FROM pondra.flows")}
     checks["pondra.flows: orders → silver → gold → platinum, silver → big"] = [pipe.get(n, {}).get("follows") for n in ("silver", "gold", "platinum", "big")] == ["orders", "silver", "gold", "silver"] and pipe["gold"]["kind"] == "aggregate"
     checks["…and gold → the views run whole, so listed"] = all(pipe.get(v, {}).get("follows") == "gold" and pipe[v].get("refresh") == "full" for v in whole)
@@ -24388,7 +24397,7 @@ def registry():
         ("table", "clicks", "CREATE TABLE clicks (ts TIMESTAMP, page VARCHAR, \"User\" BIGINT, \"order\" INT) PARTITION BY day(ts)"),
         ("table", "totals", "CREATE TABLE totals (region VARCHAR PRIMARY KEY, amount DOUBLE MERGE sum, n BIGINT MERGE count)"),
         ("view", "eu_orders", "CREATE VIEW eu_orders AS SELECT id, amount FROM sales.orders WHERE region = 'eu'"),
-        ("materialized view", "pages", "CREATE MATERIALIZED VIEW pages (CONSTRAINT some_page EXPECT (page IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT ts, page FROM clicks"),
+        ("materialized view", "pages", "CREATE MATERIALIZED VIEW pages (CONSTRAINT some_page CHECK (page IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT ts, page FROM clicks"),
         ("materialized view", "per_page", "CREATE MATERIALIZED VIEW per_page AS SELECT page, count(*) AS n FROM clicks GROUP BY page"),
         ("materialized view", "per_minute", "CREATE MATERIALIZED VIEW per_minute WITH (window = 'minute', size_secs = 60, lateness_secs = 5) AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM clicks GROUP BY 1"),
         ("macro", "twice", "CREATE MACRO twice(x) AS x * 2"),
@@ -24711,7 +24720,7 @@ def find():
         "CREATE VIEW revenue AS SELECT customer_id, sum(amount) AS total FROM sales.orders GROUP BY customer_id",
         "CREATE VIEW revenue_daily AS SELECT date_trunc('day', at) AS day, sum(amount) AS total FROM sales.orders GROUP BY 1",
         "COMMENT ON COLUMN revenue.total IS 'net revenue'",
-        "CREATE MATERIALIZED VIEW big_orders (CONSTRAINT has_amount EXPECT (amount IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT id, amount FROM sales.orders",
+        "CREATE MATERIALIZED VIEW big_orders (CONSTRAINT has_amount CHECK (amount IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT id, amount FROM sales.orders",
         "CREATE FUNCTION net(x DOUBLE, rate DOUBLE DEFAULT 0.2) RETURNS DOUBLE IMMUTABLE RETURN x * (1 - rate)",
     ]:
         q(s)
@@ -24738,7 +24747,7 @@ def find():
         and bool(part("revenue", "column", "customer_id"))
         and part("revenue", "column", "total").get("object_kind") == "view"
         and part("revenue", "column", "total").get("comment") == "net revenue"
-        and (part("big_orders", "expectation", "has_amount").get("definition") or "").startswith("EXPECT (amount IS NOT NULL)")
+        and (part("big_orders", "check", "has_amount").get("definition") or "").startswith("CHECK (amount IS NOT NULL) ON VIOLATION DROP ROW")
         and bool(part("net", "parameter", "x")) and part("net", "parameter", "rate").get("definition") == "DEFAULT 0.2"
         and labels == {"open", "paid", "void"}
         and part("products", "column", "sku").get("lake") == "shop"
@@ -24961,9 +24970,9 @@ def rejects():
     checks["when: a time, now"] = all(r.get("time") for r in of("silver"))
     checks["bronze's own rules, its own rows"] = ids(of("bronze")) == [4] and {r["rule"] for r in of("bronze")} == {"tiny"}
     checks["an expectation that keeps its rows keeps none here"] = of("kept_all") == []
-    exp = ask(boss, "SELECT expectation, failed_rows FROM pondra.expectations WHERE view = 'silver' ORDER BY expectation")
+    exp = ask(boss, "SELECT rule, failed_rows FROM pondra.checks WHERE object = 'silver' ORDER BY rule")
     info["expectations"] = exp
-    checks["pondra.expectations still counts them"] = isinstance(exp, list) and {r["expectation"]: r["failed_rows"] for r in exp}.get("small") == 1
+    checks["pondra.checks still counts them"] = isinstance(exp, list) and {r["rule"]: r["failed_rows"] for r in exp}.get("small") == 1
     # (rights: ann reads silver whole, bob only its id, and bronze whole)
     a, b = rows(ann), rows(bob)
     info["ann"], info["bob"] = (a[:3] if isinstance(a, list) else a), (b[:3] if isinstance(b, list) else b)
@@ -32346,7 +32355,7 @@ def matches():
     options = [("refresh = 'by key'", emit("r_k", mr(), "WITH (refresh = 'by key') "), "EMIT FINAL keeps each match once"),
                ("refresh = 'full'", emit("r_f", mr(), "WITH (refresh = 'full') "), "EMIT FINAL keeps each match once"),
                ("lag", emit("r_l", mr(), "WITH (lag = '5 seconds') "), "EMIT FINAL keeps each match once"),
-               ("EXPECT", emit("r_e", mr(), "(CONSTRAINT pos EXPECT (start_day > 0)) "), "put expectations on a view of the rows before it")]
+               ("EXPECT", emit("r_e", mr(), "(CONSTRAINT pos EXPECT (start_day > 0)) "), "put checks on a view of the rows before it")]
     checks["refused 0A000, with its words: no refresh, lag or expectations in its WITH"] = \
         all([refused(label, stmt, [words]) for label, stmt, words in options])
     sources = [("a keyed table", emit("r_keyed", mr("keyed_src")), "is keyed: a new row replaces its key's row"),
