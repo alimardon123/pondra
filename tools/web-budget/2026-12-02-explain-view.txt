@@ -1,0 +1,6 @@
++8_500
+
+EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW (M11: how a view would be kept, and why, making nothing; explain_view.rs),
+measured on CI's modules at brotli 11 as web_check.mjs runs it. This PR's module on main 63f7cebe (its run
+46895796364): wasm 62,203,446 B, brotli 9,962,658 against a budget of 9,957,300, so this is the 5.4 KB over it plus
+3.1 KB of room.

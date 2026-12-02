@@ -200,8 +200,8 @@ AI tools.
 - It runs anywhere you can run a binary, with no cloud account: on your disk or in any bucket.
 - Spark 4 reads the Delta and Iceberg tables Pondra publishes, and gets Pondra's answers. Databricks'
   own runtime hasn't been tried.
-- Its flows are Databricks' declarative pipelines in SQL: views following views, with expectations
-  (`CONSTRAINT … EXPECT (…) ON VIOLATION DROP ROW | FAIL`) counted in `pondra.expectations`. But
+- Its flows are Databricks' declarative pipelines in SQL: views following views, with checks
+  (`CHECK (…) [ON VIOLATION DROP ROW]` must hold, `EXPECT (…)` should hold) counted in `pondra.checks`. But
   every stage commits with its source's rows, where a Databricks pipeline updates its tables on
   compute of its own, every 10 seconds to a few minutes in continuous mode. History per key (SCD
   type 2) is a history view in Pondra ([Flows](/pondra/guides/flows/)).

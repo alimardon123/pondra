@@ -1,0 +1,8 @@
++58_300
+
+A view read AT (…) (#1126, V4 piece 1: past::view, past_names::at_moment, query::view_at), measured on CI's modules at
+brotli 11 as web_check.mjs runs it. First (run 46830086904, against main 84d05ea7): 28,226 wasm bytes more moved brotli
+4,808 B. Then the train's run 46921964243 (this PR alone on main bd9d4099): wasm 62,159,195 B, brotli 10,018,126 B, against
+main bd9d4099's 62,132,330 B and 9,954,689 B (job 143601333494): 26,865 wasm bytes more moved brotli 63,437 B, a layout
+jump like 11-09's 62 KB (the README's note), not new weight. This puts the line at 10,021,200 B, 3,074 B above that
+module, the README's 3 KB of room.
