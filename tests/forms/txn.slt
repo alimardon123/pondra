@@ -136,6 +136,32 @@ SELECT * FROM a ORDER BY id
 1 x
 3 kept
 
+# A RENAME COLUMN there is the transaction's too: its rows kept before go by the new name, until ROLLBACK forgets it.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO a VALUES (6, 'six')
+
+statement ok
+ALTER TABLE a RENAME COLUMN v TO note
+
+query IT
+SELECT id, note FROM a ORDER BY id
+----
+1 x
+3 kept
+6 six
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, v FROM a ORDER BY id
+----
+1 x
+3 kept
+
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.
 statement ok
