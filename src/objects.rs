@@ -159,6 +159,46 @@ impl Kinds {
     }
 }
 
+/// A materialized view kept by a record other than a view's (`v/`), as a topic's is by its feed (`feeds.rs`). The
+/// extension that keeps it says where those records are and how each is written, so the listings, SHOW CREATE, an apply
+/// and `pondra export` show it as the materialized view it is, not as a table of its name.
+pub struct KeptView {
+    /// Where its records are; the view's name follows.
+    pub prefix: &'static str,
+    /// From its record: the statement that makes it, with `name` as given, and its query as SQL wrote it.
+    pub written: fn(name: &str, record: &Value) -> Option<(String, String)>,
+}
+
+/// The registry's section of `KeptView`s.
+#[derive(Default)]
+pub struct KeptViews(pub Vec<&'static KeptView>);
+impl crate::registry::Section for KeptViews {
+    const NAME: &'static str = "kept views";
+}
+
+/// A materialized view `kept_views` found: its record, and how it is written.
+pub struct Kept {
+    by: &'static KeptView,
+    record: Value,
+}
+
+impl Kept {
+    /// The statement that makes it, with `name` as given, and its query as SQL wrote it.
+    pub fn written(&self, name: &str) -> Option<(String, String)> { (self.by.written)(name, &self.record) }
+}
+
+/// The materialized views of `lake` kept by records other than a view's (`KeptViews`), by name.
+pub async fn kept_views(lake: &Lake) -> Result<BTreeMap<String, Kept>> {
+    let mut all = BTreeMap::new();
+    let kinds: Vec<&'static KeptView> = crate::registry::get().find::<KeptViews>().map(|s| s.0.clone()).unwrap_or_default(); // (none in a build without one)
+    for by in kinds {
+        for (key, record) in lake.cat.scan::<Value>(by.prefix, &format!("{}0", by.prefix.trim_end_matches('/'))).await? {
+            all.insert(key[by.prefix.len()..].to_string(), Kept { by, record });
+        }
+    }
+    Ok(all)
+}
+
 /// The objects' own records beside their kinds' (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "cm/", owner: "objects", holds: "comments: on an object (cm/kind/name) or a column (cm/column/table/column)" }];
 
@@ -318,11 +358,13 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
 fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let mut views = HashMap::new();
+        let mut kept = HashMap::new(); // (one kept by another record: a topic's feed)
         let mut facts = HashMap::new(); // (a stored view's key facts, shown in its definition: ADR-065 §2, and its query as written)
         for (name, l) in lakes(lake, scope).await {
             for (k, v) in l.cat.scan::<crate::views::View>("v/", "v0").await? {
                 views.insert((name.clone(), k[2..].to_string()), v);
             }
+            kept.extend(kept_views(&l).await?.into_iter().map(|(k, v)| ((name.clone(), k), v)));
             for (k, v) in l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
                 facts.insert((name.clone(), k[2..].to_string()), (v.facts, v.authored));
             }
@@ -342,7 +384,8 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
                     let (kept, authored) = facts.get(&(o.lake.clone(), local.clone())).map_or((&[][..], None), |(f, a)| (f.as_slice(), crate::authored::Authored::of(a, s)));
                     format!("CREATE VIEW {named}{} AS\n{}", crate::facts::in_list(kept), authored.unwrap_or(s))
                 }),
-                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, o.meta.as_ref()))).flatten(),
+                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, o.meta.as_ref()))
+                    .or_else(|| kept.get(&(o.lake.clone(), local.clone())).and_then(|k| k.written(&named)).map(|(sql, _)| sql))).flatten(),
                 _ => None, // (an external table's statement isn't kept as written; a window view's `_final` table is made with it)
             };
             let def = def.filter(|_| !partial);
@@ -728,15 +771,10 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     let mut with: Vec<String> = vec![];
     let mut after = String::new();
     if let Some(e) = &v.emit {
-        match e.slide_secs {
-            Some(slide) => {
-                with.push(format!("window = {}, size_secs = {}, slide_secs = {slide}", literal(&e.window), e.size_secs));
-                with.extend((e.lateness_secs > 0).then(|| format!("lateness = '{}'", span(e.lateness_secs))));
-            }
-            // (a tumbling window's options are retired, M16: the view is its query's rows, kept as they come, and its
-            // `_final` table, each window once, is now a view of its own, the query ending EMIT FINAL)
-            None => after = format!("\n-- each window once, when it's over (as {name}_final has it): a view of its own, this query ending EMIT FINAL"),
-        }
+        // (a window's options are retired, M16: the view is its query's rows, kept as they come, and its `_final` table, each
+        // window once, is now a view of its own, the query ending EMIT FINAL; a sliding window's with its HOP in the GROUP BY)
+        let hop = e.slide_secs.map_or_else(String::new, |slide| format!(", its window HOP({}, INTERVAL '{}', INTERVAL '{}') in the GROUP BY", ident(e.time.as_deref().unwrap_or("ts")), span(slide), span(e.size_secs)));
+        after = format!("\n-- each window once, when it's over (as {name}_final has it): a view of its own, this query ending EMIT FINAL{hop}");
     }
     if let Some(jn) = &v.join {
         with.push("join = 'streams'".into());
@@ -1471,7 +1509,7 @@ mod tests {
     use super::*;
 
     /// A view made with the retired window options (M16) is shown without them: its query, kept as rows come, and a note
-    /// that each window once is now EMIT FINAL's; a sliding window keeps its options, its lateness written as a time.
+    /// that each window once is now EMIT FINAL's, a sliding one's with its HOP.
     #[test]
     fn a_view_made_with_retired_options_is_shown_in_the_new_form() {
         // (the view as its catalog entry holds it, read back)
@@ -1481,7 +1519,8 @@ mod tests {
         assert!(tumbling.starts_with("CREATE MATERIALIZED VIEW per_minute AS\nSELECT date_bin") && tumbling.ends_with("(as per_minute_final has it): a view of its own, this query ending EMIT FINAL"), "{tumbling}");
         assert!(!tumbling.contains("size_secs") && !tumbling.contains("window ="), "{tumbling}");
         let sliding = shown("per5", serde_json::json!({"window": "w", "size_secs": 300, "slide_secs": 60, "lateness_secs": 10}));
-        assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 WITH (window = 'w', size_secs = 300, slide_secs = 60, lateness = '10 seconds') AS"), "{sliding}");
+        assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 AS\nSELECT") && sliding.ends_with("this query ending EMIT FINAL, its window HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') in the GROUP BY"), "{sliding}");
+        assert!(!sliding.contains("slide_secs"), "{sliding}");
     }
 
     /// `COMMENT ON DATABASE` takes this lake's own name, and `own_comment` reads what it says (MCP's opening words end

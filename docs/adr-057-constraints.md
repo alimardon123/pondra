@@ -53,11 +53,13 @@ lake didn't do. Three things are asked of these words, and they cost very differ
    `referential_constraints`, `constraint_column_usage`, `pg_constraint` (with Postgres 18's
    `conenforced`), `pg_get_constraintdef`, and an enforced UNIQUE's index in `pg_index` and
    `pg_indexes`, as Postgres makes one.
-5. **Refused by name**: `UNIQUE NULLS NOT DISTINCT`, `DEFERRABLE`, `ALTER TABLE … ADD PRIMARY KEY`
-   (a table's key is made with it), two primary keys, an enforced UNIQUE on a temporary table, and
+5. **Refused by name**: `UNIQUE NULLS NOT DISTINCT`, `DEFERRABLE`, two primary keys, an enforced
+   UNIQUE on a temporary table, and
    a change of constraints through `CREATE OR ALTER TABLE` (`ALTER TABLE … ADD | DROP CONSTRAINT`
    says it). `ALTER TABLE … ADD CHECK` checks the rows there (`23514`) and `DROP CONSTRAINT` drops a
-   CHECK too.
+   CHECK too. `ALTER TABLE … ADD PRIMARY KEY` (refused until step 10, 12-01) makes the table again
+   as a keyed table, its rows checked (`23502`, `23505`) and written again under the key in one
+   commit (`replace::add_key`): a key is how a table keeps its rows, not an index beside them.
 
 ## Consequences
 
