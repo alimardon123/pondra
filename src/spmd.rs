@@ -810,7 +810,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
                 inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_for` reads it)
             }
             ctx.deregister_table(table_ref(t))?;
-            ctx.register_table(table_ref(t), Arc::new(WholeTable { inner, name: t.clone(), size: totals(&meta) }))?;
+            ctx.register_table(table_ref(t), Arc::new(WholeTable { inner, name: t.clone(), rows: totals(&meta).0 }))?;
         }
     }
     {
@@ -831,9 +831,11 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
             // (a join's filter would reach a scan of an earlier step; `set`: the join's own switch too. Each step offers its own
             // joins' filters to its own scans when it runs: `StepFilters`)
             o.set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false")?;
-            if !matches!(sh.how, How::Ranged | How::Broadcast) {
+            match sh.how {
+                // (a join may build one table, and a side of it spread over the nodes is sent whole to each: `hashed_big`)
+                How::Ranged | How::Broadcast => _ = o.extensions.insert(Spreading { nodes: sh.nodes.len() }),
                 // Every join shuffles both sides (a broadcast side, if sliced, would be partial).
-                (o.optimizer.hash_join_single_partition_threshold, o.optimizer.hash_join_single_partition_threshold_rows) = (0, 0);
+                _ => (o.optimizer.hash_join_single_partition_threshold, o.optimizer.hash_join_single_partition_threshold_rows) = (0, 0),
             }
         }
     }
@@ -1990,6 +1992,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         "DataSourceExec" | "EmptyExec" | "PlaceholderRowExec" => Some(Whole),
         "ProjectionExec" | "FilterExec" | "UnnestExec" | "CoalesceBatchesExec" | "CooperativeExec" | "LocalLimitExec" => one,
         "HeldInExec" | "HeldOutExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" => one, // (a window's memory counted: its rows as they are; a sort's output as it is; a median's held values)
+        "ReuseExec" => one, // (a copy held for its uses on this node, its own share: `stays`)
         "async_func" => one, // (AsyncFuncExec: a Python or Flight function, row by row: each node its own rows, through its own workers)
         // (within a node — and a limit within one node, over rows spread across them all, is wrong)
         "CoalescePartitionsExec" | "SortPreservingMergeExec" => (!has("fetch=")).then_some(one?),
@@ -2040,6 +2043,13 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         _ => None,
     }
     .or_else(|| refused(format!("{} over {kids:?}", line.trim())))
+}
+
+/// Does `p` run within one step on every node, each node its own share or a whole copy, nothing exchanged in it: a
+/// subplan named more than once that a node may hold from the step that runs it to the steps that read it (`reuse`).
+pub(crate) fn stays(p: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut exchanges = vec![];
+    spread(p, &mut exchanges).is_some() && exchanges.is_empty()
 }
 
 /// A join over rows spread across the nodes (the left side builds, the right probes). Whatever a
@@ -2160,6 +2170,59 @@ fn collected(p: &Arc<dyn ExecutionPlan>, line: &str, kids: &[Spread], exchanges:
     let out = join(line, Spread::Whole, kids[1], false)?;
     exchanges.push(Exchange { plan: c.clone(), own: false, whole: false });
     Some(out)
+}
+
+datafusion::common::extensions_options! {
+    /// The nodes a step of a spread query runs on, where its joins may build one table each (`How::Ranged`,
+    /// `How::Broadcast`; `hashed_big`).
+    pub struct Spreading {
+        /// How many (0: not spread that way).
+        pub nodes: usize, default = 0
+    }
+}
+
+impl datafusion::common::config::ConfigExtension for Spreading {
+    const PREFIX: &'static str = "pondra_spreading";
+}
+
+/// A join that builds one table, from a side spread over the nodes, has that side sent whole to every node (`collected`):
+/// each node receives the others' shares of it and builds all of it, and probes its own share of the other side, which
+/// never moves. Hashing both sides by the key instead, each node receives the others' rows of its own keys of both, and
+/// builds a node's share. Counting a row received or built alike, for `n` nodes, the first costs a node
+/// `build * (2n - 1) / n` and the second `((build + probe) * (n - 1) + build * n) / n²`: the first is cheaper only while
+/// `build * (2n - 1) < probe`, and past that the join hashes both sides (TPC-H q9's partsupp, q13's orders, each built
+/// whole on every member at SF10). Decided from the whole tables' estimates (`ShareExec`), as every node has them, so
+/// every node decides alike; run where `SharedBuilds` runs on one node, before the exchanges go in.
+pub(crate) fn hashed_big(plan: Arc<dyn ExecutionPlan>, config: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    let n = config.extensions.get::<Spreading>().map_or(0, |s| s.nodes) as u64;
+    if n < 2 {
+        return Ok(plan);
+    }
+    plan.transform_down(|p| {
+        let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| *j.partition_mode() == PartitionMode::CollectLeft && !j.null_aware) else { return Ok(Transformed::no(p)) };
+        let (Some(build), Some(probe)) = (crate::guard::bytes_out(j.left()), crate::guard::bytes_out(j.right())) else { return Ok(Transformed::no(p)) };
+        if build.saturating_mul(2 * n - 1) < probe || !sends_whole(&p) {
+            return Ok(Transformed::no(p));
+        }
+        Ok(Transformed::yes(j.builder().with_partition_mode(PartitionMode::Partitioned).build_exec()?))
+    })
+    .map(|t| t.data)
+}
+
+/// Whether a join that builds one table has its build side sent whole to every node (`collected`): a side spread over
+/// them that its other side doesn't meet where it is (`join`; the same ranges of the key, `meets`). A side that can't be
+/// told yet — an aggregate's, before the exchanges go in — counts as not: what it puts out is usually few rows.
+fn sends_whole(p: &Arc<dyn ExecutionPlan>) -> bool {
+    use Spread::*;
+    let kids = p.children();
+    let line = displayable(p.as_ref()).one_line().to_string();
+    let mut sent = vec![];
+    match (spread(kids[0], &mut sent), spread(kids[1], &mut sent).unwrap_or(Split)) {
+        (None | Some(Whole), _) => false,
+        (Some(Ranged), Ranged) if meets(p, &sent) => false,
+        (Some(l), r) => join(&line, l, r, false).is_none(),
+    }
 }
 
 /// A point-in-time join (`asof.rs`): each row of its left side looks up the rows of its key on
@@ -2749,7 +2812,12 @@ pub fn tables(sql: &str) -> Option<Vec<String>> {
 /// A node's share of a sliced table: its scan, with 2+ partitions (so aggregations plan as
 /// partial + final everywhere), reporting the whole table's size, so every node plans its query
 /// (join order, build sides) as for the whole table, whatever its share holds. `whole`
-/// (`WholeExec`): a table every node reads in full, reporting its size from the catalog.
+/// (`WholeExec`): a table every node reads in full, reporting its size from the catalog. The
+/// query's filters above it go in, on every node, whatever its scan there takes of them (a share
+/// sliced by ranges filters in a filter of its own, which takes them; a node's scan in memory
+/// takes none; what isn't taken is filtered just above the scan), and it reports what they leave
+/// of the whole table, as one node's filter above the table does (`filtered`): every node plans
+/// alike from that.
 #[derive(Debug)]
 pub struct ShareExec {
     input: Arc<dyn ExecutionPlan>,
@@ -2761,12 +2829,12 @@ pub struct ShareExec {
 }
 
 impl ShareExec {
-    pub fn new(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, range: Option<String>, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> datafusion::error::Result<ShareExec> {
+    pub fn new(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, range: Option<String>, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> datafusion::error::Result<ShareExec> {
         let input = match input.output_partitioning().partition_count() < 2 {
             true => datafusion::physical_plan::union::UnionExec::try_new(vec![input.clone(), Arc::new(datafusion::physical_plan::empty::EmptyExec::new(input.schema()))])?,
             false => input,
         };
-        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, bytes, false) }.with_columns(columns))
+        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, false) }.with_columns(columns))
     }
 
     /// Each column's distinct values and range as given (the catalog's), when they are one a column.
@@ -2779,10 +2847,9 @@ impl ShareExec {
         self
     }
 
-    fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, whole: bool) -> ShareExec {
-        use datafusion::common::stats::Precision;
+    fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, whole: bool) -> ShareExec {
         let mut stats = datafusion::common::Statistics::new_unknown(&input.schema());
-        (stats.num_rows, stats.total_byte_size) = (Precision::Inexact(rows as usize), Precision::Inexact(bytes as usize));
+        stats.num_rows = datafusion::common::stats::Precision::Inexact(rows as usize);
         ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), whole, range: None }
     }
 
@@ -2794,7 +2861,7 @@ impl ShareExec {
 }
 
 /// A table every node of a distributed query reads in full (a small one, a keyed one), as the
-/// coordinator saw it. Its size comes from the catalog, not from how this node happens to read it:
+/// coordinator saw it. Its rows come from the catalog, not from how this node happens to read it:
 /// decoded in memory (`hot.rs`) or from Parquet, more of it in the log or less, the sizes differ,
 /// DataFusion picks joins by size, and every node must plan alike. What is inside a whole read —
 /// the joins of a keyed table's versions — is the node's own business (`shape`).
@@ -2802,7 +2869,7 @@ impl ShareExec {
 struct WholeTable {
     inner: Arc<dyn datafusion::catalog::TableProvider>,
     name: String,
-    size: (u64, u64),
+    rows: u64,
 }
 
 #[async_trait::async_trait]
@@ -2822,7 +2889,7 @@ impl datafusion::catalog::TableProvider for WholeTable {
             Some(p) => p.iter().filter_map(|&i| s.column_statistics.get(i).cloned()).collect(),
             None => s.column_statistics,
         });
-        Ok(Arc::new(ShareExec::of(input, &self.name, self.size.0, self.size.1, true).with_columns(columns)))
+        Ok(Arc::new(ShareExec::of(input, &self.name, self.rows, true).with_columns(columns)))
     }
 }
 
@@ -2854,8 +2921,30 @@ impl ExecutionPlan for ShareExec {
     fn gather_filters_for_pushdown(&self, _: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase, parent_filters: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<datafusion::physical_plan::filter_pushdown::FilterDescription> {
         datafusion::physical_plan::filter_pushdown::FilterDescription::from_children(parent_filters, &self.children())
     }
-    fn handle_child_pushdown_result(&self, _: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase, result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        Ok(datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation::if_all(result))
+    fn handle_child_pushdown_result(&self, phase: datafusion::physical_plan::filter_pushdown::FilterPushdownPhase, result: datafusion::physical_plan::filter_pushdown::ChildPushdownResult, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        use datafusion::physical_plan::filter_pushdown::{FilterPushdownPhase, FilterPushdownPropagation, PushedDown};
+        // (a join's filter, learned as the query runs, comes down after: it is no estimate's, and its join goes on either way)
+        if !matches!(phase, FilterPushdownPhase::Pre) || result.parent_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::if_all(result));
+        }
+        let filters: Vec<_> = result.parent_filters.iter().map(|f| f.filter.clone()).collect();
+        let left: Vec<_> = result.parent_filters.iter().filter(|f| !matches!(f.all(), PushedDown::Yes)).map(|f| f.filter.clone()).collect();
+        let input = match left.is_empty() {
+            true => self.input.clone(),
+            false => Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(datafusion::physical_expr::utils::conjunction(left), self.input.clone())?) as Arc<dyn ExecutionPlan>,
+        };
+        let stats = self.filtered(datafusion::physical_expr::utils::conjunction(filters.clone()))?;
+        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), whole: self.whole, range: self.range.clone() };
+        Ok(FilterPushdownPropagation { filters: vec![PushedDown::Yes; filters.len()], updated_node: Some(Arc::new(share) as Arc<dyn ExecutionPlan>) })
+    }
+}
+
+impl ShareExec {
+    /// The size it reports, after `filter`, which came down through it from the query: as `FilterExec` works it out
+    /// above the whole table on one node, from the whole table's size and columns.
+    fn filtered(&self, filter: Arc<dyn datafusion::physical_plan::PhysicalExpr>) -> datafusion::error::Result<Arc<datafusion::common::Statistics>> {
+        let filter = datafusion::physical_plan::filter::FilterExec::try_new(filter, self.input.clone())?;
+        filter.statistics_from_inputs(&[self.stats.clone()], &datafusion::physical_plan::statistics::StatisticsArgs::new())
     }
 }
 
@@ -3107,6 +3196,34 @@ mod tests {
         Ok(())
     }
 
+    /// The query's filter that comes down through a share sliced by ranges goes into its range's filter, and the filter above
+    /// is gone: the share then reports what that filter leaves of the whole table, as one node's filter over the table does.
+    /// It reported the whole table's rows, so joins with it planned from those, and a CTE named twice was never held on
+    /// a member (`reuse::worth`: TPC-DS q27 and q36 read `store_sales` three times spread).
+    #[test]
+    fn a_filter_that_goes_into_a_share_leaves_its_size_as_on_one_node() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{col, lit, BinaryExpr};
+        use datafusion::physical_optimizer::{filter_pushdown::FilterPushdown, PhysicalOptimizerRule};
+        use datafusion::physical_plan::filter::FilterExec;
+        let schema = Arc::new(Schema::new(vec![Field::new("item", DataType::Int64, false), Field::new("qty", DataType::Int64, false)]));
+        let below = |c: &str, n: i64| -> Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> { Ok(Arc::new(BinaryExpr::new(col(c, &schema)?, Operator::Lt, lit(n)))) };
+        let scan = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![], vec![]], schema.clone(), None)?;
+        let range: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("item", 1000)?, scan)?); // (this member's slice)
+        let qty = ColumnStatistics { distinct_count: Precision::Inexact(100), min_value: Precision::Inexact(ScalarValue::Int64(Some(0))), max_value: Precision::Inexact(ScalarValue::Int64(Some(99))), ..Default::default() };
+        let share = ShareExec::new(range, "sales", 10_000, 1 << 20, Some("item".into()), Some(vec![ColumnStatistics::new_unknown(), qty]))?;
+        let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("qty", 10)?, Arc::new(share))?);
+        let rows = |p: &Arc<dyn ExecutionPlan>| datafusion::physical_plan::statistics::StatisticsContext::new().compute(p.as_ref(), &datafusion::physical_plan::statistics::StatisticsArgs::new()).map(|s| s.num_rows);
+        let one_node = rows(&query)?;
+        assert!(matches!(one_node, Precision::Inexact(n) if n < 2000), "the filter's estimate above the whole table: {one_node:?}");
+        let pushed = FilterPushdown::new().optimize(query, &Default::default())?;
+        assert_eq!(pushed.name(), "ShareExec", "the query's filter went into the share's range filter");
+        assert_eq!(rows(&pushed)?, one_node, "the share reports what the filter leaves of the whole table");
+        Ok(())
+    }
+
     /// INTERSECT ALL's count over two keyed inputs is keyed only when it counts each partition alone: one that counts
     /// all of its input at once is not taken as keyed, whatever a node's partitions (11-29 audit L5).
     #[tokio::test]
@@ -3132,7 +3249,7 @@ mod tests {
             let (l, r) = c.keys();
             // (each side sliced over the nodes, then hashed by its keys: keyed, as a shuffle makes it)
             let keyed = |side: &Arc<dyn ExecutionPlan>, keys: &[Arc<dyn PhysicalExpr>]| -> Result<Arc<dyn ExecutionPlan>> {
-                let shared: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(side.clone(), "t", 2, 0, None, None)?);
+                let shared: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(side.clone(), "t", 2, None, None)?);
                 Ok(Arc::new(RepartitionExec::try_new(shared, Partitioning::Hash(keys.to_vec(), 2))?))
             };
             let over_keyed = datafusion::physical_plan::execution_plan::replace_children_if_necessary(counts.clone(), vec![keyed(counts.children()[0], l)?, keyed(counts.children()[1], r)?])?;
