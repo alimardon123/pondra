@@ -105,6 +105,9 @@ pub trait OpenFile: Send {
     fn estimate(&self, columns: &[usize]) -> usize;
     /// Its columns at `columns`, in batches of `batch` rows (no columns: only how many rows each batch has).
     fn read(&self, columns: &[usize], batch: usize) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>>;
+    /// From now on only the rows a scan of these byte ranges of it reads (a spread query's share of a big file:
+    /// `spmd::deal`), for `estimate` and `read` alike. A format that reads no file by ranges can't.
+    fn within(&mut self, _ranges: &[(u64, u64)]) -> Result<()> { anyhow::bail!("this format reads no file by byte ranges") }
 }
 
 /// Rows read again by their places: what a top-N of a wide scan reads its rows' other columns with, once it has sorted
