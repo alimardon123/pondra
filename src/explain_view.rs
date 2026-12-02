@@ -181,7 +181,7 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
         say("history", format!("every version of each {}, in the order of {}{gone}", h.key.join(", "), h.sequence_by));
     }
     if v.ids {
-        say("rows", "row by row: each follows its source row's changes".into());
+        say("follows", "row by row: each row follows its source row's changes".into());
     }
     rows
 }
@@ -233,6 +233,7 @@ mod tests {
         let checked = said("CREATE MATERIALIZED VIEW good (CHECK (amount > 0) ON VIOLATION DROP ROW, CHECK (id < 100)) AS SELECT * FROM orders", true).await?;
         assert_eq!(get(&checked, "check"), ["good_amount_check CHECK (amount > 0) ON VIOLATION DROP ROW: drops 0 of the rows there are now", "good_id_check CHECK (id < 100): no row there is now breaks it"], "{checked:?}");
         assert_eq!(get(&checked, "rows"), ["0 from the rows there are now"]);
+        assert_eq!(get(&checked, "follows"), ["row by row: each row follows its source row's changes"], "{checked:?}");
         assert_eq!(get(&checked, "time").len(), 1, "{checked:?}");
         assert!(lake.cat.scan::<View>("v/", "v0").await?.is_empty() && lake.cat.get::<TableMeta>(&table_key("good")).await?.is_none(), "nothing made");
         let node = crate::auth::Principal::node();
