@@ -539,16 +539,16 @@ impl Stmt {
     }
 }
 
-/// Puts a materialized view's expectations (JSON) in its options, through OR REPLACE's and IF NOT
+/// Puts what a materialized view's list gave (its checks as JSON, its key) in its options, through OR REPLACE's and IF NOT
 /// EXISTS's wrappers; false for a statement that isn't a materialized view's.
-fn expect_in(d: &mut crate::ddl::Ddl, expect: &str) -> bool {
+fn expect_in(d: &mut crate::ddl::Ddl, key: &str, value: &str) -> bool {
     use crate::ddl::Ddl;
     match d {
         Ddl::CreateMaterialized { options, .. } => {
-            options.insert("expect".into(), expect.into());
+            options.insert(key.into(), value.into());
             true
         }
-        Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => expect_in(then, expect),
+        Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => expect_in(then, key, value),
         _ => false,
     }
 }
@@ -698,10 +698,16 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     // CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) ON VIOLATION DROP ROW, …): its
     // expectations (ADR-036 §2), which the parser doesn't take.
     match crate::views::constraints(sql) {
-        Ok(Some((rest, expect))) => {
-            let expect = serde_json::to_string(&expect).unwrap_or_default();
+        Ok(Some((rest, expect, key))) => {
+            let mut given = vec![];
+            if !expect.is_empty() {
+                given.push(("expect", serde_json::to_string(&expect).unwrap_or_default()));
+            }
+            if let Some(key) = key {
+                given.push((crate::views::KEY, key.join(", "))); // (its PRIMARY KEY, M10: with WITH (scd = …), `views::options`)
+            }
             return Some(match parse(&rest) {
-                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match expect_in(&mut d[0], &expect) {
+                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match given.iter().all(|(k, v)| expect_in(&mut d[0], k, v)) {
                     true => Stmt::Ddl(d),
                     false => Stmt::Invalid("CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS SELECT …".into()),
                 },

@@ -2200,7 +2200,7 @@ def insert_spread():
     # A history view: a version's __end_at is the next version's, in whichever file it is, so every
     # node reads it whole (deleted versions left out), spread or not, and it is written as it reads.
     q("CREATE TABLE ch (id BIGINT, op VARCHAR, at BIGINT)")
-    q("CREATE MATERIALIZED VIEW h WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, op, at FROM ch")
+    q("CREATE MATERIALIZED VIEW h (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, op, at FROM ch")
     for i in range(3):
         q(f"INSERT INTO ch SELECT value % 1000, CASE WHEN value % 97 = 0 THEN 'D' ELSE 'U' END, value + {i * 100000} FROM generate_series(1, 20000)")
         call(ports[0], "POST", "/tier", timeout=600)
@@ -17307,7 +17307,7 @@ def flows():
     # History per key (SCD type 2, ADR-036 §8): versions in any order, a delete ending a key.
     q("CREATE TABLE customer_changes (id BIGINT, name VARCHAR, city VARCHAR, op VARCHAR, at BIGINT)")
     q("INSERT INTO customer_changes VALUES (1, 'ann', 'paris', 'U', 1), (1, 'ann', 'rome', 'U', 3), (2, 'bob', 'nyc', 'U', 1)")
-    q("CREATE MATERIALIZED VIEW customers_history WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') "
+    q("CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') "
       "AS SELECT id, name, city, op, at FROM customer_changes", ports[1])
     q("INSERT INTO customer_changes VALUES (3, 'cy', 'lima', 'U', 2)")
     q("INSERT INTO customer_changes VALUES (1, 'ann', 'oslo', 'U', 2)", ports[1])  # (late: between paris and rome)
@@ -17323,6 +17323,19 @@ def flows():
         q("SELECT id, city FROM h2 ORDER BY id") == current and "history view" in q("SELECT reason FROM pondra.flows WHERE name = 'h2'")[0]["reason"]
     q("INSERT INTO customer_changes VALUES (3, 'cy', 'kyiv', 'U', 6)")
     checks["…and follows it"] = until(lambda: q("SELECT id, city FROM h2 ORDER BY id"), [{"id": 1, "city": "rome"}, {"id": 3, "city": "kyiv"}], secs=20) == [{"id": 1, "city": "rome"}, {"id": 3, "city": "kyiv"}]
+    # M10: the key in the view's list and scd = 2, as SHOW CREATE writes it back (its deletes' condition too), which makes
+    # the same view; the older history = '…' is refused naming that form, and a type the view can't keep yet by code.
+    shown = q("SHOW CREATE MATERIALIZED VIEW customers_history")[0]["definition"]
+    q(shown.replace("customers_history", "customers_again", 1))
+    again = lambda: [{k: r.get(k) for k in ("id", "city", "__start_at", "__end_at")} for r in q("SELECT id, city, __start_at, __end_at FROM customers_again ORDER BY id, __start_at")]
+    checks["SHOW CREATE of a history view: its PRIMARY KEY and scd = 2, its delete_when, its query as written, which makes the same view"] = \
+        "PRIMARY KEY (id)" in shown and "scd = 2, sequence_by = at, delete_when = 'op = ''D'''" in shown and "__history" not in shown.lower() \
+        and until(again, hist(A.port), secs=20) == hist(A.port)
+    old = err("CREATE MATERIALIZED VIEW old_h WITH (history = 'id', sequence_by = 'at') AS SELECT id, city, at FROM customer_changes")
+    soon = err("CREATE MATERIALIZED VIEW newest (PRIMARY KEY (id)) AS SELECT id, city, at FROM customer_changes")
+    checks["history = '…' is retired, naming (PRIMARY KEY (id)) WITH (scd = 2, …); a key without scd = 2 waits for step 11, by code"] = \
+        old is not None and old.startswith("501") and "(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)" in old \
+        and soon is not None and soon.startswith("501") and "scd = 1" in soon and "until then a keyed table keeps it" in soon  # (0A000 is 501 over HTTP)
     # A view's or a task's plan is kept from one write to the next (src/fresh.rs, invariant 200):
     # nothing of the write it was made for stays in it, neither its count (DataFusion answers a
     # count(*) from exact statistics: 1, 1, 1, 1, 1) nor its time (now() is folded as it plans).
@@ -32896,7 +32909,7 @@ def matches():
     # DELETE on a source a view follows are refused too
     q("CREATE VIEW plain_in AS SELECT * FROM late_src")
     q("CREATE TABLE hsrc (symbol TEXT, day INT, ts TIMESTAMP, price INT)")
-    q("CREATE MATERIALIZED VIEW hist_src WITH (history = 'symbol, day', sequence_by = 'ts') AS SELECT symbol, day, ts, price FROM hsrc")
+    q("CREATE MATERIALIZED VIEW hist_src (PRIMARY KEY (symbol, day)) WITH (scd = 2, sequence_by = ts) AS SELECT symbol, day, ts, price FROM hsrc")
     q("CREATE TABLE keyed_src (symbol TEXT, day INT, ts TIMESTAMP, price INT, PRIMARY KEY (symbol, day))")
     q("CREATE MATERIALIZED VIEW gb_src AS SELECT symbol, ts, price, count(*) AS n FROM late_src GROUP BY symbol, ts, price")
 
@@ -33164,7 +33177,7 @@ def publishing():
         checks["a view finished as it is read, under --publish: left out, and said"] = len(heard) == 1 and "partial rows" in heard[0]
         e = err("ALTER TABLE avgs SET (publish = 'iceberg')")
         checks["…and refused when asked for"] = "can't be published as iceberg" in e and "partial rows" in e
-        heard = said("CREATE MATERIALIZED VIEW hist WITH (history = 'id', sequence_by = 'ts') AS SELECT id, amount, ts FROM ev")
+        heard = said("CREATE MATERIALIZED VIEW hist (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = ts) AS SELECT id, amount, ts FROM ev")
         checks["a history view, under --publish: left out, and said"] = len(heard) == 1 and "__start_at" in heard[0]
         q("CREATE SHARE out_s")
         e = err("ALTER SHARE out_s ADD TABLE avgs")
