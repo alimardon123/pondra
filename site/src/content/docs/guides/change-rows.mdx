@@ -607,11 +607,14 @@ with it, and `UNDROP TABLE` brings it back whole. If another session drops the t
 new one under its name first, the `COMMIT` is refused with `40001` and nothing of the transaction is written:
 run it again.
 
-`ALTER TABLE … ADD COLUMN`, and `ALTER COLUMN … SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL`, belong to the
-transaction as well, whether it made the table or not, and even after it wrote to it. Its statements see the
-new column at once (rows it wrote before hold `NULL` there) and its inserts take the new default. Other
-sessions see the table as it was until `COMMIT`, which writes the change with the transaction's rows. So a
-migration's step and the rows it writes land together, or not at all:
+`ALTER TABLE`'s column changes belong to the transaction as well: `ADD COLUMN`, `RENAME COLUMN`,
+`DROP COLUMN`, a type that widens (`ALTER COLUMN … TYPE`), a move (`ALTER COLUMN … FIRST | AFTER`), and
+`SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL`. That holds whether the transaction made the table or not,
+and even after it wrote to it. Its statements see each change at once: rows it wrote before hold `NULL` in
+a new column, go by a column's new name and type, and lose a dropped column, so one added again under its
+name is `NULL` in them, as on Postgres. Its inserts take a new default. Other sessions see the table as it
+was until `COMMIT`, which writes the change with the transaction's rows. So a migration's step and the rows
+it writes land together, or not at all:
 
 ```sql
 BEGIN;
@@ -621,11 +624,13 @@ COMMIT;
 ```
 
 These take no lock either. If another session adds, drops or moves a column of the table first, or drops
-it, the `COMMIT` is refused with `40001`: run it again.
+it, the `COMMIT` is refused with `40001`: run it again. So is any transaction's `COMMIT` whose rows hold a
+column another session renamed or dropped meanwhile, rather than their values going nowhere.
 
 A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
 other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
-transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, the other `ALTER`s, views and the rest each
+transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `SET NOT NULL`, the `ALTER`s of the table itself
+(`RENAME TO`, keys, constraints, options), views and the rest each
 run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:
 

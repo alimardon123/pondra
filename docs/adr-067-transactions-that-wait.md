@@ -178,7 +178,17 @@ round, DDL in a transaction was refused by name).
      the leader makes its ALTERs again on its entry, in order (one that no longer goes is 40001 too), writing the entry in
      the commit with the rows, which are packed for it (`Flush::defined`, `log::pack_as`), and what goes with it, its
      `$deleted` entry, in `Flush::puts`. One of a table the transaction made changes the entry the leader makes for it. An ADD COLUMN that what reads the table by position follows (`ddl::keep_readers`) runs at once, as
-     before. DDL that runs at once runs the transaction's drops, tables and then its ALTERs at once first. The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
+     before. DDL that runs at once runs the transaction's drops, tables and then its ALTERs at once first.
+   - **Amended 12-02 (step 10, T3b: l3/step10-t3b-plan.md):** RENAME COLUMN, DROP COLUMN, ALTER COLUMN … TYPE (widening, as
+     outside a transaction) and ALTER COLUMN … FIRST | AFTER of such a table are the transaction's too, as T3a's
+     (`ddl::column_changed`, `ddl::column_placed`: one definition, at once and at COMMIT). The transaction's kept rows hold
+     its columns under SQL's names, so each of these rewrites them as it runs: a renamed column under its new name (a keyed
+     table's kept keys again under it), a dropped one taken out (one added again under the name is NULL in them, as in
+     Postgres), a retyped one cast. And the rows of any transaction now carry the names they were written under
+     (`Changes::named`: SQL's name and the stored one, from the rules each statement shaped them for): the leader refuses
+     its COMMIT (40001) when the table gives one of those names to another column, or to none, as another session's RENAME
+     or DROP COLUMN at once meanwhile does. Before, those rows' values went nowhere (NULL in the renamed column). A move
+     that what reads the table by position follows runs at once, as an ADD COLUMN's does. The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
    - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.

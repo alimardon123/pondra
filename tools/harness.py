@@ -17833,6 +17833,92 @@ def begin():
         t3["now"] == ((5, 0), (5, 0))
     checks["… a column added meanwhile by another session refuses its COMMIT (40001), writing nothing; DDL that runs at once after it runs the ALTER at once first, the notice naming it, and its rows commit"] = \
         all({k: t3[d][k] for k in ("raced", "at once")} == {k: want3[k] for k in ("raced", "at once")} for d in ("leader", "follower"))
+    # (step 10, T3b) RENAME COLUMN, DROP COLUMN, a type change and a move in a transaction are its own until COMMIT too: the
+    # rows it kept before each follow it (under the new name, without the dropped column, so one added again under the name is
+    # NULL in them, as in Postgres; cast), and others read the table as it was. A keyed table's key column renamed: its kept rows
+    # and the UPDATEs after go by the new name. ROLLBACK TO undoes a rename. And another session's RENAME COLUMN while the
+    # transaction's rows are kept refuses its COMMIT (40001): before, those rows' values went nowhere, NULL in the column.
+    t3b = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}3b_{door}_{tag}"
+        for n, made, rows in (("rn", "(id INT, v TEXT)", "(1, 'a'), (2, 'b')"), ("dp", "(id INT, v TEXT)", "(1, 'a')"), ("ty", "(id INT, n INT)", "(1, 10)"),
+                              ("kr", "(id INT PRIMARY KEY, v INT)", "(1, 10), (2, 20)"), ("mv", "(a INT, b INT)", "(1, 2)"), ("rt", "(id INT, v TEXT)", "(1, 'a')"),
+                              ("rr", "(id INT, v TEXT)", "(1, 'one')")):
+            q(f"CREATE TABLE {t(n)} {made}", hp)
+            q(f"INSERT INTO {t(n)} VALUES {rows}", hp)
+        def err(conn, sql):
+            try:
+                conn.execute(sql)
+                return None
+            except psycopg.Error as e:
+                return e.sqlstate
+        cols = lambda conn, n: [x.name for x in conn.execute(f"SELECT * FROM {n} LIMIT 0").description]
+        rows = lambda conn, n, by="id": [tuple(x) for x in conn.execute(f"SELECT * FROM {n} ORDER BY {by}").fetchall()]
+        r = {}
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {t('rn')} VALUES (3, 'c')")
+            c.execute(f"UPDATE {t('rn')} SET v = 'A' WHERE id = 1")
+            c.execute(f"ALTER TABLE {t('rn')} RENAME COLUMN v TO w")
+            c.execute(f"INSERT INTO {t('rn')} VALUES (4, 'd')")
+            c.execute(f"UPDATE {t('rn')} SET w = 'B' WHERE id = 2")
+            mid = (rows(c, t("rn")), cols(c, t("rn")), cols(o, t("rn")), rows(o, t("rn")))
+            c.execute("COMMIT")
+            r["renamed"] = (mid, cols(o, t("rn")), rows(o, t("rn")))
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {t('dp')} VALUES (2, 'b')")
+            c.execute(f"ALTER TABLE {t('dp')} DROP COLUMN v")
+            c.execute(f"ALTER TABLE {t('dp')} ADD COLUMN v TEXT")
+            c.execute(f"INSERT INTO {t('dp')} (id, v) VALUES (3, 'c')")
+            c.execute("COMMIT")
+            r["dropped"] = rows(o, t("dp"))
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {t('ty')} VALUES (2, 20)")
+            c.execute(f"ALTER TABLE {t('ty')} ALTER COLUMN n TYPE BIGINT")
+            c.execute(f"INSERT INTO {t('ty')} VALUES (3, 30000000000)")
+            c.execute("COMMIT")
+            r["typed"] = (rows(o, t("ty")), o.execute(f"SELECT data_type FROM information_schema.columns WHERE table_name = '{t('ty')}' AND column_name = 'n'").fetchone()[0])
+            c.execute("BEGIN")
+            c.execute(f"UPDATE {t('kr')} SET v = 11 WHERE id = 1")
+            c.execute(f"ALTER TABLE {t('kr')} RENAME COLUMN id TO k")
+            c.execute(f"UPDATE {t('kr')} SET v = 22 WHERE k = 2")
+            c.execute(f"INSERT INTO {t('kr')} VALUES (3, 30)")
+            mid = rows(c, t("kr"), "k")
+            c.execute("COMMIT")
+            r["keyed"] = (mid, cols(o, t("kr")), rows(o, t("kr"), "k"))
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('mv')} ALTER COLUMN b FIRST")
+            c.execute(f"INSERT INTO {t('mv')} VALUES (4, 3)")
+            mid = (cols(c, t("mv")), cols(o, t("mv")))
+            c.execute("COMMIT")
+            r["moved"] = (mid, cols(o, t("mv")), rows(o, t("mv"), "a"))
+            c.execute("BEGIN")
+            c.execute("SAVEPOINT s")
+            c.execute(f"ALTER TABLE {t('rt')} RENAME COLUMN v TO w")
+            c.execute(f"INSERT INTO {t('rt')} VALUES (2, 'b')")
+            c.execute("ROLLBACK TO SAVEPOINT s")
+            c.execute(f"INSERT INTO {t('rt')} (id, v) VALUES (3, 'c')")
+            c.execute("COMMIT")
+            r["rolled"] = (cols(o, t("rt")), rows(o, t("rt")))
+            r["quiet"] = not any("ran at once" in m for m in notes)
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {t('rr')} VALUES (2, 'two')")
+            c.execute(f"UPDATE {t('rr')} SET v = 'uno' WHERE id = 1")
+            o.execute(f"ALTER TABLE {t('rr')} RENAME COLUMN v TO w")
+            r["raced"] = (err(c, "COMMIT"), cols(o, t("rr")), rows(o, t("rr")))
+            c.execute("ROLLBACK")
+        t3b[door] = r
+    info["t3b"] = t3b
+    want3b = {"renamed": (([(1, "A"), (2, "B"), (3, "c"), (4, "d")], ["id", "w"], ["id", "v"], [(1, "a"), (2, "b")]), ["id", "w"], [(1, "A"), (2, "B"), (3, "c"), (4, "d")]),
+              "dropped": [(1, None), (2, None), (3, "c")], "typed": ([(1, 10), (2, 20), (3, 30000000000)], "bigint"),
+              "keyed": ([(1, 11), (2, 22), (3, 30)], ["k", "v"], [(1, 11), (2, 22), (3, 30)]), "moved": ((["b", "a"], ["a", "b"]), ["b", "a"], [(2, 1), (4, 3)]),
+              "rolled": (["id", "v"], [(1, "a"), (3, "c")]), "quiet": True, "raced": ("40001", ["id", "w"], [(1, "one")])}
+    checks["RENAME COLUMN, DROP COLUMN, a type change and a move in a transaction are its own until COMMIT (T3b, leader and follower): its rows kept before follow each (renamed; the column out, so one added again under the name is NULL in them; cast); others read the table as it was; ROLLBACK TO undoes a rename; no notice"] = \
+        all({k: t3b[d][k] for k in ("renamed", "dropped", "typed", "moved", "rolled", "quiet")} == {k: want3b[k] for k in ("renamed", "dropped", "typed", "moved", "rolled", "quiet")} for d in ("leader", "follower"))
+    checks["… a keyed table's key column renamed: its kept rows and the UPDATEs after go by the new name; another session's RENAME COLUMN while the transaction's rows are kept refuses its COMMIT (40001), where their values went nowhere before"] = \
+        all({k: t3b[d][k] for k in ("keyed", "raced")} == {k: want3b[k] for k in ("keyed", "raced")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
