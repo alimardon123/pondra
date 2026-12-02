@@ -273,7 +273,10 @@ class Column:
         return Column._case(self._cases, value)
 
     def getItem(self, key):
-        return Column(f"{self.sql}[{_literal(key if not isinstance(key, int) else key + 1)}]", f"{self._name}[{key}]")
+        # (an array's item from 0, an error past its end as in ANSI mode: the node's spark_subscript, as spark.sql's a[i])
+        if isinstance(key, int):
+            return Column(f"spark_subscript({self.sql}, {key})", f"{self._name}[{key}]")
+        return Column(f"{self.sql}[{_literal(key)}]", f"{self._name}[{key}]")
 
 
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
@@ -789,8 +792,8 @@ def _schema(schema):
     return list(schema), []
 
 
-_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "false", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
-_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"false"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
+_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "true", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
+_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"true"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
 
 
 class _Conf:
