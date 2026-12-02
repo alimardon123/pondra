@@ -247,6 +247,17 @@ impl VisitorMut for Turn<'_> {
     }
 }
 
+/// An `[i]` of Spark's that `spark_subscript` takes: any but a name in quotes (a struct's field, or a map's text key, which
+/// the node's own `[…]` reads alike).
+fn indexed(a: &ast::AccessExpr) -> bool {
+    match a {
+        ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+            !matches!(index, Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_)))
+        }
+        _ => false,
+    }
+}
+
 /// One expression, its parts turned already: Spark's meaning as Pondra's SQL (None: as it is).
 fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
     let spark = |name: &str| names.get(name).cloned();
@@ -279,6 +290,23 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({left}, {right})", crate::divide::SPARK_NAME))?),
         Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({left}) IS NOT DISTINCT FROM ({right})"))?),
         Expr::RLike { negated, expr: x, pattern, .. } => Some(expr(&format!("{}regexp_like({x}, {pattern})", if *negated { "NOT " } else { "" }))?),
+        // (Spark's `a[i]`: an array's element from 0, an error past its end, or a map's value at the key: `spark_subscript`;
+        // a struct's field by its name in quotes, `s['f']`, stays as it is)
+        Expr::CompoundFieldAccess { root, access_chain } if access_chain.iter().any(indexed) => {
+            let (mut at, mut kept) = ((**root).clone(), vec![]);
+            for a in access_chain.iter() {
+                match a {
+                    ast::AccessExpr::Subscript(ast::Subscript::Index { index }) if indexed(a) => {
+                        if !kept.is_empty() {
+                            at = Expr::CompoundFieldAccess { root: Box::new(at), access_chain: std::mem::take(&mut kept) };
+                        }
+                        at = crate::text::function("spark_subscript", vec![at, index.clone()]);
+                    }
+                    a => kept.push(a.clone()),
+                }
+            }
+            Some(if kept.is_empty() { at } else { Expr::CompoundFieldAccess { root: Box::new(at), access_chain: kept } })
+        }
         Expr::Substring { expr: x, substring_from, substring_for, .. } => match spark("substring") {
             Some(f) => {
                 let from = substring_from.as_ref().map_or("1".to_string(), |f| f.to_string());
@@ -548,6 +576,9 @@ mod tests {
         assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
+        // (an array's [i] from 0, ANSI's error past its end: spark_subscript; a name in quotes, a struct's field, as it is)
+        assert_eq!(q("SELECT a[0] AS x, a[1][i + 1] AS y, m['k'] AS z, s['f'].g AS w FROM t"),
+                   "SELECT spark_subscript(a, 0) AS x, spark_subscript(spark_subscript(a, 1), i + 1) AS y, m['k'] AS z, s['f'].g AS w FROM t");
         // (grouping_id(): the GROUP BY's columns, each once, named as Spark names it; decode's CASE form, NULL matching NULL)
         assert_eq!(q("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM t GROUP BY CUBE(c2, c3)"),
             r#"SELECT c2, CAST(grouping(c2, c3) AS BIGINT) AS "grouping_id()", CAST(grouping(c3) AS BIGINT) AS g FROM t GROUP BY CUBE (c2, c3)"#);

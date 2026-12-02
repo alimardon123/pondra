@@ -3,7 +3,7 @@
 //! Spark SQL's calls and pondra.spark's `F.reverse`, … are these, through `Spark::names`.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::{exec_err, plan_err, Result};
+use datafusion::common::{exec_err, plan_err, DataFusionError, Result};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::sync::Arc;
@@ -352,16 +352,16 @@ impl ScalarUDFImpl for SparkValidateUtf8 {
 }
 
 /// `n`'s digits in base `from` as a number, in base `to`, as Spark's `conv` (`NumberConverter`) writes it: the digits up to
-/// the first that isn't one (none: 0), an unsigned 64-bit number (one past it is all ones, 18446744073709551615, as Spark's
-/// with ANSI off), written in capitals; a `-` before negates it as 64 bits (`-1` in base 10 to base 16 is FFFFFFFFFFFFFFFF), and
-/// a negative `to` writes the number signed (`-1`). None: a base outside 2 to 36, or no text.
-pub(super) fn conv(n: &str, from: i64, to: i64) -> Option<String> {
+/// the first that isn't one (none: 0), an unsigned 64-bit number (past it an error, as Spark's in ANSI mode, its default),
+/// written in capitals; a `-` before negates it as 64 bits (`-1` in base 10 to base 16 is FFFFFFFFFFFFFFFF), and a negative
+/// `to` writes the number signed (`-1`). None: a base outside 2 to 36, or no text.
+pub(super) fn conv(n: &str, from: i64, to: i64) -> std::result::Result<Option<String>, String> {
     if !(2..=36).contains(&from) || !(2..=36).contains(&to.abs()) {
-        return None;
+        return Ok(None);
     }
     let n = n.trim_matches(' ');
     if n.is_empty() {
-        return None;
+        return Ok(None);
     }
     let (negative, digits) = match n.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -372,10 +372,7 @@ pub(super) fn conv(n: &str, from: i64, to: i64) -> Option<String> {
     for d in digits.chars().map_while(|c| c.to_digit(from as u32)) {
         match v.checked_mul(radix).and_then(|v| v.checked_add(d as u64)) {
             Some(next) => v = next,
-            None => {
-                v = u64::MAX; // (Spark's encode: -1)
-                break;
-            }
+            None => return Err("[ARITHMETIC_OVERFLOW] Overflow in function conv().".into()),
         }
     }
     let mut signed = v as i64;
@@ -400,7 +397,7 @@ pub(super) fn conv(n: &str, from: i64, to: i64) -> Option<String> {
     if minus && to < 0 {
         out.push('-');
     }
-    Some(out.into_iter().rev().collect())
+    Ok(Some(out.into_iter().rev().collect()))
 }
 
 /// Spark's `conv(n, from, to)`: `conv` of each row, `n` as text (a number is its text, as Spark casts it).
@@ -437,8 +434,11 @@ impl ScalarUDFImpl for SparkConv {
         let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
         let (texts, from, to) = (arrays[0].as_string::<i32>(), arrays[1].as_primitive::<datafusion::arrow::datatypes::Int64Type>(), arrays[2].as_primitive::<datafusion::arrow::datatypes::Int64Type>());
         let out: datafusion::arrow::array::StringArray = (0..n)
-            .map(|r| (!texts.is_null(r) && !from.is_null(r) && !to.is_null(r)).then(|| conv(texts.value(r), from.value(r), to.value(r))).flatten())
-            .collect();
+            .map(|r| match !texts.is_null(r) && !from.is_null(r) && !to.is_null(r) {
+                true => conv(texts.value(r), from.value(r), to.value(r)).map_err(|e| DataFusionError::External(Box::new(crate::codes::Coded("22003", e)))),
+                false => Ok(None),
+            })
+            .collect::<Result<_>>()?;
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
@@ -449,6 +449,7 @@ mod tests {
 
     #[test]
     fn conv_as_spark_writes_it() {
+        let conv = |n: &str, from: i64, to: i64| conv(n, from, to).unwrap();
         assert_eq!(conv("010101", 2, 16).as_deref(), Some("15")); // (PySpark's docstring)
         assert_eq!(conv("101", 2, 16).as_deref(), Some("5"));
         assert_eq!(conv("100", 2, 10).as_deref(), Some("4"));
@@ -457,10 +458,12 @@ mod tests {
         assert_eq!(conv("ff", 16, 10).as_deref(), Some("255"));
         assert_eq!(conv("12z4", 10, 10).as_deref(), Some("12")); // (the digits up to the first that isn't one)
         assert_eq!(conv("z", 10, 10).as_deref(), Some("0"));
-        assert_eq!(conv("99999999999999999999", 10, 10).as_deref(), Some("18446744073709551615")); // (past 64 bits: all ones)
+        assert_eq!(conv("18446744073709551615", 10, 10).as_deref(), Some("18446744073709551615")); // (all 64 bits)
         assert_eq!(conv("1", 1, 10), None);
         assert_eq!(conv("1", 10, 37), None);
         assert_eq!(conv("", 10, 2), None);
+        // (past 64 bits, PySpark 4.0.1's ANSI mode: ARITHMETIC_OVERFLOW)
+        assert_eq!(super::conv("18446744073709551616", 10, 16), Err("[ARITHMETIC_OVERFLOW] Overflow in function conv().".to_string()));
     }
 
     #[test]

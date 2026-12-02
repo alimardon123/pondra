@@ -1651,8 +1651,8 @@ def try_element_at(col, extraction):
 
 
 def element_at(col, extraction):
-    """As try_element_at, but a string is a value (a map's key), not a column's name, as PySpark takes it. Index 0 is NULL,
-    where PySpark raises."""
+    """As try_element_at, but a string is a value (a map's key), not a column's name, as PySpark takes it, and an index past
+    an array's end, or 0, raises, as PySpark's in ANSI mode, its default."""
     x, e = _col(col), (extraction if isinstance(extraction, Column) else _lit(extraction))
     return Column(f"spark_element_at({x.sql}, {e.sql})", f"element_at({x._name}, {e._name})")
 
