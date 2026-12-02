@@ -1886,3 +1886,28 @@ async fn an_idle_followers_reader_asks_the_bucket_nothing_the_leaders_stream_ans
         println!("seed {seed}: idle for 30 s, the followers read the bucket {idle:?} times");
     }
 }
+
+/// A leader answers its catalog's idle polls from what it wrote and last read (`kv::slate`'s `Own`): its writer, compactor
+/// and compactor's worker each poll the bucket every 5 or 10 s for the manifest or compactions file after the newest and
+/// read the GC boundary beside it, 46 of a lone leader's 82 reads in 30 s idle (12-02). It asks the bucket again every
+/// 30 s, and its writes still go: a CHECKPOINT after its idle flushes a new manifest.
+#[tokio::test(start_paused = true)]
+async fn an_idle_leader_answers_its_catalogs_polls_from_what_it_wrote() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1), (2)").await.unwrap();
+        let reads = || c.node(0).map_or(0, |n| n.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed));
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let before = reads();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let idle = reads() - before;
+        // (40 on 12-02: the inbox's bell every second, the term's every 5 s, and the catalog's 4; 82 before)
+        assert!(idle <= 48, "seed {seed}: idle for 30 s, the leader read the bucket {idle} times");
+        c.sql(0, "INSERT INTO t VALUES (3)").await.unwrap();
+        c.sql(0, "CHECKPOINT").await.unwrap();
+        assert_eq!(count(&c, 0, "t").await, Some(3), "seed {seed}: its writes go on");
+        println!("seed {seed}: idle for 30 s, the leader read the bucket {idle} times");
+    }
+}
