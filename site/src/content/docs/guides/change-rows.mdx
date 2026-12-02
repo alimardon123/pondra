@@ -481,6 +481,11 @@ A transaction runs as `READ COMMITTED` unless it asks for another level, as in P
 | `REPEATABLE READ` | the newest commit when the transaction's first statement starts | nothing waits. If another commit changed a row after that snapshot, the `COMMIT` is refused with `40001` |
 | `SERIALIZABLE` | refused (`0A000`): `REPEATABLE READ` is snapshot isolation, which allows write skew | |
 
+Under `REPEATABLE READ` every read stays at the snapshot, also after the table's newer rows have moved
+into its files. A keyed table that keeps no past (one with a TTL, a merge table, or one published as
+Delta or Iceberg) can't be read as it was then once that happens, so the statement is refused with
+`40001`.
+
 Ask for a level with `BEGIN ISOLATION LEVEL REPEATABLE READ`, with `SET TRANSACTION ISOLATION LEVEL`
 before the transaction's first statement, or for a whole session with
 `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL`. `READ UNCOMMITTED` runs as `READ COMMITTED`,
@@ -603,7 +608,7 @@ DDL that runs at once first makes the tables the transaction made at once too, a
 them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
 
 A `COPY … FROM STDIN` in a transaction into a table with no key, merge or enforced `UNIQUE` keeps its rows
-until `COMMIT`, as an `INSERT` does. So pgbench's load (`pgbench -i -I dtg`) and a client's
+until `COMMIT`, as an `INSERT` does. So pgbench's load (`pgbench -i -I dtgp`) and a client's
 `BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions see the table as it was until
 `COMMIT`, and a `COPY` that fails fails the transaction. Its rows wait in memory until `COMMIT`, up to a
 quarter of the node's memory for queries: a bigger load is refused (`53200`), and runs outside a
