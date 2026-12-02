@@ -18293,6 +18293,33 @@ def waits():
     c3.execute("COMMIT")
     checks["a READ COMMITTED statement reads a commit made after BEGIN; REPEATABLE READ's reads don't move"] = (rc_before, rc_after, rr_before, rr_after) == (1000, 999, 1000, 1000)
 
+    # REPEATABLE READ's reads hold after tier rounds move later commits' rows into files (12-02: they were read once moved,
+    # round7's N3 under load): a key another session updated, a scan of its table, and an append table's new row, read again
+    # after 2 s of 0.5 s rounds. On the leader with the snapshot's rows in files already and with them still in the log
+    # (tiered with the update: the old version in the table's past), and through the follower. Its COMMIT is taken.
+    held = {}
+    for door, port, settle in (("leader", pga, True), ("leader, rows in the log", pga, False), ("follower", pgb, False)):
+        tag = door.split(",")[0] + ("_log" if not settle else "")
+        kt, apt, c0 = f"rr_k_{tag}", f"rr_a_{tag}", pg()
+        c0.execute(f"CREATE TABLE {kt} (id BIGINT PRIMARY KEY, v BIGINT)"); c0.execute(f"INSERT INTO {kt} VALUES (1, 0), (2, 0)")
+        c0.execute(f"CREATE TABLE {apt} (id BIGINT, v BIGINT)"); c0.execute(f"INSERT INTO {apt} VALUES (1, 0), (2, 0)")
+        if settle:
+            time.sleep(1.5)
+        cr = pg(port)
+        cr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        def read():
+            try:
+                return (cr.execute(f"SELECT v FROM {kt} WHERE id = 2").fetchone()[0], cr.execute(f"SELECT sum(v) FROM {kt}").fetchone()[0], tuple(cr.execute(f"SELECT count(*), sum(v) FROM {apt}").fetchone()))
+            except psycopg.Error as e:
+                return (getattr(e, "sqlstate", None), str(e)[:120])
+        before = read()
+        c0.execute(f"UPDATE {kt} SET v = 5 WHERE id = 2"); c0.execute(f"INSERT INTO {apt} VALUES (3, 7)")
+        time.sleep(2)
+        held[door] = {"before": before, "after": read(), "commit": code(cr, "COMMIT")}
+    info["rr_tiered"] = held
+    checks["REPEATABLE READ: a key another session updated, its table's sum and an append table's new row read as at the snapshot after tier rounds moved them into files (leader, rows in files or the log; follower)"] = \
+        all(h["before"] == h["after"] == (0, 0, (2, 0)) and h["commit"] == "ok" for h in held.values())
+
     # Each waiting for the other's row: the loop is refused at once; the other goes on when it ends.
     c1.execute("BEGIN"); c1.execute("UPDATE accounts SET balance = balance + 1 WHERE id = 10")
     c2.execute("BEGIN"); c2.execute("UPDATE accounts SET balance = balance + 1 WHERE id = 11")
