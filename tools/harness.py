@@ -30843,17 +30843,20 @@ finally {{ await db.close?.(); }}"""
         return answers_of(p.stdout) if p.returncode == 0 else "refused: " + p.stderr[-160:]
     # The console's own run (`pondra.api.run`: core.js's `run`, as its Run button calls it), in the session a
     # SQL file's first tab has. The page keeps only an error's text, so the page's fetch is wrapped (through
-    # the console's public `pondra.configure`) to read the SQLSTATE the node sends in its header.
+    # the console's public `pondra.configure`) to read the SQLSTATE the node sends in its header: the statement's
+    # own request's, by its body (the page's own requests, still loading, answer meanwhile with none: 12-02,
+    # #1107's run 46855380493 read CREATE PIPELINE's 0A000 as none).
     console_run = """async stmts => {
         const sid = pondra.session + '-1', out = [];
         for (const s of stmts) {
             window.__sqlstate = null;
+            window.__running = s;
             try { const r = await pondra.api.run(s, undefined, undefined, undefined, sid); out.push(r.kind === 'rows' ? r.rows : null); }
             catch (e) { return { sqlstate: window.__sqlstate, message: e.message }; }
         }
         return { answers: out };
     }"""
-    console_wrap = """() => pondra.configure({ fetch: async (url, init) => { const r = await fetch(url, init); window.__sqlstate = r.headers.get('x-pondra-sqlstate'); return r; } })"""
+    console_wrap = """() => pondra.configure({ fetch: async (url, init) => { const r = await fetch(url, init); if (init && init.body === window.__running) window.__sqlstate = r.headers.get('x-pondra-sqlstate'); return r; } })"""
     def via_console(stmts):
         page = browser.new_page()  # (a tab of its own per feature; one browser for all of them)
         try:
