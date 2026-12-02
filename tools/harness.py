@@ -26597,7 +26597,12 @@ def measures():
       "FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
     replaced_def, pg_def = show("VIEW", "said"), show("VIEW", "said_pg")
     pg_columns = list(q("SELECT * FROM said_pg LIMIT 1")[0].keys())
-    info["inline_meaning"] = [said_def, replaced_def, pg_def, pg_columns]
+    # (a materialized view's outputs say it too, V5: put on its columns as it is made, and on what OR REPLACE makes)
+    q("CREATE MATERIALIZED VIEW said_mv AS SELECT status AS s WITH (label = 'Order status', synonyms = ['state']), count(*) AS n FROM orders GROUP BY status")
+    mv_def = show("MATERIALIZED VIEW", "said_mv")
+    q("CREATE OR REPLACE MATERIALIZED VIEW said_mv AS SELECT status AS s, count(*) AS n WITH (label = 'Orders') FROM orders GROUP BY status")
+    mv_replaced, mv_rows = show("MATERIALIZED VIEW", "said_mv"), q("SELECT count(*) AS k FROM said_mv")
+    info["inline_meaning"] = [said_def, replaced_def, pg_def, pg_columns, mv_def, mv_replaced, mv_rows]
     checks["a view's outputs say what they mean inline at every door: kept as ALTER VIEW … ALTER COLUMN keeps it, comment is COMMENT ON's, OR REPLACE sets over what was kept"] = \
         "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in said_def \
         and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Revenue', unit = 'USD')" in said_def \
@@ -26605,11 +26610,15 @@ def measures():
         and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales'], unit = 'USD')" in replaced_def \
         and "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in replaced_def \
         and 'ALTER VIEW said_pg ALTER COLUMN "Status" SET (label = \'Order status\')' in pg_def and pg_columns == ["Status", "n"]
+    checks["a materialized view's outputs say what they mean inline too (V5): kept on its columns, its query plain, OR REPLACE sets over what was kept"] = \
+        "ALTER MATERIALIZED VIEW said_mv ALTER COLUMN s SET (label = 'Order status', synonyms = ['state'])" in mv_def and "WITH (label" not in mv_def \
+        and "ALTER MATERIALIZED VIEW said_mv ALTER COLUMN n SET (label = 'Orders')" in mv_replaced \
+        and "ALTER MATERIALIZED VIEW said_mv ALTER COLUMN s SET (label = 'Order status', synonyms = ['state'])" in mv_replaced and mv_rows[0]["k"] > 0
     inline_refusals = [
-        ("SELECT status AS s WITH (label = 'x') FROM orders", "in a view's definition only"),
-        ("SELECT sum(amount) AS MEASURE m WITH (label = 'x') FROM orders", "in a view's definition only"),
-        ("CREATE VIEW said_n AS SELECT * FROM (SELECT status AS s WITH (label = 'x') FROM orders) o", "in a view's definition only"),
-        ("CREATE MATERIALIZED VIEW said_mv AS SELECT status AS s WITH (label = 'x') FROM orders", "isn't taken yet"),
+        ("SELECT status AS s WITH (label = 'x') FROM orders", "materialized view's definition only"),
+        ("SELECT sum(amount) AS MEASURE m WITH (label = 'x') FROM orders", "materialized view's definition only"),
+        ("CREATE VIEW said_n AS SELECT * FROM (SELECT status AS s WITH (label = 'x') FROM orders) o", "materialized view's definition only"),
+        ("CREATE MATERIALIZED VIEW said_mk AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
         ("CREATE TEMP VIEW said_t AS SELECT status AS s WITH (label = 'x') FROM orders", "temporary view"),
         ("CREATE VIEW said_l (s) AS SELECT status AS st WITH (label = 'x') FROM orders", "in a list after its name"),
         ("CREATE VIEW said_k AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
@@ -26617,9 +26626,9 @@ def measures():
         ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (over_time = 'last') FROM orders", "S3"),
     ]
     inline_refused = [http(s) for s, _ in inline_refusals]
-    none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mv', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
+    none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mk', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
     info["inline_meaning_refused"] = [inline_refused, none_made]
-    checks["inline meaning: outside a view's own SELECT, in a materialized, temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
+    checks["inline meaning: outside a view's own SELECT, in a temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(inline_refused, inline_refusals)) \
         and none_made == [{"n": 0}]
 

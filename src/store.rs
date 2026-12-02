@@ -1185,6 +1185,36 @@ impl TableMeta {
     /// The column SQL calls `name`: its stored name.
     pub fn stored(&self, name: &str) -> Option<&str> { self.live().find(|(_, n, _)| *n == name).map(|(s, _, _)| s) }
 
+    /// What column `name` of the table as SQL reads it means (`described`'s: a finished view's answers, else its
+    /// columns): its stored column's, or a finished view's own for an answer that isn't one (`Finish::about`). None: no
+    /// such column.
+    pub fn output_about(&self, name: &str) -> Option<About> {
+        if self.finish.as_ref().is_some_and(|f| !f.columns.iter().any(|(c, _)| c == name)) {
+            return None;
+        }
+        match self.stored(name) {
+            Some(s) => Some(self.col(s).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default()),
+            None => self.finish.as_ref().map(|f| f.about.get(name).cloned().unwrap_or_default()),
+        }
+    }
+
+    /// Column `name`'s meaning set where `output_about` reads it (none: taken off). False: no such column.
+    pub fn set_output_about(&mut self, name: &str, about: About) -> bool {
+        if self.output_about(name).is_none() {
+            return false;
+        }
+        if let Some(s) = self.stored(name).map(str::to_string) {
+            self.listed_now(); // (an entry written before the lake rose to format 6 is read in format 5's shape, which has no place for it)
+            self.set_about(&s, about);
+        } else if let Some(f) = self.finish.as_mut() {
+            match about.is_empty() {
+                true => f.about.remove(name),
+                false => f.about.insert(name.to_string(), about),
+            };
+        }
+        true
+    }
+
     /// The table as SQL sees it: columns (and key, clustering, merges, partition, TTL) under their
     /// SQL names, dropped ones gone. Everything that works on SQL names uses this; storage keeps
     /// `self`.
@@ -1358,7 +1388,10 @@ impl TableMeta {
         match &self.finish {
             Some(f) => {
                 let mut t = self.logical();
-                let list = t.described_as(&f.columns);
+                let mut list = t.described_as(&f.columns);
+                for c in list.columns.iter_mut().filter(|c| f.about.contains_key(&c.name)) {
+                    c.about = f.about.get(&c.name).cloned().map(Box::new); // (an answer that isn't a stored column: its own)
+                }
                 t.set_list(list, t.record.listed);
                 t.merge = BTreeMap::new();
                 t
@@ -6039,7 +6072,7 @@ pub(crate) mod tests {
             }
             let mut v = t.clone();
             let answers: Vec<(String, String)> = t.sql_columns().into_iter().rev().chain([("x".into(), "Utf8".into())]).collect();
-            v.finish = Some(Finish { sql: String::new(), columns: answers.clone() });
+            v.finish = Some(Finish { sql: String::new(), columns: answers.clone(), ..Default::default() });
             let d = v.described();
             assert_eq!(d.list(), &was(&v, answers, true), "{:?}", t.list());
             assert!(d.merge.is_empty());
@@ -6189,8 +6222,19 @@ pub(crate) mod tests {
         assert_eq!([("b", true), ("c", true), ("a", false)].map(|(s, has)| back.col(s).unwrap().about.as_deref() == has.then_some(&about)), [true; 3], "through a rename and a drop");
         assert_eq!(t.logical().col("revenue").and_then(|c| c.about.as_deref()), Some(&about), "SQL's copy");
         let mut v = t.clone();
-        v.finish = Some(Finish { sql: String::new(), columns: vec![("revenue".into(), "Float64".into())] });
+        v.finish = Some(Finish { sql: String::new(), columns: vec![("revenue".into(), "Float64".into())], ..Default::default() });
         assert_eq!(v.described().col("revenue").and_then(|c| c.about.as_deref()), Some(&about), "a description");
+        // (a finished view's answer that isn't a stored column says its own: a sum answered as `total`)
+        let mut f = t.clone();
+        f.finish = Some(Finish { sql: String::new(), columns: vec![("total".into(), "Float64".into()), ("a".into(), "Int64".into())], ..Default::default() });
+        assert!(f.set_output_about("total", about.clone()) && f.set_output_about("a", about.clone()), "an answer, and a stored column it answers");
+        assert!(!f.set_output_about("revenue", about.clone()) && f.output_about("revenue").is_none(), "a stored column it doesn't answer");
+        let back: TableMeta = serde_json::from_slice(&json(&f)).unwrap();
+        let d = back.described();
+        assert_eq!(["total", "a"].map(|c| d.col(c).and_then(|c| c.about.as_deref()) == Some(&about)), [true; 2], "{:?}", back.finish);
+        assert!(f.set_output_about("total", About::new()) && f.finish.as_ref().is_some_and(|f| f.about.is_empty()), "taken off");
+        let older: Finish = serde_json::from_str(r#"{"sql": "SELECT 1", "columns": [["total", "Float64"]]}"#).unwrap();
+        assert!(older.about.is_empty() && !serde_json::to_string(&older).unwrap().contains("about"), "a record from before reads with none, and writes the same");
         let mut five = t.clone();
         five.record.listed = false;
         assert!(!String::from_utf8(json(&five)).unwrap().contains("synonyms"), "format 5's fields leave it out");
