@@ -1234,7 +1234,7 @@ fn grouped_select(base: ast::Query, alias: &str, items: Vec<SelectItem>, selecti
 /// The default form of a view whose measures hold `AT`: its dimensions, each measure at the dimensions' grain.
 pub(crate) fn default_form(d: &Definition, alias: &str) -> Result<ast::Query> {
     let mut s = measures::empty_select();
-    s.projection = d.dimensions.iter().map(|(n, _)| named(Expr::Identifier(measures::ident_of(n)), n)).chain(d.measures.iter().map(|(n, _)| named(measures::call_of(n), n))).collect();
+    s.projection = d.dimensions.iter().map(|(n, _)| named(Expr::Identifier(measures::ident_of(n)), n)).chain(d.shown().map(|n| named(measures::call_of(n), n))).collect();
     // (the view by its name: `rewrite` reads its rows through `measures::base`, never through this FROM)
     s.from = vec![ast::TableWithJoins { relation: derived(measures::query_of(measures::empty_select()), alias), joins: vec![] }];
     s.group_by = ast::GroupByExpr::Expressions((1..=d.dimensions.len()).map(|n| Expr::value(ast::Value::Number(n.to_string(), false))).collect(), vec![]);

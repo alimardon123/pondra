@@ -1,0 +1,44 @@
+# Private measures (S3-6, src/measures.rs and about.rs' `private`): a view's other measures read one, and nothing else
+# does: its plain read, a query and the listings leave it out, as if it weren't there. Every form alike.
+statement ok
+CREATE TABLE sold (region VARCHAR, amount DOUBLE, cost DOUBLE)
+
+statement ok
+INSERT INTO sold VALUES ('north', 100, 60), ('north', 50, 20), ('south', 30, 10)
+
+statement ok
+CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue WITH (private = true), sum(cost) AS MEASURE spend, revenue - spend AS MEASURE margin FROM sold
+
+query TRR rowsort
+SELECT * FROM sales
+----
+north 80 70
+south 10 20
+
+query TR rowsort
+SELECT region, MEASURE(margin) FROM sales
+----
+north 70
+south 20
+
+statement error 42703 no measure revenue
+SELECT region, MEASURE(revenue) FROM sales
+
+query T rowsort
+SELECT column_name FROM information_schema.columns WHERE table_name = 'sales'
+----
+margin
+region
+spend
+
+statement error 42809 private is said of a view's measure
+ALTER VIEW sales ALTER COLUMN region SET (private = true)
+
+statement ok
+ALTER VIEW sales ALTER COLUMN revenue SET (private = false)
+
+query TR rowsort
+SELECT region, MEASURE(revenue) FROM sales
+----
+north 150
+south 30

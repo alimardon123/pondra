@@ -21,7 +21,7 @@ use std::{borrow::Cow, collections::{HashMap, HashSet}, ops::ControlFlow, sync::
 use crate::text;
 
 /// The alias a measure is stored under: `sum(x) AS MEASURE m` is kept as `sum(x) AS "pondra_measure:m"`.
-pub const MARK: &str = "pondra_measure:";
+pub const MARK: &str = crate::store::MEASURE;
 /// `MEASURE`, `AGG` and `AGGREGATE` take one measure by name, unless the lake has a function of that name (see `measure_call`).
 const CALLS: &str = "measure agg aggregate";
 /// Aggregates BI tools put around a measure (`sum(m)`): what they mean is the measure itself.
@@ -68,10 +68,9 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
 };
 
 /// What a column, a table, a view or a schema may say it means (`ALTER … [ALTER COLUMN c] SET (…)`, `about.rs`):
-/// semantic-layer-plan §5's keys. A measure's keys for S3 are refused by name until then, never ignored.
+/// semantic-layer-plan §5's keys. A measure's own (`over_time`, `private`) are said of a measure only (`Part::Measure`).
 static ABOUT: &[&crate::about::Key] = {
     use crate::about::{Holds, Key, Part, EVERY};
-    const S3: Option<&str> = Some("comes in a later step of the semantic layer (S3): today a measure adds over every row it reads");
     &[
         &Key { name: "label", holds: Holds::Text, about: "the name people see (Net revenue)", on: EVERY, later: None },
         &Key { name: "synonyms", holds: Holds::Texts, about: "other words people use for it, which find matches", on: EVERY, later: None },
@@ -79,8 +78,8 @@ static ABOUT: &[&crate::about::Key] = {
         &Key { name: "unit", holds: Holds::Text, about: "what a number counts (USD, ms, orders)", on: &[Part::Column], later: None },
         &Key { name: "instructions", holds: Holds::Text, about: "guidance for agents (only paid orders count; the fiscal year starts in April)", on: EVERY, later: None },
         &Key { name: "hierarchy", holds: Holds::Levels, about: "its drill levels, coarsest first, which dashboards and agents break a number down along", on: &[Part::Table, Part::View], later: None },
-        &Key { name: "over_time", holds: Holds::OneOf(&["last", "first", "avg"]), about: "how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row", on: &[Part::Column], later: None },
-        &Key { name: "private", holds: Holds::Text, about: "a measure only other measures read", on: &[Part::Column], later: S3 },
+        &Key { name: "over_time", holds: Holds::OneOf(&["last", "first", "avg"]), about: "how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row", on: &[Part::Measure], later: None },
+        &Key { name: "private", holds: Holds::Hides, about: "a measure only the view's other measures read: queries, SELECT * and the listings (find, describe, MCP, the published metrics) don't show it", on: &[Part::Measure], later: None },
         &Key { name: "time", holds: Holds::Column, about: "its time column, a dimension of the view: running and rolling totals (AT (WHERE day <= CURRENT day)) take their periods from its calendar, so a period with no rows is still one", on: &[Part::View], later: None },
     ]
 };
@@ -186,9 +185,16 @@ pub struct Definition {
     /// one-column PRIMARY KEY or UNIQUE (it is the key, `Definition::linked`). Two views join on dimensions that link to
     /// one key (drill-across, `across.rs`). Empty for a query's.
     pub links: Vec<(String, String)>,
+    /// Its private measures (`WITH (private = true)`): the view's other measures read them, and nothing else does, so a
+    /// query naming one finds no measure of that name, and its plain read leaves them out (`about::hidden`, read from the
+    /// view's entry: `host::own_measure_views`). Empty for a query's.
+    pub private: std::collections::BTreeSet<String>,
 }
 
 impl Definition {
+    /// Its measures a query may name: all but the private ones.
+    pub fn shown(&self) -> impl Iterator<Item = &String> { self.measures.iter().map(|(n, _)| n).filter(|n| !self.private.contains(*n)) }
+
     /// Might a view's stored entry, as its bytes are, hold a measure? Not without the mark: its entry is never parsed.
     pub fn marked(entry: &[u8]) -> bool { entry.windows(MARK.len()).any(|w| w == MARK.as_bytes()) }
 
@@ -253,7 +259,7 @@ impl Definition {
                 _ => {} // a wildcard: `shape` refuses it
             }
         }
-        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![] }))
+        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default() }))
     }
 }
 
@@ -389,7 +395,7 @@ pub fn default_form(d: &Definition) -> Result<ast::Query> {
         return crate::at::default_form(d, "__pondra_v"); // (a measure at a changed context: its own side query)
     }
     let mut select = d.select.clone();
-    let measures = inline(d)?;
+    let measures: Vec<(String, Expr)> = inline(d)?.into_iter().filter(|(n, _)| !d.private.contains(n)).collect(); // (a private one: other measures' only)
     select.projection = d.dimensions.iter().chain(&measures).map(|(name, expr)| named(expr, name)).collect();
     // GROUP BY 1, ..., k over the dimensions; with none, there is no GROUP BY and one row in all.
     select.group_by = ast::GroupByExpr::Expressions((1..=d.dimensions.len()).map(position).collect(), vec![]);
@@ -611,7 +617,7 @@ impl<'a> Uses<'a> {
             },
             _ => return None,
         };
-        self.d.measures.iter().any(|(n, _)| *n == name).then_some(name)
+        self.d.shown().any(|n| *n == name).then_some(name) // (a private measure is no measure a query may name)
     }
 
     /// The first measure named anywhere inside `e`.
@@ -646,7 +652,7 @@ impl<'a> Uses<'a> {
 
     /// The view's measure names, for a message.
     fn names(&self) -> String {
-        self.d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        self.d.shown().map(String::as_str).collect::<Vec<_>>().join(", ")
     }
 
     /// One expression, before the parts inside it: a use is noted (and replaced, with `over`); an aggregate holding a measure

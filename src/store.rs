@@ -189,6 +189,13 @@ pub type About = BTreeMap<String, serde_json::Value>;
 /// for none. Reserved: no `SET (…)` key takes it. `tags` is its one reader and `about::changed` its one writer.
 pub const TAGS: &str = "tags";
 
+/// The alias a view's measure is stored under in its SQL: `sum(x) AS MEASURE m` is kept as `sum(x) AS "pondra_measure:m"`
+/// (`measures.rs`), so what its columns mean tells its measures from its dimensions (`about.rs`).
+pub const MEASURE: &str = "pondra_measure:";
+
+/// Is `column` one of the measures of the view whose stored SQL is `sql` (`MEASURE`)?
+pub fn measured(sql: &str, column: &str) -> bool { sql.contains(&format!("\"{MEASURE}{}\"", column.replace('"', "\"\""))) }
+
 /// An `About`'s tags (`TAGS`): each name, and its value if it has one, in name order.
 pub fn tags(about: &About) -> impl Iterator<Item = (&str, Option<&str>)> {
     about.get(TAGS).and_then(|t| t.as_object()).into_iter().flatten().map(|(name, value)| (name.as_str(), value.as_str()))
