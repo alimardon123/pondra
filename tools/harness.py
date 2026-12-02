@@ -25901,9 +25901,11 @@ def measures():
     mcp_questions = lambda arguments: call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "questions", "arguments": arguments}}).encode(),
                                            headers={"content-type": "application/json"})["result"]
     one_reply, all_reply = mcp_questions({"object": "meant"}), mcp_questions({})
+    named_reply = mcp_questions({"object": "public.meant"})  # (12-02 audit L13: a name as SQL writes it)
+    mcp_named = [] if named_reply["isError"] else mcp_dicts(json.loads(named_reply["content"][0]["text"]))["rows"]
     mcp_one = [] if one_reply["isError"] else mcp_dicts(json.loads(one_reply["content"][0]["text"]))["rows"]
     mcp_all = [] if all_reply["isError"] else mcp_dicts(json.loads(all_reply["content"][0]["text"]))["rows"]
-    info["questions_mcp"] = [mcp_one, mcp_all]
+    info["questions_mcp"] = [mcp_one, mcp_all, mcp_named]
     # the values tool: the distinct values of customers.region that contain "ORT" in any case: north only
     values_reply = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "values", "arguments": {"object": "customers", "column": "region", "text": "ORT"}}}).encode(),
                         headers={"content-type": "application/json"})["result"]
@@ -26242,8 +26244,9 @@ def measures():
         isinstance(as_written, list) and len(as_written) == 1 and isinstance(shown, str) and as_written[0].get("statement") == shown.rstrip(";")
     ossie_refused = http("SHOW CREATE TABLE shop.orders WITH (format = 'ossie')")
     checks["… format = 'ossie' writes a schema or a view, and says so"] = ossie_refused[0] == 501 and "writes a SCHEMA or VIEW" in ossie_refused[1]
-    checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
+    checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's, named bare or as SQL names it"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
+        and mcp_named == mcp_one \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
     q("ALTER VIEW meant DROP QUESTION by_area")
     q("ALTER VIEW meant DROP QUESTION IF EXISTS by_area")

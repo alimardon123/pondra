@@ -39,22 +39,27 @@ tokio::task_local! {
 
 /// The parts of `objects`, and only of these: the caller's rights decided which objects were
 /// listed, so no other object is read. A view that won't plan has no column rows (no error).
-pub async fn parts(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+pub async fn parts(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope) -> Result<Vec<PartRow>> { looked(lake, objects, scope, true).await }
+
+/// `parts`, with each view planned for its columns when `plan`; else a view's columns are those its entry says what they
+/// mean of (`about.rs`), untyped: all `pondra.tags` reads, without planning every view (about 3 ms each) for it (12-02
+/// audit M4).
+async fn looked(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope, plan: bool) -> Result<Vec<PartRow>> {
     let depth = LISTING.try_with(|d| *d).unwrap_or(0);
     ensure!(depth < 4, "pondra.parts: views that search the catalog they are in (asked {depth} deep)");
-    LISTING.scope(depth + 1, parts_of(lake, objects, scope)).await
+    LISTING.scope(depth + 1, parts_of(lake, objects, scope, plan)).await
 }
 
 /// Each object's parts, read from its own lake (`lakes`: this one and those attached that the
 /// caller may use). Each lake's routines are listed once.
-async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope, plan: bool) -> Result<Vec<PartRow>> {
     let lakes: HashMap<String, Arc<Lake>> = lakes(lake, scope).await.into_iter().collect();
     let here = crate::ddl::lake_name(lake);
     let mut routines = HashMap::new();
     let mut out = vec![];
     // Every view's columns are planned in one session: a session a view took 3 ms each (200 views, 0.6 s).
     let views: Vec<String> = objects.iter().filter(|o| matches!(o.kind, "view" | "external table")).map(|o| reached_as(o, &here)).collect();
-    let session = match views.is_empty() {
+    let session = match views.is_empty() || !plan {
         true => None,
         false => session_for(lake, &views, scope).await,
     };
@@ -66,7 +71,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope)
         };
         let more = match o.kind {
             "table" | "materialized view" => stored_parts(l, o, partial.as_ref(), scope).await?,
-            "view" | "external table" => view_parts(session.as_ref(), l, o, &here, partial.as_ref(), scope).await?,
+            "view" | "external table" => view_parts(session.as_ref(), plan, l, o, &here, partial.as_ref(), scope).await?,
             "function" | "macro" | "table function" | "procedure" => {
                 if !routines.contains_key(&o.lake) {
                     routines.insert(o.lake.clone(), crate::routines::listed(l).await?);
@@ -161,14 +166,15 @@ async fn column_comments(l: &Lake, local: &str) -> Result<HashMap<String, String
 
 /// A stored view's or external table's columns, as its query names and types them now, with their
 /// comments, planned in `session` (every view's, made once) under the name it is reached by there.
-async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn view_parts(session: Option<&SessionContext>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
-    let columns = match session {
-        Some(ctx) => columns_in(ctx, &reached_as(o, here)).await.unwrap_or_default(), // (a view that won't plan has no columns to list)
-        None => vec![],
+    let stored = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await?;
+    let columns: Vec<(String, Option<String>)> = match (session, plan) {
+        (Some(ctx), _) => columns_in(ctx, &reached_as(o, here)).await.unwrap_or_default().into_iter().map(|(c, t)| (c, Some(t))).collect(), // (a view that won't plan has no columns to list)
+        (None, true) => vec![],
+        (None, false) => stored.iter().flat_map(|v| v.about.keys()).map(|c| (c.clone(), None)).collect(), // (unplanned: those that say what they mean)
     };
     let comments = column_comments(l, &local).await?;
-    let stored = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await?;
     let measures: HashMap<String, String> = match &stored {
         Some(v) => crate::measures::listed(&v.sql).into_iter().collect(), // (a view's measures are parts of their own, with their expressions)
         None => HashMap::new(),
@@ -178,8 +184,8 @@ async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here
         let comment = comments.get(&name).cloned();
         let about = stored.as_ref().and_then(|v| v.about.get(&name).cloned()); // (what it means: `about.rs`)
         let p = match measures.get(&name) {
-            Some(e) => part(o, "measure", name, Some(ty), comment, crate::views::code_for_caller(scope, || e.clone())),
-            None => part(o, "column", name, Some(ty), comment, None),
+            Some(e) => part(o, "measure", name, ty, comment, crate::views::code_for_caller(scope, || e.clone())),
+            None => part(o, "column", name, ty, comment, None),
         };
         PartRow { about, ..p }
     }).collect();
@@ -201,6 +207,49 @@ async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here
 /// definition for a caller who may see code (`views::code_for_caller`).
 fn question_parts(o: &Object, questions: &[crate::questions::Question], scope: &crate::rights::Scope) -> Vec<PartRow> {
     questions.iter().map(|q| part(o, "question", q.name.clone(), None, Some(q.text.clone()), crate::views::code_for_caller(scope, || q.sql.clone()))).collect()
+}
+
+/// The verified questions (`questions.rs`) the questions tool gives, as `pondra.parts` lists them (`kind = 'question'`),
+/// read straight from their schemas' and views' entries: no view is planned (12-02 audit M4). `object`, when given, names
+/// the one object whose questions it gives, as SQL names it (`meant`, `crm.sales`, `lake.crm.sales`: 12-02 audit L13).
+/// Its columns: schema, object, name, question (its words), sql (its query, to a caller who may see code).
+pub async fn questions(lake: &Lake, scope: &crate::rights::Scope, object: Option<&str>) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    let here = crate::ddl::lake_name(lake);
+    let wanted = object.map(crate::text::parts);
+    let named = |o: &Object| {
+        let schema = || o.schema.as_deref().unwrap_or(PUBLIC);
+        match wanted.as_deref() {
+            None => true,
+            Some([n]) => &o.name == n,
+            Some([s, n]) => &o.name == n && (schema() == s || (o.schema.is_none() && &o.lake == s)),
+            Some([l, s, n]) => &o.lake == l && schema() == s && &o.name == n,
+            Some(_) => false,
+        }
+    };
+    let lakes: HashMap<String, Arc<Lake>> = lakes(lake, scope).await.into_iter().collect();
+    let mut rows = vec![];
+    for o in list(lake, scope).await?.iter().filter(|o| matches!(o.kind, "schema" | "view") && named(o)) {
+        let Some(l) = lakes.get(&o.lake) else { continue };
+        match o.kind {
+            "schema" => if let Some(s) = l.cat.get::<crate::ddl::Schema>(&crate::ddl::schema_key(&o.name)).await? {
+                rows.extend(question_parts(o, &s.questions, scope));
+            },
+            _ if partial_columns(scope, o, &here).is_none() => if let Some(v) = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&o.local())).await? {
+                rows.extend(question_parts(o, &v.questions, scope)); // (a caller granted some columns: none, as `view_parts`)
+            },
+            _ => {}
+        }
+    }
+    rows.sort_by(|a, b| (a.schema.is_none(), &a.schema, &a.object, &a.name).cmp(&(b.schema.is_none(), &b.schema, &b.object, &b.name)));
+    let column = |f: &dyn Fn(&PartRow) -> Option<String>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    Ok(RecordBatch::try_from_iter([
+        ("schema", column(&|p| p.schema.clone())),
+        ("object", column(&|p| Some(p.object.clone()))),
+        ("name", column(&|p| Some(p.name.clone()))),
+        ("question", column(&|p| p.comment.clone())),
+        ("sql", column(&|p| p.definition.clone())),
+    ])?)
 }
 
 /// The name an object is reached by from this lake: its own name here, `lake.schema.name` in another.
@@ -441,7 +490,7 @@ pub fn mcp_tools() -> Vec<Value> {
             and the concepts Pondra has under other products' names (\"field\" finds column, \"relationship\" finds link). \
             Each row: rank, is (object, part, pattern or format), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
         j!({"name": "questions", "annotations": {"readOnlyHint": true},
-        "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema"}}, "required": []},
+        "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema, as SQL names it (sales, crm.sales)"}}, "required": []},
         "description": "The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. \
             Each row: schema, object, name, question (in words), sql (the query that answers it; run it with query)."}),
         j!({"name": "values", "annotations": {"readOnlyHint": true},
@@ -486,7 +535,6 @@ pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "valu
 pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
     match name {
         "find" => find_call(args),
-        "questions" => questions_call(args),
         "values" => values_call(args),
         "describe" => describe_call(args),
         "measures" => crate::measure_query::Ask::of_json(args).and_then(|a| crate::measure_query::sql(&a)),
@@ -501,13 +549,6 @@ fn find_call(args: &Value) -> Result<String> {
     let text = args["text"].as_str().context("find takes text: the words to look for")?;
     let kind = args["kind"].as_str().map(|k| format!(", kind => {}", quote(k))).unwrap_or_default();
     Ok(format!("SELECT * FROM pondra.find({}{kind})", quote(text)))
-}
-
-/// `questions`' arguments as its call: the verified questions (`pondra.parts`, `kind = 'question'`), one object's when named.
-fn questions_call(args: &Value) -> Result<String> {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let object = args["object"].as_str().map(|o| format!(" AND object = {}", quote(o))).unwrap_or_default();
-    Ok(format!("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question'{object} ORDER BY schema, object, name"))
 }
 
 /// `values`' arguments as its call: the distinct values of a column that contain the text. The object's and the
@@ -540,7 +581,8 @@ fn quote_ident(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 pub async fn batches(lake: &Lake, all: &[Object], (parts, tags): (bool, bool), scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
     let mut out = vec![("objects", objects_batch(all)?)];
     if parts || tags {
-        let rows = self::parts(lake, all, scope).await?; // (a column's tags are shown where the column is: `partial_columns`)
+        // (a column's tags are shown where the column is, `partial_columns`; its views planned only for `pondra.parts`)
+        let rows = looked(lake, all, scope, parts).await?;
         if parts {
             out.push(("parts", parts_batch(&rows)?));
         }
@@ -714,14 +756,6 @@ mod tests {
         assert_eq!(sql(j!({"text": "it's", "kind": "column"})), Ok("SELECT * FROM pondra.find('it''s', kind => 'column')".to_string()));
         assert!(sql(j!({})).is_err());
         assert!(is_tool("find") && !is_tool("query"));
-    }
-
-    #[test]
-    fn the_questions_tool_reads_the_parts() {
-        let sql = |args: Value| mcp_sql("questions", &args).map_err(|e| e.to_string());
-        assert_eq!(sql(j!({})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' ORDER BY schema, object, name".to_string()));
-        assert_eq!(sql(j!({"object": "o'k"})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' AND object = 'o''k' ORDER BY schema, object, name".to_string()));
-        assert!(is_tool("questions"));
     }
 
     #[test]
