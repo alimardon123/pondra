@@ -535,6 +535,10 @@ def without_system(answers):
         if k in ("rows of pondra.runs", "the change feed"):
             continue
         drop = SYSTEM + (["created"] if k == "users" else [])
+        if k == "flows" and rows and rows[0].startswith("{"):
+            # (a window view made with the retired options is one flow, per_min_final its table; this build makes two
+            # views, M16: their rows are asked, `rows of per_min` and `rows of per_min_final`, not how they're kept)
+            rows = [r for r in rows if json.loads(r).get("name") not in ("per_min", "per_min_final")]
         out[k] = sorted(json.dumps({c: x for c, x in json.loads(r).items() if c not in drop}, sort_keys=True) for r in rows) if rows and rows[0].startswith("{") else rows
     return out
 
