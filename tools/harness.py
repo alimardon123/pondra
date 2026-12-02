@@ -3930,7 +3930,7 @@ def refreshed():
     held_rows.append(until(lambda: q("SELECT n FROM held"), [{"n": 5}], secs=30))
     held_rows.append(q("SELECT suspended FROM pondra.flows WHERE name = 'held'"))
     q("CREATE MATERIALIZED VIEW sums_now AS SELECT n, count(*) AS c FROM loaded GROUP BY n")
-    held_rows.append([http(s)[0] for s in ("ALTER MATERIALIZED VIEW sums_now SUSPEND", "ALTER MATERIALIZED VIEW nobody SUSPEND", "ALTER MATERIALIZED VIEW held PAUSE")])
+    held_rows.append([_http_post(A.port, s)[0] for s in ("ALTER MATERIALIZED VIEW sums_now SUSPEND", "ALTER MATERIALIZED VIEW nobody SUSPEND", "ALTER MATERIALIZED VIEW held PAUSE")])
     q("DROP MATERIALIZED VIEW held"); q("DROP MATERIALIZED VIEW sums_now")
     # What follows a full view takes its rows back.
     q("CREATE MATERIALIZED VIEW top_names AS SELECT customer FROM top WHERE amount > 150")
