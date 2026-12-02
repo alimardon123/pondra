@@ -497,8 +497,9 @@ impl Drop for Staged {
             return; // (no runtime: the node is gone, and the stale sweep lets it go)
         }
         let (name, job, node) = (std::mem::take(&mut self.name), std::mem::take(&mut self.job), app.lake.node.clone());
-        // (at once: the session may have begun another transaction meanwhile, which this is none of)
-        node.tasks.spawn_as(crate::spawns::Node, async move {
+        // (at once: the session may have begun another transaction meanwhile, which this is none of; carried, as `write::Undo`'s
+        // drop is: the session's caller, or the node's own work at the idle end)
+        node.tasks.spawn_as(crate::auth::caller(), async move {
             if let Err(e) = Box::pin(at_once(crate::write::drop_made(&app, &name, &job, &by))).await {
                 eprintln!("left {name} as it is, the table a transaction's CREATE TABLE … AS made: its drop after the transaction ended didn't answer: {e:#}");
             }
