@@ -444,10 +444,28 @@ pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, 
             false => ask(&lake.node, node, "insert", &(s, table, stamp)).await,
         }
     });
-    let written = futures::future::join_all(runs).await.into_iter().collect::<Result<Vec<_>>>()?;
-    ensure!(written.windows(2).all(|w| w[0].0 == w[1].0), "nodes wrote {table} with different columns");
-    let columns = written.first().map(|w| w.0.clone()).unwrap_or_default();
-    Ok(Some((columns, written.into_iter().flat_map(|w| w.1).collect())))
+    gathered(lake, table, futures::future::join_all(runs).await).map(Some)
+}
+
+/// The shares of a write of `table` gathered for its one commit: their columns (every share's the same) and files. One
+/// failed, or they wrote different columns: nothing is committed, so the files the others wrote are deleted now, as a
+/// failed write's own are (`tier::Putting`), not left for the sweep a day later (12-02 audit L1).
+fn gathered(lake: &Lake, table: &str, shares: Vec<Result<(Columns, Vec<DataFile>)>>) -> Result<(Columns, Vec<DataFile>)> {
+    let (wrote, failed): (Vec<_>, Vec<_>) = shares.into_iter().partition(Result::is_ok);
+    let wrote: Vec<(Columns, Vec<DataFile>)> = wrote.into_iter().flatten().collect();
+    let refused = match failed.into_iter().find_map(Result::err) {
+        Some(e) => Some(e),
+        None if !wrote.windows(2).all(|w| w[0].0 == w[1].0) => Some(anyhow::anyhow!("nodes wrote {table} with different columns")),
+        None => None,
+    };
+    if let Some(e) = refused {
+        let gone: Vec<(String, u64)> = wrote.into_iter().flat_map(|w| w.1).map(|f| (f.path, f.bytes)).collect();
+        lake.hot().forget(&gone);
+        lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
+        return Err(e);
+    }
+    let columns = wrote.first().map(|w| w.0.clone()).unwrap_or_default();
+    Ok((columns, wrote.into_iter().flat_map(|w| w.1).collect()))
 }
 
 tokio::task_local! {
@@ -1078,7 +1096,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let write = slices[mine].shuffle.as_ref().and_then(|sh| sh.write.as_ref()).map(|w| w.table.clone());
     // (the last step's replies and parts: a query's finish runs over the parts, a write's files are in the replies)
     let end = async |last: Last| match &write {
-        Some(table) => written(last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
+        Some(table) => written(lake, last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
         None => {
             let parts = last.into_iter().flat_map(|(_, parts)| parts).collect();
             let (rows, finish) = timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), parts)).await?;
@@ -1175,11 +1193,8 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 
 /// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
 /// member's columns alike, as a split INSERT's (`insert`).
-fn written(last: Last, table: &str) -> Result<(Columns, Vec<DataFile>)> {
-    let wrote = last.iter().map(|(reply, _)| Ok(serde_json::from_str::<(Columns, Vec<DataFile>)>(answered(reply).1)?)).collect::<Result<Vec<_>>>()?;
-    ensure!(wrote.windows(2).all(|w| w[0].0 == w[1].0), "nodes wrote {table} with different columns");
-    let columns = wrote.first().map(|w| w.0.clone()).unwrap_or_default();
-    Ok((columns, wrote.into_iter().flat_map(|w| w.1).collect()))
+fn written(lake: &Lake, last: Last, table: &str) -> Result<(Columns, Vec<DataFile>)> {
+    gathered(lake, table, last.iter().map(|(reply, _)| Ok(serde_json::from_str::<(Columns, Vec<DataFile>)>(answered(reply).1)?)).collect())
 }
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
@@ -2803,6 +2818,51 @@ impl ExecutionPlan for ShareExec {
 mod tests {
     use super::*;
     use datafusion::prelude::SessionConfig;
+
+    /// A spread write whose share failed, or whose shares wrote different columns, commits nothing: the files its other
+    /// shares wrote are deleted, not left for the sweep a day later (12-02 audit L1). One that ends well keeps them all.
+    #[tokio::test]
+    async fn a_spread_write_that_fails_deletes_what_its_other_shares_wrote() -> Result<()> {
+        use object_store::{path::Path, ObjectStoreExt};
+        let dir = std::env::temp_dir().join(format!("pondra-shares-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, NodeState::unhosted()).await?;
+        let put = async |path: &str| {
+            lake.store.put(&Path::from(path), bytes::Bytes::from_static(b"PAR1").into()).await.unwrap();
+            DataFile { path: path.into(), rows: 1, bytes: 4, ..Default::default() }
+        };
+        let there = async |paths: &[&str]| {
+            let mut n = 0;
+            for p in paths {
+                n += lake.store.head(&Path::from(*p)).await.is_ok() as usize;
+            }
+            n
+        };
+        let settled = async |paths: &[&str], want: usize| {
+            for _ in 0..200 {
+                if there(paths).await == want {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let columns = |t: &str| vec![("i".to_string(), t.to_string())];
+        let failed = ["t/a.parquet", "t/b.parquet"];
+        let shares = vec![Ok((columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok((columns("Int64"), vec![put(failed[1]).await]))];
+        assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string() == "a node stopped"), "the failed share's error");
+        assert!(settled(&failed, 0).await, "the other shares' files are deleted: {} left", there(&failed).await);
+        let unlike = ["t/c.parquet", "t/d.parquet"];
+        let shares = vec![Ok((columns("Int64"), vec![put(unlike[0]).await])), Ok((columns("Utf8"), vec![put(unlike[1]).await]))];
+        assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string().contains("different columns")));
+        assert!(settled(&unlike, 0).await, "shares that wrote different columns: none kept");
+        let fine = ["t/e.parquet", "t/f.parquet"];
+        let (cols, files) = gathered(&lake, "t", vec![Ok((columns("Int64"), vec![put(fine[0]).await])), Ok((columns("Int64"), vec![put(fine[1]).await]))])?;
+        assert_eq!((cols, files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()), (columns("Int64"), fine.to_vec()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(there(&fine).await, 2, "a write that ends well keeps its files");
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
 
     /// A stage hands its rows on ungrouped only past DataFusion's 80% as many groups, a query on one node past 30%, and a
     /// share the user set stays theirs (11-03 audit M4).

@@ -3631,7 +3631,7 @@ impl Catalog {
     /// waits for no follower's copies (`replica::recover`): a leader that ran beside one follower, then went, was waited
     /// for 20 s by the next (12-01, CI's upgrade check).
     pub fn counted(&self, live: Vec<String>) -> Vec<String> {
-        match self.auto && live.len() < 2 {
+        match self.auto && !crate::replica::Ack::auto_replicates(live.len() + 1) {
             true => vec![],
             false => live,
         }
@@ -3642,7 +3642,7 @@ impl Catalog {
     /// follower leaving mid-commit only makes that commit wait for it.)
     fn need(&self) -> usize {
         let need = self.replicas.saturating_sub(1);
-        match self.auto && self.acks.lock().unwrap().1.len() < 2 {
+        match self.auto && !crate::replica::Ack::auto_replicates(self.acks.lock().unwrap().1.len() + 1) {
             true => 0,
             false => need,
         }
