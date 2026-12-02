@@ -161,7 +161,17 @@ round, DDL in a transaction was refused by name).
      so does a DROP TABLE of it in the transaction. DDL that runs at once (and a COPY FROM STDIN that runs at once, into such a table)
      makes the transaction's tables at once first, as before, the notice naming them; their kept rows stay the
      transaction's. `TRUNCATE a, b, …` truncates each table as a DELETE of all its rows, in the transaction's one
-     commit (T4; outside one, each table is a commit of its own). The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
+     commit (T4; outside one, each table is a commit of its own).
+   - **Amended 12-02 (step 10, T2):** a DROP TABLE of this lake's tables (not a view, an external table or one Pondra
+     writes alone) is the transaction's too. Its checks run as it comes (a view's own table, one a view or task reads:
+     refused as outside a transaction); its statements then read no such table (42P01) and list none, and everyone else
+     reads it as it was until COMMIT; the rows the transaction kept for it go. It takes no lock: at COMMIT, under the lake's
+     lock, the leader drops it as a DROP TABLE outside a transaction does (`ddl::dropping`: its checks again, its rows into
+     files and its appends held), in the commit that writes the rest (`Flush::puts`), if it is still the table the DROP read
+     (not dropped, renamed or made again meanwhile: 40001 otherwise, `txn::Dropped`). Rows another session added meanwhile go
+     with it, and UNDROP brings it back whole. A CREATE TABLE of the name after it is the transaction's new table, which the
+     same commit puts in its place. ROLLBACK, and ROLLBACK TO a savepoint before it, forget the drop. DDL that runs at once
+     runs the transaction's drops at once first, then its tables, as before. The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
    - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
@@ -223,8 +233,16 @@ round, DDL in a transaction was refused by name).
   12-01, step 10, T4): kept until COMMIT, unseen elsewhere, undone by ROLLBACK, and a COPY that fails fails the
   transaction. Its rows wait in memory, as an INSERT's do, up to a quarter of the node's memory for queries; past
   that the COPY is refused (53200) and fails the transaction (Postgres writes them to disk instead; staging them in
-  files is a later piece). Into any other table it runs at once, as DDL does (rule 8): ROLLBACK doesn't undo it, and a
-  notice says so. A READ ONLY transaction refuses it (25006), a failed one answers 25P02.
+  files is a later piece). Into a keyed table (step 10, T7) each row replaces its key's, as the COPY writes it outside a
+  transaction (a key the chunk gives twice keeps its last row), and nothing is read or locked for it (`txn::keep_load`): its
+  rows are kept with their keys (`Changes::loads`), a row of the transaction's own of one of them goes, and the table's rows
+  of them are hidden from the transaction's reads and free for its checks. COMMIT writes them over whatever holds their keys
+  then, with neither a plain INSERT's key check nor the check against what committed since (a key the transaction read or
+  changed before its COPY still has it), and deletes the table's row of a key the transaction gave by COPY and then deleted
+  or moved. So the COPY costs in a transaction what it does outside one. Its rows are shaped by the COPY's writer, so an
+  ALWAYS identity column takes the values it gives, as Postgres's COPY does. Into a merge table or one with an enforced
+  UNIQUE it runs at once, as DDL does (rule 8): ROLLBACK doesn't undo it, and a notice says so. A READ ONLY transaction
+  refuses it (25006), a failed one answers 25P02.
 - `TRUNCATE a, b` is all or none, as Postgres's: in a transaction it is the transaction's, and outside one a transaction
   of its own (`txn::as_one`). Its tables' rows are read into memory, as a `DELETE` in a transaction reads them, where
   Postgres's `TRUNCATE` reads none. A one-table `TRUNCATE` outside a transaction is a `DELETE` of every row, as before.

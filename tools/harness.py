@@ -3425,6 +3425,45 @@ def finals_on_three():
     return ok
 
 
+def finals_kept():
+    """`ALTER MATERIALIZED VIEW v SET (lateness = …, idle = …) | RESET (…)` (M5): a view that keeps what is over waits the
+    new time from its next round, keeping what it kept, and SHOW CREATE gives it; a view that keeps its rows as they come,
+    either beside what a view means, a view that isn't there: refused, by code."""
+    import datetime
+    lake = new_lake()
+    node = Node(lake, A.port, tier_secs=1).start()
+    q = lambda s: sql(A.port, s)
+    try:
+        base = 1_790_000_000 // 60 * 60
+        iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        q("CREATE TABLE taps (ts TIMESTAMP)")
+        q("CREATE MATERIALIZED VIEW per_min WITH (lateness = '1 hour') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM taps GROUP BY 1 EMIT FINAL")
+        q("CREATE MATERIALIZED VIEW live AS SELECT count(*) AS n FROM taps")
+        q("INSERT INTO taps VALUES " + ", ".join(f"(TIMESTAMP '{iso(base + m * 60 + i)}')" for m in range(3) for i in range(0, 30, 10)))
+        time.sleep(3)
+        held = q("SELECT count(*) AS n FROM per_min")[0]["n"]  # (an hour of lateness: no minute is over)
+        q("ALTER MATERIALIZED VIEW per_min SET (lateness = '0 seconds', idle = '1 minute')")
+        shown = q("SHOW CREATE MATERIALIZED VIEW per_min")[0]["definition"]
+        q(f"INSERT INTO taps VALUES (TIMESTAMP '{iso(base + 3 * 60 + 5)}')")  # (its next round: minutes 0-2 are over)
+        kept = until(lambda: [r["n"] for r in q("SELECT n FROM per_min ORDER BY minute")], [3, 3, 3])
+        q("ALTER MATERIALIZED VIEW per_min RESET (idle)")
+        reset = q("SHOW CREATE MATERIALIZED VIEW per_min")[0]["definition"]
+        refused = {k: _raises_text(lambda s=s: q(s)) for k, s in {
+            "as they come": "ALTER MATERIALIZED VIEW live SET (lateness = '1 minute')",
+            "beside a label": "ALTER MATERIALIZED VIEW per_min SET (lateness = '1 minute', label = 'Taps')",
+            "not there": "ALTER MATERIALIZED VIEW nope SET (idle = '1 minute')",
+        }.items()}
+    finally:
+        node.kill()
+    return {
+        "held by an hour of lateness, then SET (lateness = '0 seconds'): each minute kept from the next round": held == 0 and kept == [3, 3, 3],
+        "SHOW CREATE gives the new times; RESET (idle) takes idle off": "idle = '1 minute'" in shown and "lateness" not in shown and "idle" not in reset,
+        "a view that keeps rows as they come, a label beside it, a view not there: refused by code (0A000, 0A000, 42P01), never a server error": \
+            [v[:3] for v in refused.values()] == ["501", "501", "404"]
+            and "keeps its rows as they come" in refused["as they come"] and "two statements" in refused["beside a label"] and "no materialized view nope" in refused["not there"],
+    }
+
+
 def finals():
     """Windows as plain SQL (`… GROUP BY <a time bucket> EMIT FINAL`, ADR-052): each group kept
     once, when event time passes it, equal to the same query run ad hoc over the rows it had; any
@@ -3531,6 +3570,7 @@ def finals():
         "listed as materialized views, under their own names": all(listed.get(k) == "materialized view" for k in made) and not any("$" in k for k in listed),
         "three nodes, rows appended to each, the leader killed twice: each group and each session once, == ad hoc, on every node; members ran views' runs": finals_on_three(),
     }
+    checks.update(finals_kept())  # (ALTER MATERIALIZED VIEW … SET | RESET (lateness, idle): M5)
     ok = all(checks.values())
     print(json.dumps({"finals": checks, "ok": ok}, indent=1))
     if not ok:
@@ -5657,6 +5697,26 @@ def changes():
         pos = got["position"]
     replayed = sorted((i, o, b) for i, o, b in state.values())
     checks["the change feed replays to the table's rows; each old version as it was"] = pre_ok and replayed == [(r["id"], r["owner"], r["bal"]) for r in want()]
+    # the same changes in SQL (M4): changes(acct) on every node replays to the rows; `WHERE _version > n` (the scan's bound) is what came after n
+    def replay(rows):
+        kept_rows, ok = {}, True
+        for r in sorted(rows, key=lambda r: (r["_version"], r["_change_type"] in ("insert", "update_postimage"))):  # (a commit's old versions first)
+            if r["_change_type"] in ("insert", "update_postimage"):
+                kept_rows[r["_row_id"]] = (r["id"], r["owner"], r["bal"])
+            else:
+                ok &= kept_rows.pop(r["_row_id"], None) == (r["id"], r["owner"], r["bal"])
+        return ok, sorted(kept_rows.values())
+    in_sql = [q("SELECT _row_id, _version, _change_type, id, owner, bal FROM changes(acct)", i) for i in range(3)]
+    mid = sorted({r["_version"] for r in in_sql[0]})[len({r["_version"] for r in in_sql[0]}) // 2]
+    after_mid = sorted((r["_row_id"], r["_version"], r["_change_type"]) for r in q(f"SELECT _row_id, _version, _change_type FROM changes(acct) WHERE _version > {mid}"))
+    checks["changes(t) in SQL replays to the table's rows on every node; WHERE _version > n gives what came after n"] = \
+        all(replay(rows) == (True, [(r["id"], r["owner"], r["bal"]) for r in want()]) for rows in in_sql) \
+        and after_mid == sorted((r["_row_id"], r["_version"], r["_change_type"]) for r in in_sql[0] if r["_version"] > mid) and 0 < len(after_mid) < len(in_sql[0])
+    # and the views over it (M3): view_check gives no row where a view and its query differ, on every node
+    view_checked = [q(f"SELECT count(*) AS n FROM view_check('{v}')", i)[0]["n"] for v in ("rich", "per_owner") for i in range(3)]
+    not_one = err("SELECT * FROM view_check('acct')")
+    checks["view_check: a row-by-row view and an adding-up one == their queries after every change, on every node; a table is no view"] = view_checked == [0] * 6 \
+        and "no materialized view acct" in (not_one or "")
     watched = []
     def watch():
         c = http.client.HTTPConnection("127.0.0.1", A.port + 1, timeout=120)  # (nothing comes until the change commits: seconds, on R2)
@@ -5727,7 +5787,7 @@ def changes():
     ok = all(checks.values())
     print(json.dumps({"changes": checks, "ok": ok}, indent=1))
     if not ok:
-        print(agree, kept, first, again, cli.stderr[-500:], replayed[:5], want()[:5], watched, spread, n_big, expect_n, refused, after, before)
+        print(agree, kept, first, again, cli.stderr[-500:], replayed[:5], want()[:5], watched, spread, n_big, expect_n, refused, after, before, view_checked, mid, len(after_mid))
         sys.exit(1)
     return f"changes: 60 random changes on 3 nodes == the model, rows keep their ids, views and the change feed follow, Delta sees them purged, spread == one node: all {len(checks)} checks pass"
 
@@ -17595,7 +17655,9 @@ def begin():
     # (step 10, T4) TRUNCATE of several tables, and a COPY FROM STDIN into a plain table, in a transaction are the
     # transaction's: another session sees the rows as they were until COMMIT, ROLLBACK undoes them, and a COPY that fails
     # fails the transaction (its COMMIT is a ROLLBACK, writing none of its rows). Out of one, each table's TRUNCATE is its
-    # own. A COPY into a keyed table still runs at once, with the notice. On the leader and on a follower.
+    # own. A COPY into a keyed table in one is kept until COMMIT too, as an upsert of its rows (T7): a key's row written whole
+    # (a column it doesn't give takes its DEFAULT), a key given twice keeping its last row, no notice. On the leader and on a
+    # follower.
     t4 = {}
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
         d, a_, b_, k_ = f"host=127.0.0.1 port={port} user=u dbname=lake", f"tra_{door}_{tag}", f"trb_{door}_{tag}", f"trk_{door}_{tag}"
@@ -17654,22 +17716,150 @@ def begin():
                 after_bad = e.sqlstate
             word = c.execute("COMMIT").statusmessage
             left = counts(o)[1]
+            kv = lambda conn: {r[0]: r[1] for r in conn.execute(f"SELECT id, v FROM {k_}").fetchall()}
+            q(f"INSERT INTO {k_} VALUES (1, 10), (2, 20)", hp)
+            heard = len(notes)
             c.execute("BEGIN")
             with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
-                cp.write_row((1, 1))
+                for row in ((1, 1), (3, 3), (3, 33)):
+                    cp.write_row(row)
+            k_during = (kv(c), kv(o))
             c.execute("ROLLBACK")
-            keyed = (o.execute(f"SELECT count(*) FROM {k_}").fetchone()[0], any(m.startswith("COPY ran at once") for m in notes))
+            k_rolled = kv(o)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
+                for row in ((2, 22), (4, 4)):
+                    cp.write_row(row)
+            with c.cursor().copy(f"COPY {k_} (id) FROM STDIN") as cp:
+                cp.write_row((1,))
+            c.execute(f"UPDATE {k_} SET v = v + 1 WHERE id = 4")
+            c.execute("COMMIT")
+            k_after = kv(o)
+            # (a key the COPY gave that the transaction then deletes is gone at COMMIT, the table's row of it too, and one it
+            # deletes is free for its INSERT)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
+                for row in ((2, 99), (4, 40), (7, 7)):
+                    cp.write_row(row)
+            c.execute(f"DELETE FROM {k_} WHERE id IN (2, 4)")
+            c.execute(f"INSERT INTO {k_} VALUES (4, 41)")
+            c.execute("COMMIT")
+            keyed = (k_during, k_rolled, k_after, kv(o), any("ran at once" in m for m in notes[heard:]))
+            i_ = f"tri_{door}_{tag}"  # (an ALWAYS identity key: a COPY writes the values it's given, as Postgres's does)
+            q(f"CREATE TABLE {i_} (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v INT)", hp)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {i_} (id, v) FROM STDIN") as cp:
+                for row in ((5, 50), (6, 60)):
+                    cp.write_row(row)
+            with c.cursor().copy(f"COPY {i_} (v) FROM STDIN") as cp:
+                cp.write_row((70,))
+            c.execute("COMMIT")
+            ident = {r[0]: r[1] for r in o.execute(f"SELECT id, v FROM {i_}").fetchall()}
+            keyed = (*keyed, ident)
         t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "typo": typo, "alone": alone, "during": during, "rolled": rolled,
                     "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed}
     want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "typo": ("42P01", (2, 1)), "alone": (0, 0), "during": (3, 0), "rolled": 0,
-            "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0, "keyed": (1, True)}
+            "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0,
+            "keyed": (({1: 1, 2: 20, 3: 33}, {1: 10, 2: 20}), {1: 10, 2: 20}, {1: None, 2: 22, 4: 5}, {1: None, 4: 41, 7: 7}, False, {1: 70, 5: 50, 6: 60})}
     info["t4"] = t4
     checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied, and one naming no table (42P01) empties none"] = \
         all({k: t4[d][k] for k in ("mid", "undone", "truncated", "typo", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "typo", "alone")} for d in ("leader", "follower"))
     checks["… COPY FROM STDIN into a plain table in a transaction is its own until COMMIT, as an INSERT's rows (no notice): seen there, unseen elsewhere, undone by ROLLBACK, and later statements change its rows"] = \
         all({k: t4[d][k] for k in ("during", "rolled", "copied", "quiet")} == {k: want[k] for k in ("during", "rolled", "copied", "quiet")} for d in ("leader", "follower"))
-    checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows; a COPY into a keyed table still runs at once, with the notice"] = \
-        all({k: t4[d][k] for k in ("bad", "after", "word", "left", "keyed")} == {k: want[k] for k in ("bad", "after", "word", "left", "keyed")} for d in ("leader", "follower"))
+    checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows"] = \
+        all({k: t4[d][k] for k in ("bad", "after", "word", "left")} == {k: want[k] for k in ("bad", "after", "word", "left")} for d in ("leader", "follower"))
+    checks["… a COPY into a keyed table in a transaction is kept until COMMIT as an upsert (T7, no notice): seen there and not elsewhere, undone by ROLLBACK, a key given twice keeping its last row, a column it doesn't give taking its DEFAULT, later statements changing its rows (a key it gave then deleted is gone, and free for an INSERT), an ALWAYS identity key given as COPY gives it"] = \
+        all(t4[d]["keyed"] == want["keyed"] for d in ("leader", "follower"))
+    # (step 10, T2) DROP TABLE in a transaction is its own until COMMIT: it reads no such table (42P01) and lists none, another
+    # session reads it as it was; a CREATE TABLE of the name then is its own new table, which COMMIT puts in its place in one
+    # commit. ROLLBACK, and ROLLBACK TO a savepoint before it, forget the drop (a keyed table's kept UPDATE back with it).
+    # Rows another session adds meanwhile go with the dropped table, which UNDROP brings back whole. A table dropped and made
+    # again meanwhile is not the one it read: COMMIT is refused (40001), the other's table left. One a view reads is refused
+    # as outside a transaction. `DROP TABLE a, b` drops one it made and one that was there. DDL that runs at once after it runs
+    # the drop at once first, as before (the notice names it). On the leader and on a follower.
+    t2 = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}_{door}_{tag}"
+        for n, made in (("dr", "(id INT)"), ("rb", "(id INT)"), ("ud", "(id INT)"), ("rc", "(id INT)"), ("rv", "(id INT)"), ("both", "(id INT)"), ("ao", "(id INT)"), ("dk", "(id INT PRIMARY KEY, v INT)")):
+            q(f"CREATE TABLE {t(n)} {made}", hp)
+            q(f"INSERT INTO {t(n)} VALUES (1{', 10' if n == 'dk' else ''}), (2{', 20' if n == 'dk' else ''})", hp)
+        q(f"CREATE VIEW {t('rv')}_v AS SELECT * FROM {t('rv')}", hp)
+        def err(conn, sql):
+            try:
+                conn.execute(sql)
+                return None
+            except psycopg.Error as e:
+                return e.sqlstate
+        listed = lambda conn, n: conn.execute(f"SELECT count(*) FROM information_schema.tables WHERE table_name = '{n}'").fetchone()[0]
+        cols = lambda conn, n: [x.name for x in conn.execute(f"SELECT * FROM {n} LIMIT 0").description]
+        r = {}
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {t('dr')} VALUES (3)")
+            c.execute(f"DROP TABLE {t('dr')}")
+            c.execute("SAVEPOINT s")  # (so a refusal below doesn't end it)
+            r["own"] = err(c, f"SELECT count(*) FROM {t('dr')}")
+            c.execute("ROLLBACK TO SAVEPOINT s")
+            r["listed"] = (listed(c, t("dr")), listed(o, t("dr")))
+            r["other"] = o.execute(f"SELECT count(*) FROM {t('dr')}").fetchone()[0]
+            c.execute(f"DROP TABLE IF EXISTS {t('dr')}")
+            c.execute(f"CREATE TABLE {t('dr')} (x VARCHAR)")
+            c.execute(f"INSERT INTO {t('dr')} VALUES ('new')")
+            r["mid"] = (c.execute(f"SELECT x FROM {t('dr')}").fetchall(), sorted(x[0] for x in o.execute(f"SELECT id FROM {t('dr')}").fetchall()), cols(o, t("dr")))
+            o.execute(f"INSERT INTO {t('ud')} VALUES (5)")  # (not yet dropped: it lands)
+            c.execute(f"DROP TABLE {t('ud')}")
+            o.execute(f"INSERT INTO {t('ud')} VALUES (6)")  # (dropped by c, not yet committed: it lands, and goes with it)
+            c.execute("COMMIT")
+            r["after"] = ([x[0] for x in o.execute(f"SELECT x FROM {t('dr')}").fetchall()], cols(o, t("dr")), err(o, f"SELECT 1 FROM {t('ud')}"))
+            o.execute(f"UNDROP TABLE {t('ud')}")
+            r["undrop"] = sorted(x[0] for x in o.execute(f"SELECT id FROM {t('ud')}").fetchall())
+            c.execute("BEGIN")
+            c.execute(f"DROP TABLE {t('rb')}")
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            c.execute(f"UPDATE {t('dk')} SET v = 12 WHERE id = 1")
+            c.execute("SAVEPOINT s")
+            c.execute(f"DROP TABLE {t('rb')}")
+            c.execute(f"DROP TABLE {t('dk')}")
+            r["looked up"] = err(c, f"SELECT v FROM {t('dk')} WHERE id = 1")  # (a key lookup of it: no table either, not the lake's row)
+            c.execute("ROLLBACK TO SAVEPOINT s")
+            kept = (c.execute(f"SELECT count(*) FROM {t('rb')}").fetchone()[0], [x[0] for x in c.execute(f"SELECT v FROM {t('dk')} WHERE id = 1").fetchall()])
+            c.execute("COMMIT")
+            r["rolled"] = (kept, o.execute(f"SELECT count(*) FROM {t('rb')}").fetchone()[0], [x[0] for x in o.execute(f"SELECT v FROM {t('dk')} WHERE id = 1").fetchall()])
+            c.execute("BEGIN")
+            c.execute(f"DROP TABLE {t('rc')}")
+            o.execute(f"DROP TABLE {t('rc')}")
+            o.execute(f"CREATE TABLE {t('rc')} (id INT)")
+            o.execute(f"INSERT INTO {t('rc')} VALUES (9)")
+            r["raced"] = (err(c, "COMMIT"), [x[0] for x in o.execute(f"SELECT id FROM {t('rc')}").fetchall()])
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            inside = err(c, f"DROP TABLE {t('rv')}")
+            c.execute("ROLLBACK")
+            r["view"] = (inside is not None and inside == err(o, f"DROP TABLE {t('rv')}"), o.execute(f"SELECT count(*) FROM {t('rv')}").fetchone()[0])
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('mk')} (id INT)")
+            c.execute(f"DROP TABLE {t('mk')}, {t('both')}")
+            r["both"] = (listed(c, t("both")), listed(o, t("both")))
+            c.execute("COMMIT")
+            r["both"] += (listed(o, t("both")), listed(o, t("mk")))
+            c.execute("BEGIN")
+            c.execute(f"DROP TABLE {t('ao')}")
+            c.execute(f"CREATE TABLE {t('ao')} AS SELECT 7 AS z")
+            c.execute("ROLLBACK")
+            r["at once"] = ([x[0] for x in o.execute(f"SELECT z FROM {t('ao')}").fetchall()], any(f"So did the DROP TABLE of {t('ao')}" in m for m in notes))
+        t2[door] = r
+    info["t2"] = t2
+    want2 = {"own": "42P01", "listed": (0, 1), "other": 2, "mid": ([("new",)], [1, 2], ["id"]), "after": (["new"], ["x"], "42P01"), "undrop": [1, 2, 5, 6],
+            "rolled": ((2, [12]), 2, [12]), "looked up": "42P01", "raced": ("40001", [9]), "view": (True, 2), "both": (0, 1, 0, 0), "at once": ([7], True)}
+    checks["DROP TABLE in a transaction is its own until COMMIT (T2, leader and follower): no table to it (42P01, a key lookup too), none listed, the old one to others; a CREATE TABLE of the name then is its own, which COMMIT puts in its place"] = \
+        all({k: t2[d][k] for k in ("own", "looked up", "listed", "other", "mid", "after")} == {k: want2[k] for k in ("own", "looked up", "listed", "other", "mid", "after")} for d in ("leader", "follower"))
+    checks["… rows another session adds meanwhile go with the dropped table, which UNDROP brings back whole; ROLLBACK and ROLLBACK TO forget the drop (a keyed table's kept UPDATE back with it)"] = \
+        all({k: t2[d][k] for k in ("undrop", "rolled")} == {k: want2[k] for k in ("undrop", "rolled")} for d in ("leader", "follower"))
+    checks["… a table dropped and made again meanwhile refuses its COMMIT (40001), leaving the other's; a view's table refused as outside one; DROP TABLE a, b drops one it made and one there; DDL at once after it runs the drop first, the notice naming it"] = \
+        all({k: t2[d][k] for k in ("raced", "view", "both", "at once")} == {k: want2[k] for k in ("raced", "view", "both", "at once")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
@@ -27454,9 +27644,19 @@ def sparksql():
                 "unix_timestamp": [r[0] for r in spark.createDataFrame([("2015-04-08",)], ["d"]).select(F.unix_timestamp("d", "yyyy-MM-dd")).collect()],
                 "make_timestamp": [str(v) for v in parts.select(F.make_timestamp("y", "mo", "d", "h", "mi", "s", "tz"), F.make_timestamp("y", "mo", "d", "h", "mi", "s")).collect()[0]],
                 "a date cast": [str(r[0]) for r in ts.select(F.col("ts").cast("date")).collect()],
-                "Spark SQL text": [tried(f) for f in (lambda: spark.sql("SELECT TIMESTAMP '2024-01-01 10:00:00' AS t"),
-                                                      lambda: texts.select(F.expr("to_timestamp(s)")), lambda: texts.selectExpr("s"),
-                                                      lambda: texts.filter("s > '2016'"))],
+                # (Spark SQL's text reads the zone as F does, the node's Spark front given it: `zones::before`)
+                "spark.sql": [[r[0], r[1], r[2], str(r[3]), str(r[4]), str(r[5])] for r in spark.sql(
+                    "SELECT unix_seconds(to_timestamp(s)) AS e, hour(to_timestamp(s)) AS h, date_format(to_timestamp(s), 'yyyy-MM-dd HH:mm') AS f, "
+                    "to_date(to_timestamp(s)) AS d, date_trunc('DAY', to_timestamp(s)) AS r, to_timestamp(s) AS t FROM {t} ORDER BY s", t=texts).collect()],
+                "literals": [str(v) for v in spark.sql(
+                    "SELECT TIMESTAMP '2024-01-01 10:00:00' AS t, unix_seconds(TIMESTAMP '2024-01-01 10:00:00') AS e, from_unixtime(1428476400) AS f, "
+                    "unix_timestamp('2015-04-08', 'yyyy-MM-dd') AS u, make_timestamp(2014, 12, 28, 6, 30, 45.887) AS m, "
+                    "make_timestamp(2014, 12, 28, 6, 30, 45.887, 'CET') AS c, CAST(TIMESTAMP '2024-01-01 23:30:00' AS DATE) AS d, CAST(5 AS STRING) AS n").collect()[0]],
+                "F.expr": [r[0] for r in texts.select(F.expr("hour(to_timestamp(s)) AS h"), "s").orderBy("s").collect()],
+                "selectExpr": [r[0] for r in texts.selectExpr("unix_seconds(to_timestamp(s)) AS e", "s").orderBy("s").collect()],
+                "filter": texts.filter("unix_seconds(to_timestamp(s)) = 1437584400").count(),
+                "today": spark.sql("SELECT current_date() AS d").collect()[0][0] == spark.range(1).select(F.current_date()).collect()[0][0],
+                "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
             }
         finally:
             spark.conf.unset("spark.sql.session.timeZone")
@@ -27471,8 +27671,14 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
-    checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) is refused in a session zone other than UTC, which the node's Spark front doesn't read yet, rather than read as UTC's and shown in the zone (12-02 audit H2)"] = \
-        isinstance(sz, dict) and all("doesn't read the session's time zone yet" in str(e) for e in sz["Spark SQL text"])
+    checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) reads the session's time zone as F does: text, a TIMESTAMP literal and make_timestamp's parts in it, an instant's hour, format, date, date_trunc and row its wall-clock time there, current_date its today; a number cast to text is its digits in F too (12-02 audit H2)"] = \
+        isinstance(sz, dict) and sz["spark.sql"] == [[1437584400, 10, "2015-07-22 10:00", "2015-07-22", "2015-07-22 00:00:00", "2015-07-22 10:00:00"],
+                                                     [1615717800, 3, "2021-03-14 03:30", "2021-03-14", "2021-03-14 00:00:00", "2021-03-14 03:30:00"],
+                                                     [1636273800, 1, "2021-11-07 01:30", "2021-11-07", "2021-11-07 00:00:00", "2021-11-07 01:30:00"]] \
+        and sz["literals"] == ["2024-01-01 10:00:00", "1704132000", "2015-04-08 00:00:00", "1428476400", "2014-12-28 06:30:45.887000",
+                               "2014-12-27 21:30:45.887000", "2024-01-01", "5"] \
+        and sz["F.expr"] == [10, 3, 1] and sz["selectExpr"] == [1437584400, 1615717800, 1636273800] and sz["filter"] == 1 \
+        and sz["today"] is True and sz["F's cast"] == "5"
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))

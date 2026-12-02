@@ -13,6 +13,7 @@
 //!
 //! Other lakes are attached with `--attach name=dir` when a node starts, or in SQL with
 //! `ATTACH 'dir' AS name` (kept in the catalog, so every node attaches it) and `DETACH name`.
+use crate::delta::Copies;
 use crate::store::{json, table_key, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -401,6 +402,7 @@ pub enum Ddl {
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
+    KeepView { name: String, set: Vec<(String, String)>, reset: Vec<String> }, // ALTER MATERIALIZED VIEW v SET (lateness = '…') | RESET (idle): how it's kept (M5)
     About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW | SCHEMA x [ALTER [COLUMN] c] SET (label = …) | RESET (…): what it means (`about.rs`)
     Question(crate::questions::Change), // ALTER SCHEMA | VIEW x ADD QUESTION … | DROP QUESTION …: its verified questions (`questions.rs`)
     ViewFacts { view: String, #[serde(default)] if_exists: bool, change: crate::constraints::Change }, // ALTER [MATERIALIZED] VIEW [IF EXISTS] v ADD | DROP CONSTRAINT: a view's key facts (ADR-065 §2, `facts.rs`)
@@ -471,6 +473,7 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
         Ddl::CreateMaterialized { name, .. } => ("CREATE MATERIALIZED VIEW", name),
         Ddl::DropView { name, .. } => ("DROP VIEW", name),
         Ddl::DetachView { name } => ("ALTER MATERIALIZED VIEW … DETACH", name),
+        Ddl::KeepView { name, .. } => ("ALTER MATERIALIZED VIEW … SET", name),
         Ddl::CreateRoutine { name, routine, .. } => (if routine.kind == crate::expander::Kind::Procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, name),
         Ddl::DropRoutine { name, .. } => ("DROP FUNCTION", name), // (or a procedure: the text says which, the name is the same)
         Ddl::Sequence(crate::seq::Change::Create { name, .. }) => ("CREATE SEQUENCE", name),
@@ -528,6 +531,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::Unless { name, kind, then } => Ddl::Unless { name: here(name), kind, then },
         Ddl::Replacing { name, then } => Ddl::Replacing { name: here(name), then },
         Ddl::DetachView { name } => Ddl::DetachView { name: here(name) },
+        Ddl::KeepView { name, set, reset } => Ddl::KeepView { name: here(name), set, reset },
         Ddl::ViewFacts { view, if_exists, change } => Ddl::ViewFacts { view: here(view), if_exists, change },
         Ddl::PlaceViewColumn { view, column, place, materialized } => Ddl::PlaceViewColumn { view: here(view), column, place, materialized },
         d => d,
@@ -565,6 +569,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             Ok(made)
         }
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
+        Ddl::KeepView { name, set, reset } => crate::views::keep(lake, &new_name(lake, &name).await?, &set, &reset).await,
         Ddl::About(c) => crate::about::apply(lake, c).await,
         Ddl::Question(c) => crate::questions::apply(lake, c).await,
         Ddl::PlaceViewColumn { view, column, place, materialized } => {
@@ -1395,6 +1400,14 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
         ensure!(if_exists, "no table {name}");
         return Ok(j!({"table": name, "dropped": false}));
     };
+    let mut d = dropping(lake, name, &meta, purge).await?;
+    lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
+    d.dropped(lake).await
+}
+
+/// The checks every DROP TABLE meets, as the leader drops the table (`dropping`) and as a transaction's DROP TABLE comes
+/// (`txn::kept_ddl`): not a view's own table or one a topic feeds (`table_only`), and read by no view or task.
+pub(crate) async fn droppable(lake: &Lake, name: &str) -> Result<()> {
     table_only(lake, name, "dropped").await?;
     let readers = readers(lake, name).await?;
     if !readers.is_empty() {
@@ -1403,22 +1416,50 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
         let how = if views_only { format!("DROP TABLE {name} CASCADE drops them too, or drop them first") } else { "drop them first".to_string() };
         bail!("{name} is read by {}: {how}", readers.join(", "));
     }
-    let kept = keeps(name, &meta, purge);
+    Ok(())
+}
+
+/// A table's drop worked out by the leader, under the lake's lock, but not written: its checks met (`droppable`), its rows
+/// in files and none coming until it is written (`still`), and the commit's puts and deletes, which `drop_table` commits at
+/// once and a transaction's DROP TABLE writes in the commit that writes the rest of it (step 10, T2: `txn::write_changes`).
+/// Then `dropped`, once that commit is in.
+pub(crate) struct Dropping {
+    pub name: String,
+    pub puts: Vec<(String, Vec<u8>)>,
+    pub gone: Vec<String>,
+    copies: Copies,
+    meta: TableMeta,
+    kept: bool,
+    from: Vec<String>,
+    _held: Option<crate::log::Hold>, // (until it's gone: rows sent since are sent again, to whichever table has the name then)
+}
+
+/// `name`'s drop (`Dropping`), its entry `meta` as the leader read it.
+pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: bool) -> Result<Dropping> {
+    droppable(lake, name).await?;
+    let kept = keeps(name, meta, purge);
     let deleted = crate::sys::deleted(name);
     let _held = match kept {
-        true => Some(still(lake, &[name.to_string(), deleted.clone()]).await?), // (until it's gone: rows sent since are refused)
+        true => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
         false => None,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
-    let copies = crate::delta::Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
+    let copies = Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
     let gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
-    lake.cat.commit(puts, &gone).await?;
-    copies.delete(lake).await;
-    if !kept {
-        crate::seq::drop_owned(lake, &meta).await?; // (a table kept to be undropped keeps its identity's sequences)
+    Ok(Dropping { name: name.to_string(), puts, gone, copies, meta, kept, from, _held })
+}
+
+impl Dropping {
+    /// Its commit is in: its published copies' objects go, and a table not kept to be undropped lets its identity's sequences
+    /// go. The drop's answer.
+    pub(crate) async fn dropped(self, lake: &Lake) -> Result<Value> {
+        self.copies.delete(lake).await;
+        if !self.kept {
+            crate::seq::drop_owned(lake, &self.meta).await?; // (a table kept to be undropped keeps its identity's sequences)
+        }
+        Ok(left_shares(j!({"table": self.name, "dropped": true}), self.from))
     }
-    Ok(left_shares(j!({"table": name, "dropped": true}), from))
 }
 
 /// What a statement on a table leaves alone, for `doing` (the verb its refusal names: "dropped", "renamed", "swapped",
@@ -2582,7 +2623,7 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, keep: bool) -> Resu
     let mut copies = vec![];
     for table in &tables {
         if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? {
-            let published = crate::delta::Copies::of(lake, table, meta.folder(table), &meta.publish).await?; // (as `drop_table`'s)
+            let published = Copies::of(lake, table, meta.folder(table), &meta.publish).await?; // (as `drop_table`'s)
             gone.extend(published.keys().chain([table_key(table)]));
             copies.push(published);
         }
