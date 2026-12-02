@@ -6,7 +6,8 @@
 sql_examples.json holds each built-in function's examples and Spark's answers (extract_sql.py runs them in PySpark).
 Each example runs on its own (one whose answer is an interval, as its text: `text_sql`), and its rows are compared
 as `plain` writes a value: a number's type kept (1 is not 1.0), a DECIMAL's digits and scale, a time as its ISO text,
-bytes as hex; a float to a relative 1e-9; in order where the query sorts, else as a multiset. An example is:
+bytes as hex; a float to a relative 1e-9; a map's entries in any order; the rows in order where the query sorts, else
+as a multiset. An example is:
   equal    the rows are Spark's, or both raise;
   refused  the node raises where Spark answers (a function it lacks, or one it refuses by name);
   wrong    any other answer: other rows, or rows where Spark raises;
@@ -59,7 +60,11 @@ def plain(v):
 
 
 def same(a, b):
-    """Two plain values alike: floats to a relative 1e-9, everything else exactly."""
+    """Two plain values alike: floats to a relative 1e-9, a map's entries in any order (as Python's dicts, which PySpark
+    collects a map as), everything else exactly."""
+    if isinstance(a, dict) and isinstance(b, dict) and set(a) == set(b) == {"map"}:
+        x, y = (sorted(m["map"], key=json.dumps) for m in (a, b))
+        return same(x, y)
     if isinstance(a, dict) and isinstance(b, dict) and set(a) == set(b) == {"f"}:
         x, y = a["f"], b["f"]
         if isinstance(x, str) or isinstance(y, str):
