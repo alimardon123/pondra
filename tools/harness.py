@@ -27370,6 +27370,36 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (Spark's functions that are Pondra's SQL around their arguments, one rule each for F and spark.sql, the node's
+    # `sparksql/rules.rs`; Spark's string literals read as Spark reads them, and its encode; PySpark 4.0.1's answers)
+    one = spark.createDataFrame([(1,)], ["x"])
+    got["spark rules"] = tried(lambda: {
+        "spark.sql": [list(r) for r in spark.sql(
+            "SELECT lcase('SparkSql') AS a, locate('bar', 'foobarbar', 5) AS b, position('bar', 'foobarbar') AS c, get(array(1, 2, 3), -1) AS d, "
+            "sort_array(array('b', NULL, 'a'), false) AS e, equal_null(NULL, NULL) AS f, regexp_substr('Steven Jones', 'Ste(v|ph)en') AS g, "
+            "hex(encode('é', 'UTF-16')) AS h, regexp_replace('100-200', '\\\\d+', 'n') AS i, 'it\\'s' AS j, locate('', 'abc', 9) AS k").collect()],
+        "aggregates": [list(r) for r in spark.sql(
+            # (first, last and any_value of one value among NULLs: which row is first is the order the rows come in, which
+            # a node with several cores doesn't keep without an ORDER BY)
+            "SELECT count_if(col % 2 = 0) AS a, first(CASE WHEN col = 2 THEN col END, true) AS b, last(CASE WHEN col = 1 THEN col END, true) AS c, "
+            "any_value(CASE WHEN col = 3 THEN col END, true) AS d, "
+            "listagg(CAST(col AS STRING), '-') WITHIN GROUP (ORDER BY col DESC) AS e, every(col > -1) AS f, percentile(col, 0.5) AS g, std(col) AS h "
+            "FROM VALUES (NULL), (0), (1), (2), (3) AS tab(col)").collect()],
+        "regexp_replace": [list(r) for r in spark.sql("SELECT regexp_replace('100-200', '(\\\\d+)', '<$1>') AS a, regexp_replace('abcabc', 'b', 'X', 3) AS b").collect()],
+        "window": [list(r) for r in spark.sql("SELECT col, count_if(col > 0) OVER (ORDER BY col) AS n FROM VALUES (1), (0), (2) AS tab(col) ORDER BY col").collect()],
+        "F": [list(r) for r in one.select(F.locate("bar", F.lit("foobarbar"), 5), F.sort_array(F.array(F.lit(2), F.lit(1), F.lit(None)), asc=False),
+                                          F.hex(F.encode(F.lit("é"), "UTF-16"))).collect()],
+        "F names": one.select(F.locate("bar", F.lit("foobarbar"), 5), F.sort_array(F.array(F.lit(2), F.lit(1), F.lit(None)), asc=False)).columns,
+        "Pondra's SQL": q("SELECT spark_count_if(x > 1) AS n, spark_first(x, true) AS f, spark_lcase('AB') AS l FROM (VALUES (NULL), (2), (NULL)) t(x)"),
+        "refused": _raises_text(lambda: spark.sql("SELECT locate('a') AS a").collect()),
+    })
+    sr = got["spark rules"]
+    checks["Spark's functions that are Pondra's SQL around their arguments (lcase, locate and position, get, sort_array, equal_null, regexp_substr, regexp_replace of every match, count_if, first and last passing over NULLs, any_value, listagg WITHIN GROUP, every, percentile, std…) answer as Spark's through spark.sql, F and a window, one rule each; Spark's strings take its backslash escapes, and encode its charsets; Pondra's SQL has spark_count_if…"] = \
+        isinstance(sr, dict) and sr["spark.sql"] == [["sparksql", 7, 4, None, ["b", "a", None], True, "Steven", "FEFF00E9", "n-n", "it's", 1]] \
+        and len(sr["aggregates"]) == 1 and sr["aggregates"][0][:7] == [2, 2, 1, 3, "3-2-1-0", True, 1.5] and abs(sr["aggregates"][0][7] - 1.2909944487358056) < 1e-12 \
+        and sr["regexp_replace"] == [["<100>-<200>", "abcaXc"]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
+        and sr["F names"] == ["locate(bar, foobarbar, 5)", "sort_array(array(2, 1, NULL), false)"] \
+        and sr["Pondra's SQL"] == [{"n": 1, "f": 2, "l": "ab"}] and "locate takes 2 or 3 arguments, not 1" in sr["refused"]
     # (Spark's from_xml, schema_of_xml and to_xml: F's and spark.sql's one each, the node's spark_<name>; schema_of_xml of a
     # literal is from_xml's schema)
     xd = spark.createDataFrame([(1, "<p><a>1</a><a>2</a><b x='y'>t</b></p>"), (2, "<p>"), (3, None)], ["k", "v"])
