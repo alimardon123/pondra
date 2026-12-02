@@ -1830,8 +1830,9 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
         let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
         assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
-        // (the filters on the sales that ran, each reading its rows once, in every step and member of a spread EXPLAIN ANALYZE
-        // or in one node's; a held copy's second use runs none)
+        // (the filters on the sales that ran, in every step and member of a spread EXPLAIN ANALYZE or in one node's, and the
+        // rows they kept; a held copy's second use runs none. A member whose share is partly in memory and partly in its
+        // files filters each part apart, so the rows, not the filters, show the sales read once)
         let read = |spread: u8| {
             let c = &c;
             async move {
@@ -1839,16 +1840,20 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
                 assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
                 let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
                 let plans: Vec<String> = rows(&answer).iter().map(|r| r["plan"].as_str().unwrap_or_default().to_string()).collect();
-                let sales = plans.iter().flat_map(|p| p.lines()).filter(|l| l.trim_start().starts_with("FilterExec: qty@") && l.contains("selectivity=")).count();
-                (sales, plans.iter().any(|p| p.contains("ReuseExec")), plans.iter().filter(|p| p.contains("ExchangeExec")).count())
+                let filters: Vec<&str> = plans.iter().flat_map(|p| p.lines()).filter(|l| l.trim_start().starts_with("FilterExec: qty@") && l.contains("selectivity=")).collect();
+                let kept: u64 = filters.iter().map(|l| l.split("output_rows=").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).expect("a filter's output_rows")).sum();
+                (filters.len(), kept, plans.iter().any(|p| p.contains("ReuseExec")), plans.iter().filter(|p| p.contains("ExchangeExec")).count())
             }
         };
-        let (here, held_here, _) = read(0).await;
-        let (spread, held_spread, exchanged) = read(1).await;
-        assert!(held_here && here == 1, "seed {seed}: one node holds r once for both sides (the sales read {here} times)");
+        // (the sales rows r keeps, once: a read of them twice, once a side, keeps each twice. Filters are not counted: a scan
+        // whose files are partly in memory and partly not filters each part apart, on one node as on a member)
+        let once = rows(&c.sql(0, "SELECT count(*) AS n FROM sales WHERE qty < 1 AND store < 2").await.unwrap())[0]["n"].as_u64().unwrap();
+        let (here, kept_here, held_here, _) = read(0).await;
+        let (spread, kept_spread, held_spread, exchanged) = read(1).await;
+        assert!(held_here && kept_here == once, "seed {seed}: one node holds r once for both sides ({kept_here} sales rows kept by {here} filters, {once} once)");
         assert!(exchanged > 0, "seed {seed}: a shuffled job");
         assert!(held_spread, "seed {seed}: each member holds its share of r");
-        assert!((1..=3).contains(&spread), "seed {seed}: the sales read once by each member ({spread} times over 3), as on one node");
-        println!("seed {seed}: a CTE named twice in a spread union read the sales {spread} times over 3 members, one node {here}");
+        assert!(kept_spread == once, "seed {seed}: the sales read once over the members ({kept_spread} rows kept by {spread} filters, {once} once)");
+        println!("seed {seed}: a CTE named twice in a spread union kept {kept_spread} sales rows in {spread} filters over 3 members, one node {kept_here}");
     }
 }
