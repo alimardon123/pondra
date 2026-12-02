@@ -232,7 +232,7 @@ and the console's Data tree shows the same kinds.
 | `lake` | the lake (database) it is in |
 | `schema` | its schema, `public` unless one is named |
 | `name` | its name |
-| `kind` | `table`, `view`, `materialized view` (and its `_final` table, a windowed one's closed windows) or `external table` |
+| `kind` | `table`, `view`, `materialized view` (and the `_final` table of one made with the retired window options, its closed windows) or `external table` |
 | `rows_in_files` | a table's rows in its files, or null for a view; rows still in the log count once they are written out |
 | `bytes_in_files` | the same, in bytes |
 | `key` | a keyed table's key, `id, day`, or null |
