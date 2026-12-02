@@ -15817,6 +15817,29 @@ def sso():
         info["USERS any: the other tokens"] = {w: [who, rd[0], str(rd[1])[:120]] for w, (who, rd) in others.items()}
         checks["…without groups, or naming nosuchrole or boss (a login user), cy signs in but reads nothing of t"] = \
             all(who == (200, cy) and rd[0] == 404 and "not found" in str(rd[1]) for who, rd in others.values())  # (as of a table that isn't there)
+        # 6b. A branch made by someone the provider vouches for, with no user here, is theirs, as a made user's is (ADR-058):
+        # its owner, its superuser there, and the one who drops it besides an admin.
+        here = read_t(bearer, "SELECT current_database() AS d")[1][0]["d"]
+        cyb = f"cyb_{os.getpid()}"  # (a branch's folder is beside its base's, /tmp here: a name no earlier run left there)
+        info["setup, branch"] = [reply(P, "POST", "/sql", q.encode(), headers=bearer)[0] for q in ("CREATE ROLE devs", f'GRANT CLONE ON DATABASE "{here}" TO devs')]
+        cy_dev, bo_dev = token_for(cy, {"groups": ["devs"]}), token_for(bo, {"groups": ["devs"]})
+        branch = {"made": read_t(bearer_of(cy_dev), f'CREATE DATABASE {cyb} CLONE "{here}"'),
+                  "owner": read_t(bearer, f"SELECT owner, location FROM pondra.databases WHERE name = '{cyb}'")}
+        if branch["owner"][0] == 200 and branch["owner"][1]:
+            there = Node(branch["owner"][1][0]["location"], P + 51, admin_token=token).start()  # (the branch's own node, as a developer runs it)
+            try:
+                st, _, text = reply(P + 51, "POST", "/sql", b"SELECT superuser FROM pondra.users WHERE name = 'cy@acme.com'", headers=bearer)
+                branch["superuser there"] = (st, json.loads(text) if st == 200 else text)
+            finally:
+                stop(there)
+        branch.update({"another drops": read_t(bearer_of(bo_dev), f"DROP DATABASE {cyb} PURGE"),
+                       "drops": read_t(bearer_of(cy_dev), f"DROP DATABASE {cyb} PURGE"),
+                       "gone": read_t(bearer, f"SELECT count(*) AS n FROM pondra.databases WHERE name = '{cyb}'")})
+        info["USERS any: cy's branch"] = {k: [v[0], str(v[1])[:200]] for k, v in branch.items()}
+        checks["USERS 'any': a branch cy makes (CLONE through the role its groups name) is cy's: its owner, its superuser there, dropped by cy and not by bo"] = \
+            branch["made"][0] == 200 and branch["owner"][0] == 200 and [r["owner"] for r in branch["owner"][1]] == [cy] \
+            and branch.get("superuser there") == (200, [{"superuser": True}]) and branch["another drops"][0] != 200 \
+            and "cy@acme.com's branch" in str(branch["another drops"][1]) and branch["drops"][0] == 200 and branch["gone"] == (200, [{"n": 0}])
 
         # 7. Keys. A provider's keys are kept an hour, and asked again when a token names a kid they lack, at most once a
         # minute: a new key signs in once a minute has passed since the node last asked, and a key the provider drops
@@ -17124,7 +17147,7 @@ def flows():
     gold up, big follows silver row by row; all made while two producers stream into two nodes,
     each filled from the rows already there. Each view == its query over orders, every row once,
     also after an UPDATE and a DELETE of orders; a row a FAIL expectation refuses fails its own
-    INSERT only; what can't follow is refused by name; pondra.flows and pondra.expectations."""
+    INSERT only; what can't follow is refused by name; pondra.flows and pondra.checks."""
     lake = new_lake()
     a = Node(lake, A.port, tier_secs=0.5).start()
     b = Node(lake, A.port + 1, tier_secs=0.5).start()
@@ -17198,13 +17221,22 @@ def flows():
     made = {v: err(f"CREATE MATERIALIZED VIEW {v} AS {s}") for v, (s, _) in whole.items()}
     checks["a view of a GROUP BY view's partial rows, count(*) of them, a WHERE on their totals or a total as a key: made, run whole"] = not any(made.values())
     say = {
-        "expectations on a GROUP BY view": err("CREATE MATERIALIZED VIEW bad4 (CONSTRAINT c CHECK (n > 0)) AS SELECT region, count(*) AS n FROM orders GROUP BY region"),
-        "a FAIL expectation rows already break": err("CREATE MATERIALIZED VIEW bad5 (CONSTRAINT c CHECK (amount > 0)) AS SELECT id, amount FROM orders"),
+        "checks on a GROUP BY view": err("CREATE MATERIALIZED VIEW bad4 (CONSTRAINT c CHECK (n > 0)) AS SELECT region, count(*) AS n FROM orders GROUP BY region"),
+        "a FAIL check rows already break": err("CREATE MATERIALIZED VIEW bad5 (CONSTRAINT c CHECK (amount > 0)) AS SELECT id, amount FROM orders"),
         "dropping a view others follow": err("DROP MATERIALIZED VIEW silver"),
     }
     checks["a rollup by all of a GROUP BY view's keys, made while rows stream in"] = again is None
     for what, e in say.items():
-        checks[f"refused: {what}"] = bool(e) and ("GROUP BY view" in e or "expectation" in e or "followed by" in e)
+        checks[f"refused: {what}"] = bool(e) and ("GROUP BY view" in e or "would break check" in e or "followed by" in e)
+    # (M1: a check given no name is named from its condition, as Postgres names one; M19: EXPECT takes no ON VIOLATION,
+    # and pondra.expectations is pondra.checks)
+    q("CREATE MATERIALIZED VIEW tallies_named (CHECK (amount > 0) ON VIOLATION DROP ROW, EXPECT (id IS NOT NULL), CHECK (amount < 100) ON VIOLATION DROP ROW) AS SELECT id, amount FROM tallies")
+    named = [r["rule"] for r in q("SELECT rule FROM pondra.checks WHERE object = 'tallies_named' ORDER BY rule")]
+    checks["checks given no name are named from their condition: view, first column, check or expect (M1)"] = named == ["tallies_named_amount_check", "tallies_named_amount_check1", "tallies_named_id_expect"]
+    old = err("CREATE MATERIALIZED VIEW tallies_old (CONSTRAINT pos EXPECT (amount > 0) ON VIOLATION DROP ROW) AS SELECT id, amount FROM tallies")
+    checks["EXPECT (…) ON VIOLATION is refused, naming CHECK (…) ON VIOLATION DROP ROW (M19)"] = bool(old) and old.startswith("400") and "write CHECK (" in old and ") ON VIOLATION DROP ROW to leave such a row out" in old
+    gone = err("SELECT * FROM pondra.expectations")
+    checks["pondra.expectations is refused, naming pondra.checks (M19)"] = bool(gone) and "pondra.checks" in gone
     time.sleep(1)
     stop.set()
     for t in threads:
@@ -17233,9 +17265,9 @@ def flows():
     checks["…== their queries over gold, on every node"] = ran()
     sent_all = sum(sent)
     checks["every row sent is there once, beside the refused INSERT"] = q("SELECT count(*) AS n FROM orders")[0]["n"] == sent_all
-    ex = {r["expectation"]: r for r in q("SELECT * FROM pondra.expectations ORDER BY view, expectation")}
+    ex = {r["rule"]: r for r in q("SELECT * FROM pondra.checks ORDER BY object, rule")}
     bad = q("SELECT count(*) FILTER (WHERE amount <= 0) AS neg, count(*) FILTER (WHERE buyer IS NULL) AS nobuyer FROM orders WHERE status <> 'test'")[0]
-    checks["pondra.expectations counts each expectation's failed rows, filled and streamed"] = ex.get("positive", {}).get("failed_rows") == bad["neg"] and ex.get("has_buyer", {}).get("failed_rows") == bad["nobuyer"] and ex.get("small", {}).get("on_violation") == "fail"
+    checks["pondra.checks counts each check's failed rows, filled and streamed"] = ex.get("positive", {}).get("failed_rows") == bad["neg"] and ex.get("has_buyer", {}).get("failed_rows") == bad["nobuyer"] and ex.get("small", {}).get("on_violation") == "fail"
     pipe = {r["name"]: r for r in q("SELECT name, follows, kind, refresh FROM pondra.flows")}
     checks["pondra.flows: orders → silver → gold → platinum, silver → big"] = [pipe.get(n, {}).get("follows") for n in ("silver", "gold", "platinum", "big")] == ["orders", "silver", "gold", "silver"] and pipe["gold"]["kind"] == "aggregate"
     checks["…and gold → the views run whole, so listed"] = all(pipe.get(v, {}).get("follows") == "gold" and pipe[v].get("refresh") == "full" for v in whole)
@@ -17673,13 +17705,16 @@ def begin():
     checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows; a COPY into a keyed table still runs at once, with the notice"] = \
         all({k: t4[d][k] for k in ("bad", "after", "word", "left", "keyed")} == {k: want[k] for k in ("bad", "after", "word", "left", "keyed")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
-    # each, COMMIT (at scale 1: 100,000 accounts). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits
-    # for VACUUM, step 11) and an ALTER TABLE … ADD PRIMARY KEY of a table with rows (`p`, refused by name): `-I dtg` here.
+    # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
+    # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
+    # 11): `-I dtgp` here.
     if shutil.which("pgbench"):
-        r = subprocess.run(["pgbench", "-i", "-I", "dtg", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
+        r = subprocess.run(["pgbench", "-i", "-I", "dtgp", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
         made = r.returncode == 0 and [q(f"SELECT count(*) AS n FROM pgbench_{t}")[0]["n"] for t in ("branches", "tellers", "accounts", "history")]
-        info["pgbench -i"] = {"code": r.returncode, "out": r.stdout[-400:], "err": r.stderr[-800:], "rows": made}
-        checks["pgbench -i -I dtg (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT): 1 branch, 10 tellers, 100,000 accounts"] = made == [1, 10, 100000, 0]
+        keyed = r.returncode == 0 and [http(A.port, f"INSERT INTO pgbench_{t} ({c}) VALUES (1)")[1] for t, c in (("branches", "bid"), ("tellers", "tid"), ("accounts", "aid"))]
+        info["pgbench -i"] = {"code": r.returncode, "out": r.stdout[-400:], "err": r.stderr[-800:], "rows": made, "keyed": keyed}
+        checks["pgbench -i -I dtgp (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT, ADD PRIMARY KEY of three): 1 branch, 10 tellers, 100,000 accounts, each key once (a held key's INSERT 23505)"] = \
+            made == [1, 10, 100000, 0] and keyed == ["23505"] * 3
     else:
         info["pgbench -i"] = "not installed: not run"
     q(f"CREATE TABLE inc_{tag} (id INT, v INT)"); q(f"INSERT INTO inc_{tag} VALUES (1, 10), (2, 20)")
@@ -24664,7 +24699,7 @@ def registry():
         ("table", "clicks", "CREATE TABLE clicks (ts TIMESTAMP, page VARCHAR, \"User\" BIGINT, \"order\" INT) PARTITION BY day(ts)"),
         ("table", "totals", "CREATE TABLE totals (region VARCHAR PRIMARY KEY, amount DOUBLE MERGE sum, n BIGINT MERGE count)"),
         ("view", "eu_orders", "CREATE VIEW eu_orders AS SELECT id, amount FROM sales.orders WHERE region = 'eu'"),
-        ("materialized view", "pages", "CREATE MATERIALIZED VIEW pages (CONSTRAINT some_page EXPECT (page IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT ts, page FROM clicks"),
+        ("materialized view", "pages", "CREATE MATERIALIZED VIEW pages (CONSTRAINT some_page CHECK (page IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT ts, page FROM clicks"),
         ("materialized view", "per_page", "CREATE MATERIALIZED VIEW per_page AS SELECT page, count(*) AS n FROM clicks GROUP BY page"),
         ("materialized view", "per_minute", "CREATE MATERIALIZED VIEW per_minute WITH (lateness = '5 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM clicks GROUP BY 1 EMIT FINAL"),
         ("macro", "twice", "CREATE MACRO twice(x) AS x * 2"),
@@ -24987,7 +25022,7 @@ def find():
         "CREATE VIEW revenue AS SELECT customer_id, sum(amount) AS total FROM sales.orders GROUP BY customer_id",
         "CREATE VIEW revenue_daily AS SELECT date_trunc('day', at) AS day, sum(amount) AS total FROM sales.orders GROUP BY 1",
         "COMMENT ON COLUMN revenue.total IS 'net revenue'",
-        "CREATE MATERIALIZED VIEW big_orders (CONSTRAINT has_amount EXPECT (amount IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT id, amount FROM sales.orders",
+        "CREATE MATERIALIZED VIEW big_orders (CONSTRAINT has_amount CHECK (amount IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT id, amount FROM sales.orders",
         "CREATE FUNCTION net(x DOUBLE, rate DOUBLE DEFAULT 0.2) RETURNS DOUBLE IMMUTABLE RETURN x * (1 - rate)",
     ]:
         q(s)
@@ -25014,7 +25049,7 @@ def find():
         and bool(part("revenue", "column", "customer_id"))
         and part("revenue", "column", "total").get("object_kind") == "view"
         and part("revenue", "column", "total").get("comment") == "net revenue"
-        and (part("big_orders", "expectation", "has_amount").get("definition") or "").startswith("EXPECT (amount IS NOT NULL)")
+        and (part("big_orders", "check", "has_amount").get("definition") or "").startswith("CHECK (amount IS NOT NULL) ON VIOLATION DROP ROW")
         and bool(part("net", "parameter", "x")) and part("net", "parameter", "rate").get("definition") == "DEFAULT 0.2"
         and labels == {"open", "paid", "void"}
         and part("products", "column", "sku").get("lake") == "shop"
@@ -25237,9 +25272,9 @@ def rejects():
     checks["when: a time, now"] = all(r.get("time") for r in of("silver"))
     checks["bronze's own rules, its own rows"] = ids(of("bronze")) == [4] and {r["rule"] for r in of("bronze")} == {"tiny"}
     checks["an expectation that keeps its rows keeps none here"] = of("kept_all") == []
-    exp = ask(boss, "SELECT expectation, failed_rows FROM pondra.expectations WHERE view = 'silver' ORDER BY expectation")
+    exp = ask(boss, "SELECT rule, failed_rows FROM pondra.checks WHERE object = 'silver' ORDER BY rule")
     info["expectations"] = exp
-    checks["pondra.expectations still counts them"] = isinstance(exp, list) and {r["expectation"]: r["failed_rows"] for r in exp}.get("small") == 1
+    checks["pondra.checks still counts them"] = isinstance(exp, list) and {r["rule"]: r["failed_rows"] for r in exp}.get("small") == 1
     # (rights: ann reads silver whole, bob only its id, and bronze whole)
     a, b = rows(ann), rows(bob)
     info["ann"], info["bob"] = (a[:3] if isinstance(a, list) else a), (b[:3] if isinstance(b, list) else b)
@@ -27333,6 +27368,28 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (Spark's from_xml, schema_of_xml and to_xml: F's and spark.sql's one each, the node's spark_<name>; schema_of_xml of a
+    # literal is from_xml's schema)
+    xd = spark.createDataFrame([(1, "<p><a>1</a><a>2</a><b x='y'>t</b></p>"), (2, "<p>"), (3, None)], ["k", "v"])
+    got["xml"] = tried(lambda: {
+        "schema": [list(r) for r in xd.limit(1).select(F.schema_of_xml(F.lit("<p><a>1</a><a>2</a><b x='y'>t</b></p>")),
+                                                       F.schema_of_xml("<p><a x='1'>2</a></p>", {"excludeAttribute": True})).collect()],
+        "from": [repr(r[0]) for r in xd.select(F.from_xml("v", F.schema_of_xml(F.lit("<p><a>1</a><a>2</a><b x='y'>t</b></p>")))).collect()],
+        "names": xd.select(F.from_xml("v", "a ARRAY<BIGINT>"), F.to_xml(F.struct("k"))).columns,
+        "to": [r[0] for r in xd.select(F.to_xml(F.struct("k", "v"), {"rowTag": "row"})).collect()],
+        "spark.sql": [list(r) for r in spark.sql("SELECT schema_of_xml('<p><n>1.5</n></p>') AS s, from_xml('<p><n>1.5</n></p>', schema_of_xml('<p><n>1.5</n></p>')).n AS n, "
+                                                 "to_xml(named_struct('a', 1, '_id', 'x')) AS t").collect()],
+        "bad option": _raises_text(lambda: xd.select(F.to_xml(F.struct("k"), {"indent": ""})).collect()),
+        "Pondra's SQL": q("SELECT spark_schema_of_xml('<p><a>x</a></p>') AS s"),
+    })
+    xm = got["xml"]
+    checks["Spark's schema_of_xml infers a literal's schema (attributes as _name, text beside them as _VALUE, a repeated element an ARRAY), from_xml reads text as a schema (a DDL string, or schema_of_xml of a literal; text that isn't XML gives NULL fields), to_xml writes a struct a field a line: F's and spark.sql's are Spark's; Pondra's SQL has spark_schema_of_xml"] = \
+        isinstance(xm, dict) and xm["schema"] == [["STRUCT<a: ARRAY<BIGINT>, b: STRUCT<_VALUE: STRING, _x: STRING>>", "STRUCT<a: BIGINT>"]] \
+        and xm["from"] == ["Row(a=[1, 2], b=Row(_VALUE='t', _x='y'))", "Row(a=None, b=None)", "None"] \
+        and xm["names"] == ["from_xml(v)", "to_xml(struct(k))"] \
+        and xm["to"] == ["<row>\n    <k>1</k>\n    <v>&lt;p&gt;&lt;a&gt;1&lt;/a&gt;&lt;a&gt;2&lt;/a&gt;&lt;b x='y'&gt;t&lt;/b&gt;&lt;/p&gt;</v>\n</row>", "<row>\n    <k>2</k>\n    <v>&lt;p&gt;</v>\n</row>", "<row>\n    <k>3</k>\n</row>"] \
+        and xm["spark.sql"] == [["STRUCT<n: DOUBLE>", 1.5, '<ROW id="x">\n    <a>1</a>\n</ROW>']] and "indent" in xm["bad option"] \
+        and xm["Pondra's SQL"] == [{"s": "STRUCT<a: STRING>"}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
@@ -32640,7 +32697,7 @@ def matches():
     options = [("refresh = 'by key'", emit("r_k", mr(), "WITH (refresh = 'by key') "), "EMIT FINAL keeps each match once"),
                ("refresh = 'full'", emit("r_f", mr(), "WITH (refresh = 'full') "), "EMIT FINAL keeps each match once"),
                ("lag", emit("r_l", mr(), "WITH (lag = '5 seconds') "), "EMIT FINAL keeps each match once"),
-               ("EXPECT", emit("r_e", mr(), "(CONSTRAINT pos EXPECT (start_day > 0)) "), "put expectations on a view of the rows before it")]
+               ("EXPECT", emit("r_e", mr(), "(CONSTRAINT pos EXPECT (start_day > 0)) "), "put checks on a view of the rows before it")]
     checks["refused 0A000, with its words: no refresh, lag or expectations in its WITH"] = \
         all([refused(label, stmt, [words]) for label, stmt, words in options])
     sources = [("a keyed table", emit("r_keyed", mr("keyed_src")), "is keyed: a new row replaces its key's row"),
@@ -34114,6 +34171,27 @@ def pkey():
     checks["CREATE TABLE … PRIMARY KEY AS SELECT: a key's rows once go in; two rows of one key are refused (23505) and the table isn't left behind, nor kept for UNDROP (an ordinary DROP is: the control)"] = \
         q("SELECT count(*) AS n FROM people_copy") == q("SELECT count(*) AS n FROM people") and refused(ctas_dup) and no_table[0] == 404 \
         and undrop_control[0] == 200 and undrop_dup[0] != 200
+
+    # ALTER TABLE … ADD PRIMARY KEY of a filled table (step 10, T5), sent to a follower, which writes its rows again: a key two
+    # rows give (23505) and a NULL key (23502) refuse it, the table as it was; then it is keyed, its rows once each, a held
+    # key's plain INSERT refused, its ALWAYS identity numbering on (no number taken twice), and a second key refused (42P16).
+    q("CREATE TABLE grown (id BIGINT GENERATED ALWAYS AS IDENTITY, k BIGINT, v TEXT)")
+    q("INSERT INTO grown (k, v) SELECT value, 'v' || value FROM generate_series(1, 3000)")
+    q("INSERT INTO grown (k, v) VALUES (7, 'again')")
+    add_dup = err("ALTER TABLE grown ADD PRIMARY KEY (k)", P + 1)
+    q("DELETE FROM grown WHERE v = 'again'")
+    q("INSERT INTO grown (k, v) VALUES (NULL, 'none')")
+    add_null = err("ALTER TABLE grown ADD PRIMARY KEY (k)", P + 1)
+    q("DELETE FROM grown WHERE k IS NULL")
+    added = err("ALTER TABLE grown ADD PRIMARY KEY (k)", P + 1)
+    add_held = err("INSERT INTO grown (k, v) VALUES (5, 'x')", P + 1)
+    q("INSERT INTO grown (k, v) VALUES (3001, 'next')")
+    grown = q("SELECT count(*) AS n, count(DISTINCT k) AS k, count(DISTINCT id) AS ids, max(id) AS top FROM grown")
+    add_again = err("ALTER TABLE grown ADD PRIMARY KEY (v)", P + 1)
+    info["add_key"] = [add_dup, add_null, added, add_held, grown, add_again]
+    checks["ALTER TABLE … ADD PRIMARY KEY from a follower: 23505 (naming the key) and 23502 refuse it; then 3,000 rows are keyed, a held key's INSERT is refused, the identity numbers on, a second key is 42P16"] = \
+        add_dup[1] == "23505" and "Key (k)=(7) is duplicated" in add_dup[2] and add_null[1] == "23502" and added[0] == 200 and refused(add_held) \
+        and grown == [{"n": 3001, "k": 3001, "ids": 3001, "top": grown[0]["top"]}] and grown[0]["top"] > 3002 and add_again[1] == "42P16"
 
     # Upserts whose rows share a key (`change.rs`, `Upsert::merge`): Postgres 16's answers, checked against it one statement at
     # a time in fresh tables. A statement meets k (holding (1, 'a')) or u (empty) as it would alone. DO NOTHING keeps each key's

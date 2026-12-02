@@ -18,7 +18,7 @@ use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl,
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use std::sync::Arc;
 
-type Fallible<T> = std::result::Result<T, String>;
+pub(super) type Fallible<T> = std::result::Result<T, String>;
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -32,7 +32,7 @@ fn utf8(b: &[u8]) -> Fallible<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Root,
     Element,
     Attribute,
@@ -44,18 +44,18 @@ enum Kind {
 /// A node of the document. Nodes are kept in document order (an element, its attributes, then its children), so a
 /// node's index is its place in that order and its subtree is the run up to `end`.
 #[derive(Debug)]
-struct Node {
-    kind: Kind,
+pub(super) struct Node {
+    pub(super) kind: Kind,
     parent: usize,
     end: usize,
     /// An element's or attribute's name as written (`p:a`), a processing instruction's target.
-    name: String,
+    pub(super) name: String,
     /// The URI of its namespace, "" for none.
     ns: String,
     /// A text's, attribute's, comment's or processing instruction's.
-    value: String,
-    children: Vec<usize>,
-    attrs: Vec<usize>,
+    pub(super) value: String,
+    pub(super) children: Vec<usize>,
+    pub(super) attrs: Vec<usize>,
 }
 
 impl Node {
@@ -68,8 +68,8 @@ impl Node {
     }
 }
 
-struct Doc {
-    nodes: Vec<Node>,
+pub(super) struct Doc {
+    pub(super) nodes: Vec<Node>,
 }
 
 /// The namespaces declared on each open element, innermost last.
@@ -77,7 +77,7 @@ type Scopes = Vec<Vec<(String, String)>>;
 
 impl Doc {
     /// The document of `xml`, or why it isn't one (the JDK's words where it has them).
-    fn read(xml: &str) -> Fallible<Doc> {
+    pub(super) fn read(xml: &str) -> Fallible<Doc> {
         let mut doc = Doc { nodes: vec![Node::new(Kind::Root, 0, 0, String::new(), String::new(), String::new())] };
         let mut reader = quick_xml::Reader::from_str(xml);
         let (mut open, mut text, mut roots) = (vec![0usize], String::new(), 0);
@@ -185,7 +185,7 @@ impl Doc {
     }
 
     /// XPath's string-value: an element's (or the document's) text, every text node under it joined.
-    fn string_value(&self, n: usize) -> String {
+    pub(super) fn string_value(&self, n: usize) -> String {
         let node = &self.nodes[n];
         match node.kind {
             Kind::Root | Kind::Element => (n + 1..=node.end).map(|m| &self.nodes[m]).filter(|m| m.kind == Kind::Text).map(|m| m.value.as_str()).collect(),
