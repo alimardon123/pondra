@@ -2146,8 +2146,12 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
             system.register_table("history".into(), history)?;
         }
-        if text.to_lowercase().contains("pondra.flows") || text.to_lowercase().contains("pondra.expectations") {
-            // (a materialized view's flow and its expectations: `views::system`)
+        if text.to_lowercase().contains("pondra.expectations") {
+            // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
+            return Err(crate::codes::coded("42P01", "pondra.expectations is pondra.checks now: a row per check, with its object, rule, condition, on_violation and failed_rows"));
+        }
+        if text.to_lowercase().contains("pondra.flows") || text.to_lowercase().contains("pondra.checks") {
+            // (a materialized view's flow and its checks: `views::system`)
             let counts = match lake.cat.meta(&crate::store::table_key(crate::views::EXPECTED)).await? {
                 Some(meta) => ctx.read_table(table_view(lake, &ctx, crate::views::EXPECTED, &meta, false, upto, scope).await?)?.collect().await?,
                 None => vec![],

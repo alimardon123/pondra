@@ -12,6 +12,7 @@ raises `NotImplementedError` with the way round it (usually `spark.sql`), never 
 RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
 """
 import collections.abc
+import copy
 import inspect
 import itertools
 import math
@@ -194,7 +195,15 @@ class Column:
     def cast(self, t):
         # (Spark names a cast of a column or an alias after it, and any other's `CAST(x AS STRING)`)
         # (in a struct it is `colN` either way: a cast isn't a named value there)
-        return Column(_cast_sql(self.sql, _type(t)), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+        # (in a session zone that isn't UTC, text or a date cast to a timestamp is read in it, and a timestamp cast to a date
+        # or text is its wall-clock time there: `functions._timestamp`, `_wall`)
+        from . import functions as F
+        sql_t, x = _type(t), self.sql
+        if F._session_zone() is not None and sql_t.split("(")[0] in ("TIMESTAMP", "DATE", "VARCHAR", "STRING", "TEXT"):
+            if sql_t == "TIMESTAMP":
+                return Column(F._timestamp(x), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+            x = F._wall(x)
+        return Column(_cast_sql(x, sql_t), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
 
     astype = cast
 
@@ -543,6 +552,8 @@ class SparkSession:
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
         order = None
         if _client._is_query(query):
+            from . import functions as F
+            F._zone_unread("spark.sql")
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
             query = f"SELECT * FROM spark_sql({_literal(query)})"  # (the node runs it as the query itself, its sort included)
         caller = sys._getframe(1)
@@ -1304,6 +1315,9 @@ class DataFrame:
 
     # rows
     def filter(self, condition):
+        if not isinstance(condition, Column):
+            from . import functions as F
+            F._zone_unread("filter")
         c = condition if isinstance(condition, Column) else Column(f"spark_expr({_literal(condition)})", condition)  # (text: Spark SQL)
         c = self._bound([c])[0]
         if self._join:
@@ -1593,7 +1607,23 @@ class DataFrame:
 
     # results
     def toArrow(self):
-        return self._settled().collect()
+        return self._shown().collect()
+
+    def _shown(self):
+        """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
+        there (`spark_wall`), as Spark shows and collects them. (A timestamp in a struct or an array is UTC's.)"""
+        from . import functions as F
+        frame, zone = self._settled(), F._session_zone()
+        if zone is None:
+            return frame
+        fields = list(frame.schema)
+        names = [f.name for f in fields]
+        if not any(str(f.type).startswith("timestamp") for f in fields) or len(set(names)) != len(names):
+            return frame
+        z = _literal(zone)
+        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if str(f.type).startswith("timestamp") else _quote(f.name)
+                         for f in fields)
+        return frame._step(lambda r: f"SELECT {cols} FROM {r}", frame._kept())
 
     def toPandas(self):
         return self.toArrow().to_pandas()
@@ -1815,6 +1845,13 @@ class _Na:
         return self.df.filter(Column(f"({cond})", cond))  # (the node's SQL, not Spark's: its names are in double quotes)
 
 
+def _resql(c, sql):
+    """`c` with its SQL written anew, as it is otherwise (its name, an alias's mark)."""
+    out = copy.copy(c)
+    out.sql = sql
+    return out
+
+
 class GroupedData:
     def __init__(self, df, keys, by=None):
         self.df, self.keys, self.by = df, keys, by  # (by: the GROUP BY's text, for rollup, cube and grouping sets)
@@ -1824,6 +1861,9 @@ class GroupedData:
             from . import functions as F
             exprs = [getattr(F, {"mean": "avg"}.get(fn, fn))(c) for c, fn in exprs[0].items()]
         cols = [*self.keys, *self.df._bound(_cols(exprs))]
+        if any("grouping_id()" in c.sql for c in cols):  # (F.grouping_id(): the bits of every column grouped by)
+            bits = f"CAST(grouping({', '.join(self.df._group_sql(k) for k in self.keys)}) AS BIGINT)"
+            cols = [_resql(c, c.sql.replace("grouping_id()", bits)) for c in cols]
         _distinct(cols, self.df._names())
         order = None if self.df._join else self.df._f._kept()  # (after a sort, first and last are in its order)
         if order:
