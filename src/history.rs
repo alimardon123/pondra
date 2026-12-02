@@ -185,7 +185,7 @@ pub fn planned(logical: &datafusion::logical_expr::LogicalPlan, plan: &Arc<dyn E
 /// the log tail are memory, not files, so their scans add no bytes. A scan of files that don't count their
 /// bytes (CSV, JSON, Arrow, Avro) leaves the bytes unknown (None), not a part. Nothing measured (no operator
 /// has metrics: a plan that never ran) is (None, None).
-fn cost(plan: &Arc<dyn ExecutionPlan>) -> (Option<i64>, Option<i64>) {
+pub(crate) fn cost(plan: &Arc<dyn ExecutionPlan>) -> (Option<i64>, Option<i64>) {
     let (mut nanos, mut bytes, mut measured, mut counted) = (0usize, 0usize, false, true);
     let mut todo = vec![plan.clone()];
     while let Some(p) = todo.pop() {

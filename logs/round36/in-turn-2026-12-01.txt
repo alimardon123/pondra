@@ -1,0 +1,33 @@
+A filter's conditions in turn (in_turn.rs), L1, 2026-12-01. One 4-core sandbox, 15 GB. A = main at 9c85daba, B = this branch.
+
+1. Where the time went (EXPLAIN ANALYZE, A, SF10, hot)
+   q6:  FilterExec of 5 conditions, 43.06 M rows hot 532 ms CPU + 16.93 M from files 138 ms CPU (12.4 and 8.2 ns a row);
+        the rest of the query ~20 ms. q12: FilterExec of 5 conditions over 59.99 M rows, 916 ms CPU (15.3 ns a row).
+
+2. Micro-bench (arrow 59.3, DataFusion 55.1 expressions; 16.4 M rows in 8,192-row batches, q6's five conditions, 1.8% kept)
+   left-deep AND (as DataFusion plans it)       14.2-17.8 ns a row
+   right-deep AND (main's AndsOnce)              8.5-10.0 ns a row
+   in turn (mask while > 1/5 kept, then indices, each condition on its own columns)   4.9-5.6 ns a row
+   two conditions (a date range, 14% kept): AND 4.13-4.45, in turn 4.08-4.17 ns a row (the same work: both on every row)
+
+3. TPC-H SF10, hot, one node at a time, best of 5, order A B B A (hotab.py)
+   15 of 22 queries have a filter of two or more conditions: 2 4 5 6 7 8 10 12 14 15 16 17 19 20 22.
+   total best 10.03 -> 9.88 s. q6 0.65, q12 0.85, q14 0.84, q17 0.75, q19 0.80 (pair geometric means); the rest
+   within the sandbox's order effect (the 7 untouched queries' plans are the same, q3 read 1.16 by order alone).
+   Again, the ones that moved, best of 9, order A B B A A B, medians of the three:
+     q5 0.98  q6 0.65 (165.5 -> 107.4 ms)  q8 1.02  q10 1.08  q12 0.64 (337.8 -> 215.0)  q17 1.00  q19 0.82 (585.8 -> 482.1)  q20 1.04
+   q10 alone, best of 15, A B A B B A: A 471.3 464.3 495.0, B 471.7 466.6 478.1: level. Its one filter in turn
+   (o_orderdate's range) does the same work both ways (2.).
+   Answers: the same (two nodes, TPC-H's 17 queries above alternated 11 rounds, ab_ds.py --suite h).
+
+4. TPC-DS SF1, two nodes, all 99 alternated 9 rounds (ab_ds.py)
+   80 of 99 have a filter of two or more conditions. Total 6069.3 -> 5946.3 ms (0.980). q28 0.53, q27 0.85, q26 0.86,
+   q68 0.88, q07 0.88. Answers the same for all 99.
+   The 10 slowest, again with 21 rounds: q03 1.019 q11 0.965 q17 0.959 q19 1.025 q54 1.014 q65 0.984 q70 1.053 q86 1.032
+   q88 1.025 q98 1.008 (q03, q11, q17 untouched: the band); q70, q86, q88 with 41 rounds: 0.990, 1.008, 1.021.
+
+5. TPC-DS SF10, two nodes, all 99 alternated 7 rounds, hot tier 4 GB each (ab_ds.py --hot-gb 4: two at 6 GB ran out of memory)
+   Answers the same for all 99. Total 67.86 -> 69.08 s (1.018), but per query 0.35x (q52) to 2.47x (q33) both ways: the
+   two nodes' hot tiers held different parts of the 3.8 GB lake (bench-hot-limit-sandbox), so 34 queries moved past 10%.
+   Those 34 again with the hot tier off on both (--hot-gb 0, every scan from its files), 11 rounds: total 12.43 -> 12.05 s
+   (0.969), each 0.87 (q28) to 1.03 (q63); q30 0.91, q66 0.92, q79 0.94, q54 0.95; answers the same.

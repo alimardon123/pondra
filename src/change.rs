@@ -10,7 +10,7 @@
 //! commit: the new versions, the old ones, and what views derive from them. So a change applies
 //! once (its job id), all or nothing, and streams like any other write.
 use crate::rights::Privilege;
-use crate::log::{pack, Append, Outcome, Sequencer, Src};
+use crate::log::{Append, Outcome, Sequencer, Src};
 use crate::store::*;
 use crate::sys;
 use crate::text::ROW_ID;
@@ -1252,13 +1252,15 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 }
 
 /// Appends as one flush, packed again while the views change under it.
-pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[]).await }
+pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[], &[], &[]).await }
 
-/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new tables, `txn::write_changes`).
-pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)]) -> Result<Outcome> {
+/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new and altered tables, whose rows
+/// are packed for them), and the records `puts` and `deletes` (`Flush::puts`: its drops, and what goes with its ALTERs), for
+/// `txn::write_changes`.
+pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
     loop {
         // (its rows met the UNIQUE constraints: `appends`)
-        let flush = crate::log::Flush { checked: true, defined: defined.to_vec(), ..pack(lake, pending).await? };
+        let flush = crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), ..crate::log::pack_as(lake, pending, defined).await? };
         match seq.submit(flush).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),

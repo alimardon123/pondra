@@ -188,6 +188,17 @@ pub async fn read(ctx: &datafusion::prelude::SessionContext, files: &[&crate::da
 
 const SEQ: &str = "__pondra_seq";
 
+/// `files` as `own` lists them from `of` (in its order), each file `cuts` names read by its byte ranges there instead of
+/// whole (a spread query's share of a big file of the lake's own: `spmd::deal`), each range with its share of the file's
+/// statistics, inexact: no answer is read from a range's (`share`).
+pub(crate) fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::collections::HashMap<String, Vec<(u64, u64)>>) -> Files {
+    files.files = files.files.into_iter().zip(of).flat_map(|(file, f)| match cuts.get(&f.path) {
+        Some(ranges) => ranges.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(share(&file.stats, to - from, f.bytes)), ..file.clone() }).collect(),
+        None => vec![file],
+    }).collect();
+    files
+}
+
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
 /// the plan when no `read` took them (`read`: another reader would read the files whole, each split on every member).

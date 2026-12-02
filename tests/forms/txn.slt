@@ -105,18 +105,113 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
-# DDL on a table the transaction has written is refused: the writes were made against the shape it would change.
+# An ALTER TABLE … ADD COLUMN after the transaction's INSERT is the transaction's until COMMIT, its rows kept before it NULL
+# there; DDL that runs at once on a table the transaction has written is refused: the writes were made against the shape
+# it would change. ROLLBACK forgets both.
 statement ok
 BEGIN
 
 statement ok
 INSERT INTO a VALUES (5, 'pending')
 
-statement error 0A000
+statement ok
 ALTER TABLE a ADD COLUMN w INT
+
+query ITI
+SELECT id, v, w FROM a ORDER BY id
+----
+1 x NULL
+3 kept NULL
+5 pending NULL
+
+statement error 0A000
+ALTER TABLE a SET (cluster_by = 'id')
 
 statement ok
 ROLLBACK
+
+query IT
+SELECT * FROM a ORDER BY id
+----
+1 x
+3 kept
+
+# A RENAME COLUMN there is the transaction's too: its rows kept before go by the new name, until ROLLBACK forgets it.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO a VALUES (6, 'six')
+
+statement ok
+ALTER TABLE a RENAME COLUMN v TO note
+
+query IT
+SELECT id, note FROM a ORDER BY id
+----
+1 x
+3 kept
+6 six
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, v FROM a ORDER BY id
+----
+1 x
+3 kept
+
+# A RENAME TO of a table the transaction hasn't written is its own until COMMIT: it reads the table by the new name,
+# ROLLBACK forgets it, and COMMIT renames it. A write to the renamed table takes the rename at once first, so ROLLBACK
+# then undoes the write alone.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a RENAME TO a2
+
+query IT
+SELECT id, v FROM a2 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a RENAME TO a2
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM a2 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a2 RENAME TO a
+
+statement ok
+INSERT INTO a VALUES (7, 'seven')
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, v FROM a ORDER BY id
+----
+1 x
+3 kept
 
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.

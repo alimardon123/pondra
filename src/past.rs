@@ -34,9 +34,12 @@ enum At {
 /// first change after then replaced, if the row was made by then.
 /// `attached`: the table is an attached lake's (`b.t AT (…)`, read as `SELECT … FROM b.t` reads it: that lake's sign-in and
 /// newest commit, and only the grants that name it).
-pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<(String, Arc<dyn TableProvider>, bool)> {
+/// `inside`: a table a view read at a moment reads (`view`), which its reader reads as that view reads it, by a name no
+/// query writes (`Spec::within`; a query that writes one is told there is no such table).
+pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope, inside: bool) -> Result<(String, Arc<dyn TableProvider>, bool)> {
     let spec = Spec::of(name)?;
     let t = &spec.table;
+    ensure!(inside || spec.within.is_none(), "no table {t}");
     let (other, local) = crate::ddl::resolve(lake, t).await?;
     let attached = other.is_some();
     let named = match attached {
@@ -45,7 +48,7 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     };
     // (a table or view the caller holds nothing on is one that isn't there, before anything is said of it: that it is a view,
     // keyed, or when it was made, as a plain read says "no table": 11-08 audit M4)
-    ensure!(if attached { scope.knows_named(&named) } else { scope.knows(&named) }, "no table {t}");
+    ensure!(inside || if attached { scope.knows_named(&named) } else { scope.knows(&named) }, "no table {t}");
     let upto = match &other {
         Some(o) => {
             crate::users::across(o, t.split('.').next().unwrap_or_default(), scope).await?; // (a lake that signs in on its own: refused, as its plain reads are)
@@ -57,7 +60,8 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     let (home, lake) = (lake, other.as_deref().unwrap_or(lake)); // (`home`: where the query was written, whose words AT's value is in)
     let Some(meta) = lake.cat.meta(&table_key(&local)).await? else {
         if lake.cat.get_raw(&crate::ddl::query_key(&local)).await?.is_some() {
-            return Err(crate::codes::coded("0A000", format!("{t} AT (…): {t} is a view, and only a table is read as it was: write the view's query with each of its tables AT (…)")));
+            // (this lake's own views are read at a moment, `view`: another database's still name it)
+            return Err(crate::codes::coded("0A000", format!("{t} AT (…): {t} is another database's view, and only its tables are read as they were: write the view's query with each of its tables AT (…)")));
         }
         bail!("no table {t}");
     };
@@ -238,6 +242,102 @@ async fn was(lake: &Lake, t: &str, mut meta: Arc<TableMeta>, mut name: String, a
 }
 
 /// Whether `at` is strictly before version `v`, made at `ms`.
+/// A view read at a moment (`v AT (…)`, V4 of the views design, his yes 12-02): its query as it is now, each table,
+/// materialized view and view it reads read at the one moment its `AT` comes to, worked out once (a version, or a time
+/// to the microsecond, which every table it reads is then read at). Read as a plain read of the view reads its
+/// tables: the caller plans `sql` over `inside`, registers each as it registers a view's tables, and takes them out
+/// after (`query::view_at`).
+pub(crate) struct ViewAt {
+    /// The view's name, as a grant names it.
+    pub(crate) name: String,
+    /// Its query, each table in it read as it was (`"at:…"`, `Spec::within` the view) and each view in it inlined.
+    pub(crate) sql: String,
+    /// The names of those tables as they were.
+    pub(crate) inside: Vec<String>,
+}
+
+/// How deep views may read views in a view read at a moment (`view`), as in one read over another database
+/// (`redirect.rs`).
+const DEEPEST: usize = 8;
+
+/// The view of this lake `name` (`at:…`) stands for, read at its moment (`ViewAt`); None for any other name, which
+/// `table` reads or says why not. A view that reads a file or a topic, which keep no past, a system or temporary
+/// table, or another database's table by this one's version, is refused, naming it (0A000).
+pub(crate) async fn view(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<Option<ViewAt>> {
+    let spec = Spec::of(name)?;
+    let t = &spec.table;
+    if spec.within.is_some() {
+        return Ok(None);
+    }
+    let (other, local) = crate::ddl::resolve(lake, t).await?;
+    // (one the caller holds nothing on: `table` says there is none, before anything is said of it)
+    if other.is_some() || !scope.knows(&local) || lake.cat.meta(&table_key(&local)).await?.is_some() {
+        return Ok(None);
+    }
+    let Some(raw) = lake.cat.get_raw(&crate::ddl::query_key(&local)).await? else { return Ok(None) };
+    let (at, expr) = match when(lake, &spec, scope).await? {
+        At::Version(n) => ("version", n.to_string()),
+        At::Time(us) => ("timestamp", format!("to_timestamp_micros({us})")),
+    };
+    let stored: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
+    let (sql, mut inside) = read_at(lake, t, stored.sql, (at, &expr, &local), scope, 0).await?;
+    inside.sort();
+    inside.dedup();
+    Ok(Some(ViewAt { name: local, sql, inside }))
+}
+
+/// A view's query `sql` read at a moment (`view`; `at` => `expr`, `within` the view read): each name it reads looked up
+/// in the lake, a view's read the same way, then the query rewritten (`past_names::at_moment`). `shown`: the view
+/// read, as its reader named it. The query, and the names of the tables in it as they were.
+fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): (&'a str, &'a str, &'a str), scope: &'a crate::rights::Scope, depth: usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Vec<String>)>> + Send + 'a>> {
+    use crate::past_names::Inside;
+    Box::pin(async move {
+        let refused = |why: String| crate::codes::coded("0A000", format!("{shown} AT (…): {why}"));
+        if depth > DEEPEST {
+            return Err(crate::codes::coded("54000", format!("{shown} AT (…): its views read views more than {DEEPEST} deep")));
+        }
+        let sql = crate::routines::expand_stored(lake, &sql, scope).await?; // (its macros as they are now, as a plain read's)
+        let mut q = crate::expander::parse_query(&sql).with_context(|| format!("{shown} AT (…)"))?;
+        let (mut found, mut inside) = (std::collections::HashMap::new(), vec![]);
+        for name in crate::redirect::read_names(&q) {
+            if name.starts_with("at:") {
+                continue; // (a table's own AT wins: `at_moment`)
+            }
+            if name.starts_with("ext:") {
+                let files = crate::ext_names::readable(&format!("\"{name}\""));
+                return Err(refused(format!("it reads {files}, and files and topics keep no past: read its tables AT (…) in a query of their own")));
+            }
+            let none = || refused(format!("it reads {name}, which keeps no past: only tables, materialized views and views do"));
+            if crate::redirect::temporary(&name) {
+                return Err(none());
+            }
+            match crate::ddl::resolve(lake, &name).await {
+                Ok((Some(_), _)) if at == "version" => {
+                    return Err(refused(format!("it reads {name}, another database's table, whose versions are its own: read it AT (TIMESTAMP => …)")));
+                }
+                Ok((Some(_), _)) => {
+                    found.insert(name, Inside::Table); // (at the same time: `table` reads it there)
+                }
+                Ok((None, local)) if lake.cat.meta(&table_key(&local)).await?.is_some() => {
+                    found.insert(name, Inside::Table);
+                }
+                Ok((None, local)) => match lake.cat.get_raw(&crate::ddl::query_key(&local)).await? {
+                    Some(raw) => {
+                        let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
+                        let (inner, theirs) = read_at(lake, &name, v.sql, (at, expr, within), scope, depth + 1).await?;
+                        inside.extend(theirs);
+                        found.insert(name, Inside::View(inner));
+                    }
+                    None => return Err(none()),
+                },
+                Err(_) => return Err(none()),
+            }
+        }
+        inside.extend(crate::past_names::at_moment(&mut q, at, expr, within, &found)?);
+        Ok((q.to_string(), inside))
+    })
+}
+
 fn before(at: &At, v: u64, ms: u64) -> bool {
     match at {
         At::Version(n) => *n < v as i64,
