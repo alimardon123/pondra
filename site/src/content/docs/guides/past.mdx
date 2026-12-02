@@ -73,6 +73,22 @@ ORDER BY n.item;`} />
 +------+------+--------------+
 ```
 
+A view is read as it was the same way: its query as it is now, with every table and view in it read at
+that one moment, so a view over several tables reads them all as of the same commit:
+
+```python
+db.sql("CREATE VIEW cheap AS SELECT item, price FROM prices WHERE price < 5")
+print(db.sql(f"SELECT item, price FROM cheap AT (VERSION => {v}) ORDER BY item").rows())
+```
+
+```text
+[{'item': 'cake', 'price': 4.0}, {'item': 'tea', 'price': 3.5}]
+```
+
+A table the view itself reads `AT (…)` keeps its own moment. A view of files or a topic, which keep no
+past, is refused, naming them, and so is a view over another lake's table read by this lake's version:
+read that one `AT (TIMESTAMP => …)`.
+
 A keyed table is read as it was too. Its merges keep each key's newest row in its files, and put the
 versions they replace in history files of its own, which `AT` and `RESTORE` read:
 

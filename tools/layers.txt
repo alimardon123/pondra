@@ -119,6 +119,7 @@ eager engine
 engine engine
 expander engine
 explain engine
+explain_view engine
 ext engine
 ext_names engine
 table_formats engine
@@ -142,6 +143,7 @@ history engine
 host engine
 hot engine
 in_task engine
+in_turn engine
 index engine
 intervals engine
 json_rows engine

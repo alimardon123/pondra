@@ -1,0 +1,6 @@
++5_600
+
+A filter that works its conditions out in turn (src/in_turn.rs, #1107: TPC-H q6 and q12 1.5x faster at SF10), measured
+on the train's web jobs at brotli 11 as web_check.mjs runs it: #1107 alone on main f22a910a 9,834,597 B (wasm 61,677,141
+B, run 46852873859) against main f22a910a's 9,829,450 B (wasm 61,651,005 B, run 46845940616): 5,147 B more, 2,597 B over
+the line of 9,832,000. This puts the line at 9,837,600 B, 3,003 B above that module, the README's 3 KB of room.

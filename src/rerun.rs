@@ -1128,8 +1128,9 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(view))).await?;
     let mut now = lake.visible();
     if now == 0 {
-        seq.number().await?; // (a lake with no commit yet: its first, so the run has one to be as of)
-        return Ok(());
+        // (a lake with no commit yet: its first, so the run has one to be as of. The run goes on as of it: one that ended
+        // here counted as run, and a view with a lag waited that long for its first, its CREATE with it)
+        now = seq.number().await?.version;
     }
     turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
     let mut fresh = done.is_some_and(|d| d >= now); // (nothing committed since its last run)

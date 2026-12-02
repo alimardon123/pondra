@@ -791,7 +791,12 @@ impl Backend {
             // (stopping: the statement goes to another node, as a new connection does; `drain.rs`)
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))));
         }
-        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(self.run(user, sql, format))).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
+        let answered = async {
+            let answer = self.run(user, sql, format).await?;
+            crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
+            Ok(answer)
+        };
+        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(answered)).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
         if let Err(e) = &out {
@@ -968,6 +973,10 @@ impl Backend {
         let (other, table) = crate::ddl::resolve(&self.app.lake, &c.table).await.map_err(self.err())?;
         if other.is_some() {
             return refuse("COPY into an attached lake: INSERT INTO it instead");
+        }
+        // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
+        if let Some(note) = Box::pin(crate::txn::renamed_first(&self.app, &table)).await.map_err(self.err())? {
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await;
         }
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
@@ -1733,6 +1742,8 @@ impl CopyHandler for Backend {
             self.copy_failed(&p, e);
         }
         loaded?;
+        // (a session that asked for durable acks: answered once its chunks are in the bucket, `statement::durably`)
+        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app)).await.map_err(self.err())?;
         // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
         client.feed(PgWireBackendMessage::CommandComplete(tag(&Kind::new("COPY"), Some(p.rows)).into())).await?;
         Ok(())

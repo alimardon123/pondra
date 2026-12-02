@@ -492,7 +492,7 @@ Python in one notebook** (the owner's list after the first part):
    `sum` of sums and counts, `min` of mins, `max` of maxes), else it is refused saying why; changes
    (`UPDATE`, `DELETE`) flow down the chain in one commit; a flow is dropped from its end.
    `pondra.flows`, and the console's details panel draws each table's flow. **History per
-   key** (SCD type 2): `WITH (history = 'id', sequence_by = 'at', delete_when = '…')` keeps every
+   key** (SCD type 2): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = '…')` keeps every
    version, each with its `__start_at` and `__end_at` worked out when read, late versions in their
    place, a delete ending its key.
 2. **Expectations**: `CONSTRAINT c CHECK (…) [ON VIOLATION DROP ROW | FAIL]` and `EXPECT (…)` on a

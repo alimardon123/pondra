@@ -10,7 +10,7 @@
 //! commit: the new versions, the old ones, and what views derive from them. So a change applies
 //! once (its job id), all or nothing, and streams like any other write.
 use crate::rights::Privilege;
-use crate::log::{pack, Append, Outcome, Sequencer, Src};
+use crate::log::{Append, Outcome, Sequencer, Src};
 use crate::store::*;
 use crate::sys;
 use crate::text::ROW_ID;
@@ -1254,8 +1254,9 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 /// Appends as one flush, packed again while the views change under it.
 pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[], &[], &[]).await }
 
-/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new tables), and the records
-/// `puts` and `deletes` (`Flush::puts`: its drops), for `txn::write_changes`.
+/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new and altered tables, whose rows
+/// are packed for them), and the records `puts` and `deletes` (`Flush::puts`: its drops, and what goes with its ALTERs), for
+/// `txn::write_changes`.
 pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
     loop {
         match queue_defining(lake, seq, pending, defined, puts, deletes).await?.await? {
@@ -1269,7 +1270,7 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// of the lake's lock, `txn::write_changes`).
 pub async fn queue_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
     // (its rows met the UNIQUE constraints: `appends`)
-    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), ..pack(lake, pending).await? }).await
+    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), ..crate::log::pack_as(lake, pending, defined).await? }).await
 }
 
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):
