@@ -938,6 +938,15 @@ impl VisitorMut for Expander<'_> {
             Err(e) => return ControlFlow::Break(e),
             Ok(false) => {}
         }
+        if let TableFactor::Table { name, args: Some(_), .. } = &*t {
+            if self.find(name, Kind::Table).is_none() {
+                match crate::change_feed::table_factor(self.name, t) { // (`changes(t)`, M4, unless a table macro of that name is the caller's)
+                    Ok(true) => return ControlFlow::Continue(()),
+                    Err(e) => return ControlFlow::Break(e),
+                    Ok(false) => {}
+                }
+            }
+        }
         match crate::ext_names::table(t) {
             Ok(Some(files)) => {
                 if let TableFactor::Table { name, args, .. } = t {

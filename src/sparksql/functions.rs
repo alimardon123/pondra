@@ -23,6 +23,8 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::engine::Functions>().add("spark", add);
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::pass());
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::tree_pass());
+        r.section_mut::<crate::passes::Passes>().add(super::rules::pass()); // (Spark's functions that are Pondra's SQL: `rules.rs`)
+        r.section_mut::<crate::front::Trees>().add(super::rules::tree_pass());
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::schemas_pass());
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::schemas_tree_pass());
         r.section_mut::<crate::languages::Languages>().add(&crate::sparksql::LANGUAGE);
@@ -62,6 +64,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkReverse::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConcat::new())); // (in place of datafusion_spark's, renamed: arrays too)
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkDecode::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkEncode::new()));
     [false, true].into_iter().for_each(|lenient| { ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkValidateUtf8::new(lenient))); });
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
@@ -104,10 +107,11 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
-    names.extend(["reverse", "decode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
+    names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
+    names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
     names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
     Spark {
         scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone() })).collect(), // (as Spark 4 runs them: `Renamed`)
@@ -1164,6 +1168,22 @@ mod tests {
             ("SELECT size(make_array(1, 2))", "2"),
             ("SELECT size(map(['a'], [1]))", "1"),
             ("SELECT spark_abs(-3)", "3"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
+        }
+    }
+
+    /// `spark_wall` reads a timestamp's wall-clock time in a zone, and leaves anything else as it was: a date, text, and a
+    /// number that a cast to text reads (`CAST(n AS STRING)` in a session zone, through F or Spark SQL's text).
+    #[tokio::test]
+    async fn a_wall_clock_time_is_a_timestamp_s_only() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [
+            ("SELECT CAST(spark_wall(TIMESTAMP '2024-01-02 07:00:00', 'America/Los_Angeles') AS VARCHAR)", "2024-01-01T23:00:00"),
+            ("SELECT CAST(spark_wall(5, 'America/Los_Angeles') AS VARCHAR)", "5"),
+            ("SELECT spark_wall(DATE '2024-01-02', 'PST')", "2024-01-02"),
+            ("SELECT spark_wall('2024-01-02 07:00', 'PST')", "2024-01-02 07:00"),
+            ("SELECT spark_wall(true, 'PST')", "true"),
         ] {
             assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
         }
