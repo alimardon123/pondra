@@ -3425,6 +3425,45 @@ def finals_on_three():
     return ok
 
 
+def finals_kept():
+    """`ALTER MATERIALIZED VIEW v SET (lateness = …, idle = …) | RESET (…)` (M5): a view that keeps what is over waits the
+    new time from its next round, keeping what it kept, and SHOW CREATE gives it; a view that keeps its rows as they come,
+    either beside what a view means, a view that isn't there: refused, by code."""
+    import datetime
+    lake = new_lake()
+    node = Node(lake, A.port, tier_secs=1).start()
+    q = lambda s: sql(A.port, s)
+    try:
+        base = 1_790_000_000 // 60 * 60
+        iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        q("CREATE TABLE taps (ts TIMESTAMP)")
+        q("CREATE MATERIALIZED VIEW per_min WITH (lateness = '1 hour') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM taps GROUP BY 1 EMIT FINAL")
+        q("CREATE MATERIALIZED VIEW live AS SELECT count(*) AS n FROM taps")
+        q("INSERT INTO taps VALUES " + ", ".join(f"(TIMESTAMP '{iso(base + m * 60 + i)}')" for m in range(3) for i in range(0, 30, 10)))
+        time.sleep(3)
+        held = q("SELECT count(*) AS n FROM per_min")[0]["n"]  # (an hour of lateness: no minute is over)
+        q("ALTER MATERIALIZED VIEW per_min SET (lateness = '0 seconds', idle = '1 minute')")
+        shown = q("SHOW CREATE MATERIALIZED VIEW per_min")[0]["definition"]
+        q(f"INSERT INTO taps VALUES (TIMESTAMP '{iso(base + 3 * 60 + 5)}')")  # (its next round: minutes 0-2 are over)
+        kept = until(lambda: [r["n"] for r in q("SELECT n FROM per_min ORDER BY minute")], [3, 3, 3])
+        q("ALTER MATERIALIZED VIEW per_min RESET (idle)")
+        reset = q("SHOW CREATE MATERIALIZED VIEW per_min")[0]["definition"]
+        refused = {k: _raises_text(lambda s=s: q(s)) for k, s in {
+            "as they come": "ALTER MATERIALIZED VIEW live SET (lateness = '1 minute')",
+            "beside a label": "ALTER MATERIALIZED VIEW per_min SET (lateness = '1 minute', label = 'Taps')",
+            "not there": "ALTER MATERIALIZED VIEW nope SET (idle = '1 minute')",
+        }.items()}
+    finally:
+        node.kill()
+    return {
+        "held by an hour of lateness, then SET (lateness = '0 seconds'): each minute kept from the next round": held == 0 and kept == [3, 3, 3],
+        "SHOW CREATE gives the new times; RESET (idle) takes idle off": "idle = '1 minute'" in shown and "lateness" not in shown and "idle" not in reset,
+        "a view that keeps rows as they come, a label beside it, a view not there: refused by code (0A000, 0A000, 42P01), never a server error": \
+            [v[:3] for v in refused.values()] == ["501", "501", "404"]
+            and "keeps its rows as they come" in refused["as they come"] and "two statements" in refused["beside a label"] and "no materialized view nope" in refused["not there"],
+    }
+
+
 def finals():
     """Windows as plain SQL (`… GROUP BY <a time bucket> EMIT FINAL`, ADR-052): each group kept
     once, when event time passes it, equal to the same query run ad hoc over the rows it had; any
@@ -3531,6 +3570,7 @@ def finals():
         "listed as materialized views, under their own names": all(listed.get(k) == "materialized view" for k in made) and not any("$" in k for k in listed),
         "three nodes, rows appended to each, the leader killed twice: each group and each session once, == ad hoc, on every node; members ran views' runs": finals_on_three(),
     }
+    checks.update(finals_kept())  # (ALTER MATERIALIZED VIEW … SET | RESET (lateness, idle): M5)
     ok = all(checks.values())
     print(json.dumps({"finals": checks, "ok": ok}, indent=1))
     if not ok:
