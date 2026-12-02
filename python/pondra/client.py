@@ -702,7 +702,7 @@ class Pondra:
         rows already there, then with each batch of new rows, committed with them (with GROUP BY,
         kept per key; a query ending EMIT FINAL keeps each window or session once, when it's over);
         `options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `lateness="10 seconds"`,
-        `idle="1 minute"`, `refresh="full"`, `lag="5 minutes"`, `history="id", sequence_by="at"`,
+        `idle="1 minute"`, `refresh="full"`, `lag="5 minutes"`, `primary_key="id", scd=2, sequence_by="at"`,
         or `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
         The view, as a frame."""
         if materialized is None and options:  # (up to 0.22, db.view made every view a materialized one)

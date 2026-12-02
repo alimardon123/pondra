@@ -158,9 +158,11 @@ Parquet. The leader only records the files. If nobody leads, `pondra sql` leads 
 record them. [Clusters](/pondra/guides/clusters/) has the details.
 
 <Aside type="caution">
-Opening the catalog costs about 20 sequential requests to the bucket: about 0.2 s on local disk, and 3 to
-6 seconds on Cloudflare R2 from the 2-vCPU test sandbox. For fast reads on a bucket, start a node
-(`pondra serve --reader`) instead: it keeps the catalog in memory.
+Opening the catalog itself costs about 20 sequential requests to the bucket: about 0.2 s on local disk, and 3 to
+6 seconds on Cloudflare R2 from the 2-vCPU test sandbox. A read usually skips that: the leader leaves a snapshot of the
+catalog when it stops (and a minute after a change while it runs), and `pondra sql` reads it in two round trips when
+nothing was written after it. After a write it doesn't hold (a crashed leader's last commits too), the read opens the catalog. For fast reads on a
+bucket all the time, start a node (`pondra serve --reader`): it keeps the catalog in memory.
 </Aside>
 
 ## The catalog is in the bucket

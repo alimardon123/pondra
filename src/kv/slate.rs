@@ -15,9 +15,55 @@ use std::time::Duration;
 
 impl From<slatedb::Error> for Error {
     fn from(e: slatedb::Error) -> Self {
-        Error::new(matches!(e.kind(), ErrorKind::Closed(_)), e)
+        match e.kind() {
+            ErrorKind::Closed(slatedb::CloseReason::Fenced) => Error::fenced(e),
+            ErrorKind::Closed(_) => Error::new(true, e),
+            _ => Error::new(false, e),
+        }
     }
 }
+
+/// SlateDB, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error says it
+/// "detected newer DB client".
+pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, fenced: "newer DB client" };
+
+fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move { Ok(Arc::new(Writer::open(store, &lake, cache_dir, local, node).await?) as Arc<dyn Kv>) })
+}
+
+fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move {
+        // (a reader of one view, which never polls, reads the catalog's snapshot when the bucket shows nothing newer: four
+        // requests, two after two, where SlateDB's open is about 25, mostly one after another)
+        if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
+            let latest = Box::pin(async { crate::terms::newest(&store).await.ok().flatten() });
+            if let Some(kv) = super::snapshot::opened(&store, latest, |mark| written_after(store.clone(), mark)).await {
+                return Ok(kv);
+            }
+        }
+        Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>)
+    })
+}
+
+/// The catalog's WAL: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
+const WAL: &str = "catalog/wal";
+
+/// Did anyone write to the catalog after WAL file `mark`: a commit, or a writer's open? One listing, from the file after.
+pub(crate) fn written_after(store: Store, mark: u64) -> BoxFuture<'static, Result<bool, Error>> {
+    Box::pin(async move {
+        use futures::StreamExt;
+        let after = object_store::path::Path::from(format!("{WAL}/{mark:020}.sst"));
+        match store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &after).next().await {
+            None => Ok(false),
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(Error::new(false, e)),
+        }
+    })
+}
+
+/// The level-0 files a flush waits at, and past which a one-off writer compacts before it lets go (`Kv::crowded`): half.
+const L0_MOST: usize = 64;
+const CROWDED: usize = L0_MOST / 2;
 
 /// The leader's SlateDB writer, with its upkeep: `close` stops the upkeep first, then the writer.
 pub(crate) struct Writer {
@@ -71,7 +117,7 @@ impl Writer {
         let garbage_collector_options = Some(GarbageCollectorOptions { wal_options: every(wal, wal), manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() });
         // (the compactor and the garbage collector start once the node serves: their first reads
         // were most of a cold start's, C5; `upkeep`)
-        let settings = Settings { garbage_collector_options: None, flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(10), l0_sst_size_bytes: 16 << 20, l0_max_ssts: 64, l0_max_ssts_per_key: 32, max_unflushed_bytes: 64 << 20, compactor_options: None, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
+        let settings = Settings { garbage_collector_options: None, flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(10), l0_sst_size_bytes: 16 << 20, l0_max_ssts: L0_MOST, l0_max_ssts_per_key: 32, max_unflushed_bytes: 64 << 20, compactor_options: None, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
         // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
@@ -145,8 +191,8 @@ impl Kv for Writer {
         Ok(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable }).await?)
     }
 
-    fn waiting(&self) -> usize {
-        self.db.manifest().l0().len()
+    fn crowded(&self) -> bool {
+        self.db.manifest().l0().len() >= CROWDED
     }
 
     async fn compact(&self, below: usize, cap: Duration) -> Result<(), Error> {
@@ -154,7 +200,7 @@ impl Kv for Writer {
         let deadline = tokio::time::Instant::now() + cap;
         while tokio::time::Instant::now() < deadline {
             self.db.refresh_manifest().await?; // (the compactor's work is in the manifest it wrote)
-            if self.waiting() < below {
+            if self.db.manifest().l0().len() < below {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -164,6 +210,18 @@ impl Kv for Writer {
 
     async fn collect(&self) {
         (self.upkeep.1)().await;
+    }
+
+    async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> {
+        // (the last WAL file this writer wrote, its fence at least: every write made is in it or before it, and nothing
+        // after the turn is let go is)
+        let Some(mark) = self.wal.last() else { return Ok(None) };
+        let still = self.db.snapshot().await?;
+        let store = self.wal.store.clone();
+        Ok(Some(Box::pin(async move {
+            let all = collect(still.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await?;
+            super::snapshot::write(&store, super::snapshot::Name { c, term, mark }, &all).await
+        })))
     }
 
     async fn close(&self) -> Result<(), Error> {
@@ -255,6 +313,7 @@ async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>,
 struct WholeWal {
     store: Store,
     kept: Mutex<std::collections::VecDeque<Kept>>,
+    last: std::sync::atomic::AtomicU64, // the last WAL file written through it (0: none), the catalog's snapshot's mark (`Kv::snapshot`)
 }
 
 /// A WAL file read whole (`WholeWal`).
@@ -273,13 +332,18 @@ const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a rep
 
 impl WholeWal {
     fn over(store: Store) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default() })
+        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default() })
     }
 
     /// One of SlateDB's WAL files: `…/wal/<id>.sst`.
     fn wal(at: &object_store::path::Path) -> bool {
         let at = at.as_ref();
         at.ends_with(".sst") && at.rsplit('/').nth(1) == Some("wal")
+    }
+
+    /// The number of the last WAL file written through it, once one is.
+    fn last(&self) -> Option<u64> {
+        Some(self.last.load(std::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     /// The bytes kept.
@@ -338,7 +402,12 @@ impl object_store::ObjectStore for WholeWal {
         Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions })
     }
     async fn put_opts(&self, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
-        self.store.put_opts(at, body, opts).await
+        let put = self.store.put_opts(at, body, opts).await?;
+        // (counted once it is in the bucket: before SlateDB says the writes in it are durable)
+        if let Some(n) = WholeWal::wal(at).then(|| at.filename()?.strip_suffix(".sst")?.parse::<u64>().ok()).flatten() {
+            self.last.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(put)
     }
     async fn put_multipart_opts(&self, at: &object_store::path::Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.store.put_multipart_opts(at, opts).await
