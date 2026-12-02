@@ -77,6 +77,15 @@ def _json_rows(out):
 
 
 
+_BARE = re.compile(r"[a-z_][a-z0-9_]*$")
+
+
+def _cell_condition(column, value):
+    """One cell's condition as SQL: `region = 'north'`, `day IS NULL`; a column name quoted unless it is a bare lower-case word."""
+    name = column if _BARE.match(column) else '"' + column.replace('"', '""') + '"'
+    return f"{name} IS NULL" if value is None else f"{name} = {_literal(value)}"
+
+
 class PondraError(RuntimeError):
     """An error from a node: its words, and `sqlstate`, Postgres's code for it (`23514` a CHECK,
     `42P01` no such table, `40001` a conflict worth trying again…; `XX000` anything else).
@@ -520,6 +529,18 @@ class Pondra:
         if limit is not None:
             args.append(f"limit => {int(limit)}")
         return self._run(f"SELECT * FROM pondra.measures({', '.join(args)})").rows()
+
+    def rows_behind(self, measure, where=None, limit=None, **cell):
+        """The rows one number of a measure is made of, each with its table, `_row_id` and `_version`: `db.rows_behind("sales.revenue", region="north")`, the cell's keywords as the WHERE (`None` is IS NULL), `where` a condition added to it and `limit` the rows, as SQL's `pondra.rows_behind(sales.revenue) WHERE … LIMIT …` gives them. `measure` is `"view.measure"` (the measure last, after the view's name as FROM writes it: `"crm.sales.revenue"`), or `"view.*"` for every measure of the view."""
+        conditions = [_cell_condition(k, v) for k, v in cell.items()]
+        if where is not None:
+            conditions.append(f"({where})")
+        sql = f"SELECT * FROM pondra.rows_behind({_literal(str(measure))})"
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        return self._run(sql).rows()
 
     def _frame_rows(self, frame, format=None):
         """A frame's rows: a pyarrow Table, or (no pyarrow here) a list of dicts, or the text table

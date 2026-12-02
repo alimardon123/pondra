@@ -4368,6 +4368,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha1",
  "sha2 0.11.0",
  "slatedb",
