@@ -590,6 +590,7 @@ pub(crate) mod tests {
                 (Phase::Text, "friendly.text"),
                 (Phase::Text, "pattern.text"),
                 (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
+                (Phase::Wants, "sparksql.rules"), // (Spark's functions that are Pondra's SQL, `spark_count_if(…)` written out)
                 (Phase::Wants, "friendly.forms"),
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
