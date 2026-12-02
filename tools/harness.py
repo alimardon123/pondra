@@ -3376,15 +3376,6 @@ def finals_on_three():
     base, seqs, killed, taken = 1_790_000_000 // 60 * 60, {}, 0, 0
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
-    def taken_now():  # (the runs the members took, as their processes count them now)
-        n = 0
-        for i in range(3):
-            try:
-                n += metrics_of(at + i).get('pondra_view_runs_away_total{side="taken"}', 0)
-            except Exception:
-                pass  # (a node killed or rejoining: its count is gone with its process)
-        return n
-
     def append(rows, k):
         name = f"p{k % 3}"
         seqs[name] = seqs.get(name, 0) + 1
@@ -3400,7 +3391,7 @@ def finals_on_three():
     for k in range(120):  # 20 minutes of event time
         append([{"visitor": f"v{(k + j) % 4}", "ts": iso(base + k * 10 + j), "amount": k * 10 + j} for j in range(5)], k)
         if k % 10 == 9:
-            taken = max(taken, taken_now())
+            taken = max(taken, _taken(at + i for i in range(3)))
         if k in (40, 80):
             lead = next(i for i in range(3) if call(at + i, "GET", "/stats", timeout=5)["role"] == "leader")
             nodes[lead].kill()
@@ -3414,7 +3405,7 @@ def finals_on_three():
     every = {"s": 480, "d": 480, "n": 600}  # (120 appends, a session for each of 4 visitors in each; 600 rows)
     seen = lambda i: q(f"SELECT count(*) AS s, count(DISTINCT (visitor, session_start)) AS d, sum(n) AS n FROM visits WHERE session_start < '{iso(base + 1200)}'", i)[0]
     sessions = [until(lambda i=i: seen(i), every, 60) for i in range(3)]
-    taken = max(taken, taken_now())
+    taken = max(taken, _taken(at + i for i in range(3)))
     for n in nodes:
         n.kill()
     ok = killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got) and all(s == every for s in sessions) and taken > 0
@@ -3716,7 +3707,8 @@ def _bykey_same(q, name, query, by, secs=30):
 
 def bykey_on_three():
     """`bykey`'s cluster part: rows written on followers while the leader is killed and comes back;
-    every view == its query, read on every node."""
+    every view == its query, read on every node; the members worked out some of the runs
+    (`rerun::worked`)."""
     lake = new_lake()
     nodes = [Node(lake, A.port + i, tier_secs=0.5).start() for i in range(3)]
     q = lambda s, port=A.port: sql(port, s)
@@ -3735,20 +3727,39 @@ def bykey_on_three():
                 if time.time() > deadline:
                     raise
                 time.sleep(0.3)
+    taken = 0
     for k in range(12):
         port = A.port + 1 + k % 2
         retry("INSERT INTO orders " + ORDER_ROWS.format(1000 + k * 50, 1049 + k * 50), port)
         retry(f"UPDATE orders SET amount = amount + 1 WHERE customer = 'c{k % 11}' AND region = 'east'", port)
         if k in (3, 8):
             retry(f"UPDATE managers SET manager = 'm{k}' WHERE region = 'north'" if k == 3 else "INSERT INTO managers VALUES ('east', 'ed')", port)
+        taken = max(taken, _taken(A.port + i for i in range(3)))
         if k == 5:
             nodes[0].kill(); nodes[0].start()  # (the leader, between runs)
     retry("DELETE FROM orders WHERE region = 'north' AND customer = 'c2'", A.port + 2)
     # (read through `retry` too: a follower that finds a new leader restarts to rejoin, and its port is closed meanwhile)
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by) for name, (query, by) in BYKEY_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
+    taken = max(taken, _taken(A.port + i for i in range(3)))
     for n in nodes:
         n.kill()
-    return ok
+    if not taken:
+        print(json.dumps({"bykey_on_three": {"same": ok, "taken": taken}}))
+    return ok and taken > 0
+
+
+def _taken(ports):
+    """How many views' runs the nodes at `ports` ran for their leader (`views::taken`), as their
+    processes count them now. A count is its process's, from 0 again once the node is killed or
+    rejoins under a new leader (`run::exec_again`), so a test that kills its leader reads it as it
+    goes and keeps the most it saw (`finals_on_three`); a node down as it is read counts 0."""
+    n = 0
+    for p in ports:
+        try:
+            n += metrics_of(p).get('pondra_view_runs_away_total{side="taken"}', 0)
+        except Exception:
+            pass
+    return n
 
 
 FULL_VIEWS = {
@@ -3764,7 +3775,8 @@ FULL_VIEWS = {
 
 def full_on_three():
     """`refreshed`'s cluster part: rows written on followers while the leader is killed and comes
-    back; every view == its query, read on every node."""
+    back; every view == its query, read on every node; the members worked out some of the runs
+    (`rerun::worked`)."""
     lake = new_lake()
     nodes = [Node(lake, A.port + i, tier_secs=0.5).start() for i in range(3)]
     q = lambda s, port=A.port: sql(port, s)
@@ -3784,18 +3796,23 @@ def full_on_three():
                 if time.time() > deadline:
                     raise
                 time.sleep(0.3)
+    taken = 0
     for k in range(10):
         port = A.port + 1 + k % 2
         retry("INSERT INTO orders " + ORDER_ROWS.format(1000 + k * 50, 1049 + k * 50), port)
         retry(f"INSERT INTO prices VALUES ({k}, {k * 1.5}), ({k + 100}, {k * 2.5})", port)
         retry(f"UPDATE tiers SET tier = 'gold' WHERE customer = 'c{k % 11}'", port)
+        taken = max(taken, _taken(A.port + i for i in range(3)))
         if k == 4:
             nodes[0].kill(); nodes[0].start()  # (the leader, between runs)
     # (read through `retry` too: a follower that finds a new leader restarts to rejoin, and its port is closed meanwhile)
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by, secs=60) for name, (query, by) in FULL_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
+    taken = max(taken, _taken(A.port + i for i in range(3)))
     for n in nodes:
         n.kill()
-    return ok
+    if not taken:
+        print(json.dumps({"full_on_three": {"same": ok, "taken": taken}}))
+    return ok and taken > 0
 
 
 def refreshed():
@@ -3904,7 +3921,7 @@ def refreshed():
         "a restart: the same rows, and it goes on": restarted and all(after_restart.values()),
         "refused by name: a lag on an incremental view, ORDER BY … LIMIT asked incremental, EMIT FINAL run whole, an unknown way":
             "lag" in refused["lag"] and "ORDER BY" in refused["incremental"] and "EMIT FINAL" in refused["final"] and "'full'" in refused["nonsense"],
-        "three nodes, rows written on followers through a leader kill: == ad hoc on every node": full_on_three(),
+        "three nodes, rows written on followers through a leader kill: == ad hoc on every node; members worked out runs": full_on_three(),
         "a burst's last row is answered within a few seconds by a view whose runs take a second (ten apart while rows come in)": bool(burst) and burst < 5,
     }
     ok = all(checks.values())
@@ -4027,7 +4044,7 @@ def bykey():
             and "isn't selected" in refused["unselected"] and "needs every row" in refused["incremental"] and "EMIT FINAL" in refused["final"]
             and "isn't selected" in refused["window"] and "all its rows" in refused["every row"] and "joined on" in refused["unjoined"] and "keyed table" in refused["keyed join"]
             and all("refresh = 'full'" in refused[k] for k in ("order", "join", "now", "keyed", "unselected")) and most,
-        "three nodes, rows written on followers through a leader kill: == ad hoc on every node": bykey_on_three(),
+        "three nodes, rows written on followers through a leader kill: == ad hoc on every node; members worked out runs": bykey_on_three(),
     }
     ok = all(checks.values())
     print(json.dumps({"bykey": checks, "ok": ok}, indent=1))

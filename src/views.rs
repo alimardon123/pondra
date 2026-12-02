@@ -1154,8 +1154,7 @@ impl Kept {
     /// How long `view`'s run on a member may take before the leader asks whether the member still beats, and tries it
     /// elsewhere if not (`placed`): twice its last there, at least 30 s. Up to `WAITS` of them while it beats.
     fn bound(&self, view: &str) -> std::time::Duration {
-        let took = self.runs.lock().unwrap().get(view).map(|run| run.took).unwrap_or_default();
-        (took * 2).max(std::time::Duration::from_secs(30))
+        run_bound(self.runs.lock().unwrap().get(view).map(|run| run.took).unwrap_or_default())
     }
 
     /// Why `view`'s runs keep failing, if they do (two in a row), for the view `of`.
@@ -1315,21 +1314,34 @@ pub struct Away {
     run: Run,
 }
 
+impl Away {
+    /// A view kept by key's run (`rerun::run`): what commits (`done`, `now`] changed in it, worked out as of `now`.
+    /// `due`: a timed view's turn though nothing it reads changed. `at`: the leader's commit `now` is in.
+    pub(crate) fn rerun(view: &str, v: &View, at: u64, done: Option<u64>, now: u64, due: bool) -> Away {
+        Away { view: view.to_string(), of: identity(v).to_string(), at, run: Run::Rerun { done, now, due } }
+    }
+}
+
 /// What a run away does.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 enum Run {
     /// A window view's or a session view's: what ended by the watermark `upto` (µs), its view having emitted up to `done`,
     /// so it emits the same rows wherever it runs, once (its producer's seq: `emit`).
     Emit { upto: i64, done: u64 },
+    /// A view kept by key's: its rows that come out different, worked out there and committed by the leader under its
+    /// lock when the view's rows still stand as that node read them (`rerun::worked`, `rerun::commit`).
+    Rerun { done: Option<u64>, now: u64, due: bool },
 }
 
 /// What a run did (`Away`): the rows it appended, and a session view's bound for its next read (`open_key`), which only
-/// the leader writes.
+/// the leader writes; or a view kept by key's change, which only the leader commits (None: nothing to commit).
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct Ran {
     pub rows: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) changed: Option<crate::rerun::Changed>,
 }
 
 /// Start `name`'s run if it is its turn, as `hand_out` does: what it emits worked out here (`due`), then run where a slot
@@ -1345,7 +1357,14 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
             let Some((upto, done)) = due(lake, &name, &v).await? else { return Ok(()) };
             // (as of a commit after the one its watermark read: the rows of every window it ends are there)
             let away = Away { view: name.clone(), of: identity(&v).to_string(), at: lake.cat.committed(), run: Run::Emit { upto, done } };
-            if let Some(reach) = placed(&app, &away).await?.open {
+            let ran = match placed(&app, &away, lake.state::<Kept>()?.bound(&name)).await? {
+                Some(ran) => ran,
+                None => {
+                    let _slot = slot(lake).await;
+                    run_here(lake, app.log.as_ref().context("read-only node")?, &away).await?
+                }
+            };
+            if let Some(reach) = ran.open {
                 lake.cat.commit(vec![(open_key(&name), json(&reach))], &[]).await?; // (a lower bound: stale is safe, only slower)
             }
             anyhow::Ok(())
@@ -1354,20 +1373,20 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
     });
 }
 
-/// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else here
-/// once a slot of its own is free (the leader also takes every write and commit, so its members go first). A member
-/// that is busy or behind (53300: 429), stopping or catching up (503), or not reached is passed by, and so is one past
-/// its bound (`Kept::bound`) that no longer beats (it left the live members); one that still beats is waited for, up to
-/// `WAITS` bounds, since a run started over elsewhere does its work again (L7's Nexmark on GCP, 12-01: q18's first run
-/// on a member took over 30 s, was started over on another, and ended last). Any other failure is the run's, tried
-/// again at its next turn. A run passed by after it began is safe to do again: its rows go in once (`emit:{view}`'s seq
-/// and prev), so of two that both finish, one fails.
-async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
+/// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else None
+/// and the caller runs it here once a slot of its own is free (the leader also takes every write and commit, so its
+/// members go first). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
+/// passed by, and so is one past `bound` (`Kept::bound`) that no longer beats (it left the live members); one that
+/// still beats is waited for, up to `WAITS` bounds, since a run started over elsewhere does its work again (L7's
+/// Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was started over on another, and ended last). Any
+/// other failure is the run's, tried again at its next turn. A run passed by after it began is safe to do again: its
+/// rows go in once (its producer's seq and prev), so of two that both finish, one fails.
+pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Duration) -> Result<Option<Ran>> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
     let others: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
     let kept = lake.state::<Kept>()?;
-    let (first, bound) = (kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kept.bound(&a.view));
+    let first = kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for i in 0..others.len() {
         let (node, began) = (&others[(first + i) % others.len()], crate::clock::Instant::now());
         let hand = crate::tier::hand(lake, node, a.clone());
@@ -1393,14 +1412,16 @@ async fn placed(app: &crate::app::App, a: &Away) -> Result<Ran> {
                     if let Some(run) = kept.runs.lock().unwrap().get_mut(&a.view) {
                         run.took = began.elapsed();
                     }
-                    return Ok(ran);
+                    return Ok(Some(ran));
                 }
             }
         }
     }
-    let _slot = slot(lake).await;
-    run_here(lake, app.log.as_ref().context("read-only node")?, a).await
+    Ok(None)
 }
+
+/// How long a run on a member may take (`placed`), its last having taken `took`: twice that, at least 30 s.
+pub(crate) fn run_bound(took: std::time::Duration) -> std::time::Duration { (took * 2).max(std::time::Duration::from_secs(30)) }
 
 /// `POST /cluster/job`'s view run (`tier::hand`): the leader's `a`, run here when one of this node's view slots is
 /// free now and its reads hold the leader's commit `a.at` within a few seconds. Else refused 53300, and the leader asks
@@ -1419,8 +1440,12 @@ pub async fn taken(app: &crate::app::App, a: Away) -> Result<Ran> {
 async fn run_here(lake: &Lake, log: &crate::log::Log, a: &Away) -> Result<Ran> {
     let Some(v) = lake.cat.get::<View>(&view_key(&a.view)).await?.filter(|v| identity(v) == a.of) else { return Ok(Ran::default()) };
     match (&a.run, &v.emit, &v.sessions) {
-        (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, e, upto, done).await?, open: None }),
-        (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done).await.map(|(rows, reach)| Ran { rows, open: Some(reach) }),
+        (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, e, upto, done).await?, ..Default::default() }),
+        (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done).await.map(|(rows, reach)| Ran { rows, open: Some(reach), ..Default::default() }),
+        (&Run::Rerun { done, now, due }, _, _) => {
+            let changed = crate::rerun::worked(lake, &a.view, &v, done, now, due).await?;
+            Ok(Ran { rows: changed.as_ref().map_or(0, |c| c.rows), changed, ..Default::default() })
+        }
         _ => Ok(Ran::default()),
     }
 }
