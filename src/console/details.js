@@ -99,7 +99,7 @@ export function objectDetail(t) {
     h('div', { class: 'dsect' }, 'Columns'), ...cols];
 }
 // A materialized view's flow: what it follows, back to its tables, and what follows it; its
-// expectations with the rows that broke each (pondra.flows, pondra.expectations: ADR-036).
+// checks with the rows that broke each (pondra.flows, pondra.checks: ADR-036, M19).
 function flowOf(t, box) {
   const me = t.s === 'public' ? t.t : `${t.s}.${t.t}`;
   rows('SELECT name, follows FROM pondra.flows').then(async r => {
@@ -111,9 +111,9 @@ function flowOf(t, box) {
     box.append(h('div', { class: 'dsect' }, 'Flow'), h('div', { class: 'flow' }, ...[...up, me].flatMap((n, i) => [i ? arr() : null, nm(n)]),
       ...(down.length ? [arr(), ...down.map(nm)] : [])));
     if (!by.has(me)) return;
-    const e = await rows(`SELECT expectation, condition, on_violation, failed_rows FROM pondra.expectations WHERE view = '${me.replace(/'/g, "''")}'`);
-    if (e.length) box.append(h('div', { class: 'dsect' }, 'Expectations'), ...e.map(x => h('div', { class: 'pc' },
-      h('div', { class: 'line1' }, h('span', { class: 'nm' }, x.expectation), h('span', { class: 'ty' }, { keep: 'kept, counted', drop: 'dropped', fail: 'refused' }[x.on_violation])),
+    const e = await rows(`SELECT rule, condition, on_violation, failed_rows FROM pondra.checks WHERE object = '${me.replace(/'/g, "''")}'`);
+    if (e.length) box.append(h('div', { class: 'dsect' }, 'Checks'), ...e.map(x => h('div', { class: 'pc' },
+      h('div', { class: 'line1' }, h('span', { class: 'nm' }, x.rule), h('span', { class: 'ty' }, { keep: 'kept, counted', drop: 'dropped', fail: 'refused' }[x.on_violation])),
       h('div', { class: 'sub' }, h('code', {}, x.condition), x.failed_rows > 0 ? ` · ${count(x.failed_rows)} row${x.failed_rows === 1 ? '' : 's'} broke it` : ''))));
   }, () => {});
 }
