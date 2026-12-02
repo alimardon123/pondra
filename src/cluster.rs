@@ -816,13 +816,24 @@ mod tests {
     /// for 60 s).
     #[tokio::test(start_paused = true)] // (on paused time: its waits pass at once, on the clock the ear reads)
     async fn a_slow_leader_that_hangs_after_answering_its_bell_is_passed_in_seconds() {
-        use crate::terms::{mark_alive, mark_every, Ear, Term};
+        use super::{listen, mark_alive, Ear, Store, Term};
         use std::time::Duration;
-        let store: crate::store::Store = std::sync::Arc::new(object_store::memory::InMemory::new());
-        let node = crate::node_state::NodeState::unhosted();
+        let store: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
         let leader = Term { n: 9_101, addr: "10.0.0.1:8080".into(), lock: String::new(), bell: true };
         mark_alive(&store, leader.n).await.unwrap();
-        let marks = mark_every(&node.tasks, store.clone(), leader.n); // (the leader: it marks itself when rung)
+        // (the leader: it marks itself when rung, as `terms::mark_every` does each second)
+        let marks = tokio::spawn({
+            let (store, n) = (store.clone(), leader.n);
+            async move {
+                let mut bell = None;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if listen(&store, &mut bell).await {
+                        mark_alive(&store, n).await.unwrap();
+                    }
+                }
+            }
+        });
         let (mut ear, mut since) = (Ear::ring_slow(&store, &leader).await, None);
         assert!(ear.is_some(), "rung");
         let t0 = tokio::time::Instant::now();
