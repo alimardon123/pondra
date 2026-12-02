@@ -2067,6 +2067,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
         }
     }
+    for name in crate::change_feed::names(&text) {
+        ctx.register_table(datafusion::common::TableReference::bare(name.clone()), crate::change_feed::table(lake, &name, upto, scope).await?)?; // (`changes(t)`, M4: its feed, read as the query runs)
+    }
     let attached = lake.attached.read().unwrap().clone();
     for (ns, other) in attached {
         // (what it names there, `ns.t` and `ns.s.t`, lower-cased; an unparsed text's words)

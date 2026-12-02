@@ -340,6 +340,31 @@ delete 1 1
 How far back `after` reaches is set by `pondra serve --changelog-secs`, which keeps the log that many
 seconds as a replayable feed. Without it, the log is kept for `--retain-secs` (60 seconds).
 
+### The changes in SQL
+
+`changes(t)` reads the same changes in a `FROM`, so a query can filter, join and count them:
+
+```sql
+CREATE TABLE shelf (sku VARCHAR, qty INT);
+INSERT INTO shelf VALUES ('tea', 1), ('jam', 2);
+UPDATE shelf SET qty = 20 WHERE sku = 'jam';
+DELETE FROM shelf WHERE sku = 'tea';
+SELECT _change_type, sku, qty FROM changes(shelf) ORDER BY _version, _change_type DESC, sku;
+```
+
+```text
+_change_type      sku  qty
+insert            tea  1
+insert            jam  2
+update_preimage   jam  2
+update_postimage  jam  20
+delete            tea  1
+```
+
+`WHERE _version > 41` reads only the commits after 41, so a job that keeps the last `_version` it
+saw carries on from there. It needs `SELECT` on every column of the table, and a view keeps no
+changes of its own: read its tables' instead.
+
 ## Views follow
 
 A materialized view that only filters or projects a table follows `UPDATE` and `DELETE` of it: a row
