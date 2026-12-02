@@ -29,7 +29,7 @@ orders.write.mode("overwrite").saveAsTable("orders")
 |---|---|
 | `SparkSession.builder` | `.remote(url)` for a node, `.master("local[*]")` for a lake here (`.config("spark.pondra.lake", folder)`), `.config(key, value)`, `.appName(name)` (accepted, not used), `.getOrCreate()` |
 | `SparkSession.getActiveSession()` | the session in use, or `None` |
-| `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range` |
+| `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range`. Its numbers are typed as Spark's: `0.5` is a DECIMAL and `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column, `array`, `map` or `if` becomes a DOUBLE |
 | `spark.table(name)` | a table or view as a DataFrame |
 | `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone (`spark.sql.session.timeZone`) is Spark's: see the timestamps' row below. ANSI mode set to `true`, or a map key policy other than `EXCEPTION`, raises `NotImplementedError` |
 | `spark.range(n)`, `spark.range(start, end)` | a column `id` from `start` up to `end` minus 1 |

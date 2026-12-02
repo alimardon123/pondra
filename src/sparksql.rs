@@ -10,7 +10,7 @@
 //! casts round it), and so does a cast written as its type's name (`int(x)`, `float(x)`: `CASTS`). Backticks are names in
 //! Pondra's SQL too.
 use anyhow::{bail, ensure, Context, Result};
-use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, DataType, Expr, FunctionArguments, SelectItem, SetExpr, TableFactor, UnaryOperator, VisitorMut};
+use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, TableFactor, UnaryOperator, VisitorMut};
 use datafusion::sql::sqlparser::dialect::{GenericDialect, SparkSqlDialect};
 use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::HashMap;
@@ -93,6 +93,7 @@ impl VisitorMut for Turn<'_> {
                 ControlFlow::<()>::Continue(())
             });
         }
+        widen_values(&mut q.body);
         if let Err(e) = selects(&mut q.body, &mut generators) {
             return ControlFlow::Break(e);
         }
@@ -144,6 +145,29 @@ impl VisitorMut for Turn<'_> {
         ControlFlow::Continue(())
     }
 
+    /// Before its parts are turned, while they are Spark's words: the values Spark's array, map and if give one type.
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
+        let name = crate::text::object(&f.name);
+        let FunctionArguments::List(l) = &mut f.args else { return ControlFlow::Continue(()) };
+        let n = l.args.len();
+        let mut args: Vec<&mut Expr> = l.args.iter_mut().filter_map(|a| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a { Some(x) } else { None }).collect();
+        if f.name.0.len() != 1 || args.len() != n {
+            return ControlFlow::Continue(());
+        }
+        match (name.as_str(), n) {
+            ("array", _) => widen(args),
+            ("map", n) if n % 2 == 0 => {
+                let (keys, values): (Vec<_>, Vec<_>) = args.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+                widen(keys.into_iter().map(|(_, k)| k).collect());
+                widen(values.into_iter().map(|(_, v)| v).collect());
+            }
+            ("if", 3) => widen(args.split_off(1)),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
         match turn(e, self.names) {
             Ok(Some(to)) => *e = to,
@@ -161,6 +185,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::Value(v) => {
             match &v.value {
                 ast::Value::DoubleQuotedString(s) => v.value = ast::Value::SingleQuotedString(s.clone()), // ("text" is a string in Spark)
+                ast::Value::Number(n, _) if n.contains(['e', 'E']) => return Ok(Some(expr(&format!("CAST('{n}' AS DOUBLE)"))?)), // (`1e3`: a DOUBLE in Spark, not a decimal)
                 // (Spark's strings take a \' that its X'…' reads too, and a quote in one would print past its end)
                 ast::Value::HexStringLiteral(s) if !s.chars().all(|c| c.is_ascii_hexdigit()) => {
                     bail!(crate::codes::coded("42601", format!("Spark SQL: X'{s}' is not hex: X'…' takes the digits 0-9 and a-f, as Spark's does")))
@@ -280,6 +305,89 @@ fn grouping_ids(s: &mut ast::Select) -> Result<()> {
         let _ = crate::walk::visit_expressions_mut(h, fill);
     }
     Ok(())
+}
+
+/// What an expression is in Spark, as far as its own words tell: a whole number, a DECIMAL, a FLOAT or DOUBLE, or not known.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Whole,
+    Decimal,
+    Fractional,
+    Unknown,
+}
+
+/// Spark's functions that give a DOUBLE whatever they are given.
+const DOUBLES: &[&str] = &[
+    "pi", "e", "sqrt", "cbrt", "exp", "expm1", "ln", "log", "log10", "log2", "log1p", "sin", "cos", "tan", "cot", "sec", "csc", "asin", "acos", "atan", "atan2",
+    "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "degrees", "radians", "rand", "random", "randn", "pow", "power", "hypot", "rint", "signum", "sign",
+];
+
+/// An expression's `Kind`, from Spark's literals (`0.5` a DECIMAL, `1e3` a DOUBLE), casts (`CAST(… AS DOUBLE)`, `float(…)`), its
+/// functions of a DOUBLE (`DOUBLES`) and arithmetic of these (`/` of whole numbers a DOUBLE, as Spark's is).
+fn kind(e: &Expr) -> Kind {
+    use Kind::*;
+    match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) if n.contains(['e', 'E']) => Fractional,
+            ast::Value::Number(n, _) if n.contains('.') => Decimal,
+            ast::Value::Number(..) => Whole,
+            _ => Unknown,
+        },
+        Expr::Nested(x) | Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr: x } => kind(x),
+        Expr::Cast { data_type, .. } => match data_type {
+            DataType::Float(_) | DataType::Float4 | DataType::Float8 | DataType::Float32 | DataType::Float64 | DataType::Real | DataType::Double(_) | DataType::DoublePrecision => Fractional,
+            DataType::Decimal(_) | DataType::Numeric(_) | DataType::Dec(_) | DataType::BigDecimal(_) | DataType::BigNumeric(_) => Decimal,
+            t if whole_number(t) => Whole,
+            _ => Unknown,
+        },
+        Expr::Function(f) if f.name.0.len() == 1 => match crate::text::object(&f.name).as_str() {
+            "float" | "double" => Fractional,
+            "decimal" => Decimal,
+            "tinyint" | "smallint" | "int" | "bigint" => Whole,
+            n if DOUBLES.contains(&n) => Fractional,
+            _ => Unknown,
+        },
+        Expr::BinaryOp { left, op, right } if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo) => {
+            match (kind(left), kind(right)) {
+                (Fractional, _) | (_, Fractional) => Fractional,
+                (Whole, Whole) if *op == BinaryOperator::Divide => Fractional,
+                (Whole, Whole) => Whole,
+                (Whole | Decimal, Whole | Decimal) => Decimal,
+                _ => Unknown,
+            }
+        }
+        _ => Unknown,
+    }
+}
+
+/// Values Spark gives one type (a VALUES column; an array's; a map's keys, and its values; if's two): where one is a FLOAT or
+/// DOUBLE, each DECIMAL among them becomes a DOUBLE, as Spark's `findWiderType` widens the two. DataFusion's would widen the
+/// double to the decimal, and fail on NaN or 1e300.
+fn widen(values: Vec<&mut Expr>) {
+    if !values.iter().any(|e| kind(e) == Kind::Fractional) {
+        return;
+    }
+    for e in values {
+        if kind(e) == Kind::Decimal {
+            *e = Expr::Cast { kind: CastKind::Cast, expr: Box::new(e.clone()), data_type: DataType::Double(ast::ExactNumberInfo::None), array: false, format: None };
+        }
+    }
+}
+
+/// Each VALUES of a query's body (through UNION and the like), its columns widened as Spark's are (`widen`).
+fn widen_values(body: &mut SetExpr) {
+    match body {
+        SetExpr::Values(v) => {
+            for j in 0..v.rows.first().map_or(0, |r| r.len()) {
+                widen(v.rows.iter_mut().filter_map(|r| r.get_mut(j)).collect());
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            widen_values(left);
+            widen_values(right);
+        }
+        _ => {}
+    }
 }
 
 /// Spark's casts named by their type (`int(x)`, `float(x)`: its `castAlias` functions), each type as Pondra names it.
@@ -459,6 +567,11 @@ mod tests {
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_divide(a, 2) AS VARCHAR) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
+        // (a DECIMAL and a DOUBLE Spark gives one type widen to a DOUBLE: a VALUES column, an array's, a map's keys or values, if's)
+        assert_eq!(q("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL), (-1.5) AS t(v)"), "SELECT * FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST('NAN' AS FLOAT)), (NULL), (CAST(-1.5 AS DOUBLE))) AS t (v)");
+        assert_eq!(q("VALUES (0.5, 1), (PI() / 4, 2.5)"), "VALUES (CAST(0.5 AS DOUBLE), 1), (spark_divide(PI(), 4), 2.5)");
+        assert_eq!(q("SELECT array(0.5, 1e300) AS a, map(1, 0.5, 2.5, double(1)) AS m, if(c, 0.5, 1 / 2) AS i, array(1, 0.5) AS w FROM t"),
+            "SELECT array(CAST(0.5 AS DOUBLE), CAST('1e300' AS DOUBLE)) AS a, map(1, CAST(0.5 AS DOUBLE), 2.5, CAST(1 AS DOUBLE)) AS m, if(c, CAST(0.5 AS DOUBLE), spark_divide(1, 2)) AS i, array(1, 0.5) AS w FROM t");
         assert_eq!(q("SELECT a / 2, CAST(a / b AS INT) AS i FROM t"), r#"SELECT spark_divide(a, 2) AS "a / 2", CAST(pondra_truncate(spark_divide(a, b)) AS INT) AS i FROM t"#); // (its column keeps the name Pondra's gave it)
         assert_eq!(q("SELECT CAST(a AS INT) AS i, a::BIGINT AS j, TRY_CAST(a AS SMALLINT) AS k, CAST(a AS DOUBLE) AS d, CAST(a AS STRING) AS s FROM t"),
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST(pondra_truncate(a) AS BIGINT) AS j, TRY_CAST(pondra_truncate(a) AS SMALLINT) AS k, CAST(a AS DOUBLE) AS d, CAST(a AS STRING) AS s FROM t");

@@ -1,7 +1,5 @@
 {
  "DataFrame.drop:5869": "the node names a join's second column name:1 (PySpark: name)",
- "functions.cot:2813": "the node has no Spark SQL function float; the example uses Spark's own SQL",
- "functions.csc:2865": "the node has no Spark SQL function float; the example uses Spark's own SQL",
  "functions.input_file_name:7212": "its setup fails here (AttributeError: '_Reader' object has no attribute 'text')",
  "functions.string_agg:2056": "string_agg of bytes gives text here; PySpark's gives binary, and the node types the result by the call's input",
  "functions.to_char:16208": "pondra raises: AnalysisException: 404: Failed to coerce arguments to satisfy a call to 'to_char' function: coercion from Floa",
