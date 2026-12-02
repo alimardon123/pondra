@@ -239,8 +239,8 @@ ALTER VIEW sales ALTER COLUMN region RESET (synonyms);
 SHOW CREATE VIEW sales;
 ```
 
-A view's outputs can say it where the view is made, with `WITH (…)` after the output's name, a measure's
-included:
+A view's outputs, and a materialized view's, can say it where the view is made, with `WITH (…)` after the
+output's name, a measure's included:
 
 ```sql
 CREATE VIEW regional_sales AS
@@ -249,9 +249,16 @@ SELECT c.region AS region WITH (synonyms = ['area', 'territory'], comment = 'whe
 FROM orders o LEFT JOIN customers c ON o.customer_id = c.id;
 ```
 
+```sql
+CREATE MATERIALIZED VIEW daily AS
+SELECT date_trunc('day', ordered_at) AS day WITH (label = 'Day'),
+       sum(amount) AS total WITH (label = 'Total', format = 'currency', unit = 'USD')
+FROM orders GROUP BY 1;
+```
+
 It is kept as the `ALTER COLUMN` form keeps it, so the view's query is plain SQL. Only the outputs of a view's
-own `SELECT` take it: anywhere else, in a materialized view (for now), in a temporary view or in a view that names
-its columns in a list after its name, it is refused by name; there, say it with `ALTER … ALTER COLUMN`.
+own `SELECT` take it: anywhere else, in a temporary view or in a view that names its columns in a list after its
+name, it is refused by name; there, say it with `ALTER … ALTER COLUMN`.
 
 `SHOW CREATE` writes them back as these statements, after the view's own. `CREATE OR REPLACE VIEW` keeps
 what each column still there means, sets what its outputs say inline over it, and a rename or a clone takes it along. A table keeps it on the column

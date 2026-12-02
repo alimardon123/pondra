@@ -548,10 +548,16 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             }
             Box::pin(apply(lake, *then, by)).await
         }
-        Ddl::Replacing { name, then } => {
+        Ddl::Replacing { name, mut then } => {
             let here = new_name(lake, &name).await?;
+            // (what a materialized view's outputs say inline is set over what it meant, once that is carried over: V5)
+            let said = match &mut *then {
+                Ddl::CreateMaterialized { options, .. } => crate::about::taken(options)?,
+                _ => vec![],
+            };
             if let Ddl::CreateMaterialized { sql, options, text, .. } = &*then {
                 if let Some(kept) = reordered_in_place(lake, &here, sql, options, text.clone()).await? {
+                    crate::about::said_on(lake, &here, said).await?;
                     return Ok(kept); // (only its columns' order changes: its rows stay)
                 }
             }
@@ -564,6 +570,10 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             let made = Box::pin(apply(lake, *then, by)).await?;
             if let Some(meant) = meant {
                 crate::about::carry(lake, &here, meant).await?;
+            }
+            if let Err(e) = crate::about::said_on(lake, &here, said).await {
+                drop_view(lake, &here, true, false).await?; // (refused: nothing made, so nothing kept)
+                return Err(e);
             }
             Ok(made)
         }
@@ -669,13 +679,18 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::CreateMaterialized { name, sql, mut options, text } => {
             let name = new_name(lake, &name).await?;
             let facts = crate::facts::taken(&mut options)?; // (ALTER VIEW's facts in its list: `facts.rs`)
+            let said = crate::about::taken(&mut options)?; // (what its outputs say inline: `about.rs`, V5)
             ensure!(lake.cat.get::<StoredView>(&query_key(&name)).await?.is_none(), "{name} is a (stored) view");
             let outside = crate::ext_names::names(&sql);
             if let [topic] = &outside[..] {
                 if crate::ext_names::spec(topic).is_some_and(|s| s.format == "kafka") {
                     crate::feeds::create(lake, &name, &sql, topic, &options).await?; // (a topic's records, as they arrive)
                     crate::views::forget(lake);
-                    if let Err(e) = crate::facts::materialized(lake, &name, facts).await {
+                    let made = match crate::facts::materialized(lake, &name, facts).await {
+                        Ok(()) => crate::about::said_on(lake, &name, said).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = made {
                         drop_view(lake, &name, true, false).await?; // (refused: nothing made, so nothing kept)
                         return Err(e);
                     }
@@ -690,7 +705,11 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 None => false,
             };
             crate::views::forget(lake); // (the sequencer holds flushes to it from its next commit)
-            if let Err(e) = crate::facts::materialized(lake, &name, facts).await {
+            let made = match crate::facts::materialized(lake, &name, facts).await {
+                Ok(()) => crate::about::said_on(lake, &name, said).await, // (what its outputs say inline: V5)
+                Err(e) => Err(e),
+            };
+            if let Err(e) = made {
                 drop_view(lake, &name, true, false).await?; // (refused: nothing made, so nothing kept)
                 return Err(e);
             }
