@@ -26985,6 +26985,25 @@ def sparksql():
         and "My error msg" in rc["fails"] and "'(a > b)' is not true!" in rc["default"] and "My error message" in rc["raise"] \
         and "nope" in rc["spark.sql"] and rc["call"] == [[1.0], [0]] and rc["call names"] == ["avg(b)", "abs(a)"] \
         and rc["Pondra's SQL"] == [{"t": True}]
+    # (ANSI mode, PySpark 4's default: an index past an array's end and a conv past 64 bits raise; a[i] counts from 0)
+    xs = spark.createDataFrame([([1, 2, 3], {"a": 1})], ["xs", "m"])
+    got["ansi"] = tried(lambda: {
+        "conf": spark.conf.get("spark.sql.ansi.enabled"),
+        "false": _raises_text(lambda: spark.conf.set("spark.sql.ansi.enabled", "false")),
+        "spark.sql": [list(r) for r in spark.sql("SELECT array(1, 2, 3)[0] AS a, array(1, 2, 3)[2] AS b, element_at(array(1, 2, 3), -1) AS c, "
+                                                 "element_at(map('a', 1), 'c') AS d, map('a', 1)['c'] AS e, try_element_at(array(1, 2, 3), 5) AS f").collect()],
+        "F": [list(r) for r in xs.select(F.col("xs").getItem(0), F.col("xs").getItem(2), F.element_at("xs", -1)).collect()],
+        "errors": [_raises_text(f) for f in (lambda: spark.sql("SELECT element_at(array(1, 2, 3), 5) AS x").collect(),
+                                             lambda: spark.sql("SELECT array(1, 2, 3)[3] AS x").collect(),
+                                             lambda: spark.sql("SELECT element_at(array(1, 2, 3), 0) AS x").collect(),
+                                             lambda: xs.select(F.col("xs").getItem(3)).collect(),
+                                             lambda: spark.sql("SELECT conv('18446744073709551616', 10, 16) AS x").collect())],
+    })
+    an = got["ansi"]
+    checks["ANSI mode is on, as PySpark 4's default (setting it off raises): element_at past an array's end or at 0, a[i] (from 0) and getItem past its end raise with Spark's error classes, a map's missing key is NULL, try_element_at NULL, and conv past 64 bits raises (12-02 audit M9)"] = \
+        isinstance(an, dict) and an["conf"] == "true" and "spark.sql.ansi.enabled" in an["false"] \
+        and an["spark.sql"] == [[1, 3, 3, None, None, None]] and an["F"] == [[1, 3, 3]] \
+        and all(w in e for w, e in zip(["INVALID_ARRAY_INDEX_IN_ELEMENT_AT", "INVALID_ARRAY_INDEX", "INVALID_INDEX_OF_ZERO", "INVALID_ARRAY_INDEX", "ARITHMETIC_OVERFLOW"], an["errors"]))
     # (Spark's sentences: each sentence an array of its words, as Java's breaks find them)
     st = spark.createDataFrame([("Hi there! How are you? I'm fine.",), ("It cost 1,000.50 dollars. e.g. this runs on",), (None,)], ["s"])
     got["sentences"] = tried(lambda: {

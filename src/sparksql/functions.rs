@@ -36,7 +36,8 @@ fn add(ctx: SessionContext) -> SessionContext {
     FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
     ctx.register_udf(ScalarUDF::new_from_impl(Mask::new()));
     [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
-    ["spark_try_element_at", "spark_element_at"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
+    ["spark_try_element_at", "spark_element_at", "spark_subscript"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
+    [false, true].into_iter().for_each(|zero_based| ctx.register_udf(ScalarUDF::new_from_impl(SparkIndex::new(zero_based))));
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     ctx.register_udaf(TryAvg::udaf());
@@ -408,8 +409,9 @@ fn unbase64(s: &str) -> Option<Vec<u8>> {
 /// Spark's `try_element_at(collection, extraction)` as `spark_try_element_at`: of an array, the element at a 1-based index
 /// (a negative one counts from the end), NULL where there is none (0 and out of range); of a map, the value at the key, NULL
 /// when the key is absent. Simplified to DataFusion's `array_element`, and of a map to `map_extract` then `array_element`
-/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is the same
-/// one as `spark_element_at`, Spark's answer without ANSI (NULL past the end), but for index 0, NULL here where Spark raises.
+/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is
+/// `spark_element_at`, and its `a[i]` `spark_subscript` (an array's index from 0): each an error past an array's end (and
+/// at `element_at`'s 0), as Spark's in ANSI mode, its default (`SparkIndex`); of a map, the same lookup.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TryElementAt {
     name: &'static str,
@@ -474,7 +476,12 @@ impl ScalarUDFImpl for TryElementAt {
         let call = |f: Arc<ScalarUDF>, args: Vec<Expr>| Expr::ScalarFunction(ScalarFunction::new_udf(f, args));
         let element = datafusion::functions_nested::extract::array_element_udf();
         Ok(ExprSimplifyResult::Simplified(match info.get_data_type(&collection)? {
-            DataType::List(_) | DataType::LargeList(_) => call(element, vec![collection, cast(extraction, DataType::Int64)]),
+            DataType::List(_) | DataType::LargeList(_) if self.name == "spark_try_element_at" => call(element, vec![collection, cast(extraction, DataType::Int64)]),
+            DataType::List(_) | DataType::LargeList(_) => {
+                let size = cast(call(datafusion::functions_nested::cardinality::cardinality_udf(), vec![collection.clone()]), DataType::Int64);
+                let index = Arc::new(ScalarUDF::new_from_impl(SparkIndex::new(self.name == "spark_subscript")));
+                call(element, vec![collection, call(index, vec![size, cast(extraction, DataType::Int64)])])
+            }
             DataType::Map(entries, _) => {
                 let (key, _) = map_types(&entries).ok_or_else(|| datafusion::common::DataFusionError::Plan(format!("{short}: a map's entries are a struct of its key and value")))?;
                 let found = call(datafusion::functions_nested::map_extract::map_extract_udf(), vec![collection, cast(extraction, key)]);
@@ -482,6 +489,56 @@ impl ScalarUDFImpl for TryElementAt {
             }
             _ => lit(ScalarValue::Null),
         }))
+    }
+}
+
+/// An array's index as Spark's ANSI mode takes it, as the 1-based one `array_element` takes (`spark_index(size, index)`):
+/// `element_at`'s (`spark_element_index`), from 1 and from the end where negative, and `a[i]`'s (`spark_subscript_index`),
+/// from 0. Past either end, or `element_at`'s 0, an error with Spark's words (22003, as Spark's SQLSTATE); NULL in, NULL out.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkIndex {
+    zero_based: bool,
+    signature: Signature,
+}
+
+impl SparkIndex {
+    fn new(zero_based: bool) -> SparkIndex {
+        SparkIndex { zero_based, signature: Signature::exact(vec![DataType::Int64, DataType::Int64], Volatility::Immutable) }
+    }
+
+    /// The 1-based index of `i` into `n` elements, or Spark's error.
+    fn index(&self, n: i64, i: i64) -> std::result::Result<i64, String> {
+        match (self.zero_based, i) {
+            (true, i) if (0..n).contains(&i) => Ok(i + 1),
+            (true, i) => Err(format!("[INVALID_ARRAY_INDEX] The index {i} is out of bounds. The array has {n} elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.")),
+            (false, 0) => Err("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).".into()),
+            (false, i) if i.unsigned_abs() <= n.unsigned_abs() => Ok(i),
+            (false, i) => Err(format!("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index {i} is out of bounds. The array has {n} elements. Use `try_element_at` to tolerate accessing element at invalid index and return NULL instead.")),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkIndex {
+    fn name(&self) -> &str {
+        if self.zero_based { "spark_subscript_index" } else { "spark_element_index" }
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(DataType::Int64)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        use datafusion::arrow::array::{AsArray, Int64Array};
+        use datafusion::arrow::datatypes::Int64Type;
+        let rows = args.number_rows;
+        let arrays = args.args.iter().map(|a| a.to_array(rows)).collect::<datafusion::common::Result<Vec<_>>>()?;
+        let (sizes, indexes) = (arrays[0].as_primitive::<Int64Type>(), arrays[1].as_primitive::<Int64Type>());
+        let out: Int64Array = sizes.iter().zip(indexes.iter())
+            .map(|(n, i)| n.zip(i).map(|(n, i)| self.index(n, i)).transpose())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", e))))?;
+        Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
 
@@ -1102,6 +1159,22 @@ mod tests {
         assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({map}, 'c')")).await.unwrap(), "NULL");
         assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({array}, 2)")).await.unwrap(), "b"); // (Spark's element_at, the same lookup)
         assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({map}, 'b')")).await.unwrap(), "2.0");
+        // (element_at past an array's end, or at 0, and a[i] from 0, past either end: errors, as Spark's in ANSI mode, its
+        // default; a map's missing key is NULL either way; a NULL array NULL)
+        let error = |sql: String| {
+            let ctx = &ctx;
+            async move { text_of(ctx, &sql).await.err().map(|e| e.to_string()).unwrap_or_default() }
+        };
+        assert!(error(format!("SELECT spark_element_at({array}, 4)")).await.contains("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index 4 is out of bounds. The array has 3 elements."));
+        assert!(error(format!("SELECT spark_element_at({array}, 0)")).await.contains("[INVALID_INDEX_OF_ZERO]"));
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({array}, -3)")).await.unwrap(), "a");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({array}, 0)")).await.unwrap(), "a");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({array}, 2)")).await.unwrap(), "c");
+        assert!(error(format!("SELECT spark_subscript({array}, 3)")).await.contains("[INVALID_ARRAY_INDEX] The index 3 is out of bounds. The array has 3 elements."));
+        assert!(error(format!("SELECT spark_subscript({array}, -1)")).await.contains("[INVALID_ARRAY_INDEX] The index -1"));
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({map}, 'c')")).await.unwrap(), "NULL");
+        assert_eq!(text_of(&ctx, "SELECT spark_subscript(CAST(NULL AS INT[]), 5)").await.unwrap(), "NULL");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({array}, 4)")).await.unwrap(), "NULL");
         let named = text_of(&ctx, "SELECT spark_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(named.contains("element_at(collection, extraction) takes an array or a map, not bigint") && !named.contains("try_"), "{named}");
         let not_a_collection = text_of(&ctx, "SELECT spark_try_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
