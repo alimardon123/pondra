@@ -706,9 +706,10 @@ def acks(a):
         follower = next(nd for nd in nodes if nd is not lead)
         call(lead.port, "POST", "/sql", b"CREATE TABLE acked (node BIGINT, session VARCHAR, i BIGINT)")
         call(lead.port, "POST", "/sql", b"CREATE TABLE warm (i BIGINT)")
-        # (a leader says the copies its acks count as it commits: written to until two followers count, `Catalog::need`)
-        counted = until(lambda: call(lead.port, "POST", "/sql", b"INSERT INTO warm VALUES (1)") and stats(lead)["ack"]["copies"] == 2, 30)
-        if not check("the leader's acks count 2 copies (--ack auto, 3 nodes)", counted, stats(lead)):
+        # (a leader says the copies its acks count as it commits: written to until two followers count, `Catalog::need`; a
+        # follower, as its beats tell it the lake's live nodes, `log::heard`: one beat after the third node joins)
+        counted = until(lambda: call(lead.port, "POST", "/sql", b"INSERT INTO warm VALUES (1)") and all(stats(nd)["ack"]["copies"] == 2 for nd in nodes), 30)
+        if not check("the leader's acks count 2 copies (--ack auto, 3 nodes), and every node says so", counted, [stats(nd) for nd in nodes]):
             return
         until(lambda: all(call(nd.port, "POST", "/sql", b"SELECT count(*) AS n FROM acked") for nd in nodes), 30)
         for p in proxies:
