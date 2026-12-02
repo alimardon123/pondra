@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(w("SELECT spark_first(a, true) FROM t"), "SELECT first_value(a) IGNORE NULLS FROM t");
         assert_eq!(w("SELECT spark_last(a ORDER BY b) FROM t"), "SELECT last_value(a ORDER BY b) FROM t");
         assert_eq!(w("SELECT spark_e()"), "SELECT exp(1.0)");
-        assert_eq!(w("SELECT spark_regexp_replace(a, 'b', 'X', 3) FROM t"), "SELECT concat(substring(a, 1, 3 - 1), regexp_replace(substring(a, 3), 'b', 'X', 'g')) FROM t");
+        assert_eq!(w("SELECT spark_regexp_replace(a, 'b', 'X', 3) FROM t"), "SELECT concat(SUBSTRING(a, 1, 3 - 1), regexp_replace(SUBSTRING(a, 3), 'b', 'X', 'g')) FROM t");
         // (a lambda's parameters bound to the zip's fields; an inner rule's lambda first, the outer's of a name past it)
         assert_eq!(w("SELECT spark_transform(a, (x, i) -> x + i) FROM t"),
                    "SELECT CASE WHEN a IS NULL THEN NULL ELSE array_transform(arrays_zip(a, range(0, cardinality(a))), __spark0 -> (__spark0['1'] + __spark0['2'])) END FROM t");
