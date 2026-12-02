@@ -105,7 +105,8 @@ the row, as a load does, and `MERGE` does the same jobs and more. Two rows of on
 ## Empty a table
 
 `TRUNCATE t` deletes every row and keeps the table, its columns and its options. To remove the table
-too, use `DROP TABLE`.
+too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables in one commit: all of them or none, as in
+Postgres.
 
 ```sql
 CREATE TABLE scratch (a BIGINT);
@@ -567,10 +568,12 @@ A savepoint outside a transaction is refused (`25P01`), and an unknown name is `
 
 ### Tables in a transaction
 
-`CREATE`, `ALTER` and `DROP` aren't part of a transaction here. Each runs at once as its own commit, and
-`ROLLBACK` doesn't undo it. The client gets a notice that says so. This lets a tool that wraps a
-`CREATE TABLE` and the `INSERT`s after it in one transaction, such as dbt, pandas' `to_sql` or SQLAlchemy,
-work as it does with Postgres:
+A plain `CREATE TABLE` in a transaction belongs to the transaction, as in Postgres. The transaction's own
+statements read and write the new table at once. Other sessions see neither the table nor its rows until
+`COMMIT`, which writes both in one commit. `ROLLBACK`, or a `ROLLBACK TO` a savepoint taken before the
+`CREATE`, leaves no table. A `DROP TABLE` of it in the same transaction forgets it and its rows. This is
+what dbt's seeds, pandas' `to_sql` and other tools that wrap a `CREATE TABLE` and its `INSERT`s in one
+transaction expect:
 
 ```python
 with db.transaction():
@@ -580,9 +583,31 @@ print(db.sql("SELECT count(*) AS n FROM fees").rows())
 ```
 
 ```text
-CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
 [{'n': 1}]
 ```
+
+If another session made a table of the same name and committed first, the `COMMIT` is refused with
+`42P07` and nothing of the transaction is written.
+
+A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
+other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
+transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `ALTER` and `DROP` of a table there
+already, views and the rest each run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
+The client gets a notice that says so:
+
+```text
+CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
+```
+
+DDL that runs at once first makes the tables the transaction made at once too, as before: the notice names
+them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
+
+A `COPY … FROM STDIN` in a transaction into a table with no key, merge or enforced `UNIQUE` keeps its rows
+until `COMMIT`, as an `INSERT` does. So pgbench's load (`pgbench -i -I dtg`) and a client's
+`BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions see the table as it was until
+`COMMIT`, and a `COPY` that fails fails the transaction. Its rows wait in memory until `COMMIT`, up to a
+quarter of the node's memory for queries: a bigger load is refused (`53200`), and runs outside a
+transaction, where its rows stream. A `COPY` into another table runs at once, with a notice that says so.
 
 Two kinds of DDL are refused (`0A000`): DDL on a table the transaction has already written to, and any
 DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
