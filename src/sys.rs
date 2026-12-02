@@ -148,6 +148,11 @@ pub fn hidden(table: &str) -> bool { table.contains('$') }
 /// depends on the job, so a statement's retry finds the table its first try made.
 pub fn staged(table: &str, job: &str) -> String { format!("{table}$new-{}", &crate::users::sha256(job)[..8]) }
 
+/// A staged table a transaction's CREATE TABLE … AS made (step 10, T8: `txn::made_as`), by its `made_by`: its job is the
+/// transaction's (`txn:…`), never a statement's. Its COMMIT renames it to the name the transaction gave it
+/// (`ddl::renamable`), and it is given a folder of its own (`write::table_def`), not the live table's a replace's takes.
+pub fn staged_in_txn(name: &str, made_by: Option<&str>) -> bool { staged_for(name).is_some() && made_by.is_some_and(|m| m.starts_with("txn:")) }
+
 /// The table a staged name (`staged`) is for, if the name is one.
 pub fn staged_for(name: &str) -> Option<&str> {
     let (table, h) = name.rsplit_once("$new-")?;

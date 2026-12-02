@@ -123,7 +123,7 @@ pub fn ddl_pending(name: &str) -> anyhow::Error {
 /// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,
 /// "the RENAME of a to b, …").
 pub fn ran_before_write(table: &str, ran: &str) -> String {
-    format!("{ran} ran at once before this write to {table}, a table renamed in this transaction: ROLLBACK won't undo it")
+    format!("{ran} ran at once before this write to {table}, which this transaction made or renamed: ROLLBACK won't undo it")
 }
 
 pub fn ran_at_once(word: &str) -> String {
