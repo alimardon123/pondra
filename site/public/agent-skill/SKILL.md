@@ -209,8 +209,8 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … UNSET`, `ALTER MATERIALIZED VIEW … ALTER … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER … UNSET`, `ALTER MATERIALIZED VIEW … SET TAG`, `ALTER MATERIALIZED VIEW … SET TAGS`, `ALTER MATERIALIZED VIEW … UNSET` | tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) |
 | `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name |
 | `ALTER MATERIALIZED VIEW … RENAME` | a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one) |
-| `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off |
-| `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means: its label, synonyms, instructions and hierarchy (semantic layer) |
+| `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off, or its lateness or idle |
+| `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means (its label, synonyms, instructions and hierarchy: semantic layer), or how it is kept (lateness, idle) |
 | `ALTER RECIPIENT` | a recipient's token, rotated |
 | `ALTER ROLE` | a role's superuser, sign-in and limits |
 | `ALTER SCHEMA … ADD QUESTION`, `ALTER VIEW … ADD QUESTION` | a verified question of a schema or a view: its words and the query that answers it, naming its numbers with MEASURE(…) (semantic layer) |
