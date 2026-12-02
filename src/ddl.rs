@@ -394,6 +394,7 @@ pub enum Ddl {
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
+    SuspendView { name: String, suspended: bool },            // ALTER MATERIALIZED VIEW v SUSPEND | RESUME: one that runs its query again holds still (M17)
     About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW | SCHEMA x [ALTER [COLUMN] c] SET (label = …) | RESET (…): what it means (`about.rs`)
     Question(crate::questions::Change), // ALTER SCHEMA | VIEW x ADD QUESTION … | DROP QUESTION …: its verified questions (`questions.rs`)
     ViewFacts { view: String, #[serde(default)] if_exists: bool, change: crate::constraints::Change }, // ALTER [MATERIALIZED] VIEW [IF EXISTS] v ADD | DROP CONSTRAINT: a view's key facts (ADR-065 §2, `facts.rs`)
@@ -464,6 +465,7 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
         Ddl::CreateMaterialized { name, .. } => ("CREATE MATERIALIZED VIEW", name),
         Ddl::DropView { name, .. } => ("DROP VIEW", name),
         Ddl::DetachView { name } => ("ALTER MATERIALIZED VIEW … DETACH", name),
+        Ddl::SuspendView { name, suspended } => (if *suspended { "ALTER MATERIALIZED VIEW … SUSPEND" } else { "ALTER MATERIALIZED VIEW … RESUME" }, name),
         Ddl::CreateRoutine { name, routine, .. } => (if routine.kind == crate::expander::Kind::Procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, name),
         Ddl::DropRoutine { name, .. } => ("DROP FUNCTION", name), // (or a procedure: the text says which, the name is the same)
         Ddl::Sequence(crate::seq::Change::Create { name, .. }) => ("CREATE SEQUENCE", name),
@@ -521,6 +523,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::Unless { name, kind, then } => Ddl::Unless { name: here(name), kind, then },
         Ddl::Replacing { name, then } => Ddl::Replacing { name: here(name), then },
         Ddl::DetachView { name } => Ddl::DetachView { name: here(name) },
+        Ddl::SuspendView { name, suspended } => Ddl::SuspendView { name: here(name), suspended },
         Ddl::ViewFacts { view, if_exists, change } => Ddl::ViewFacts { view: here(view), if_exists, change },
         Ddl::PlaceViewColumn { view, column, place, materialized } => Ddl::PlaceViewColumn { view: here(view), column, place, materialized },
         d => d,
@@ -558,6 +561,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             Ok(made)
         }
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
+        Ddl::SuspendView { name, suspended } => crate::rerun::suspend(lake, &new_name(lake, &name).await?, suspended).await,
         Ddl::About(c) => crate::about::apply(lake, c).await,
         Ddl::Question(c) => crate::questions::apply(lake, c).await,
         Ddl::PlaceViewColumn { view, column, place, materialized } => {

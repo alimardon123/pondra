@@ -225,7 +225,7 @@ async fn fresh(l: &Lake, o: &Object, scope: &crate::rights::Scope) -> Result<Opt
                         (None, [_, ..], _) => format!("{way} after task {}", r.moves.after.join(", ")),
                         (None, [], Some(s)) => format!("{way} after writes, at most every {s} s"),
                         (None, [], None) => format!("{way} after each write"),
-                    }
+                    } + if r.suspended { ", suspended (ALTER MATERIALIZED VIEW … RESUME)" } else { "" }
                 }
             };
             let of = crate::views::identity(&view);
