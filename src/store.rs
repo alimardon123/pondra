@@ -1259,6 +1259,14 @@ impl TableMeta {
     /// table whose columns are back in stored order keeps nothing and pays nothing (`moved`).
     pub fn set_order(&mut self, stored: Vec<String>) { self.edit(|f| f.set_order(stored)) }
 
+    /// This table as it is (its files, its log, its marks), with `other`'s columns (`Stored`: their names, types, order,
+    /// DEFAULTs and NOT NULLs): a transaction's ALTER of the table, laid over its entry now (`txn::read_in`).
+    pub fn with_columns_of(&self, other: &TableMeta) -> TableMeta {
+        let mut m = self.clone();
+        m.edit(|f| *f = other.record.list.clone());
+        m
+    }
+
     /// SET or DROP DEFAULT.
     pub fn set_default(&mut self, stored: &str, expr: Option<String>) { self.edit(|f| f.set_default(stored, expr)) }
 

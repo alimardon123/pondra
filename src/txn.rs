@@ -365,6 +365,9 @@ pub struct Altered {
     pub alters: Vec<Alter>,
     #[serde(skip)]
     meta: Arc<TableMeta>,
+    /// The table's entry `read_in` last read, and `meta` laid over it: read again while that is the entry.
+    #[serde(skip)]
+    seen: Option<(Arc<TableMeta>, Arc<TableMeta>)>,
 }
 
 /// The table an ALTER read (`Altered`): as `Dropped` names one (when it was made, its marks' own name, its folder), and its
@@ -615,6 +618,27 @@ fn last_of_each(rows: &RecordBatch, texts: Vec<String>) -> Result<(RecordBatch, 
     Ok((datafusion::arrow::compute::filter_record_batch(rows, &BooleanArray::from(keep))?, texts))
 }
 
+/// Table `name`'s entry as this session's transaction reads its rows (`query::session_reading`), given its own (`made_in`): a
+/// table it made as it has it; one it altered as the lake has it now, its files and its log as they are (tiered, compacted and
+/// written to meanwhile: READ COMMITTED), with the columns its ALTERs made (`TableMeta::with_columns_of`). That table must be
+/// the one the ALTER read, its columns in that order (`Read::is`): otherwise its COMMIT can't go either, 40001 now.
+pub async fn read_in(lake: &Lake, name: &str, own: Arc<TableMeta>) -> Result<Arc<TableMeta>> {
+    let Some((read, seen)) = with_txn(|t| t.altered.iter().find(|a| a.name == name && Arc::ptr_eq(&a.meta, &own)).and_then(|a| Some((a.read.clone()?, a.seen.clone())))).flatten() else {
+        return Ok(own); // (one it made: nobody else's yet)
+    };
+    let there = lake.cat.meta(&table_key(name)).await?.filter(|m| read.is(name, m)).ok_or_else(|| altered_meanwhile(name, None))?;
+    if let Some((_, read_as)) = seen.filter(|(was, _)| Arc::ptr_eq(was, &there)) {
+        return Ok(read_as);
+    }
+    let read_as = Arc::new(there.with_columns_of(&own));
+    with_txn(|t| {
+        if let Some(a) = t.altered.iter_mut().find(|a| a.name == name && Arc::ptr_eq(&a.meta, &own)) {
+            a.seen = Some((there, read_as.clone()));
+        }
+    });
+    Ok(read_as)
+}
+
 /// Might `kept_ddl` keep this statement? DDL only, and not under `at_once`: asked before its future is made.
 pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_) | Stmt::AddColumn(..)) && !once() }
 
@@ -781,9 +805,9 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         match t.altered.iter_mut().find(|a| a.name == name) {
             Some(a) => {
                 a.alters.push(alter);
-                a.meta = meta;
+                (a.meta, a.seen) = (meta, None);
             }
-            None => t.altered.push(Altered { name: name.clone(), read, alters: vec![alter], meta }),
+            None => t.altered.push(Altered { name: name.clone(), read, alters: vec![alter], meta, seen: None }),
         }
         Ok(())
     })
@@ -3026,7 +3050,11 @@ mod tests {
         let mut again = read.clone();
         (again.made, again.marks) = (Some((7, 2_000)), Some("m2".into()));
         assert!(!r.is("t", &again), "a table made again under the name");
-        let sent: Altered = serde_json::from_str(&serde_json::to_string(&Altered { name: "t".into(), read: Some(r), alters: vec![Alter::Add { column: "z".into(), sql_type: "BIGINT".into(), place: Some(crate::ddl::Place::First) }, Alter::Nullable { column: "b".into() }], meta: Arc::new(read.clone()) }).expect("json")).expect("read back");
+        let mut now = read.clone();
+        (now.tiered, now.rows_at) = (40, 41); // (its rows tiered meanwhile: read where they are now, `read_in`)
+        let read_as = now.with_columns_of(&added);
+        assert!((read_as.tiered, read_as.rows_at, read_as.made) == (40, 41, read.made) && read_as.stored("z").is_some() && read_as.order_placed() == added.order_placed(), "the table now, with the ALTER's columns");
+        let sent: Altered = serde_json::from_str(&serde_json::to_string(&Altered { name: "t".into(), read: Some(r), alters: vec![Alter::Add { column: "z".into(), sql_type: "BIGINT".into(), place: Some(crate::ddl::Place::First) }, Alter::Nullable { column: "b".into() }], meta: Arc::new(read.clone()), seen: None }).expect("json")).expect("read back");
         assert!(sent.read.as_ref().is_some_and(|r| r.is("t", &read) && !r.is("t", &added)), "as the leader reads it from a follower's commit");
         assert!(matches!(&sent.alters[..], [Alter::Add { place: Some(crate::ddl::Place::First), .. }, Alter::Nullable { .. }]), "its ALTERs, in order");
     }

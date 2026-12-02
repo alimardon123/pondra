@@ -17797,6 +17797,28 @@ def begin():
             c.execute("COMMIT")
             r["at once"] = (cols(o, t("ao")), rows(o, t("ao")), len(rows(o, f"{t('ao')}_x", "z")), any(f"So did the ALTER TABLE of {t('ao')}" in m for m in notes))
         t3[door] = r
+    # ... and its statements read the table as it is now (READ COMMITTED): rows another session adds after the ALTER, tiered and
+    # their log let go meanwhile, read from where they are, with the ALTER's column. Its own node, which keeps no log once tiered.
+    n3 = Node(new_lake(), A.port + 7, tier_secs=0.5, retain_secs=0, pg=f"127.0.0.1:{A.port + 107}").start()
+    try:
+        q("CREATE TABLE nw (id INT)", A.port + 7)
+        q("INSERT INTO nw VALUES (1), (2)", A.port + 7)
+        d = f"host=127.0.0.1 port={A.port + 107} user=u dbname=lake"
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            c.execute("BEGIN")
+            c.execute("ALTER TABLE nw ADD COLUMN z INT")
+            for i in range(3):
+                o.execute(f"INSERT INTO nw VALUES ({10 + i})")
+                time.sleep(1)
+            deadline = time.time() + 30
+            while time.time() < deadline and not [f for f in os.listdir(os.path.join(n3.args[3], "data", "nw")) if f.endswith(".parquet")][2:]:
+                time.sleep(0.2)  # (each INSERT tiered to a file of its own, its log let go: two rounds more)
+            time.sleep(2)
+            seen = c.execute("SELECT count(*), count(z) FROM nw").fetchone()
+            c.execute("COMMIT")
+            t3["now"] = (tuple(seen), tuple(o.execute("SELECT count(*), count(z) FROM nw").fetchone()))
+    finally:
+        n3.kill()
     info["t3"] = t3
     want3 = {"mid": ([(1, "one"), (2, None), (3, None), (4, "four")], ["id"], 2, (2, 1)), "after": ([(1, "one"), (2, None), (3, None), (4, "four")], ["id", "note"]),
              "rolled": (["id"], ["id"], 3), "defaults": ([(1, 10), (2, 5), (4, None)], "23502", [(1, 10), (2, 5), (4, None), (5, 5)]),
@@ -17807,6 +17829,8 @@ def begin():
         all({k: t3[d][k] for k in ("mid", "after", "rolled", "quiet")} == {k: want3[k] for k in ("mid", "after", "rolled", "quiet")} for d in ("leader", "follower"))
     checks["… SET DEFAULT and DROP NOT NULL too: its INSERTs take them, another session's don't until COMMIT (23502); a table it made, altered after its rows; one it wrote, keyed or not; an INSERT without a column list before and after ADD COLUMN … FIRST each by its order"] = \
         all({k: t3[d][k] for k in ("defaults", "made", "placed", "keyed")} == {k: want3[k] for k in ("defaults", "made", "placed", "keyed")} for d in ("leader", "follower"))
+    checks["… its statements read the table as it is now: rows another session added after the ALTER, tiered and their log let go meanwhile, read with the ALTER's column"] = \
+        t3["now"] == ((5, 0), (5, 0))
     checks["… a column added meanwhile by another session refuses its COMMIT (40001), writing nothing; DDL that runs at once after it runs the ALTER at once first, the notice naming it, and its rows commit"] = \
         all({k: t3[d][k] for k in ("raced", "at once")} == {k: want3[k] for k in ("raced", "at once")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
