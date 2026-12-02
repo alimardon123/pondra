@@ -58,6 +58,10 @@ functions (`TUMBLE(…)`, `HOP(…)`), which Alimardon found neither simple nor 
    BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW)`): each row counted once, in its bucket.
 8. **The options form stays** (`window`, `size_secs`, `slide_secs`, `session`, `gap_secs`,
    `lateness_secs`), so existing views and clients keep working. The docs teach `EMIT FINAL`.
+   *Retired 2026-12-02 (M16, Alimardon's ask: fewer options, no older ways):* a statement that gives
+   `window`, `size_secs`, `session`, `gap_secs`, `lateness_secs` or `expect` is refused (0A000),
+   naming the form that took its place; views made with them keep working, and `SHOW CREATE` shows
+   them without them. `slide_secs` waits on his choice of a GROUP BY form for sliding windows.
 
 ## Consequences
 

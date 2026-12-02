@@ -725,10 +725,17 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         return format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{sql}");
     }
     let mut with: Vec<String> = vec![];
+    let mut after = String::new();
     if let Some(e) = &v.emit {
-        with.push(format!("window = {}, size_secs = {}", literal(&e.window), e.size_secs));
-        with.extend(e.slide_secs.map(|s| format!("slide_secs = {s}")));
-        with.extend((e.lateness_secs > 0).then(|| format!("lateness_secs = {}", e.lateness_secs)));
+        match e.slide_secs {
+            Some(slide) => {
+                with.push(format!("window = {}, size_secs = {}, slide_secs = {slide}", literal(&e.window), e.size_secs));
+                with.extend((e.lateness_secs > 0).then(|| format!("lateness = '{}'", span(e.lateness_secs))));
+            }
+            // (a tumbling window's options are retired, M16: the view is its query's rows, kept as they come, and its
+            // `_final` table, each window once, is now a view of its own, the query ending EMIT FINAL)
+            None => after = format!("\n-- each window once, when it's over (as {name}_final has it): a view of its own, this query ending EMIT FINAL"),
+        }
     }
     if let Some(jn) = &v.join {
         with.push("join = 'streams'".into());
@@ -745,7 +752,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
     let query = crate::authored::Authored::of(&v.authored, v.query()).map_or_else(|| crate::views::shown(v.query()), str::to_string); // (as written: `authored.rs`)
-    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}")
+    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}{after}")
 }
 
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.
@@ -1365,6 +1372,19 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view made with the retired window options (M16) is shown without them: its query, kept as rows come, and a note
+    /// that each window once is now EMIT FINAL's; a sliding window keeps its options, its lateness written as a time.
+    #[test]
+    fn a_view_made_with_retired_options_is_shown_in_the_new_form() {
+        let view = |emit: serde_json::Value| serde_json::from_value::<crate::views::View>(serde_json::json!({
+            "source": "clicks", "sql": "SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM clicks GROUP BY 1", "emit": emit})).unwrap();
+        let tumbling = materialized_sql("per_minute", &view(serde_json::json!({"window": "w", "size_secs": 60, "lateness_secs": 10})), None);
+        assert!(tumbling.starts_with("CREATE MATERIALIZED VIEW per_minute AS\nSELECT date_bin") && tumbling.ends_with("(as per_minute_final has it): a view of its own, this query ending EMIT FINAL"), "{tumbling}");
+        assert!(!tumbling.contains("size_secs") && !tumbling.contains("window ="), "{tumbling}");
+        let sliding = materialized_sql("per5", &view(serde_json::json!({"window": "w", "size_secs": 300, "slide_secs": 60, "lateness_secs": 10})), None);
+        assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 WITH (window = 'w', size_secs = 300, slide_secs = 60, lateness = '10 seconds') AS"), "{sliding}");
+    }
 
     /// `COMMENT ON DATABASE` takes this lake's own name, and `own_comment` reads what it says (MCP's opening words end
     /// with it, A2); another name is no database here, and `IS NULL` takes it away.

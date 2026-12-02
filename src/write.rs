@@ -833,6 +833,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 }).collect(),
                 _ => Default::default(),
             };
+            if let Err(e) = crate::views::retired(&options) {
+                return Some(Stmt::of_error(&e, format!("{e:#}"))); // (an older option, with the form that took its place: M16)
+            }
             let sql = view_sql(&v);
             let text = crate::authored::candidate(&object(&v.name), true, &sql); // (its query as written: `authored.rs`)
             let made = Ddl::CreateMaterialized { name: object(&v.name), sql, options, text };

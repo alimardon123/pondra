@@ -229,10 +229,11 @@ pub fn producers(name: &str) -> Vec<String> {
     p
 }
 
-/// `CREATE MATERIALIZED VIEW … WITH (window = 'w', size_secs = 60, lateness_secs = 10)` (and
-/// `slide_secs = 10`: sliding), `WITH (session = 'ts', gap_secs = 1800, lateness_secs = 5)`, or
-/// `WITH (join = 'streams', time = 'ts', within_secs = 600)`: what `POST /views/{v}?…` takes.
-/// A materialized view's options (`options`).
+/// `CREATE MATERIALIZED VIEW … WITH (lateness = '10 seconds', idle = '1 minute') AS … EMIT FINAL`,
+/// `WITH (refresh = 'full', lag = '5 minutes')`, `WITH (history = 'id', sequence_by = 'at')` or
+/// `WITH (join = 'streams', time = 'ts', within_secs = 600)`, as `POST /views/{v}?…` takes them too;
+/// a view made before keeps the retired ones it was made with (`retired`). A materialized view's
+/// options (`options`).
 #[derive(Default)]
 pub struct Options {
     pub emit: Option<Emit>,
@@ -267,10 +268,38 @@ pub enum Refresh {
     Full,
 }
 
+/// The options a user writes in a materialized view's `WITH (…)`, as the docs list them: the others `options` reads are
+/// its own (`emit`, from EMIT FINAL; `expect`, from its CONSTRAINTs), a sliding window's, or retired (`retired`), kept for
+/// the views made with them.
+pub const WRITTEN: [&str; 10] = ["lateness", "idle", "refresh", "lag", "history", "sequence_by", "delete_when", "join", "time", "within_secs"];
+
+/// A materialized view's options as a user writes them (SQL's `WITH (…)`, `POST /views/{v}?…`), refused where an older
+/// form is retired (M16), naming the form that took its place. A view made with one before keeps working: `options` still
+/// reads them, as a view's DDL from another node does. A sliding window keeps `window`, `size_secs` and `slide_secs`.
+pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let secs = |k: &str, d: u64| kv.get(k).and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| crate::objects::span(d), crate::objects::span);
+    let refused = |m: String| Err(coded("0A000", m));
+    if kv.contains_key("lateness_secs") {
+        return refused(format!("lateness_secs is retired: lateness = '{}'", secs("lateness_secs", 10)));
+    }
+    if kv.contains_key("session") || kv.contains_key("gap_secs") {
+        let time = kv.get("session").map_or("ts", |t| t.trim());
+        return refused(format!("session and gap_secs are retired: put the session in the GROUP BY and end the query EMIT FINAL, each session then written once, when it's over: SELECT user_id, count(*) AS n FROM t GROUP BY user_id, SESSION({time}, INTERVAL '{}') EMIT FINAL", secs("gap_secs", 1800)));
+    }
+    if (kv.contains_key("window") || kv.contains_key("size_secs")) && !kv.contains_key("slide_secs") {
+        let w = kv.get("window").map_or("w", |w| w.trim());
+        return refused(format!("window and size_secs are retired: end the query EMIT FINAL, its window the GROUP BY's (SELECT date_bin(INTERVAL '{}', ts) AS {w}, count(*) AS n FROM t GROUP BY 1 EMIT FINAL), each window then written once, when it's over (lateness = '10 seconds' waits for late rows); without EMIT FINAL the view keeps each window's rows as they come", secs("size_secs", 60)));
+    }
+    if kv.contains_key("expect") {
+        return refused("expect is retired: name each expectation before AS: CREATE MATERIALIZED VIEW v (CONSTRAINT positive EXPECT (amount > 0) ON VIOLATION DROP ROW) AS …".into());
+    }
+    Ok(())
+}
+
 pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Options> {
     const KNOWN: [&str; 18] = ["lateness", "idle", "emit", "window", "size_secs", "slide_secs", "lateness_secs", "session", "gap_secs", "join", "time", "within_secs", "expect", "history", "sequence_by", "delete_when", "refresh", "lag"];
     if let Some(k) = kv.keys().find(|k| !KNOWN.contains(&k.as_str())) {
-        bail!("{k}: a materialized view's options are {}", KNOWN.join(", "));
+        bail!("{k}: a materialized view's options are {}", WRITTEN.join(", "));
     }
     let num = |k: &str, d: u64| kv.get(k).map_or(Ok(d), |v| v.parse::<u64>().map_err(|_| anyhow::anyhow!("{k} is a number of seconds")));
     // (`lateness = '10 seconds'`, `idle = '1 minute'`: times as SQL writes them; `lateness_secs` the older form)
@@ -2598,6 +2627,29 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The older options a user writes are refused, each naming the form that took its place (M16); a view made with them
+    /// before is still read from them (`options`), as a sliding window still is.
+    #[test]
+    fn the_older_options_are_refused_by_name() {
+        let kv = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        let said = |pairs: &[(&str, &str)]| retired(&kv(pairs)).map_or_else(|e| format!("{e:#}"), |()| String::new());
+        let window = said(&[("window", "w"), ("size_secs", "300")]);
+        assert!(window.contains("window and size_secs are retired") && window.contains("date_bin(INTERVAL '5 minutes', ts) AS w") && window.contains("EMIT FINAL"), "{window}");
+        let session = said(&[("session", "at"), ("gap_secs", "30")]);
+        assert!(session.contains("SESSION(at, INTERVAL '30 seconds') EMIT FINAL"), "{session}");
+        assert!(said(&[("gap_secs", "30")]).contains("SESSION(ts, INTERVAL '30 seconds')"));
+        assert!(said(&[("lateness_secs", "10")]).contains("lateness = '10 seconds'"));
+        assert!(said(&[("expect", "[]")]).contains("CONSTRAINT positive EXPECT (amount > 0)"));
+        let e = retired(&kv(&[("window", "w")])).unwrap_err();
+        assert_eq!(e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()).map(|c| c.0), Some("0A000"));
+        for fine in [&[("lateness", "10 seconds"), ("idle", "1 minute")][..], &[("refresh", "full"), ("lag", "5 minutes")], &[("window", "w"), ("size_secs", "300"), ("slide_secs", "60")]] {
+            assert_eq!(said(fine), "", "{fine:?}");
+        }
+        let old = options(&kv(&[("window", "w"), ("size_secs", "60"), ("lateness_secs", "10")])).unwrap();
+        assert!(old.emit.is_some_and(|e| (e.size_secs, e.lateness_secs) == (60, 10)) && options(&kv(&[("session", "ts")])).unwrap().sessions.is_some());
+        assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are lateness, idle, refresh, lag"));
+    }
 
     /// One query reads two history views (an entity's history from several sources: the flows guide): each is read under
     /// a name of its own, which goes once it is planned, so the second isn't refused as the first's.
