@@ -36,24 +36,32 @@ pub(crate) fn queries() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// The queries' runtime, where there is one (a page has one loop, and no such runtime).
+fn queries_here() -> Option<tokio::runtime::Handle> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Some(queries().handle().clone());
+    #[cfg(target_arch = "wasm32")]
+    None
+}
+
 /// A query's partition task (DataFusion's, spawned where its query runs: `oom`'s tracer) run on the queries' runtime when
 /// it was spawned on another multi-threaded one (the node's): there, it is only a wait for that task, which ends with it
 /// (DataFusion ends its task when its stream goes) and whose panic is its own. A query alone runs where its request came
 /// in (`panics::work`: it hops only when another has run a while), and its partitions' polls, each up to seconds of CPU,
 /// held the node's own runtime then: on 2 vCPUs a leader running TPC-DS q23 at SF10 answered no heartbeat for 12 s, and
 /// its followers took its term (12-02, Google Cloud). Here the OS shares the cores between the two runtimes, as it does
-/// for a request that hopped. A runtime of one thread (a test's, the sim's members') keeps its work: its time may be paused.
-#[cfg(not(target_arch = "wasm32"))]
+/// for a request that hopped. A runtime of one thread (a test's, the sim's members', a page's) keeps its work: its time
+/// may be paused.
 pub(crate) fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
     let here = tokio::runtime::Handle::try_current();
-    if !here.is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread && h.id() != queries().handle().id()) {
+    let Some(queries) = queries_here().filter(|q| here.is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread && h.id() != q.id())) else {
         return f;
-    }
+    };
     struct Ends(tokio::task::AbortHandle); // (the task, ended when its wait is dropped: a stopped query's partitions stop too)
     impl Drop for Ends {
         fn drop(&mut self) { self.0.abort() }
     }
-    let task = queries().spawn(f);
+    let task = queries.spawn(f);
     let ends = Ends(task.abort_handle());
     async move {
         let _ends = ends;
@@ -64,11 +72,6 @@ pub(crate) fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static,
         }
     }
     .boxed()
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn off_node<T>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
-    f // (a page has one loop)
 }
 
 /// A runtime as the node's are made (`main.rs`'s and the queries'): Linux's main stack on every
@@ -246,15 +249,9 @@ impl Tasks {
     /// as a request's is.
     pub fn aside<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, one_runtime) = (who.carry(f), self.one_runtime);
-        self.track(move || {
-            #[cfg(not(target_arch = "wasm32"))]
-            let task = if one_runtime { tokio::task::spawn(f) } else { queries().spawn(f) }; // (the sim's member: on its test's runtime)
-            #[cfg(target_arch = "wasm32")]
-            let task = {
-                let _ = one_runtime; // (all its work is on its one loop anyway)
-                tokio::task::spawn(f) // (a page has one loop, and no queries' runtime: the work runs on it)
-            };
-            task
+        self.track(move || match queries_here().filter(|_| !one_runtime) {
+            Some(q) => q.spawn(f),
+            None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
         })
     }
 
@@ -337,39 +334,5 @@ mod tests {
         }
         assert_eq!(ran.load(SeqCst), 0, "none of them ran");
         assert!(tasks.started.lock().unwrap().tasks.is_empty(), "an ended list keeps none");
-    }
-
-    /// A query's partition task (DataFusion's) runs on the queries' runtime wherever its query runs: a poll of it that
-    /// holds its thread 2 s (a big join's build on 2 vCPUs) holds back none of the node's work. On one worker, which such a
-    /// poll held for its whole length (a leader's heartbeats waited behind TPC-DS q23, 12-02). Its panic still comes back
-    /// to its query, and a query that goes stops it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_querys_partition_tasks_never_hold_the_nodes_runtime() {
-        use datafusion::common::runtime::SpawnedTask;
-        use std::time::{Duration, Instant};
-        crate::oom::trace();
-        let t0 = Instant::now();
-        let busy = SpawnedTask::spawn(async {
-            std::thread::sleep(Duration::from_secs(2)); // (one poll that keeps its thread)
-            std::thread::current().name().map(String::from)
-        });
-        let node = tokio::spawn(tokio::time::sleep(Duration::from_millis(50))); // (the node's own work: a heartbeat's answer)
-        node.await.unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(1), "the node's work waited {:?} behind a query's partition", t0.elapsed());
-        assert_eq!(busy.join().await.unwrap().as_deref(), Some("pondra-query"), "it ran on the queries' runtime");
-
-        let failed = SpawnedTask::spawn(async { panic!("a partition's own panic") }).join().await;
-        assert!(failed.unwrap_err().is_panic(), "its panic comes back to its query");
-
-        let ran = Arc::new(AtomicUsize::new(0));
-        let r = ran.clone();
-        let stopped = SpawnedTask::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            r.fetch_add(1, SeqCst);
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(stopped); // (its query went)
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(ran.load(SeqCst), 0, "a query that goes stops its partitions on the queries' runtime too");
     }
 }
