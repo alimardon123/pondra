@@ -246,7 +246,7 @@ pub fn producers(name: &str) -> Vec<String> {
 }
 
 /// `CREATE MATERIALIZED VIEW … WITH (lateness = '10 seconds', idle = '1 minute') AS … EMIT FINAL`,
-/// `WITH (refresh = 'full', lag = '5 minutes')`, `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)` or
+/// `WITH (refresh = 'full') SCHEDULE '5 minutes'`, `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)` or
 /// `WITH (join = 'streams', time = 'ts', within_secs = 600)`, as `POST /views/{v}?…` takes them too;
 /// a view made before keeps the retired ones it was made with (`retired`). A materialized view's
 /// options (`options`).

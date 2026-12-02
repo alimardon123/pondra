@@ -4005,7 +4005,7 @@ def refreshed():
             sql(A.port, "CREATE TABLE orders (region VARCHAR, customer VARCHAR, amount DOUBLE)")
             t = time.time()
             try:
-                call(A.port, "POST", "/sql", b"CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full', lag = '1 hour') AS SELECT count(*) AS n FROM orders", timeout=15)
+                call(A.port, "POST", "/sql", b"CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders", timeout=15)
                 first_runs.append([round(time.time() - t, 2), sql(A.port, "SELECT n FROM hourly")])
             except Exception as e:
                 first_runs.append([round(time.time() - t, 2), str(e)[:200]])
