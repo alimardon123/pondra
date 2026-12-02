@@ -1725,3 +1725,55 @@ async fn a_member_gone_from_a_volatile_shuffle_is_not_stood_in_for() {
         }
     }
 }
+
+/// A CTE named twice, once by each side of a union whose sides are grouped and shuffled in steps of their own, runs once
+/// on each member, as on one node (`reuse`): each member holds its share of it from the step that runs it to the step
+/// that reads it again, and the sales are read once, not once a side. (TPC-DS q27 and q36 read `store_sales` three
+/// times spread, once on one node.) The leader holds them in memory (`hot.rs`): one node holds the CTE there too.
+#[tokio::test(start_paused = true)]
+async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE item (id BIGINT, color VARCHAR)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO sales SELECT i % 4000, i % 13, i % 5 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each)
+        }
+        c.sql(0, "INSERT INTO item SELECT i, CASE WHEN i % 3 = 0 THEN 'red' ELSE 'blue' END FROM generate_series(0, 3999) AS s(i)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "sales").await == Some(4000) && count(&c, m, "item").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "WITH r AS (SELECT s.store, i.color FROM sales s JOIN item i ON s.item = i.id WHERE s.qty < 1 AND s.store < 2) \
+                 SELECT store AS k, color, count(*) AS n FROM r GROUP BY store, color \
+                 UNION ALL SELECT -1 AS k, color, sum(store) AS n FROM r GROUP BY color ORDER BY k, color, n";
+        let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+        let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+        assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
+        // (the filters on the sales that ran, each reading its rows once, in every step and member of a spread EXPLAIN ANALYZE
+        // or in one node's; a held copy's second use runs none)
+        let read = |spread: u8| {
+            let c = &c;
+            async move {
+                let (status, answer) = c.ask(0, "POST", &format!("/sql?spread={spread}"), format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+                assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+                let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+                let plans: Vec<String> = rows(&answer).iter().map(|r| r["plan"].as_str().unwrap_or_default().to_string()).collect();
+                let sales = plans.iter().flat_map(|p| p.lines()).filter(|l| l.trim_start().starts_with("FilterExec: qty@") && l.contains("selectivity=")).count();
+                (sales, plans.iter().any(|p| p.contains("ReuseExec")), plans.iter().filter(|p| p.contains("ExchangeExec")).count())
+            }
+        };
+        let (here, held_here, _) = read(0).await;
+        let (spread, held_spread, exchanged) = read(1).await;
+        assert!(held_here && here == 1, "seed {seed}: one node holds r once for both sides (the sales read {here} times)");
+        assert!(exchanged > 0, "seed {seed}: a shuffled job");
+        assert!(held_spread, "seed {seed}: each member holds its share of r");
+        assert!((1..=3).contains(&spread), "seed {seed}: the sales read once by each member ({spread} times over 3), as on one node");
+        println!("seed {seed}: a CTE named twice in a spread union read the sales {spread} times over 3 members, one node {here}");
+    }
+}

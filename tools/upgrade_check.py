@@ -346,7 +346,10 @@ def build(n, v, work):
         q("CREATE MATERIALIZED VIEW silver (CONSTRAINT positive CHECK (amount > 60) ON VIOLATION DROP ROW) AS SELECT id, who, amount FROM big")
         q("CREATE MATERIALIZED VIEW gold AS SELECT who, count(*) AS n FROM silver GROUP BY who")
         q("CREATE TABLE changes_in (id BIGINT, name VARCHAR, op VARCHAR, at BIGINT)")
-        q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        if since(release_of(n.bin), "0.34.0"):  # (history = … is retired, M10: the key and scd = 2 in its place, the same rows)
+            q("CREATE MATERIALIZED VIEW people (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        else:
+            q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
         q("INSERT INTO changes_in VALUES (1, 'Ann', 'U', 1), (1, 'Anna', 'U', 2), (2, 'Bob', 'U', 1), (2, 'Bob', 'D', 3)")
         n.call("PUT", "/files/notes/readme.md", b"# notes, saved again\n", headers={"if-match": etag(n, "/files/notes/readme.md")})
 
@@ -463,6 +466,16 @@ def ask(n, v, ids=None):
                     continue
                 except Failed:
                     ids[r] = False
+        # (pondra.checks since 12-02, M19, and pondra.flows' count of them `checks`: asked under the old names an older node
+        # answers to)
+        now = {"expectations": "SELECT object AS view, rule AS expectation, condition, on_violation, failed_rows FROM pondra.checks",
+               "flows": "SELECT * EXCLUDE (checks), checks AS expectations FROM pondra.flows"}.get(name)
+        if now:
+            try:
+                out[name] = canonical(n.q(now))
+                continue
+            except Failed:
+                pass
         out[name] = canonical(n.q(sql))
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])

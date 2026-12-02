@@ -120,7 +120,14 @@ name        late_rows
 per_minute  1
 ```
 
-If the count keeps growing, raise `lateness`: each group is then kept that much later.
+If the count keeps growing, raise `lateness`: each group is then kept that much later. The view
+keeps what it has kept, and its open groups wait the new time:
+
+```sql
+ALTER MATERIALIZED VIEW per_minute SET (lateness = '1 minute');
+```
+
+`RESET (lateness)` takes it back to none.
 
 ### When the stream goes quiet
 
@@ -137,8 +144,40 @@ A row that comes for a group kept that way is late.
 
 ### Sliding windows
 
-A total over the last five minutes, every minute, is a window frame over the minutes kept. Each row
-is counted once, in its minute, and the frame adds five of them up when it is read:
+`HOP(ts, INTERVAL '1 minute', INTERVAL '2 minutes')` in the GROUP BY keeps a window two minutes long
+starting every minute, each once, when it is over. Pondra adds `window_start` and `window_end`, or
+the SELECT names them where it wants them (`window_start AS minute`). Each row is added once, to its
+minute, and each window adds up the minutes it covers, so the view counts, sums, and keeps a min or
+a max (an average is its sum over its count, divided as you read it):
+
+```sql
+CREATE MATERIALIZED VIEW two_minutes AS
+  SELECT user, count(*) AS n FROM taps
+  GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '2 minutes')
+  EMIT FINAL;
+```
+
+```bash
+sleep 2
+```
+
+```sql
+SELECT window_start, window_end, user, n FROM two_minutes ORDER BY 1, 3;
+```
+
+```text
+window_start         window_end           user  n
+2026-09-29T09:59:00  2026-09-29T10:01:00  ann   3
+2026-09-29T09:59:00  2026-09-29T10:01:00  bob   1
+2026-09-29T10:00:00  2026-09-29T10:02:00  ann   4
+2026-09-29T10:00:00  2026-09-29T10:02:00  bob   2
+```
+
+A window starts every minute, so the one from 9:59 holds the first rows too. The slide divides the
+size; a window as long as its slide is a plain `date_bin` bucket.
+
+A total over the last five minutes, at any time you read it, is a window frame over the minutes kept.
+Each row is counted once, in its minute, and the frame adds five of them up when it is read:
 
 ```sql
 SELECT minute, user,

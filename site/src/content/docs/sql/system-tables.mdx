@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.expectations, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -292,19 +292,19 @@ SELECT kind, statements FROM pondra.kinds WHERE kind IN ('table', 'task');
 ## Parts and finding things
 
 `pondra.parts` lists what is inside every object you may see: a table's or view's columns (with their
-comments), a table's key, links and checks, a materialized view's expectations, a routine's parameters,
+comments), a table's key, links and checks, a materialized view's checks, a routine's parameters,
 an enum type's labels, and a view's or a schema's verified questions. A user granted some columns of a table sees only those columns, no other
 part of that table, and not its definition.
 
 | Column | Meaning |
 |---|---|
-| `kind` | `column`, `measure`, `key`, `link`, `check`, `parameter`, `label`, `expectation` or `question` |
+| `kind` | `column`, `measure`, `key`, `link`, `check`, `parameter`, `label` or `question` |
 | `lake`, `schema`, `object` | where the object it is inside is |
 | `object_kind` | that object's kind, as `pondra.objects` names it |
 | `name` | the part's name: a column's SQL name, a constraint's name, a parameter's, a label |
 | `type` | a column's or parameter's type, or null |
 | `comment` | a column's comment, or a question's words; else null |
-| `definition` | a key's, link's, check's or expectation's SQL, a measure's expression, a question's query, or a parameter's `DEFAULT`; else null |
+| `definition` | a key's, link's or check's SQL, a measure's expression, a question's query, or a parameter's `DEFAULT`; else null |
 | `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
 
 `pondra.tags` lists every tag ([measures](/pondra/guides/measures/#tag-it)) of an object you may see, and of
@@ -410,7 +410,7 @@ current the view is come back together, so a number can be checked before it is 
 `describe` gives the same rows.
 
 Asked for an object, the rows are its own first, then one row for each part (columns, keys, links, measures,
-verified questions and expectations), then the tables it reads. Asked for a part, the part's rows come first,
+verified questions and checks), then the tables it reads. Asked for a part, the part's rows come first,
 then its object's own row, then the tables it reads.
 
 | Column | Meaning |
@@ -503,7 +503,7 @@ DROP TABLE IF EXISTS scratch;
 Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, and Snowflake's
 `SHOW TABLES HISTORY`, are refused with these words to write instead.
 
-## Flows and expectations
+## Flows and checks
 
 `pondra.flows` lists each materialized view ([Flows](/pondra/guides/flows/)):
 
@@ -516,24 +516,25 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `reason` | why a view is kept by key or run whole, or null |
 | `moves` | when a view that runs its query again moves, if not as its tables change: `SCHEDULE '1 minute'` (at most once a minute), `SCHEDULE 'cron …'` (at each tick) or `AFTER task` (once the tasks it follows have ended well); null: with its tables |
 | `reads` | other tables its query reads, or null |
-| `expectations` | how many it has |
+| `checks` | how many checks it has |
 | `late_rows` | an `EMIT FINAL` view's rows that came for a group already kept, or for a `MATCH_RECOGNIZE` behind its watermark; null for other views |
 | `error` | why its runs keep failing: the last error, once two runs in a row failed; null while they work |
 | `definition` | its query |
 
-`pondra.expectations` has a row per expectation: `view`, `expectation`, `condition`,
-`on_violation` (`keep`, `drop` or `fail`) and `failed_rows`, the rows that broke it, counted in the
-commits that wrote the view's rows.
+`pondra.checks` has a row per check of each view: `object` (the view), `rule` (the check's name),
+`condition`, `on_violation` (`keep` for an `EXPECT`, `drop` or `fail` for a `CHECK`) and `failed_rows`, the
+rows that broke it, counted in the commits that wrote the view's rows. It was `pondra.expectations` until
+12-02, a name now refused with this one.
 
-`pondra.rejects` keeps each row an expectation left out (`ON VIOLATION DROP ROW`), written in the
+`pondra.rejects` keeps each row a check left out (`ON VIOLATION DROP ROW`), written in the
 commit that wrote the view's other rows, so nothing dropped is lost:
 
 | Column | What it is |
 |---|---|
 | `id` | the kept row's own id |
 | `object` | the view that left the row out |
-| `rule` | the expectation it broke (the first, if it broke more than one) |
-| `reason` | that expectation's condition: `CHECK (amount > 0)` |
+| `rule` | the check it broke (the first, if it broke more than one) |
+| `reason` | that check's condition: `CHECK (amount > 0)` |
 | `row` | the row, as JSON (a `NULL` left out) |
 | `run` | the write that brought it: a statement's job (a task's is `pondra.runs.job`), an `/append`'s producer, or `fill:…` for rows already there when the view was made |
 | `time` | when it was left out |

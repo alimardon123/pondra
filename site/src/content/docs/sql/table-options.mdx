@@ -143,12 +143,14 @@ What Pondra refuses:
 
 `CREATE MATERIALIZED VIEW v [WITH (…)] AS SELECT … [EMIT FINAL]`. Most views need no option: the
 view is kept current with every row its table takes in. `EMIT FINAL` keeps each window or session
-once, when it is over ([windows](#windows-emit-final)). Expectations go before `AS`:
-`CREATE MATERIALIZED VIEW v (CONSTRAINT c EXPECT (amount > 0) ON VIOLATION DROP ROW) AS …`
-([expectations](/pondra/guides/flows/#expectations)). When a view that runs its query again moves goes
-there too: `SCHEDULE '1 minute'`, `SCHEDULE 'cron …'` or `AFTER task` ([when it moves](/pondra/guides/views/#when-it-moves));
-`lag = '…'`, the older form, is refused naming it. An option the view doesn't know is an error that
-lists the ones it does.
+once, when it is over ([windows](#windows-emit-final)). Checks go before `AS`:
+`CREATE MATERIALIZED VIEW v (CHECK (amount > 0) ON VIOLATION DROP ROW) AS …`
+([checks](/pondra/guides/flows/#checks)), and so does a key:
+`CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …` keeps every
+version of each key ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). When a view
+that runs its query again moves goes there too: `SCHEDULE '1 minute'`, `SCHEDULE 'cron …'` or `AFTER task`
+([when it moves](/pondra/guides/views/#when-it-moves)); `lag = '…'`, the older form, is refused naming it. An option
+the view doesn't know is an error that lists the ones it does.
 
 | Group | Option | Value | Default | Meaning |
 |---|---|---|---|---|
@@ -156,9 +158,9 @@ lists the ones it does.
 | | `idle` | a time | none | `EMIT FINAL`: once no newer row has come for this long, the watermark moves on with the clock |
 | | `emit` | `'final'` | | the same as `EMIT FINAL` at the statement's end, for clients that build the statement |
 | cost | `refresh` | `'incremental'`, `'by key'` or `'full'` | chosen | how the view is kept current: from each write's rows, in its commit; by working out again the groups a commit touched, right after it ([kept by key](/pondra/guides/views/#medians-and-distinct-counts-kept-by-key)); or by running its query whole again ([run whole](/pondra/guides/views/#anything-else-run-whole)). Unset, the first of these that can keep it |
-| history | `history` | `'col'` or `'col1, col2'` | | keep every version of each key, with `__start_at` and `__end_at` when read ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)) |
-| | `sequence_by` | column name | | a history view's order of versions: a time, or a number that grows |
-| | `delete_when` | a condition | none | a history view's version that ends its key, not shown |
+| history | `scd` | `2` | | with `(PRIMARY KEY (…))`: keep every version of each key, with `__start_at` and `__end_at` when read ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). `0` and `1` (keep the first or the latest row of each key) are refused for now |
+| | `sequence_by` | column name | | the order of a key's versions: a time, or a number that grows |
+| | `delete_when` | a condition | none | a version that ends its key, not shown |
 | Kafka | `start` | `'earliest'` or `'latest'` | `'earliest'` | for a view over a Kafka topic: where to start reading |
 | stream joins | `join` | `'streams'` | | pair rows of two tables as they arrive on either side ([stream joins](#stream-joins)) |
 | | `time` | `'col'` or `'col1, col2'` | | the event-time column both tables have, or one for each table |
@@ -172,8 +174,9 @@ with `EMIT FINAL`. The view keeps each group once, when the **watermark** (the n
 the source, less `lateness`) has passed it. A bucket that comes back round (`hour(ts)`) is refused.
 A row for a group already kept is late: the view keeps what it had, and `pondra.flows` counts it
 (`late_rows`). `GROUP BY key, SESSION(ts, INTERVAL '30 minutes')` keeps sessions instead
-([sessions](/pondra/guides/windows/#session-windows)), and a sliding window is a window frame over the
-groups kept ([sliding windows](/pondra/guides/windows/#sliding-windows)).
+([sessions](/pondra/guides/windows/#session-windows)), and `GROUP BY key, HOP(ts, INTERVAL '1 minute',
+INTERVAL '5 minutes')` keeps a window five minutes long every minute, with `window_start` and `window_end`
+([sliding windows](/pondra/guides/windows/#sliding-windows)).
 
 ```sql
 CREATE TABLE readings (ts TIMESTAMP, sensor VARCHAR, temp DOUBLE);

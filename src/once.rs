@@ -60,7 +60,7 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: no window, session, join or history options with it")));
     }
     if !o.expect.is_empty() {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put expectations on a view of the rows before it")));
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
     if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none() && o.moves.is_empty()) {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or on a schedule")));
@@ -87,9 +87,93 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
     }
     let source = crate::views::followed(lake, &crate::query::first_table(sql)?).await?;
     let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&source)).await?.with_context(|| format!("no table {source}"))?.logical();
+    if let Some((panes, hop)) = hop(&select, &stmt, sql)? {
+        if !src.columns().any(|(n, t)| *n == hop.time && t.starts_with("Timestamp")) {
+            return Err(coded("42804", format!("HOP({}, …): a timestamp column of {source}", hop.time)));
+        }
+        let once = Once { into: name.to_string(), column: hop.start, time: hop.time, bucket: hop.bucket, lateness_secs: o.lateness_secs, idle_secs: o.idle_secs, hop: Some(hop.hop) };
+        return Box::pin(crate::views::made(lake, &open(name), &panes, &panes, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope)).await;
+    }
     let (column, time, bucket) = window(&select, &src)?;
-    let once = Once { into: name.to_string(), column, time, bucket, lateness_secs: o.lateness_secs, idle_secs: o.idle_secs };
+    let once = Once { into: name.to_string(), column, time, bucket, lateness_secs: o.lateness_secs, idle_secs: o.idle_secs, hop: None };
     Box::pin(crate::views::made(lake, &open(name), sql, sql, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope)).await // (its `from` in its one commit: `create` won't write it again)
+}
+
+/// What `hop` finds: the view's window start column, the source's time column, the pane each row is in (over `"time"`,
+/// as `Once::bucket`), and the window.
+struct Hopping {
+    start: String,
+    time: String,
+    bucket: String,
+    hop: crate::views::Hop,
+}
+
+/// `HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')` in the GROUP BY (Flink's, the slide first): a window that long
+/// every slide. The query that keeps its panes, `date_bin(slide, ts)`, in place of `HOP(…)`: its SELECT's `window_start`
+/// and `window_end` are each pane's start and that plus the size (each window's, once it adds up the panes it covers,
+/// `emit`), added after its own columns where it names neither.
+fn hop(s: &ast::Select, stmts: &[ast::Statement], written: &str) -> Result<Option<(String, Hopping)>> {
+    let ast::GroupByExpr::Expressions(by, _) = &s.group_by else { return Ok(None) };
+    let is = |e: &ast::Expr| matches!(e, ast::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("hop"));
+    let Some(found) = by.iter().find(|e| is(e)) else { return Ok(None) };
+    let form = "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes'): its time column, how often a window starts, and how long each is";
+    let args = arguments(found);
+    let time = match &args[..] {
+        [ast::Expr::Identifier(t), _, _] => name(t),
+        [ast::Expr::CompoundIdentifier(p), _, _] => name(p.last().expect("a part")),
+        _ => return Err(coded("42601", form)),
+    };
+    let (Ok(slide), Ok(size)) = (interval(&args[1]), interval(&args[2])) else { return Err(coded("42601", form)) };
+    let span = crate::objects::span;
+    if !(slide > 0 && slide < size && size % slide == 0) {
+        return Err(coded("22023", format!("HOP({time}, INTERVAL '{}', INTERVAL '{}'): a window starts every slide, so the slide is less than the size and divides it (one as long as its slide is date_bin's)", span(slide), span(size))));
+    }
+    let pane = |t: &str| format!("date_bin(INTERVAL '{}', {t})", span(slide));
+    let parse = |e: &str| Parser::new(&GenericDialect {}).try_with_sql(e).and_then(|mut p| p.parse_expr());
+    let t = crate::objects::ident(&time);
+    let made = [parse(&pane(&t))?, parse(&format!("{} + INTERVAL '{}'", pane(&t), span(size)))?];
+    let mut stmts = stmts.to_vec();
+    let ast::Statement::Query(q) = &mut stmts[0] else { unreachable!() };
+    let ast::SetExpr::Select(sel) = q.body.as_mut() else { unreachable!() };
+    const WINDOW: [&str; 2] = ["window_start", "window_end"];
+    let mut names: [Option<ast::Ident>; 2] = [None, None];
+    for item in sel.projection.iter_mut() {
+        let (e, alias) = match item {
+            ast::SelectItem::UnnamedExpr(e) => (e.clone(), None),
+            ast::SelectItem::ExprWithAlias { expr, alias } => (expr.clone(), Some(alias.clone())),
+            _ => continue,
+        };
+        let which = match &e {
+            ast::Expr::Identifier(i) => WINDOW.iter().position(|w| name(i) == *w),
+            _ => None,
+        };
+        let Some(which) = which else {
+            if named(&e).iter().any(|c| WINDOW.contains(&c.as_str())) {
+                return Err(coded("42601", format!("HOP's window_start and window_end are columns of the view: SELECT them as they are, and work with them as you read it ({e})")));
+            }
+            continue;
+        };
+        if names[which].is_some() {
+            return Err(coded("42601", format!("HOP: {} once in the SELECT", WINDOW[which])));
+        }
+        let alias = alias.unwrap_or_else(|| ast::Ident::new(WINDOW[which]));
+        names[which] = Some(alias.clone());
+        *item = ast::SelectItem::ExprWithAlias { expr: made[which].clone(), alias };
+    }
+    for which in 0..2 {
+        if names[which].is_none() {
+            let alias = ast::Ident::new(WINDOW[which]);
+            sel.projection.push(ast::SelectItem::ExprWithAlias { expr: made[which].clone(), alias: alias.clone() });
+            names[which] = Some(alias);
+        }
+    }
+    let [Some(start), Some(end)] = names else { unreachable!() };
+    if let ast::GroupByExpr::Expressions(by, _) = &mut sel.group_by {
+        by.retain(|e| !is(e));
+        by.extend([&start, &end].map(|i| ast::Expr::Identifier(ast::Ident::with_quote('"', name(i)))));
+    }
+    let hop = crate::views::Hop { slide_secs: slide, size_secs: size, end: name(&end), written: written.trim().to_string() };
+    Ok(Some((stmts[0].to_string(), Hopping { start: name(&start), bucket: pane(&format!("\"{}\"", time.replace('"', "\"\""))), time, hop })))
 }
 
 /// The query's one SELECT, parsed.
@@ -349,6 +433,10 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     let meta: Arc<TableMeta> = Arc::new(lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?);
     let open = crate::query::table_view_once(lake, &ctx, view, meta.clone(), None, &node).await?;
     ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
+    if let Some(h) = &o.hop {
+        let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
+        return crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await;
+    }
     use datafusion::prelude::{ident, lit};
     let g = ident(&o.column);
     let mut rows = ctx.table("__open").await?.filter(g.clone().lt(lit(hi)))?;
@@ -357,6 +445,36 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
     crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await
+}
+
+/// A sliding window's query (`Once::hop`) over its panes (`__open`): each window that starts on a pane is the panes it
+/// covers (every pane shifted back by each slide a window can start before it, grouped by where that window starts; sums
+/// and counts added, the min of mins, the max of maxes), kept once its last pane is over: its last pane in [`lo`, `hi`),
+/// the buckets of the watermarks it was last cut at and is now (no `lo`: the first time).
+fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&ScalarValue>, hi: &ScalarValue) -> Result<String> {
+    use datafusion::arrow::datatypes::{DataType, TimeUnit};
+    let us = |v: &ScalarValue| match v.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, None))? {
+        ScalarValue::TimestampMicrosecond(Some(us), _) => Ok(us),
+        other => bail!("a window's bucket is a time, not {other}"),
+    };
+    let back = (h.size_secs - h.slide_secs) as i64 * 1_000_000; // (from a window's start to its last pane)
+    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+    let (w, e) = (q(&o.column), q(&h.end));
+    let offsets = (0..h.size_secs / h.slide_secs).map(|i| format!("(INTERVAL '{} seconds')", i * h.slide_secs)).collect::<Vec<_>>().join(", ");
+    let cols = meta.columns().filter(|(c, _)| *c != "_deleted").map(|(c, _)| match (meta.key.iter().any(|k| k == c), meta.merge.get(c).map(String::as_str)) {
+        (true, _) if *c == o.column || *c == h.end => format!("{0} - __o AS {0}", q(c)),
+        (true, _) => q(c),
+        (_, Some("count" | "sum")) => format!("sum({0}) AS {0}", q(c)),
+        (_, Some(f)) => format!("{f}({0}) AS {0}", q(c)),
+        (_, None) => q(c),
+    }).collect::<Vec<_>>().join(", ");
+    let keys = meta.key.iter().map(|k| if *k == o.column || *k == h.end { format!("{} - __o", q(k)) } else { q(k) }).collect::<Vec<_>>().join(", ");
+    let mut cut = format!("{w} - __o < to_timestamp_micros({})", us(hi)? - back);
+    if let Some(lo) = lo {
+        let from = us(lo)? - back;
+        cut = format!("{w} >= to_timestamp_micros({from}) AND {w} - __o >= to_timestamp_micros({from}) AND {cut}");
+    }
+    Ok(format!("SELECT {cols} FROM __open CROSS JOIN (VALUES {offsets}) AS __offsets(__o) WHERE {cut} GROUP BY {keys} ORDER BY {w}"))
 }
 
 /// A flush's rows of `v`'s source that came for groups already kept (their bucket is before the
@@ -418,7 +536,8 @@ pub fn written(v: &View) -> Option<(String, Vec<String>)> {
         return Some((crate::views::shown(v.query()), with_clauses(m.lateness_secs, m.idle_secs))); // (its query as written: EMIT FINAL in it)
     }
     if let Some(o) = &v.once {
-        return Some((format!("{}\nEMIT FINAL", v.query()), with_clauses(o.lateness_secs, o.idle_secs)));
+        let query = o.hop.as_ref().map_or(v.query(), |h| h.written.as_str()); // (its HOP(…) as written: the panes' query is the view's own)
+        return Some((format!("{query}\nEMIT FINAL"), with_clauses(o.lateness_secs, o.idle_secs)));
     }
     let s = v.sessions.as_ref()?;
     let mut stmts = Parser::parse_sql(&GenericDialect {}, &v.sql).ok()?;
@@ -464,6 +583,28 @@ mod tests {
         assert!(w("SELECT date_trunc('hour', ts) AS h, date_trunc('day', ts) AS d, count(*) FROM c GROUP BY h, d").unwrap_err().contains("one time bucket"));
         assert!(w("SELECT ts - INTERVAL '1 hour' AS t, count(*) FROM c GROUP BY t").is_ok());
         assert!(w("SELECT 0 - floor(epoch(ts)) AS t, count(*) FROM c GROUP BY t").is_err());
+    }
+
+    /// `HOP(ts, slide, size)` in the GROUP BY: the panes' query (`date_bin(slide, ts)` as the window's start, that plus the
+    /// size as its end, where the SELECT names them or after its columns), its time column and its pane.
+    #[test]
+    fn hop_keeps_panes_and_names_its_window() {
+        let parse = |sql: &str| {
+            let (s, stmts) = select(sql)?;
+            hop(&s, &stmts, sql)
+        };
+        let (panes, h) = parse("SELECT auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds')").unwrap().unwrap();
+        assert_eq!(panes, "SELECT auction, count(*) AS num, date_bin(INTERVAL '2 seconds', date_time) AS window_start, date_bin(INTERVAL '2 seconds', date_time) + INTERVAL '10 seconds' AS window_end FROM bid GROUP BY auction, \"window_start\", \"window_end\"");
+        assert_eq!((h.start.as_str(), h.time.as_str(), h.bucket.as_str()), ("window_start", "date_time", "date_bin(INTERVAL '2 seconds', \"date_time\")"));
+        assert_eq!((h.hop.slide_secs, h.hop.size_secs, h.hop.end.as_str()), (2, 10, "window_end"));
+        let (panes, h) = parse("SELECT window_start AS w, user, count(*) AS n FROM c GROUP BY user, hop(ts, INTERVAL '1 minute', INTERVAL '5 minutes')").unwrap().unwrap();
+        assert!(panes.starts_with("SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n, date_bin(INTERVAL '1 minute', ts) + INTERVAL '5 minutes' AS window_end FROM c"), "{panes}");
+        assert_eq!((h.start.as_str(), h.hop.written.as_str()), ("w", "SELECT window_start AS w, user, count(*) AS n FROM c GROUP BY user, hop(ts, INTERVAL '1 minute', INTERVAL '5 minutes')"));
+        let refused = |sql: &str| parse(sql).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refused("SELECT u, count(*) FROM c GROUP BY u, HOP(ts, INTERVAL '3 seconds', INTERVAL '10 seconds')").contains("divides it"));
+        assert!(refused("SELECT u, max(window_end) AS e FROM c GROUP BY u, HOP(ts, INTERVAL '1 second', INTERVAL '10 seconds')").contains("SELECT them as they are"));
+        assert!(refused("SELECT u, count(*) FROM c GROUP BY u, HOP(ts, INTERVAL '10 seconds')").contains("how often a window starts"));
+        assert!(parse("SELECT u, count(*) FROM c GROUP BY u, date_trunc('minute', ts)").unwrap().is_none());
     }
 
     #[test]
