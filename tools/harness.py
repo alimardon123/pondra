@@ -5697,6 +5697,26 @@ def changes():
         pos = got["position"]
     replayed = sorted((i, o, b) for i, o, b in state.values())
     checks["the change feed replays to the table's rows; each old version as it was"] = pre_ok and replayed == [(r["id"], r["owner"], r["bal"]) for r in want()]
+    # the same changes in SQL (M4): changes(acct) on every node replays to the rows; `WHERE _version > n` (the scan's bound) is what came after n
+    def replay(rows):
+        kept_rows, ok = {}, True
+        for r in sorted(rows, key=lambda r: (r["_version"], r["_change_type"] in ("insert", "update_postimage"))):  # (a commit's old versions first)
+            if r["_change_type"] in ("insert", "update_postimage"):
+                kept_rows[r["_row_id"]] = (r["id"], r["owner"], r["bal"])
+            else:
+                ok &= kept_rows.pop(r["_row_id"], None) == (r["id"], r["owner"], r["bal"])
+        return ok, sorted(kept_rows.values())
+    in_sql = [q("SELECT _row_id, _version, _change_type, id, owner, bal FROM changes(acct)", i) for i in range(3)]
+    mid = sorted({r["_version"] for r in in_sql[0]})[len({r["_version"] for r in in_sql[0]}) // 2]
+    after_mid = sorted((r["_row_id"], r["_version"], r["_change_type"]) for r in q(f"SELECT _row_id, _version, _change_type FROM changes(acct) WHERE _version > {mid}"))
+    checks["changes(t) in SQL replays to the table's rows on every node; WHERE _version > n gives what came after n"] = \
+        all(replay(rows) == (True, [(r["id"], r["owner"], r["bal"]) for r in want()]) for rows in in_sql) \
+        and after_mid == sorted((r["_row_id"], r["_version"], r["_change_type"]) for r in in_sql[0] if r["_version"] > mid) and 0 < len(after_mid) < len(in_sql[0])
+    # and the views over it (M3): view_check gives no row where a view and its query differ, on every node
+    view_checked = [q(f"SELECT count(*) AS n FROM view_check('{v}')", i)[0]["n"] for v in ("rich", "per_owner") for i in range(3)]
+    not_one = err("SELECT * FROM view_check('acct')")
+    checks["view_check: a row-by-row view and an adding-up one == their queries after every change, on every node; a table is no view"] = view_checked == [0] * 6 \
+        and "no materialized view acct" in (not_one or "")
     watched = []
     def watch():
         c = http.client.HTTPConnection("127.0.0.1", A.port + 1, timeout=120)  # (nothing comes until the change commits: seconds, on R2)
@@ -5767,7 +5787,7 @@ def changes():
     ok = all(checks.values())
     print(json.dumps({"changes": checks, "ok": ok}, indent=1))
     if not ok:
-        print(agree, kept, first, again, cli.stderr[-500:], replayed[:5], want()[:5], watched, spread, n_big, expect_n, refused, after, before)
+        print(agree, kept, first, again, cli.stderr[-500:], replayed[:5], want()[:5], watched, spread, n_big, expect_n, refused, after, before, view_checked, mid, len(after_mid))
         sys.exit(1)
     return f"changes: 60 random changes on 3 nodes == the model, rows keep their ids, views and the change feed follow, Delta sees them purged, spread == one node: all {len(checks)} checks pass"
 
@@ -27949,9 +27969,19 @@ def sparksql():
                 "unix_timestamp": [r[0] for r in spark.createDataFrame([("2015-04-08",)], ["d"]).select(F.unix_timestamp("d", "yyyy-MM-dd")).collect()],
                 "make_timestamp": [str(v) for v in parts.select(F.make_timestamp("y", "mo", "d", "h", "mi", "s", "tz"), F.make_timestamp("y", "mo", "d", "h", "mi", "s")).collect()[0]],
                 "a date cast": [str(r[0]) for r in ts.select(F.col("ts").cast("date")).collect()],
-                "Spark SQL text": [tried(f) for f in (lambda: spark.sql("SELECT TIMESTAMP '2024-01-01 10:00:00' AS t"),
-                                                      lambda: texts.select(F.expr("to_timestamp(s)")), lambda: texts.selectExpr("s"),
-                                                      lambda: texts.filter("s > '2016'"))],
+                # (Spark SQL's text reads the zone as F does, the node's Spark front given it: `zones::before`)
+                "spark.sql": [[r[0], r[1], r[2], str(r[3]), str(r[4]), str(r[5])] for r in spark.sql(
+                    "SELECT unix_seconds(to_timestamp(s)) AS e, hour(to_timestamp(s)) AS h, date_format(to_timestamp(s), 'yyyy-MM-dd HH:mm') AS f, "
+                    "to_date(to_timestamp(s)) AS d, date_trunc('DAY', to_timestamp(s)) AS r, to_timestamp(s) AS t FROM {t} ORDER BY s", t=texts).collect()],
+                "literals": [str(v) for v in spark.sql(
+                    "SELECT TIMESTAMP '2024-01-01 10:00:00' AS t, unix_seconds(TIMESTAMP '2024-01-01 10:00:00') AS e, from_unixtime(1428476400) AS f, "
+                    "unix_timestamp('2015-04-08', 'yyyy-MM-dd') AS u, make_timestamp(2014, 12, 28, 6, 30, 45.887) AS m, "
+                    "make_timestamp(2014, 12, 28, 6, 30, 45.887, 'CET') AS c, CAST(TIMESTAMP '2024-01-01 23:30:00' AS DATE) AS d, CAST(5 AS STRING) AS n").collect()[0]],
+                "F.expr": [r[0] for r in texts.select(F.expr("hour(to_timestamp(s)) AS h"), "s").orderBy("s").collect()],
+                "selectExpr": [r[0] for r in texts.selectExpr("unix_seconds(to_timestamp(s)) AS e", "s").orderBy("s").collect()],
+                "filter": texts.filter("unix_seconds(to_timestamp(s)) = 1437584400").count(),
+                "today": spark.sql("SELECT current_date() AS d").collect()[0][0] == spark.range(1).select(F.current_date()).collect()[0][0],
+                "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
             }
         finally:
             spark.conf.unset("spark.sql.session.timeZone")
@@ -27966,8 +27996,14 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
-    checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) is refused in a session zone other than UTC, which the node's Spark front doesn't read yet, rather than read as UTC's and shown in the zone (12-02 audit H2)"] = \
-        isinstance(sz, dict) and all("doesn't read the session's time zone yet" in str(e) for e in sz["Spark SQL text"])
+    checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) reads the session's time zone as F does: text, a TIMESTAMP literal and make_timestamp's parts in it, an instant's hour, format, date, date_trunc and row its wall-clock time there, current_date its today; a number cast to text is its digits in F too (12-02 audit H2)"] = \
+        isinstance(sz, dict) and sz["spark.sql"] == [[1437584400, 10, "2015-07-22 10:00", "2015-07-22", "2015-07-22 00:00:00", "2015-07-22 10:00:00"],
+                                                     [1615717800, 3, "2021-03-14 03:30", "2021-03-14", "2021-03-14 00:00:00", "2021-03-14 03:30:00"],
+                                                     [1636273800, 1, "2021-11-07 01:30", "2021-11-07", "2021-11-07 00:00:00", "2021-11-07 01:30:00"]] \
+        and sz["literals"] == ["2024-01-01 10:00:00", "1704132000", "2015-04-08 00:00:00", "1428476400", "2014-12-28 06:30:45.887000",
+                               "2014-12-27 21:30:45.887000", "2024-01-01", "5"] \
+        and sz["F.expr"] == [10, 3, 1] and sz["selectExpr"] == [1437584400, 1615717800, 1636273800] and sz["filter"] == 1 \
+        and sz["today"] is True and sz["F's cast"] == "5"
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
