@@ -128,7 +128,7 @@ Where a transaction's 3 ms in the node go (`PONDRA_TRACE_PG=1`): `BEGIN` 0.05 ms
    locks are swept when a lock is taken and when `/stats` reads `row_locks`.
 
    Group commit (amended 12-02): a `COMMIT` that writes rows alone (no table made, dropped, renamed or altered) takes a
-   turn of the lake's lock (`locks::LakeLock::turn`), not the whole lock. Turns check one at a time, as the whole lock did:
+   turn of the lake's lock (`lake_lock::LakeLock::turn`), not the whole lock. Turns check one at a time, as the whole lock did:
    the gate, the conflict check, the key and UNIQUE checks, and the flush queued in the log. Then the next turn's checks
    start, and this one waits for its flush outside them, so the commits of transactions writing other rows share a flush
    and a bucket write. A commit in flight is listed with the rows it writes (`Flown`: per table, the keys `conflicts`

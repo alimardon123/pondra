@@ -8,7 +8,7 @@
 //! `LOCK_MAX` rows locks none. An enforced-UNIQUE table locks nothing: its COMMIT's check refuses a row changed since it was
 //! read (40001). A MERGE and an INSERT … ON CONFLICT lock their rows as an UPDATE does. `COMMIT` sends the writes to the leader
 //! in one request (`commit_here`), which checks them under the lake's lock and writes them as one flush (§6): rows alone in a turn
-//! of the lock, their flush waited for outside it, so commits of other rows share a flush (group commit, `locks::LakeLock`). Outside a
+//! of the lock, their flush waited for outside it, so commits of other rows share a flush (group commit, `lake_lock::LakeLock`). Outside a
 //! transaction, a keyed table's UPDATE or DELETE, a plain INSERT into a table whose key is checked, and a one-row upsert of
 //! one key (`change::Merge::point_upsert`) is a transaction of its own (`autocommit`, §7), appended through the log under the
 //! job's producer.
@@ -2353,13 +2353,13 @@ where
 
 /// Leader: checks the transaction against what committed since the points it read at, and writes it as one flush (a
 /// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer.
-pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::locks::LakeLock, c: Commit) -> Result<Value> {
+pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, c: Commit) -> Result<Value> {
     let id = c.id.clone();
     let tables: Vec<String> = c.tables.iter().map(|(name, _, _)| name.clone()).collect();
     // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
     let out = match c.rows_alone() {
         // (rows alone, as most commits are: checked and queued in a turn of the lake's lock, and waited for outside it, so the
-        // commits of transactions that write other rows share a flush: group commit, `locks::LakeLock`)
+        // commits of transactions that write other rows share a flush: group commit, `lake_lock::LakeLock`)
         true => {
             let mut turn = lock.turn().await;
             match crate::locks::close(lake, &tables).await {
@@ -2380,7 +2380,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
 }
 
 /// `turn`: the commit's turn of the lake's lock (rows alone: `Commit::rows_alone`); None, it holds the whole lock.
-async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::locks::Turn<'_>>) -> Result<Value> {
+async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
     // The tables it dropped (step 10, T2), first: each still the table its DROP read (40001 otherwise), worked out as a DROP TABLE
     // outside a transaction is (its checks again, its rows into files and held there), and written in the commit below, so its
     // drops, new tables and rows land together or not at all. (A transaction a job names runs no DDL, `as_one`: a commit sent
@@ -2422,7 +2422,7 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn
             None => drop(Box::pin(crate::write::create_table(lake, name, spec)).await?),
         }
     }
-    let (mut pending, mut flown) = (vec![], crate::locks::Flown::new());
+    let (mut pending, mut flown) = (vec![], crate::lake_lock::Flown::new());
     for (i, (name, new, old)) in c.tables.iter().enumerate() {
         // (a commit from this node's own transaction carries its rows; one sent over HTTP carries them as IPC)
         let (new, old) = match c.rows.get(i) {
