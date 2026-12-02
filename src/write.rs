@@ -104,7 +104,7 @@ async fn shown_as_stored(lake: &Lake, name: &str, m: &TableMeta, sql: &[String],
 }
 
 /// A CREATE TABLE of a table that's there, refused as Postgres refuses it (42P07).
-fn already(name: &str) -> anyhow::Error {
+pub(crate) fn already(name: &str) -> anyhow::Error {
     crate::codes::coded("42P07", format!("table {name} already exists (CREATE TABLE IF NOT EXISTS leaves it as it is; CREATE OR REPLACE TABLE makes it anew)"))
 }
 
@@ -131,6 +131,42 @@ pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> 
 pub(crate) enum Def {
     Made(Value),
     Later(String, Box<TableMeta>, Value),
+}
+
+/// Can `table_def` make this definition's table without writing anything (`Def::Later`)? A new table with no key, identity,
+/// constraint, partitions, publishing (asked, or the node's `--publish`) or file format but Parquet's: what a transaction's
+/// CREATE TABLE keeps until its COMMIT (`txn::kept_ddl`, `entry_for`).
+pub(crate) fn deferrable(spec: &str) -> Result<bool> {
+    Ok(match serde_json::from_str::<TableSpec>(spec)? {
+        TableSpec::Columns(_) => default_publish().is_empty(),
+        TableSpec::Full { key, identity, constraints, partition_by, publish, file_format, shown, .. } => {
+            key.is_empty()
+                && identity.is_empty()
+                && constraints.is_empty()
+                && partition_by.as_deref().is_none_or(str::is_empty)
+                && publish.unwrap_or_else(default_publish).is_empty()
+                && file_format.is_none_or(|f| f.is_empty() || f.eq_ignore_ascii_case("parquet"))
+                && shown.is_none()
+        }
+    })
+}
+
+/// A new table's entry as `create_table` makes it, its checks done, but not written (`Def::Later`): its name as the lake
+/// has it, the entry, and the answer its CREATE gives. A transaction's CREATE TABLE keeps one until COMMIT (`txn::kept_ddl`),
+/// made on its node, and the leader makes it again under the lake's lock and writes it in the commit that appends its rows
+/// (`txn::write_changes`). None: a definition `table_def` must write (`deferrable`). 42P07: the name is taken.
+pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String, TableMeta, Value)>> {
+    if !deferrable(spec)? {
+        return Ok(None);
+    }
+    let name = new_table(lake, name).await?;
+    if lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
+        return Err(already(&name)); // (before `table_def`, which would take it as the same definition sent again)
+    }
+    match table_def(lake, &name, spec, true).await? {
+        Def::Later(name, meta, out) => Ok(Some((name, *meta, out))),
+        Def::Made(_) => bail!("{name}: written at once, where it was to be kept"), // (not for a new, deferrable table)
+    }
 }
 
 /// `create_table`; with `defer`, a new table with no sequence, key, constraint, partitions or publishing to make, nothing
@@ -382,6 +418,7 @@ pub enum Stmt {
     InsertInto(String, Vec<String>, String),             // INSERT INTO t (b, a) …: the columns it names (`whole_rows`)
     Update(String, Vec<(String, String)>, Option<String>), // table, column = expression, WHERE
     Delete(String, Option<String>),                      // table, WHERE
+    Truncate(Vec<String>),                               // TRUNCATE a, b, …: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>),           // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600')
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
@@ -416,6 +453,7 @@ impl Stmt {
             Stmt::Update(..) => return Kind::new("UPDATE"),
             Stmt::Delete(..) if words.first().is_some_and(|w| w == "TRUNCATE") => return Kind::new("TRUNCATE TABLE"),
             Stmt::Delete(..) => return Kind::new("DELETE"),
+            Stmt::Truncate(_) => return Kind::new("TRUNCATE TABLE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "MERGE") => return Kind::new("MERGE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "INSERT") => return Kind::new("INSERT"),
             Stmt::Merge(_) => return Kind::new(words.first().cloned().unwrap_or_default()),
@@ -445,6 +483,7 @@ impl Stmt {
             Stmt::Ddl(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) => String::new(),
             Stmt::TempView(v, ..) | Stmt::TempSecret(v, ..) | Stmt::TempRoutine(v, ..) => v.clone(),
             Stmt::Merge(m) => m.target.clone(),
+            Stmt::Truncate(ts) => ts.first().cloned().unwrap_or_default(), // (the first: each is asked and written as its own, `truncate_each`)
         }
     }
 
@@ -813,7 +852,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         Statement::Truncate(t) => match &t.table_names[..] {
             [one] => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
-            _ => Stmt::Invalid("TRUNCATE one table at a time".into()),
+            many => Stmt::Truncate(many.iter().map(|t| object(&t.name)).collect()), // (pgbench -i's: `truncate_each`)
         },
         Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, .. } => {
             Stmt::Ddl(vec![Ddl::CreateSchema { name: object(&n), if_not_exists }])
@@ -1168,7 +1207,7 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
             ensure!(deletes, "DELETE needs an upsert table with a Boolean _deleted column");
             Ok(select(&|c: &str| if c == "_deleted" { "true".into() } else { q(c) }, t, cond))
         }
-        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) => unreachable!("not a row write here"),
+        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::Truncate(_) => unreachable!("not a row write here"),
     }
 }
 
@@ -1177,7 +1216,11 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
 /// stay `VALUES`, so they still go through the log.
 pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str, scope: &crate::rights::Scope) -> Result<String> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
-    let meta = other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?; // (as parsed: `Catalog::parsed`)
+    let made = other.is_none().then(|| crate::txn::made_in(lake, &name)).flatten(); // (a table this session's transaction made)
+    let meta = match made {
+        Some(m) => m,
+        None => other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?, // (as parsed: `Catalog::parsed`)
+    };
     whole_rows_of(lake, table, &meta, names, query, scope).await
 }
 
@@ -1355,7 +1398,7 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
 /// columns left out at the end given their DEFAULT, held forms, the checks, and for `How::Insert` no key twice. `home` is the
 /// table's own lake: the one a DEFAULT's `nextval` takes its values from.
 async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How) -> Result<crate::rules::Shaped> {
-    crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node(home)).await
+    crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node::new(home)).await
 }
 
 /// A query's rows as `rules::shape` takes them: by position, or none (`all` None), in the table's columns already.
@@ -1523,9 +1566,11 @@ pub(crate) async fn sent(lake: &Lake, job: &str) -> Result<bool> { Ok(lake.cat.g
 /// key (`spmd`). (Round-robin repartitioning would interleave them, so it is off.)
 pub fn in_order(ctx: &SessionContext) { ctx.state_ref().write().config_mut().options_mut().optimizer.enable_round_robin_repartition = false; }
 
-/// `df`'s rows written as Parquet into the table's folder, by position as the table's columns (or,
-/// for a new table, the query's, with plain Utf8 strings): the columns, and the files. A value the query gives is cast
-/// to its column's type as INSERT casts it, so a bulk INSERT, COPY INTO and a share refuse what INSERT refuses (`cast_given`).
+/// `df`'s rows written as Parquet into the table's folder, by position as the table's columns (or, for a new table, the
+/// query's, with plain Utf8 strings): the columns, and the files. Each batch is shaped as every other write's rows are
+/// (`rules::shape`, `shaped_stream`): the columns the query leaves out at the end take their DEFAULT, the values it gives
+/// are cast to their columns' types as INSERT casts them, and the table's held forms, NOT NULLs and CHECKs meet each row
+/// under SQL's names. So a bulk INSERT, COPY INTO and a member's share refuse what INSERT refuses, in its words.
 pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
     let meta = lake.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
     write_rows_as(lake, ctx, table, meta, df, stamp).await
@@ -1535,84 +1580,84 @@ pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: data
 pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
-    let rules = meta.as_ref().map(|m| m.rules()).transpose()?.filter(|t| t.ruled()); // (None: a new table, or one with no rule)
-    // (a table's live columns, in order, written under their stored names: ADR-022)
-    let target: Vec<(String, DataType)> = match &meta {
-        Some(m) => m.live().map(|(s, _, t)| Ok((s.to_string(), crate::answer::dtype(t)?))).collect::<Result<_>>()?,
-        // (a new table takes the types the query gives as it runs, as `create_spec` does)
-        None => crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect(),
-    };
-    if df.schema().fields().len() > target.len() {
-        return Err(crate::codes::coded("42601", format!("INSERT has more expressions than target columns ({} given, {table} has {})", df.schema().fields().len(), target.len())));
-    }
-    let given = df.schema().columns(); // (the table's first columns; any after them are null)
-    let null = || datafusion::prelude::lit(datafusion::scalar::ScalarValue::Null);
-    // (a column the query leaves out: its DEFAULT, else NULL)
-    let default = |stored: &str| -> Result<Expr> {
-        match meta.as_ref().and_then(|m| m.col(stored)?.default.as_ref()) {
-            Some(e) => Ok(ctx.parse_sql_expr(e, df.schema())?),
-            None => Ok(null()),
+    let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
+    // (the query's start: a left-out column's `DEFAULT now()` is the `now()` its SELECT gives)
+    let at = df.clone().into_parts().0.execution_props().query_execution_start_time;
+    let (columns, df, rules) = match &meta {
+        Some(m) => {
+            // (a table's live columns, in order: their stored names, under which the files hold them (ADR-022), SQL's, and their types)
+            let live: Vec<(&str, &str, DataType)> = m.live().map(|(s, n, t)| Ok((s, n, crate::answer::dtype(t)?))).collect::<Result<_>>()?;
+            if given.len() > live.len() {
+                return Err(crate::codes::coded("42601", format!("INSERT has more expressions than target columns ({} given, {table} has {})", given.len(), live.len())));
+            }
+            // (each named as the column it fills, so `shape` takes it by name: a query's column called `_row_id` is a value, not
+            // the id an UPDATE's rows keep, `fit::fit_with`)
+            let picks = given.iter().zip(&live).map(|(c, (_, n, _))| Expr::Column(c.clone()).alias(*n)).collect::<Vec<_>>();
+            let names: Arc<[String]> = live.iter().take(given.len()).map(|(_, n, _)| n.to_string()).collect();
+            let columns = live.iter().map(|(s, _, t)| (s.to_string(), t.to_string())).collect();
+            (columns, df.select(picks)?, Some((m.rules()?, names)))
+        }
+        None => {
+            // (a new table takes the types the query gives as it runs, as `create_spec` does, its text as plain Utf8)
+            let target: Vec<(String, DataType)> = crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect();
+            let picks = given.iter().zip(&target).map(|(c, (n, t))| cast_to(Expr::Column(c.clone()), t.clone()).alias(n)).collect::<Vec<_>>();
+            (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
         }
     };
-    // (the plan selects a given column as it comes, and cast_given casts it batch by batch: the same types, and the stream's
-    // schema is the one the casts give, so the names and nullability stay as written)
-    let picks = target.iter().enumerate().map(|(i, (name, t))| Ok(match given.get(i) {
-        Some(c) => Expr::Column(c.clone()).alias(name),
-        None => cast_to(default(name)?, t.clone()).alias(name),
-    })).collect::<Result<Vec<_>>>()?;
-    let casts = target.iter().enumerate().map(|(i, (name, t))| Ok(cast_to(match given.get(i) {
-        Some(c) => Expr::Column(c.clone()),
-        None => default(name)?,
-    }, t.clone()).alias(name))).collect::<Result<Vec<_>>>()?;
-    let schema: SchemaRef = Arc::new(df.clone().select(casts)?.schema().as_arrow().clone());
-    let schema = match &meta {
-        Some(m) => crate::column_types::parsing(schema, |n| m.held_of(n)), // (an INET column's text is read as one, in `cast_given`)
-        None => schema,
-    };
-    let given_n = given.len();
-    let df = df.select(picks)?;
-    let columns = target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect();
     let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
-    let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| cast_given(rows, schema.clone(), given_n)).map(|rows| checked_stream(rows, rules.clone(), table)).map(|rows| match stamp {
+    let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| match &rules {
+        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, rows),
+        None => refusals(rows),
+    }).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
         None => Ok(rows),
     });
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
-    let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry read above)
+    let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
     Ok((columns, files))
 }
 
-/// `rows` with its first `given` columns cast to the table's types, batch by batch, by `query::strict`, the cast INSERT
-/// makes of a value: a value that won't go is the stream's error, with Postgres's words and SQLSTATE. The columns after
-/// them are already of their types (a DEFAULT, or NULL, cast in the plan). `schema` is the stream's: every column's type.
-/// A value a CSV reader refuses as its column's type (`read_csv`'s `types`) gets the same words (`casts::parse_refusal`).
-fn cast_given(rows: datafusion::execution::SendableRecordBatchStream, schema: SchemaRef, given: usize) -> datafusion::execution::SendableRecordBatchStream {
+/// A bulk write's rows, each batch shaped for `t` (`rules::shape`) as rows whose columns are `names`, the table's first ones
+/// (the others left out, so those with a DEFAULT take it, worked out with `now()` at `at`), then put under the stored names
+/// the files hold (ADR-022). A value the query's reader refuses as its column's type (`read_csv`'s `types`) gets the words a
+/// cast's refusal gets (`refusals`).
+fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, rows: datafusion::execution::SendableRecordBatchStream) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
-    let out = schema.clone();
-    let cast = rows.map(move |b| -> datafusion::error::Result<RecordBatch> {
-        let mut columns = b.map_err(|e| crate::casts::parse_refusal(&e.to_string()).unwrap_or(e))?.columns().to_vec();
-        for (column, field) in columns.iter_mut().zip(schema.fields()).take(given) {
-            // (a refusal is the DataFusion error `casts::into` made, kept as it is: `codes::of` finds its code)
-            *column = crate::rules::fit::strict_to(column, field).map_err(|e| match e.downcast::<datafusion::error::DataFusionError>() {
-                Ok(d) => d,
-                Err(e) => datafusion::error::DataFusionError::External(e.into()),
-            })?;
+    let stored: Vec<_> = t.schema.fields().iter().map(|f| match t.column(f.name()) {
+        Some(c) => Arc::new(f.as_ref().clone().with_name(&c.stored)), // (by lookup, each at once: `b` stored as `a` while `a` is `a~2`)
+        None => f.clone(),
+    }).collect();
+    let out = Arc::new(datafusion::arrow::datatypes::Schema::new(stored));
+    let (schema, table) = (out.clone(), table.to_string());
+    let shaped = refusals(rows).then(move |b| {
+        let (lake, t, table, names, out) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone());
+        async move {
+            let rows = crate::rules::Rows::Named(b?, t.left_out(&names));
+            let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at)).await.map_err(refused)?;
+            Ok(RecordBatch::try_new(out, shaped.into_rows().columns().to_vec())?)
         }
-        Ok(RecordBatch::try_new(schema.clone(), columns)?)
     });
-    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(out, cast))
+    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, shaped))
 }
 
-/// A bulk INSERT's rows (under their stored names), checked as they stream into files: `rules::checked` on each batch
-/// (held forms, then the checks), over `t` (None: nothing to check).
-fn checked_stream(rows: datafusion::execution::SendableRecordBatchStream, t: Option<Arc<crate::rules::Table>>, table: &str) -> datafusion::execution::SendableRecordBatchStream {
+/// `rows`, a value its reader refuses as its column's type (`read_csv`'s `types`) refused in the words a cast's refusal has
+/// (`casts::parse_refusal`).
+fn refusals(rows: datafusion::execution::SendableRecordBatchStream) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
-    let Some(t) = t else { return rows };
-    let (schema, table) = (rows.schema(), table.to_string());
-    let checked = rows.map(move |b| crate::rules::checked(&t, &table, b?, false, crate::defaults::base()).map_err(|e| datafusion::error::DataFusionError::External(e.into())));
-    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, checked))
+    let schema = rows.schema();
+    let worded = rows.map(|b| b.map_err(|e| crate::casts::parse_refusal(&e.to_string()).unwrap_or(e)));
+    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, worded))
+}
+
+/// A write rule's refusal as a stream's error: a DataFusion error (a cast's, `casts::into`) as it is, so `codes::of` finds
+/// its code; any other inside it.
+fn refused(e: anyhow::Error) -> datafusion::error::DataFusionError {
+    match e.downcast::<datafusion::error::DataFusionError>() {
+        Ok(d) => d,
+        Err(e) => datafusion::error::DataFusionError::External(e.into()),
+    }
 }
 
 /// Leader: record an INSERT's files in one commit through the log (`adopt::file`), creating the
@@ -1968,6 +2013,9 @@ async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
         return Ok(true);
     }
     let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { return Ok(true) };
+    if other.is_none() && crate::txn::made_in(lake, &name).is_some() {
+        return Ok(true); // (made by this session's transaction)
+    }
     Ok(other.as_deref().unwrap_or(lake).cat.get::<TableMeta>(&table_key(&name)).await?.is_some())
 }
 
@@ -1983,7 +2031,7 @@ fn no_table(table: &str) -> anyhow::Error {
 /// could read it from before the write (`smoke.py`'s CREATE TABLE … AS SELECT into another
 /// database counted 0 rows, once, on macOS). It waits until the view holds the write's own mark
 /// (`mark`: its job's progress, or the table made), 5 s at most.
-async fn seen_there(other: &Lake, mark: Option<String>) {
+pub(crate) async fn seen_there(other: &Lake, mark: Option<String>) {
     let Some(key) = mark else { return };
     let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(5);
     while !matches!(other.cat.get::<Value>(&key).await, Ok(Some(_))) && crate::clock::Instant::now() < deadline {
@@ -2034,6 +2082,9 @@ impl Drop for Undo {
 #[inline(never)]
 fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
+        if let Stmt::Truncate(tables) = stmt {
+            return Box::pin(truncate_each(app, tables, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
+        }
         let stmt = crate::protect::door(&app.lake, stmt, &by.name).await?; // (a project's objects in a protected database: an apply's only)
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
@@ -2043,10 +2094,36 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
     })
 }
 
+/// `TRUNCATE a, b, …` (pgbench -i's): all of them or none, as Postgres's one statement. In a transaction each table's rows are
+/// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
+/// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
+/// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
+/// (`rights::may_run`).
+async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let all = || async {
+        let mut rows = 0;
+        for table in &tables {
+            rows += on_node_listed(app, Stmt::Delete(table.clone(), None), None, files, by).await?["rows"].as_u64().unwrap_or(0);
+        }
+        Ok(j!({"rows": rows}))
+    };
+    if crate::txn::open() {
+        return all().await;
+    }
+    Ok(crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
+}
+
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
+    // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
+    // (asked only of DDL: the rest doesn't make its future, ~46 KB copied for each single-row INSERT, 12-01 callgrind)
+    if crate::txn::keeps(&stmt) {
+        if let Some(out) = Box::pin(crate::txn::kept_ddl(app, &stmt, files, by)).await? {
+            return Ok(out);
+        }
+    }
     if let Some(note) = Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
@@ -3071,6 +3148,7 @@ mod section {
             Some(Stmt::InsertInto(t, c, q)) => format!("insert into {t} {c:?} {q}"),
             Some(Stmt::Update(t, set, w)) => format!("update {t} {set:?} {w:?}"),
             Some(Stmt::Delete(t, w)) => format!("delete {t} {w:?}"),
+            Some(Stmt::Truncate(ts)) => format!("truncate {ts:?}"),
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o)) => format!("set options {t} {o:?}"),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
@@ -3129,6 +3207,13 @@ mod section {
         // DataFusion's planner refuses it as before)
         assert!(super::parse("ALTER TABLE t ALTER COLUMN FIRST").is_none());
         Ok(())
+    }
+
+    /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`); one table's is its DELETE of every row.
+    #[test]
+    fn truncate_names_each_table() {
+        assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"]"#);
+        assert_eq!(shown(&super::parse("TRUNCATE TABLE a")), "delete a None");
     }
 
     /// The forms the parser refused before PR 8, each now its family's reader's, in the family's form.
