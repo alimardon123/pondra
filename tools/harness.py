@@ -3954,6 +3954,22 @@ def refreshed():
     t = time.time()
     burst = until(lambda: [r["k"] for r in q("SELECT k FROM last_burst")], ["b3"], secs=30) == ["b3"] and round(time.time() - t, 2)
     node.kill()
+    # On a lake with no commit yet, a view's first run makes the lake's first commit and goes on as of it: when it stopped
+    # there, its turn counted as run, and a view with a lag waited that long for its first run, its CREATE with it (about
+    # one start in two before the fix; five tries).
+    first_runs = []
+    for _ in range(5):
+        fresh = Node(new_lake(), A.port).start()
+        try:
+            sql(A.port, "CREATE TABLE orders (region VARCHAR, customer VARCHAR, amount DOUBLE)")
+            t = time.time()
+            try:
+                call(A.port, "POST", "/sql", b"CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full', lag = '1 hour') AS SELECT count(*) AS n FROM orders", timeout=15)
+                first_runs.append([round(time.time() - t, 2), sql(A.port, "SELECT n FROM hourly")])
+            except Exception as e:
+                first_runs.append([round(time.time() - t, 2), str(e)[:200]])
+        finally:
+            fresh.kill()
     checks = {
         "right after CREATE: each view == its query (its first run works it out)": all(made.values()),
         "ORDER BY … LIMIT, a window, DISTINCT, a subquery over its own table, a join with a median, a global aggregate, a keyed table's median, a sum asked == ad hoc after bulk and log INSERTs and upserts": all(inserted.values()),
@@ -3972,12 +3988,14 @@ def refreshed():
             "lag" in refused["lag"] and "ORDER BY" in refused["incremental"] and "EMIT FINAL" in refused["final"] and "'full'" in refused["nonsense"],
         "three nodes, rows written on followers through a leader kill: == ad hoc on every node; members worked out runs": full_on_three(),
         "a burst's last row is answered within a few seconds by a view whose runs take a second (ten apart while rows come in)": bool(burst) and burst < 5,
+        "on a lake with no commit yet, CREATE of a view with a lag answers with its first run's rows (five fresh lakes)":
+            all(r[1] == [{"n": 0}] and r[0] < 10 for r in first_runs),
     }
     ok = all(checks.values())
     print(json.dumps({"refreshed": checks, "ok": ok}, indent=1))
     if not ok:
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
-                          "shown": shown, "refused": refused, "burst_s": burst}, indent=1, default=str)[-12000:])
+                          "shown": shown, "refused": refused, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
 
