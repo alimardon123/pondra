@@ -463,6 +463,16 @@ def ask(n, v, ids=None):
                     continue
                 except Failed:
                     ids[r] = False
+        # (pondra.checks since 12-02, M19, and pondra.flows' count of them `checks`: asked under the old names an older node
+        # answers to)
+        now = {"expectations": "SELECT object AS view, rule AS expectation, condition, on_violation, failed_rows FROM pondra.checks",
+               "flows": "SELECT * EXCLUDE (checks), checks AS expectations FROM pondra.flows"}.get(name)
+        if now:
+            try:
+                out[name] = canonical(n.q(now))
+                continue
+            except Failed:
+                pass
         out[name] = canonical(n.q(sql))
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])
