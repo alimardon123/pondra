@@ -1,0 +1,769 @@
+//! A partial aggregate's groups found with a table of its own while they are few and their keys short. DataFusion finds
+//! the group of a row of two or more keys column by column (a hash of each, a probe, then each column compared in a
+//! pass of its own), and of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took
+//! 14.6 ns a row at SF10, a third of the query. Here a row's key is one 128-bit word a column, read once: a
+//! fixed-width value's bits, a string of 12 bytes or fewer its view (which holds all of it), NULL a word no value
+//! has; and its group is found with one hash and one probe of a table that stays in cache.
+//!
+//! The answer is the same: the same accumulators, made as DataFusion makes them, take the same rows, arguments and
+//! filters, and the output is the partial aggregate's (its group columns, then each accumulator's state). Past `most`
+//! groups, once more than half of `most / 2` or more rows began a group of their own (a sign of many), at a batch with a
+//! string longer than 12 bytes in a key, or where the memory pool refuses the table's growth,
+//! the groups so far go up as they are and the rest of the input, that batch first, goes to DataFusion's own partial
+//! aggregate: a partial aggregate may send a group up more than once (DataFusion's does when memory runs short), and
+//! the final one merges them.
+//!
+//! `FewGroupsExec` is the partial aggregate it was made from to everything that looks at a plan (its downcasts, name,
+//! text, properties), as `in_turn::InTurnExec` is its filter. `FewGroups` wraps each partial aggregate of one grouping
+//! set, of input in no order, with no limit, no dynamic filter and no DISTINCT or ordered aggregate, whose keys are of
+//! the types `Kind` takes and are two or more columns or a string one (one fixed-width key DataFusion finds about as
+//! fast); last of the physical rules.
+
+use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, BooleanArray, RecordBatch};
+use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::{internal_err, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::TaskContext;
+use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr::GroupsAccumulatorAdapter;
+use datafusion::physical_expr::OrderingRequirements;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{aggregate_expressions, evaluate_group_by, AggregateExec, AggregateMode};
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements, InputOrderMode, PhysicalExpr,
+    PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, Statistics, StatisticsArgs,
+};
+use futures::{StreamExt, TryStreamExt};
+use std::any::Any;
+use std::sync::{Arc, Mutex};
+
+/// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
+/// no longer stays in cache, and DataFusion's finds a group as fast.
+pub const MOST: usize = 1 << 13;
+
+/// How a key column's values become words.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// A value of this many bytes (an integer, a date, a time, a timestamp, a duration, a DECIMAL of up to 38 digits).
+    Fixed(usize),
+    Bool,
+    /// Strings or bytes as views.
+    View,
+}
+
+impl Kind {
+    fn of(t: &DataType) -> Option<Kind> {
+        use DataType::*;
+        Some(match t {
+            Int8 | UInt8 => Kind::Fixed(1),
+            Int16 | UInt16 => Kind::Fixed(2),
+            Int32 | UInt32 | Date32 | Time32(_) => Kind::Fixed(4),
+            Int64 | UInt64 | Date64 | Time64(_) | Timestamp(_, _) | Duration(_) => Kind::Fixed(8),
+            Decimal128(_, _) => Kind::Fixed(16),
+            Boolean => Kind::Bool,
+            Utf8View | BinaryView => Kind::View,
+            _ => return None,
+        })
+    }
+
+    /// The word of a NULL, which no value's word is: a fixed value fills at most 64 bits, or 127 for a DECIMAL (its 38
+    /// digits are less than 2^127, so it is never i128::MIN); a string's view has its length, at most 12, in its low
+    /// 32 bits.
+    fn null(self) -> u128 {
+        match self {
+            Kind::Fixed(16) => 1 << 127,
+            Kind::Fixed(_) => 1 << 64,
+            Kind::Bool => 2,
+            Kind::View => u32::MAX as u128,
+        }
+    }
+}
+
+/// The groups' keys, a word a key column each, and an open-addressed table of their numbers.
+struct Table {
+    keys: Vec<u128>,
+    hashes: Vec<u64>,
+    slots: Vec<u32>,
+    bits: u32,
+}
+
+const EMPTY: u32 = u32::MAX;
+
+impl Table {
+    fn new() -> Self {
+        Table { keys: vec![], hashes: vec![], slots: vec![EMPTY; 64], bits: 6 }
+    }
+
+    fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
+    fn size(&self) -> usize {
+        self.keys.capacity() * 16 + self.hashes.capacity() * 8 + self.slots.capacity() * 4
+    }
+
+    #[inline(always)]
+    fn hash(key: &[u128]) -> u64 {
+        let mut h = 0u64;
+        for w in key {
+            h = (h.rotate_left(5) ^ *w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h = (h.rotate_left(5) ^ (*w >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        h
+    }
+
+    /// Each row's group, numbered as they first come: its key is a word from each of `keys`.
+    fn assign(&mut self, keys: &[Src], rows: usize, groups: &mut Vec<usize>) {
+        groups.clear();
+        match keys.len() {
+            1 => self.assign_k::<1>(keys, rows, groups),
+            2 => self.assign_k::<2>(keys, rows, groups),
+            3 => self.assign_k::<3>(keys, rows, groups),
+            4 => self.assign_k::<4>(keys, rows, groups),
+            k => {
+                let mut key = vec![0u128; k];
+                for r in 0..rows {
+                    key.iter_mut().zip(keys).for_each(|(w, c)| *w = c.word(r));
+                    groups.push(self.find(&key) as usize);
+                }
+            }
+        }
+    }
+
+    fn assign_k<const K: usize>(&mut self, keys: &[Src], rows: usize, groups: &mut Vec<usize>) {
+        let keys: &[Src; K] = keys.try_into().expect("K columns");
+        for r in 0..rows {
+            let key: [u128; K] = std::array::from_fn(|j| keys[j].word(r));
+            groups.push(self.find(&key) as usize);
+        }
+    }
+
+    #[inline(always)]
+    fn find(&mut self, key: &[u128]) -> u32 {
+        let h = Self::hash(key);
+        let mask = (1usize << self.bits) - 1;
+        let mut i = (h >> (64 - self.bits)) as usize;
+        loop {
+            let s = self.slots[i];
+            if s == EMPTY {
+                return self.insert(i, h, key);
+            }
+            let at = s as usize;
+            let mut same = self.hashes[at] == h;
+            for (a, b) in self.keys[at * key.len()..(at + 1) * key.len()].iter().zip(key) {
+                same &= a == b;
+            }
+            if same {
+                return s;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert(&mut self, i: usize, h: u64, key: &[u128]) -> u32 {
+        let g = self.hashes.len() as u32;
+        self.keys.extend_from_slice(key);
+        self.hashes.push(h);
+        self.slots[i] = g;
+        if self.hashes.len() * 2 > self.slots.len() {
+            self.bits += 1;
+            self.slots = vec![EMPTY; 1 << self.bits];
+            let mask = (1usize << self.bits) - 1;
+            for (g, h) in self.hashes.iter().enumerate() {
+                let mut i = (h >> (64 - self.bits)) as usize;
+                while self.slots[i] != EMPTY {
+                    i = (i + 1) & mask;
+                }
+                self.slots[i] = g as u32;
+            }
+        }
+        g
+    }
+}
+
+/// Where one batch's words of a key column come from: its values as they are (a view of 12 bytes or fewer is the
+/// string's word as it stands), or words worked out for it (where it has NULLs).
+enum Src<'a> {
+    U8(&'a [u8]),
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+    U64(&'a [u64]),
+    I128(&'a [i128]),
+    Bool(BooleanBuffer),
+    Words(&'a [u128]),
+}
+
+impl Src<'_> {
+    #[inline(always)]
+    fn word(&self, r: usize) -> u128 {
+        match self {
+            Src::U8(v) => v[r] as u128,
+            Src::U16(v) => v[r] as u128,
+            Src::U32(v) => v[r] as u128,
+            Src::U64(v) => v[r] as u128,
+            Src::I128(v) => v[r] as u128,
+            Src::Bool(v) => v.value(r) as u128,
+            Src::Words(v) => v[r],
+        }
+    }
+}
+
+/// A view column's views: its strings of 12 bytes or fewer are their own words (their bytes past their length are
+/// zeros, as Arrow writes them; were they not, one string would be two groups here, which the final aggregate merges).
+fn views(c: &ArrayRef) -> &[u128] {
+    match c.data_type() {
+        DataType::Utf8View => c.as_string_view().views(),
+        _ => c.as_binary_view().views(),
+    }
+}
+
+/// An aggregate's accumulator, its arguments and its FILTER, as DataFusion's partial aggregate has them.
+struct Acc {
+    args: Vec<Arc<dyn PhysicalExpr>>,
+    filter: Option<Arc<dyn PhysicalExpr>>,
+    groups: Box<dyn GroupsAccumulator>,
+}
+
+/// An aggregate's accumulator of all groups, as DataFusion makes it (its `create_group_accumulator`).
+fn accumulator(a: &Arc<AggregateFunctionExpr>) -> Result<Box<dyn GroupsAccumulator>> {
+    if a.groups_accumulator_supported() {
+        return a.create_groups_accumulator();
+    }
+    let a = a.clone();
+    Ok(Box::new(GroupsAccumulatorAdapter::new(move || a.create_accumulator())))
+}
+
+/// One partition's run: its groups' keys and the accumulators.
+struct Run {
+    shown: Arc<dyn ExecutionPlan>,
+    kinds: Vec<Kind>,
+    table: Table,
+    accs: Vec<Acc>,
+    /// Each key column's words where they are worked out (`Src::Words`).
+    worked: Vec<Vec<u128>>,
+    groups: Vec<usize>,
+    memory: MemoryReservation,
+    baseline: BaselineMetrics,
+}
+
+impl Run {
+    fn size(&self) -> usize {
+        self.table.size() + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
+    }
+
+    /// One batch's rows into their groups and the accumulators; false, with nothing taken, where a key has a string
+    /// longer than 12 bytes.
+    fn take(&mut self, batch: &RecordBatch) -> Result<bool> {
+        let rows = batch.num_rows();
+        let Some(agg) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
+        let Some(keys) = evaluate_group_by(agg.group_expr(), batch)?.into_iter().next() else { return internal_err!("a partial aggregate with no grouping set") };
+        let mut plain = Vec::with_capacity(keys.len());
+        for (j, c) in keys.iter().enumerate() {
+            match self.work(j, c) {
+                Some(p) => plain.push(p),
+                None => return Ok(false),
+            }
+        }
+        let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
+        let srcs: Vec<Src> = (0..keys.len())
+            .map(|j| {
+                let (d, at) = (&data[j], data[j].offset());
+                match (plain[j], self.kinds[j]) {
+                    (false, _) => Src::Words(&self.worked[j][..rows]),
+                    (true, Kind::Fixed(1)) => Src::U8(&d.buffers()[0].typed_data::<u8>()[at..at + rows]),
+                    (true, Kind::Fixed(2)) => Src::U16(&d.buffers()[0].typed_data::<u16>()[at..at + rows]),
+                    (true, Kind::Fixed(4)) => Src::U32(&d.buffers()[0].typed_data::<u32>()[at..at + rows]),
+                    (true, Kind::Fixed(8)) => Src::U64(&d.buffers()[0].typed_data::<u64>()[at..at + rows]),
+                    (true, Kind::Fixed(_)) => Src::I128(&d.buffers()[0].typed_data::<i128>()[at..at + rows]),
+                    (true, Kind::Bool) => Src::Bool(BooleanBuffer::new(d.buffers()[0].clone(), at, rows)),
+                    (true, Kind::View) => Src::Words(views(&keys[j])),
+                }
+            })
+            .collect();
+        self.table.assign(&srcs, rows, &mut self.groups);
+        let total = self.table.len();
+        for acc in &mut self.accs {
+            let args = acc.args.iter().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).collect::<Result<Vec<_>>>()?;
+            let filter = acc.filter.as_ref().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).transpose()?;
+            acc.groups.update_batch(&args, &self.groups, filter.as_ref().map(|f| f.as_boolean()), total)?;
+        }
+        Ok(true)
+    }
+
+    /// Whether key column `j`'s values are its words as they stand (it has no NULLs); otherwise its words worked out
+    /// into `worked[j]`. None where it has a string longer than 12 bytes.
+    fn work(&mut self, j: usize, column: &ArrayRef) -> Option<bool> {
+        let kind = self.kinds[j];
+        if kind == Kind::View && views(column).iter().zip(0..).any(|(v, r)| *v as u32 > 12 && column.is_valid(r)) {
+            return None;
+        }
+        let Some(nulls) = column.logical_nulls().filter(|n| n.null_count() > 0) else { return Some(true) };
+        let words = &mut self.worked[j];
+        words.clear();
+        match kind {
+            Kind::Fixed(width) => {
+                let data = column.to_data();
+                let values = &data.buffers()[0].as_slice()[data.offset() * width..];
+                match width {
+                    1 => words.extend(values.iter().take(column.len()).map(|v| *v as u128)),
+                    2 => words.extend(values.chunks_exact(2).take(column.len()).map(|v| u16::from_le_bytes([v[0], v[1]]) as u128)),
+                    4 => words.extend(values.chunks_exact(4).take(column.len()).map(|v| u32::from_le_bytes(v.try_into().expect("4")) as u128)),
+                    8 => words.extend(values.chunks_exact(8).take(column.len()).map(|v| u64::from_le_bytes(v.try_into().expect("8")) as u128)),
+                    _ => words.extend(values.chunks_exact(16).take(column.len()).map(|v| u128::from_le_bytes(v.try_into().expect("16")))),
+                }
+            }
+            Kind::Bool => words.extend(column.as_boolean().values().iter().map(|b| b as u128)),
+            Kind::View => words.extend_from_slice(views(column)),
+        }
+        let null = kind.null();
+        nulls.iter().zip(words.iter_mut()).filter(|(valid, _)| !valid).for_each(|(_, w)| *w = null);
+        Some(false)
+    }
+
+    /// The groups' key columns and accumulators' states, `size` rows a batch.
+    fn emit(&mut self, schema: &SchemaRef, size: usize) -> Result<Vec<RecordBatch>> {
+        let n = self.table.len();
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let k = self.kinds.len();
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        for (j, kind) in self.kinds.iter().enumerate() {
+            let words: Vec<u128> = (0..n).map(|g| self.table.keys[g * k + j]).collect();
+            columns.push(column(*kind, schema.field(j).data_type(), &words)?);
+        }
+        for acc in &mut self.accs {
+            columns.extend(acc.groups.state(EmitTo::All)?);
+        }
+        let batch = RecordBatch::try_new(schema.clone(), columns)?;
+        self.baseline.record_output(n);
+        let size = size.max(1);
+        Ok((0..n).step_by(size).map(|o| batch.slice(o, size.min(n - o))).collect())
+    }
+}
+
+/// A key column of the groups from their words, of the type `t` the aggregate gives it. Strings are written again
+/// from their bytes, so their views are as Arrow writes them.
+fn column(kind: Kind, t: &DataType, words: &[u128]) -> Result<ArrayRef> {
+    let null = kind.null();
+    let nulls = words.iter().any(|w| *w == null).then(|| NullBuffer::from_iter(words.iter().map(|w| *w != null)));
+    Ok(match kind {
+        Kind::Fixed(width) => {
+            let mut values = MutableBuffer::new(words.len() * width);
+            words.iter().for_each(|w| values.extend_from_slice(&(if *w == null { 0 } else { *w }).to_le_bytes()[..width]));
+            datafusion::arrow::array::make_array(ArrayData::try_new(t.clone(), words.len(), nulls.map(|n| n.into_inner().into_inner()), 0, vec![values.into()], vec![])?)
+        }
+        Kind::Bool => Arc::new(BooleanArray::from_iter(words.iter().map(|w| (*w != null).then_some(*w == 1)))),
+        Kind::View => {
+            let b: BinaryViewArray = words.iter().map(|w| (*w != null).then(|| w.to_le_bytes()[4..4 + *w as u32 as usize].to_vec())).collect();
+            match t {
+                DataType::Utf8View => Arc::new(b.to_string_view()?),
+                _ => Arc::new(b),
+            }
+        }
+    })
+}
+
+/// The input left once a run hands on: DataFusion's partial aggregate reads it as its child.
+struct Rest {
+    rows: Mutex<Option<SendableRecordBatchStream>>,
+    properties: Arc<PlanProperties>,
+}
+
+impl std::fmt::Debug for Rest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Rest")
+    }
+}
+
+impl DisplayAs for Rest {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Rest")
+    }
+}
+
+impl ExecutionPlan for Rest {
+    fn name(&self) -> &str {
+        "Rest"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(&self, _: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        match self.rows.lock().expect("rows").take() {
+            Some(rows) => Ok(rows),
+            None => internal_err!("a few groups' rest of rows read twice"),
+        }
+    }
+}
+
+/// A partial aggregate whose groups are found with a table of its own while they are few, shown as the aggregate it
+/// was made from (the module's doc).
+#[derive(Debug)]
+pub struct FewGroupsExec {
+    shown: Arc<dyn ExecutionPlan>,
+    kinds: Vec<Kind>,
+    most: usize,
+    metrics: ExecutionPlanMetricsSet,
+    /// The aggregates each partition handed its rows on to, so what they did shows with what this did.
+    handed: Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>,
+}
+
+impl FewGroupsExec {
+    /// `plan` (a partial `AggregateExec` the module's doc names) with groups found here while there are `most` or
+    /// fewer; None for any other plan.
+    pub fn of(plan: Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Self>> {
+        let Some(a) = plan.downcast_ref::<AggregateExec>() else { return Ok(None) };
+        let g = a.group_expr();
+        if *a.mode() != AggregateMode::Partial
+            || !g.is_single()
+            || g.expr().is_empty()
+            || a.limit_options().is_some()
+            || !a.dynamic_expressions_produced().is_empty()
+            || *a.input_order_mode() != InputOrderMode::Linear
+            || a.aggr_expr().iter().any(|e| e.is_distinct() || !e.order_bys().is_empty())
+        {
+            return Ok(None);
+        }
+        let schema = g.group_schema(&a.input_schema())?;
+        let Some(kinds) = schema.fields().iter().map(|f| Kind::of(f.data_type())).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        if kinds.len() < 2 && kinds != [Kind::View] {
+            return Ok(None);
+        }
+        Ok(Some(FewGroupsExec { shown: plan, kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
+    }
+
+    fn run(&self, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
+        let Some(a) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
+        let args = aggregate_expressions(a.aggr_expr(), a.mode(), a.group_expr().num_group_exprs())?;
+        let accs = a
+            .aggr_expr()
+            .iter()
+            .zip(args)
+            .zip(a.filter_expr())
+            .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: accumulator(e)? }))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Run {
+            shown: self.shown.clone(),
+            kinds: self.kinds.clone(),
+            table: Table::new(),
+            accs,
+            worked: self.kinds.iter().map(|_| vec![]).collect(),
+            groups: vec![],
+            memory: MemoryConsumer::new(format!("FewGroups[{partition}]")).register(ctx.memory_pool()),
+            baseline: BaselineMetrics::new(&self.metrics, partition),
+        })
+    }
+}
+
+impl DisplayAs for FewGroupsExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.shown.fmt_as(t, f)
+    }
+}
+
+impl ExecutionPlan for FewGroupsExec {
+    fn name(&self) -> &str {
+        self.shown.name()
+    }
+
+    fn downcast_delegate(&self) -> Option<&dyn ExecutionPlan> {
+        Some(self.shown.as_ref())
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.shown.properties()
+    }
+
+    fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        self.shown.apply_expressions(f)
+    }
+
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        self.shown.input_distribution_requirements()
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        self.shown.required_input_ordering()
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        self.shown.maintains_input_order()
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        self.shown.benefits_from_input_partitioning()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.shown.children()
+    }
+
+    /// The aggregate over `children`, its groups found here again (a fresh run's metrics too: `reset_state` comes here).
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        let agg = self.shown.clone().replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?;
+        Ok(match FewGroupsExec::of(agg.clone(), self.most)? {
+            Some(again) => Arc::new(again),
+            None => agg,
+        })
+    }
+
+    fn execute(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let mut input = self.shown.children()[0].execute(partition, ctx.clone())?;
+        let mut run = self.run(partition, &ctx)?;
+        let (shown, schema, most, size) = (self.shown.clone(), self.shown.schema(), self.most, ctx.session_config().batch_size());
+        let handed = MetricBuilder::new(&self.metrics).counter("handed_on", partition);
+        let groups = MetricBuilder::new(&self.metrics).counter("groups", partition);
+        let elapsed = run.baseline.elapsed_compute().clone();
+        let handed_to = self.handed.clone();
+        let out_schema = schema.clone();
+        let out = futures::stream::once(async move {
+            let mut seen = 0;
+            while let Some(batch) = input.next().await {
+                let batch = batch?;
+                let timer = elapsed.timer();
+                let took = run.take(&batch)?;
+                seen += batch.num_rows();
+                // (past `most` groups, or a sign there will be: once half as many rows have come, more than half of them
+                // began a group of their own, so TPC-DS q01's customers by store go on after a batch, not after two)
+                let many = run.table.len() > most || seen >= most / 2 && run.table.len() * 2 > seen;
+                let over = !took || many || run.memory.try_resize(run.size()).is_err();
+                timer.done();
+                if over {
+                    groups.add(run.table.len());
+                    handed.add(1);
+                    let head = run.emit(&out_schema, size)?;
+                    drop(run);
+                    let left = if took { None } else { Some(Ok(batch)) };
+                    let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(input.schema(), futures::stream::iter(left).chain(input)));
+                    let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: shown.children()[0].properties().clone() });
+                    let agg = shown.replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?;
+                    handed_to.lock().unwrap().push(agg.clone());
+                    let rest = agg.execute(partition, ctx)?;
+                    return Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(head.into_iter().map(Ok)).chain(rest).boxed());
+                }
+            }
+            groups.add(run.table.len());
+            let out = run.emit(&out_schema, size)?;
+            Ok(futures::stream::iter(out.into_iter().map(Ok)).boxed())
+        })
+        .try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
+    }
+
+    /// Its own metrics, and those of the aggregates it handed rows on to (EXPLAIN ANALYZE adds them up by name).
+    fn metrics(&self) -> Option<MetricsSet> {
+        let mut all = self.metrics.clone_inner();
+        for plan in self.handed.lock().unwrap().iter() {
+            plan.metrics().iter().flat_map(|m| m.iter()).for_each(|m| all.push(m.clone()));
+        }
+        Some(all)
+    }
+
+    #[allow(deprecated)]
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        self.shown.partition_statistics(partition)
+    }
+
+    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
+        self.shown.statistics_from_inputs(input_stats, args)
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        self.shown.child_stats_requests(partition)
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        self.shown.cardinality_effect()
+    }
+}
+
+/// Each partial aggregate the module's doc names finds its groups with a table of its own while they are `most` or
+/// fewer.
+#[derive(Debug)]
+pub struct FewGroups {
+    pub most: usize,
+}
+
+impl Default for FewGroups {
+    fn default() -> Self {
+        FewGroups { most: MOST }
+    }
+}
+
+impl PhysicalOptimizerRule for FewGroups {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|p| {
+            if (p.as_ref() as &dyn Any).is::<FewGroupsExec>() {
+                return Ok(Transformed::no(p));
+            }
+            Ok(match FewGroupsExec::of(p.clone(), self.most)? {
+                Some(f) => Transformed::yes(Arc::new(f) as Arc<dyn ExecutionPlan>),
+                None => Transformed::no(p),
+            })
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "few_groups"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{Date32Array, Decimal128Array, Float64Array, Int32Array, StringArray, StringViewArray};
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_plan::displayable;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    /// 2,000 rows: `a` 0..2000, `n` with NULLs, `d` dates, `p` prices, `s` short strings (an empty one, NULLs), `l`
+    /// strings of 12 bytes and fewer with longer ones from row 1,500 on (NULLs), `b` booleans, `m` DECIMALs, `o` `s`
+    /// by offsets.
+    fn table() -> RecordBatch {
+        let rows = 0..2000i32;
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("n", DataType::Int32, true),
+            Field::new("d", DataType::Date32, false),
+            Field::new("p", DataType::Float64, false),
+            Field::new("s", DataType::Utf8View, true),
+            Field::new("l", DataType::Utf8View, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("m", DataType::Decimal128(15, 2), false),
+            Field::new("o", DataType::Utf8, true),
+        ]);
+        let short = |i: i32| (i % 5 != 0).then(|| ["x", "y", "xz", ""][i as usize % 4]);
+        let long = |i: i32| (i % 11 != 0).then(|| if i < 1500 { ["SAUDI ARABIA", "PERU", "x"][i as usize % 3] } else { ["UNITED KINGDOM", "UNITED STATES"][i as usize % 2] });
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(rows.clone().collect::<Vec<_>>())),
+            Arc::new(Int32Array::from(rows.clone().map(|i| (i % 7 != 0).then_some(i * 31 % 5)).collect::<Vec<_>>())),
+            Arc::new(Date32Array::from(rows.clone().map(|i| 19_000 + i * 17 % 3).collect::<Vec<_>>())),
+            Arc::new(Float64Array::from(rows.clone().map(|i| (i * 13 % 101) as f64 / 4.0).collect::<Vec<_>>())),
+            Arc::new(StringViewArray::from(rows.clone().map(short).collect::<Vec<_>>())),
+            Arc::new(StringViewArray::from(rows.clone().map(long).collect::<Vec<_>>())),
+            Arc::new(BooleanArray::from(rows.clone().map(|i| (i % 13 != 0).then_some(i % 3 == 0)).collect::<Vec<_>>())),
+            Arc::new(Decimal128Array::from(rows.clone().map(|i| (i as i128 % 4) * 125 - 200).collect::<Vec<_>>()).with_precision_and_scale(15, 2).unwrap()),
+            Arc::new(StringArray::from(rows.map(short).collect::<Vec<_>>())),
+        ];
+        RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+    }
+
+    /// A session as the engine's, in 100-row batches, with `FewGroups` keeping `most` groups, or without it.
+    fn session(most: Option<usize>) -> SessionContext {
+        let rules = crate::optimize::physical_rules()
+            .into_iter()
+            .filter_map(|r| match (r.name() == "few_groups", most) {
+                (false, _) => Some(r),
+                (true, Some(most)) => Some(Arc::new(FewGroups { most }) as Arc<dyn PhysicalOptimizerRule + Send + Sync>),
+                (true, None) => None,
+            })
+            .collect();
+        let state = SessionStateBuilder::new()
+            .with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(2).with_batch_size(100)))
+            .with_default_features()
+            .with_analyzer_rules(crate::optimize::analyzer_rules())
+            .with_optimizer_rules(crate::optimize::rules())
+            .with_physical_optimizer_rules(rules)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        let t = table();
+        let parts: Vec<Vec<RecordBatch>> = (0..4).map(|i| vec![t.slice(i * 500, 500)]).collect();
+        ctx.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(t.schema(), parts).unwrap())).unwrap();
+        ctx
+    }
+
+    fn few(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        let here = usize::from((plan.as_ref() as &dyn Any).is::<FewGroupsExec>());
+        here + plan.children().into_iter().map(few).sum::<usize>()
+    }
+
+    /// The rows each aggregate whose groups are found here says it sent up, with those of the aggregates it handed on to.
+    fn sent(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
+        let here = (plan.as_ref() as &dyn Any).is::<FewGroupsExec>().then(|| plan.metrics().and_then(|m| m.output_rows()).unwrap_or(0));
+        here.into_iter().chain(plan.children().into_iter().flat_map(sent)).collect()
+    }
+
+    /// The query's plan text, its rows, and how many of its aggregates find their groups here (each says what it sent
+    /// up, handed on or not).
+    async fn run(ctx: SessionContext, sql: &str) -> (String, String, usize) {
+        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        let n = few(&plan);
+        let rows = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+        assert!(sent(&plan).iter().all(|&r| r > 0), "{sql}: {:?}", sent(&plan));
+        (text, datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string(), n)
+    }
+
+    /// A partial aggregate of the keys the module's doc names finds its groups here, and the query's rows and plan text
+    /// are DataFusion's: keys of every kind (strings short, empty, of 12 bytes, NULL; booleans, dates, DECIMALs,
+    /// integers), one to five of them, aggregates with FILTERs and others; strings longer than 12 bytes from some
+    /// batch on, where the rest goes to DataFusion's; the same past the groups it keeps (here 50); a COUNT(DISTINCT)
+    /// as the two groupings DataFusion makes of it. One integer key, strings by offsets, and a median
+    /// (`held::HeldValues` keeps its values) are left as they were.
+    #[tokio::test]
+    async fn few_groups_answer_as_datafusions_aggregate() {
+        for (sql, n) in [
+            ("SELECT s, n, count(*), sum(a), avg(p), min(l), max(d) FROM t GROUP BY s, n ORDER BY s, n", 1),
+            ("SELECT s, b, sum(m), count(n) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 1),
+            ("SELECT l, count(*) FILTER (WHERE a > 100), sum(p) FROM t GROUP BY l ORDER BY l", 1),
+            ("SELECT l, m, d FROM t GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", 1),
+            ("SELECT a % 7 k, n, d, b, s, count(*) FROM t GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5", 1),
+            ("SELECT arrow_cast(s, 'BinaryView') x, l, approx_distinct(a), max(s) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 1),
+            ("SELECT a, s, count(*), sum(m) FROM t GROUP BY a, s ORDER BY a, s", 1),
+            ("SELECT l, a % 300 k, count(*) FROM t WHERE n IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2", 1),
+            ("SELECT s, count(DISTINCT a) FROM t GROUP BY s ORDER BY s", 2),
+            ("SELECT n, count(*) FROM t GROUP BY n ORDER BY n", 0),
+            ("SELECT o, count(*) FROM t GROUP BY o ORDER BY o", 0),
+            ("SELECT s, b, median(a) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 0),
+        ] {
+            let plain = run(session(None), sql).await;
+            assert_eq!(plain.2, 0, "{sql}");
+            for most in [MOST, 50] {
+                let (text, rows, found) = run(session(Some(most)), sql).await;
+                assert_eq!(found, n, "{sql}: {text}");
+                assert_eq!(text, plain.0, "{sql}");
+                assert_eq!(rows, plain.1, "{sql} (most {most})");
+            }
+        }
+    }
+
+    /// A NULL's word is no value's: not a fixed value's of 64 bits, a DECIMAL's of 38 digits, a boolean's, nor a view's
+    /// of up to 12 bytes.
+    #[test]
+    fn a_null_is_no_value() {
+        assert_ne!(Kind::Fixed(8).null(), u64::MAX as u128);
+        assert_ne!(Kind::Fixed(16).null(), (-(10i128.pow(38) - 1)) as u128);
+        assert!(Kind::Bool.null() > 1);
+        assert!(Kind::View.null() as u32 > 12);
+    }
+}

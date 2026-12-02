@@ -36,6 +36,7 @@ def expr(sql):
     if text == "*":  # (every column, no expression: `count(expr("*"))`)
         e = sql_expr(text)
         return Column(e.sql, e.name or text)
+    _zone_unread("expr")
     m = _ALIAS.fullmatch(sql)
     if m and _balanced(m.group(1)):
         text, name = m.group(1).strip(), m.group(2)
@@ -803,6 +804,58 @@ def _utf8_valid(name):
 validate_utf8, try_validate_utf8 = _utf8_valid("validate_utf8"), _utf8_valid("try_validate_utf8")
 
 
+def _xpath(name):
+    """`xpath` and its kin: an XPath 1.0 path, a literal (`F.lit('a/b/text()')`), evaluated on the XML text of each row, as
+    Spark's; the node's `spark_<name>`, which refuses text that isn't XML."""
+    def go(xml, path):
+        x, p = _col(xml), _col(path)
+        return Column(f"spark_{name}({x.sql}, {p.sql})", f"{name}({x._name}, {p._name})")
+    go.__name__ = name
+    return go
+
+
+xpath, xpath_boolean, xpath_double, xpath_number, xpath_float, xpath_int, xpath_long, xpath_short, xpath_string = (
+    _xpath(n) for n in ("xpath", "xpath_boolean", "xpath_double", "xpath_number", "xpath_float", "xpath_int", "xpath_long",
+                        "xpath_short", "xpath_string"))
+
+
+def _xml_options(options):
+    """An XML function's options as the node's literal map, `map(make_array(k, …), make_array(v, …))`: Spark's text (a bool
+    as `true` or `false`). The node reads the options Spark's XML functions have, and refuses the others by name."""
+    if not options:
+        return ""
+    keys = ", ".join(_lit(str(k)).sql for k in options)
+    values = ", ".join(_lit(str(v).lower() if isinstance(v, bool) else str(v)).sql for v in options.values())
+    return f", map(make_array({keys}), make_array({values}))"
+
+
+def schema_of_xml(xml, options=None):
+    """PySpark's schema_of_xml: the DDL Spark infers from a literal XML text (`STRUCT<a: BIGINT>`), the node's
+    `spark_schema_of_xml`. from_xml reads it as its schema."""
+    x = _lit(xml) if isinstance(xml, str) else xml
+    return Column(f"spark_schema_of_xml({x.sql}{_xml_options(options)})", f"schema_of_xml({x._name})")
+
+
+def from_xml(col, schema, options=None):
+    """PySpark's from_xml: each row's XML text read as the schema, the node's `spark_from_xml`. The schema is a DDL string
+    (`STRUCT<a: BIGINT>`, `a BIGINT`), a StructType, or schema_of_xml of a literal: a literal, as Spark's."""
+    if isinstance(schema, Column):
+        s = schema
+    elif isinstance(schema, str) or hasattr(schema, "fields"):
+        s = _lit(_json_ddl(schema))
+    else:
+        raise TypeError(f"from_xml(col, schema): the schema is a DDL string, a StructType or schema_of_xml(…), not {type(schema).__name__}")
+    x = _col(col)
+    return Column(f"spark_from_xml({x.sql}, {s.sql}{_xml_options(options)})", f"from_xml({x._name})")
+
+
+def to_xml(col, options=None):
+    """PySpark's to_xml: a struct as XML text, its fields a line each (`rowTag` names its element), the node's
+    `spark_to_xml`."""
+    x = _col(col)
+    return Column(f"spark_to_xml({x.sql}{_xml_options(options)})", f"to_xml({x._name})")
+
+
 # A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
 _ZONE = re.compile(r"(?:[A-Za-z][A-Za-z_]*(?:/[A-Za-z0-9_+-]+)+|UTC|GMT|[+-]\d\d:?\d\d)$")
 # The short names Spark reads as Java does (`ZoneId.SHORT_IDS`): each one's zone id.
@@ -843,6 +896,17 @@ def _session_zone():
     zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
     zone = _SHORT_ZONES.get(zone, zone) if zone else None
     return None if zone is None or zone in _UTC else zone
+
+
+def _zone_unread(what):
+    """Spark SQL text (`spark.sql`, `expr`, `selectExpr`, a filter's text) is read by the node's Spark front, which doesn't
+    apply the session's zone yet: in one that isn't UTC, its text and parts would be read as UTC's and its fields be UTC's,
+    and then be shown in the zone (the 12-02 audit's H2). So it is refused there, until the node's front reads the zone."""
+    z = _session_zone()
+    if z is not None:
+        raise NotImplementedError(f"{what} with spark.sql.session.timeZone {z}: Spark SQL text doesn't read the session's time zone "
+                                  "yet, so its timestamps would be UTC's; write it with F's functions, which read the zone, or set "
+                                  "the zone to UTC")
 
 
 def _wall(sql):
@@ -2240,14 +2304,12 @@ def try_make_timestamp_ntz(years, months, days, hours, mins, secs):
 
 
 def current_timezone():
-    """The session's zone: set with spark.sql.session.timeZone. Unset, it is the machine's, which pondra doesn't read."""
+    """The session's zone, set with spark.sql.session.timeZone: UTC where it isn't set, as every function reads it (Spark's
+    is the machine's, which pondra doesn't read)."""
     from . import SparkSession
     session = SparkSession._active
     zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
-    if zone is None:
-        raise NotImplementedError("current_timezone(): the session's zone is the machine's, which pondra doesn't read; "
-                                  "set spark.sql.session.timeZone")
-    return Column(_lit(zone).sql, "current_timezone()")
+    return Column(_lit(zone or "UTC").sql, "current_timezone()")
 
 
 def date_from_unix_date(days):

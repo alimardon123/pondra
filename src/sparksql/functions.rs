@@ -23,6 +23,8 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::engine::Functions>().add("spark", add);
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::pass());
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::tree_pass());
+        r.section_mut::<crate::passes::Passes>().add(crate::sparksql::schemas_pass());
+        r.section_mut::<crate::front::Trees>().add(crate::sparksql::schemas_tree_pass());
         r.section_mut::<crate::languages::Languages>().add(&crate::sparksql::LANGUAGE);
     },
 };
@@ -60,6 +62,10 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
     ctx.register_udaf(super::moments::SparkProduct::udaf());
+    super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a))); });
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkSchemaOfXml::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkToXml::new()));
     ctx
 }
 
@@ -97,6 +103,8 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["reverse", "decode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
+    names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
+    names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
