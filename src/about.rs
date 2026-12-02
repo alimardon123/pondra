@@ -592,6 +592,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         Some(col) => {
             let Some(stored) = m.stored(col).map(str::to_string) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
             let about = changed(m.col(&stored).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default(), &c);
+            m.listed_now(); // (an entry written before the lake rose to format 6 is read in format 5's shape, which has no place for it)
             m.set_about(&stored, about.clone());
             (about, crate::objects::comment_key("column", &format!("{name}/{stored}"))) // (a table's columns by their stored names)
         }
@@ -691,6 +692,9 @@ pub async fn before_replace(lake: &Lake, name: &str) -> Result<Option<(About, Ve
 /// Leader, once the new one is made: `before_replace`'s meaning put on it, for its columns still there by name.
 pub async fn carry(lake: &Lake, name: &str, (own, columns): (About, Vec<(String, About)>)) -> Result<()> {
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(()) };
+    if !columns.is_empty() {
+        m.listed_now(); // (its columns' meaning is held in the list alone: `TableMeta::listed_now`)
+    }
     for (column, about) in columns {
         if let Some(stored) = m.stored(&column).map(str::to_string) {
             m.set_about(&stored, about);
