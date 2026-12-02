@@ -77,12 +77,15 @@ pub(crate) enum Cmd {
         /// When a write is acknowledged. `durable`: once it is in the bucket (one object-store
         /// write: a millisecond on local disk, 100s of ms on S3 or R2). `replicated`: once
         /// `--replicas` nodes hold it — the leader in memory, followers on local disk — which
-        /// takes milliseconds on any storage; it reaches the bucket a moment later. Give every
-        /// node the same setting (any of them may lead).
-        #[arg(long, default_value = "durable", value_parser = ["durable", "replicated"])]
+        /// takes milliseconds on any storage; it reaches the bucket a moment later, and is lost
+        /// only if every node holding it dies before then. `auto`: replicated once the lake has 3
+        /// or more nodes, durable until then. `SHOW ack` says which holds now. Give every node the
+        /// same setting (any of them may lead).
+        #[arg(long, default_value = "auto", value_parser = ["auto", "durable", "replicated"])]
         ack: String,
-        /// With `--ack replicated`: how many nodes hold a write before it's acknowledged (the
-        /// leader is one). Until enough followers are up, writes are acknowledged once durable.
+        /// With `--ack replicated` (or `auto` in a lake of 3 or more nodes): how many nodes hold a
+        /// write before it's acknowledged (the leader is one). Until enough followers are up, writes
+        /// are acknowledged once durable.
         #[arg(long, default_value_t = 2)]
         replicas: usize,
         /// Also speak the Postgres wire protocol here (e.g. 0.0.0.0:5432): psql, drivers, BI tools.
@@ -169,6 +172,37 @@ pub(crate) enum Cmd {
         #[arg(long, default_value = "table", value_parser = clap::builder::PossibleValuesParser::new(crate::answer::format_names()))]
         format: String,
         query: String,
+    },
+    /// Work out a view's measures by name: `pondra measures --lake lake sales revenue --by region`. Prints the query it
+    /// writes (to stderr), then its answer, as `pondra sql` does.
+    Measures {
+        /// The lake: a folder, s3://bucket/prefix, or `:memory:` for one held in this process's memory for its statements.
+        #[arg(long, visible_alias = "lake")]
+        dir: String,
+        /// Other lakes to read as `name.table` (`name=dir`, repeatable).
+        #[arg(long)]
+        attach: Vec<String>,
+        /// How the answer is printed: `table` for people; for a program `agent` (columns once, rows as arrays, within 32 KB),
+        /// `json`, `csv` or another format of `POST /sql?format=`, alone on stdout (what the statement printed goes to stderr).
+        #[arg(long, default_value = "table", value_parser = clap::builder::PossibleValuesParser::new(crate::answer::format_names()))]
+        format: String,
+        /// The view, as SQL names it (`sales`, `crm.sales`).
+        view: String,
+        /// Its measures, by name (one or more).
+        #[arg(required = true)]
+        measures: Vec<String>,
+        /// A column to break the measures down by (repeatable).
+        #[arg(long)]
+        by: Vec<String>,
+        /// A condition on the rows, as SQL: `--where "status = 'paid'"`.
+        #[arg(long = "where", value_name = "CONDITION")]
+        filter: Option<String>,
+        /// An order by a measure or a column, `name [DESC]` (repeatable).
+        #[arg(long)]
+        order: Vec<String>,
+        /// At most this many rows.
+        #[arg(long)]
+        limit: Option<i64>,
     },
     /// Back a lake up into a lake of its own: `pondra backup s3://b/prod s3://b/backups/prod`. Run
     /// again, it copies only what changed since, and keeps what earlier runs need for
@@ -480,7 +514,8 @@ async fn run() -> anyhow::Result<()> {
             // its children get them too (a folder of lakes' databases, `pondra lead`). A setting not on the command line is
             // the environment's, else its default, as anywhere.
             let mut given = flags(matches.subcommand_matches("serve").expect("serve's own"));
-            given.push(("PONDRA_REPLICAS", if ack == "replicated" { replicas.max(1) } else { 1 }.to_string()));
+            given.push(("PONDRA_REPLICAS", if ack == "durable" { 1 } else { replicas.max(1) }.to_string()));
+            given.push(("PONDRA_ACK", ack.clone()));
             given.extend(idle_exit.map(|s| ("PONDRA_IDLE_EXIT_SECS", s.to_string())));
             env::give(given)?;
             // A lake, or a folder of lakes (each a database: `dbserver.rs`), by what the path holds.
@@ -682,6 +717,11 @@ async fn run() -> anyhow::Result<()> {
             }
         }
         Cmd::Sql { dir, query, attach: attached, format } => sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached, &format).await?, // (`:memory:`: in this process's memory, as `serve`'s)
+        Cmd::Measures { dir, attach: attached, format, view, measures, by, filter, order, limit } => {
+            let query = crate::measure_query::sql(&crate::measure_query::Ask { view, measures, by, filter, order, limit })?;
+            eprintln!("{query}"); // (the query written, first: its answer follows on stdout, as `pondra sql` gives it)
+            sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached, &format).await?
+        }
         Cmd::Token { dir, user, name } => {
             let here = node::native(false); // (a command of its own, not a guest: as `pondra lead`)
             let Ok(lake) = store::Lake::open(&dir, false, false, here.clone()).await else { anyhow::bail!("no lake at {dir} (pondra token takes a lake's folder, or its s3:// prefix)") };

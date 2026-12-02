@@ -47,6 +47,16 @@ def since(v, first):
     return version(v) >= version(first)
 
 
+_RELEASES = {}
+
+
+def release_of(bin):
+    """The release a binary says it is (`pondra --version`): what `build` may write with it."""
+    if bin not in _RELEASES:
+        _RELEASES[bin] = subprocess.run([bin, "--version"], capture_output=True, text=True, timeout=60).stdout.split()[-1]
+    return _RELEASES[bin]
+
+
 # ---------------------------------------------------------------- releases
 
 def releases(first):
@@ -253,9 +263,14 @@ def build(n, v, work):
     q("CREATE VIEW sv AS SELECT who, sum(amount) AS total FROM ev GROUP BY who")
     q("CREATE MATERIALIZED VIEW by_who AS SELECT who, count(*) AS n, sum(amount) AS total FROM ev GROUP BY who")
     q("CREATE MATERIALIZED VIEW big AS SELECT id, who, amount FROM ev WHERE amount > 50")
-    q("CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60, lateness_secs = 0) AS "
-      "SELECT date_bin(INTERVAL '60 seconds', ts) AS w, page, count(*) AS n FROM clicks GROUP BY 1, 2")
-    n.post("/views/visits?session=ts&gap_secs=30&lateness_secs=0", "SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id")
+    minute = "SELECT date_bin(INTERVAL '60 seconds', ts) AS w, page, count(*) AS n FROM clicks GROUP BY 1, 2"
+    if since(release_of(n.bin), "0.34.0"):  # (the older options are retired, M16: the forms that took their place, the same rows)
+        q(f"CREATE MATERIALIZED VIEW per_min AS {minute}")
+        q(f"CREATE MATERIALIZED VIEW per_min_final WITH (lateness = '0 seconds') AS {minute} EMIT FINAL")
+        q("CREATE MATERIALIZED VIEW visits WITH (lateness = '0 seconds') AS SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id, SESSION(ts, INTERVAL '30 seconds') EMIT FINAL")
+    else:  # (a window view keeps per_min_final beside it)
+        q(f"CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60, lateness_secs = 0) AS {minute}")
+        n.post("/views/visits?session=ts&gap_secs=30&lateness_secs=0", "SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id")
     q("CREATE MATERIALIZED VIEW tq WITH (join = 'streams') AS SELECT t.sym, t.px, q.bid FROM trades t JOIN quotes q ON t.sym = q.sym")
     n.post("/tasks/copier", {"source": "clicks", "target": "clicks_copy", "sql": "SELECT user_id, page FROM clicks"})
     q("CREATE MACRO plus1(x) AS x + 1")
@@ -331,7 +346,10 @@ def build(n, v, work):
         q("CREATE MATERIALIZED VIEW silver (CONSTRAINT positive CHECK (amount > 60) ON VIOLATION DROP ROW) AS SELECT id, who, amount FROM big")
         q("CREATE MATERIALIZED VIEW gold AS SELECT who, count(*) AS n FROM silver GROUP BY who")
         q("CREATE TABLE changes_in (id BIGINT, name VARCHAR, op VARCHAR, at BIGINT)")
-        q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        if since(release_of(n.bin), "0.34.0"):  # (history = … is retired, M10: the key and scd = 2 in its place, the same rows)
+            q("CREATE MATERIALIZED VIEW people (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        else:
+            q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
         q("INSERT INTO changes_in VALUES (1, 'Ann', 'U', 1), (1, 'Anna', 'U', 2), (2, 'Bob', 'U', 1), (2, 'Bob', 'D', 3)")
         n.call("PUT", "/files/notes/readme.md", b"# notes, saved again\n", headers={"if-match": etag(n, "/files/notes/readme.md")})
 
@@ -410,8 +428,11 @@ def questions(v):
     """What a lake of release `v` is asked, as {name: SQL}."""
     qs = {f"rows of {r}": f"SELECT * FROM {r}" for r in relations(v)}
     kind = ", table_type" if since(v, "0.26.0") else ""  # (before 0.26 a table was a VIEW there: invariant 132)
-    qs["tables"] = f"SELECT table_schema, table_name{kind} FROM information_schema.tables WHERE table_schema NOT IN ('information_schema', 'pg_catalog')"
-    qs["columns"] = "SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema NOT IN ('information_schema', 'pg_catalog')"
+    # (`__versions` left out: a release before 12-01 left that name, which a history view's versions were read under, in
+    # the catalog once one was read; this build takes it away once the view is planned, `views::history_view`)
+    shown = "table_schema NOT IN ('information_schema', 'pg_catalog') AND table_name <> '__versions'"
+    qs["tables"] = f"SELECT table_schema, table_name{kind} FROM information_schema.tables WHERE {shown}"
+    qs["columns"] = f"SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE {shown}"
     qs["a macro"] = "SELECT plus1(41) AS a"
     if since(v, "0.24.0"):
         qs["a function"] = "SELECT twice(21) AS a"
@@ -445,6 +466,16 @@ def ask(n, v, ids=None):
                     continue
                 except Failed:
                     ids[r] = False
+        # (pondra.checks since 12-02, M19, and pondra.flows' count of them `checks`: asked under the old names an older node
+        # answers to)
+        now = {"expectations": "SELECT object AS view, rule AS expectation, condition, on_violation, failed_rows FROM pondra.checks",
+               "flows": "SELECT * EXCLUDE (checks), checks AS expectations FROM pondra.flows"}.get(name)
+        if now:
+            try:
+                out[name] = canonical(n.q(now))
+                continue
+            except Failed:
+                pass
         out[name] = canonical(n.q(sql))
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])
@@ -517,6 +548,10 @@ def without_system(answers):
         if k in ("rows of pondra.runs", "the change feed"):
             continue
         drop = SYSTEM + (["created"] if k == "users" else [])
+        if k == "flows" and rows and rows[0].startswith("{"):
+            # (a window view made with the retired options is one flow, per_min_final its table; this build makes two
+            # views, M16: their rows are asked, `rows of per_min` and `rows of per_min_final`, not how they're kept)
+            rows = [r for r in rows if json.loads(r).get("name") not in ("per_min", "per_min_final")]
         out[k] = sorted(json.dumps({c: x for c, x in json.loads(r).items() if c not in drop}, sort_keys=True) for r in rows) if rows and rows[0].startswith("{") else rows
     return out
 

@@ -41,9 +41,9 @@ use std::time::Duration;
 /// Parquet (`FORMATS`).
 /// 11: a keyed table's history files (`DataFile::until`, `TableMeta::versions`, step 5 I2), which a node from before takes
 /// for the table's own files, its old versions and deletes back in its rows (`HISTORY`, 11-30 audit H1).
-/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Schema::about`, `StoredView::own`,
-/// `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry again (`MEANING`, 12-01
-/// audit M8).
+/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Finish::about`, `Schema::about`,
+/// `StoredView::own`, `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry
+/// again (`MEANING`, 12-01 audit M8).
 pub const FORMAT: u32 = 12;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
@@ -75,10 +75,11 @@ pub const FORMATS: u32 = 10;
 /// round a keyed table first keeps its past.
 pub const HISTORY: u32 = 11;
 
-/// The format whose tables, views and schemas keep what they mean on their own entries (`about.rs`): a node from before
-/// reads those entries but drops the meaning when it writes one again, as a leader's tier round writes a table's. A
-/// table's columns' meaning is on their records, which format 6 (`LISTS`) keeps whole. A lake moves to it only by
-/// `require`, when an object's own meaning is first written.
+/// The format whose tables, views and schemas keep what they mean on their own entries (`about.rs`), and views and
+/// schemas their questions (`questions.rs`): a node from before reads those entries but drops them when it writes one
+/// again, as a leader's tier round writes a table's. A table's columns' meaning is on their records, which format 6
+/// (`LISTS`) keeps whole. A lake moves to it only by `require`, when an object's own meaning or a question is first
+/// written.
 pub const MEANING: u32 = 12;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first

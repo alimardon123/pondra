@@ -578,7 +578,9 @@ jobs:
       - name: harness.py all, this part
         if: matrix.shard
         run: |
-          npm install -g azurite   # (Azure's emulator: harness.py clouds)
+          # (Azure's emulator, for harness.py clouds: pinned, with npm's missing OpenTelemetry release worked around: tools/azurite/)
+          npm install --no-audit --no-fund --prefix tools/azurite
+          export AZURITE="$PWD/tools/azurite/node_modules/.bin/azurite-blob"
           if [ "${{ steps.kafka.outputs.cache-hit }}" != "true" ]; then
             (curl -sSfL https://dlcdn.apache.org/kafka/4.3.1/kafka_2.13-4.3.1.tgz || curl -sSfL https://archive.apache.org/dist/kafka/4.3.1/kafka_2.13-4.3.1.tgz) | tar xz -C ~
           fi
@@ -600,6 +602,7 @@ jobs:
           python3 tools/console_check.py
           python3 tools/docs_check.py   # (every example on the website runs)
           python3 tools/cluster.py failover --secs 30
+          python3 tools/cluster.py isolate   # (a leader no follower hears but that is there keeps its term; a dead one is passed)
       - name: The nodes' logs, when a check failed
         if: failure()
         uses: actions/upload-artifact@v6

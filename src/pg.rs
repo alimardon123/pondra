@@ -73,7 +73,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), shape: Default::default(), ended: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), shape: Default::default(), ended: Default::default(), late: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -135,6 +135,7 @@ struct Backend {
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
     shape: std::sync::Mutex<Option<crate::pg_types::Shape>>, // (the columns of the query whose rows may go to `told` as its plan makes them: `streamed`)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
+    late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
 }
 
 /// What a statement drops of the statements the protocol prepared (a Parse's), as Postgres's does.
@@ -519,6 +520,18 @@ fn worded(e: anyhow::Error, shows_code: bool) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), code.into(), words)))
 }
 
+/// A COPY's error, with the rows it wrote before it as its detail: each 32 MB of its data is committed as it comes (`load`), so
+/// one refused past its first chunk keeps the chunks before it (12-01 audit M3).
+fn written_before(e: PgWireError, rows: u64) -> PgWireError {
+    match e {
+        PgWireError::UserError(mut info) if rows > 0 => {
+            info.detail = Some(format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes"));
+            PgWireError::UserError(info)
+        }
+        e => e,
+    }
+}
+
 /// An error whose words quote no routine's code (a COPY's form, a parameter's value, a value's cast): the same for every
 /// caller, said as to one who may not see code.
 fn plain(e: anyhow::Error) -> PgWireError { worded(e, false) }
@@ -778,7 +791,12 @@ impl Backend {
             // (stopping: the statement goes to another node, as a new connection does; `drain.rs`)
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))));
         }
-        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(self.run(user, sql, format))).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
+        let answered = async {
+            let answer = self.run(user, sql, format).await?;
+            crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
+            Ok(answer)
+        };
+        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(answered)).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
         if let Err(e) = &out {
@@ -925,35 +943,59 @@ impl Backend {
     /// is written when it ends, or now if it is refused (`writer::Load`).
     async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, _user: &str, c: Copy) -> PgWireResult<Response> {
         let mut load = crate::writer::Load::new(&self.app, self.who(), "COPY FROM STDIN", &c.table);
-        let (copy, n) = self.copy_begun(client, c).await.inspect_err(|e| load.end(Some(said(e))))?;
-        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, load });
+        let (copy, n, kept) = self.copy_begun(client, c).await.inspect_err(|e| load.end(Some(said(e))))?;
+        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, load, kept, kept_bytes: 0 });
         Ok(Response::CopyIn(CopyResponse::new(0, n, stream::empty())))
     }
 
-    /// `copy_in`'s checks: the COPY with its table resolved, and how many columns it sends.
-    async fn copy_begun<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, c: Copy) -> PgWireResult<(Copy, usize)> {
+    /// A COPY whose rows its transaction keeps (`Pending::kept`) failed, or its client gave it up: so does the transaction, as
+    /// Postgres's does, so its COMMIT can't write the chunks kept before (a ROLLBACK then, 25P02 until it ends).
+    fn copy_failed(&self, p: &Pending, e: &PgWireError) {
+        if p.kept.is_some() {
+            crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&e.to_string()));
+        }
+    }
+
+    /// `copy_in`'s checks: the COPY with its table resolved, how many columns it sends, and the open transaction that keeps
+    /// its rows (`txn::copy_kept`), if one does.
+    async fn copy_begun<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, c: Copy) -> PgWireResult<(Copy, usize, Option<String>)> {
         let refuse = |why: &str| Err(self.err()(anyhow::anyhow!("{why}")));
         if c.query.is_some() || c.format == "binary" {
             return refuse("COPY FROM STDIN takes a table, in text or CSV");
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         crate::writer::may(None, &crate::auth::catalog_name(&c.table), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
-        // In a transaction the rows go to the log as they come, not into the transaction's kept writes (as DDL does,
-        // ADR-067 §7): READ ONLY and a failed transaction refuse the COPY (25006, 25P02), and a notice says it ran at once.
+        // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
+        // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
+        // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
+        // transaction refuse the COPY (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
-        if crate::txn::open() {
-            let note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it";
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
-        }
         let (other, table) = crate::ddl::resolve(&self.app.lake, &c.table).await.map_err(self.err())?;
         if other.is_some() {
             return refuse("COPY into an attached lake: INSERT INTO it instead");
         }
+        // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
+        if let Some(note) = Box::pin(crate::txn::renamed_first(&self.app, &table)).await.map_err(self.err())? {
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await;
+        }
+        let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
+        if kept.is_none() && crate::txn::open() {
+            // (into a table this transaction made, which nobody else sees: made at once first, as before, `txn::made_at_once`)
+            let ran = match crate::txn::made_in(&self.app.lake, &table) {
+                Some(_) => Box::pin(crate::txn::made_at_once(&self.app)).await.map_err(self.err())?,
+                None => None,
+            };
+            let mut note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it".to_string();
+            if let Some(ran) = ran {
+                note += &format!(". So did {ran} before it in this transaction");
+            }
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
+        }
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
-        let writer = crate::writer::Writer::open(&self.app, None, &table, crate::rules::How::Load, crate::writer::Ask::Load { deletes: deletes(&c) }).await.map_err(|r| self.err()(r.into()))?;
+        let writer = copy_writer(&self.app, None, &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
         let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
-        Ok((Copy { table, ..c }, n))
+        Ok((Copy { table, ..c }, n, kept))
     }
 
     /// Rows a COPY FROM sent, up to the last whole line (`all`: everything), into the table's log. Nothing is read
@@ -981,7 +1023,7 @@ impl Backend {
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
-        let writer = crate::writer::Writer::open(&self.app, Some(who), &p.copy.table, crate::rules::How::Load, crate::writer::Ask::Load { deletes: deletes(&p.copy) }).await.map_err(|r| err(r.into()))?;
+        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, Some(who), &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
         let table = rules.schema.clone(); // (SQL's names: ADR-022)
         let given: Vec<String> = if p.copy.columns.is_empty() { rules.order.iter().filter(|c| *c != "_deleted").cloned().collect() } else { p.copy.columns.clone() }; // (as `SELECT *` shows it)
@@ -993,10 +1035,15 @@ impl Backend {
             true => {
                 let null = regex::Regex::new(&format!("^{}$", regex::escape(&null))).map_err(|e| err(e.into()))?;
                 let as_text = Arc::new(Schema::new(schema.fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect::<Vec<_>>()));
-                let reader = datafusion::arrow::csv::ReaderBuilder::new(as_text).with_header(header).with_delimiter(delimiter).with_null_regex(null);
+                let reader = datafusion::arrow::csv::ReaderBuilder::new(as_text.clone()).with_header(header).with_delimiter(delimiter).with_null_regex(null);
                 let lines = crate::pg_copy::csv_blank_lines(text);
                 let batches = reader.build(std::io::Cursor::new(lines.as_bytes())).map_err(|e| err(copy_refused(&given, e)))?.collect::<Result<Vec<_>, _>>().map_err(|e| err(copy_refused(&given, e)))?;
-                batches.iter().map(|b| b.columns().to_vec()).collect()
+                // (one set for the chunk, as text's: the reader's 1,024-row batches were each a commit of their own, waited for
+                // in turn, and a row refused left the ones before it written: 12-01 audit M3)
+                match batches.is_empty() {
+                    true => vec![],
+                    false => vec![datafusion::arrow::compute::concat_batches(&as_text, &batches).map_err(|e| err(e.into()))?.columns().to_vec()],
+                }
             }
             false => vec![crate::pg_copy::text_columns(text, &given, delimiter, &null, header).map_err(&err)?],
         };
@@ -1009,12 +1056,28 @@ impl Backend {
             let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
             let left_out = rules.left_out(&given); // (the columns not given take their DEFAULT, or are null)
             let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false };
-            // (each set is committed as it comes, as before: a set refused leaves the ones before it written. Without a column
-            // list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07 audit M1)
+            // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
+            // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
+            // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
+            // audit M1)
             let placed = p.copy.columns.is_empty().then(|| (p.copy.table.clone(), writer.meta().placed()));
-            let queued = crate::log::placed_as(placed, writer.put(crate::rules::Rows::Named(b, left_out), src)).await.map_err(|r| err(r.into()))?;
-            let rows = queued.rows.rows().num_rows() as u64;
-            queued.ack.await.map_err(&err)?;
+            let rows = match &p.kept {
+                // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
+                // table's each replacing its key's: `txn::copied`)
+                Some(id) => {
+                    let shaped = writer.shape(crate::rules::Rows::Named(b, left_out)).await.map_err(|r| err(r.into()))?;
+                    let rows = shaped.rows().num_rows() as u64;
+                    let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes));
+                    crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
+                    rows
+                }
+                None => {
+                    let queued = crate::log::placed_as(placed, writer.put(crate::rules::Rows::Named(b, left_out), src)).await.map_err(|r| err(r.into()))?;
+                    let rows = queued.rows.rows().num_rows() as u64;
+                    queued.ack.await.map_err(&err)?;
+                    rows
+                }
+            };
             p.rows += rows;
             p.seq += 1;
         }
@@ -1044,7 +1107,7 @@ impl Backend {
             if crate::query::handed().is_some() {
                 return Ok((None, batches)); // (its rows went to `told` as its plan made them: nothing to keep, `remembered`)
             }
-            let keep = match batches.iter().map(|b| b.get_array_memory_size()).sum::<usize>() <= crate::app::Results::BIGGEST {
+            let keep = match crate::query::answer_bytes(&batches) <= crate::app::Results::BIGGEST {
                 true => Some(crate::answer::ipc(&batches)?.into()),
                 false => None, // (a big answer: `Results` keeps none past `Results::BIGGEST`, nor encodes it to find out)
             };
@@ -1549,7 +1612,8 @@ impl Copy {
         if matches!(crate::ext::copy(sql), Ok(crate::write::Stmt::CopyTo(..))) {
             return None; // (`COPY … TO 's3://…'`: files anywhere, the statement every door runs: ADR-026)
         }
-        let parsed = datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql);
+        let parse = |sql: &str| datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql);
+        let parsed = parse(sql).or_else(|e| copy_booleans(sql).map_or(Err(e), |again| parse(&again))); // (`FREEZE on`: pgbench -i's)
         let Ok(Some(Statement::Copy { source, to, target, options, legacy_options, .. })) = parsed.map(|mut s| s.pop()) else {
             return Some(Err(plain(crate::pg_copy::not_one_byte(sql).unwrap_or_else(|| anyhow::anyhow!("COPY: can't read {sql}")))));
         };
@@ -1583,6 +1647,14 @@ impl Copy {
     }
 }
 
+/// A COPY with Postgres's other words for an option's boolean (`FREEZE on`, as pgbench -i sends it; `HEADER 1`) in the
+/// words the parser takes, TRUE and FALSE; None when it has none. FREEZE is Postgres's heap's, and taken as nothing here.
+fn copy_booleans(sql: &str) -> Option<String> {
+    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(FREEZE|HEADER)\s+(ON|OFF|1|0)\b").expect("a regex"));
+    let word = |c: &regex::Captures| format!("{} {}", &c[1], if c[2].eq_ignore_ascii_case("on") || &c[2] == "1" { "TRUE" } else { "FALSE" });
+    WORDS.is_match(sql).then(|| WORDS.replace_all(sql, word).into_owned())
+}
+
 /// Does a COPY name `_deleted`, so its rows may delete (S11)? Then it asks DELETE before its first row.
 fn deletes(c: &Copy) -> bool { c.columns.iter().any(|c| c == "_deleted") }
 
@@ -1597,6 +1669,21 @@ struct Pending {
     job: String,
     ended: bool,
     load: crate::writer::Load, // (its line in the audit log, written as it ends: when it is dropped, with the connection too)
+    kept: Option<String>,      // (the open transaction that keeps its rows: `txn::copy_kept`)
+    kept_bytes: usize,         // (… and how much of them it keeps: `txn::copied`)
+}
+
+/// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
+/// else's sees yet; another as the lake has it.
+async fn copy_writer(app: &crate::app::App, who: Option<crate::auth::Principal>, table: &str, deletes: bool) -> Result<crate::writer::Writer, crate::writer::Refused> {
+    let ask = crate::writer::Ask::Load { deletes };
+    match crate::txn::made_in(&app.lake, table) {
+        Some(meta) => {
+            let rules = meta.rules().map_err(crate::writer::Refused::Table)?;
+            crate::writer::Writer::with(app, who, table, meta, rules, crate::rules::How::Load, ask)
+        }
+        None => crate::writer::Writer::open(app, who, table, crate::rules::How::Load, ask).await,
+    }
 }
 
 /// The longest row a COPY FROM may send. The bytes after a COPY's last whole row that pass this are refused (54000) as
@@ -1633,7 +1720,9 @@ impl CopyHandler for Backend {
         };
         // (a chunk refused ends the COPY: pgwire answers it, and drops what the client still sends, so its bytes go too)
         if let Err(e) = self.load(&mut p, false).await {
+            let e = written_before(e, p.rows);
             p.load.end(Some(said(&e)));
+            self.copy_failed(&p, &e);
             return Err(e);
         }
         *self.copy.lock().unwrap() = Some(p);
@@ -1647,9 +1736,14 @@ impl CopyHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let Some(mut p) = self.copy.lock().unwrap().take() else { return Err(self.err()(anyhow::anyhow!("COPY done without a COPY"))) };
-        let loaded = self.load(&mut p, true).await;
+        let loaded = self.load(&mut p, true).await.map_err(|e| written_before(e, p.rows));
         p.load.end(loaded.as_ref().err().map(said));
+        if let Err(e) = &loaded {
+            self.copy_failed(&p, e);
+        }
         loaded?;
+        // (a session that asked for durable acks: answered once its chunks are in the bucket, `statement::durably`)
+        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app)).await.map_err(self.err())?;
         // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
         client.feed(PgWireBackendMessage::CommandComplete(tag(&Kind::new("COPY"), Some(p.rows)).into())).await?;
         Ok(())
@@ -1666,6 +1760,7 @@ impl CopyHandler for Backend {
         let e = PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57014".into(), format!("COPY from stdin failed: {}", fail.message))));
         if let Some(mut p) = self.copy.lock().unwrap().take() {
             p.load.end(Some(said(&e)));
+            self.copy_failed(&p, &e);
         }
         e
     }
@@ -1951,6 +2046,22 @@ impl ExtendedQueryHandler for Backend {
         // (pgwire writes the rows this Execute sends inside this call, so the drain counts the call until they are written)
         let _busy = self.app.lake.node.drain.busy();
         let out = self._on_execute(&mut Corked::new(client), message).await;
+        // (what a statement said after its rows, once a portal read a few at a time has sent its last, `do_query`; one whose
+        // portal went before its end, its rows' stream with it, is let go)
+        let said: Vec<crate::answer::Notice> = {
+            let mut said = vec![];
+            self.late.lock().unwrap().retain(|e| match e.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(status) => {
+                    said.extend(status.notices);
+                    false
+                }
+                None => Arc::strong_count(e) > 1,
+            });
+            said
+        };
+        for n in said {
+            client.feed(notice(n)).await?;
+        }
         self.forgotten(client.portal_store());
         if self.app.lake.node.drain.draining() {
             client.flush().await?; // (a node stopping writes the rows now, while the drain still counts this call)
@@ -2044,6 +2155,12 @@ impl ExtendedQueryHandler for Backend {
                 Response::Query(mut rows) if max_rows == 0 => {
                     let n = rows_out(client, &mut rows, ended).await?;
                     Ok(Response::Execution(Tag::new(rows.command_tag()).with_rows(n)))
+                }
+                // (a portal read a few rows an Execute, JDBC's fetchSize: pgwire writes them, across Executes, and what its
+                // statement said after them is written once they are all sent, `on_execute`: 12-01 audit L8)
+                out @ Response::Query(_) => {
+                    self.late.lock().unwrap().extend(ended);
+                    Ok(out)
                 }
                 out => Ok(out),
             },
@@ -2463,6 +2580,16 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A COPY option's boolean in Postgres's other words (`FREEZE on`, pgbench -i's; `HEADER 1`, `HEADER off`) reads as TRUE and FALSE do.
+    #[test]
+    fn copy_takes_postgres_booleans() {
+        let read = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| (c.table, c.format, c.header));
+        assert_eq!(read("copy pgbench_accounts from stdin with (freeze on)"), Some(("pgbench_accounts".into(), "text".into(), false)));
+        assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
+        assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
+        assert!(matches!(Copy::of("COPY t FROM STDIN WITH (FREEZE maybe)"), Some(Err(_))), "not a boolean: refused as before");
+    }
 
     #[test]
     fn what_a_statement_drops_of_the_protocols() {

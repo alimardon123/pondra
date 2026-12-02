@@ -411,7 +411,7 @@ pod's `GET /metrics` (every `podMonitor.interval`, `30s` by default) with the re
 |---|---|---|
 | `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/alimardon123/pondra`, the chart's `appVersion`, `IfNotPresent` | the image; `imagePullSecrets` for a private registry |
 | `python.enabled` | `false` | the `-python` image and `--python auto` (needs `auth.enabled`) |
-| `ack`, `ackReplicas` | `durable`, `2` | when a write is acknowledged: `replicated` holds it on `ackReplicas` nodes ([clusters](/pondra/guides/clusters/#failover)) |
+| `ack`, `ackReplicas` | `auto`, `2` | when a write is acknowledged: `auto` is replicated once 3 or more nodes run, durable below; `replicated` always holds it on `ackReplicas` nodes; `durable` waits for the bucket ([clusters](/pondra/guides/clusters/#failover)) |
 | `persistence.enabled`, `.size`, `.storageClass`, `.accessModes` | `true`, `20Gi`, the cluster's default, `[ReadWriteOnce]` | each node's `/data` |
 | `resources` | `{}` | CPU and memory of a node |
 | `podDisruptionBudget.enabled`, `.maxUnavailable` | `true`, `1` | one node away at a time (with more than one node) |

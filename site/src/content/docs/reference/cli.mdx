@@ -17,6 +17,7 @@ catalog` prints what the lake's catalog holds.
 | `pondra serve [PATH]` | run a node on a lake, or serve every lake in a folder as a database |
 | `pondra service install\|status\|uninstall` | keep a node running on this machine, at boot and after a stop ([deploy](/pondra/guides/deploy/#as-a-service-on-one-machine)) |
 | `pondra sql --dir LAKE "SQL"` | run one statement against the lake, with no server |
+| `pondra measures --dir LAKE VIEW MEASURE…` | a view's measures by name, with `--by`, `--where`, `--order` and `--limit`; prints the query it writes first |
 | `pondra token --dir LAKE` | make a token for a user of the lake (`pondra` unless `--user` names another) and print it, once, with no node or token needed |
 | `pondra run FILE LAKE` | run a SQL file, its `$name` parameters taking the values you pass |
 | `pondra workspace pull\|push DIR LAKE` | the lake's files in a folder of yours, for git and your editor |
@@ -172,9 +173,9 @@ each database's node, on this machine only, doesn't.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--ack durable\|replicated` | `durable` | when a write is acknowledged. `durable`: once it is in the bucket (a millisecond on local disk, hundreds on S3 or R2). `replicated`: once `--replicas` nodes hold it, which takes milliseconds on any storage. Give every node the same setting |
-| `--replicas N` | `2` | with `--ack replicated`: how many nodes hold a write before it is acknowledged (the leader is one). Until enough followers are up, writes are acknowledged once durable |
-| `--fsync` | off | with `--ack replicated`: followers flush each copy to disk before acknowledging it, so an acknowledged write survives a power loss of a follower too. It costs a disk flush per change |
+| `--ack auto\|durable\|replicated` | `auto` | when a write is acknowledged. `auto`: `replicated` once the lake has 3 or more nodes, `durable` until then. `durable`: once it is in the bucket (a millisecond on local disk, hundreds on S3 or R2). `replicated`: once `--replicas` nodes hold it, which takes milliseconds on any storage. Give every node the same setting |
+| `--replicas N` | `2` | with `--ack replicated` (or `auto` in a lake of 3 or more nodes): how many nodes hold a write before it is acknowledged (the leader is one). Until enough followers are up, writes are acknowledged once durable |
+| `--fsync` | off | with `--ack replicated` (or `auto` in a lake of 3 or more nodes): followers flush each copy to disk before acknowledging it, so an acknowledged write survives a power loss of a follower too. It costs a disk flush per change |
 | `--flush-ms N` | `0` | the least number of milliseconds between a node's flushes. `0` flushes as soon as the last flush is committed, and what queued up meanwhile goes together: the lowest latency |
 | `--backlog N` | `10000000` | rows allowed to wait in the log for tiering before commits pause. Lower it for less memory, raise it to absorb longer bursts |
 
@@ -298,6 +299,28 @@ read with the tables' files, and costs nothing more.
 
 When the lake's node has tokens, set `PONDRA_ADMIN_TOKEN` first: the command sends `PONDRA_TOKEN` or
 `PONDRA_ADMIN_TOKEN` to the node.
+
+## pondra measures
+
+`pondra measures --dir LAKE VIEW MEASURE…` works out a view's measures by name, as
+[`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name) does. It prints the query it
+writes to stderr, then the answer, as `pondra sql` does. The view is named as SQL names it
+(`sales`, `crm.sales`), and each measure by its name.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--dir DIR` (or `--lake`) | required | the lake |
+| `--by COLUMN` | none | a column to break the measures down by. Repeat it for more |
+| `--where CONDITION` | none | a condition on the rows, as SQL |
+| `--order NAME` | none | an order by a measure or a column, `name DESC` or `name ASC`. Repeat it for more |
+| `--limit N` | none | at most N rows |
+| `--attach NAME=DIR` | none | another lake to read as `name.table`. Repeat it for more |
+| `--format FORMAT` | `table` | how the answer is printed, as [`pondra sql`](#pondra-sql) prints it |
+
+```bash
+pondra sql --dir shell-lake "CREATE VIEW order_sizes AS SELECT CASE WHEN amount > 5 THEN 'large' ELSE 'small' END AS size, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders_n FROM orders"
+pondra measures --dir shell-lake order_sizes revenue orders_n --by size --where "size = 'small'" --order "revenue DESC" --limit 2
+```
 
 ## pondra backup and pondra restore
 

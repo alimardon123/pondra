@@ -29,12 +29,12 @@ read-only bucket keys are enough for it. Nodes started at the same instant agree
 ## Try it on one machine
 
 A folder is a lake too, so a cluster on your laptop is the same command with a port for each node.
-This starts three nodes and a reader in the background, with `--ack replicated` (see [Failover](#failover)):
+This starts three nodes and a reader in the background. Three nodes get replicated acks by default (see [Failover](#failover)):
 
 ```bash
 mkdir -p cluster
 for i in 1 2 3; do
-  nohup pondra serve cluster/lake --addr 127.0.0.1:808$i --ack replicated > cluster/node$i.log 2>&1 &
+  nohup pondra serve cluster/lake --addr 127.0.0.1:808$i > cluster/node$i.log 2>&1 &
   echo $! > cluster/node$i.pid
   sleep 1
 done
@@ -170,8 +170,13 @@ stop (Ctrl-C or SIGTERM). A leader that comes back finds it has been replaced an
 
 | `--ack` | Acknowledged when | Time to ack |
 |---|---|---|
-| `durable` (default) | the write is in the bucket | a millisecond on local disk, 0.25 to 0.7 s on S3 or R2 |
+| `auto` (default) | `replicated` once the lake has 3 or more nodes, `durable` until then | about 4 ms in a cluster of 3 or more, as durable below |
+| `durable` | the write is in the bucket | a millisecond on local disk, 0.25 to 0.7 s on S3 or R2 |
 | `replicated` | `--replicas` nodes hold it (default 2: the leader's memory and a follower's disk) | about 4 ms on any storage |
+
+`SHOW ack` says what an ack promises on a node now; `/stats` has it as `ack`. A session may ask for durable
+acks alone, whatever the nodes' `--ack`: after `SET ack = 'durable'`, each of its writes is answered once it is
+in the bucket (a transaction's at its `COMMIT`), and `RESET ack` leaves it to the nodes' again.
 
 With `replicated` the bucket gets the write a moment later. It survives any one node dying, but not
 the leader and every holder dying within that moment. Kill the leader mid-flight and see:

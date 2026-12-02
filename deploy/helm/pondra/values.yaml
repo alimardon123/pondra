@@ -70,9 +70,10 @@ kafka:
 python:
   enabled: false
 
-# When a write is acknowledged: durable (in the bucket) or replicated (held by `replicas` nodes,
-# milliseconds on any storage; each node's /data then keeps replica files).
-ack: durable
+# When a write is acknowledged: auto (default: replicated once 3 or more nodes run, durable below),
+# durable (in the bucket) or replicated (held by `ackReplicas` nodes, milliseconds on any storage;
+# each node's /data then keeps replica files). `SHOW ack` says which holds now.
+ack: auto
 ackReplicas: 2
 
 # Readers: SQL only, never lead, any number (a Deployment you can scale or autoscale). They need the

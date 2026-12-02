@@ -105,10 +105,15 @@ fn jsonb_refused(column: &str, v: &str, e: datafusion::error::DataFusionError) -
 
 /// Why a value of a column held as `t` is refused, with its message and SQLSTATE; None when it is taken: its column type's
 /// refusal (`column_types`), or a `varchar(n)`'s. The column's name is the one the message gives.
-fn refusal(t: &str, column: &str, v: &str) -> Option<(String, &'static str)> {
-    match crate::column_types::named(t).and_then(|ty| ty.refusal) {
+fn refusal(t: &str, column: &str, v: &str) -> Option<(String, &'static str)> { refusing(t)(column, v) }
+
+/// `refusal` for values of a column held as `t`, its type looked up once for them all (looked up for each value, a
+/// 1M-row uuid column took 140M instructions to find its type, 12-01).
+fn refusing(t: &str) -> impl Fn(&str, &str) -> Option<(String, &'static str)> {
+    let (typed, n) = (crate::column_types::named(t).and_then(|ty| ty.refusal), length(t));
+    move |column, v| match typed {
         Some(refused) => refused(column, v),
-        None => match length(t) {
+        None => match n {
             Some(n) if too_long(v, n) => Some((format!("value too long for type character varying({n}) (column {column}: a value of {} characters)", v.chars().count()), "22001")),
             _ => None,
         },
@@ -142,7 +147,8 @@ pub fn check(t: &Table, rows: &RecordBatch, sql_names: bool, marker: &dyn Fn(usi
         }
         let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
         let text = text.as_string::<i32>();
-        let first = (0..text.len()).filter(|&i| text.is_valid(i) && !marker(i)).find_map(|i| refusal(h, &column.name, text.value(i)));
+        let refused = refusing(h);
+        let first = (0..text.len()).filter(|&i| text.is_valid(i) && !marker(i)).find_map(|i| refused(&column.name, text.value(i)));
         if let Some((message, code)) = first {
             return Err(anyhow::Error::new(crate::codes::Violation(message, code)));
         }

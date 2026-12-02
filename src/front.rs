@@ -273,7 +273,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let outside = Host::attached(host).await?;
     let named = |n: &String| crate::text::mentions(sql, n);
     let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::expander::FROM_FIRST.is_match(sql) || crate::ext_names::mentions(sql)
-        || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(");
+        || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql);
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
             Some(apart) => Expanded::of_text(apart),
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["sparksql.inline", "diff.calls", "about.placed", "measures.rewrite", "expander.expand", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite"]);
+        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

@@ -36,6 +36,44 @@ pub(crate) fn queries() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// The queries' runtime, where there is one (a page has one loop, and no such runtime); with `off`, only when the caller
+/// runs on another runtime of many threads (`off_node`).
+fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Some(queries().handle().clone()).filter(|q| {
+        !off || tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread && h.id() != q.id())
+    });
+    #[cfg(target_arch = "wasm32")]
+    { let _ = off; None }
+}
+
+/// A query's partition task (DataFusion's, spawned where its query runs: `oom`'s tracer) run on the queries' runtime when
+/// it was spawned on another multi-threaded one (the node's): there, it is only a wait for that task, which ends with it
+/// (DataFusion ends its task when its stream goes) and whose panic is its own. A query alone runs where its request came
+/// in (`panics::work`: it hops only when another has run a while), and its partitions' polls, each up to seconds of CPU,
+/// held the node's own runtime then: on 2 vCPUs a leader running TPC-DS q23 at SF10 answered no heartbeat for 12 s, and
+/// its followers took its term (12-02, Google Cloud). Here the OS shares the cores between the two runtimes, as it does
+/// for a request that hopped. A runtime of one thread (a test's, the sim's members', a page's) keeps its work: its time
+/// may be paused.
+pub(crate) fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
+    let Some(queries) = queries_here(true) else { return f };
+    struct Ends(tokio::task::AbortHandle); // (the task, ended when its wait is dropped: a stopped query's partitions stop too)
+    impl Drop for Ends {
+        fn drop(&mut self) { self.0.abort() }
+    }
+    let task = queries.spawn(f);
+    let ends = Ends(task.abort_handle());
+    async move {
+        let _ends = ends;
+        match task.await {
+            Ok(v) => v,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()), // (DataFusion hands it to the query, as before)
+            Err(_) => std::future::pending().await, // (cancelled: the process is ending)
+        }
+    }
+    .boxed()
+}
+
 /// A runtime as the node's are made (`main.rs`'s and the queries'): Linux's main stack on every
 /// thread, 8 MB (invariant 195), and few blocking threads, each gone after a second idle. On a
 /// local lake every file read and write is a blocking task; under small steady commits they come
@@ -211,16 +249,22 @@ impl Tasks {
     /// as a request's is.
     pub fn aside<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, one_runtime) = (who.carry(f), self.one_runtime);
-        self.track(move || {
-            #[cfg(not(target_arch = "wasm32"))]
-            let task = if one_runtime { tokio::task::spawn(f) } else { queries().spawn(f) }; // (the sim's member: on its test's runtime)
-            #[cfg(target_arch = "wasm32")]
-            let task = {
-                let _ = one_runtime; // (all its work is on its one loop anyway)
-                tokio::task::spawn(f) // (a page has one loop, and no queries' runtime: the work runs on it)
-            };
-            task
+        self.track(move || match queries_here(false).filter(|_| !one_runtime) {
+            Some(q) => q.spawn(f),
+            None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
         })
+    }
+
+    /// The node's own work `f` run on the queries' runtime ([`aside`](Tasks::aside)), waited for here: its panic is its
+    /// caller's, so a [`Vital::Stop`] loop stops the node as before. For work that keeps cores busy a while (a tiering
+    /// round's sort and merge of a million rows): on the node's runtime it held back every request it serves, a key
+    /// lookup 20-560 ms for the 3 s after a 2M-row upsert (p99 140-280 ms on GCP), 0.7 ms with tiering off.
+    pub async fn apart<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> T {
+        match self.aside(Node, AssertUnwindSafe(f).catch_unwind()).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => std::future::pending().await, // (ended with its node, as the caller is: `abort_all`)
+        }
     }
 
     /// Starts what `start` spawns, kept to end with the node, unless the list has ended (`abort_all`): then nothing is spawned,

@@ -90,7 +90,7 @@ impl Results {
 
     fn put(&self, key: String, version: u64, body: bytes::Bytes) {
         if body.len() > Self::BIGGEST {
-            return;
+            return; // (the body as kept, its JSON or CSV too: what the cache holds. Whether an answer may be kept is `query::answer_bytes`)
         }
         let bytes = body.len();
         let left = self.0.lock().unwrap().put(key, Cached { version, at: crate::clock::Instant::now(), body, refreshing: None }, bytes);
@@ -253,7 +253,7 @@ impl App {
     /// so do a session's queries while it holds temporary secrets, which only this node has.
     /// `here_only_for`, for a query planned for `scope`.
     pub async fn here_only_for(&self, query: &str, scope: &crate::rights::Scope) -> bool {
-        crate::query::sent() || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
+        crate::query::sent() || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
             || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await)
     }
 
@@ -336,6 +336,8 @@ impl App {
             }
             Ok((out, false))
         };
+        let requests = crate::requests::Requests::within_current(); // (its bucket requests, its statement's too: EXPLAIN ANALYZE says them)
+        let run = crate::requests::counting(requests.clone(), run);
         let (out, planned) = crate::learned::planning(&self.lake, query, run).await; // (planned with what runs learned, as its runs so far say)
         add(&m.queries, 1);
         add(&m.query_us, start.elapsed().as_micros() as u64);
@@ -348,6 +350,8 @@ impl App {
                 add(&m.spread, spread as u64);
                 crate::history::rows(handed.unwrap_or_else(|| batches.iter().map(|b| b.num_rows() as u64).sum()));
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
+                // (a spread one's members made theirs, which aren't known here: none said, not a part)
+                let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts())? } else { batches };
                 // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
                 // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
                 debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
@@ -379,6 +383,21 @@ impl App {
         };
         let _guard = self.lock.lock().await;
         crate::write::record(&self.lake, f, seq).await
+    }
+
+    /// Every write acknowledged so far in the bucket: what a session that asks for durable acks (`SET ack = 'durable'`,
+    /// `set::durable`) waits for after each write, whatever the node's `--ack` (`replica::Ack`). The leader waits for its
+    /// last commit to reach the bucket, at once when acks wait for it anyway; a follower asks its leader to
+    /// (`/cluster/durable`), whose commits its own writes are.
+    pub async fn durable(&self) -> anyhow::Result<()> {
+        if self.seq.is_none() {
+            let node = &self.lake.node; // (through the node's own dial, `calls::Dial`, as `dial::call` is)
+            let r = node.dial.call(node, &self.members.leader().addr, crate::calls::Call::post("/cluster/durable", bytes::Bytes::new())).await?;
+            anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
+            return Ok(());
+        }
+        self.lake.cat.wait_durable(self.lake.cat.committed()).await;
+        Ok(())
     }
 
     /// Another engine's append (`iceberg_rest::update`), recorded by the leader under the lake's lock.
@@ -552,15 +571,15 @@ impl App {
 
     /// A one-off writer's last steps (`Node::finish`: a guest that led the lake for its statement), what a node's loops
     /// would do, done here once each is due, since no node may ever run this lake. Under both bounds a write costs what
-    /// it did. The catalog's level 0: each one-off writer's stop leaves a file there, and once `CATALOG_FILES` wait, this
-    /// one compacts them before it lets go (the stop's flush waits on a full level 0, 10 s a write). The log: past what
+    /// it did. The catalog's level 0: each one-off writer's stop leaves a file there, and once its store says it is
+    /// crowded (`Kv::crowded`), this one compacts them before it lets go (the stop's flush waits on a full level 0, 10 s a
+    /// write). The log: past what
     /// is tiered it grows a segment a write, and every later reader replays it; once it holds `LONG_SEGMENTS` segments
     /// or `LONG_ROWS` rows, this one tiers it, as a node's round does (no Parquet file a write under that).
     pub async fn tidy_one_off(&self) -> anyhow::Result<u64> {
-        const CATALOG_FILES: usize = 32; // (of the 64 a flush waits at: `kv::slate`)
         const LONG_SEGMENTS: u64 = 64;
         const LONG_ROWS: u64 = 100_000;
-        if self.lake.cat.waiting() >= CATALOG_FILES {
+        if self.lake.cat.crowded() {
             // (and the write-ahead-log objects the writers before it left, once a minute old, are cleared with it)
             self.lake.cat.tidy(8, Duration::from_secs(60), true).await?;
         }
@@ -602,7 +621,7 @@ impl App {
             Some(seq) => {
                 crate::views::fill_all(self).await?; // (the leader: views filled from the rows already there)
                 crate::views::join_all(&self.lake, self.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await?; // (and stream joins)
-                crate::rerun::run_all(&self.lake, seq, &self.lock).await // (and views kept by key: each in a task of its own)
+                crate::rerun::run_all(self, seq).await // (and views kept by key: each in a task of its own)
             }
             None => Ok(()),
         }
@@ -667,7 +686,7 @@ impl App {
             static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));
             let text = &format!("{text} {}", crate::past_names::spelled(text));
             let q = text.to_lowercase();
-            (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.parts", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+            (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.parts", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
         };
         let volatile = asks(query) || crate::pg_catalog::asked(query) // (Postgres's catalog: another answer to the same text)
             || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)

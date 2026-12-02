@@ -10,7 +10,7 @@
 //! commit: the new versions, the old ones, and what views derive from them. So a change applies
 //! once (its job id), all or nothing, and streams like any other write.
 use crate::rights::Privilege;
-use crate::log::{pack, Append, Outcome, Sequencer, Src};
+use crate::log::{Append, Outcome, Sequencer, Src};
 use crate::store::*;
 use crate::sys;
 use crate::text::ROW_ID;
@@ -69,6 +69,12 @@ impl Merge {
     /// writes lock on an append table (`txn::conflict_keys`).
     pub fn on_columns(&self) -> Option<&[String]> {
         self.upsert.as_ref().map(|u| u.on.as_slice()).filter(|on| !on.is_empty())
+    }
+
+    /// Does it set one of `columns`: a WHEN MATCHED … UPDATE SET's, or an upsert's DO UPDATE SET's (`txn::sets_key`)?
+    pub fn sets(&self, columns: &[String]) -> bool {
+        let set = |s: &[(String, String)]| s.iter().any(|(c, _)| columns.contains(c));
+        self.clauses.iter().any(|c| matches!(&c.action, Action::Update(s) if set(s))) || self.upsert.as_ref().and_then(|u| u.update.as_ref()).is_some_and(|(s, _)| set(s))
     }
 
     /// Does it put values by the table's columns' order: an `INSERT … ON CONFLICT` (or `INSERT OR …`) without a column list, or
@@ -163,6 +169,12 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
         ast::TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.clone()),
         _ => None,
     };
+    // (a table read by its own name may have its columns written with its schema, `db.src.id`: written `src.id`, the name its
+    // own NOT MATCHED query reads it by, `read_as`)
+    let named: Vec<ast::Ident> = match &m.source {
+        ast::TableFactor::Table { name, alias: None, .. } => name.0.iter().filter_map(|p| p.as_ident().cloned()).collect(),
+        _ => vec![],
+    };
     let mut clauses = vec![];
     for c in &m.clauses {
         let kind = match c.clause_kind {
@@ -174,7 +186,7 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
         let text = |e: &ast::Expr| match kind {
             Kind::NotMatched => {
                 let mut e = e.clone();
-                sourced(&mut e, source.as_ref());
+                sourced(&mut e, source.as_ref(), &named);
                 e.to_string()
             }
             _ => e.to_string(),
@@ -198,10 +210,13 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
 /// A NOT MATCHED clause's bare names (`state`) are the source's, the one table it sees, as in Postgres: each is written as
 /// the source's (`s.state`) where `source` names it, so it reads the same in a join that sees the target too (`one_pass`).
 /// A subquery's names are its own, a lambda's parameters stay bare, and the word DEFAULT stays. Whether a bare name is left.
-fn sourced(e: &mut ast::Expr, source: Option<&ast::Ident>) -> bool {
+/// `named`: the source table's name as written when it has no alias (`db.src`), whose columns written with more of it than
+/// its last part (`db.src.id`) are written as `source`'s.
+fn sourced(e: &mut ast::Expr, source: Option<&ast::Ident>, named: &[ast::Ident]) -> bool {
     use std::ops::ControlFlow::{self, Continue};
     struct Bare<'a> {
         source: Option<&'a ast::Ident>,
+        named: &'a [ast::Ident],
         depth: usize,
         left: bool,
     }
@@ -228,14 +243,27 @@ fn sourced(e: &mut ast::Expr, source: Option<&ast::Ident>) -> bool {
                     Some(s) => *e = ast::Expr::CompoundIdentifier(vec![s.clone(), i.clone()]),
                     None => self.left = true,
                 },
+                ast::Expr::CompoundIdentifier(parts) if parts.len() > 2 && parts.len() - 1 <= self.named.len() => {
+                    let (prefix, column) = parts.split_at(parts.len() - 1);
+                    let tail = &self.named[self.named.len() - prefix.len()..];
+                    if let Some(s) = self.source.filter(|_| prefix.iter().zip(tail).all(|(a, b)| same_name(a, b))) {
+                        *e = ast::Expr::CompoundIdentifier(vec![s.clone(), column[0].clone()]);
+                    }
+                }
                 _ => {}
             }
             Continue(())
         }
     }
-    let mut v = Bare { source, depth: 0, left: false };
+    let mut v = Bare { source, named, depth: 0, left: false };
     let _ = crate::walk::visit_mut(e, &mut v);
     v.left
+}
+
+/// Are two names one, as SQL reads them? An unquoted name is read in lower case: `DB.Src` is `db.src`, and `"src"` too.
+fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
+    let read = |i: &ast::Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+    read(a) == read(b)
 }
 
 /// `UPDATE t [AS a] SET … FROM s WHERE …` and `DELETE FROM t [AS a] USING s WHERE …` as the MERGE
@@ -573,11 +601,11 @@ pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rul
 const NARROWED: usize = 1024;
 
 /// An upsert's target narrowed to the keys it proposes (`rows`' values of its conflict columns `on`), for its join's ON:
-/// `"t"."id" IN ('a', 'b')` for each column. A target row that matches a proposed row holds one of those values in each, so
-/// the join keeps every match; and the condition reaches the table's reads below their newest-per-key step
-/// (`query::upsert_view`: the log tail's and the files'), so an upsert reads its keys' rows, not the whole tail and table
-/// (L6's P1: 100 keys' upsert cost grew with the unfolded log). None past `NARROWED` keys, for a column of another type than
-/// text or an integer, or with no key that isn't NULL (a NULL key never matches).
+/// `"t"."id" IN ('a', 'b')` for each column, text quoted as `text::literal` quotes it. A target row that matches a
+/// proposed row holds one of those values in each, so the join keeps every match; and the condition reaches the table's
+/// reads below their newest-per-key step (`query::upsert_view`: the log tail's and the files'), so an upsert reads its keys'
+/// rows, not the whole tail and table (L6's P1: 100 keys' upsert cost grew with the unfolded log). None past `NARROWED`
+/// keys, for a column of another type than text or an integer, or with no key that isn't NULL (a NULL key never matches).
 fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
     use datafusion::arrow::util::display::array_value_to_string;
     let mut each = vec![];
@@ -591,7 +619,7 @@ fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
         let mut keys = std::collections::BTreeSet::new();
         for i in (0..column.len()).filter(|i| column.is_valid(*i)) {
             let v = array_value_to_string(column, i).ok()?;
-            keys.insert(if text { format!("'{}'", v.replace('\'', "''")) } else { v });
+            keys.insert(if text { crate::text::literal(&v) } else { v });
             if keys.len() > NARROWED {
                 return None;
             }
@@ -690,6 +718,9 @@ pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &cra
         },
         _ => false,
     };
+    // (one that sets a key column moves rows to other keys, which must be new as a plain INSERT's are, its old rows' keys free:
+    // `constraints::key_check`, as `txn::moved_keys` checks them on a node)
+    let plain = plain || (stored.key_checked() && crate::txn::sets_key(&meta, &stmt));
     if let crate::write::Stmt::Merge(m) = &stmt {
         if !plain && m.upsert.is_none() && stored.key_checked() {
             crate::constraints::distinct_keys(&stored, &table, &new)?;
@@ -724,7 +755,8 @@ pub async fn rows_of(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<cra
             update(lake, table, meta, set, cond, upto, &scope.writing(&Privilege::Update, table)).await?
         }
         crate::write::Stmt::Delete(_, cond) => (select(lake, table, meta, &[], &format!("FROM {} {}", from(table), filter(cond)), upto, &scope.writing(&Privilege::Delete, table)).await?.0, vec![]),
-        crate::write::Stmt::Merge(m) => merge(lake, table, meta, rules, m, upto, scope).await?,
+        // (its queries read the target as `query::TARGET_NAME`, with its system columns, and the tables it names as it names them)
+        crate::write::Stmt::Merge(m) => crate::query::TARGET.scope((table.to_string(), columns_named(m), reads_itself(m, table)), merge(lake, table, meta, rules, m, upto, scope)).await?,
         _ => bail!("not an UPDATE, DELETE or MERGE"),
     };
     // (its new versions: UPDATE's, and SELECT's too, so no UPDATE, MERGE or upsert moves a row out of what its writer may
@@ -803,6 +835,31 @@ fn part(all: &RecordBatch, meta: &TableMeta, prefix: &str, ids: bool) -> Result<
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
+/// The texts a MERGE was written with: its source, ON, and its clauses' conditions and values.
+fn texts(m: &Merge) -> impl Iterator<Item = &str> {
+    let clauses = m.clauses.iter().flat_map(|c| {
+        let values: Vec<&str> = match &c.action {
+            Action::Update(set) => set.iter().map(|(_, v)| v.as_str()).collect(),
+            Action::Insert(_, values) => values.iter().map(String::as_str).collect(),
+            Action::Delete => vec![],
+        };
+        c.when.as_deref().into_iter().chain(values)
+    });
+    [m.source.as_str(), m.on.as_str()].into_iter().chain(clauses)
+}
+
+/// Does a MERGE name a system column itself (`USING (SELECT _row_id AS r, … FROM s)`), and `_deleted`? Then its tables are read
+/// with them, as any statement that names one reads them (`query::TARGET`, `mentioned::columns`).
+fn columns_named(m: &Merge) -> (bool, bool) { texts(m).map(crate::mentioned::columns).fold((false, false), |(s, d), (s2, d2)| (s || s2, d || d2)) }
+
+/// Does a MERGE read its target by its own name, past its target: in its source (`USING (SELECT * FROM t WHERE …)`), or in
+/// a subquery of its ON or a clause's? Then its queries read the table by that name too (`query::TARGET`).
+fn reads_itself(m: &Merge, table: &str) -> bool {
+    let name = table.rsplit('.').next().unwrap_or(table);
+    let reads = |t: &str| crate::text::mentions(t, name);
+    reads(&m.source) || texts(m).skip(1).any(|t| crate::text::contains_ci(t, "select") && reads(t))
+}
+
 async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, m: &Merge, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
     let what = if m.upsert.is_some() { "INSERT … ON CONFLICT" } else { "MERGE" };
     // (read from the statement before `m` is rebound to the MERGE it becomes below, whose `upsert` is None)
@@ -837,7 +894,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         None => m,
     };
     steady(lake, m, what, upto, scope).await?;
-    let (t, a, s, on) = (format!("{} AS {}", crate::write::sql_name(table), q(&m.alias)), q(&m.alias), &m.source, &m.on);
+    let (t, a, s, on) = (format!("{} AS {}", crate::query::TARGET_NAME, q(&m.alias)), q(&m.alias), &m.source, &m.on); // (`query::TARGET`)
     // Each target row takes at most one source row (else which one's values?). A DELETE … USING deletes a row once
     // however many match it, as Postgres does. An upsert's keys are unique by now (`first_of_each`, or refused above).
     let twice = !m.semi && !upsert;
@@ -860,11 +917,29 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         // is compared with `>`: one compared with `=` DataFusion turns into ANDs, which work out every WHEN on every row; and it
         // reads ON first, so a WHEN of the source's columns alone isn't pushed under the join onto rows it leaves out)
         let takes: Vec<String> = m.clauses.iter().filter(|c| c.kind == Kind::Matched).map(|c| format!("WHEN coalesce(({}), false) THEN 1", c.when.as_deref().unwrap_or("true"))).collect();
+        // (the source is read again by each clause, and by the check below: one that draws a volatile function, `random()` in a
+        // subquery or a view, could give a row other values each time, so it could take two clauses or none: 12-01 audit M1)
+        // (but ON false matches nothing: its NOT MATCHED BY SOURCE clauses take every target row and read no source row, and one
+        // NOT MATCHED clause reads each source row once; pondra.spark's insertInto(overwrite=True): 12-02 audit M5)
+        let once = m.on.trim().eq_ignore_ascii_case("false") && m.clauses.iter().filter(|c| c.kind == Kind::NotMatched).count() <= 1;
+        let drawn_here = || crate::codes::coded("0A000", format!("{what}: a source with a volatile function (random()) isn't taken here: its clauses read it one by one, so a row could be drawn differently for each and take two clauses or none. Work it out into a table first (CREATE TEMPORARY TABLE … AS SELECT …, random() AS r) and merge from that"));
         if twice && !takes.is_empty() {
             let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE WHEN NOT coalesce(({on}), false) THEN 0 {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
             let ctx = session(lake, &twice, upto, scope).await?;
-            if ctx.sql(&twice).await?.count().await? > 0 {
+            let check = ctx.sql(&twice).await?;
+            // (this check reads the source too, so its plan tells whether the source draws: no session of its own; ON and the
+            // WHENs draw nothing by now, `steady`)
+            if drawn(check.logical_plan())? {
+                return Err(drawn_here());
+            }
+            if check.count().await? > 0 {
                 return Err(matched_twice());
+            }
+        } else if m.clauses.len() > 1 && !upsert && !once {
+            // (an upsert's source is its proposed rows, worked out once: `proposed_rows`)
+            let sql = format!("SELECT * FROM {s}");
+            if drawn(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &crate::asof::as_of(&sql)?).await?.logical_plan())? {
+                return Err(drawn_here());
             }
         }
         let (mut old, mut new) = (vec![], vec![]);
@@ -890,7 +965,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             let target_columns = || meta.columns().map(|(c, _)| c).chain([ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(|c| format!("{a}.{}", q(c))).collect::<Vec<_>>().join(", ");
             // (joins, never a subquery's WHERE: there `s.id` would be a field of a column `s` of the target, which Postgres
             // reads as the source's column; in a join both are in scope, and the alias wins)
-            let rest = match (c.kind, plain, source_name(s).filter(|_| c.kind == Kind::NotMatched)) {
+            let rest = match (c.kind, plain, read_as(s).filter(|_| c.kind == Kind::NotMatched)) {
                 (Kind::Matched, _, _) if m.semi => format!("FROM {t} LEFT SEMI JOIN {s} ON {on} WHERE {when}"),
                 (Kind::Matched, _, _) => format!("FROM {t} JOIN {s} ON {on} WHERE {when}"),
                 (Kind::NotMatched, false, Some(n)) => format!("FROM (SELECT * FROM {s} LEFT ANTI JOIN {t} ON {on} {AFTER}) AS {n} WHERE {when}"),
@@ -898,7 +973,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 (Kind::NotMatchedBySource, false, _) => format!("FROM (SELECT {} FROM {t} LEFT ANTI JOIN {s} ON {on} {AFTER}) AS {a} WHERE {when}", target_columns()),
                 (Kind::NotMatchedBySource, true, _) => format!("FROM {t} LEFT ANTI JOIN {s} ON {on} WHERE {when}"),
             };
-            let (o, n) = match writes(meta, what, table, c)? {
+            let (o, n) = match writes(meta, what, c)? {
                 Writes::Set(set) => select_as(lake, meta, Some(set), None, &rest, upto, &a, &scope.writing(&Privilege::Update, table)).await?,
                 Writes::Delete => select_as(lake, meta, None, None, &rest, upto, &a, &scope.writing(&Privilege::Delete, table)).await?,
                 Writes::Row(values) => {
@@ -920,16 +995,33 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     }
 }
 
-/// The name a MERGE's source is read by where the statement gives it one (`USING (VALUES …) AS s(id, x)`, `USING src AS s`);
-/// None for a table read by its own name, whose columns may be written with its schema (`db.src.id`).
-fn source_name(source: &str) -> Option<String> {
+/// The name a MERGE's source is read by in a NOT MATCHED clause's own query, its anti join wrapped (`merge`): its alias
+/// (`USING (VALUES …) AS s(id, x)`, `USING src AS s`), its table's name (`USING db.src`: `src`, the name `merge_of` writes
+/// the clause's names with), or one of its own for a subquery with none, whose names are bare. None for another source (a
+/// table function's), which is read unwrapped. (Every source is wrapped, or a WHEN of its columns is worked out under the join
+/// on rows the join leaves out: `10 / src.d` on a matched row's 0, 12-01 audit M1.)
+fn read_as(source: &str) -> Option<String> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let ast::Statement::Query(query) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
     let ast::SetExpr::Select(select) = *query.body else { return None };
     match &select.from.first()?.relation {
-        ast::TableFactor::Table { alias, .. } | ast::TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.to_string()),
+        ast::TableFactor::Table { alias: Some(a), args: None, .. } | ast::TableFactor::Derived { alias: Some(a), .. } => Some(a.name.to_string()),
+        ast::TableFactor::Table { name, alias: None, args: None, .. } => name.0.last().and_then(|p| p.as_ident()).map(|i| i.to_string()),
+        ast::TableFactor::Derived { alias: None, .. } => Some("__pondra_source".into()),
         _ => None,
     }
+}
+
+/// Does a plan draw a volatile function anywhere, its subqueries' and its views' included (a view's query is inlined as
+/// the statement is planned: `LogicalPlanBuilder::scan`)? For a MERGE's source (`merge`).
+fn drawn(plan: &datafusion::logical_expr::LogicalPlan) -> Result<bool> {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    let mut found = false;
+    plan.apply_with_subqueries(|p| {
+        found = p.expressions().iter().any(|e| e.is_volatile());
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(found)
 }
 
 /// A MERGE's ON and WHENs, refused when one may answer differently each time it is worked out (`random() < 0.5`): each
@@ -937,6 +1029,11 @@ fn source_name(source: &str) -> Option<String> {
 /// another's values, or none (11-29 and 11-30 audit M1). A function is known by its name, as the session registers it.
 async fn steady(lake: &Lake, m: &Merge, what: &str, upto: u64, scope: &crate::rights::Scope) -> Result<()> {
     use std::ops::ControlFlow;
+    // (most call none, an upsert's `t.k = s.k`: no session is made to look one up, 12-01 audit L10)
+    let calls = |text: &str| expr(text).is_some_and(|e| crate::walk::visit_expressions(&e, |x| if matches!(x, ast::Expr::Function(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break());
+    if !std::iter::once(m.on.as_str()).chain(m.clauses.iter().filter_map(|c| c.when.as_deref())).any(calls) {
+        return Ok(());
+    }
     let ctx = session(lake, "", upto, scope).await?;
     let state = ctx.state();
     let volatile = |name: &str| state.scalar_functions().get(name).is_some_and(|f| f.signature().volatility == datafusion::logical_expr::Volatility::Volatile);
@@ -966,14 +1063,11 @@ enum Writes<'c> {
     Delete,
 }
 
-fn writes<'c>(meta: &TableMeta, what: &str, table: &str, c: &'c Clause) -> Result<Writes<'c>> {
+fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>> {
     match (&c.action, c.kind) {
         (Action::Insert(..), Kind::Matched | Kind::NotMatchedBySource) => bail!("MERGE: INSERT goes with WHEN NOT MATCHED"),
         (Action::Update(_) | Action::Delete, Kind::NotMatched) => bail!("MERGE: WHEN NOT MATCHED takes an INSERT"),
         (Action::Update(set), _) => {
-            if let Some((c, _)) = set.iter().find(|(c, _)| meta.key.contains(c)) {
-                return Err(crate::codes::coded("0A000", format!("{what}: UPDATE of {table}'s key column {c} isn't taken here: delete the row, then insert it with its new key")));
-            }
             ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
             Ok(Writes::Set(set))
         }
@@ -1005,14 +1099,14 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     use futures::StreamExt;
     // (a NOT MATCHED clause's bare name is the source's, read as such only where it sees the source alone: `sourced` left one)
     let bare = |c: &Clause| match (&c.action, c.kind) {
-        (Action::Insert(_, values), Kind::NotMatched) => c.when.iter().chain(values).filter(|t| !crate::rules::rows::is_word(t)).any(|t| expr(t).is_none_or(|mut e| sourced(&mut e, None))),
+        (Action::Insert(_, values), Kind::NotMatched) => c.when.iter().chain(values).filter(|t| !crate::rules::rows::is_word(t)).any(|t| expr(t).is_none_or(|mut e| sourced(&mut e, None, &[]))),
         _ => false,
     };
     if m.semi || m.clauses.iter().any(|c| c.kind == Kind::NotMatchedBySource || bare(c)) || scope.filtered(table) || usize::from(twice) + m.clauses.len() < 2 {
         return Ok(None);
     }
-    let writes = m.clauses.iter().map(|c| writes(meta, what, table, c)).collect::<Result<Vec<_>>>()?;
-    let (t, a, s, on) = (format!("{} AS {}", crate::write::sql_name(table), q(&m.alias)), q(&m.alias), &m.source, &m.on);
+    let writes = m.clauses.iter().map(|c| writes(meta, what, c)).collect::<Result<Vec<_>>>()?;
+    let (t, a, s, on) = (format!("{} AS {}", crate::query::TARGET_NAME, q(&m.alias)), q(&m.alias), &m.source, &m.on); // (`query::TARGET`)
     let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
     let matched = format!("{a}.{} IS NOT NULL", q(ROW_ID)); // (a target row's id is never NULL: NULL is a source row no row matched)
     let every_matched = m.clauses.iter().all(|c| c.kind == Kind::Matched);
@@ -1147,7 +1241,7 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
     if !shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
         return Ok(j!({"duplicate": true}));
     }
-    let (pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &format!("sql:{job}"), plain, shaped).await?;
+    let (pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &format!("sql:{job}"), plain, shaped, None).await?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
@@ -1158,9 +1252,15 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 }
 
 /// Appends as one flush, packed again while the views change under it.
-pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> {
+pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[], &[], &[]).await }
+
+/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new and altered tables, whose rows
+/// are packed for them), and the records `puts` and `deletes` (`Flush::puts`: its drops, and what goes with its ALTERs), for
+/// `txn::write_changes`.
+pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
     loop {
-        let flush = crate::log::Flush { checked: true, ..pack(lake, pending).await? }; // (its rows met the UNIQUE constraints: `appends`)
+        // (its rows met the UNIQUE constraints: `appends`)
+        let flush = crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), ..crate::log::pack_as(lake, pending, defined).await? };
         match seq.submit(flush).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),
@@ -1173,9 +1273,10 @@ pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<
 /// `plain`: the new rows are a plain INSERT's (their keys must be new: `constraints::check`); a
 /// loader's, a view's or a transaction's own changes are not. `shaped`: the new rows are a plain INSERT's that `run`
 /// shaped for `meta` under this same lock (`How::Insert`): they aren't checked again, and no key is looked for twice
-/// among them again.
+/// among them again. `made_for`: the rules a writer shaped the new rows for (`Writer::shape`, a transaction's statements):
+/// they aren't checked again while `meta`'s rules are those, as the log's queue doesn't (`Writer::queue`).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool) -> Result<(Vec<Append>, (usize, usize, usize))> {
+pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool, made_for: Option<&Arc<crate::rules::Table>>) -> Result<(Vec<Append>, (usize, usize, usize))> {
     let rows = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let (replaced, added) = (rows(&old), rows(&new));
     if replaced + added == 0 {
@@ -1196,7 +1297,10 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let new = match one(new, ids.clone())? {
         Some(n) if !shaped => {
             let rules = meta.rules()?;
-            Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?) // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+            match made_for.is_some_and(|t| crate::rules::Table::same(t, &rules)) {
+                true => Some(n),
+                false => Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?), // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+            }
         }
         n => n,
     };
@@ -1542,20 +1646,34 @@ mod tests {
     const SOURCE: &str = "USING (SELECT 1 AS id, 'a' AS v) s";
 
     /// An upsert's target read is narrowed to the keys it proposes (`narrowed`): each conflict column's values once, text
-    /// quoted, NULLs left out; none for another type, for keys all NULL, or past `NARROWED` keys.
+    /// quoted as `text::literal` quotes it, NULLs left out; none for another type, for keys all NULL, or past `NARROWED` keys.
     #[test]
     fn an_upserts_target_is_narrowed_to_its_keys() {
         use datafusion::arrow::array::{Float64Array, Int64Array, StringArray, StringViewArray};
         let batch = |columns: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter(columns).unwrap();
         let rows = batch(vec![
-            ("id", Arc::new(StringViewArray::from(vec![Some("b"), Some("o'k"), None, Some("b")])) as ArrayRef),
-            ("n", Arc::new(Int64Array::from(vec![Some(2), Some(-1), Some(2), None])) as ArrayRef),
-            ("x", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])) as ArrayRef),
-            ("gone", Arc::new(StringArray::from(vec![None::<&str>; 4])) as ArrayRef),
+            ("id", Arc::new(StringViewArray::from(vec![Some("b"), Some("o'k"), None, Some("b"), Some(r"a\b")])) as ArrayRef),
+            ("n", Arc::new(Int64Array::from(vec![Some(2), Some(-1), Some(2), None, Some(2)])) as ArrayRef),
+            ("x", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0])) as ArrayRef),
+            ("gone", Arc::new(StringArray::from(vec![None::<&str>; 5])) as ArrayRef),
         ]);
         let on = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<Vec<_>>();
-        assert_eq!(narrowed(&rows, &on(&["id"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k')"#));
-        assert_eq!(narrowed(&rows, &on(&["id", "n"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k') AND "t"."n" IN (-1, 2)"#));
+        assert_eq!(narrowed(&rows, &on(&["id"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k', E'a\\b')"#));
+        assert_eq!(narrowed(&rows, &on(&["id", "n"]), "\"t\"").as_deref(), Some(r#""t"."id" IN ('b', 'o''k', E'a\\b') AND "t"."n" IN (-1, 2)"#));
+        // (each key reads back as itself: a quote doubled, a backslash in an E'' string)
+        use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+        for key in ["o'k", r"a\b", r"back\'s"] {
+            let lit = crate::text::literal(key);
+            let mut parsed = Parser::new(&GenericDialect {}).try_with_sql(&lit).unwrap();
+            let read = match parsed.parse_expr().unwrap() {
+                ast::Expr::Value(v) => match v.value {
+                    ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => s,
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(read, key, "{lit}");
+        }
         assert_eq!(narrowed(&rows, &on(&["x"]), "\"t\""), None, "a float key: not narrowed");
         assert_eq!(narrowed(&rows, &on(&["gone"]), "\"t\""), None, "every key NULL: not narrowed");
         let many = batch(vec![("id", Arc::new(Int64Array::from_iter_values(0..=NARROWED as i64)) as ArrayRef)]);

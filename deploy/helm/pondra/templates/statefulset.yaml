@@ -65,9 +65,9 @@ spec:
             - --kafka-advertise
             - $(POD_NAME).{{ $nodes }}:9092
             {{- end }}
-            {{- if eq .Values.ack "replicated" }}
             - --ack
-            - replicated
+            - {{ .Values.ack | quote }}
+            {{- if ne .Values.ack "durable" }}
             - --replicas
             - {{ .Values.ackReplicas | quote }}
             {{- end }}

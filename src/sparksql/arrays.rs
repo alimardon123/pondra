@@ -1,6 +1,6 @@
-//! Spark's `array_insert`, as `spark_array_insert` (Pondra's own SQL keeps the name free; Spark SQL's and
-//! `F.array_insert` are this, through `Spark::names`), so both doors answer by one rule (12-01 audit M2).
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, MutableArrayData};
+//! Spark's `array_insert` and `sequence`, as `spark_array_insert` and `spark_sequence` (Pondra's own SQL keeps the names
+//! free; Spark SQL's and `F`'s are these, through `Spark::names`), so both doors answer by one rule (12-01 audit M2).
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Builder, ListArray, ListBuilder, MutableArrayData};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::{exec_err, plan_err, Result};
@@ -105,6 +105,95 @@ impl ScalarUDFImpl for SparkArrayInsert {
     }
 }
 
+/// `sequence(start, stop[, step])` of whole numbers: `start` to `stop`, both included, by `step` (1 when `start` is at most
+/// `stop`, else -1). NULL where an argument is NULL. A step that leads away from `stop`, or 0 between two different
+/// numbers, is refused, as Spark refuses it (`Illegal sequence boundaries`), and so is a sequence longer than Spark's
+/// longest array. Dates and timestamps are refused by name: their interval steps are Spark's, not yet here. A batch's
+/// arrays are held to `cap` bytes, a share of the session's query memory (`string_agg::cap`), counted before they are
+/// built: they are built whole, outside the pool, in one loop (12-02 audit M8: `sequence(1, 2000000000)` was one 16 GB
+/// array, and the OS killed the node before its memory watch could stop the query).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkSequence {
+    signature: Signature,
+    cap: usize,
+}
+
+impl SparkSequence {
+    pub(super) fn new(cap: usize) -> Self {
+        SparkSequence { signature: Signature::user_defined(Volatility::Immutable), cap }
+    }
+}
+
+/// A sequence's length and values, or why Spark refuses it.
+fn sequence(start: i64, stop: i64, step: Option<i64>) -> std::result::Result<(i64, impl Iterator<Item = i64>), String> {
+    let step = step.unwrap_or(if start <= stop { 1 } else { -1 });
+    if (step > 0 && start > stop) || (step < 0 && start < stop) || (step == 0 && start != stop) {
+        return Err(format!("sequence: Illegal sequence boundaries: {start} to {stop} by {step}"));
+    }
+    let len = if step == 0 { 1 } else { (i128::from(stop) - i128::from(start)) / i128::from(step) + 1 };
+    if len > i128::from(LONGEST) {
+        return Err(format!("sequence: {len} elements, past the longest array ({LONGEST})"));
+    }
+    let len = len as i64;
+    Ok((len, (0..len).map(move |i| start + i * step)))
+}
+
+impl ScalarUDFImpl for SparkSequence {
+    fn name(&self) -> &str {
+        "spark_sequence"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if !matches!(types.len(), 2 | 3) {
+            return plan_err!("sequence takes a start, a stop and a step: sequence(start, stop[, step])");
+        }
+        if let Some(t) = types.iter().find(|t| !t.is_integer() && !t.is_null()) {
+            return match t {
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => plan_err!("sequence of dates or timestamps: not yet here (Spark's interval steps); a sequence of whole numbers is"),
+                _ => plan_err!("sequence takes whole numbers, not {t}"),
+            };
+        }
+        Ok(vec![DataType::Int64; types.len()])
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<ArrayRef>>>()?;
+        let ints = arrays.iter().map(|a| a.as_primitive::<Int64Type>()).collect::<Vec<_>>();
+        let (mut out, mut total) = (ListBuilder::new(Int64Builder::new()), 0i64);
+        for r in 0..n {
+            if ints.iter().any(|a| a.is_null(r)) {
+                out.append(false);
+                continue;
+            }
+            match sequence(ints[0].value(r), ints[1].value(r), ints.get(2).map(|s| s.value(r))) {
+                Ok((len, values)) => {
+                    total += len; // (every row's in one list array, of 32-bit offsets)
+                    if total > i64::from(i32::MAX) {
+                        return exec_err!("sequence: {total} elements in all, past the longest array ({})", i32::MAX);
+                    }
+                    if total as u64 * 8 > self.cap as u64 {
+                        return exec_err!(
+                            "out of memory: sequence's {total} elements ({} MB) pass {} MB, an eighth of a partition's share of this node's memory for queries: {}",
+                            (total as u64 * 8) >> 20,
+                            self.cap >> 20,
+                            crate::env::raise_memory()
+                        );
+                    }
+                    out.values().extend(values.map(Some));
+                }
+                Err(why) => return exec_err!("{why}"),
+            }
+            out.append(true);
+        }
+        Ok(ColumnarValue::Array(Arc::new(out.finish())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +233,39 @@ mod tests {
         assert!(insert(vec![base()], vec![Some(0)], vec![Some(9)]).unwrap_err().to_string().contains("0 isn't one"));
         assert!(insert(vec![base()], vec![Some(i64::MAX)], vec![Some(9)]).is_err(), "past the longest array");
         assert!(insert(vec![base()], vec![Some(i64::MIN)], vec![Some(9)]).is_err(), "before it, as far");
+    }
+
+    #[test]
+    fn sequence_is_spark_s() {
+        let seq = |a, b, s| sequence(a, b, s).map(|(n, v)| (n, v.collect::<Vec<_>>()));
+        assert_eq!(seq(-2, 2, None), Ok((5, vec![-2, -1, 0, 1, 2]))); // (PySpark's docstrings)
+        assert_eq!(seq(4, -4, Some(-2)), Ok((5, vec![4, 2, 0, -2, -4])));
+        assert_eq!(seq(5, 1, None), Ok((5, vec![5, 4, 3, 2, 1]))); // (down by 1 when start is above stop)
+        assert_eq!(seq(1, 10, Some(4)), Ok((3, vec![1, 5, 9]))); // (stop not reached exactly)
+        assert_eq!(seq(3, 3, Some(0)), Ok((1, vec![3])));
+        assert!(seq(1, 5, Some(-1)).unwrap_err().contains("Illegal sequence boundaries: 1 to 5 by -1"));
+        assert!(seq(1, 5, Some(0)).is_err() && seq(i64::MIN, i64::MAX, None).is_err());
+    }
+
+    #[test]
+    fn a_batch_s_sequences_are_held_to_their_share_of_memory() {
+        // (counted before they are built: two rows of 100 elements, 1,600 bytes, pass a cap of 1,000; one row fits)
+        let run = |stops: Vec<i64>| {
+            let f = SparkSequence::new(1000);
+            let n = stops.len();
+            let args: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![1; n])), Arc::new(Int64Array::from(stops))];
+            let fields = args.iter().map(|a| Arc::new(Field::new("x", a.data_type().clone(), true))).collect();
+            f.invoke_with_args(ScalarFunctionArgs {
+                args: args.into_iter().map(ColumnarValue::Array).collect(),
+                arg_fields: fields,
+                number_rows: n,
+                return_field: Arc::new(Field::new("r", f.return_type(&[DataType::Int64, DataType::Int64]).unwrap(), true)),
+                config_options: Default::default(),
+            })
+        };
+        assert!(run(vec![100]).is_ok());
+        let err = run(vec![100, 100]).unwrap_err().to_string();
+        assert!(err.contains("out of memory: sequence's 200 elements (0 MB) pass 0 MB"), "{err}");
+        assert_eq!(crate::codes::of(&anyhow::anyhow!(err)), "53200", "out of memory, at every door");
     }
 }

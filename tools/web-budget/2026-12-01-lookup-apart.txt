@@ -1,0 +1,7 @@
++51_000
+
+Tiering rounds run on the queries' runtime and wait for it (`spawns::Tasks::apart`, a panic in the work passed back
+through `catch_unwind`; #1065), measured on CI's modules at brotli 11 as web_check.mjs runs it. This PR's module, with
+main at 90b1bd7f under it: wasm 60,795,714 B, 9,045 B over main's (#1061's run on the same main: 60,786,669 B); brotli
+9,697,557 against main's 9,630,801: 66.8 KB over for 9 KB of wasm, mostly code order, as #1033's, #958's and #899's
+were. The budget was 9,649,600, so this is the 48.0 KB over it plus 3 KB of room.

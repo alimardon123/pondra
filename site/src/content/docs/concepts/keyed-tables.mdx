@@ -66,6 +66,27 @@ Key 1 has one row, not two. A key's columns are `NOT NULL`: a row without its ke
 the row that is there instead of replacing it, or to add to it, use
 [`INSERT … ON CONFLICT`](/pondra/guides/change-rows/#insert-or-update-on-a-key).
 
+
+## Add a key to a table with rows
+
+`ALTER TABLE t ADD PRIMARY KEY (column, …)` makes an append table keyed, as Postgres's adds a key, and as
+`pg_dump` and `pgbench -i` send it after loading the rows:
+
+```sql
+CREATE TABLE accounts (id BIGINT, owner VARCHAR, balance BIGINT);
+INSERT INTO accounts VALUES (1, 'ann', 100), (2, 'bob', 50);
+ALTER TABLE accounts ADD PRIMARY KEY (id);
+```
+
+The rows must give each key once and leave no key column NULL: a key two rows give is refused with
+`23505` (`could not create unique index "accounts_pkey"`, naming the key), and a NULL with `23502`, and
+the table stays as it was. Then the table is written again under its key, in one commit, a set of rows at
+a time however big it is. It keeps everything else: its columns, defaults, checks, constraints, layout and
+options, its identity columns' numbering, its comments and tags, and its grants, indexes and the views that
+read it. A table read as of before the `ALTER` (`accounts AT (…)`) reads the rows as they were, while its
+past is kept. A write to the table while its rows are written again refuses the `ALTER` with `40001`:
+run it again. A table in a share, or one a materialized view or a task follows, is refused by name: take
+it out, add the key, and put it back.
 ## Change and delete rows
 
 `UPDATE`, `DELETE` and `MERGE` work on keyed tables as on any table. A deleted key leaves a marker
@@ -83,6 +104,17 @@ SELECT * FROM users;
 +----+------+------+
 | 1  | ann  | team |
 +----+------+------+
+```
+
+An `UPDATE` that sets a key column moves the row to its new key: the old key is deleted and the new one
+written in one commit, and the row keeps its `_row_id` and `_created_at`. A new key another row holds is
+refused (`23505`), and so are two rows given one key. The key is checked once the statement is done, as
+the SQL standard says, so `UPDATE t SET id = id + 1` and a swap of two keys work in one statement where
+Postgres can refuse them row by row. A `MERGE`'s `UPDATE SET` and an `ON CONFLICT … DO UPDATE SET` of a
+key column move rows the same way.
+
+```sql
+UPDATE users SET id = 10 WHERE id = 1;
 ```
 
 [Change rows](/pondra/guides/change-rows/) covers `MERGE` and the change feed.

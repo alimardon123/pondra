@@ -475,11 +475,11 @@ async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &
     let resume_out = resume_batch(&markers, &part, &resume_meta)?;
     let (wv, w0v) = (w as u64, w0);
     let view_meta = Arc::new(view_meta);
-    let (view_parts, _) = crate::change::appends(lake, seq, view, &view_meta, vec![], nonempty(view_rows), &producer, false, false).await?; // (new rows: their ids)
+    let (view_parts, _) = crate::change::appends(lake, seq, view, &view_meta, vec![], nonempty(view_rows), &producer, false, false, None).await?; // (new rows: their ids)
     let mut pending = flush_parts(view_parts, view, &view_meta, &producer, wv, w0v)?;
-    let (held_parts, _) = crate::change::appends(lake, seq, &held_name, &held_meta, nonempty(gone_held), nonempty(new_held), &format!("{producer}$held"), false, false).await?;
+    let (held_parts, _) = crate::change::appends(lake, seq, &held_name, &held_meta, nonempty(gone_held), nonempty(new_held), &format!("{producer}$held"), false, false, None).await?;
     pending.extend(flush_parts(held_parts, &held_name, &held_meta, &format!("{producer}$held"), wv, w0v)?);
-    let (resume_parts, _) = crate::change::appends(lake, seq, &resume_name, &resume_meta, vec![], nonempty(resume_out), &format!("{producer}$resume"), false, false).await?;
+    let (resume_parts, _) = crate::change::appends(lake, seq, &resume_name, &resume_meta, vec![], nonempty(resume_out), &format!("{producer}$resume"), false, false, None).await?;
     pending.extend(flush_parts(resume_parts, &resume_name, &resume_meta, &format!("{producer}$resume"), wv, w0v)?);
     if at > at0 {
         let batch = match late {
@@ -936,7 +936,7 @@ mod tests {
         assert!(e.contains("not by key, run whole or with a lag"), "{e}");
         let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep };
         let e = refused(Options { expect: vec![expect], ..options() }, TICKER).await;
-        assert!(e.contains("put expectations on a view of the rows before it"), "{e}");
+        assert!(e.contains("put checks on a view of the rows before it"), "{e}");
         let history = crate::views::History { key: vec!["symbol".into()], sequence_by: "ts".into(), deletes: false };
         let e = refused(Options { idle_secs: Some(60), history: Some(history), ..options() }, TICKER).await;
         assert!(e.contains("no window, session, join or history options"), "{e}");

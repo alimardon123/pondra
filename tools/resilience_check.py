@@ -26,11 +26,13 @@ once the fault is gone (how long it took is in `info`).
 - **disk**: three nodes on a lake on local disk, and the disk full: reads go on, writes wait, and
   every one lands once when there is room.
 - **cache**: three nodes on a bucket (replicated acks), their cache disk full: nothing stops.
+- **acks**: three nodes on a slow bucket with the default acks (replicated from 3 nodes): a write is acknowledged
+  before the bucket has it, and a session's `SET ack = 'durable'` is answered once the bucket has each write.
 - **server**: `pondra serve --lakes` killed twice under the Python client and psycopg (its databases'
   nodes are in its process).
 - **cli**: `pondra sql` killed mid-INSERT, on local disk and a bucket, with a node and without.
 
-  resilience_check.py [storage] [cutoff] [catalog] [restart] [clients] [doors] [flight] [disk] [cache] [server] [cli] [--secs 20]
+  resilience_check.py [storage] [cutoff] [catalog] [restart] [clients] [doors] [flight] [disk] [cache] [acks] [server] [cli] [--secs 20]
   resilience_check.py --real [storage cutoff]   # the same faults in front of a real bucket (R2, S3)
 
 Needs moto's server, psycopg, confluent-kafka and pyarrow (tools/requirements.txt), Node.js for the
@@ -674,6 +676,116 @@ def cache(a):
         unmount(mnt)
 
 
+def acks(a):
+    """Three nodes on a bucket that takes 0.4 s a request, started with the default `--ack auto`: replicated, so a write is
+    acknowledged once two nodes hold it, well before the bucket has it; a session that asks for durable acks
+    (`SET ack = 'durable'`) is answered once the bucket has each of its writes, through the leader and through a follower
+    (and a transaction at its COMMIT, and a prepared write at its EXECUTE), at HTTP and at the Postgres door (its writes,
+    COMMIT and COPY: 12-02 audit H4); a session may not ask for another mode; `SHOW ack` says each promise."""
+    import psycopg
+    sim, upstream, base = bucket()
+    harness.A = argparse.Namespace(s3=True, keep=a.keep)
+    lake = harness.new_lake()
+    proxies = [Faulty(upstream) for _ in range(3)]
+    pgs = [a.port + 80 + i for i in range(3)]
+    nodes = [Node(lake, a.port + 70 + i, pg=f"127.0.0.1:{pgs[i]}", env={**base, "AWS_ENDPOINT": proxies[i].url, "AWS_ENDPOINT_URL": proxies[i].url}).start() for i in range(3)]
+    slow = 0.4
+
+    def told(nd, q, session):  # (seconds, status, SQLSTATE, body): the answer, or the refusal as the node sends it
+        c = harness.http_client.HTTPConnection("127.0.0.1", nd.port, timeout=120)
+        t = time.time()
+        c.request("POST", "/sql", q.encode(), {"x-pondra-session": session})
+        r = c.getresponse()
+        body = r.read().decode(errors="replace")
+        return time.time() - t, r.status, r.getheader("x-pondra-sqlstate"), body
+
+    try:
+        lead = until(lambda: (ld := one_leader(nodes)) and len(stats(ld)["nodes"]) == 3 and ld, 90)
+        if not check("three nodes on the bucket, one leader", lead, [stats(nd) for nd in nodes]):
+            return
+        follower = next(nd for nd in nodes if nd is not lead)
+        call(lead.port, "POST", "/sql", b"CREATE TABLE acked (node BIGINT, session VARCHAR, i BIGINT)")
+        call(lead.port, "POST", "/sql", b"CREATE TABLE warm (i BIGINT)")
+        # (a leader says the copies its acks count as it commits: written to until two followers count, `Catalog::need`; a
+        # follower, as its beats tell it the lake's live nodes, `log::heard`: one beat after the third node joins)
+        counted = until(lambda: call(lead.port, "POST", "/sql", b"INSERT INTO warm VALUES (1)") and all(stats(nd)["ack"]["copies"] == 2 for nd in nodes), 30)
+        if not check("the leader's acks count 2 copies (--ack auto, 3 nodes), and every node says so", counted, [stats(nd) for nd in nodes]):
+            return
+        until(lambda: all(call(nd.port, "POST", "/sql", b"SELECT count(*) AS n FROM acked") for nd in nodes), 30)
+        for p in proxies:
+            p.set(slow_ms=int(slow * 1000))
+        times, sent = {}, 0
+        # (every default session first: a follower's COMMIT just after a durable session's flush waited for its view to
+        # load the flush, 0.8 s on this bucket, in 2 of 3 runs on 12-02; that is its read of its own write, not its ack)
+        for kind in ("default", "durable"):
+            for nd, role in ((lead, "leader"), (follower, "follower")):
+                session = f"acks-{role}-{kind}"
+                if kind == "durable":
+                    told(nd, "SET ack = 'durable'", session)
+                took = []
+                for i in range(5):
+                    t, status, state, body = told(nd, f"INSERT INTO acked VALUES ({nd.port}, '{kind}', {i})", session)
+                    took.append(round(t, 3) if status == 200 else body[:300])
+                    sent += status == 200
+                t, status, state, body = told(nd, f"BEGIN; INSERT INTO acked VALUES ({nd.port}, '{kind}', 5); COMMIT", session)
+                took.append(round(t, 3) if status == 200 else body[:300])
+                sent += status == 200
+                told(nd, f"PREPARE put AS INSERT INTO acked VALUES ({nd.port}, '{kind}', $1)", session)
+                t, status, state, body = told(nd, "EXECUTE put(6)", session)
+                took.append(round(t, 3) if status == 200 else body[:300])
+                sent += status == 200
+                times[f"{role}, {kind}"] = took
+                # The same through the Postgres door: a write, a transaction's COMMIT, a COPY.
+                pg = nodes.index(nd)
+                try:
+                    with psycopg.connect(f"host=127.0.0.1 port={pgs[pg]} user=u dbname=lake connect_timeout=5", autocommit=True) as con:
+                        if kind == "durable":
+                            con.execute("SET ack = 'durable'")
+                        took = []
+
+                        def timed(f):
+                            t = time.time()
+                            f()
+                            took.append(round(time.time() - t, 3))
+                        for i in range(3):
+                            timed(lambda: con.execute(f"INSERT INTO acked VALUES ({nd.port}, 'pg {kind}', {i})"))
+                        con.execute("BEGIN")
+                        con.execute(f"INSERT INTO acked VALUES ({nd.port}, 'pg {kind}', 3)")
+                        timed(lambda: con.execute("COMMIT"))
+
+                        def copied():
+                            with con.cursor().copy("COPY acked FROM STDIN") as cp:
+                                cp.write_row((nd.port, f"pg {kind}", 4))
+                                cp.write_row((nd.port, f"pg {kind}", 5))
+                        timed(copied)
+                        sent += 6
+                except psycopg.Error as e:
+                    took.append(str(e)[:300])
+                times[f"{role}, {kind}, Postgres"] = took
+                shown = told(nd, "SHOW ack", session)[3]
+                info[f"SHOW ack on the {role}, {kind} session"] = shown
+                want = "durable: a write is acknowledged once it is in the bucket (this session" if kind == "durable" else "replicated: a write is acknowledged once 2 nodes hold it"
+                check(f"SHOW ack on the {role} says the {kind} session's promise", want in shown, shown)
+        info["each write's ack (s), the bucket taking 0.4 s a request"] = times
+        fast = [t for k, v in times.items() if "default" in k for t in v]
+        durable = [t for k, v in times.items() if "durable" in k for t in v]
+        check("a write is acknowledged before the bucket has it (replicated: every ack under 0.2 s)", all(isinstance(t, float) and t < 0.2 for t in fast), times)
+        check("a session that asked for durable acks is answered once the bucket has each write, on the leader and a follower, a COMMIT, an EXECUTE and the Postgres door's writes, COMMIT and COPY too", all(isinstance(t, float) and t >= slow * 0.9 for t in durable), times)
+        _, status, state, body = told(follower, "SET ack = 'replicated'", "acks-refused")
+        check("a session may not ask for another mode (22023, saying what it may ask)", status != 200 and state == "22023" and "a session may ask for durable acks alone" in body, (status, state, body[:300]))
+        for p in proxies:
+            p.set()
+        counts = {nd.port: until(lambda: (n := call(nd.port, "POST", "/sql", b"SELECT count(*) AS n FROM acked")[0]["n"]) == sent and n, 30) for nd in nodes}
+        check("every acknowledged write is there once, on every node", all(n == sent for n in counts.values()), (sent, counts))
+    finally:
+        for nd in nodes:
+            nd.kill()
+        [p.close() for p in proxies]
+        if sim:
+            sim.kill()
+            harness.LAKES.remove(lake)
+
+
 JS = """
 import { connect } from %s;
 const [urls, size] = [process.argv[1].split(","), Number(process.argv[2])];
@@ -1246,7 +1358,7 @@ def cli(a):
                 harness.LAKES.remove(lake)
 
 
-PARTS = {"storage": storage, "cutoff": cutoff, "catalog": catalog, "restart": restart, "clients": clients, "doors": doors, "flight": flight, "disk": disk, "cache": cache, "server": server, "cli": cli}
+PARTS = {"storage": storage, "cutoff": cutoff, "catalog": catalog, "restart": restart, "clients": clients, "doors": doors, "flight": flight, "disk": disk, "cache": cache, "acks": acks, "server": server, "cli": cli}
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

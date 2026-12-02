@@ -99,6 +99,8 @@ await db.close();
 | `await db.sql(query, params)` | a query's rows, as an array of objects: `db.sql(query)` is a [frame](#frames), and awaiting it runs it. Other statements (`CREATE`, `INSERT`, `UPDATE`, `DELETE`, `CALL`, several at once) run at once, and awaiting them gives the last one's outcome. `params` gives values for `$name` in the query |
 | `await db.run(file, params = {})` | a `.sql` file on this machine, or else a `.sql`, `.py` or notebook file of the lake's, run on the node ([Run files as jobs](/pondra/guides/workspace/)); or SQL text. `$name` takes `params.name` |
 | `await db.find(text, { kind })` | every object, part and concept whose name, comment or definition has each word of `text`, best first: the rows of [`pondra.find`](/pondra/sql/system-tables/#parts-and-finding-things). `kind: "column"` searches one kind |
+| `await db.measures(view, measures, { by, where, order, limit })` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `await db.measures("sales", "revenue", { by: "region", order: "revenue DESC", limit: 2 })` |
+| `await db.rowsBehind(measure, cell, { where, limit })` | the rows one number of a measure is made of, each with its `_table`, `_row_id` and `_version`, as the rows of [`pondra.rows_behind`](/pondra/guides/measures/#the-rows-behind-a-number). `measure` is `"view.measure"`, the measure last after the view's name as FROM writes it (or `"view.*"` for every measure of the view); `cell` is an object of the view's columns and their values, the WHERE (`null` is `IS NULL`): `await db.rowsBehind("sales.revenue", { region: "north" }, { limit: 10 })`. A frame has `rowsBehind(cell, { where, limit })` on its own query, as Python's frame does |
 
 A parameter is a JSON value: a number, string, boolean, `null` or an array.
 
@@ -316,7 +318,7 @@ reads it as a frame.
 | `materialized: true` | keep it up to date with each new row (`CREATE MATERIALIZED VIEW`) instead of running the query when it is read |
 | `temporary: true` | a temporary view (`CREATE OR REPLACE TEMP VIEW`): this connection's alone, gone when it closes. A materialized view can't be one |
 | `replace` | for a stored view, `false` refuses to replace one that exists |
-| other options | the options of a materialized view: `window`, `size_secs`, `slide_secs`, `lateness_secs`, `session`, `gap_secs`, `join`, `time`, `within_secs`. They need `materialized: true`. See [table options](/pondra/sql/table-options/#materialized-views) |
+| other options | the options of a materialized view: `lateness`, `idle`, `emit`, `refresh`, `lag`, `history`, `sequence_by`, `delete_when`, `join`, `time`, `within_secs`. They need `materialized: true`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```js
 import { connect } from "pondra";

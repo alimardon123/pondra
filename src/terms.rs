@@ -40,8 +40,11 @@ pub struct Term {
 /// Is a claim's silence when rung its end (`Term::bell`)? Not a node's that replicates (`--ack replicated`): its followers
 /// hold acknowledged changes the bucket doesn't have yet, and only a leader that reaches them may commit past them
 /// (`replica::recover`). A writer that can't reach them waits for its mark to go stale, as its followers take over in a
-/// lease (invariant 17).
-fn answers_bell(addr: &str, replicas: usize) -> bool { addr.is_empty() || replicas <= 1 }
+/// lease (invariant 17). `--ack auto` answers: alone, or with one follower, it acknowledges once durable, and a lone node
+/// that died is passed in 5 s, not 30 (`wait_for`); in a lake of 3 or more, a writer that takes its term over still
+/// recovers what the followers hold first, and lets the term go when it can't reach them while the mark is fresh
+/// (`replica::Unreached`).
+fn answers_bell(addr: &str, ack: crate::replica::Ack) -> bool { addr.is_empty() || !matches!(ack, crate::replica::Ack::Replicated { .. }) }
 
 /// How long ago the newest claimer of a term before `n` marked itself, on the bucket's time as `node` reckons it (`age`)
 /// (None: no mark is left, every one let its term go): what `replica::recover` gives the members it can't reach.
@@ -68,6 +71,12 @@ pub async fn latest(store: &Store) -> Result<Option<Term>> {
     Ok(Some(record(store, &newest).await?))
 }
 
+/// The newest term's number, from the listing alone (one request): what a reader of the catalog's snapshot checks its
+/// term against (`kv::snapshot`).
+pub async fn newest(store: &Store) -> Result<Option<u64>> {
+    Ok(newest_listed(store).await?.and_then(|at| at.filename()?.parse().ok()))
+}
+
 /// The newest term's record in the listing, which names it by its number (`cluster/term/{n:020}`).
 async fn newest_listed(store: &Store) -> Result<Option<Path>> {
     let metas: Vec<_> = store.list(Some(&Path::from("cluster/term"))).try_collect().await?;
@@ -84,7 +93,7 @@ pub async fn claim(store: &Store, n: u64, addr: &str, node: At<'_>) -> Result<Op
     let claims = &node.claims;
     // (its id goes into the record: a process here can tell when we're gone; none reaches a lake in our memory)
     let lock = if crate::memory_lake::held_in_memory(store) { None } else { new_lock() };
-    let bell = answers_bell(addr, crate::env::value("PONDRA_REPLICAS"));
+    let bell = answers_bell(addr, crate::replica::Ack::given());
     let term = Term { n, addr: addr.into(), lock: lock.as_ref().map(|(id, ..)| id.clone()).unwrap_or_default(), bell };
     let lock = lock.map(|(_, path, f)| (path, f));
     let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
@@ -339,6 +348,15 @@ const RUNG_AGAIN: Duration = Duration::from_secs(30);
 
 fn rung_key(store: &Store, t: &Term) -> (String, u64, String) { (store.to_string(), t.n, t.lock.clone()) }
 
+/// How `Ear::rung` rings the bell: whatever (`ring`, for a request left in the inbox); only when there is an answer to
+/// watch for (`deaf`); or for a claimer a follower can't reach, here too and just after an answer (`ring_slow`).
+#[derive(Clone, Copy, PartialEq)]
+enum Ring {
+    Always,
+    Watched,
+    Slow,
+}
+
 /// A writer's watch on a claimer's mark, from the moment it rang the bell (`deaf`, `inbox::send`).
 pub struct Ear {
     key: (String, u64, String),
@@ -351,15 +369,15 @@ impl Ear {
     /// Ring the inbox's bell (`id` its body), and watch whether term `t`'s claimer marks itself after it. None when its
     /// answer can't tell (see `deaf`), or the bucket refused the ring (the claimer may hear nothing new); the bell rings
     /// anyway, for the request just left in the inbox (`inbox::send`).
-    pub async fn ring(store: &Store, t: Option<&Term>, id: &str, claims: Option<&Claims>) -> Option<Ear> { Ear::rung(store, t, id, true, claims).await }
+    pub async fn ring(store: &Store, t: Option<&Term>, id: &str, claims: Option<&Claims>) -> Option<Ear> { Ear::rung(store, t, id, Ring::Always, claims).await }
 
-    /// `ring`; `always` false rings only when there is an answer to watch for (`deaf`).
-    async fn rung(store: &Store, t: Option<&Term>, id: &str, always: bool, claims: Option<&Claims>) -> Option<Ear> {
+    /// `ring`, as `how` says (`Ring`).
+    async fn rung(store: &Store, t: Option<&Term>, id: &str, how: Ring, claims: Option<&Claims>) -> Option<Ear> {
         let watch = match t {
-            Some(t) => Ear::before(store, t, claims).await,
+            Some(t) => Ear::before(store, t, claims, how == Ring::Slow).await,
             None => None,
         };
-        if watch.is_none() && !always {
+        if watch.is_none() && how != Ring::Always {
             return None;
         }
         let rung = crate::inbox::ring(store, id).await;
@@ -367,14 +385,27 @@ impl Ear {
         Some(Ear { key, mark, before, rang: tokio::time::Instant::now() })
     }
 
-    async fn before(store: &Store, t: &Term, claims: Option<&Claims>) -> Option<((String, u64, String), Path, (chrono::DateTime<chrono::Utc>, Option<String>))> {
+    /// Ring term `t`'s claimer for a follower whose beats it stopped answering, though they weren't refused (`Cluster`'s
+    /// `still_there`): on this machine too, where its lock file says only that its process lives, not that it runs
+    /// (frozen, or busy). None when its claimer doesn't answer the bell (an older release's, a replicating one's) or the
+    /// ring or its mark can't be read: it can't tell then.
+    pub async fn ring_slow(store: &Store, t: &Term) -> Option<Ear> { Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), Ring::Slow, None).await }
+
+    /// Has it been `HEARD` since the ring? A claimer that marked itself once since then may have hung after: `Cluster`'s
+    /// `still_there` rings it again, and keeps its term only on a new mark.
+    pub fn old(&self) -> bool { self.rang.elapsed() >= HEARD }
+
+    /// What a ring of term `t`'s claimer watches: its mark as it is now. None when its answer can't tell: an older
+    /// release's claimer, one on this machine or that answered in `RUNG_AGAIN` (not `slow`: see `ring_slow`), or a mark
+    /// that can't be read.
+    async fn before(store: &Store, t: &Term, claims: Option<&Claims>, slow: bool) -> Option<((String, u64, String), Path, (chrono::DateTime<chrono::Utc>, Option<String>))> {
         // (its own claim, or one made on this machine by this user: the lock file decides, `gone_here`. A lake in this
         // process's memory has no claimer elsewhere)
         let held = claims.is_some_and(|c| c.0.lock().unwrap().contains_key(&t.n));
-        let here = held || lock_path(t).is_some_and(|p| p.exists()) || crate::memory_lake::held_in_memory(store);
+        let here = || held || lock_path(t).is_some_and(|p| p.exists()) || crate::memory_lake::held_in_memory(store);
         let key = rung_key(store, t);
-        let lately = RUNG.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied().flatten().is_some_and(|at| at.elapsed() < RUNG_AGAIN);
-        if !t.bell || here || lately {
+        let lately = || RUNG.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied().flatten().is_some_and(|at| at.elapsed() < RUNG_AGAIN);
+        if !t.bell || (!slow && (here() || lately())) {
             return None;
         }
         let mark = mark_of(t.n);
@@ -407,7 +438,7 @@ impl Ear {
 /// (`Term::bell`), one on this machine (`gone_here` decides), or one that answered in the last `RUNG_AGAIN`: then the bell
 /// isn't rung. False too when the bucket refused the ring.
 pub async fn deaf(store: &Store, t: &Term, node: Option<At<'_>>) -> bool {
-    let Some(ear) = Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), false, claims_of(node)).await else { return false };
+    let Some(ear) = Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), Ring::Watched, claims_of(node)).await else { return false };
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if let Some(gone) = ear.gone(store).await {
@@ -622,9 +653,11 @@ mod tests {
 
     #[test]
     fn a_replicating_node_s_silence_isnt_its_end() {
-        assert!(answers_bell("", 1) && answers_bell("", 2), "a one-off writer has no followers");
-        assert!(answers_bell("10.0.0.1:8080", 1));
-        assert!(!answers_bell("10.0.0.1:8080", 2), "its followers hold acknowledged changes: its mark alone decides");
+        use crate::replica::Ack::{Auto, Durable, Replicated};
+        assert!(answers_bell("", Durable) && answers_bell("", Replicated { copies: 2 }), "a one-off writer has no followers");
+        assert!(answers_bell("10.0.0.1:8080", Durable));
+        assert!(!answers_bell("10.0.0.1:8080", Replicated { copies: 2 }), "its followers hold acknowledged changes: its mark alone decides");
+        assert!(answers_bell("10.0.0.1:8080", Auto { copies: 2 }), "a lone node acknowledges once durable, and is passed in 5 s when it dies");
     }
 
     #[tokio::test(start_paused = true)] // (on paused time: its waits pass at once, on the clock `alive` and `deaf` read)

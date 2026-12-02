@@ -205,6 +205,11 @@ text or CSV into a table, one batch at a time, through the log. `psql`'s `\copy`
 | `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv` |
 | options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `DELIMITER`, `NULL` |
 
+A `COPY … FROM STDIN` commits each 32 MB of its data as it arrives. One of up to 32 MB is written
+whole or not at all, as in Postgres. A longer one that is refused partway (a value that doesn't
+fit, a row your grant doesn't let you write) keeps the rows before that chunk, and the error's
+detail says how many.
+
 The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you attached is refused:
 `INSERT INTO` it instead. A column you leave out is null. `COPY … TO 'url'` (with a quoted URL, not
 `STDOUT`) is not this: it is the [files statement](/pondra/sql/statements/#files-and-secrets).

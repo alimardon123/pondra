@@ -89,8 +89,9 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           table with another company)), xlsx.rs (a download as an Excel workbook); round 32 fresh.rs (a view's plan kept from one write to
           the next); round 33 format.rs (the lake's format, ADR-039), drain.rs (stopping without
           dropping work), service.rs (`pondra service`: systemd, launchd, a Windows service;
-          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043), past_names.rs (its syntax, in every build) and history.rs (every
-          statement a row of `pondra.history`, slow ones with plans and traces, ADR-048); round 34
+          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, its tables' at one moment: invariant 482), past_names.rs (its syntax, in every build) and history.rs (every
+          statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
+          invariant 484); round 34
           friendly.rs (DuckDB's spellings, rewritten where SQL comes in: invariant 225), objects.rs
           (one registry of every kind of object: ADR-049, invariant 227), find.rs (`pondra.parts` and
           `pondra.find`: every part of every object, and one search of objects, parts and concepts;
@@ -119,8 +120,8 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           finish.rs (a grouped view's last step, applied as it is read: invariant 252) and rerun.rs (a
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
           counts in the query memory: invariant 414); keys_below.rs (a join's keys cut the rows an aggregate under it
-          groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); or_ranges.rs (an OR of ranges of one column that meet as one
-          range: invariant 438); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
+          groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481); or_ranges.rs (an OR of ranges of one column that meet as one
+          range: invariant 438); in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
           pondra://host:port, ADR-072 §8, invariant 299); replace.rs (CREATE OR REPLACE TABLE: a staged table filled, then put
           in the old one's place in one commit: invariant 425); round 36 statement.rs (one statement's
           path behind every door: a door reads its wire into a request and writes the answer back in
@@ -210,14 +211,16 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
   (replicated acks), `n` next segment, `c` commit number. One process (the leader) writes it;
   everyone reads it.
 - **Writes:** a client POSTs a batch to *any* node. That node encodes it (Arrow IPC + ZSTD), runs
-  the inline views on it, writes it to the bucket if it's over 64 KB (1 MB with replicated
-  acks), and asks the leader to sequence it. The leader dedupes `(producer, seq)`, numbers the
+  the inline views on it, writes it to the bucket if it's over 64 KB (1 MB while acks are
+  replicated), and asks the leader to sequence it. The leader dedupes `(producer, seq)`, numbers the
   segments and commits — one catalog write for every node's flush in that round. It never
   touches the data itself.
-- **Committed** means acknowledged and visible. By default (`--ack durable`) a write commits
-  once it's in the bucket. With `--ack replicated` it commits once `--replicas` nodes hold it:
-  the leader in memory, followers in local replica files (`replica.rs`). The bucket gets it a
-  moment later either way.
+- **Committed** means acknowledged and visible. By default (`--ack auto`) a write commits as
+  replicated once the lake has 3+ nodes, and as durable until then. `--ack durable` commits a
+  write once it's in the bucket. With `--ack replicated` (or `auto` in 3+ nodes) it commits once
+  `--replicas` nodes hold it: the leader in memory, followers in local replica files
+  (`replica.rs`). The bucket gets it a moment later either way. A session's
+  `SET ack = 'durable'` answers its writes once the bucket has them (`statement::run`, `App::durable`).
 - **Exactly-once:** producers send `(producer, seq)` in order, one request in flight, retrying on
   any node. Retries of committed batches come back `"duplicate": true`. Streaming tasks use the
   same mechanism with a compare-and-swap (`prev`), so output and progress commit together.
@@ -447,8 +450,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    in-flight commits.
 3. **Only committed data is visible.** The leader reads its in-memory catalog, which only ever
    holds committed writes (applied in `Lake::commits`), never ones in flight. Followers apply a
-   change only at the `Committed` frame that covers it. Committed = durable by default; with
-   `--ack replicated`, held by `replicas − 1` member followers or durable (invariant 15).
+   change only at the `Committed` frame that covers it. Committed = durable, or with replicated
+   acks (`--ack replicated`, or `auto` in a lake of 3+ nodes) held by `replicas − 1` member
+   followers or durable (invariant 15).
 4. **A job names its inputs.** Tiering jobs carry the file list and segment range from the leader
    and refuse to run until the node can see the last segment; otherwise a lagging node would write
    an incomplete file that the leader then commits.
@@ -496,12 +500,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    nodes with the in-memory catalog (last streamed commit). Identical queries in flight share one
    computation that covers only requests which arrived before it started. `stale_ms` is the one,
    opt-in, exception.
-15. **Replicated commits** (`--ack replicated`, `replica.rs`). Break one of these and acked writes
+15. **Replicated commits** (`--ack replicated`, and `--ack auto` once two followers count (`Catalog::need`), `replica.rs`). Break one of these and acked writes
    vanish in a failover:
    - A follower acks only a run of *consecutive* changes it holds, and never for a term older
      than the newest it has heard of (a new leader's `/cluster/replica` fetch raises that mark).
    - Only members listed in the catalog (`m`), durably, count. A follower is listed before it
-     counts; it stops counting, and everything is made durable, before it leaves the list.
+     counts; it stops counting, and everything is made durable, before it leaves the list. Under
+     `--ack auto` none is listed until two are live (`Catalog::counted`), so the next leader of a
+     2-node lake waits for nobody.
    - A new leader recovers before it takes writes (`replica::recover`, before `Sequencer::start`
      and before its HTTP server): it asks every member (20 s), re-commits the longest chain
      (terms never going down), and waits until it's durable.
@@ -2091,11 +2097,16 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    statement can use it, even with USAGE granted, so a clone of one schema can't read another's files
    by URL. `environments_check.py`: "the key ali was lent reads its base for ali's tables alone…".
 278. **A brand-new database is made as the files are now** (`apply::new_database`, `Project::holds`):
-   nothing in the project's schemas and nothing applied (or only first applies that failed), never a
-   clone. Its migrations are recorded as run, never run, and `seeds/` load once, each under the job
-   `seed:{project}:{file}`. `project_check.py`: "a new database made after the rename (apply local,
-   its lake gone): the migration recorded, not run, and the seed's rows loaded"; prod (which holds
-   another schema first) gets its seed on its first apply.
+   nothing in the project's schemas and nothing of the project applied (or only its first applies, which
+   failed), never a clone. Only the project's own applies count: another team's applies to the same
+   database don't make it old to this one. Its migrations are recorded as run, never run, and `seeds/`
+   load once, each under the job `seed:{project}:{file}`. `project_check.py`: "a new database made after
+   the rename (apply local, its lake gone): the migration recorded, not run, and the seed's rows loaded";
+   prod (which holds another schema first) gets its seed on its first apply; "a second project's first
+   apply: its seed loaded…". A materialized view fed by a topic is one to an apply, `pondra export` and
+   `pondra.objects`, not a table of its name (the registry's `objects::KeptViews`: an extension whose record keeps a
+   materialized view, `feeds::KEPT`, says where and how it is written; `apply::current` and the listings read
+   them beside `v/`): before, every apply of a project with one made it again and was refused.
 279. **An apply's kinds are the registry's, and each changes only as its data allows** (`apply::Kind` over
    `objects::KINDS`: `project`, `order`): every kind `GET /kinds` says a project may declare goes through
    export and apply, so a new kind fails `project_check.py` until a project declares it. A sequence changes
@@ -3132,13 +3143,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    semi join below that already cut the rows), and the others go on. In-process at SF1 against main, interleaved:
    q20 71.0 -> 36.7 ms (CPU 231 -> 104 ms; DuckDB 2.0 31 ms), TPC-DS q59 127.6 -> 89.7 ms, TPC-H 0.97x and TPC-DS's
    20 queries with one 0.99x in all, none slower past the A/A band; of TPC-H only q20's plan changes, and TPC-DS's 99
-   answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices.
+   answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
+   planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
    `cargo test --lib keys_below::`
 
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
    q <= 20) OR (q >= 20 AND q <= 30)` is `q >= 1 AND q <= 30`, two comparisons a row instead of six and no ORs.
    DataFusion derives such ORs for a scan from a query's ORed conditions (TPC-H q19, TPC-DS q13, q48, q85) and works
-   them out on every row. `RangesOnce` rewrites each filter's predicate just before `AndsOnce`. A row's answer is the
+   them out on every row. `RangesOnce` rewrites each filter's predicate just before `Turns` (480). A row's answer is the
    same (a value is in the union exactly when it is in the one range; a NULL is NULL either way); only columns whose
    values order as the kernels order them (not floats: -0 and NaN), bounds of the column's own type, parts that
    overlap or touch at a value one has, and no part no value is in. In-process at SF1 against main, interleaved,
@@ -3200,8 +3212,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 475. **An attached lake's table is read as it was as its plain reads read it** (`past::table`). `b.t AT (…)` and
    `b.s.t AT (…)` resolve as `FROM b.t` does (`ddl::resolve`): that lake's entry, at its newest commit, behind its own
    sign-in (`users::across`), and a limited user reads it by the grants that name it (`query::across`, never `guarded`,
-   whose grant on this whole lake would cover it). AT's value is read in the querying lake's words. A plain view AT is
-   refused by name (0A000), not "no table" (11-03 audit L7). `harness.py schemas`
+   whose grant on this whole lake would cover it). AT's value is read in the querying lake's words. Another lake's view
+   AT is refused by name (0A000), not "no table" (11-03 audit L7); this lake's view over that lake's table is read at a
+   time, and refused by this lake's version, naming the table (482). `harness.py schemas`
 
 476. **An INSERT without a column list takes the order it was placed by to the leader** (`log::placed_for`). Each node fills
    such an INSERT by its own catalog (`write::in_sql_order`), which follows the leader's a moment late, so a node that hadn't
@@ -3266,6 +3279,75 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
    `cargo test --lib undrop::`
+480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only
+   the columns it reads, as DuckDB's selection vectors do. DataFusion works an AND out a level at a time and copies a
+   batch, all its columns, for the next level only where one condition alone keeps a fifth of the rows or fewer;
+   otherwise every condition runs on every row. `InTurn` runs the conditions on the whole batch while they keep more
+   than a fifth of its rows (a mask, ANDed), then on the rows left (their indices, each condition's own columns taken).
+   A row's answer is the same, no condition runs on a row it didn't before (no error the written order hid shows up),
+   and the conditions keep their written order. `Turns`, last of the physical rules, wraps each filter of two or more
+   conditions in an `InTurnExec`, which is that filter to everything that looks at a plan (its downcasts through
+   `downcast_delegate`, its name, its EXPLAIN text, its properties and estimates) and runs it with `InTurn` for its
+   predicate. It replaces `AndsOnce`'s right-deep ANDs. q6's five conditions: 14.2-17.8 ns a row as DataFusion plans
+   them, 8.5-10.0 right-deep, 4.9-5.6 in turn. In a node, hot, TPC-H SF10: q6 0.65x, q12 0.64x, q19 0.82x, the other
+   12 it touches level; TPC-DS SF1 0.98x in all (q28 0.53x); SF10 the same within the noise (the 34 that swung, cold:
+   0.97x, 0.87x to 1.03x each); every answer the same (`logs/round36/in-turn-2026-12-01.txt`).
+   `cargo test --lib in_turn::`
+481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
+   a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
+   of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
+   third of the query. `FewGroupsExec` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
+   bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
+   probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
+   rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
+   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a key string
+   longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
+   the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
+   to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   physical rules, wraps a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
+   filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
+   them or one string (one fixed-width key DataFusion finds about as fast); the wrapper is that aggregate to
+   everything that looks at a plan, as `in_turn::InTurnExec` is its filter. TPC-H SF10 hot, both nodes up and
+   interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
+   and q21 (which it takes or hands on) 0.98-1.01x; q3, q7, q9, q12, q16, q20 and q22 level within their A/A spread.
+   TPC-DS SF1 0.995x over the 99, the ten it flagged level when run 41 times in both orders, every answer the same;
+   SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
+   one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
+   `cargo test --lib few_groups::`
+482. **A view read AT (…) reads every table, materialized view and view in it at one moment** (`past::view`,
+   `past_names::at_moment`, `query::view_at`; V4 of the views design, his yes 12-02). `v AT (…)` is v's query as it is
+   now, its moment worked out once (a version as given, a time or an offset to the microsecond: `to_timestamp_micros`),
+   each table and materialized view it reads named `"at:…"` with that moment and `within` the view, each view in it
+   inlined and read the same way (8 deep); a table's own AT in it keeps its moment, under a name within the view too.
+   A name within a view is the view's alone: a reader's query that writes one is told there is no such table
+   (`past::table`), and the session registers each for the view's plan and takes it out after, guarded as a plain read
+   of the view guards its tables (a user granted the view alone is refused at its base table, as a plain read is). A
+   view that reads files or a topic, a temporary or system table, or another database's table by this lake's version
+   is refused, naming it (0A000). `cargo test --lib past_names:: a_view_is_read_at_a_moment`; tests/forms/past.slt;
+   `harness.py schemas`, `users` (W50)
+
+484. **A statement says the bucket requests it made** (`requests.rs`, the catalog's measure, his 12-02 pick). The lake's
+   store (`store::Counted`) counts each read (a HEAD too), list, write and delete into its node's metrics and into the
+   counter of the statement whose task makes it: `history::noted` sets a door's statement's (`pondra.history`'s
+   `object_reads`, `object_lists`, `object_writes`, `object_deletes`), and `App::run_query` a query's within it
+   (`EXPLAIN ANALYZE`'s `Bucket requests` row, one node's). Each counter adds to the one it runs within. It rides with
+   its task and the tasks DataFusion spawns (`oom`'s tracer); a multipart upload and a delete stream count to the
+   statement that began them, wherever they are polled. Work the node does on its own is the node's alone: a commit's
+   log flush (the sequencer's, one write for many statements' commits), the disk tier's fetches, the catalog store's
+   flushes and compactions, a follower's poll. A read spread over the nodes says none (NULL, no row): each member's are
+   its own. `cargo test --lib requests:: store::tests::a_request explain::tests::explain_analyze node::tests::explain_analyze`
+
+485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
+   l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the
+   whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
+   stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
+   it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
+   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
+   terms side by side, then reads the newest and lists the WAL after its mark side by side, and trusts it only when its
+   term is the latest and the WAL holds nothing after the mark: every commit, and every writer's open (its fence), adds
+   a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
+   Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
+   waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
 
 ```bash
 cargo build --release

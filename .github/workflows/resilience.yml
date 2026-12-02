@@ -35,7 +35,7 @@ jobs:
       matrix: # (each part's seconds on 10-25: storage 113, cutoff 65, server 29 | restart 69, clients 34, doors 37, flight 32, disk 66, cache 72, cli 17)
         include:
           - name: a bucket
-            parts: storage cutoff catalog server
+            parts: storage cutoff catalog acks server
           - name: nodes, clients, disks
             parts: restart clients doors flight disk cache cli
     runs-on: ubuntu-24.04

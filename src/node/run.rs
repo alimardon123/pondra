@@ -111,7 +111,9 @@ impl Held {
         if let (Some(_), Some(l)) = (term, lake.filter(|l| !crate::memory_lake::in_memory(&l.url))) {
             // (what it committed in the bucket, with replicated acks too; the catalog's
             // memtable written out: the next leader replays no WAL, C5)
-            let _ = tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await;
+            if tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await.is_ok() {
+                crate::replica::let_go(l).await; // (all in the bucket: no follower's copy counts, and the next leader asks none)
+            }
             tr("durable");
             let _ = tokio::time::timeout(Duration::from_secs(5), l.cat.checkpoint()).await;
             tr("checkpoint");
@@ -124,6 +126,14 @@ impl Held {
         tr("door");
         self.abort_tasks();
         tr("tasks");
+        // (the catalog's snapshot, for a `pondra sql` read to open from: once nothing of the node's can commit, and before
+        // its writer closes; `Catalog::snapshot`)
+        if let (Some((_, n)), Some(l)) = (term, lake.filter(|l| !crate::memory_lake::in_memory(&l.url))) {
+            if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), l.cat.snapshot(*n)).await {
+                eprintln!("the catalog's snapshot at the stop: {e:#}");
+            }
+            tr("snapshot");
+        }
         if let Some(l) = lake {
             if self.detach.get().is_some() {
                 // (untracked: the next `abort_all` of this process must not stop a close half done)
@@ -385,7 +395,7 @@ impl Node {
                 let weak = Arc::downgrade(&lake); // (its running statements, said to the leader: their files stay, `readings.rs`)
                 let said: crate::cluster::Said = Arc::new(move || weak.upgrade().map(|l| crate::readings::said(&l)).unwrap_or_default());
                 match reader {
-                    false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), said, &here),
+                    false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), crate::log::heard(&lake.log), said, &here),
                     true => cluster.clone().watch_leader(store, streamed, down.clone(), said, &here), // a reader never votes or leads
                 }
             }

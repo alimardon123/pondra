@@ -91,6 +91,140 @@ those tools need no special client.
 [{"day":"2026-01-05","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"south","status":"open","revenue":40.0,"customers":1,"per_customer":40.0}]
 ```
 
+## Ask for measures by name
+
+`pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
+want them, the columns to break them down by, a condition, an order and a limit:
+
+```sql
+SELECT * FROM pondra.measures('sales', ['revenue', 'customers'], by => ['region'],
+  where => 'status = ''paid''', order => ['revenue DESC'], limit => 2);
+```
+
+That call becomes this query, which Pondra runs as it would run the one you write yourself:
+
+```sql
+SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers
+FROM sales WHERE status = 'paid' GROUP BY region ORDER BY revenue DESC LIMIT 2;
+```
+
+```text
+[{"region":"north","revenue":60.0,"customers":2}]
+```
+
+`by`, `where`, `order` and `limit` are each optional, and a single measure may be given as its name
+alone. An argument Pondra doesn't have, a call with no measure, a `limit` under 1, or a measure the view
+doesn't have is refused by name.
+
+MCP's `measures` tool writes the same query, and its answer gives the rows and the `sql` it wrote, so an
+agent can read how a number was asked. The shell's [`pondra measures`](/pondra/reference/cli/#pondra-measures), Python's and JavaScript's `db.measures(…)` ask the same, and the shell prints the query before its answer.
+
+A view can keep the call. This one answers with the revenue of each region every time it is read:
+
+```sql
+CREATE VIEW top_regions AS SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region']);
+SELECT * FROM top_regions ORDER BY region;
+```
+
+## The rows behind a number
+
+`pondra.rows_behind` gives the rows that one number of a measure is made of. Give it the measure, named after
+its view, as `sales.revenue`. Then filter the rows with `WHERE`, on the view's columns: the values of the columns
+the number is broken down by. With no `WHERE`, they are the rows behind the total.
+
+```sql
+SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = DATE '2026-01-05';
+```
+
+Each row carries:
+
+- `_measure`: the measure whose aggregate reads the row, such as `revenue`. When several aggregates read the
+  same rows, it names them all: `revenue, customers`.
+- the view's columns, by name (`region`, `day`, `status`).
+- the columns the measure's aggregates read, named by their last part: `o.amount` comes out as `amount`.
+- `_table`: the table the row is in, as the view writes it (`orders`).
+- `_row_id` and `_version`: the row's id, and the commit that wrote it.
+
+```text
+_measure  region  day         amount  _table  _row_id  _version
+revenue   north   2026-01-05  120.0   orders  17       4
+revenue   north   2026-01-05  35.5    orders  22       6
+```
+
+The values above are only an example. Aggregating the rows with the measure's own aggregate gives the number:
+`SELECT sum(amount) FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'` is the number
+`MEASURE(revenue)` gives for north. The outer query's `WHERE` and `LIMIT` do the filtering and the cutting, so
+`... WHERE status = 'paid' LIMIT 10` gives ten of the paid rows.
+
+Many numbers at once work the same way. This gives the rows behind the revenue of two regions, and their sum:
+
+```sql
+SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region IN ('north', 'south');
+```
+
+The name works as a column's does: the measure is its last part, and the parts before it are the view's name as
+`FROM` writes it, so a view in another schema or database is `crm.sales.revenue` or `shop.crm.sales.revenue`. Write
+`.*` in place of the measure, `pondra.rows_behind(sales.*)`, and the rows come out for each measure of the view, with
+`_measure` naming them. A view's name alone, `pondra.rows_behind(sales)`, is short for `sales.*`. A longer name is
+never read as a whole view: `pondra.rows_behind(crm.sales)` asks for the measure `sales` of a view `crm`, and the
+error says to write `crm.sales.*` when `crm.sales` is the view.
+
+A measure with a `FILTER` gives only the rows its `FILTER` keeps. A measure made of other measures, such as
+`per_customer` (`revenue / customers`), gives one set of rows for each distinct `FILTER`. Measures whose
+aggregates share a `FILTER`, or have none, share one set, so the rows of `per_customer` are the rows of
+`revenue` and `customers`, and `_measure` says `revenue, customers`.
+
+A row can be read again as it was when its commit was made:
+
+```sql
+SELECT amount FROM orders AT (VERSION => 4) WHERE _row_id = 17;
+```
+
+Python's `db.rows_behind("sales.revenue", region="north")`, JavaScript's
+`await db.rowsBehind("sales.revenue", { region: "north" })` and MCP's `rows_behind` tool ask the
+same. The tool answers `sql`, the call it ran, beside its rows.
+
+A result you already have can be asked the same way in Python. Each measure in it is one the rows come from:
+
+```python
+import pondra
+db = pondra.connect("http://localhost:8080")
+by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region")
+north = by_region.rows_behind(region="north")
+```
+
+Some calls are refused by name. These are a measure that reads columns of more than one table, since a row
+then has no one `_version`; a measure whose table is not a table of the lake; a measure or a column the
+view doesn't have; a name that is not a view with measures or a `WITH` query; two names where one is asked
+for; and any argument after the name, since the query's own `WHERE` and `LIMIT` filter and cut the rows.
+
+The same rows come from a query that selects, filters, joins and groups, with no view. Name the query with `WITH`,
+then point at its column: each column holding an aggregate is a measure, named by its alias. Its non-aggregate
+columns are its dimensions, named by their alias or by the last part of the column (`c.region` is `region`).
+
+```sql
+WITH q AS (
+  SELECT c.region, sum(o.amount) AS revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id
+  WHERE o.status <> 'void' GROUP BY c.region
+)
+SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north';
+```
+
+`pondra.rows_behind(q.*)` gives the rows behind every aggregate of the query, together, and `_measure` names
+them all (`total, orders_n`). A `WITH` query is read before a view of the same name, as in any query.
+
+A `WITH` query over a view with measures gives that view's measure, under the query's own `WHERE`:
+
+```sql
+WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid' GROUP BY region)
+SELECT * FROM pondra.rows_behind(q.r) WHERE region = 'north';
+```
+
+Such a query is refused by name, with a message that says what it holds: a `WITH` of its own, a `UNION`, `INTERSECT` or
+`EXCEPT` (no `SELECT` of its own), a `DISTINCT`, a window function, a subquery, a `FROM` list, a join other than
+`JOIN` or `LEFT JOIN` (a `RIGHT`, `FULL` or `CROSS` join), `ROLLUP`, `CUBE` or `GROUPING SETS`, no aggregate, a `*`,
+or a `GROUP BY` naming a column it doesn't show. The refusal's code is 0A000 (feature not supported).
+
 ## Say what it means
 
 A measure's name says what it adds up. Its label, the other words people use for it, how to show it and
@@ -105,8 +239,8 @@ ALTER VIEW sales ALTER COLUMN region RESET (synonyms);
 SHOW CREATE VIEW sales;
 ```
 
-A view's outputs can say it where the view is made, with `WITH (…)` after the output's name, a measure's
-included:
+A view's outputs, and a materialized view's, can say it where the view is made, with `WITH (…)` after the
+output's name, a measure's included:
 
 ```sql
 CREATE VIEW regional_sales AS
@@ -115,9 +249,16 @@ SELECT c.region AS region WITH (synonyms = ['area', 'territory'], comment = 'whe
 FROM orders o LEFT JOIN customers c ON o.customer_id = c.id;
 ```
 
+```sql
+CREATE MATERIALIZED VIEW daily AS
+SELECT date_trunc('day', ordered_at) AS day WITH (label = 'Day'),
+       sum(amount) AS total WITH (label = 'Total', format = 'currency', unit = 'USD')
+FROM orders GROUP BY 1;
+```
+
 It is kept as the `ALTER COLUMN` form keeps it, so the view's query is plain SQL. Only the outputs of a view's
-own `SELECT` take it: anywhere else, in a materialized view (for now), in a temporary view or in a view that names
-its columns in a list after its name, it is refused by name; there, say it with `ALTER … ALTER COLUMN`.
+own `SELECT` take it: anywhere else, in a temporary view or in a view that names its columns in a list after its
+name, it is refused by name; there, say it with `ALTER … ALTER COLUMN`.
 
 `SHOW CREATE` writes them back as these statements, after the view's own. `CREATE OR REPLACE VIEW` keeps
 what each column still there means, sets what its outputs say inline over it, and a rename or a clone takes it along. A table keeps it on the column
@@ -201,6 +342,32 @@ so is a tag given twice in one statement or a value that isn't a quoted string.
 SELECT kind, object, column_name, tag, value FROM pondra.tags ORDER BY object, column_name, tag;
 ```
 
+## Ask it
+
+A verified question is a question in words and the query that answers it, kept on a view or a schema.
+Agents learn from them how this database's numbers are asked for, and people find them as they find the
+rest. The query names its numbers with `MEASURE(…)`, so a question never writes out what a number means
+itself:
+
+```sql
+ALTER VIEW sales ADD QUESTION top_regions 'Which regions sell most?' AS
+  SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region ORDER BY revenue DESC LIMIT 5;
+ALTER SCHEMA crm ADD QUESTION IF NOT EXISTS revenue_total 'What is our revenue?' AS
+  SELECT MEASURE(revenue) AS revenue FROM sales;
+SELECT object, name, comment AS question, definition FROM pondra.parts WHERE kind = 'question';
+ALTER SCHEMA crm DROP QUESTION IF EXISTS revenue_total;
+```
+
+The query is planned as it is added, so one that names a table, a column or a measure that isn't there is
+refused then, and so is one that names no measure. A name already taken is refused too: there is no
+`OR REPLACE`, so `DROP QUESTION` it and `ADD` it again. A question is kept with its view or schema:
+`SHOW CREATE` writes it back, `CREATE OR REPLACE VIEW` keeps it, and it goes with a rename, a clone and a
+drop. [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things) lists each as a part of kind
+`question`, its words as its comment and its query as its definition, and `pondra.find` finds it by its
+words. Only a view and a schema of its own keep questions; `public` has none.
+
+An agent over [MCP](/pondra/reference/mcp/) gets them with the `questions` tool, each with its query.
+
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says
@@ -248,3 +415,229 @@ join onto a view takes the view's `PRIMARY KEY` as a key.
 
 To find every measure and key in a lake, use `pondra.find` (see the [system tables](/pondra/sql/system-tables/#parts-and-finding-things)),
 or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
+To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).
+
+## Draw the schema
+
+`SHOW CREATE SCHEMA` writes a schema again as SQL. With `WITH (format = 'mermaid')` it draws it instead, as one
+[Mermaid](https://mermaid.js.org/syntax/entityRelationshipDiagram.html) `erDiagram` in its `definition`, which GitHub,
+GitLab and most Markdown viewers draw.
+
+```sql
+CREATE SCHEMA shop;
+CREATE TABLE shop.customers (id BIGINT, email VARCHAR, PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED);
+CREATE TABLE shop.orders (id BIGINT, customer_id BIGINT, amount DOUBLE, PRIMARY KEY (id) NOT ENFORCED,
+  FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED);
+CREATE VIEW shop.sales AS SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
+SHOW CREATE SCHEMA shop WITH (format = 'mermaid');
+```
+
+Its `definition`:
+
+```text
+erDiagram
+    customers
+    orders
+    orders }o..|| customers : "orders_customer_id_fkey"
+```
+
+- `level = 'conceptual'`, the default, draws the tables and views that have a key or a link, and their links.
+- `level = 'logical'` draws every table and view of the schema with its columns and their types. A column of a key
+  is marked `PK` (`UK` for a `UNIQUE` one), a link's column `FK`, and a measure shows its expression.
+- A link is drawn many to one, or one to one when its columns are its own table's key; solid when its table's key
+  holds its columns, dashed when not. Whether a column may be NULL isn't drawn.
+- A link to a table of another schema draws that table by its name, with nothing inside.
+- What is drawn is what you may see: a column you may not read isn't drawn, and neither is a key or link that names one.
+- `format = 'sql'` is the default and gives the statements, as `SHOW CREATE SCHEMA shop` does. A `level` with it is
+  refused (`42601`), and so is an unknown format or level (`22023`) or a format for a kind it doesn't draw (`0A000`).
+  `pondra.kinds` lists every other format (`WHERE "is" = 'format'`), with the `SHOW CREATE` statements that take it.
+
+```sql
+SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical');
+```
+
+```text
+erDiagram
+    customers {
+        bigint id PK
+        varchar email UK
+    }
+    orders {
+        bigint id PK
+        bigint customer_id FK
+        double amount
+    }
+    sales {
+        bigint customer_id
+        double revenue "measure sum(amount)"
+    }
+    orders }o..|| customers : "orders_customer_id_fkey"
+```
+
+## Write it as an Ossie model
+
+[Apache Ossie](https://ossie.apache.org/) (incubating) is the open format other tools read a semantic model in: YAML
+of datasets, their fields and keys, the relationships between them, and metrics. `WITH (format = 'ossie')` writes a
+schema as one, or `SHOW CREATE VIEW v WITH (format = 'ossie')` one view.
+
+```sql
+SHOW CREATE SCHEMA shop WITH (format = 'ossie');
+```
+
+```yaml
+# Apache Ossie 0.3.0.dev0: schema shop of database lake, written by Pondra
+version: 0.3.0.dev0
+name: shop
+datasets:
+- name: customers
+  source: lake.shop.customers
+  primary_key:
+  - id
+  unique_keys:
+  - - email
+  fields:
+  - name: id
+    expression:
+      sql: id
+    datatype: Integer
+  - name: email
+    expression:
+      sql: email
+    datatype: String
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE TABLE shop.customers (
+          id BIGINT,
+          email VARCHAR,
+          CONSTRAINT customers_pkey PRIMARY KEY (id) NOT ENFORCED,
+          CONSTRAINT customers_email_key UNIQUE (email) NOT ENFORCED
+        );
+- name: orders
+  source: lake.shop.orders
+  primary_key:
+  - id
+  fields:
+  - name: id
+    expression:
+      sql: id
+    datatype: Integer
+  - name: customer_id
+    expression:
+      sql: customer_id
+    datatype: Integer
+  - name: amount
+    expression:
+      sql: amount
+    datatype: Float
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE TABLE shop.orders (
+          id BIGINT,
+          customer_id BIGINT,
+          amount DOUBLE,
+          CONSTRAINT orders_pkey PRIMARY KEY (id) NOT ENFORCED,
+          CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES shop.customers(id) NOT ENFORCED
+        );
+- name: sales
+  source: lake.shop.orders
+  fields:
+  - name: customer_id
+    expression:
+      sql: customer_id
+    datatype: Integer
+  metrics:
+  - name: revenue
+    expression:
+      sql: sum(source.amount)
+    datatype: Float
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE VIEW shop.sales AS
+        SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
+relationships:
+- name: orders_customer_id_fkey
+  from: orders
+  to: customers
+  from_columns:
+  - customer_id
+  to_columns:
+  - id
+```
+
+- The model is the schema: its comment is the `description`, and its instructions, synonyms and questions are the
+  `ai_context`.
+- Each table and view is a dataset, its key facts its `primary_key` and `unique_keys`, each column that isn't a measure
+  a field with its `datatype`.
+- A view with measures over one table is written over that table, as Ossie means a model: the table (with the view's
+  `WHERE`, as a query) is its `source`, each field is its expression and each measure a metric of its aggregate,
+  the table's columns written `source.c` and a measure it names written out. A view with measures over a join is its
+  own `source`, each measure `AGG(source.m)`.
+- Links between the schema's tables are its `relationships`. One to a table of another schema can't be, and the
+  document's head says so in a comment, as it says anything else it leaves out.
+- Each dataset carries the statements that make it again (labels, formats, tags and questions too) under
+  `nonportable_extensions`, vendor `PONDRA`, which other tools keep as they are.
+- What is written is what you may see, as for the diagram, and a view's code only if you may see code.
+- The version written is the spec's current draft, `0.3.0.dev0`. `format = 'ossie'` takes no `level` (`42601`).
+
+### Read a model in
+
+`pondra.from_ossie('<document>' [, into => 'schema'])` reads an Ossie document, YAML or JSON, and gives the statements
+that make it here: one row for each thing it holds, with its `kind`, its `item`, its `outcome` (`kept`, `changed` or
+`dropped`), the `reason`, and the `statement`. Nothing runs: read the rows, then run the statements.
+
+```sql
+SELECT outcome, item, coalesce(statement, reason) AS what FROM pondra.from_ossie($$
+version: 0.3.0.dev0
+name: web
+datasets:
+  - name: orders
+    source: shop.orders
+    primary_key: [id]
+    fields:
+      - {name: id, expression: {sql: id}}
+      - {name: customer_id, expression: {sql: customer_id}}
+    metrics:
+      - {name: revenue, expression: {sql: SUM(source.amount)}}
+    ai_context:
+      synonyms: [purchases]
+      examples: [Who spends most?]
+$$);
+```
+
+```text
+[{"outcome":"kept","item":"web","what":"CREATE SCHEMA IF NOT EXISTS web"},
+ {"outcome":"kept","item":"web.orders","what":"CREATE VIEW web.orders (PRIMARY KEY (id) NOT ENFORCED) AS SELECT id, customer_id, SUM(source.amount) AS MEASURE revenue FROM shop.orders AS source"},
+ {"outcome":"dropped","item":"web.orders","what":"ai_context's examples: a question here is its words and the query that answers it (ALTER … ADD QUESTION name 'words' AS SELECT …)"},
+ {"outcome":"kept","item":"web.orders","what":"ALTER VIEW web.orders SET (synonyms = ['purchases'])"},
+ {"outcome":"kept","item":"web.orders.id","what":"a column of the view"},
+ {"outcome":"kept","item":"web.orders.customer_id","what":"a column of the view"},
+ {"outcome":"kept","item":"web.orders.revenue","what":"a measure of the view"}]
+```
+
+A row with no `statement` says why in its `reason`: the fields and the metric are in the view's statement, and the
+example question is dropped.
+
+- A dataset becomes a view over its source, which the view names `source`: each field a column, each metric a
+  measure, its keys the view's key facts, its `description` a comment, and its `ai_context` instructions and synonyms
+  (and a field's `label`) what it means.
+- A model's metric of one dataset becomes that dataset's measure (`changed`). One across datasets is `dropped`, saying
+  which it reads: a measure is one view's.
+- A relationship becomes a link, `ALTER VIEW … ADD CONSTRAINT … FOREIGN KEY (…) REFERENCES … NOT ENFORCED`, written
+  from its many side.
+- An example question is `dropped`: a question here is its words and the query that answers it. So is another
+  vendor's `nonportable_extensions`, by the vendor's name, and anything else Ossie holds that nothing here says.
+- Without `into`, a dataset Pondra wrote gives back the statements it was written from, its labels, formats, tags
+  and questions too. With `into`, each one is made from its Ossie parts, in that schema.
+- A document from elsewhere brings no statement of its own. A `source` is a table's name or one query that only
+  reads, written back as it parses; anything else drops its dataset. Statements under vendor `PONDRA` are taken only
+  when each is one `SHOW CREATE` writes for that dataset (its `CREATE`, a `COMMENT ON` it or its columns, an `ALTER`
+  that says what it means); else that row is `dropped` and the dataset is made from its Ossie parts.
+- The older shape is read too (0.1.1's `semantic_model` list, `dialects` and `custom_extensions`). An expression only
+  in another dialect is kept as written and marked `changed`.
+- A document that isn't YAML or JSON is refused (`22P02`), and so is `into` for a document of several models (`22023`).

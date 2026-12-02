@@ -141,7 +141,7 @@ that arrives ahead of the one before it gets `OUT_OF_ORDER_SEQUENCE_NUMBER`, and
 it again. A producer that is not idempotent is at-least-once, as with Kafka.
 
 Also supported: gzip, snappy, lz4 and zstd batches, and `acks` of 0, 1 and `all`. Both 1 and `all`
-mean Pondra's own ack: the write is durable, or replicated if the node runs with `--ack replicated`.
+mean Pondra's own ack: the write is durable, or replicated with `--ack replicated` (and by default in a lake of 3 or more nodes, `--ack auto`).
 Many batches can be in flight on one connection. Transactions (`transactional.id`) are refused.
 
 ## Consume

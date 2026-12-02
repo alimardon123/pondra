@@ -12,6 +12,8 @@ pub struct Metrics {
     pub query_us: AtomicU64,      // their total time
     pub spread: AtomicU64,        // queries run across the cluster from here
     pub shuffled: AtomicU64,      // …of them with a shuffle
+    pub view_runs_sent: AtomicU64, // leader: views' runs (windows, sessions, views kept by key or run whole) handed to another node, which took them
+    pub view_runs_taken: AtomicU64, // views' runs this node took from its leader
     pub ranged: AtomicU64,        // …of them with their tables sliced by a key's ranges
     pub skew_splits: AtomicU64,   // hot partitions of shuffled joins shared out
     pub joins_broadcast: AtomicU64, // shuffled joins gone broadcast after all, one side come out small (step 11.7)

@@ -409,6 +409,21 @@ pub fn register(ctx: &SessionContext, text: &str, sys: bool) -> Result<()> {
     Ok(())
 }
 
+/// The session's temporary table `name`, if it has one, as `as_name` in `ctx`, with its system columns: a MERGE's target
+/// (`query::TARGET`), over a lake table of its name.
+pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()> {
+    let Some(n) = here() else { return Ok(()) };
+    let mut all = n.at.all.lock().unwrap();
+    let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
+    x.used = Some(Instant::now());
+    let Some(t) = x.tables.get(name) else { return Ok(()) };
+    let keep: Vec<usize> = (0..t.meta.columns().len() + crate::text::NAMES.len()).collect();
+    let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
+    ctx.deregister_table(as_name)?;
+    ctx.register_table(as_name, Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
+    Ok(())
+}
+
 /// The session's temporary views `sql` names, and those they name. They are copied out of the sessions and looked for after
 /// it is let go, so one session's query never holds every other session's statements up.
 pub fn views(sql: &str) -> Vec<(String, String)> {
@@ -589,7 +604,7 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
     let inserted: usize = new.iter().map(|b| b.column_by_name(crate::text::ROW_ID).map_or(b.num_rows(), |c| c.null_count())).sum();
     let (replaced, added) = (count(&old), count(&new));
     let gone: HashSet<i64> = old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)).flat_map(|c| c.as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
-    let host = crate::defaults::Node(&app.lake);
+    let host = crate::defaults::Node::new(&app.lake);
     let mut shaped = Vec::with_capacity(new.len());
     for b in new {
         shaped.push(crate::rules::shape(&rules, name, crate::rules::Rows::Whole(b), crate::rules::How::Change, &host).await?);
@@ -768,7 +783,7 @@ mod tests {
 
     impl crate::rules::Host for Checks {
         fn base(&self) -> &datafusion::prelude::SessionContext { crate::defaults::base() }
-        async fn values(&self, _: &str, _: usize) -> Result<ArrayRef> { anyhow::bail!("no DEFAULT in these tests") }
+        async fn values(&self, _: &str, _: usize, _: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULT in these tests") }
     }
 
     /// Rows of two Int32 columns, `a` and `c`, as a write gives them.

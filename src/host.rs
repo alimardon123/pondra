@@ -52,7 +52,16 @@ impl Host for Asking {
         Ok(out)
     }
 
-    async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> { measure_views(&self.lake, sql).await }
+    async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
+        let all = measure_views(&self.lake, sql).await?;
+        if self.scope.whole() {
+            return Ok(all);
+        }
+        // (only the views the asker may read: one it may not is no view with measures to it, so a read of it, a
+        // `pondra.measures` or a `pondra.rows_behind` of it is answered as any read of it is, 42P01 or 42501, and never
+        // rewritten over its tables, which would show its measures and rows its own rights hide: 12-02 audit M1)
+        Ok(Arc::new(all.iter().filter(|(name, _)| self.scope.sees(crate::rights::Object::Table(name))).map(|(k, d)| (k.clone(), d.clone())).collect()))
+    }
 
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
         Some(match relation(&self.lake, name).await? {
@@ -83,9 +92,14 @@ async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::pre
 async fn own(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     let sql = &crate::vars::parameters_in(lake, sql).await?; // (`pondra.parameters('etl/orders.sql')`: a file's parameters, as rows)
     let sql = &crate::find::functions_in(lake, sql, scope).await?; // (`pondra.find('revenue')`: the catalog searched, as rows)
+    let sql = &crate::describe::functions_in(lake, sql, scope).await?; // (`pondra.describe('sales.revenue')`: all that is known of it, as rows)
     let sql = &crate::git::status_in(lake, sql).await?; // (`pondra.git_status('sales')`: a Git folder's local changes, as rows)
+    let sql = &crate::view_check::calls_in(lake, sql).await?; // (`view_check('v')`: where a materialized view and its query differ, M3)
     if let Some(q) = crate::routines::show(sql) {
         return Ok(Own::Answer(q));
+    }
+    if let Some(q) = crate::explain_view::answer(lake, sql, scope).await? {
+        return Ok(Own::Answer(q)); // (`EXPLAIN CREATE MATERIALIZED VIEW …`: how it would be kept, making nothing, M11)
     }
     if let Some(q) = crate::objects::show_create(lake, sql, scope).await? {
         return Ok(Own::Answer(q)); // (`SHOW CREATE TABLE t`: the statements that make it again)
