@@ -31,6 +31,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::{
@@ -301,6 +302,25 @@ impl ExecutionPlan for InTurnExec {
     fn cardinality_effect(&self) -> CardinalityEffect {
         self.shown.cardinality_effect()
     }
+
+    /// A filter offered from above goes on to the scans below as through the filter it is (a join's filter within a
+    /// spread step, `spmd::filtered`: DataFusion's Post pushdown, after this module's rule), and the filter's own
+    /// conditions as the filter's go.
+    fn gather_filters_for_pushdown(&self, phase: FilterPushdownPhase, parent_filters: Vec<Arc<dyn PhysicalExpr>>, config: &ConfigOptions) -> Result<FilterDescription> {
+        self.shown.gather_filters_for_pushdown(phase, parent_filters, config)
+    }
+
+    /// As the filter takes what its input took; a filter it then makes anew runs in turn again.
+    fn handle_child_pushdown_result(&self, phase: FilterPushdownPhase, child_pushdown_result: ChildPushdownResult, config: &ConfigOptions) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let mut done = self.shown.handle_child_pushdown_result(phase, child_pushdown_result, config)?;
+        if let Some(node) = done.updated_node.take() {
+            done.updated_node = Some(match InTurnExec::of(node.clone())? {
+                Some(again) => Arc::new(again),
+                None => node,
+            });
+        }
+        Ok(done)
+    }
 }
 
 /// Each filter of two or more conditions runs them in turn (the module's doc).
@@ -470,5 +490,13 @@ mod tests {
         assert!(is_turn(&wrapped.with_fetch(Some(5)).unwrap()));
         let again = Turns.optimize(wrapped.clone(), &ConfigOptions::default()).unwrap();
         assert!(Arc::ptr_eq(&again, &wrapped), "not wrapped twice");
+        // (a filter offered from above goes on to its input as through the filter, in either phase: a join's filter in a
+        // spread step reaches its scans, 12-02 train run 46832844431)
+        let offered: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        for phase in [FilterPushdownPhase::Pre, FilterPushdownPhase::Post] {
+            let (theirs, ours) = (found.gather_filters_for_pushdown(phase, vec![offered.clone()], &ConfigOptions::default()).unwrap(), wrapped.gather_filters_for_pushdown(phase, vec![offered.clone()], &ConfigOptions::default()).unwrap());
+            assert_eq!(format!("{:?}", ours.parent_filters()), format!("{:?}", theirs.parent_filters()), "{phase:?}");
+            assert_eq!(format!("{:?}", ours.self_filters()), format!("{:?}", theirs.self_filters()), "{phase:?}");
+        }
     }
 }
