@@ -4,7 +4,7 @@ use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::arrow::array::{ArrayRef, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, StringArray};
 use datafusion::arrow::datatypes::IntervalUnit;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -42,7 +42,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
-    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(crate::string_agg::cap(ctx.state_ref().read().config())))); // (held to the session's share of query memory, as string_agg's group is)
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
@@ -101,20 +101,26 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
     Spark {
-        scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
+        scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone() })).collect(), // (as Spark 4 runs them: `Renamed`)
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
         shared: shared.iter().map(renamed).collect(),
         names,
     }
 }
 
-/// Spark's version of a function DataFusion has too, under a name of its own (`spark_floor`):
-/// everything as Spark's, but the name.
+/// Spark's version of a function DataFusion has too, under a name of its own (`spark_floor`), and each of Spark's others
+/// under its own: everything as Spark's, but the name, run as Spark 4 runs it by default, with ANSI mode on (PySpark
+/// 4.0.1's `spark.sql.ansi.enabled` is `true`): `elt` past its values raises, as do `abs`, `mod`, `pmod`, `negative` and
+/// `round` where they overflow, and `size` of NULL is NULL (its -1 is Spark's legacy, with ANSI off). The session's own
+/// setting is DataFusion's, for Pondra's SQL, and stays off.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Renamed {
     name: String,
     inner: Arc<ScalarUDF>,
 }
+
+/// Spark's `size`, whose NULL `Renamed` keeps.
+const SIZE: &str = "size";
 
 fn renamed(f: &Arc<ScalarUDF>) -> ScalarUDF {
     ScalarUDF::new_from_impl(Renamed { name: format!("spark_{}", f.name()), inner: f.clone() })
@@ -130,11 +136,31 @@ impl ScalarUDFImpl for Renamed {
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
         self.inner.return_type(types)
     }
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+    fn aliases(&self) -> &[String] {
+        if self.name == self.inner.name() { self.inner.aliases() } else { &[] } // (a renamed one is reached by Spark's names: `Spark::names`)
     }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
-        self.inner.invoke_with_args(args)
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
+        let field = self.inner.return_field_from_args(args)?;
+        Ok(match self.inner.name() == SIZE && !field.is_nullable() {
+            true => Arc::new(field.as_ref().clone().with_nullable(true)), // (NULL of NULL)
+            false => field,
+        })
+    }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        if !args.config_options.execution.enable_ansi_mode {
+            let mut ansi = args.config_options.as_ref().clone();
+            ansi.execution.enable_ansi_mode = true;
+            args.config_options = Arc::new(ansi);
+        }
+        if self.inner.name() != SIZE {
+            return self.inner.invoke_with_args(args);
+        }
+        let (of, n) = (args.args[0].clone(), args.number_rows);
+        let sizes = self.inner.invoke_with_args(args)?.to_array(n)?;
+        let of = of.to_array(n)?;
+        let nulls = datafusion::arrow::buffer::NullBuffer::union(sizes.nulls(), of.logical_nulls().as_ref());
+        let sizes = sizes.to_data().into_builder().nulls(nulls).build()?;
+        Ok(ColumnarValue::Array(datafusion::arrow::array::make_array(sizes)))
     }
     fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
         self.inner.coerce_types(types)
@@ -1091,6 +1117,26 @@ mod tests {
         assert!(b.column(9).is_null(0));
         let refused = ctx.sql("SELECT spark_year(1)").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused.contains("year(bigint): Spark's year takes a date, a timestamp or text of one"), "{refused}");
+    }
+
+    /// Spark's functions run as Spark 4 runs them, with ANSI mode on (`Renamed`): `elt` past its values and `abs` of the
+    /// least INT raise, as PySpark 4.0.1's do; `size` of NULL is NULL, of an array its length; the rest are as they were.
+    #[tokio::test]
+    async fn spark_s_functions_run_with_ansi_on() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [("SELECT elt(4, 'a', 'b')", "out of bounds"), ("SELECT spark_abs(CAST(-2147483648 AS INT))", "overflow on abs")] {
+            let e = text_of(&ctx, sql).await.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(said), "{sql}: {e}");
+        }
+        for (sql, said) in [
+            ("SELECT elt(2, 'a', 'b')", "b"),
+            ("SELECT size(CAST(NULL AS INT[]))", "NULL"),
+            ("SELECT size(make_array(1, 2))", "2"),
+            ("SELECT size(map(['a'], [1]))", "1"),
+            ("SELECT spark_abs(-3)", "3"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
+        }
     }
 
     /// The first value of a query's first column as text (`NULL` where it is NULL).
