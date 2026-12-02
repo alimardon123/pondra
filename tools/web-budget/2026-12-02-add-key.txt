@@ -1,0 +1,7 @@
++14_500
+
+ALTER TABLE … ADD PRIMARY KEY on a table with rows (step 10, T5: the table made again as a keyed table), with T4's
+TRUNCATE and COPY in a transaction under it (#1110, not on main yet), measured on CI's modules at brotli 11 as
+web_check.mjs runs it. This PR's module on main 84d05ea7 (its run 46827906230): wasm 61,697,732 B, 75,679 B over
+main's (the train's run 46824285752 that landed #1105: 61,622,053 B); brotli 9,837,040 against main's 9,823,350,
+13.7 KB over. The budget was 9,826,000, so this is the 11.0 KB over it plus 3.5 KB of room.

@@ -664,29 +664,51 @@ pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str) -> 
 /// anything else (another lake's table, a file, a system table). From the statement's names, not
 /// its plan, where a keyed table is a query of its own.
 async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> {
-    let Some(names) = crate::spmd::tables(sql) else { return Ok((vec![source.to_string()], true)) };
-    let (mut here, mut elsewhere, mut seen) = (vec![], false, std::collections::BTreeSet::new());
-    let mut names = names;
-    while let Some(n) = names.pop() {
-        let Ok((None, local)) = crate::ddl::resolve(lake, &n).await else {
-            elsewhere = true;
-            continue;
-        };
-        if !seen.insert(local.clone()) {
-            continue;
-        }
-        if lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some() {
-            here.push(local);
-        } else if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await? {
-            match crate::spmd::tables(&v.sql) {
-                Some(t) => names.extend(t), // (a stored view: the tables it reads)
-                None => elsewhere = true,
-            }
-        } else {
-            elsewhere = true;
+    let Some(walked) = read_through(lake, sql).await? else { return Ok((vec![source.to_string()], true)) };
+    let (mut here, mut elsewhere) = (vec![], walked.unread);
+    for (other, local) in walked.objects {
+        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some() {
+            true => here.push(local),
+            false => elsewhere = true,
         }
     }
     Ok((here, elsewhere))
+}
+
+/// What a query reads, by its names (`spmd::tables`), walked through the stored views of this lake it reads: each object
+/// once, as `ddl::resolve` gives it (another lake's with its lake), the views walked into and not listed themselves.
+pub(crate) struct ReadThrough {
+    pub objects: Vec<(Option<Arc<Lake>>, String)>,
+    /// A name that resolves to nothing, or a view whose names can't be read.
+    pub unread: bool,
+}
+
+/// `ReadThrough` of `sql`; None when its names can't be read. The one walk from a view to its tables: a view's reruns
+/// (`reads`) and `pondra.describe`'s `reads` rows take it (12-02 audit L10).
+pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> {
+    let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
+    let (mut objects, mut unread, mut seen) = (vec![], false, std::collections::BTreeSet::new());
+    while let Some(n) = names.pop() {
+        let Ok((other, inner)) = crate::ddl::resolve(lake, &n).await else {
+            unread = true;
+            continue;
+        };
+        let lake_name = other.as_deref().map_or_else(|| crate::ddl::lake_name(lake), crate::ddl::lake_name);
+        if !seen.insert((lake_name, inner.clone())) {
+            continue;
+        }
+        if other.is_none() {
+            if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&inner)).await? {
+                match crate::spmd::tables(&v.sql) {
+                    Some(t) => names.extend(t), // (a stored view: the tables it reads)
+                    None => unread = true,
+                }
+                continue;
+            }
+        }
+        objects.push((other, inner));
+    }
+    Ok(Some(ReadThrough { objects, unread }))
 }
 
 // ---------------------------------------------------------------- the runs (the leader's)
@@ -1186,8 +1208,9 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mute
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(view))).await?;
     let mut now = lake.visible();
     if now == 0 {
-        seq.number().await?; // (a lake with no commit yet: its first, so the run has one to be as of)
-        return Ok(());
+        // (a lake with no commit yet: its first, so the run has one to be as of. The run goes on as of it: one that ended
+        // here counted as run, and a view with a lag waited that long for its first, its CREATE with it)
+        now = seq.number().await?.version;
     }
     turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
     let mut fresh = done.is_some_and(|d| d >= now); // (nothing committed since its last run)

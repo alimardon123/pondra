@@ -936,7 +936,7 @@ mod tests {
         assert!(e.contains("not by key, run whole or with a lag"), "{e}");
         let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep };
         let e = refused(Options { expect: vec![expect], ..options() }, TICKER).await;
-        assert!(e.contains("put expectations on a view of the rows before it"), "{e}");
+        assert!(e.contains("put checks on a view of the rows before it"), "{e}");
         let history = crate::views::History { key: vec!["symbol".into()], sequence_by: "ts".into(), deletes: false };
         let e = refused(Options { idle_secs: Some(60), history: Some(history), ..options() }, TICKER).await;
         assert!(e.contains("no window, session, join or history options"), "{e}");

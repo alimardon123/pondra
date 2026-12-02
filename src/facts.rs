@@ -72,7 +72,9 @@ fn create(s: &str) -> Option<Stmt> {
     let (items, close) = list(s, open)?;
     let materialized = c.get(3).is_some();
     // A materialized view's CHECK items are its expectations (`views::constraints`), not facts.
-    let is_fact = |item: &str| ITEM.captures(item).is_some_and(|k| !k[2].eq_ignore_ascii_case("CHECK") || !materialized);
+    // (and its PRIMARY KEY, unless said NOT ENFORCED, is the key it keeps its rows by, with its SCD type: M10)
+    let kept_key = |item: &str, k: &regex::Captures| materialized && k[2].to_ascii_uppercase().starts_with("PRIMARY") && !item.to_ascii_uppercase().contains("NOT ENFORCED");
+    let is_fact = |item: &str| ITEM.captures(item).is_some_and(|k| (!k[2].eq_ignore_ascii_case("CHECK") || !materialized) && !kept_key(item, &k));
     let (facts, rest): (Vec<&str>, Vec<&str>) = items.into_iter().partition(|i| is_fact(*i));
     if facts.is_empty() {
         return None;
@@ -140,7 +142,7 @@ fn alter_table(text: &str) -> Option<(String, Vec<AlterTableOperation>)> {
 /// A table constraint as a view keeps it: NOT ENFORCED, or refused by name with the one to write.
 fn fact(k: &TableConstraint, view: &str) -> Result<Constraint> {
     if let TableConstraint::Check(_) = k {
-        bail!("a view's CHECK: a materialized view's checks are its expectations (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)");
+        bail!("a view's CHECK: a materialized view's checks are written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)");
     }
     let informal = match k {
         TableConstraint::PrimaryKey(p) => informational(&p.characteristics),
@@ -235,7 +237,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
     match change {
         Change::Add(c, if_not_exists) => {
             if expect.contains(&c.name) {
-                bail!("constraint \"{}\" for relation \"{view}\" already exists (an expectation of its own)", c.name);
+                bail!("constraint \"{}\" for relation \"{view}\" already exists (a check of its own)", c.name);
             }
             if facts.iter().any(|f| f.name == c.name) {
                 ensure!(*if_not_exists, "constraint \"{}\" for relation \"{view}\" already exists", c.name);
@@ -256,7 +258,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
             }
             Ok(Some(facts.iter().filter(|f| f.name != *name).cloned().collect()))
         }
-        Change::AddCheck(name, _) => bail!("constraint \"{name}\" of relation \"{view}\": a view's CHECK is its expectations (CREATE MATERIALIZED VIEW)"),
+        Change::AddCheck(name, _) => bail!("constraint \"{name}\" of relation \"{view}\": a materialized view's CHECK is written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"),
     }
 }
 

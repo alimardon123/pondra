@@ -129,12 +129,11 @@ pub static PARTS: &[Part] = &[
     Part { name: "column", inside: &["table", "view", "materialized view", "external table"], about: "a named, typed field of every row", also: &["field", "attribute"] },
     Part { name: "key", inside: &["table", "view", "materialized view"], about: "PRIMARY KEY or UNIQUE: the columns that name a row", also: &["primary key", "identifier"] },
     Part { name: "link", inside: &["table", "view", "materialized view"], about: "FOREIGN KEY … NOT ENFORCED: a fact that one table's rows name another's", also: &["foreign key", "relationship", "reference"] },
-    Part { name: "check", inside: &["table"], about: "CHECK: a condition every row written must meet", also: &["constraint"] },
+    Part { name: "check", inside: &["table", "materialized view"], about: "CHECK: a condition every row must hold (its write fails, or a view's ON VIOLATION DROP ROW leaves the row out); a view's EXPECT: one its rows should hold (kept and counted)", also: &["constraint", "expectation", "data quality check", "assertion"] },
     Part { name: "parameter", inside: &["function", "macro", "table function", "procedure"], about: "an argument a routine takes, with its type and default", also: &["argument"] },
     Part { name: "label", inside: &["type"], about: "one value an enum type allows", also: &["enum value"] },
     Part { name: "measure", inside: &["view"], about: "an aggregate a view keeps, worked out at each query's own grain: MEASURE(m)", also: &["metric", "KPI", "semantic model", "calculated measure"] },
     Part { name: "question", inside: &["schema", "view"], about: "a question in words and the query that answers it, naming its numbers with MEASURE(…): what agents learn from", also: &["verified query", "sample question", "example query"] },
-    Part { name: "expectation", inside: &["materialized view"], about: "a condition a view's new rows are counted against, and kept, dropped or failed by", also: &["data quality check", "assertion"] },
 ];
 
 /// The patterns: ways of using objects and parts together, nothing stored, listed beside the kinds.
@@ -158,6 +157,46 @@ impl Kinds {
         assert!(self.0.iter().all(|o| o.name != k.name), "two kinds are named {}", k.name);
         self.0.push(k);
     }
+}
+
+/// A materialized view kept by a record other than a view's (`v/`), as a topic's is by its feed (`feeds.rs`). The
+/// extension that keeps it says where those records are and how each is written, so the listings, SHOW CREATE, an apply
+/// and `pondra export` show it as the materialized view it is, not as a table of its name.
+pub struct KeptView {
+    /// Where its records are; the view's name follows.
+    pub prefix: &'static str,
+    /// From its record: the statement that makes it, with `name` as given, and its query as SQL wrote it.
+    pub written: fn(name: &str, record: &Value) -> Option<(String, String)>,
+}
+
+/// The registry's section of `KeptView`s.
+#[derive(Default)]
+pub struct KeptViews(pub Vec<&'static KeptView>);
+impl crate::registry::Section for KeptViews {
+    const NAME: &'static str = "kept views";
+}
+
+/// A materialized view `kept_views` found: its record, and how it is written.
+pub struct Kept {
+    by: &'static KeptView,
+    record: Value,
+}
+
+impl Kept {
+    /// The statement that makes it, with `name` as given, and its query as SQL wrote it.
+    pub fn written(&self, name: &str) -> Option<(String, String)> { (self.by.written)(name, &self.record) }
+}
+
+/// The materialized views of `lake` kept by records other than a view's (`KeptViews`), by name.
+pub async fn kept_views(lake: &Lake) -> Result<BTreeMap<String, Kept>> {
+    let mut all = BTreeMap::new();
+    let kinds: Vec<&'static KeptView> = crate::registry::get().find::<KeptViews>().map(|s| s.0.clone()).unwrap_or_default(); // (none in a build without one)
+    for by in kinds {
+        for (key, record) in lake.cat.scan::<Value>(by.prefix, &format!("{}0", by.prefix.trim_end_matches('/'))).await? {
+            all.insert(key[by.prefix.len()..].to_string(), Kept { by, record });
+        }
+    }
+    Ok(all)
 }
 
 /// The objects' own records beside their kinds' (`records`).
@@ -319,11 +358,13 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
 fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let mut views = HashMap::new();
+        let mut kept = HashMap::new(); // (one kept by another record: a topic's feed)
         let mut facts = HashMap::new(); // (a stored view's key facts, shown in its definition: ADR-065 §2, and its query as written)
         for (name, l) in lakes(lake, scope).await {
             for (k, v) in l.cat.scan::<crate::views::View>("v/", "v0").await? {
                 views.insert((name.clone(), k[2..].to_string()), v);
             }
+            kept.extend(kept_views(&l).await?.into_iter().map(|(k, v)| ((name.clone(), k), v)));
             for (k, v) in l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
                 facts.insert((name.clone(), k[2..].to_string()), (v.facts, v.authored));
             }
@@ -343,7 +384,8 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
                     let (kept, authored) = facts.get(&(o.lake.clone(), local.clone())).map_or((&[][..], None), |(f, a)| (f.as_slice(), crate::authored::Authored::of(a, s)));
                     format!("CREATE VIEW {named}{} AS\n{}", crate::facts::in_list(kept), authored.unwrap_or(s))
                 }),
-                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, o.meta.as_ref()))).flatten(),
+                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, o.meta.as_ref()))
+                    .or_else(|| kept.get(&(o.lake.clone(), local.clone())).and_then(|k| k.written(&named)).map(|(sql, _)| sql))).flatten(),
                 _ => None, // (an external table's statement isn't kept as written; a window view's `_final` table is made with it)
             };
             let def = def.filter(|_| !partial);
@@ -703,21 +745,40 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     s
 }
 
-/// An expectation as a view's `CREATE` writes it, after its name: a check that fails the flush, or
-/// an expectation that keeps or drops the rows that break it.
+/// A check as a view's `CREATE` writes it, after its name: `CHECK` must hold (its write fails, or with `ON VIOLATION DROP
+/// ROW` its row is left out), `EXPECT` should hold (its row is kept and counted). A view stored with `EXPECT … ON
+/// VIOLATION DROP ROW` is written in the CHECK form, which means the same (M19).
 pub(crate) fn expect_sql(e: &crate::views::Expect) -> String {
     use crate::views::OnViolation;
     match e.on {
         OnViolation::Fail => format!("CHECK ({})", e.check),
         OnViolation::Keep => format!("EXPECT ({})", e.check),
-        OnViolation::Drop => format!("EXPECT ({}) ON VIOLATION DROP ROW", e.check),
+        OnViolation::Drop => format!("CHECK ({}) ON VIOLATION DROP ROW", e.check),
     }
+}
+
+// A history view's deletes (M10): a column of its rows saying which versions end their key, around its query as written.
+// Here, beside SHOW CREATE, which takes it apart again; `views.rs` puts it around the query.
+const HISTORY_HEAD: &str = "SELECT *, coalesce((";
+const HISTORY_MID: &str = "), false) AS \"__delete\" FROM (";
+const HISTORY_TAIL: &str = ") AS __history";
+
+/// A history view's query with its deletes' condition `gone` around it, as it is stored.
+pub(crate) fn history_wrapped(gone: &str, sql: &str) -> String { format!("{HISTORY_HEAD}{gone}{HISTORY_MID}{sql}{HISTORY_TAIL}") }
+
+/// A history view's stored query, apart: its `delete_when` condition and its query as written (`SHOW CREATE`). None: no
+/// deletes column around it.
+pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
+    let rest = sql.strip_prefix(HISTORY_HEAD)?.strip_suffix(HISTORY_TAIL)?;
+    let at = rest.find(HISTORY_MID)?;
+    Some((&rest[..at], &rest[at + HISTORY_MID.len()..]))
 }
 
 /// `CREATE MATERIALIZED VIEW`: its expectations, its options and its query.
 pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<&TableMeta>) -> String {
     // (its expectations, then its key facts (ADR-065 §2): one list, which `facts::parse` reads back)
-    let mut expect: Vec<String> = v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))).collect();
+    let mut expect: Vec<String> = meta.and_then(|m| m.history.as_ref()).map(|h| format!("PRIMARY KEY ({})", h.key.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();
+    expect.extend(v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))));
     expect.extend(meta.map(|m| m.described().constraints).unwrap_or_default().iter().filter(|c| !c.enforced).map(|c| c.sql(&ident)));
     let list = if expect.is_empty() { String::new() } else { format!(" (\n  {}\n)", expect.join(",\n  ")) };
     if let Some((sql, with)) = crate::once::written(v) {
@@ -726,18 +787,26 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         return format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{sql}");
     }
     let mut with: Vec<String> = vec![];
+    let mut after = String::new();
     if let Some(e) = &v.emit {
-        with.push(format!("window = {}, size_secs = {}", literal(&e.window), e.size_secs));
-        with.extend(e.slide_secs.map(|s| format!("slide_secs = {s}")));
-        with.extend((e.lateness_secs > 0).then(|| format!("lateness_secs = {}", e.lateness_secs)));
+        // (a window's options are retired, M16: the view is its query's rows, kept as they come, and its `_final` table, each
+        // window once, is now a view of its own, the query ending EMIT FINAL; a sliding window's with its HOP in the GROUP BY)
+        let hop = e.slide_secs.map_or_else(String::new, |slide| format!(", its window HOP({}, INTERVAL '{}', INTERVAL '{}') in the GROUP BY", ident(e.time.as_deref().unwrap_or("ts")), span(slide), span(e.size_secs)));
+        after = format!("\n-- each window once, when it's over (as {name}_final has it): a view of its own, this query ending EMIT FINAL{hop}");
     }
     if let Some(jn) = &v.join {
         with.push("join = 'streams'".into());
         with.extend((!jn.time.is_empty()).then(|| format!("time = {}", literal(&jn.time.join(", ")))));
         with.extend(jn.within_secs.map(|w| format!("within_secs = {w}")));
     }
+    // (a history view: its key in its list and SCD type 2 (M10), its deletes' condition taken back out of its query)
+    let mut query = v.query();
     if let Some(h) = meta.and_then(|m| m.history.as_ref()) {
-        with.push(format!("history = {}, sequence_by = {}", literal(&h.key.join(", ")), literal(&h.sequence_by)));
+        with.push(format!("scd = 2, sequence_by = {}", ident(&h.sequence_by)));
+        if let Some((gone, inner)) = history_written(query).filter(|_| h.deletes) {
+            with.push(format!("delete_when = {}", literal(gone)));
+            query = inner;
+        }
     }
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
@@ -745,8 +814,8 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         with.extend(b.lag_secs.map(|s| format!("lag = '{s} seconds'")));
     }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
-    let query = crate::authored::Authored::of(&v.authored, v.query()).map_or_else(|| crate::views::shown(v.query()), str::to_string); // (as written: `authored.rs`)
-    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}")
+    let query = crate::authored::Authored::of(&v.authored, query).map_or_else(|| crate::views::shown(query), str::to_string); // (as written: `authored.rs`)
+    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}{after}")
 }
 
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.
@@ -1462,6 +1531,21 @@ pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view made with the retired window options (M16) is shown without them: its query, kept as rows come, and a note
+    /// that each window once is now EMIT FINAL's, a sliding one's with its HOP.
+    #[test]
+    fn a_view_made_with_retired_options_is_shown_in_the_new_form() {
+        // (the view as its catalog entry holds it, read back)
+        let shown = |name: &str, emit: serde_json::Value| materialized_sql(name, &serde_json::from_value(serde_json::json!({
+            "source": "clicks", "sql": "SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM clicks GROUP BY 1", "emit": emit})).unwrap(), None);
+        let tumbling = shown("per_minute", serde_json::json!({"window": "w", "size_secs": 60, "lateness_secs": 10}));
+        assert!(tumbling.starts_with("CREATE MATERIALIZED VIEW per_minute AS\nSELECT date_bin") && tumbling.ends_with("(as per_minute_final has it): a view of its own, this query ending EMIT FINAL"), "{tumbling}");
+        assert!(!tumbling.contains("size_secs") && !tumbling.contains("window ="), "{tumbling}");
+        let sliding = shown("per5", serde_json::json!({"window": "w", "size_secs": 300, "slide_secs": 60, "lateness_secs": 10}));
+        assert!(sliding.starts_with("CREATE MATERIALIZED VIEW per5 AS\nSELECT") && sliding.ends_with("this query ending EMIT FINAL, its window HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') in the GROUP BY"), "{sliding}");
+        assert!(!sliding.contains("slide_secs"), "{sliding}");
+    }
 
     /// `COMMENT ON DATABASE` takes this lake's own name, and `own_comment` reads what it says (MCP's opening words end
     /// with it, A2); another name is no database here, and `IS NULL` takes it away.

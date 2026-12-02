@@ -813,10 +813,42 @@ pub fn list_schema() -> String {
 
 /// A table's current version, as the catalog answers it (`metadata-location`, `metadata`).
 pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
+    Ok(current(lake, table).await?.1)
+}
+
+/// A table's published state and its current version (`loaded`).
+async fn current(lake: &Lake, table: &str) -> Result<(Published, Value)> {
     let st: Published = lake.cat.get(&crate::delta::state_key(table, "iceberg")).await?.filter(|p: &Published| p.version > 0).context("not published")?;
     let path = format!("data/{}/metadata/v{}.metadata.json", crate::store::folder_of(lake, table).await?, st.version);
     let metadata: Value = serde_json::from_slice(&lake.object(&path).await?)?;
-    Ok(json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}}))
+    Ok((st, json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}})))
+}
+
+/// A table's current version as the REST catalog's `loadTable` answers it: `loaded`, its snapshots reaching back past the
+/// metadata's to the ones a writer that lost a race may have started from (`reaching_back`). A writer refused for a newer
+/// snapshot loads the table again and tries once more, and PyIceberg (its `CommitWindow`) and Iceberg's Java library
+/// look up the snapshot they started from in it: one let go of would fail the try.
+pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64) -> Result<Value> {
+    let (st, mut out) = current(lake, table).await?;
+    let listed = reaching_back(&st.snapshots, st.listed_from, crate::log::now_ms(), retain_ms);
+    if listed.len() > listed_from(&st.snapshots, st.listed_from).len() {
+        out["metadata"]["snapshots"] = json!(listed.iter().map(|(s, _)| s).collect::<Vec<_>>());
+        out["metadata"]["snapshot-log"] = json!(listed.iter().map(|(s, _)| json!({"snapshot-id": s["snapshot-id"], "timestamp-ms": s["timestamp-ms"]})).collect::<Vec<_>>());
+    }
+    Ok(out)
+}
+
+/// The snapshots `served` lists: those the metadata lists (`listed_from`), and the kept ones before them whose files are
+/// surely all still there, each one whose next version was published less than half the lake's retention (`retain_ms`,
+/// --retain-secs) before `now`. The files a version lets go are deleted once the retention passes after it, and the half
+/// leaves room for a version's publishing to lag behind its commit.
+fn reaching_back(snapshots: &[(Value, String)], from: u64, now: u64, retain_ms: u64) -> &[(Value, String)] {
+    let young = |(s, _): &(Value, String)| s["timestamp-ms"].as_u64().is_some_and(|t| t + retain_ms / 2 > now);
+    let mut first = snapshots.len() - listed_from(snapshots, from).len();
+    while first > 0 && young(&snapshots[first]) {
+        first -= 1;
+    }
+    &snapshots[first..]
 }
 
 // ---------------------------------------------------------------- other engines' appends (ADR-028)
@@ -1459,5 +1491,18 @@ mod tests {
         assert_eq!(seqs(3), [3, 4, 5]);
         assert_eq!(seqs(5), [5]);
         assert_eq!(seqs(9), [5], "the newest, whatever");
+    }
+
+    /// The REST catalog lists, before those, the snapshots whose next version is younger than half the retention: a writer
+    /// that started from one finds it when it tries again.
+    #[test]
+    fn the_catalog_reaches_back_to_snapshots_whose_files_are_kept() {
+        let snaps: Vec<(Value, String)> = (1..=5).map(|v| (json!({"snapshot-id": v, "sequence-number": v, "timestamp-ms": v * 10_000}), format!("snap-{v}"))).collect();
+        let seqs = |from, now, retain| reaching_back(&snaps, from, now, retain).iter().map(|(s, _)| s["sequence-number"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(seqs(4, 45_000, 60_000), [1, 2, 3, 4, 5], "every next version younger than 30 s");
+        assert_eq!(seqs(4, 65_000, 60_000), [3, 4, 5], "version 4 at 40 s is 25 s old: 3 is listed; version 3 at 30 s is 35 s old: 2 isn't");
+        assert_eq!(seqs(4, 100_000, 60_000), [4, 5], "long past: as the metadata lists them");
+        assert_eq!(seqs(4, 50_000, 0), [4, 5], "no retention: a file let go is gone at once");
+        assert_eq!(seqs(0, 100_000, 60_000), [1, 2, 3, 4, 5]);
     }
 }

@@ -606,8 +606,23 @@ fn ack() -> String {
 /// What `SHOW ack` adds to the durable promise in a session that asked for it.
 pub const SESSION_DURABLE: &str = " (this session: SET ack = 'durable'; RESET ack for the node's)";
 
+/// The statement `sql` runs when it is an `EXECUTE name(…)` of a statement this session prepared (its PREPARE's, its
+/// parameters not bound: what it does is what counts, `statement::acked`); None for any other text.
+pub fn executed(sql: &str) -> Option<String> {
+    if crate::text::first_words(sql, 1) != ["EXECUTE"] {
+        return None;
+    }
+    let Some(Statement::Execute { name: Some(name), .. }) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop() else { return None };
+    let name = name.to_string().to_lowercase();
+    let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
+    match Parser::parse_sql(&GenericDialect {}, &kept).ok()?.pop()? {
+        Statement::Prepare { statement, .. } => Some(statement.to_string()),
+        _ => None,
+    }
+}
+
 /// Did the current session ask for durable acks (`SET ack = 'durable'`): each write answered once it is in the bucket
-/// (`statement::run`, `App::durable`), whatever its node's `--ack`?
+/// (`statement::acked`, `App::durable`), whatever its node's `--ack`?
 pub fn durable() -> bool { shown("ack").is_some_and(|v| v.trim().eq_ignore_ascii_case("durable")) }
 
 /// The byte budget an `agent` answer is cut to in the current session (`agent_answer_bytes`), if the session sets one.
@@ -777,6 +792,22 @@ mod tests {
             assert!(refused.to_string().contains("(the languages are pondra (Pondra's SQL) or spark (Spark SQL))"), "{refused}");
         });
         at.end(&s);
+    }
+
+    /// An `EXECUTE` is what its PREPARE runs, so a durable session's prepared write waits for the bucket as the write
+    /// does (`statement::acked`); any other text, or a name the session didn't prepare, runs nothing kept.
+    #[tokio::test]
+    async fn an_execute_runs_what_its_session_prepared() {
+        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
+            assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
+            assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
+            assert_eq!(executed("EXECUTE other(6)"), None, "not prepared");
+            assert_eq!(executed("SELECT 1"), None);
+        });
+        at.end(&s);
+        assert_eq!(executed("EXECUTE put(6)"), None, "no session");
     }
 
     #[tokio::test]
