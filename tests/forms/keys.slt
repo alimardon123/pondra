@@ -104,3 +104,47 @@ SELECT id, v FROM ak
 ----
 1 a
 2 b
+
+# An UPDATE of a key column moves the row (step 10): onto a key another row holds it is refused (23505), every key moved
+# at once is taken (the key is checked once the statement is done), and the key it left is free, in a transaction too.
+statement ok
+CREATE TABLE mv (id INT PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO mv VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement error 23505
+UPDATE mv SET id = 2 WHERE id = 1
+
+statement ok
+UPDATE mv SET id = id + 1
+
+statement ok
+UPDATE mv SET id = 10 WHERE v = 'a'
+
+statement ok
+INSERT INTO mv VALUES (2, 'again')
+
+statement error 23505
+UPDATE mv SET id = 5
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE mv SET id = 1 WHERE id = 10
+
+statement ok
+INSERT INTO mv VALUES (10, 'new')
+
+statement ok
+COMMIT
+
+query IT rowsort
+SELECT id, v FROM mv
+----
+1 a
+10 new
+2 again
+3 b
+4 c
