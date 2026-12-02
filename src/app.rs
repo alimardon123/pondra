@@ -567,15 +567,15 @@ impl App {
 
     /// A one-off writer's last steps (`Node::finish`: a guest that led the lake for its statement), what a node's loops
     /// would do, done here once each is due, since no node may ever run this lake. Under both bounds a write costs what
-    /// it did. The catalog's level 0: each one-off writer's stop leaves a file there, and once `CATALOG_FILES` wait, this
-    /// one compacts them before it lets go (the stop's flush waits on a full level 0, 10 s a write). The log: past what
+    /// it did. The catalog's level 0: each one-off writer's stop leaves a file there, and once its store says it is
+    /// crowded (`Kv::crowded`), this one compacts them before it lets go (the stop's flush waits on a full level 0, 10 s a
+    /// write). The log: past what
     /// is tiered it grows a segment a write, and every later reader replays it; once it holds `LONG_SEGMENTS` segments
     /// or `LONG_ROWS` rows, this one tiers it, as a node's round does (no Parquet file a write under that).
     pub async fn tidy_one_off(&self) -> anyhow::Result<u64> {
-        const CATALOG_FILES: usize = 32; // (of the 64 a flush waits at: `kv::slate`)
         const LONG_SEGMENTS: u64 = 64;
         const LONG_ROWS: u64 = 100_000;
-        if self.lake.cat.waiting() >= CATALOG_FILES {
+        if self.lake.cat.crowded() {
             // (and the write-ahead-log objects the writers before it left, once a minute old, are cleared with it)
             self.lake.cat.tidy(8, Duration::from_secs(60), true).await?;
         }
