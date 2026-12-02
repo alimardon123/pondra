@@ -45,12 +45,17 @@ use std::time::Duration;
 /// them, and new versions, which keep theirs), and the snapshot's rows it replaces or deletes. Under SQL's names. `placed`:
 /// the orders of the table's columns its INSERTs without a column list put their values by (`log::placed_for`), which the
 /// leader checks at COMMIT (`write_changes`). `made_for`: the rules its statements shaped the new rows for (`MadeFor`).
+/// `loads`: a keyed table's keys its COPYs gave, as batches of the key's columns (`keep_load`), whose rows replace whatever
+/// holds those keys at COMMIT. `written`: a statement other than a keyed COPY kept rows of it (`keep`); until one does, its new
+/// rows are the COPYs' alone, each holding one of their keys, which COMMIT then needn't sort (`loaded`).
 #[derive(Default, Clone)]
 struct Changes {
     new: Vec<RecordBatch>,
     old: Vec<RecordBatch>,
     placed: BTreeSet<u64>,
     made_for: MadeFor,
+    loads: Vec<RecordBatch>,
+    written: bool,
 }
 
 /// The table's rules a transaction's new rows of it were shaped for, statement by statement (`Writer::shape`): one set of
@@ -113,7 +118,7 @@ impl ByKey {
     fn of(key: &[String], c: Option<&Changes>) -> Result<ByKey> {
         let mut by = ByKey { key: key.to_vec(), ..Default::default() };
         if let Some(c) = c {
-            c.old.iter().try_for_each(|b| by.taken(b))?;
+            c.old.iter().chain(&c.loads).try_for_each(|b| by.taken(b))?; // (a COPY's keys: the table's rows of them it replaced)
             c.new.iter().try_for_each(|b| by.added(b))?;
         }
         Ok(by)
@@ -121,12 +126,16 @@ impl ByKey {
 
     /// The transaction's own rows `b` are kept.
     fn added(&mut self, b: &RecordBatch) -> Result<()> {
-        let texts = key_texts(b, &self.key)?;
+        self.add(b, key_texts(b, &self.key)?);
+        Ok(())
+    }
+
+    /// `added`, with the rows' keys' texts made already (`key_texts`).
+    fn add(&mut self, b: &RecordBatch, texts: Vec<String>) {
         if let Some(rows) = self.rows.as_mut() {
             index(rows, &texts, b);
         }
         texts.into_iter().for_each(|k| *self.live.entry(k).or_default() += 1);
-        Ok(())
     }
 
     /// The transaction's own rows `b` are replaced (by a new version, or deleted). A key that keeps another of its own rows makes
@@ -331,6 +340,10 @@ fn ended(s: &str) -> bool { crate::temp::here().is_some_and(|n| n.at.book.lock()
 /// The session's open transaction's snapshot, if it has one: every read in it is as of then.
 pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
 
+/// The snapshot of this session's REPEATABLE READ transaction, if one is open: each of its statements reads every table as
+/// it was then, whatever was tiered since (`query::table_read`).
+pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable).then_some(t.snapshot)).flatten() }
+
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::here().is_some_and(|n| held(&n.at, &n.name)) }
 
@@ -368,6 +381,125 @@ pub fn made_tables_in(lake: &Lake) -> Vec<String> {
         false => vec![],
     })
     .unwrap_or_default()
+}
+
+/// Does a COPY FROM STDIN into `table` keep its rows in this session's open transaction (step 10, T4: `copied`), as an
+/// INSERT's are, or a keyed table's as the rows they replace (`copied`)? For a table with row ids (as an INSERT in a
+/// transaction asks: `stored_table`), not a merge table and with no enforced UNIQUE. Then the transaction's id, which each
+/// chunk's rows are kept under. None: no transaction open (or `at_once`), or another table, whose COPY runs at once as before,
+/// its notice saying so.
+pub async fn copy_kept(lake: &Lake, table: &str) -> Result<Option<String>> {
+    if once() {
+        return Ok(None);
+    }
+    let Some(id) = with_txn(|t| t.id.clone()) else { return Ok(None) };
+    let stored = match made_in(lake, table) {
+        Some(m) => m,
+        None => match lake.cat.meta(&table_key(table)).await? {
+            Some(m) => m,
+            None => return Ok(None), // (no table: the COPY's own refusal says so)
+        },
+    };
+    let kept = stored.ids && stored.merge.is_empty() && !crate::constraints::checked(&stored);
+    Ok(kept.then_some(id))
+}
+
+/// A COPY's rows kept in memory until COMMIT may take a quarter of the node's memory for queries (`kept`: its bytes so far);
+/// past it the COPY is refused (53200), naming what streams instead.
+fn copy_room(kept: usize) -> Result<()> {
+    let room = crate::store::memory_limit() / 4;
+    if kept > room {
+        return Err(crate::codes::coded("53200", format!("a COPY in a transaction keeps its rows in memory until COMMIT, and this one's passed {} MB, a quarter of the node's memory for queries: COPY outside the transaction, where its rows stream to the table, or {}", room >> 20, crate::env::raise_memory())));
+    }
+    Ok(())
+}
+
+/// A COPY FROM STDIN's rows, shaped by its writer for `made_for`, kept in this session's open transaction `id` as an INSERT's
+/// are (`keep`), so its COMMIT writes them with the rest and ROLLBACK drops them (`copy_kept` says which COPY's). They wait in
+/// memory, so the COPY's (`kept`: its bytes so far) may hold a quarter of the node's memory for queries; past it the COPY is
+/// refused (53200), naming what streams instead. Into a keyed table (step 10, T7) each row replaces its key's, as the COPY
+/// outside a transaction writes it (`keep_load`), and a key the chunk gives twice keeps its last row.
+pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_for: &Arc<crate::rules::Table>, id: &str, kept: &mut usize) -> Result<()> {
+    *kept += rows.rows().get_array_memory_size();
+    copy_room(*kept)?;
+    let key = stored_table(lake, table).await?.logical_ref().key.clone();
+    if key.is_empty() {
+        let at = snapshot().context(NO_SESSION)?;
+        return keep(table, &[], vec![], vec![rows.into_rows()], made_for, at, None, id);
+    }
+    let (rows, texts) = last_of_each(rows.rows(), key_texts(rows.rows(), &key)?)?;
+    keep_load(table, &key, rows, texts, made_for, id)
+}
+
+/// A keyed COPY's chunk `rows` (each key once: `last_of_each`) kept in transaction `id` (`copied`). Nothing is read: each row
+/// replaces its key's whatever holds it at COMMIT, as the COPY outside a transaction writes it (`write_changes`, by the keys
+/// kept in `Changes::loads`), so the COPY costs what it does outside a transaction. Here a row of the transaction's own that
+/// holds one of its keys goes (the COPY's is newer), and the table's rows of its keys are taken away for what the transaction
+/// reads and checks (`ByKey::gone`: its overlay hides them, and a key the transaction then deletes is free for its INSERT).
+fn keep_load(table: &str, key: &[String], rows: RecordBatch, texts: Vec<String>, made_for: &Arc<crate::rules::Table>, id: &str) -> Result<()> {
+    if rows.num_rows() == 0 {
+        return Ok(());
+    }
+    let keys = rows.project(&key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
+    let n = crate::temp::here().context(NO_SESSION)?;
+    let mut book = n.at.book.lock().unwrap();
+    let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
+    if t.id != id {
+        return Err(ended_since());
+    }
+    if let Some(why) = &t.failed {
+        return Err(aborted(why)); // (as `keep`'s)
+    }
+    let c = t.tables.entry(table.to_string()).or_default();
+    let by = t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: key.to_vec(), ..Default::default() });
+    // (looked for only when one of its keys is one of the transaction's own: a load of new keys goes over nothing it kept)
+    if texts.iter().any(|k| by.live.contains_key(k)) {
+        let these: HashSet<&str> = texts.iter().map(String::as_str).collect();
+        let mut mine = HashSet::new();
+        for b in c.new.iter().filter(|b| b.num_rows() > 0) {
+            let held = BooleanArray::from(key_texts(b, key)?.iter().map(|k| Some(these.contains(k.as_str()))).collect::<Vec<_>>());
+            let going = datafusion::arrow::compute::filter_record_batch(b, &held)?;
+            if going.num_rows() > 0 {
+                by.dropped(&going)?;
+                mine.extend(going.column_by_name(crate::text::ROW_ID).context("new rows' ids")?.as_primitive::<Int64Type>().iter().flatten());
+            }
+        }
+        drop_rows(&mut c.new, &mine, Some(&mut *by))?;
+    }
+    by.gone.extend(texts.iter().cloned());
+    c.loads.push(keys);
+    add_rows(&mut t.next, c, Some((by, Some(texts))), rows, made_for)?;
+    t.used = Instant::now();
+    Ok(())
+}
+
+/// The rows a keyed COPY's keys `keys` (the key's columns, SQL's names) find in `table` as of commit `at`, with their
+/// `_row_id`, `_created_at` and `_version`, as a DELETE's old rows are: COMMIT deletes them for a COPY's key the transaction
+/// then deleted or moved (`write_changes`). One query, the keys as a table of their own, so the files' key ranges prune.
+async fn held_rows(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    const KEYS: &str = "__pondra_loaded_keys";
+    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+    let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(|c| format!("t.{}", q(c))).collect::<Vec<_>>().join(", ");
+    let on = meta.key.iter().map(|k| format!("t.{0} = n.{0}", q(k))).collect::<Vec<_>>().join(" AND ");
+    let sql = format!("SELECT {cols} FROM {} AS t JOIN {KEYS} AS n ON {on}", crate::write::sql_name(table));
+    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
+    ctx.register_batch(KEYS, keys.clone())?;
+    Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
+}
+
+/// `rows` keeping each key's last row (`texts`: their keys' texts, `key_texts`), in the rows' order, with those rows' texts: what a
+/// COPY of a key's rows leaves.
+fn last_of_each(rows: &RecordBatch, texts: Vec<String>) -> Result<(RecordBatch, Vec<String>)> {
+    let mut seen = HashSet::new();
+    let mut keep = vec![false; texts.len()];
+    for (i, k) in texts.iter().enumerate().rev() {
+        keep[i] = seen.insert(k.as_str());
+    }
+    if keep.iter().all(|k| *k) {
+        return Ok((rows.clone(), texts));
+    }
+    let texts = texts.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(t, _)| t).collect();
+    Ok((datafusion::arrow::compute::filter_record_batch(rows, &BooleanArray::from(keep))?, texts))
 }
 
 /// Might `kept_ddl` keep this statement? DDL only, and not under `at_once`: asked before its future is made.
@@ -836,8 +968,9 @@ fn word_of(stmt: &Stmt) -> &'static str {
         Stmt::Insert(..) | Stmt::InsertInto(..) => "INSERT",
         Stmt::Update(..) => "UPDATE",
         Stmt::Delete(..) => "DELETE",
+        Stmt::Truncate(_) => "TRUNCATE TABLE",
         Stmt::Merge(_) => "MERGE",
-        Stmt::AddColumn(..) | Stmt::SetOptions(..) => "ALTER TABLE",
+        Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => "ALTER TABLE",
         Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::Theirs => "COPY",
         Stmt::UndropFile(_) => "UNDROP FILE",
         Stmt::Ddl(ds) => match ds.first() {
@@ -932,7 +1065,7 @@ fn once() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
 fn is_ddl(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Create(c) => !c.temporary,
-        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) => true,
+        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => true,
         _ => false,
     }
 }
@@ -1005,7 +1138,7 @@ fn pending(c: &Changes) -> bool { !c.new.is_empty() || !c.old.is_empty() }
 fn ddl_tables(stmt: &Stmt) -> Vec<String> {
     match stmt {
         Stmt::Create(c) => vec![crate::text::object(&c.name)],
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) => vec![t.clone()],
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) => vec![t.clone()],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_names).collect(),
         _ => vec![],
     }
@@ -1211,9 +1344,8 @@ async fn stored_table(lake: &Lake, name: &str) -> Result<Arc<TableMeta>> {
 
 /// What a change of `name` may not do, refused by name before anything is worked out (ADR-067 §3): a view's table is changed
 /// through the table it follows; a merge table's rows add up as they're read, so UPDATE, DELETE and MERGE aren't taken (an
-/// INSERT adds rows, which it takes as they are); an UPDATE doesn't set a key column (the row would move to another key:
-/// delete it and insert it with its new key). Called by a transaction's statements, by autocommit and by the leader's
-/// changes (`change::rows_of`).
+/// INSERT adds rows, which it takes as they are). (An UPDATE that sets a key column moves its rows to other keys: `moved_keys`.)
+/// Called by a transaction's statements, by autocommit and by the leader's changes (`change::rows_of`).
 pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stmt) -> Result<()> {
     if lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.is_some() {
         return Err(crate::codes::coded("0A000", format!("{name} is a view's: change the table it follows")));
@@ -1222,12 +1354,43 @@ pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stm
     if !meta.merge.is_empty() && !adds {
         return Err(crate::codes::coded("0A000", format!("{name} {MERGE_TABLE}")));
     }
-    if let Stmt::Update(_, set, _) = stmt {
-        if let Some((column, _)) = set.iter().find(|(c, _)| meta.key.contains(c)) {
-            return Err(crate::codes::coded("0A000", format!("UPDATE of {name}'s key column {column} isn't taken here: delete the row, then insert it with its new key")));
-        }
-    }
     Ok(())
+}
+
+/// Does the statement set a column of the table's key (`meta`, as SQL names it): an UPDATE's SET, a MERGE's WHEN MATCHED …
+/// UPDATE or an upsert's DO UPDATE? Then it moves rows to other keys (`moved_keys`).
+pub fn sets_key(meta: &TableMeta, stmt: &Stmt) -> bool {
+    match stmt {
+        _ if meta.key.is_empty() => false,
+        Stmt::Update(_, set, _) => set.iter().any(|(c, _)| meta.key.contains(c)),
+        Stmt::Merge(m) => m.sets(&meta.key),
+        _ => false,
+    }
+}
+
+/// A change that sets a key column moves its rows to other keys: in one commit the old key's row is deleted and the new key's
+/// written (`change::upserts`), the row keeping its id. A new key must be one no other row holds, and no two new rows may give
+/// one key (23505, Postgres's words), checked as the SQL standard checks a key, once the statement is done: a key one of its
+/// own old rows had is free (a swap, `SET id = id + 1`, a key it leaves as it was). `stored` is the table as it is stored;
+/// `old` and `new` are the change's rows, under SQL's names. In a transaction, a key its own kept rows hold is held and one it
+/// took away is free (`ByKey::kept`), as a plain INSERT's statement asks, and COMMIT checks them again (`write_changes`). Its
+/// new keys are its locks by now (`write_keys`), so a key another writer committed while it waited is held.
+async fn moved_keys(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], in_txn: bool) -> Result<()> {
+    let key: Vec<String> = stored.key.iter().map(|c| stored.name_of(c).to_string()).collect(); // (SQL's names)
+    let parts = new.iter().filter(|b| b.num_rows() > 0).map(|b| Ok(b.project(&key.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<RecordBatch>>>()?;
+    let Some(schema) = parts.first().map(|b| b.schema()) else { return Ok(()) };
+    let all = datafusion::arrow::compute::concat_batches(&schema, &parts.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?)?;
+    let mut freed = HashSet::new();
+    for b in old.iter().filter(|b| b.num_rows() > 0) {
+        freed.extend(key_texts(b, &key)?);
+    }
+    let texts = key_texts(&all, &key)?;
+    let theirs = match in_txn {
+        true => with_txn(|t| t.by_key.get(name).map(|by| by.kept(&texts))).flatten(),
+        false => None,
+    };
+    let kept: Vec<Option<bool>> = texts.iter().enumerate().map(|(i, k)| if freed.contains(k) { Some(false) } else { theirs.as_ref().and_then(|t| t[i]) }).collect();
+    crate::constraints::key_check_over(lake, name, stored, &all, &kept, false).await
 }
 
 /// A merge table adds an inserted row to its key's rows as they are read (`TableMeta::merge`): a writer a filter on the
@@ -1295,7 +1458,13 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
             }
             (vec![], vec![rows.into_rows()], at, keys)
         }
-        None => change(&l, &writer, &stored, stmt, snapshot, scope).await?,
+        None => {
+            let changed = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
+            if stored.key_checked() && sets_key(&meta, stmt) {
+                moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?; // (at its statement, as Postgres checks it: a SAVEPOINT can roll it back)
+            }
+            changed
+        }
     };
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
@@ -1348,6 +1517,9 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
     let (old, new, _, _) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
+    if stored.key_checked() && sets_key(&meta, stmt) {
+        moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
+    }
     if upsert {
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, &name, false).await?;
@@ -1474,6 +1646,7 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
         return Err(aborted(why));
     }
     let c = t.tables.entry(table.to_string()).or_default();
+    c.written = true;
     c.placed.extend(crate::log::placed_for(table)); // (an INSERT without a column list: the order this node put its values by)
     let mut by = (!key.is_empty()).then(|| t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: key.to_vec(), ..Default::default() }));
     let mut mine = HashSet::new(); // (rows of its own it replaces: no `_version`)
@@ -1492,27 +1665,40 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
     if !mine.is_empty() {
         drop_rows(&mut c.new, &mine, by.as_deref_mut())?;
     }
-    for b in new.into_iter().filter(|b| b.num_rows() > 0) {
-        let given = b.column_by_name(crate::text::ROW_ID).map(|c| datafusion::arrow::compute::cast(c, &DataType::Int64)).transpose()?;
-        let mut ids = Vec::with_capacity(b.num_rows());
-        for i in 0..b.num_rows() {
-            ids.push(match &given {
-                Some(g) if g.is_valid(i) => g.as_primitive::<Int64Type>().value(i),
-                _ => {
-                    t.next -= 1; // (a temporary id: the commit stamps the real one)
-                    t.next + 1
-                }
-            });
-        }
-        let kept = set(&b, crate::text::ROW_ID, Arc::new(Int64Array::from(ids)))?;
-        if let Some(by) = by.as_mut() {
-            by.added(&kept)?;
-        }
-        c.new.push(kept);
-        c.made_for.and(made_for);
+    for b in new {
+        add_rows(&mut t.next, c, by.as_deref_mut().map(|by| (by, None)), b, made_for)?;
     }
     note(t.reads.entry(table.to_string()).or_default(), keys, at);
     t.used = Instant::now();
+    Ok(())
+}
+
+/// Keeps new rows `b` (shaped for `made_for`) in a table's changes `c`: each new row takes a temporary id from `next`, which
+/// the commit stamps a real one over; a new version keeps its own. `by`: the table's keys, for a keyed table, and the rows'
+/// keys' texts when they were made already.
+fn add_rows(next: &mut i64, c: &mut Changes, by: Option<(&mut ByKey, Option<Vec<String>>)>, b: RecordBatch, made_for: &Arc<crate::rules::Table>) -> Result<()> {
+    if b.num_rows() == 0 {
+        return Ok(());
+    }
+    let given = b.column_by_name(crate::text::ROW_ID).map(|c| datafusion::arrow::compute::cast(c, &DataType::Int64)).transpose()?;
+    let mut ids = Vec::with_capacity(b.num_rows());
+    for i in 0..b.num_rows() {
+        ids.push(match &given {
+            Some(g) if g.is_valid(i) => g.as_primitive::<Int64Type>().value(i),
+            _ => {
+                *next -= 1; // (a temporary id: the commit stamps the real one)
+                *next + 1
+            }
+        });
+    }
+    let kept = set(&b, crate::text::ROW_ID, Arc::new(Int64Array::from(ids)))?;
+    match by {
+        Some((by, Some(texts))) => by.add(&kept, texts),
+        Some((by, None)) => by.added(&kept)?,
+        None => {}
+    }
+    c.new.push(kept);
+    c.made_for.and(made_for);
     Ok(())
 }
 
@@ -1607,12 +1793,37 @@ pub fn overlaid(ctx: &datafusion::prelude::SessionContext, table: &str, key: &[S
 
 /// Each row's key as one text: its columns' (`keys_of`) joined by KEY_SEP. The overlay's IN list, `ByKey` and a plain
 /// INSERT's check (`constraints::key_check`) name a key so.
-pub(crate) fn key_texts(b: &RecordBatch, key: &[String]) -> Result<Vec<String>> { Ok(keys_of(b, key)?.into_iter().map(|k| k.join(KEY_SEP)).collect()) }
+/// Made straight into one text a row (a key of one column: its text), not a list joined, so a COPY's 50,000 keys take one
+/// allocation each.
+pub(crate) fn key_texts(b: &RecordBatch, key: &[String]) -> Result<Vec<String>> {
+    let cols = key_columns(b, key)?;
+    let cols: Vec<_> = cols.iter().map(|c| c.as_string::<i32>()).collect();
+    Ok((0..b.num_rows())
+        .map(|i| match cols.as_slice() {
+            [c] => c.value(i).to_string(),
+            cols => {
+                let mut text = String::with_capacity(cols.iter().map(|c| c.value(i).len() + 1).sum());
+                for (n, c) in cols.iter().enumerate() {
+                    if n > 0 {
+                        text.push_str(KEY_SEP);
+                    }
+                    text.push_str(c.value(i));
+                }
+                text
+            }
+        })
+        .collect())
+}
 
 /// Each row's key, as text.
 fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
-    let cols = key.iter().map(|k| Ok(datafusion::arrow::compute::cast(b.column_by_name(k).with_context(|| format!("no key column {k}"))?, &DataType::Utf8)?)).collect::<Result<Vec<ArrayRef>>>()?;
+    let cols = key_columns(b, key)?;
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
+}
+
+/// A batch's key columns as text.
+fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
+    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(b.column_by_name(k).with_context(|| format!("no key column {k}"))?, &DataType::Utf8)?)).collect()
 }
 
 // ---------------------------------------------------------------- locking reads (SELECT … FOR UPDATE)
@@ -1820,6 +2031,14 @@ pub struct Commit {
     /// makes again under the lake's lock and writes in the commit that appends their rows (`write_changes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made: Vec<(String, String)>,
+    /// Per keyed table a COPY in the transaction gave keys of (`Changes::loads`), as IPC (`loaded`): its new rows whose keys
+    /// it took from the table, which replace whatever holds those keys, as the COPY outside a transaction writes its rows
+    /// (`tables` holds the rest), and the COPY's keys it holds no row of now, whose rows in the table are deleted (`write_changes`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub loads: BTreeMap<String, (String, String)>,
+    /// With `rows`: `loads` as they are.
+    #[serde(skip)]
+    pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
 }
 
 /// The batches that have rows, in one schema: what a commit's rows are, sent as IPC or handed over (`commit`).
@@ -1859,6 +2078,31 @@ fn unipc(s: &str) -> Result<Vec<RecordBatch>> {
     Ok(if s.is_empty() { vec![] } else { crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(s)?)? })
 }
 
+/// A keyed table's kept rows at COMMIT when a COPY gave some of its keys (`Changes::loads`, `keep_load`), in three: its new rows
+/// whose keys it doesn't hold from the table (`ByKey::gone`: neither a COPY's nor one whose row it replaced or deleted), which
+/// COMMIT checks as a plain INSERT's; the rest, which replace whatever holds their keys, as the COPY outside a transaction writes
+/// its rows (a key the transaction read or changed first is among its old rows, and checked by those); and each of the COPY's
+/// keys it holds no row of now and took no row of before it (it deleted or moved the COPY's), whose row in the table COMMIT deletes.
+fn loaded(c: &Changes, by: &ByKey) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Vec<RecordBatch>)> {
+    if !c.written {
+        return Ok((vec![], c.new.clone(), vec![])); // (only its COPYs kept rows of it: each of their keys holds one, which replaces it)
+    }
+    let (mut checked, mut free) = (vec![], vec![]);
+    for b in c.new.iter().filter(|b| b.num_rows() > 0) {
+        let taken = BooleanArray::from(key_texts(b, &by.key)?.iter().map(|k| Some(by.gone.contains(k))).collect::<Vec<_>>());
+        free.push(datafusion::arrow::compute::filter_record_batch(b, &taken)?);
+        checked.push(datafusion::arrow::compute::filter_record_batch(b, &datafusion::arrow::compute::not(&taken)?)?);
+    }
+    let read: HashSet<String> = c.old.iter().map(|b| key_texts(b, &by.key)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+    let mut seen = HashSet::new();
+    let mut lone = vec![];
+    for b in c.loads.iter().filter(|b| b.num_rows() > 0) {
+        let gone = key_texts(b, &by.key)?.into_iter().map(|k| Some(!by.live.contains_key(&k) && !read.contains(&k) && seen.insert(k))).collect::<Vec<_>>();
+        lone.push(datafusion::arrow::compute::filter_record_batch(b, &BooleanArray::from(gone))?);
+    }
+    Ok((checked, free, lone))
+}
+
 /// Sends the transaction's writes to the leader, here or over HTTP, and ends the transaction: its locks go (`release_txn`)
 /// whatever the answer. A failed send lets go too, and the lease covers a send that never arrived.
 /// COMMIT: the tag and warning Postgres gives, and what the leader answered (`duplicate`: a job's commit sent again).
@@ -1869,24 +2113,37 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
         return Ok(("ROLLBACK", None, j!({})));
     }
-    if t.made.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty()) {
+    if t.made.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty()) {
         release_txn(&t); // (it only read)
         return Ok(("COMMIT", None, j!({})));
     }
     let local = app.seq.is_some(); // (this node leads: its rows go to `commit_here` as they are)
-    let (mut tables, mut rows, mut made_for) = (vec![], vec![], vec![]);
+    let (mut tables, mut rows, mut made_for, mut loads, mut load_rows) = (vec![], vec![], vec![], BTreeMap::new(), BTreeMap::new());
     for (n, c) in &t.tables {
+        let (new, load) = match t.by_key.get(n).filter(|_| !c.loads.is_empty()) {
+            Some(by) => {
+                let (checked, free, lone) = loaded(c, by)?;
+                (checked, Some((free, lone)))
+            }
+            None => (c.new.clone(), None),
+        };
         if local {
             tables.push((n.clone(), String::new(), String::new()));
-            rows.push((unified(&fresh(c.new.clone())?)?, unified(&c.old)?));
+            rows.push((unified(&fresh(new)?)?, unified(&c.old)?));
             made_for.push(c.made_for.rules());
+            if let Some((free, lone)) = load {
+                load_rows.insert(n.clone(), (unified(&fresh(free)?)?, unified(&lone)?));
+            }
         } else {
-            tables.push((n.clone(), ipc(&fresh(c.new.clone())?)?, ipc(&c.old)?));
+            tables.push((n.clone(), ipc(&fresh(new)?)?, ipc(&c.old)?));
+            if let Some((free, lone)) = load {
+                loads.insert(n.clone(), (ipc(&fresh(free)?)?, ipc(&lone)?));
+            }
         }
     }
     let placed = t.tables.iter().filter(|(_, c)| !c.placed.is_empty()).map(|(n, c)| (n.clone(), c.placed.clone())).collect();
     let made = t.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made_for, made };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made_for, made, loads, load_rows };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
@@ -2041,13 +2298,30 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         }
         let meta = stored.logical_ref();
         let append = meta.key.is_empty();
+        // A keyed COPY's rows (`loaded`): written over whatever holds their keys, as the COPY outside a transaction writes them,
+        // so neither checked as a plain INSERT's nor against what committed since; and the table's rows of the COPY's keys the
+        // transaction then deleted or moved, read here under the lake's lock, deleted with its own old rows (a table this
+        // commit makes has none).
+        let (free, lone) = match (c.load_rows.get(name), c.loads.get(name)) {
+            (Some((f, l)), _) => (f.clone(), l.clone()),
+            (None, Some((f, l))) => (unipc(f)?, unipc(l)?),
+            (None, None) => (vec![], vec![]),
+        };
+        let loading = !free.is_empty() || !lone.is_empty();
+        let old_rows = old.len(); // (the transaction's own old rows: those deleted here come after them)
+        let mut old = old;
+        if !append && !defined.iter().any(|(n, _)| n == name) {
+            for b in lone.iter().filter(|b| b.num_rows() > 0) {
+                old.extend(held_rows(lake, name, &meta, b, lake.visible()).await?);
+            }
+        }
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, name, append).await?;
             if let Some(v) = crate::views::filling(lake, name).await? {
                 return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows")));
             }
         }
-        let mut mine: HashSet<Vec<String>> = write_keys(&meta, &old, &new)?.into_iter().collect();
+        let mut mine: HashSet<Vec<String>> = write_keys(&meta, &old[..old_rows], &new)?.into_iter().collect();
         let reads = c.reads.get(name).cloned().unwrap_or_default();
         // (an append table's conflict targets read by an INSERT … ON CONFLICT are checked here too: a row another writer put under
         // one outside a lock is caught at the commit, as a keyed table's rows are)
@@ -2059,7 +2333,16 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them,
         // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows are checked again)
         let made_for = c.made_for.get(i).cloned().flatten();
-        let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, true, false, made_for.as_ref())).await?;
+        if loading && stored.key_checked() && new.iter().any(|b| b.num_rows() > 0) {
+            // (the rest of its new rows hold keys it didn't take from the table: checked here, as `appends` checks a plain INSERT's)
+            let rest = datafusion::arrow::compute::concat_batches(&new[0].schema(), &new)?;
+            crate::constraints::key_check(lake, name, &stored, None, &rest, false).await?;
+        }
+        let (plain, new) = match loading {
+            true => (false, new.into_iter().chain(free).collect()),
+            false => (true, new),
+        };
+        let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref())).await?;
         pending.extend(p);
     }
     if pending.is_empty() && defined.is_empty() {
@@ -2330,6 +2613,17 @@ pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keys_text_is_its_columns_joined() {
+        use datafusion::arrow::array::StringArray;
+        let b = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1, -2])) as ArrayRef), ("name", Arc::new(StringArray::from(vec!["a", ""])) as ArrayRef)]).expect("a batch");
+        let two = vec!["id".to_string(), "name".to_string()];
+        let joined: Vec<String> = keys_of(&b, &two).expect("keys").into_iter().map(|k| k.join(KEY_SEP)).collect();
+        assert_eq!(key_texts(&b, &two).expect("texts"), joined);
+        assert_eq!(joined, vec![format!("1{KEY_SEP}a"), format!("-2{KEY_SEP}")]);
+        assert_eq!(key_texts(&b, &["name".to_string()]).expect("texts"), vec!["a", ""], "one column: its text alone");
+    }
 
     #[test]
     fn a_transactions_keys_are_kept_as_its_rows_are() {
