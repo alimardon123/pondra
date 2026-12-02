@@ -1001,7 +1001,7 @@ mod tests {
         assert_eq!((said.len(), said[0].on, said[0].column.as_deref()), (1, On::MaterializedView, Some("a")));
         assert_eq!(said[0].set, vec![("label".to_string(), Value::from("Amount")), ("unit".to_string(), Value::from("EUR"))]);
         let mut options = std::collections::BTreeMap::from([(OPTION.to_string(), serde_json::to_string(&said).unwrap()), ("lateness".to_string(), "1 minute".to_string())]);
-        assert_eq!(taken(&mut options).unwrap().len(), 1);
+        assert_eq!(super::taken(&mut options).unwrap().len(), 1);
         assert_eq!(options.keys().collect::<Vec<_>>(), ["lateness"], "the view's own options never see it");
         assert_eq!(refused("CREATE TEMP VIEW v AS SELECT x AS a WITH (label = 'x') FROM t").0, "0A000");
         assert!(refused("CREATE VIEW v (b) AS SELECT x AS a WITH (label = 'x') FROM t").1.starts_with("a view that names its columns in a list"));
