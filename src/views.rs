@@ -395,18 +395,18 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<Str
     if kv.contains_key("history") {
         return Err(coded("42601", "history and a PRIMARY KEY say the same: give the key alone, with scd = 2"));
     }
-    let soon = |what: &str| Err(coded("0A000", format!("{what} comes with keeping views by key (step 11)")));
+    let soon = |what: &str, until: &str| Err(coded("0A000", format!("{what} comes with keeping views by key (step 11): until then {until}")));
     match kv.get("scd").map(|s| s.trim()) {
         Some("2") => {}
-        None | Some("1") => return soon(&format!("A view of the newest row of each key (scd = 1, the default with a key): until then a keyed table keeps it, CREATE TABLE t (…, PRIMARY KEY ({key})) SEQUENCE BY at, or scd = 2 keeps every version")),
-        Some("0") => return soon("A view of each key's first row (scd = 0): until then scd = 2 keeps every version, the first among them"),
+        None | Some("1") => return soon("A view of the newest row of each key (scd = 1, the default with a key)", &format!("a keyed table keeps it, CREATE TABLE t (…, PRIMARY KEY ({key})) SEQUENCE BY at, or scd = 2 keeps every version")),
+        Some("0") => return soon("A view of each key's first row (scd = 0)", "scd = 2 keeps every version, the first among them"),
         Some(other) => return Err(coded("22023", format!("scd = {other}: 0 (each key's first row), 1 (its newest) or 2 (every version)"))),
     }
     if kv.contains_key("track") {
-        return soon("track (a new version only when these columns change): until then leave it out");
+        return soon("track (a new version only when these columns change)", "leave it out");
     }
     if !kv.contains_key("sequence_by") {
-        return soon("A version from each commit, without sequence_by: until then sequence_by = a column of the query (a time, or a number that grows) orders them");
+        return soon("A version from each commit, without sequence_by", "sequence_by = a column of the query (a time, or a number that grows) orders them");
     }
     Ok(Some(key.clone()))
 }

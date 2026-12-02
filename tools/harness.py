@@ -17195,7 +17195,8 @@ def flows():
     old = err("CREATE MATERIALIZED VIEW old_h WITH (history = 'id', sequence_by = 'at') AS SELECT id, city, at FROM customer_changes")
     soon = err("CREATE MATERIALIZED VIEW newest (PRIMARY KEY (id)) AS SELECT id, city, at FROM customer_changes")
     checks["history = '…' is retired, naming (PRIMARY KEY (id)) WITH (scd = 2, …); a key without scd = 2 waits for step 11, by code"] = \
-        old is not None and "0A000" in old and "(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)" in old and soon is not None and "0A000" in soon and "scd = 1" in soon
+        old is not None and old.startswith("501") and "(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)" in old \
+        and soon is not None and soon.startswith("501") and "scd = 1" in soon and "until then a keyed table keeps it" in soon  # (0A000 is 501 over HTTP)
     # A view's or a task's plan is kept from one write to the next (src/fresh.rs, invariant 200):
     # nothing of the write it was made for stays in it, neither its count (DataFusion answers a
     # count(*) from exact statistics: 1, 1, 1, 1, 1) nor its time (now() is folded as it plans).
