@@ -151,6 +151,10 @@ fn key(sql: &str) -> u64 {
     h.finish()
 }
 
+/// How long a query takes here before it spreads to see whether that pays, whatever the model guesses (`pays`): a try
+/// that doesn't pay costs it little then, and one that does saves it seconds each run after.
+const TRY_AFTER: f64 = 1.0;
+
 /// Does spreading query `sql` pay: moving `moved` bytes (as they are in memory) in `steps` steps
 /// over `link`, to share out a query over tables of `bytes` among `n` nodes? No if nothing has run
 /// here yet.
@@ -164,6 +168,15 @@ pub fn pays(lake: &crate::store::Lake, sql: &str, link: Link, moved: u64, steps:
                 eprintln!("spread: ran both ways, here {here:.3}s, spread {spread:.3}s ({runs} runs)");
             }
             return spread < here; // (it ran both ways: no need to guess)
+        }
+    }
+    // A query that takes a while here and hasn't spread twice tries it, as the model's guess of the bytes a plan moves can
+    // be far off (DataFusion's estimates of its joins' outputs), and a query it kept here never ran spread, so its times
+    // never corrected it: TPC-H q9 at SF10 on 3 nodes stayed on one, 14.7 s, where it takes 6.0 s spread (12-02, Google
+    // Cloud). Twice, as one slower run alone doesn't say (`spread_runs`); then what each took decides, either way.
+    if let (Some(here), true) = (known, learned) {
+        if here >= TRY_AFTER && spread_runs(&seen, sql).1 < 2 {
+            return true;
         }
     }
     let Some(here) = known.or_else(|| seen.here.lock().unwrap().map(|rate| bytes as f64 / rate)) else { return false };
@@ -205,6 +218,32 @@ mod tests {
         b.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+        Ok(())
+    }
+
+    /// A query the model guesses too dear to spread, but which takes a while here, spreads twice to see (the bytes a plan
+    /// moves can be guessed far off: TPC-H q9 at SF10 stayed on one node, 14.7 s, where it takes 6.0 s spread); then what
+    /// each took decides, either way. A short one, and one never run here, go by the model.
+    #[tokio::test]
+    async fn a_slow_query_the_model_keeps_here_spreads_twice_to_see() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-guard-tries-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let (link, dear, read) = (Link { rtt: 0.001, rate: 100e6 }, 100_000_000_000, 1 << 30); // (100 GB guessed moved: the model says no)
+        let pays = |sql: &str| pays(&lake, sql, link, dear, 3, read, 3);
+        assert!(!pays("select big"), "never run here: the model decides");
+        ran_here(&lake, "select big", read, Duration::from_secs(15));
+        assert!(pays("select big"), "it took 15 s here: it spreads to see");
+        ran_spread(&lake, "select big", Duration::from_secs(20)); // (a first run, the other nodes cold)
+        assert!(pays("select big"), "one slower run alone doesn't say: it spreads again");
+        ran_spread(&lake, "select big", Duration::from_secs(18));
+        assert!(!pays("select big"), "slower spread twice: it stays here");
+        ran_here(&lake, "select big where spreading pays", read, Duration::from_secs(15));
+        ran_spread(&lake, "select big where spreading pays", Duration::from_secs(6));
+        assert!(pays("select big where spreading pays"), "faster spread: it spreads");
+        ran_here(&lake, "select small", 1 << 20, Duration::from_millis(200));
+        assert!(!pays("select small"), "a short one goes by the model");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
