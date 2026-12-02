@@ -17887,8 +17887,11 @@ def begin():
             c.execute(f"UPDATE {t('kr')} SET v = 22 WHERE k = 2")
             c.execute(f"INSERT INTO {t('kr')} VALUES (3, 30)")
             mid = rows(c, t("kr"), "k")
+            c.execute("SAVEPOINT s")  # (a key lookup by the new name, and by the old one: 42703, not the lake's row)
+            looked = ([tuple(x) for x in c.execute(f"SELECT v FROM {t('kr')} WHERE k = 1").fetchall()], err(c, f"SELECT v FROM {t('kr')} WHERE id = 1"))
+            c.execute("ROLLBACK TO SAVEPOINT s")
             c.execute("COMMIT")
-            r["keyed"] = (mid, cols(o, t("kr")), rows(o, t("kr"), "k"))
+            r["keyed"] = (mid, cols(o, t("kr")), rows(o, t("kr"), "k"), looked)
             c.execute("BEGIN")
             c.execute(f"ALTER TABLE {t('mv')} ALTER COLUMN b FIRST")
             c.execute(f"INSERT INTO {t('mv')} VALUES (4, 3)")
@@ -17914,11 +17917,11 @@ def begin():
     info["t3b"] = t3b
     want3b = {"renamed": (([(1, "A"), (2, "B"), (3, "c"), (4, "d")], ["id", "w"], ["id", "v"], [(1, "a"), (2, "b")]), ["id", "w"], [(1, "A"), (2, "B"), (3, "c"), (4, "d")]),
               "dropped": [(1, None), (2, None), (3, "c")], "typed": ([(1, 10), (2, 20), (3, 30000000000)], "bigint"),
-              "keyed": ([(1, 11), (2, 22), (3, 30)], ["k", "v"], [(1, 11), (2, 22), (3, 30)]), "moved": ((["b", "a"], ["a", "b"]), ["b", "a"], [(2, 1), (4, 3)]),
+              "keyed": ([(1, 11), (2, 22), (3, 30)], ["k", "v"], [(1, 11), (2, 22), (3, 30)], ([(11,)], "42703")), "moved": ((["b", "a"], ["a", "b"]), ["b", "a"], [(2, 1), (4, 3)]),
               "rolled": (["id", "v"], [(1, "a"), (3, "c")]), "quiet": True, "raced": ("40001", ["id", "w"], [(1, "one")])}
     checks["RENAME COLUMN, DROP COLUMN, a type change and a move in a transaction are its own until COMMIT (T3b, leader and follower): its rows kept before follow each (renamed; the column out, so one added again under the name is NULL in them; cast); others read the table as it was; ROLLBACK TO undoes a rename; no notice"] = \
         all({k: t3b[d][k] for k in ("renamed", "dropped", "typed", "moved", "rolled", "quiet")} == {k: want3b[k] for k in ("renamed", "dropped", "typed", "moved", "rolled", "quiet")} for d in ("leader", "follower"))
-    checks["… a keyed table's key column renamed: its kept rows and the UPDATEs after go by the new name; another session's RENAME COLUMN while the transaction's rows are kept refuses its COMMIT (40001), where their values went nowhere before"] = \
+    checks["… a keyed table's key column renamed: its kept rows, the UPDATEs after and a key lookup go by the new name (the old one: 42703); another session's RENAME COLUMN while the transaction's rows are kept refuses its COMMIT (40001), where their values went nowhere before"] = \
         all({k: t3b[d][k] for k in ("keyed", "raced")} == {k: want3b[k] for k in ("keyed", "raced")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
