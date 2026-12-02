@@ -161,13 +161,57 @@ round, DDL in a transaction was refused by name).
      so does a DROP TABLE of it in the transaction. DDL that runs at once (and a COPY FROM STDIN that runs at once, into such a table)
      makes the transaction's tables at once first, as before, the notice naming them; their kept rows stay the
      transaction's. `TRUNCATE a, b, …` truncates each table as a DELETE of all its rows, in the transaction's one
-     commit (T4; outside one, each table is a commit of its own). The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
+     commit (T4; outside one, each table is a commit of its own).
+   - **Amended 12-02 (step 10, T2):** a DROP TABLE of this lake's tables (not a view, an external table or one Pondra
+     writes alone) is the transaction's too. Its checks run as it comes (a view's own table, one a view or task reads:
+     refused as outside a transaction); its statements then read no such table (42P01) and list none, and everyone else
+     reads it as it was until COMMIT; the rows the transaction kept for it go. It takes no lock: at COMMIT, under the lake's
+     lock, the leader drops it as a DROP TABLE outside a transaction does (`ddl::dropping`: its checks again, its rows into
+     files and its appends held), in the commit that writes the rest (`Flush::puts`), if it is still the table the DROP read
+     (not dropped, renamed or made again meanwhile: 40001 otherwise, `txn::Dropped`). Rows another session added meanwhile go
+     with it, and UNDROP brings it back whole. A CREATE TABLE of the name after it is the transaction's new table, which the
+     same commit puts in its place. ROLLBACK, and ROLLBACK TO a savepoint before it, forget the drop. DDL that runs at once
+     runs the transaction's drops at once first, then its tables, as before.
+   - **Amended 12-02 (step 10, T3a: l3/step10-t3a-plan.md):** an ALTER TABLE … ADD COLUMN (`FIRST | AFTER b` too), ALTER
+     COLUMN … SET DEFAULT, DROP DEFAULT and DROP NOT NULL of such a table, or of one the transaction made, is the
+     transaction's too (`txn::Altered`, in its savepoints too). Its checks run as it comes, as outside a transaction; its
+     statements then read and write the new entry (rows they kept before it hold NULL in an added column, met by name), and
+     everyone else reads the table as it was until COMMIT. An ALTER of a table the transaction wrote is no longer refused. It
+     takes no lock: at COMMIT, under the lake's lock, the table must be the one the first ALTER read, its columns in the
+     same order (`txn::Read`: not dropped, renamed, made again or given another column meanwhile; 40001 otherwise), and
+     the leader makes its ALTERs again on its entry, in order (one that no longer goes is 40001 too), writing the entry in
+     the commit with the rows, which are packed for it (`Flush::defined`, `log::pack_as`), and what goes with it, its
+     `$deleted` entry, in `Flush::puts`. One of a table the transaction made changes the entry the leader makes for it. An ADD COLUMN that what reads the table by position follows (`ddl::keep_readers`) runs at once, as
+     before. DDL that runs at once runs the transaction's drops, tables and then its ALTERs at once first.
+   - **Amended 12-02 (step 10, T3b: l3/step10-t3b-plan.md):** RENAME COLUMN, DROP COLUMN, ALTER COLUMN … TYPE (widening, as
+     outside a transaction) and ALTER COLUMN … FIRST | AFTER of such a table are the transaction's too, as T3a's
+     (`ddl::column_changed`, `ddl::column_placed`: one definition, at once and at COMMIT). The transaction's kept rows hold
+     its columns under SQL's names, so each of these rewrites them as it runs: a renamed column under its new name (a keyed
+     table's kept keys again under it), a dropped one taken out (one added again under the name is NULL in them, as in
+     Postgres), a retyped one cast. And the rows of any transaction now carry the names they were written under
+     (`Changes::named`: SQL's name and the stored one, from the rules each statement shaped them for): the leader refuses
+     its COMMIT (40001) when the table gives one of those names to another column, or to none, as another session's RENAME
+     or DROP COLUMN at once meanwhile does. Before, those rows' values went nowhere (NULL in the renamed column). A move
+     that what reads the table by position follows runs at once, as an ADD COLUMN's does. The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
+   - **Amended 12-02 (step 10, T3c: l3/step10-t3c-plan.md):** ALTER TABLE … RENAME TO of a table the transaction hasn't
+     written, made or altered is the transaction's too (`txn::Renamed`, in its savepoints too), so dbt's table swap
+     (`x → x__dbt_backup, x__dbt_tmp → x`, then COMMIT) is one commit. Its checks run as it comes, against the lake and the
+     transaction's own names (`ddl::renamable`); its statements then read the table by its new name (its rows as the lake
+     has them under the old one, `txn::stored_as`) and no table by the old one, and everyone else reads it by its old name
+     until COMMIT. A rename of a renamed table renames it on (`a → b → c` is `a → c`). A write to it (and a COPY) runs the
+     transaction's renames at once first, with a notice, as DDL that runs at once does (`txn::renamed_first`), and is then
+     kept as any write. It takes no lock: at COMMIT, under the lake's lock, it must be the table the RENAME read (`txn::Read`) and
+     its new name free but for what the commit drops or renames (40001 otherwise); its checks run again, its rows go to
+     files and its appends are held (`ddl::still`), and its entries move in the commit with the rest (`ddl::move_entry`;
+     a key one rename deletes and another puts is put, so `a → b, b → a` swaps them; each share changed once). DDL that
+     runs at once runs the transaction's drops, then its renames (a swap through a name of its own), tables and ALTERs at
+     once first. A view's rename runs at once.
    - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
    - `CREATE TEMP TABLE` runs at once as it always did (the session's own, in memory); it gets the
      same notice and refusals. `IF NOT EXISTS` on a table that is there runs nothing, so no notice.
-   - Refused by name (0A000), each saying what to do instead: DDL on a table this transaction has
+   - Refused by name (0A000), each saying what to do instead: DDL that runs at once on a table this transaction has
      written (its kept writes were made against the old shape: "COMMIT first, then run the DDL");
      any DDL under REPEATABLE READ (its snapshot was taken before the DDL made what it would read:
      "run it before BEGIN or after COMMIT, or use READ COMMITTED"). Under READ ONLY it is 25006 and

@@ -43,6 +43,17 @@ pub(crate) struct Log {
     catching: tokio::sync::Mutex<()>, // one catch-up at a time
 }
 
+/// The page's log, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error is `fenced`'s.
+pub(crate) const STORE: super::Backend = super::Backend { name: "log", writer: open_writer, reader: open_reader, fenced: "another writer took the page's catalog" };
+
+fn open_writer(store: Store, _: String, _: Option<std::path::PathBuf>, _: bool, _: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move { Ok(Arc::new(Log::writer(store).await?) as Arc<dyn Kv>) })
+}
+
+fn open_reader(store: Store, _: bool, _: Option<std::path::PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move { Ok(Arc::new(Log::reader(store, poll).await?) as Arc<dyn Kv>) })
+}
+
 impl Log {
     /// The catalog as a writer opens it: it takes writes and checkpoints.
     pub(crate) async fn writer(store: Store) -> Result<Log, Error> {
@@ -240,7 +251,7 @@ fn due(logged: u64, logs: u64, snapshot: u64, floor: u64) -> bool {
 }
 
 fn fenced() -> Error {
-    Error::new(true, "another writer took the page's catalog")
+    Error::fenced(STORE.fenced)
 }
 
 fn damaged(path: &str) -> Error {
