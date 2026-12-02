@@ -235,7 +235,7 @@ pub async fn scheme(lake: &Lake, sql: &str, tables: &[(String, TableMeta)], n: u
         others.push((name.clone(), named(meta, &words)?.into_iter().filter(|(_, ct)| *ct == t).filter_map(|(c, _)| Some((c.clone(), spans(&theirs, &c, &t)?))).collect()));
     }
     let main_spans = spans(&main_pieces, &column, &t).context("a piece without a range")?;
-    Ok(choose((main, &column, &main_spans), &others, n))
+    Ok(choose((main, &column, &main_spans), &others, n, crate::skew::broadcast_bytes()))
 }
 
 /// `cuts`, if each can be sent as text (a string too long to write down whole can't be one).
@@ -244,32 +244,37 @@ fn cut(spans: &[Span], m: usize) -> Option<Vec<ScalarValue>> {
 }
 
 /// The scheme for a main table sliced by `column` (its pieces' `spans`) and every other table that may be sliced too,
-/// by one of its columns (each with its pieces' spans): the ranges in turn (`ranges`), unless one stretch a node
-/// slices more of the tables.
-fn choose(main: (&String, &String, &[Span]), others: &[(String, Vec<(String, Vec<Span>)>)], n: usize) -> Option<Scheme> {
+/// by one of its columns (each with its pieces' spans): a table whose files hold narrow ranges of the key (read about
+/// once by one stretch a node, as before) and that leaves no node much more than its share. The ranges go in turn
+/// (`ranges`; a piece more nodes share then is read by each for its own row groups only, which are narrow too), unless
+/// one stretch a node slices more of the tables of at least `big` bytes (a smaller one is read whole by each node anyway).
+fn choose(main: (&String, &String, &[Span]), others: &[(String, Vec<(String, Vec<Span>)>)], n: usize, big: u64) -> Option<Scheme> {
     let (name, column, spans) = main;
+    let stretch = cut(spans, n)?;
+    let narrow = |spans: &[Span]| cost(spans, &stretch, n).0 <= straddled(spans, n).max(2.0);
     let fine = ranges(spans.len(), n);
-    let mut out: Option<Scheme> = None;
+    let mut out: Option<(u64, Scheme)> = None;
     for m in std::iter::once(fine).chain((fine > n).then_some(n)) {
         let Some(cuts) = cut(spans, m).filter(|c| cost(spans, c, n).0 <= straddled(spans, m)) else { continue };
-        let mut columns = BTreeMap::from([(name.clone(), column.clone())]);
+        let (mut columns, mut sliced) = (BTreeMap::from([(name.clone(), column.clone())]), 0);
         for (name, theirs) in others {
-            let mut pick: Option<(f64, &String)> = None;
-            for (column, spans) in theirs {
+            let mut pick: Option<(f64, &String, u64)> = None;
+            for (column, spans) in theirs.iter().filter(|(_, spans)| narrow(spans)) {
                 let (read, most) = cost(spans, &cuts, n);
-                if read <= straddled(spans, n).max(2.0) && most <= 1.5 / n as f64 && pick.is_none_or(|p| read < p.0) {
-                    pick = Some((read, column));
+                if read <= straddled(spans, m).max(2.0) && most <= 1.5 / n as f64 && pick.is_none_or(|p| read < p.0) {
+                    pick = Some((read, column, spans.iter().map(|s| s.piece.bytes()).sum()));
                 }
             }
-            if let Some((_, column)) = pick {
+            if let Some((_, column, bytes)) = pick {
                 columns.insert(name.clone(), column.clone());
+                sliced += bytes * (bytes >= big) as u64;
             }
         }
-        if out.as_ref().is_none_or(|o| columns.len() > o.columns.len()) {
-            out = Some(Scheme { cuts, columns });
+        if out.as_ref().is_none_or(|o| sliced > o.0) {
+            out = Some((sliced, Scheme { cuts, columns }));
         }
     }
-    out
+    out.map(|o| o.1)
 }
 
 /// A table's parts by the scheme's ranges, one per node: the pieces overlapping its ranges (a
@@ -309,27 +314,30 @@ mod tests {
     /// TPC-DS q72's `catalog_sales` by `cs_order_number`: twelve files in order-number order, which is time order, so a
     /// filter on a year keeps a window of three of them. Its twelve ranges go to the three nodes in turn, so the year
     /// spreads over all of them (one stretch a node put two of its files on one node and the third on another), and
-    /// `catalog_returns`, six files in order too, is sliced by the same ranges. With its returns in two files, which
-    /// every node would read under twelve ranges, one stretch a node slices both tables, as before.
+    /// `catalog_returns`, six files in order too, is sliced by the same ranges; in four files each holding every order,
+    /// it isn't. With too few distinct keys for twelve ranges, one stretch a node, as before.
     #[test]
     fn a_window_of_a_key_given_out_in_time_order_spreads_over_every_node() {
         let (sales, returns, column) = (String::from("catalog_sales"), String::from("catalog_returns"), String::from("cs_order_number"));
         let spans_of = |pieces: &[Piece], c: &str| spans(pieces, c, &DataType::Int64).expect("ranges");
         let main_spans = spans_of(&(0..12).map(|k| piece(&column, k * 1000, k * 1000 + 999, 100)).collect::<Vec<_>>(), &column);
-        let returns_in = |files: i64| -> Vec<(String, Vec<(String, Vec<Span>)>)> {
+        let returns_in = |files: i64, wide: bool| -> Vec<(String, Vec<(String, Vec<Span>)>)> {
             let width = 12_000 / files;
-            let pieces: Vec<Piece> = (0..files).map(|k| piece("cr_order_number", k * width, k * width + width - 1, 10)).collect();
+            let range = |k: i64| if wide { (0, 11_999) } else { (k * width, k * width + width - 1) };
+            let pieces: Vec<Piece> = (0..files).map(|k| piece("cr_order_number", range(k).0, range(k).1, 100)).collect();
             vec![(returns.clone(), vec![("cr_order_number".into(), spans_of(&pieces, "cr_order_number"))])]
         };
-        let scheme = choose((&sales, &column, &main_spans), &returns_in(6), 3).expect("a scheme");
+        let scheme = choose((&sales, &column, &main_spans), &returns_in(6, false), 3, 0).expect("a scheme");
         assert_eq!(scheme.cuts.len() + 1, 12, "four ranges a node");
         assert!(scheme.columns.contains_key(&returns), "the returns sliced by the same ranges");
         let year = &main_spans[3..6]; // (keys 3000 to 5999)
         let most = cost(year, &scheme.cuts, 3).1;
         assert!(most < 0.34, "the year's three files, one a node: the most a node keeps of them is {most}");
         assert!(cost(year, &cut(&main_spans, 3).expect("cuts"), 3).1 > 0.6, "one stretch a node: two of them on one");
-        let scheme = choose((&sales, &column, &main_spans), &returns_in(2), 3).expect("a scheme");
-        assert_eq!((scheme.cuts.len() + 1, scheme.columns.len()), (3, 2), "one stretch a node, both tables sliced");
+        let scheme = choose((&sales, &column, &main_spans), &returns_in(4, true), 3, 0).expect("a scheme");
+        assert_eq!((scheme.cuts.len() + 1, scheme.columns.len()), (12, 1), "files holding every order: dealt by size");
+        let few = spans_of(&(0..12).map(|k| piece(&column, k / 2, k / 2, 100)).collect::<Vec<_>>(), &column);
+        assert_eq!(choose((&sales, &column, &few), &[], 3, 0).expect("a scheme").cuts.len() + 1, 3, "six keys: a stretch a node");
         let range = Range { column: column.clone(), spans: vec![(None, Some("1000".into())), (Some("3000".into()), Some("4000".into()))] };
         assert_eq!(range.expr(&DataType::Int64).expect("an expr").to_string(), "cs_order_number < Int64(1000) OR cs_order_number IS NULL OR cs_order_number >= Int64(3000) AND cs_order_number < Int64(4000)");
     }
