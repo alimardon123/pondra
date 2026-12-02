@@ -340,6 +340,31 @@ delete 1 1
 How far back `after` reaches is set by `pondra serve --changelog-secs`, which keeps the log that many
 seconds as a replayable feed. Without it, the log is kept for `--retain-secs` (60 seconds).
 
+### The changes in SQL
+
+`changes(t)` reads the same changes in a `FROM`, so a query can filter, join and count them:
+
+```sql
+CREATE TABLE shelf (sku VARCHAR, qty INT);
+INSERT INTO shelf VALUES ('tea', 1), ('jam', 2);
+UPDATE shelf SET qty = 20 WHERE sku = 'jam';
+DELETE FROM shelf WHERE sku = 'tea';
+SELECT _change_type, sku, qty FROM changes(shelf) ORDER BY _version, _change_type DESC, sku;
+```
+
+```text
+_change_type      sku  qty
+insert            tea  1
+insert            jam  2
+update_preimage   jam  2
+update_postimage  jam  20
+delete            tea  1
+```
+
+`WHERE _version > 41` reads only the commits after 41, so a job that keeps the last `_version` it
+saw carries on from there. It needs `SELECT` on every column of the table, and a view keeps no
+changes of its own: read its tables' instead.
+
 ## Views follow
 
 A materialized view that only filters or projects a table follows `UPDATE` and `DELETE` of it: a row
@@ -594,18 +619,36 @@ print(db.sql("SELECT count(*) AS n FROM fees").rows())
 If another session made a table of the same name and committed first, the `COMMIT` is refused with
 `42P07` and nothing of the transaction is written.
 
+A `DROP TABLE` in a transaction belongs to it too. From then on the transaction's statements see no such
+table, while other sessions read it as it was until `COMMIT`, which drops it in the same commit as the
+rest of the transaction. `ROLLBACK` keeps the table. So a migration that replaces a table works as on
+Postgres, and other sessions see the old table or the new one, never neither:
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS prices;
+CREATE TABLE prices (sku VARCHAR, price BIGINT);
+INSERT INTO prices VALUES ('tea', 3);
+COMMIT;
+```
+
+The drop takes no lock, so other sessions keep writing to the table until `COMMIT`. Rows they add meanwhile go
+with it, and `UNDROP TABLE` brings it back whole. If another session drops the table, renames it or makes a
+new one under its name first, the `COMMIT` is refused with `40001` and nothing of the transaction is written:
+run it again.
+
 A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
 other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
-transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `ALTER` and `DROP` of a table there
-already, views and the rest each run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
+transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `ALTER`, views and the rest each run
+at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:
 
 ```text
 CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
 ```
 
-DDL that runs at once first makes the tables the transaction made at once too, as before: the notice names
-them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
+DDL that runs at once first runs the transaction's drops and makes its tables at once too, as before: the
+notice names them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
 
 A `COPY … FROM STDIN` in a transaction keeps its rows until `COMMIT`, as an `INSERT` does. So pgbench's load
 (`pgbench -i -I dtgp`) and a client's `BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions

@@ -1252,12 +1252,13 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 }
 
 /// Appends as one flush, packed again while the views change under it.
-pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[]).await }
+pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[], &[], &[]).await }
 
-/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new tables, `txn::write_changes`).
-pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)]) -> Result<Outcome> {
+/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new tables), and the records
+/// `puts` and `deletes` (`Flush::puts`: its drops), for `txn::write_changes`.
+pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
     loop {
-        match queue_defining(lake, seq, pending, defined).await?.await? {
+        match queue_defining(lake, seq, pending, defined, puts, deletes).await?.await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),
         }
@@ -1266,9 +1267,9 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 
 /// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
-pub async fn queue_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
+pub async fn queue_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
     // (its rows met the UNIQUE constraints: `appends`)
-    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), ..pack(lake, pending).await? }).await
+    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), ..pack(lake, pending).await? }).await
 }
 
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):
