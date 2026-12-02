@@ -604,7 +604,7 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
     let inserted: usize = new.iter().map(|b| b.column_by_name(crate::text::ROW_ID).map_or(b.num_rows(), |c| c.null_count())).sum();
     let (replaced, added) = (count(&old), count(&new));
     let gone: HashSet<i64> = old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)).flat_map(|c| c.as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
-    let host = crate::defaults::Node(&app.lake);
+    let host = crate::defaults::Node::new(&app.lake);
     let mut shaped = Vec::with_capacity(new.len());
     for b in new {
         shaped.push(crate::rules::shape(&rules, name, crate::rules::Rows::Whole(b), crate::rules::How::Change, &host).await?);
@@ -783,7 +783,7 @@ mod tests {
 
     impl crate::rules::Host for Checks {
         fn base(&self) -> &datafusion::prelude::SessionContext { crate::defaults::base() }
-        async fn values(&self, _: &str, _: usize) -> Result<ArrayRef> { anyhow::bail!("no DEFAULT in these tests") }
+        async fn values(&self, _: &str, _: usize, _: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULT in these tests") }
     }
 
     /// Rows of two Int32 columns, `a` and `c`, as a write gives them.

@@ -954,13 +954,21 @@ impl Backend {
         // In a transaction the rows go to the log as they come, not into the transaction's kept writes (as DDL does,
         // ADR-067 §7): READ ONLY and a failed transaction refuse the COPY (25006, 25P02), and a notice says it ran at once.
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
-        if crate::txn::open() {
-            let note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it";
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
-        }
         let (other, table) = crate::ddl::resolve(&self.app.lake, &c.table).await.map_err(self.err())?;
         if other.is_some() {
             return refuse("COPY into an attached lake: INSERT INTO it instead");
+        }
+        if crate::txn::open() {
+            // (into a table this transaction made, which nobody else sees: made at once first, as before, `txn::made_at_once`)
+            let made = match crate::txn::made_in(&self.app.lake, &table) {
+                Some(_) => Box::pin(crate::txn::made_at_once(&self.app)).await.map_err(self.err())?,
+                None => vec![],
+            };
+            let mut note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it".to_string();
+            if !made.is_empty() {
+                note += &format!(". So did the CREATE TABLE of {} before it in this transaction", made.join(", "));
+            }
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
         }
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
