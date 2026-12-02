@@ -18,7 +18,7 @@ use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl,
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use std::sync::Arc;
 
-type Fallible<T> = std::result::Result<T, String>;
+pub(super) type Fallible<T> = std::result::Result<T, String>;
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -32,7 +32,7 @@ fn utf8(b: &[u8]) -> Fallible<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Root,
     Element,
     Attribute,
@@ -44,18 +44,18 @@ enum Kind {
 /// A node of the document. Nodes are kept in document order (an element, its attributes, then its children), so a
 /// node's index is its place in that order and its subtree is the run up to `end`.
 #[derive(Debug)]
-struct Node {
-    kind: Kind,
+pub(super) struct Node {
+    pub(super) kind: Kind,
     parent: usize,
     end: usize,
     /// An element's or attribute's name as written (`p:a`), a processing instruction's target.
-    name: String,
+    pub(super) name: String,
     /// The URI of its namespace, "" for none.
     ns: String,
     /// A text's, attribute's, comment's or processing instruction's.
-    value: String,
-    children: Vec<usize>,
-    attrs: Vec<usize>,
+    pub(super) value: String,
+    pub(super) children: Vec<usize>,
+    pub(super) attrs: Vec<usize>,
 }
 
 impl Node {
@@ -68,8 +68,8 @@ impl Node {
     }
 }
 
-struct Doc {
-    nodes: Vec<Node>,
+pub(super) struct Doc {
+    pub(super) nodes: Vec<Node>,
 }
 
 /// The namespaces declared on each open element, innermost last.
@@ -77,7 +77,7 @@ type Scopes = Vec<Vec<(String, String)>>;
 
 impl Doc {
     /// The document of `xml`, or why it isn't one (the JDK's words where it has them).
-    fn read(xml: &str) -> Fallible<Doc> {
+    pub(super) fn read(xml: &str) -> Fallible<Doc> {
         let mut doc = Doc { nodes: vec![Node::new(Kind::Root, 0, 0, String::new(), String::new(), String::new())] };
         let mut reader = quick_xml::Reader::from_str(xml);
         let (mut open, mut text, mut roots) = (vec![0usize], String::new(), 0);
@@ -185,7 +185,7 @@ impl Doc {
     }
 
     /// XPath's string-value: an element's (or the document's) text, every text node under it joined.
-    fn string_value(&self, n: usize) -> String {
+    pub(super) fn string_value(&self, n: usize) -> String {
         let node = &self.nodes[n];
         match node.kind {
             Kind::Root | Kind::Element => (n + 1..=node.end).map(|m| &self.nodes[m]).filter(|m| m.kind == Kind::Text).map(|m| m.value.as_str()).collect(),
@@ -479,6 +479,37 @@ fn lex(path: &str) -> Fallible<Vec<Tok>> {
 struct Parser {
     toks: Vec<Tok>,
     at: usize,
+    /// How many expressions (in brackets, arguments and predicates) and minuses the parser is inside.
+    depth: usize,
+}
+
+/// How deep a path may nest. The parser, `eval` and an `Expr`'s drop each recurse once a level, and an overflowed
+/// stack aborts the node, not the query; so a path nested deeper is refused (as `((…1…))` with 10,000 brackets, or
+/// `1 + 1 + …` with 10,000 terms).
+const DEEPEST: usize = 256;
+
+fn too_deep() -> String {
+    format!("the path nests more than {DEEPEST} deep")
+}
+
+/// `e`, if it nests no deeper than `DEEPEST`. (Its parts were each checked as they were built, so this recursion is
+/// bounded too.)
+fn bounded(e: Expr) -> Fallible<Expr> {
+    fn height(e: &Expr) -> usize {
+        let most = |es: &mut dyn Iterator<Item = &Expr>| es.map(height).max().unwrap_or(0);
+        1 + match e {
+            Expr::Text(_) | Expr::Number(_) => 0,
+            Expr::Neg(e) => height(e),
+            Expr::Binary(_, l, r) => height(l).max(height(r)),
+            Expr::Call(_, args) => most(&mut args.iter()),
+            Expr::Filter(e, preds) => height(e).max(most(&mut preds.iter())),
+            Expr::Path(start, steps) => {
+                let of = if let Start::Of(e) = start { height(e) } else { 0 };
+                of.max(most(&mut steps.iter().flat_map(|s| &s.preds)))
+            }
+        }
+    }
+    if height(&e) > DEEPEST { Err(too_deep()) } else { Ok(e) }
 }
 
 /// The binary operators by precedence, loosest first (`|` binds tighter still, under unary minus).
@@ -516,24 +547,40 @@ impl Parser {
         }
     }
 
+    /// `f`, one level deeper: an error past `DEEPEST`.
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> Fallible<T>) -> Fallible<T> {
+        if self.depth == DEEPEST {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        let t = f(self);
+        self.depth -= 1;
+        t
+    }
+
+    /// An expression: the whole path, or one in brackets, arguments or a predicate.
+    fn expr(&mut self) -> Fallible<Expr> {
+        self.deeper(|p| p.binary(0))
+    }
+
     fn binary(&mut self, level: usize) -> Fallible<Expr> {
         if level == LEVELS.len() {
             return self.unary();
         }
         let mut l = self.binary(level + 1)?;
         while let Some(o) = self.op(LEVELS[level]) {
-            l = Expr::Binary(o, Box::new(l), Box::new(self.binary(level + 1)?))
+            l = bounded(Expr::Binary(o, Box::new(l), Box::new(self.binary(level + 1)?)))?
         }
         Ok(l)
     }
 
     fn unary(&mut self) -> Fallible<Expr> {
         if self.op(&[Op::Sub]).is_some() {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            return bounded(Expr::Neg(Box::new(self.deeper(Self::unary)?)));
         }
         let mut l = self.path()?;
         while self.op(&[Op::Union]).is_some() {
-            l = Expr::Binary(Op::Union, Box::new(l), Box::new(self.path()?))
+            l = bounded(Expr::Binary(Op::Union, Box::new(l), Box::new(self.path()?)))?
         }
         Ok(l)
     }
@@ -543,26 +590,26 @@ impl Parser {
             Some(Tok::Literal(_) | Tok::Number(_) | Tok::Open | Tok::Var(_) | Tok::Func(_)) => {
                 let primary = self.primary()?;
                 let preds = self.predicates()?;
-                let base = if preds.is_empty() { primary } else { Expr::Filter(Box::new(primary), preds) };
+                let base = if preds.is_empty() { primary } else { bounded(Expr::Filter(Box::new(primary), preds))? };
                 if !matches!(self.peek(), Some(Tok::Slash | Tok::DoubleSlash)) {
                     return Ok(base);
                 }
                 let mut steps = vec![];
                 self.more(&mut steps)?;
-                Ok(Expr::Path(Start::Of(Box::new(base)), steps))
+                bounded(Expr::Path(Start::Of(Box::new(base)), steps))
             }
             Some(Tok::Slash) => {
                 self.at += 1;
                 let starts = matches!(self.peek(), Some(Tok::Dot | Tok::DotDot | Tok::At | Tok::Axis(_) | Tok::Star | Tok::Name(_) | Tok::NodeType(_)));
-                Ok(Expr::Path(Start::Root, if starts { self.steps()? } else { vec![] }))
+                bounded(Expr::Path(Start::Root, if starts { self.steps()? } else { vec![] }))
             }
             Some(Tok::DoubleSlash) => {
                 self.at += 1;
                 let mut steps = vec![any_descendant()];
                 steps.extend(self.steps()?);
-                Ok(Expr::Path(Start::Root, steps))
+                bounded(Expr::Path(Start::Root, steps))
             }
-            _ => Ok(Expr::Path(Start::Context, self.steps()?)),
+            _ => bounded(Expr::Path(Start::Context, self.steps()?)),
         }
     }
 
@@ -630,7 +677,7 @@ impl Parser {
     fn predicates(&mut self) -> Fallible<Vec<Expr>> {
         let mut preds = vec![];
         while self.eat(&Tok::OpenBracket) {
-            preds.push(self.binary(0)?);
+            preds.push(self.expr()?);
             self.expect(&Tok::CloseBracket, "]")?
         }
         Ok(preds)
@@ -641,7 +688,7 @@ impl Parser {
             Some(Tok::Literal(s)) => Ok(Expr::Text(s)),
             Some(Tok::Number(n)) => Ok(Expr::Number(n)),
             Some(Tok::Open) => {
-                let e = self.binary(0)?;
+                let e = self.expr()?;
                 self.expect(&Tok::Close, ")")?;
                 Ok(e)
             }
@@ -651,7 +698,7 @@ impl Parser {
                 let mut args = vec![];
                 if !self.eat(&Tok::Close) {
                     loop {
-                        args.push(self.binary(0)?);
+                        args.push(self.expr()?);
                         if self.eat(&Tok::Close) {
                             break;
                         }
@@ -664,7 +711,7 @@ impl Parser {
                         let takes = if lo == hi { lo.to_string() } else if hi == usize::MAX { format!("{lo} or more") } else { format!("{lo} or {hi}") };
                         Err(format!("{f}() takes {takes} arguments, not {}", args.len()))
                     }
-                    Some(_) => Ok(Expr::Call(f, args)),
+                    Some(_) => bounded(Expr::Call(f, args)),
                 }
             }
             _ => Err("an expression was expected".into()),
@@ -679,8 +726,8 @@ fn any_descendant() -> Step {
 
 /// A path, compiled: an error where it isn't XPath 1.0.
 fn compile(path: &str) -> Fallible<Expr> {
-    let mut p = Parser { toks: lex(path)?, at: 0 };
-    let e = p.binary(0)?;
+    let mut p = Parser { toks: lex(path)?, at: 0, depth: 0 };
+    let e = p.expr()?;
     match p.peek() {
         None => Ok(e),
         Some(_) => Err("Extra illegal tokens".into()),
@@ -836,17 +883,28 @@ impl Doc {
         Ok(kept)
     }
 
+    /// The nodes a step finds from each of `nodes`, once each, in document order. (Each node is kept once as it is found,
+    /// not after: `//*//*` on a document nested 20,000 deep would otherwise hold 200 million before removing duplicates.)
     fn step(&self, nodes: &[usize], s: &Step) -> Fallible<Vec<usize>> {
-        let mut out = vec![];
+        let (mut out, mut kept) = (vec![], vec![false; self.nodes.len()]);
+        // (a descendant step with no predicate finds nothing new under a node it already went under)
+        let whole = s.preds.is_empty() && matches!(s.axis, Axis::Descendant | Axis::DescendantOrSelf);
+        let mut under: Option<usize> = None;
         for &n in nodes {
+            let inside = under.is_some_and(|u| u < n && n <= self.nodes[u].end);
+            if whole && inside && self.nodes[n].kind != Kind::Attribute {
+                continue;
+            }
+            if !inside {
+                under = Some(n)
+            }
             let mut found: Vec<usize> = self.axis(n, s.axis).into_iter().filter(|&m| self.test(m, s.axis, &s.test)).collect();
             for p in &s.preds {
                 found = self.filter(found, p)?
             }
-            out.extend(found);
+            out.extend(found.into_iter().filter(|&m| !std::mem::replace(&mut kept[m], true)));
         }
         out.sort_unstable();
-        out.dedup();
         Ok(out)
     }
 
@@ -1235,5 +1293,37 @@ mod tests {
             assert!(compile(path).is_err(), "{path}");
         }
         assert!(got("<a/>", &compile("1 + 1").unwrap(), Answer::Nodes).is_err());
+    }
+
+    #[test]
+    fn a_path_nested_too_deep_is_refused_not_overflowed() {
+        let shapes: [fn(usize) -> String; 5] = [
+            |k| format!("{}1{}", "(".repeat(k), ")".repeat(k)),
+            |k| format!("{}1", "-".repeat(k)),
+            |k| format!("1{}", " + 1".repeat(k)),
+            |k| format!("{}a{}", "a[".repeat(k), "]".repeat(k)),
+            |k| format!("{}1{}", "floor(".repeat(k), ")".repeat(k)),
+        ];
+        // (on a thread with 1 MiB of stack, an eighth of a worker's: a path as deep as allowed answers there)
+        let run = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+            for shape in shapes {
+                for k in [DEEPEST, 10_000, 100_000] {
+                    assert_eq!(compile(&shape(k)), Err(too_deep()), "{}", &shape(k)[..20]);
+                }
+                let path = compile(&shape(DEEPEST - 1)).unwrap();
+                got("<a><a>1</a></a>", &path, Answer::Text).unwrap();
+            }
+        });
+        run.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn a_step_keeps_each_node_once_in_document_order() {
+        let deep = format!("{}{}", "<a>".repeat(2_000), "</a>".repeat(2_000));
+        assert_eq!(text(&deep, "count(//*//*)"), "1999");
+        assert_eq!(text(&deep, "count(//a/descendant::a[1])"), "1999");
+        // (an attribute is no descendant of its element, so a step from it isn't skipped as one already gone under)
+        assert_eq!(values("<r><a x='1'><b/></a><c/></r>", "(//a | //a/@x)/descendant-or-self::node()"), [None, Some("1".to_string()), None]);
+        assert_eq!(values("<r><b>1</b><a><b>2</b></a><b>3</b></r>", "//b/text() | //a//b/text()"), ["1", "2", "3"].map(|v| Some(v.to_string())));
     }
 }
