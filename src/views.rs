@@ -387,18 +387,6 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     ensure!(lag_secs.is_none() || refresh != Some(Refresh::Incremental), "lag spaces out the runs of a view that runs its query again: an incremental view is current in each write's commit");
     Ok(Options { emit, sessions, join, expect, history, delete_when: kv.get("delete_when").cloned(), once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, from: vec![], written: None })
 }
-// A history view's deletes: a column of its rows saying which versions end their key, around its query as written.
-const HISTORY_HEAD: &str = "SELECT *, coalesce((";
-const HISTORY_MID: &str = "), false) AS \"__delete\" FROM (";
-const HISTORY_TAIL: &str = ") AS __history";
-
-/// A history view's stored query, apart: its `delete_when` condition and its query as written (`SHOW CREATE`). None: no
-/// deletes column around it.
-pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
-    let rest = sql.strip_prefix(HISTORY_HEAD)?.strip_suffix(HISTORY_TAIL)?;
-    let at = rest.find(HISTORY_MID)?;
-    Some((&rest[..at], &rest[at + HISTORY_MID.len()..]))
-}
 
 /// A view's key and SCD type (M10, approved 12-02 02:11): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when
 /// = gone)` keeps every version of each key, as `history = 'id'` did, so its key. Type 1 (the newest row of each key, the
@@ -776,7 +764,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     let wrapped;
     let sql = match &delete_when {
         Some(w) => {
-            wrapped = format!("{HISTORY_HEAD}{w}{HISTORY_MID}{sql}{HISTORY_TAIL}");
+            wrapped = crate::objects::history_wrapped(w, &sql);
             wrapped.as_str()
         }
         None => sql,

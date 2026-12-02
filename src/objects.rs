@@ -757,6 +757,23 @@ pub(crate) fn expect_sql(e: &crate::views::Expect) -> String {
     }
 }
 
+// A history view's deletes (M10): a column of its rows saying which versions end their key, around its query as written.
+// Here, beside SHOW CREATE, which takes it apart again; `views.rs` puts it around the query.
+const HISTORY_HEAD: &str = "SELECT *, coalesce((";
+const HISTORY_MID: &str = "), false) AS \"__delete\" FROM (";
+const HISTORY_TAIL: &str = ") AS __history";
+
+/// A history view's query with its deletes' condition `gone` around it, as it is stored.
+pub(crate) fn history_wrapped(gone: &str, sql: &str) -> String { format!("{HISTORY_HEAD}{gone}{HISTORY_MID}{sql}{HISTORY_TAIL}") }
+
+/// A history view's stored query, apart: its `delete_when` condition and its query as written (`SHOW CREATE`). None: no
+/// deletes column around it.
+pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
+    let rest = sql.strip_prefix(HISTORY_HEAD)?.strip_suffix(HISTORY_TAIL)?;
+    let at = rest.find(HISTORY_MID)?;
+    Some((&rest[..at], &rest[at + HISTORY_MID.len()..]))
+}
+
 /// `CREATE MATERIALIZED VIEW`: its expectations, its options and its query.
 pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<&TableMeta>) -> String {
     // (its expectations, then its key facts (ADR-065 §2): one list, which `facts::parse` reads back)
@@ -786,7 +803,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     let mut query = v.query();
     if let Some(h) = meta.and_then(|m| m.history.as_ref()) {
         with.push(format!("scd = 2, sequence_by = {}", ident(&h.sequence_by)));
-        if let Some((gone, inner)) = crate::views::history_written(query).filter(|_| h.deletes) {
+        if let Some((gone, inner)) = history_written(query).filter(|_| h.deletes) {
             with.push(format!("delete_when = {}", literal(gone)));
             query = inner;
         }
