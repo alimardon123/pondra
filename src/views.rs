@@ -2690,14 +2690,20 @@ mod tests {
         assert!(said(&[("gap_secs", "30")]).contains("SESSION(ts, INTERVAL '30 seconds')"));
         assert!(said(&[("lateness_secs", "10")]).contains("lateness = '10 seconds'"));
         assert!(said(&[("expect", "[]")]).contains("CONSTRAINT positive EXPECT (amount > 0)"));
+        assert!(said(&[("refresh", "full"), ("lag", "5 minutes")]).contains("SCHEDULE '5 minutes' AS"), "lag is a schedule (M17)");
         let e = retired(&kv(&[("window", "w")])).unwrap_err();
         assert_eq!(e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()).map(|c| c.0), Some("0A000"));
-        for fine in [&[("lateness", "10 seconds"), ("idle", "1 minute")][..], &[("refresh", "full"), ("lag", "5 minutes")], &[("window", "w"), ("size_secs", "300"), ("slide_secs", "60")]] {
+        for fine in [&[("lateness", "10 seconds"), ("idle", "1 minute")][..], &[("refresh", "full")], &[("window", "w"), ("size_secs", "300"), ("slide_secs", "60")]] {
             assert_eq!(said(fine), "", "{fine:?}");
         }
         let old = options(&kv(&[("window", "w"), ("size_secs", "60"), ("lateness_secs", "10")])).unwrap();
         assert!(old.emit.is_some_and(|e| (e.size_secs, e.lateness_secs) == (60, 10)) && options(&kv(&[("session", "ts")])).unwrap().sessions.is_some());
-        assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are lateness, idle, refresh, lag"));
+        assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are lateness, idle, refresh, history"));
+        assert_eq!(options(&kv(&[("refresh", "full"), ("lag", "5 minutes")])).unwrap().lag_secs, Some(300), "a view made with lag still reads it");
+        let cron = options(&kv(&[("refresh", "full"), ("schedule", "cron 0 2 * * * UTC")])).unwrap();
+        assert_eq!((cron.lag_secs, cron.moves.cron.as_deref()), (None, Some("cron 0 2 * * * UTC")));
+        assert_eq!(options(&kv(&[("schedule", "90 seconds")])).unwrap().lag_secs, Some(90));
+        assert_eq!(options(&kv(&[("after", "load, nightly.prep")])).unwrap().moves.after, ["load", "nightly.prep"]);
     }
 
     /// One query reads two history views (an entity's history from several sources: the flows guide): each is read under
