@@ -11,13 +11,16 @@ use std::sync::Arc;
 
 /// `b` with `s`'s columns, by name: older rows (written before an ALTER TABLE … ADD COLUMN) get
 /// nulls for the columns added since.
-pub fn conform(b: &RecordBatch, s: &SchemaRef) -> Result<RecordBatch> {
+pub fn conform(b: &RecordBatch, s: &SchemaRef) -> Result<RecordBatch> { conform_with(b, s, |_| None) }
+
+/// `conform`, a column `b` doesn't hold taken from `made` (of its type already: a DEFAULT's values, `rules::shape`), else NULL.
+pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -> Option<ArrayRef>) -> Result<RecordBatch> {
     if b.schema().fields() == s.fields() {
         return Ok(b.clone());
     }
     let columns = s.fields().iter().map(|f| match b.column_by_name(f.name()) {
         Some(c) => strict_to(c, f),
-        None => Ok(datafusion::arrow::array::new_null_array(f.data_type(), b.num_rows())),
+        None => Ok(made(f.name()).unwrap_or_else(|| datafusion::arrow::array::new_null_array(f.data_type(), b.num_rows()))),
     });
     Ok(RecordBatch::try_new(s.clone(), columns.collect::<Result<Vec<_>>>()?)?)
 }
@@ -182,8 +185,10 @@ pub fn alone(base: &SessionContext, expr: &str) -> Option<datafusion::logical_ex
 /// `n` values of `e` (`alone`'s): each row its own where it calls a volatile function (`uuid()`, `random()`), one instant
 /// for `now()`. What `SELECT expr FROM range(n)` answers, without planning a query (a load that leaves a column out planned
 /// one for each batch: two DEFAULTs took a 100-row `/append` from 2.6 to 4.6 ms, 12-01): simplified with the time now, as a
-/// query's optimizer does. None where it doesn't run alone (an asynchronous function, such as `nextval`).
-pub fn values_of(base: &SessionContext, e: datafusion::logical_expr::Expr, n: usize) -> Result<Option<ArrayRef>> {
+/// query's optimizer does, `at` (a statement's start, when given) or the time now: one value for every row where it is
+/// one (a constant, `now()`), for `of_type` to cast once. None where it doesn't run alone (an asynchronous function, such
+/// as `nextval`).
+pub fn values_of(base: &SessionContext, e: datafusion::logical_expr::Expr, n: usize, at: Option<chrono::DateTime<chrono::Utc>>) -> Result<Option<datafusion::logical_expr::ColumnarValue>> {
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::record_batch::RecordBatchOptions;
     use datafusion::common::DFSchema;
@@ -191,16 +196,26 @@ pub fn values_of(base: &SessionContext, e: datafusion::logical_expr::Expr, n: us
     use datafusion::optimizer::simplify_expressions::ExprSimplifier;
     let schema = Arc::new(DFSchema::empty());
     let options = Arc::new(datafusion::config::ConfigOptions::clone(base.state_ref().read().config_options()));
-    let now = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).with_config_options(options).with_current_time().build());
+    let now = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).with_config_options(options).with_query_execution_start_time(Some(at.unwrap_or_else(chrono::Utc::now))).build());
     let Ok(e) = now.simplify(e) else { return Ok(None) };
     let Ok(e) = crate::zeros_in::alone(e, &schema) else { return Ok(None) };
     let Ok(phys) = base.create_physical_expr(e, &schema) else { return Ok(None) };
     let rows = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?;
     match phys.evaluate(&rows) {
-        Ok(v) => Ok(Some(v.into_array(n)?)),
+        Ok(v) => Ok(Some(v)),
         // (an asynchronous function is planned, but runs only in a query: `nextval` is an `AsyncScalarUDF`)
         Err(e) if e.to_string().contains("async functions should not be called directly") => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// `n` values of `v` (`values_of`'s) as type `t` (`strict`): one value for every row cast once, then repeated (a
+/// `DEFAULT now()` into a TIMESTAMP column cast each row's copy, 21 instructions a row).
+pub fn of_type(v: datafusion::logical_expr::ColumnarValue, n: usize, t: &DataType) -> Result<ArrayRef> {
+    use datafusion::logical_expr::ColumnarValue;
+    match v {
+        ColumnarValue::Array(a) => strict(&a, t),
+        ColumnarValue::Scalar(one) => Ok(datafusion::common::ScalarValue::try_from_array(&strict(&one.to_array_of_size(1)?, t)?, 0)?.to_array_of_size(n)?),
     }
 }
 

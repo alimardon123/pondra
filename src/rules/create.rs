@@ -463,6 +463,9 @@ const STORAGE: [(&str, Takes); 22] = [
     ("user_catalog_table", Takes::Bool),
 ];
 
+/// Is `key` (lowercase) one of Postgres's storage parameters of a table (`STORAGE`), whatever its value?
+pub fn is_storage_parameter(key: &str) -> bool { STORAGE.iter().any(|(k, _)| *k == key) }
+
 /// Is `key` (lowercase) one of Postgres's storage parameters of a table (`STORAGE`), its value one Postgres takes? Ok(false):
 /// not one. Refused as Postgres refuses a value it doesn't take (22023).
 pub fn storage_parameter(key: &str, value: &str) -> Result<bool> {

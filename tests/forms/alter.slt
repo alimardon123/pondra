@@ -159,8 +159,28 @@ TRUNCATE TABLE at2
 statement error 42P01
 TRUNCATE nope
 
-statement error 0A000
+# Several tables: all of them or none, as Postgres's one statement
+statement ok
+INSERT INTO at2 (key, name) VALUES (2, 'b')
+
+statement ok
+INSERT INTO at3 VALUES (7)
+
+statement error 42P01
+TRUNCATE at2, nope
+
+query I
+SELECT count(*) FROM at2
+----
+1
+
+statement ok
 TRUNCATE at2, at3
+
+query II
+SELECT (SELECT count(*) FROM at2), (SELECT count(*) FROM at3)
+----
+0 0
 
 statement ok
 DROP TABLE at2

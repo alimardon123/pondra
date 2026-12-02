@@ -77,12 +77,10 @@ def _json_rows(out):
 
 
 
-_BARE = re.compile(r"[a-z_][a-z0-9_]*$")
-
-
 def _cell_condition(column, value):
-    """One cell's condition as SQL: `region = 'north'`, `day IS NULL`; a column name quoted unless it is a bare lower-case word."""
-    name = column if _BARE.match(column) else '"' + column.replace('"', '""') + '"'
+    """One cell's condition as SQL: `"region" = 'north'`, `"day" IS NULL`; a column's name always quoted, so a word SQL
+    keeps (`order`) is a column too, as the node's MCP door writes it (12-02 audit L8)."""
+    name = '"' + column.replace('"', '""') + '"'
     return f"{name} IS NULL" if value is None else f"{name} = {_literal(value)}"
 
 
@@ -702,12 +700,13 @@ class Pondra:
         `query` (SQL or a frame) runs over the tables as they are when the view is read.
         `materialized=True`: kept up to date instead (`CREATE MATERIALIZED VIEW`), filled from the
         rows already there, then with each batch of new rows, committed with them (with GROUP BY,
-        kept per key); `options` make it emit what is final: `window="w", size_secs=60,
-        lateness_secs=10` (and `slide_secs=10`: sliding), `session="ts", gap_secs=1800`, or
-        `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
+        kept per key; a query ending EMIT FINAL keeps each window or session once, when it's over);
+        `options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `lateness="10 seconds"`,
+        `idle="1 minute"`, `refresh="full"`, `lag="5 minutes"`, `history="id", sequence_by="at"`,
+        or `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
         The view, as a frame."""
         if materialized is None and options:  # (up to 0.22, db.view made every view a materialized one)
-            warnings.warn("db.view(…) with window/session/join options: pass materialized=True (a view is a stored query unless asked)", DeprecationWarning, stacklevel=2)
+            warnings.warn("db.view(…) with a materialized view's options: pass materialized=True (a view is a stored query unless asked)", DeprecationWarning, stacklevel=2)
             materialized = True
         frame = query if isinstance(query, Frame) else Frame(self, query)
         return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, **options)

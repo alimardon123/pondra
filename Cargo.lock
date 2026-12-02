@@ -4363,6 +4363,7 @@ dependencies = [
  "pondra-tokio-web",
  "postgres-types",
  "prost",
+ "quick-xml",
  "regex",
  "reqwest",
  "rustls-platform-verifier",
