@@ -901,8 +901,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             ast::ObjectType::Database => Some(Ddl::DropDatabase { name: name.to_lowercase(), if_exists, purge }),
             _ => None,
         }).collect::<Option<Vec<_>>>()?),
-        Statement::CreateView(v) if v.materialized => {
-            let options = match &v.options {
+        Statement::CreateView(mut v) if v.materialized => {
+            let mut options: std::collections::BTreeMap<String, String> = match &v.options {
                 ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) => o.iter().filter_map(|o| match o {
                     ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
                     _ => None,
@@ -911,6 +911,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             };
             if let Err(e) = crate::views::retired(&options) {
                 return Some(Stmt::of_error(&e, format!("{e:#}"))); // (an older option, with the form that took its place: M16)
+            }
+            match crate::about::inline_materialized(&object(&v.name), &mut v.query) { // (what its outputs say inline, V5)
+                Ok(said) if said.is_empty() => {}
+                Ok(said) => _ = options.insert(crate::about::OPTION.into(), serde_json::to_string(&said).unwrap_or_default()),
+                Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
             }
             let sql = view_sql(&v);
             let text = crate::authored::candidate(&object(&v.name), true, &sql); // (its query as written: `authored.rs`)

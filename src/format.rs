@@ -41,9 +41,9 @@ use std::time::Duration;
 /// Parquet (`FORMATS`).
 /// 11: a keyed table's history files (`DataFile::until`, `TableMeta::versions`, step 5 I2), which a node from before takes
 /// for the table's own files, its old versions and deletes back in its rows (`HISTORY`, 11-30 audit H1).
-/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Schema::about`, `StoredView::own`,
-/// `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry again (`MEANING`, 12-01
-/// audit M8).
+/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Finish::about`, `Schema::about`,
+/// `StoredView::own`, `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry
+/// again (`MEANING`, 12-01 audit M8).
 pub const FORMAT: u32 = 12;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
