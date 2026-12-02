@@ -297,8 +297,8 @@ fn ddl(t: &Inferred) -> String {
 }
 
 /// Spark's `schema_of_xml`: the DDL of the root element's fields.
-fn schema_of(xml: &str, o: &Options) -> Fallible<String> {
-    let doc = Doc::read(xml).map_err(|e| format!("Invalid XML: {e}"))?;
+fn schema_of(xml: &str, o: &Options, cap: usize) -> Fallible<String> {
+    let doc = Doc::read(xml, cap).map_err(|e| if super::xpath::is_too_big(&e) { e } else { format!("Invalid XML: {e}") })?;
     let t = infer_element(o, &doc, root_element(&doc), true);
     Ok(ddl(&canonical(t).unwrap_or(Inferred::Struct(vec![]))))
 }
@@ -602,9 +602,10 @@ fn element_type(t: &DataType) -> &DataType {
 }
 
 /// Spark's `from_xml` of one text.
-fn from_one(o: &Options, xml: &str, fields: &Fields) -> Result<ScalarValue> {
-    match Doc::read(xml) {
+fn from_one(o: &Options, xml: &str, fields: &Fields, cap: usize) -> Result<ScalarValue> {
+    match Doc::read(xml, cap) {
         Ok(doc) => read_struct(o, Some((&doc, root_element(&doc))), fields),
+        Err(e) if super::xpath::is_too_big(&e) => exec_err!("{e}"), // (past its memory: the query stops, never a row of NULLs)
         Err(_) => read_struct(o, None, fields),
     }
 }
@@ -718,11 +719,13 @@ pub(super) fn options_type(name: &str, t: &DataType) -> Result<DataType> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkSchemaOfXml {
     signature: Signature,
+    /// A document's bytes at most (`Doc::read`).
+    cap: usize,
 }
 
 impl SparkSchemaOfXml {
-    pub(super) fn new() -> Self {
-        SparkSchemaOfXml { signature: signature() }
+    pub(super) fn new(cap: usize) -> Self {
+        SparkSchemaOfXml { signature: signature(), cap }
     }
 }
 
@@ -752,7 +755,7 @@ impl ScalarUDFImpl for SparkSchemaOfXml {
             ColumnarValue::Array(_) => return exec_err!("schema_of_xml(xml): the xml is a literal, as Spark's"),
         };
         let ddl = match xml {
-            Some(x) => Some(schema_of(&x, &o).map_err(|e| exec_datafusion_err!("schema_of_xml: {e}"))?),
+            Some(x) => Some(schema_of(&x, &o, self.cap).map_err(|e| exec_datafusion_err!("schema_of_xml: {e}"))?),
             None => None,
         };
         Ok(ColumnarValue::Scalar(ScalarValue::Utf8(ddl)))
@@ -763,11 +766,13 @@ impl ScalarUDFImpl for SparkSchemaOfXml {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkFromXml {
     signature: Signature,
+    /// A document's bytes at most (`Doc::read`).
+    cap: usize,
 }
 
 impl SparkFromXml {
-    pub(super) fn new() -> Self {
-        SparkFromXml { signature: signature() }
+    pub(super) fn new(cap: usize) -> Self {
+        SparkFromXml { signature: signature(), cap }
     }
 }
 
@@ -804,7 +809,7 @@ impl ScalarUDFImpl for SparkFromXml {
         let xml = args.args[0].to_array(n)?;
         let xml = xml.as_string::<i32>();
         let rows = (0..n)
-            .map(|r| if xml.is_null(r) { Ok(ScalarStructBuilder::new_null(fields.clone())) } else { from_one(&o, xml.value(r), &fields) })
+            .map(|r| if xml.is_null(r) { Ok(ScalarStructBuilder::new_null(fields.clone())) } else { from_one(&o, xml.value(r), &fields, self.cap) })
             .collect::<Result<Vec<_>>>()?;
         Ok(ColumnarValue::Array(ScalarValue::iter_to_array(rows)?))
     }
@@ -897,7 +902,11 @@ fn literal_map(e: &FunctionArg) -> Option<Vec<(String, String)>> {
 
 /// The functions whose schema of a literal is folded (`fold`): each name, and its answer of a text and its options.
 type Infers = fn(&str, &[(String, String)]) -> Fallible<String>;
-const SCHEMAS: [(&str, Infers); 2] = [("spark_schema_of_xml", |x, pairs| Options::of(pairs).and_then(|o| schema_of(x, &o))), ("spark_schema_of_csv", super::csv::schema_text)];
+/// (An XML literal is read as the statement is planned: held to the process's share, no session's at hand.)
+const SCHEMAS: [(&str, Infers); 2] = [
+    ("spark_schema_of_xml", |x, pairs| Options::of(pairs).and_then(|o| schema_of(x, &o, crate::string_agg::cap(&Default::default())))),
+    ("spark_schema_of_csv", super::csv::schema_text),
+];
 
 /// `spark_schema_of_xml('…'[, options])` (and `spark_schema_of_csv`'s) of literals, written as its answer: a schema
 /// `spark_from_xml` (`spark_from_csv`) reads when its query is planned, as Spark's `from_xml` folds its schema. Anything
@@ -939,7 +948,7 @@ mod tests {
 
     fn schema(xml: &str, pairs: &[(&str, &str)]) -> String {
         let pairs: Vec<_> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        schema_of(xml, &Options::of(&pairs).unwrap()).unwrap()
+        schema_of(xml, &Options::of(&pairs).unwrap(), usize::MAX).unwrap()
     }
 
     #[test]
@@ -954,7 +963,7 @@ mod tests {
         assert_eq!(schema("<p id='7'><a attr=\"2\">1</a><b>1.5</b><b>2</b><c/><d>true</d><e>2020-01-31</e><f>2020-01-31T10:00:00Z</f><g>x y</g></p>", &[]),
                    "STRUCT<_id: BIGINT, a: STRUCT<_VALUE: BIGINT, _attr: BIGINT>, b: ARRAY<DOUBLE>, c: STRING, d: BOOLEAN, e: DATE, f: TIMESTAMP, g: STRING>");
         assert_eq!(schema("<p><a>1</a><a>x</a><b x='1'/><b>2</b><my-c>3</my-c></p>", &[]), "STRUCT<a: ARRAY<STRING>, b: ARRAY<STRUCT<_VALUE: BIGINT, _x: BIGINT>>, `my-c`: BIGINT>");
-        assert!(schema_of("<p>", &Options::default()).is_err());
+        assert!(schema_of("<p>", &Options::default(), usize::MAX).is_err());
     }
 
     #[test]
@@ -977,10 +986,13 @@ mod tests {
             ScalarValue::Struct(s) => (0..s.num_columns()).map(|i| datafusion::arrow::util::display::array_value_to_string(s.column(i), 0).unwrap()).collect::<Vec<_>>(),
             _ => unreachable!(),
         };
-        let v = from_one(&o, "<p><a>1</a><a> 2 </a><b x='3'>t</b><c>oops</c><d>TRUE</d></p>", &fields).unwrap();
+        let v = from_one(&o, "<p><a>1</a><a> 2 </a><b x='3'>t</b><c>oops</c><d>TRUE</d></p>", &fields, usize::MAX).unwrap();
         assert_eq!(cells(v), ["[1, 2]", "{_x: 3, _VALUE: t}", "", "true"]);
-        assert_eq!(cells(from_one(&o, "<p>", &fields).unwrap()), ["", "", "", ""]); // (text that isn't XML: NULL fields)
-        assert_eq!(cells(from_one(&o, "<p/>", &fields).unwrap()), ["", "", "", ""]);
+        assert_eq!(cells(from_one(&o, "<p>", &fields, usize::MAX).unwrap()), ["", "", "", ""]); // (text that isn't XML: NULL fields)
+        assert_eq!(cells(from_one(&o, "<p/>", &fields, usize::MAX).unwrap()), ["", "", "", ""]);
+        // (past its share of memory the query stops, as Spark's would run out: never a row of NULLs, 12-02 audit M8)
+        let e = from_one(&o, "<p><a>1</a><a>2</a></p>", &fields, 100).unwrap_err().to_string();
+        assert!(e.contains("out of memory: an XML document's nodes"), "{e}");
     }
 
     #[test]

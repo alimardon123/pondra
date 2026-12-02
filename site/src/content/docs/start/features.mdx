@@ -929,7 +929,7 @@ SELECT object, rule, on_violation, failed_rows FROM pondra.checks
 A history view keeps every version of each key, with `__start_at` and `__end_at` when you read it, put in order by `sequence_by` (Databricks' SCD type 2). [Flows](/pondra/guides/flows/#history-per-key-scd-type-2)
 
 ```sql
-CREATE MATERIALIZED VIEW order_history WITH (history = 'id', sequence_by = 'at') AS
+CREATE MATERIALIZED VIEW order_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS
   SELECT id, region, amount, status, at FROM raw_orders;
 SELECT id, amount, __start_at, __end_at FROM order_history ORDER BY id, __start_at;
 ```
