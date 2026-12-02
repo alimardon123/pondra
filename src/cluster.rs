@@ -535,10 +535,10 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         let (since, mut said) = (tokio::time::Instant::now(), 0);
         // (its last commit; a leader older than this one tells only its log's end, which a table's commit doesn't move)
-        let ask = |path: &'static str| {
+        let ask = |path: String| {
             let (node, leader, lake) = (lake.node.clone(), leader.addr.clone(), lake.clone());
             async move {
-                let r = crate::dial::call(&node, &leader, Call::get(path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
+                let r = crate::dial::call(&node, &leader, Call::get(&path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
                 if let status @ (401 | 403) = r.status {
                     refused(&lake, &leader, status, r.text().await.unwrap_or_default());
                     return Err(Some(status));
@@ -554,10 +554,11 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
             // (only a leader that has no such route is asked for its log's end: one that refused this node, before it had
             // the nodes' key, would have passed it at once with a catalog that lacked the leader's users, and the node
             // was open to anyone. CI's run 41359432087, attempt 2)
-            match ask("/cluster/committed").await {
+            // (its term's: the node that claimed it answers only once it leads, with what its followers held too)
+            match ask(format!("/cluster/committed?term={}", leader.n)).await {
                 Ok(c) => break Some((true, c)),
                 Err(Some(404)) => {
-                    if let Ok(upto) = ask("/cluster/visible").await {
+                    if let Ok(upto) = ask("/cluster/visible".into()).await {
                         break Some((false, upto));
                     }
                 }

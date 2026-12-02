@@ -200,10 +200,8 @@ it.
 </Aside>
 
 <Aside type="note">
-Before `EMIT FINAL`, windows and sessions were options: `WITH (window = 'w', size_secs = 60,
-lateness_secs = 10)` kept every window, open or not, in the view and each one once in
-`<view>_final`; `WITH (session = 'ts', gap_secs = 30)` is the `SESSION(…)` above. Both still work
-([table options](/pondra/sql/table-options/#materialized-views)).
+Before `EMIT FINAL`, windows and sessions were options of the view. They are retired: a statement
+that gives one is refused, naming what to write instead, and a view made with them keeps working.
 </Aside>
 
 ## What windows and sessions don't do yet

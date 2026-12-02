@@ -1063,6 +1063,11 @@ impl TableMeta {
     /// a reader's copy. The rest is set on it as on any entry.
     pub(crate) fn with_list(list: Stored) -> TableMeta { TableMeta { record: Record::new(list, false), ..Default::default() } }
 
+    /// Written as its list from now on (format 6's shape), whatever shape it was read in: an entry changed in what only the
+    /// list holds (a column's meaning: `about.rs`, `replace::replace`), once the lake is format 6. Read in format 5's (written
+    /// before the lake rose), it would be written so again, and that would leave it out.
+    pub(crate) fn listed_now(&mut self) { self.record.listed = true; }
+
     /// The entry written as its list (format 6's shape), as an entry read as one is: a test's.
     #[cfg(test)]
     pub(crate) fn as_list(mut self) -> TableMeta {
