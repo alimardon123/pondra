@@ -1,0 +1,7 @@
++62_468_459
+
+The line's start, when the gate moved from the module's brotli to its wasm bytes (tools/web_check.mjs). Measured on the
+train's web job as web_check.mjs runs it: main bd9d4099 with the eight pull requests riding at 17:46 UTC 12-02 (car
+through 244f2c95: #1126, #1147, #1149 and five more) 62,435,691 B (run 46934532283), plus 32,768 B of room, the README's
+32 KB. The same car's brotli was 10,066,660 B: 6,960 B over its old line and 63 KB more than the car of two before it
+(9,958,254 B for 62,138,888 B of wasm, run 46934447942), for 297 KB of wasm.
