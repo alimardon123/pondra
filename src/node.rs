@@ -1882,6 +1882,51 @@ mod tests {
         .await
     }
 
+    /// A query's bucket requests (the catalog's measure, his 12-02 pick): EXPLAIN ANALYZE says them in a row of its own,
+    /// those it made as it ran, each one the node counted too; a read writes and deletes nothing. A plain EXPLAIN runs
+    /// nothing and says none. (A lake in memory here, whose reads it may say none of: a bucket's, where a cold `sum(v)` says
+    /// its 2 reads, are `tools/catalog_bench.py`'s.)
+    #[tokio::test]
+    async fn explain_analyze_says_a_querys_bucket_requests() {
+        use datafusion::arrow::array::AsArray;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE f (id BIGINT)", "INSERT INTO f SELECT value FROM range(0, 1000)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let said = |b: &[datafusion::arrow::array::RecordBatch]| {
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(0).as_string::<i32>().value(i).to_string(), b.column(1).as_string::<i32>().value(i).to_string())))
+                    .find(|(what, _)| what == "Bucket requests").map(|(_, n)| n)
+            };
+            let explained = app.query("EXPLAIN SELECT sum(id) FROM f", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(said(&explained), None, "a plain EXPLAIN ran nothing");
+            // (no column held, none on its way: the query reads the table's file from the store, `hot`)
+            let hot = app.lake.hot();
+            for _ in 0..2000 {
+                if hot.usage().2 == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            hot.trim(usize::MAX);
+            assert_eq!((hot.usage().0, hot.usage().2), (0, 0), "no column held or on its way");
+            let reads = || app.lake.node.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed);
+            let before = reads();
+            let analyzed = app.query("EXPLAIN ANALYZE SELECT sum(id) FROM f", Some("0"), &node.scope).await.unwrap();
+            let node_reads = reads() - before;
+            let told = said(&analyzed).expect("a row of its own");
+            let n = |name: &str| regex::Regex::new(&format!(r"{name}=(\d+)")).unwrap().captures(&told).map(|c| c[1].parse::<u64>().unwrap()).unwrap_or_else(|| panic!("{name}: {told}"));
+            eprintln!("EXPLAIN ANALYZE: {told}; the node's reads meanwhile {node_reads}"); // (the numbers, with --nocapture)
+            assert!(n("reads") + n("lists") <= node_reads + app.lake.node.metrics.object_lists.load(std::sync::atomic::Ordering::Relaxed), "each counted by the node too: {told}, the node's {node_reads}");
+            assert_eq!(n("writes") + n("deletes"), 0, "a read writes nothing: {told}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A table's files are planned from their catalog entries (step 5 piece 14b): no footer is read to plan a query over
     /// them, and an aggregate their exact ranges answer reads no file at all. Here the files are gone from the store
     /// after tiering: a plan of a filter still comes, and `min` and `max` of an integer column still answer. (A file
