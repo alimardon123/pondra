@@ -78,6 +78,7 @@ pub mod lake_files;
 pub mod sketch;
 mod asof;
 mod explain;
+#[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod divide;
 mod sparksql;
