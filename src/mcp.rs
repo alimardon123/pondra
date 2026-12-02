@@ -245,6 +245,7 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
         "write" => write(app, who, arg("sql"), params["arguments"]["job"].as_str()).await,
         "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
+        "questions" => questions(app, who, params["arguments"]["object"].as_str()).await,
         name if crate::find::is_tool(name) => match crate::find::mcp_sql(name, &params["arguments"]) {
             // (`measures` answers the query it wrote beside its rows, for the agent to read and to run changed;
             // `rows_behind` the call it ran)
@@ -308,6 +309,13 @@ async fn procedures(app: &App, scope: &crate::rights::Scope) -> Vec<Value> {
     }).collect();
     out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     out
+}
+
+/// The questions tool: the verified questions, all or one object's, read from their objects' entries (`find::questions`:
+/// no view planned, 12-02 audit M4), answered as a query's rows are.
+async fn questions(app: &App, who: &crate::auth::Principal, object: Option<&str>) -> Result<String> {
+    let rows = crate::find::questions(&app.lake, &who.scope, object).await?;
+    crate::answer::agent_answer(&[rows], &|b| crate::pages::keep(&app.lake, b), &[])
 }
 
 /// A procedure's name as a tool's (letters, digits, `_`, `-`; not one of the four).

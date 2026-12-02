@@ -20487,11 +20487,12 @@ def ddlgaps():
     store = [pg_state("CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int, tbalance int, filler char(84)) WITH (fillfactor=100)"),
              pg_state("ALTER TABLE pgbench_tellers SET (fillfactor = 90, autovacuum_enabled = false)"),
              pg_state("INSERT INTO pgbench_tellers (tid, bid, tbalance) VALUES (1, 1, 0)"),
-             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)")]
+             pg_state("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)"), pg_state("ALTER TABLE pgbench_tellers SET (fill_factor = 90)"),
+             pg_state("ALTER TABLE pgbench_tellers RESET (fillfactor, autovacuum_enabled)")]  # (12-02 audit L9: RESET takes what SET takes)
     low = err("CREATE TABLE fill_low (a int) WITH (fillfactor = 5)")
     info["storage"] = [store, low, count("pgbench_tellers")]
-    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
-        store[:4] == [None, None, None, "22023"] and store[4] is not None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
+    checks["CREATE TABLE … WITH (fillfactor=100) and ALTER TABLE … SET and RESET (fillfactor, autovacuum_enabled): taken and kept nowhere; fillfactor 5 refused (22023, Postgres's words)"] = \
+        store[:4] == [None, None, None, "22023"] and store[4] is not None and store[5] is None and low[1] == "22023" and "value 5 out of bounds for option" in low[2] \
         and count("pgbench_tellers") == 1
     node.kill()
     ok = all(checks.values())
@@ -26462,9 +26463,11 @@ def measures():
     mcp_questions = lambda arguments: call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "questions", "arguments": arguments}}).encode(),
                                            headers={"content-type": "application/json"})["result"]
     one_reply, all_reply = mcp_questions({"object": "meant"}), mcp_questions({})
+    named_reply = mcp_questions({"object": "public.meant"})  # (12-02 audit L13: a name as SQL writes it)
+    mcp_named = [] if named_reply["isError"] else mcp_dicts(json.loads(named_reply["content"][0]["text"]))["rows"]
     mcp_one = [] if one_reply["isError"] else mcp_dicts(json.loads(one_reply["content"][0]["text"]))["rows"]
     mcp_all = [] if all_reply["isError"] else mcp_dicts(json.loads(all_reply["content"][0]["text"]))["rows"]
-    info["questions_mcp"] = [mcp_one, mcp_all]
+    info["questions_mcp"] = [mcp_one, mcp_all, mcp_named]
     # the values tool: the distinct values of customers.region that contain "ORT" in any case: north only
     values_reply = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "values", "arguments": {"object": "customers", "column": "region", "text": "ORT"}}}).encode(),
                         headers={"content-type": "application/json"})["result"]
@@ -26623,6 +26626,9 @@ def measures():
         and abs(sum(r["amount"] for r in py_rb) - north_sql[0]["s"]) < 1e-6
     checks["Python's Frame.rows_behind on a query's frame gives the same number of rows as the view's cell"] = \
         isinstance(frame_rb, list) and isinstance(py_rb, list) and len(frame_rb) == len(py_rb) > 0
+    from pondra.client import _cell_condition
+    checks["a cell's column is quoted as MCP's door quotes it, a word SQL keeps too (12-02 audit L8)"] = \
+        _cell_condition("order", 1) == '"order" = 1' and _cell_condition("day", None) == '"day" IS NULL'
     many_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region IN ('north', 'south')")
     many_hand = answer_or_error(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region IN ('north', 'south')")
     checks["rows behind many numbers at once: one WHERE IN gives the rows of both regions, summed as the hand query sums them"] = \
@@ -26803,8 +26809,9 @@ def measures():
         isinstance(as_written, list) and len(as_written) == 1 and isinstance(shown, str) and as_written[0].get("statement") == shown.rstrip(";")
     ossie_refused = http("SHOW CREATE TABLE shop.orders WITH (format = 'ossie')")
     checks["… format = 'ossie' writes a schema or a view, and says so"] = ossie_refused[0] == 501 and "writes a SCHEMA or VIEW" in ossie_refused[1]
-    checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
+    checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's, named bare or as SQL names it"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
+        and mcp_named == mcp_one \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]
     q("ALTER VIEW meant DROP QUESTION by_area")
     q("ALTER VIEW meant DROP QUESTION IF EXISTS by_area")
