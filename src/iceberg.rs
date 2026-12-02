@@ -321,7 +321,7 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
     }
     if st.uuid.is_empty() {
         // (a table another engine's staged create made keeps the uuid it was given: the job that made it, `iceberg_rest::made`)
-        st.uuid = meta.made_by.as_deref().and_then(|j| j.strip_prefix(MADE)).map_or_else(|| crate::delta::outside_id(&lake.url, table, meta.made, "iceberg"), String::from);
+        st.uuid = meta.made_by.as_deref().and_then(|j| j.strip_prefix(MADE)).map_or_else(|| crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg"), String::from);
     }
     let (dir, now, mut v) = (metadata_dir(meta.folder(table)), crate::log::now_ms(), st.version + 1);
     // (a version already there was written by an attempt that crashed before recording it: it's
