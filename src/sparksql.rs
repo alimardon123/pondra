@@ -25,6 +25,7 @@ mod hash;
 mod raise;
 mod sentences;
 mod moments;
+mod numformat;
 mod round;
 mod text;
 mod xpath;

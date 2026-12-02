@@ -61,6 +61,8 @@ fn add(ctx: SessionContext) -> SessionContext {
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
     ctx.register_udaf(super::moments::SparkProduct::udaf());
     super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a))); });
+    [false, true].into_iter().for_each(|lenient| { ctx.register_udf(ScalarUDF::new_from_impl(super::numformat::SparkToNumber::new(lenient))); });
+    ctx.register_udf(ScalarUDF::new_from_impl(super::numformat::SparkToChar::new()));
     ctx
 }
 
@@ -99,6 +101,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
+    names.extend([("to_number", "spark_to_number"), ("try_to_number", "spark_try_to_number"), ("to_char", "spark_to_char"), ("to_varchar", "spark_to_char")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `numformat`)
     Spark {
         scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
