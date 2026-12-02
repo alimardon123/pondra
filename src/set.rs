@@ -31,35 +31,17 @@ pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: 
 /// Is this one of the statements kept here? (`USE`, too: the session's search path, `path.rs`.)
 pub fn is(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase();
-    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "REFRESH" | "USE")
+    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "USE")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
 }
 
-/// What Postgres's tools send that has nothing to do here (dbt and BI tools send both): `ANALYZE
-/// [t]`, since statistics are kept with every write, and `REFRESH MATERIALIZED VIEW v`, since a
-/// view is current as rows arrive. Refused for a name that isn't one.
-async fn current(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Done>> {
-    let name = {
-        let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
-        let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
-        if word(&mut p, "analyze") || word(&mut p, "analyse") {
-            return Ok(Some(Done::Said(Kind::new("ANALYZE"))));
-        }
-        if !word(&mut p, "refresh") {
-            return Ok(None);
-        }
-        ensure!(word(&mut p, "materialized") && word(&mut p, "view"), "REFRESH MATERIALIZED VIEW name");
-        let _ = word(&mut p, "concurrently");
-        crate::text::object(&p.parse_object_name(false)?)
-    };
-    let (other, local) = crate::ddl::resolve(lake, &name).await?;
-    let l = other.as_deref().unwrap_or(lake);
-    let (schema, view) = crate::text::split(&local);
-    let here = crate::ddl::lake_name(l);
-    let found = crate::ddl::listed_for(l, scope).await?.into_iter().any(|t| t.lake == here && t.schema == schema && t.name == view && t.kind == "materialized view");
-    ensure!(found, "REFRESH MATERIALIZED VIEW {name}: there is no materialized view of that name");
-    Ok(Some(Done::Said(Kind::new("REFRESH MATERIALIZED VIEW"))))
+/// What Postgres's tools send that has nothing to do here (dbt and BI tools send it): `ANALYZE [t]`, since statistics
+/// are kept with every write. (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
+fn current(sql: &str) -> Result<Option<Done>> {
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
+    Ok((word(&mut p, "analyze") || word(&mut p, "analyse")).then(|| Done::Said(Kind::new("ANALYZE"))))
 }
 
 /// What a statement kept here comes to.
@@ -76,7 +58,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         crate::routines::heard(crate::answer::Notice::notice(said.notice));
         return Ok(Done::Said(Kind::new(said.tag)));
     }
-    if let Some(done) = current(lake, sql, scope).await? {
+    if let Some(done) = current(sql)? {
         return Ok(done);
     }
     let session = crate::temp::current();

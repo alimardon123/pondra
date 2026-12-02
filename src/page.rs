@@ -547,7 +547,7 @@ impl Page {
     async fn node_part(&self, sql: &str, headers: &[(String, String)], format: Option<&str>) -> anyhow::Result<Routed> {
         let Some(paged) = self.member.get() else { return Ok(Routed::Lake) };
         let joined = self.joined.is_some();
-        if !joined && (crate::text::control(sql).is_some() || crate::set::is(sql) || crate::vars::change(sql).is_some()) {
+        if !joined && (crate::text::control(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some()) {
             return Ok(Routed::Lake);
         }
         let credential = crate::auth::Credential::of_header(request_header(headers, "authorization")); // (`auth::Credential`)
