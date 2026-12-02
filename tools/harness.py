@@ -11516,8 +11516,8 @@ def server():
     undropped (PURGE deletes it); a database idle for PONDRA_DATABASE_IDLE_SECS stops (one with a task on a schedule runs it
     instead), and starts again when next used; each
     database's node runs in the server's own process (no child processes) and gets `pondra serve`'s options; a connection open (or a request in flight)
-    keeps its database's node running; another node joins a database's cluster through
-    the server; the server killed and started again serves the same databases; each database signs
+    keeps its database's node running; a database with a task on a schedule starts with the server; another node joins a
+    database's cluster through the server; the server killed and started again serves the same databases; each database signs
     in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
     go to whoever runs the nodes, not to a database's superuser; `--flight` is refused, and a folder that holds other things than lakes isn't made one."""
     import base64, psycopg
@@ -11586,12 +11586,23 @@ def server():
         time.sleep(1)
         up.append(running().get("hr"))
     ticks = pq("hr", "SELECT count(*) FROM ticks")[0][0]
+    marked = "hr/starts.json" in lake_objects(folder, "hr/")
+    # Killed and started again, the server starts hr by itself (it has a task on a schedule), and the task runs with
+    # nobody naming hr; then dropped, hr stops and its mark comes off.
+    srv.send_signal(signal.SIGKILL)
+    srv.wait()
+    until(lambda: _try(lambda: sql(port, "SELECT 1")) is None, True, 10)
+    srv = start()
+    restarted = until(lambda: running().get("hr"), True, 60)
+    grew = until(lambda: pq("hr", "SELECT count(*) FROM ticks")[0][0] >= ticks + 2, True, 30)  # (two runs at least since the kill)
+    after = pq("hr", "SELECT count(*) FROM ticks")[0][0]
     pq("hr", "DROP TASK tick")
     dropped = until(lambda: running().get("hr"), False, 30)
-    checks["a database with a scheduled task isn't stopped while idle, and runs it; the task dropped, it stops"] = \
-        all(up) and ticks >= 4 and dropped is False
-    if not checks["a database with a scheduled task isn't stopped while idle, and runs it; the task dropped, it stops"]:
-        print(f"scheduled: running {up}, {ticks} runs, after the drop {dropped}")
+    unmarked = "hr/starts.json" not in lake_objects(folder, "hr/")
+    checks["a database with a scheduled task isn't stopped while idle, and runs it; the server killed and started again starts it and it runs on, unasked; the task dropped, it stops"] = \
+        all(up) and ticks >= 4 and marked and restarted is True and grew is True and dropped is False and unmarked
+    if not checks["a database with a scheduled task isn't stopped while idle, and runs it; the server killed and started again starts it and it runs on, unasked; the task dropped, it stops"]:
+        print(f"scheduled: running {up}, {ticks} runs, marked {marked}, started again by itself {restarted}, {after} runs after, after the drop {dropped}, mark off {unmarked}")
     # Another node joins a database's cluster through the server (its node advertises host:port/db/sales).
     pq("sales", "SELECT 1")
     other = Node(os.path.join(folder, "sales"), port + 2).start()

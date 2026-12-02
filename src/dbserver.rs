@@ -1,10 +1,10 @@
 //! `pondra serve <folder of lakes>` (ADR-030, ADR-032): every lake in a folder served as a database, as a
 //! database server serves its databases. The server holds no lake itself: each database is a
 //! node of its own, in this process (`node::Options::database`, invariant 301), kept by a supervisor of
-//! its own (`node::kept`), started the first time a connection or request names it and
-//! stopped once nothing has used it for `PONDRA_DATABASE_IDLE_SECS` (600), it has nothing
-//! left to tier, and no task on a schedule nor feed of its own. A database's node binds no port: the server reaches it
-//! here.
+//! its own (`node::kept`), started the first time a connection or request names it (or as the server starts, when it
+//! has work of its own: `STARTS_MARK`) and stopped once nothing has used it for `PONDRA_DATABASE_IDLE_SECS` (600), it
+//! has nothing left to tier, and no task on a schedule nor feed of its own. A database's node binds no port: the server
+//! reaches it here.
 //!
 //! * Postgres (`--pg`): by the startup message's `database`, then the connection is its node's
 //!   (handed to its Postgres door, `pg::Door`);
@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use crate::clock::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use object_store::ObjectStoreExt as _;
 use tokio::sync::Mutex;
 
 /// A database's running node, kept by its supervisor (`node::kept::supervise`) in this process.
@@ -107,6 +108,7 @@ struct Server {
     auth: Arc<Auth>,
     nodes: Mutex<HashMap<String, Node>>,
     starting: Mutex<()>, // (one database's node started at a time: two requests don't start two)
+    marked: Mutex<std::collections::HashSet<String>>, // (the databases whose folders hold `STARTS_MARK`, as this server set it)
     tasks: crate::spawns::Tasks, // (the server's own loops and connections, ended as it stops; a database's node has its own)
 }
 
@@ -210,16 +212,22 @@ impl Server {
 
     /// Stop the nodes nobody used lately, once they have nothing left to tier and nothing to run by themselves: a task on
     /// a schedule or a view fed from a topic keeps its database up, as a connection does (stopped, it ran none of them
-    /// until the next query started it again).
-    async fn reap(&self) {
-        let idle: Vec<(String, Option<axum::Router>)> = self.nodes.lock().await.iter().filter(|(_, n)| n.activity.idle()).map(|(k, n)| (k.clone(), n.doors().ok().map(|d| d.router))).collect();
-        for (name, router) in idle {
+    /// until the next query started it again). `all`: every running node looked at, used or not, to mark the databases
+    /// with work of their own (`STARTS_MARK`), which the server starts when it starts.
+    async fn reap(&self, all: bool) {
+        let looked: Vec<(String, bool, Option<axum::Router>)> =
+            self.nodes.lock().await.iter().filter(|(_, n)| all || n.activity.idle()).map(|(k, n)| (k.clone(), n.activity.idle(), n.doors().ok().map(|d| d.router))).collect();
+        for (name, idle, router) in looked {
             let stats = match router {
                 Some(router) => stats(router).await,
                 None => Value::Null, // (failed, or starting again: nothing of it to wait for)
             };
-            if stats["untiered_rows"].as_u64().unwrap_or(0) > 0 || stats["scheduled"].as_u64().unwrap_or(0) > 0 {
-                continue; // (it tiers first, or it has work of its own: another look next time)
+            let scheduled = stats["scheduled"].as_u64(); // (None: not known now, its mark as it was)
+            if let Some(n) = scheduled {
+                self.mark(&name, n > 0).await;
+            }
+            if !idle || stats["untiered_rows"].as_u64().unwrap_or(0) > 0 || scheduled.unwrap_or(0) > 0 {
+                continue; // (used, or it tiers first, or it has work of its own: another look next time)
             }
             let mut nodes = self.nodes.lock().await;
             if !nodes.get(&name).is_some_and(|n| n.activity.idle()) {
@@ -228,6 +236,33 @@ impl Server {
             if let Some(n) = nodes.remove(&name) {
                 drop(nodes);
                 n.close().await;
+            }
+        }
+    }
+
+    /// Database `name`'s folder marked as holding work its node starts by itself, or not (written only when that changes).
+    async fn mark(&self, name: &str, on: bool) {
+        let mut marked = self.marked.lock().await;
+        if marked.contains(name) == on {
+            return;
+        }
+        match set_mark(&place(&self.folder, name), on).await {
+            Ok(()) if on => _ = marked.insert(name.to_string()),
+            Ok(()) => _ = marked.remove(name),
+            Err(e) => eprintln!("database {name}: {e:#}"),
+        }
+    }
+
+    /// The databases with work of their own (`STARTS_MARK`), started as the server starts: their tasks run, and their
+    /// feeds read, whether or not anyone names them. One whose mark is stale starts, has none, and stops when idle.
+    async fn start_marked(&self) {
+        for name in databases(&self.folder).await {
+            if !marked(&place(&self.folder, &name)).await {
+                continue;
+            }
+            self.marked.lock().await.insert(name.clone());
+            if let Err(e) = self.node(&name, false).await {
+                eprintln!("starting database {name}, which has work on a schedule: {e:#}");
             }
         }
     }
@@ -267,6 +302,34 @@ impl Server {
     }
 }
 
+/// The mark a database's folder holds at its root while its node has work it starts by itself (a task on a schedule, a
+/// view fed from a topic): a server starting starts that database, so its work goes on with nobody naming it first. The
+/// node's `/stats` (`scheduled`) is the truth; the mark only says which databases to start, set and taken off by the
+/// server's reaper as it sees them (`Server::reap`).
+const STARTS_MARK: &str = "starts.json";
+
+/// Whether the database at `dir` holds `STARTS_MARK`.
+async fn marked(dir: &str) -> bool {
+    match crate::store::open_store(dir, None) {
+        Ok((_, store, _)) => store.get(&object_store::path::Path::from(STARTS_MARK)).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// `STARTS_MARK` written in the database at `dir`, or taken off.
+async fn set_mark(dir: &str, on: bool) -> Result<()> {
+    let store = crate::store::open_store(dir, None)?.1;
+    let at = object_store::path::Path::from(STARTS_MARK);
+    match on {
+        true => _ = store.put(&at, serde_json::to_vec(&j!({"at_ms": crate::log::now_ms()}))?.into()).await?,
+        false => match store.delete(&at).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        },
+    }
+    Ok(())
+}
+
 /// A database's `/stats` (asked in this process, from this machine): its rows not tiered yet, its work on a schedule.
 async fn stats(router: axum::Router) -> Value {
     use tower::ServiceExt;
@@ -286,7 +349,9 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, default: Op
         }
     };
     let tasks = crate::spawns::Tasks::new(crate::node::native(false).life.clone()); // (a panic in a loop of its own stops the process, as a node's)
-    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, nodes: Default::default(), starting: Default::default(), tasks });
+    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, nodes: Default::default(), starting: Default::default(), marked: Default::default(), tasks });
+    let s = server.clone();
+    server.tasks.spawn_node(crate::spawns::Vital::Own, async move { s.start_marked().await });
     let s = server.clone();
     server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         for round in 0u64.. {
@@ -294,7 +359,7 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, default: Op
                 crate::undrop::sweep_lakes(&s.folder, crate::log::now_ms()).await; // (every ten minutes: the dropped databases whose time is up)
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
-            s.reap().await;
+            s.reap(round % 6 == 0).await; // (every minute every node, else the idle ones)
         }
     });
     if let Some(pg) = pg {

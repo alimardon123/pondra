@@ -62,8 +62,9 @@ schedule and no view fed from a topic. A statement that runs longer than that, o
 tool keeps open, keeps it running, as its scheduled tasks and feeds do. The next query starts it
 again, and the database answers as a node does once it is up. So a database nobody uses costs
 nothing, and each one keeps everything a node does: leading its cluster, tiering, views, tasks and
-recovery after a crash. After the server itself starts, a database starts with its first connection or
-request, its tasks with it.
+recovery after a crash. When the server itself starts, it starts the databases that have a task on
+a schedule or a view fed from a topic, so their work goes on without anyone connecting first; the
+others start with their first connection or request.
 
 ## Connect
 
