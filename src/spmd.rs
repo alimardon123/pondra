@@ -615,7 +615,7 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
     let least = crate::optimize::config(Default::default()).options().optimizer.repartition_file_min_size as u64;
     if let Some(spec) = meta.ext.as_ref().filter(|s| crate::ext::ranged(s)) {
         let mut parts = vec![Part { table: table.into(), purged: meta.purged(), ..Default::default() }; n];
-        share(&mut parts, splits(&spec.format, meta, n, least));
+        deal_out(&mut parts, &mut vec![0; n], splits(&spec.format, meta, n, least).into_iter());
         return Ok(parts);
     }
     let mut manifests = crate::manifest::list(lake, meta).await?;
@@ -680,23 +680,6 @@ fn cut(f: DataFile, n: usize, least: u64, cuts: bool) -> Vec<crate::table_format
 fn splits(format: &str, meta: &TableMeta, n: usize, least: u64) -> Vec<crate::table_formats::Split> {
     let total: u64 = meta.files.iter().map(|f| f.bytes).sum();
     crate::table_formats::splits(crate::table_formats::named(format), meta, total.div_ceil(4 * n.max(1) as u64).max(least))
-}
-
-/// `splits` dealt over `parts`, each to whichever part has the fewest bytes so far: a part lists each of its files once,
-/// and the ranges it reads of those cut.
-fn share(parts: &mut [Part], splits: Vec<crate::table_formats::Split>) {
-    let mut load = vec![0u64; parts.len()];
-    for s in splits {
-        let i = load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
-        load[i] += s.bytes().max(1);
-        let p = &mut parts[i];
-        if !p.files.iter().any(|f| f.path == s.file.path) {
-            p.files.push(s.file.clone());
-        }
-        if s.range.is_some() {
-            p.splits.push(s);
-        }
-    }
 }
 
 /// This node's part of a query: a gather's partial result, or a shuffle step (with the plan's
@@ -3014,7 +2997,7 @@ mod tests {
         let bytes = meta.files[0].bytes;
         let dealt = |least| {
             let mut parts = vec![Part { table: table.clone(), ..Default::default() }; 3];
-            share(&mut parts, splits("parquet", meta, 3, least));
+            deal_out(&mut parts, &mut vec![0; 3], splits("parquet", meta, 3, least).into_iter());
             parts
         };
         let whole = dealt(bytes + 1);
