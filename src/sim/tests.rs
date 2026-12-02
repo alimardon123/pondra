@@ -1889,12 +1889,15 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
                 (filters.len(), kept, plans.iter().any(|p| p.contains("ReuseExec")), plans.iter().filter(|p| p.contains("ExchangeExec")).count())
             }
         };
+        // (the sales rows r keeps, once: a read of them twice, once a side, keeps each twice. Filters are not counted: a scan
+        // whose files are partly in memory and partly not filters each part apart, on one node as on a member)
+        let once = rows(&c.sql(0, "SELECT count(*) AS n FROM sales WHERE qty < 1 AND store < 2").await.unwrap())[0]["n"].as_u64().unwrap();
         let (here, kept_here, held_here, _) = read(0).await;
         let (spread, kept_spread, held_spread, exchanged) = read(1).await;
-        assert!(held_here && here == 1, "seed {seed}: one node holds r once for both sides (the sales read {here} times)");
+        assert!(held_here && kept_here == once, "seed {seed}: one node holds r once for both sides ({kept_here} sales rows kept by {here} filters, {once} once)");
         assert!(exchanged > 0, "seed {seed}: a shuffled job");
         assert!(held_spread, "seed {seed}: each member holds its share of r");
-        assert!(spread >= 1 && kept_spread == kept_here, "seed {seed}: the sales read once over the members ({kept_spread} rows kept by {spread} filters), as on one node ({kept_here})");
+        assert!(kept_spread == once, "seed {seed}: the sales read once over the members ({kept_spread} rows kept by {spread} filters, {once} once)");
         println!("seed {seed}: a CTE named twice in a spread union kept {kept_spread} sales rows in {spread} filters over 3 members, one node {kept_here}");
     }
 }
