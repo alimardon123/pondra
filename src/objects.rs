@@ -160,6 +160,46 @@ impl Kinds {
     }
 }
 
+/// A materialized view kept by a record other than a view's (`v/`), as a topic's is by its feed (`feeds.rs`). The
+/// extension that keeps it says where those records are and how each is written, so the listings, SHOW CREATE, an apply
+/// and `pondra export` show it as the materialized view it is, not as a table of its name.
+pub struct KeptView {
+    /// Where its records are; the view's name follows.
+    pub prefix: &'static str,
+    /// From its record: the statement that makes it, with `name` as given, and its query as SQL wrote it.
+    pub written: fn(name: &str, record: &Value) -> Option<(String, String)>,
+}
+
+/// The registry's section of `KeptView`s.
+#[derive(Default)]
+pub struct KeptViews(pub Vec<&'static KeptView>);
+impl crate::registry::Section for KeptViews {
+    const NAME: &'static str = "kept views";
+}
+
+/// A materialized view `kept_views` found: its record, and how it is written.
+pub struct Kept {
+    by: &'static KeptView,
+    record: Value,
+}
+
+impl Kept {
+    /// The statement that makes it, with `name` as given, and its query as SQL wrote it.
+    pub fn written(&self, name: &str) -> Option<(String, String)> { (self.by.written)(name, &self.record) }
+}
+
+/// The materialized views of `lake` kept by records other than a view's (`KeptViews`), by name.
+pub async fn kept_views(lake: &Lake) -> Result<BTreeMap<String, Kept>> {
+    let mut all = BTreeMap::new();
+    let kinds: Vec<&'static KeptView> = crate::registry::get().find::<KeptViews>().map(|s| s.0.clone()).unwrap_or_default(); // (none in a build without one)
+    for by in kinds {
+        for (key, record) in lake.cat.scan::<Value>(by.prefix, &format!("{}0", by.prefix.trim_end_matches('/'))).await? {
+            all.insert(key[by.prefix.len()..].to_string(), Kept { by, record });
+        }
+    }
+    Ok(all)
+}
+
 /// The objects' own records beside their kinds' (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "cm/", owner: "objects", holds: "comments: on an object (cm/kind/name) or a column (cm/column/table/column)" }];
 
@@ -319,11 +359,13 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
 fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let mut views = HashMap::new();
+        let mut kept = HashMap::new(); // (one kept by another record: a topic's feed)
         let mut facts = HashMap::new(); // (a stored view's key facts, shown in its definition: ADR-065 §2, and its query as written)
         for (name, l) in lakes(lake, scope).await {
             for (k, v) in l.cat.scan::<crate::views::View>("v/", "v0").await? {
                 views.insert((name.clone(), k[2..].to_string()), v);
             }
+            kept.extend(kept_views(&l).await?.into_iter().map(|(k, v)| ((name.clone(), k), v)));
             for (k, v) in l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
                 facts.insert((name.clone(), k[2..].to_string()), (v.facts, v.authored));
             }
@@ -343,7 +385,8 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
                     let (kept, authored) = facts.get(&(o.lake.clone(), local.clone())).map_or((&[][..], None), |(f, a)| (f.as_slice(), crate::authored::Authored::of(a, s)));
                     format!("CREATE VIEW {named}{} AS\n{}", crate::facts::in_list(kept), authored.unwrap_or(s))
                 }),
-                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, o.meta.as_ref()))).flatten(),
+                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, o.meta.as_ref()))
+                    .or_else(|| kept.get(&(o.lake.clone(), local.clone())).and_then(|k| k.written(&named)).map(|(sql, _)| sql))).flatten(),
                 _ => None, // (an external table's statement isn't kept as written; a window view's `_final` table is made with it)
             };
             let def = def.filter(|_| !partial);
