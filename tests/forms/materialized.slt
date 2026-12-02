@@ -67,7 +67,7 @@ eu 1 20
 us 2 10
 
 query TTI rowsort
-SELECT view, expectation, failed_rows FROM pondra.expectations
+SELECT object, rule, failed_rows FROM pondra.checks WHERE object = 'silver.orders'
 ----
 silver.orders has_buyer 1
 silver.orders positive 1

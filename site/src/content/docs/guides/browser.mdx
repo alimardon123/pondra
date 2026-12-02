@@ -65,7 +65,7 @@ too. A kept page keeps its views.
 [Materialized views](/pondra/guides/views/) are kept as on a node. An `INSERT`, `UPDATE` or `DELETE` the page
 acknowledges is already in a view kept from the change, and in a view of that view, and `pondra.flows` says how each
 is kept. A view that runs whole (a median, a top N) catches up a moment after the commit, as on a node. Checks
-(`CHECK … ON VIOLATION DROP ROW`, `EXPECT`) count and keep their rows in `pondra.expectations` and `pondra.rejects`. A
+(`CHECK … ON VIOLATION DROP ROW`, `EXPECT`) count and keep their rows in `pondra.checks` and `pondra.rejects`. A
 kept page keeps its materialized views, and keeps them from the change after a reload.
 
 ```js norun
