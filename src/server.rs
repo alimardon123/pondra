@@ -280,7 +280,7 @@ async fn said_no(app: &App, path: &str, headers: &axum::http::HeaderMap, r: crat
 /// followers held that the bucket didn't have yet, which it takes up only as it leads. A follower restarted into the term
 /// caught up with that and answered from it: its reads went back 96 batches (L2's CI run 46757248474, `cutoff`).
 async fn committed(State(app): State<App>, Query(q): Query<HashMap<String, u64>>) -> axum::response::Response {
-    let leads = |n: u64| app.seq.is_some() && crate::cluster::of(&app).is_none_or(|c| c.leader.n == n);
+    let leads = |n: u64| app.seq.is_some() && app.members.leader().n == n;
     match q.get("term") {
         Some(&n) if !leads(n) => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], format!("this node doesn't lead term {n} (yet)")).into_response(),
         _ => Json(app.lake.cat.committed()).into_response(),
