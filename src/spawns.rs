@@ -36,12 +36,15 @@ pub(crate) fn queries() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// The queries' runtime, where there is one (a page has one loop, and no such runtime).
-fn queries_here() -> Option<tokio::runtime::Handle> {
+/// The queries' runtime, where there is one (a page has one loop, and no such runtime); with `off`, only when the caller
+/// runs on another runtime of many threads (`off_node`).
+fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
     #[cfg(not(target_arch = "wasm32"))]
-    return Some(queries().handle().clone());
+    return Some(queries().handle().clone()).filter(|q| {
+        !off || tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread && h.id() != q.id())
+    });
     #[cfg(target_arch = "wasm32")]
-    None
+    { let _ = off; None }
 }
 
 /// A query's partition task (DataFusion's, spawned where its query runs: `oom`'s tracer) run on the queries' runtime when
@@ -53,10 +56,7 @@ fn queries_here() -> Option<tokio::runtime::Handle> {
 /// for a request that hopped. A runtime of one thread (a test's, the sim's members', a page's) keeps its work: its time
 /// may be paused.
 pub(crate) fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
-    let here = tokio::runtime::Handle::try_current();
-    let Some(queries) = queries_here().filter(|q| here.is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread && h.id() != q.id())) else {
-        return f;
-    };
+    let Some(queries) = queries_here(true) else { return f };
     struct Ends(tokio::task::AbortHandle); // (the task, ended when its wait is dropped: a stopped query's partitions stop too)
     impl Drop for Ends {
         fn drop(&mut self) { self.0.abort() }
@@ -249,7 +249,7 @@ impl Tasks {
     /// as a request's is.
     pub fn aside<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, one_runtime) = (who.carry(f), self.one_runtime);
-        self.track(move || match queries_here().filter(|_| !one_runtime) {
+        self.track(move || match queries_here(false).filter(|_| !one_runtime) {
             Some(q) => q.spawn(f),
             None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
         })
