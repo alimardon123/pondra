@@ -3,7 +3,7 @@
 //! Spark SQL's calls and pondra.spark's `F.reverse`, … are these, through `Spark::names`.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::{exec_err, plan_err, Result};
+use datafusion::common::{exec_err, plan_err, DataFusionError, Result};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::sync::Arc;
@@ -234,6 +234,71 @@ impl ScalarUDFImpl for SparkDecode {
     }
 }
 
+/// Spark's `encode(s, charset)`: the text's bytes in the charset (`CHARSETS`, as Spark's), an error where a character
+/// has none there, as Spark 4's encode raises. Java's UTF-16 writes its byte-order mark first, big-endian; its UTF-32 none.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkEncode {
+    signature: Signature,
+}
+
+impl SparkEncode {
+    pub(super) fn new() -> Self {
+        SparkEncode { signature: signature() }
+    }
+}
+
+impl ScalarUDFImpl for SparkEncode {
+    fn name(&self) -> &str {
+        "spark_encode"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [_, c] if text(c) || c.is_null() => Ok(vec![DataType::Utf8, DataType::Utf8]), // (anything else is its text, as Spark casts it)
+            [_, c] => plan_err!("encode(s, charset): a charset's name, not {}", super::functions::spark_type(c)),
+            _ => plan_err!("encode takes two arguments: encode(s, charset)"),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Binary)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let [texts, charsets] = [0, 1].map(|i| args.args[i].to_array(n));
+        let (texts, charsets) = (texts?, charsets?);
+        let (texts, charsets) = (texts.as_string::<i32>(), charsets.as_string::<i32>());
+        let mut out = datafusion::arrow::array::BinaryBuilder::new();
+        for r in 0..n {
+            if texts.is_null(r) || charsets.is_null(r) {
+                out.append_null();
+                continue;
+            }
+            match encoded(texts.value(r), charsets.value(r)) {
+                Ok(b) => out.append_value(b),
+                Err(why) => return exec_err!("{why}"),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(out.finish())))
+    }
+}
+
+/// A text's bytes in `charset`, as Java writes them.
+fn encoded(s: &str, charset: &str) -> std::result::Result<Vec<u8>, String> {
+    let none = |c: char| format!("encode(…, '{charset}'): {c:?} has no bytes in {charset} (Spark's encode refuses it)");
+    let narrow = |top: u32| s.chars().map(|c| if (c as u32) <= top { Ok(c as u8) } else { Err(none(c)) }).collect();
+    match charset.to_ascii_uppercase().as_str() {
+        "UTF-8" => Ok(s.as_bytes().to_vec()),
+        "US-ASCII" => narrow(0x7F),
+        "ISO-8859-1" => narrow(0xFF),
+        "UTF-16" | "UTF-16BE" => Ok((if charset.eq_ignore_ascii_case("UTF-16") { vec![0xFE, 0xFF] } else { vec![] }).into_iter().chain(s.encode_utf16().flat_map(u16::to_be_bytes)).collect()),
+        "UTF-16LE" => Ok(s.encode_utf16().flat_map(u16::to_le_bytes).collect()),
+        "UTF-32" => Ok(s.chars().flat_map(|c| (c as u32).to_be_bytes()).collect()),
+        _ => Err(format!("encode(…, '{charset}'): the charsets are {}, as Spark's", CHARSETS.join(", "))),
+    }
+}
+
 /// Spark's `validate_utf8(s)` and `try_validate_utf8(s)`: the text, where its bytes are UTF-8; else an error, or NULL.
 /// Text here is UTF-8 always, so a text is itself; bytes are read as UTF-8 (`is_valid_utf8` and `make_valid_utf8` are
 /// datafusion_spark's).
@@ -287,16 +352,16 @@ impl ScalarUDFImpl for SparkValidateUtf8 {
 }
 
 /// `n`'s digits in base `from` as a number, in base `to`, as Spark's `conv` (`NumberConverter`) writes it: the digits up to
-/// the first that isn't one (none: 0), an unsigned 64-bit number (one past it is all ones, 18446744073709551615, as Spark's
-/// with ANSI off), written in capitals; a `-` before negates it as 64 bits (`-1` in base 10 to base 16 is FFFFFFFFFFFFFFFF), and
-/// a negative `to` writes the number signed (`-1`). None: a base outside 2 to 36, or no text.
-pub(super) fn conv(n: &str, from: i64, to: i64) -> Option<String> {
+/// the first that isn't one (none: 0), an unsigned 64-bit number (past it an error, as Spark's in ANSI mode, its default),
+/// written in capitals; a `-` before negates it as 64 bits (`-1` in base 10 to base 16 is FFFFFFFFFFFFFFFF), and a negative
+/// `to` writes the number signed (`-1`). None: a base outside 2 to 36, or no text.
+pub(super) fn conv(n: &str, from: i64, to: i64) -> std::result::Result<Option<String>, String> {
     if !(2..=36).contains(&from) || !(2..=36).contains(&to.abs()) {
-        return None;
+        return Ok(None);
     }
     let n = n.trim_matches(' ');
     if n.is_empty() {
-        return None;
+        return Ok(None);
     }
     let (negative, digits) = match n.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -307,10 +372,7 @@ pub(super) fn conv(n: &str, from: i64, to: i64) -> Option<String> {
     for d in digits.chars().map_while(|c| c.to_digit(from as u32)) {
         match v.checked_mul(radix).and_then(|v| v.checked_add(d as u64)) {
             Some(next) => v = next,
-            None => {
-                v = u64::MAX; // (Spark's encode: -1)
-                break;
-            }
+            None => return Err("[ARITHMETIC_OVERFLOW] Overflow in function conv().".into()),
         }
     }
     let mut signed = v as i64;
@@ -335,7 +397,7 @@ pub(super) fn conv(n: &str, from: i64, to: i64) -> Option<String> {
     if minus && to < 0 {
         out.push('-');
     }
-    Some(out.into_iter().rev().collect())
+    Ok(Some(out.into_iter().rev().collect()))
 }
 
 /// Spark's `conv(n, from, to)`: `conv` of each row, `n` as text (a number is its text, as Spark casts it).
@@ -372,8 +434,11 @@ impl ScalarUDFImpl for SparkConv {
         let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
         let (texts, from, to) = (arrays[0].as_string::<i32>(), arrays[1].as_primitive::<datafusion::arrow::datatypes::Int64Type>(), arrays[2].as_primitive::<datafusion::arrow::datatypes::Int64Type>());
         let out: datafusion::arrow::array::StringArray = (0..n)
-            .map(|r| (!texts.is_null(r) && !from.is_null(r) && !to.is_null(r)).then(|| conv(texts.value(r), from.value(r), to.value(r))).flatten())
-            .collect();
+            .map(|r| match !texts.is_null(r) && !from.is_null(r) && !to.is_null(r) {
+                true => conv(texts.value(r), from.value(r), to.value(r)).map_err(|e| DataFusionError::External(Box::new(crate::codes::Coded("22003", e)))),
+                false => Ok(None),
+            })
+            .collect::<Result<_>>()?;
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
@@ -384,6 +449,7 @@ mod tests {
 
     #[test]
     fn conv_as_spark_writes_it() {
+        let conv = |n: &str, from: i64, to: i64| conv(n, from, to).unwrap();
         assert_eq!(conv("010101", 2, 16).as_deref(), Some("15")); // (PySpark's docstring)
         assert_eq!(conv("101", 2, 16).as_deref(), Some("5"));
         assert_eq!(conv("100", 2, 10).as_deref(), Some("4"));
@@ -392,10 +458,12 @@ mod tests {
         assert_eq!(conv("ff", 16, 10).as_deref(), Some("255"));
         assert_eq!(conv("12z4", 10, 10).as_deref(), Some("12")); // (the digits up to the first that isn't one)
         assert_eq!(conv("z", 10, 10).as_deref(), Some("0"));
-        assert_eq!(conv("99999999999999999999", 10, 10).as_deref(), Some("18446744073709551615")); // (past 64 bits: all ones)
+        assert_eq!(conv("18446744073709551615", 10, 10).as_deref(), Some("18446744073709551615")); // (all 64 bits)
         assert_eq!(conv("1", 1, 10), None);
         assert_eq!(conv("1", 10, 37), None);
         assert_eq!(conv("", 10, 2), None);
+        // (past 64 bits, PySpark 4.0.1's ANSI mode: ARITHMETIC_OVERFLOW)
+        assert_eq!(super::conv("18446744073709551616", 10, 16), Err("[ARITHMETIC_OVERFLOW] Overflow in function conv().".to_string()));
     }
 
     #[test]
@@ -411,5 +479,19 @@ mod tests {
         assert_eq!(decoded(&[0, 0x61], "UTF-16").as_deref(), Ok("a"));
         assert_eq!(decoded(&[0, 0, 0, 0x61], "UTF-32").as_deref(), Ok("a"));
         assert!(decoded(b"a", "EBCDIC").unwrap_err().contains("US-ASCII"));
+    }
+
+    #[test]
+    fn encode_writes_spark_s_charsets_as_java_does() {
+        assert_eq!(encoded("abc", "utf-8"), Ok(b"abc".to_vec()));
+        assert_eq!(encoded("é", "ISO-8859-1"), Ok(vec![0xE9]));
+        assert!(encoded("é", "US-ASCII").unwrap_err().contains("no bytes in US-ASCII"));
+        assert_eq!(encoded("a", "UTF-16"), Ok(vec![0xFE, 0xFF, 0, 0x61])); // (Java's mark first, big-endian)
+        assert_eq!(encoded("a", "UTF-16LE"), Ok(vec![0x61, 0]));
+        assert_eq!(encoded("a", "UTF-32"), Ok(vec![0, 0, 0, 0x61]));
+        for c in CHARSETS {
+            assert_eq!(decoded(&encoded("ab", c).unwrap(), c).as_deref(), Ok("ab"), "{c}");
+        }
+        assert!(encoded("a", "EBCDIC").unwrap_err().contains("US-ASCII"));
     }
 }

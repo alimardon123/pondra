@@ -1,0 +1,376 @@
+//! Spark's functions that are Pondra's SQL around their arguments (`count_if`, `equal_null`, `locate`, `sort_array`, …),
+//! each written once, here, for both doors (audit M2): Spark SQL's turn names a call `spark_count_if` (`functions::names`),
+//! and pondra.spark's F writes that name in the SQL it builds. The front's tree pass (`tree_pass`) writes each such call
+//! out as its rule's SQL, in every session, so the planner types and coerces it as any expression, an aggregate's too.
+use anyhow::{bail, Result};
+use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement};
+use std::ops::ControlFlow;
+
+/// The rules: a call's name, and its SQL for each number of arguments it takes, `$_1`, `$_2`, … standing for them
+/// (`expander::filled`). An OVER, a FILTER, an ORDER BY or IGNORE NULLS on the call goes on the SQL's own call.
+pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
+    ("spark_lcase", &[(1, "lower(CAST($_1 AS VARCHAR))")]),
+    ("spark_ucase", &[(1, "upper(CAST($_1 AS VARCHAR))")]),
+    ("spark_isnull", &[(1, "($_1 IS NULL)")]),
+    ("spark_isnotnull", &[(1, "($_1 IS NOT NULL)")]),
+    ("spark_equal_null", &[(2, "($_1 IS NOT DISTINCT FROM $_2)")]),
+    ("spark_nullifzero", &[(1, "nullif($_1, 0)")]),
+    ("spark_positive", &[(1, "$_1")]),
+    ("spark_sign", &[(1, "signum(CAST($_1 AS DOUBLE))")]), // (a DOUBLE whatever it takes)
+    ("spark_e", &[(0, "exp(1.0)")]),
+    // (ln of 1 + x alone loses a small x's digits: the log is scaled by x over the part of 1 + x that was kept; NULL at -1
+    // and below)
+    ("spark_log1p", &[(1, "CASE WHEN CAST($_1 AS DOUBLE) > -1 THEN (CASE WHEN 1 + CAST($_1 AS DOUBLE) = 1 THEN CAST($_1 AS DOUBLE) ELSE ln(1 + CAST($_1 AS DOUBLE)) * CAST($_1 AS DOUBLE) / ((1 + CAST($_1 AS DOUBLE)) - 1) END) END")]),
+    ("spark_try_mod", &[(2, "CASE WHEN $_2 = 0 THEN NULL ELSE $_1 % $_2 END")]), // (NULL where the divisor is 0)
+    // (the element at a 0-based index; NULL past the end or below 0, where Pondra's counts from the end)
+    ("spark_get", &[(2, "CASE WHEN $_2 < 0 THEN NULL ELSE array_element($_1, CAST($_2 AS BIGINT) + 1) END")]),
+    ("spark_map_contains_key", &[(2, "CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE array_has(map_keys($_1), $_2) END")]),
+    // (the 1-based place of $_1 in $_2 from the place $_3 on, 0 where it isn't there; a NULL place is 0 and one below 1
+    // finds nothing, as Spark's StringLocate; an empty text is found at once)
+    ("spark_locate", &[
+        (2, "CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE strpos($_2, $_1) END"),
+        (3, "CASE WHEN $_3 IS NULL THEN 0 WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL WHEN $_3 < 1 THEN 0 WHEN $_1 = '' THEN 1 \
+             WHEN strpos(substr($_2, $_3), $_1) > 0 THEN strpos(substr($_2, $_3), $_1) + $_3 - 1 ELSE 0 END"),
+    ]),
+    // (ascending with the NULLs first, or descending with them last)
+    // (text or bytes, as the input is: Spark's substring, `spark_substring`)
+    ("spark_left", &[(2, "spark_substring($_1, 1, $_2)")]),
+    ("spark_right", &[(2, "CASE WHEN $_2 <= 0 THEN spark_substring($_1, 1, 0) ELSE spark_substring($_1, -$_2, $_2) END")]),
+    // (`overlay(input PLACING replace FROM pos [FOR len])`, of text or bytes; a len below 0, or none, is the replacement's length)
+    ("spark_overlay", &[
+        (3, "spark_concat(spark_substring($_1, 1, $_3 - 1), $_2, spark_substring($_1, $_3 + spark_length($_2)))"),
+        (4, "spark_concat(spark_substring($_1, 1, $_3 - 1), $_2, spark_substring($_1, $_3 + CASE WHEN $_4 < 0 THEN spark_length($_2) ELSE $_4 END))"),
+    ]),
+    // (text: bytes are read as their text, as Spark casts them)
+    ("spark_btrim", &[(1, "btrim(CAST($_1 AS VARCHAR))"), (2, "btrim(CAST($_1 AS VARCHAR), CAST($_2 AS VARCHAR))")]),
+    ("spark_array_sort", &[(1, "array_sort($_1, 'ASC', 'NULLS LAST')")]), // (ascending with the NULLs last; a comparator is refused)
+    ("spark_sort_array", &[
+        (1, "array_sort($_1, 'ASC', 'NULLS FIRST')"),
+        (2, "CASE WHEN $_2 THEN array_sort($_1, 'ASC', 'NULLS FIRST') ELSE array_sort($_1, 'DESC', 'NULLS LAST') END"),
+    ]),
+    ("spark_date_from_unix_date", &[(1, "date_add(CAST('1970-01-01' AS DATE), CAST($_1 AS INT))")]),
+    ("spark_timestamp_millis", &[(1, "to_timestamp_millis($_1)")]),
+    ("spark_timestamp_micros", &[(1, "to_timestamp_micros($_1)")]),
+    ("spark_rlike", &[(2, "regexp_like($_1, $_2)")]),
+    // (every match, as Java's replaceAll; from a position, the text before it kept as it is)
+    ("spark_regexp_replace", &[(3, "regexp_replace($_1, $_2, $_3, 'g')"), (4, "concat(substring($_1, 1, $_4 - 1), regexp_replace(substring($_1, $_4), $_2, $_3, 'g'))")]),
+    // (the first match, whole, or NULL: Pondra's first group, with the pattern in one more)
+    ("spark_regexp_substr", &[(2, "CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE regexp_match($_1, '(' || $_2 || ')')[1] END")]),
+    ("spark_count_if", &[(1, "count(CASE WHEN $_1 THEN 1 END)")]), // (the rows it is true for)
+    ("spark_every", &[(1, "bool_and($_1)")]),
+    ("spark_some", &[(1, "bool_or($_1)")]),
+    ("spark_std", &[(1, "stddev_samp($_1)")]),
+    ("spark_approx_count_distinct", &[(1, "approx_distinct($_1)")]),
+    // (the group's first or last value, NULL too, or with a second argument true the first or last that isn't NULL:
+    // `first_ignoring`; any_value is first)
+    ("spark_first", &[(1, "first_value($_1)"), (2, "first_value($_1)")]),
+    ("spark_last", &[(1, "last_value($_1)"), (2, "last_value($_1)")]),
+    // (the exact percentile, between two values where it falls between them)
+    ("spark_percentile", &[(2, "percentile_cont($_2) WITHIN GROUP (ORDER BY $_1)")]),
+    // (the values joined, by nothing or by $_2, NULLs left out; its WITHIN GROUP (ORDER BY …) is string_agg's ORDER BY)
+    ("spark_listagg", &[(1, "string_agg($_1, '')"), (2, "string_agg($_1, $_2)")]),
+];
+
+/// Spark's other names of a rule's function, as Spark SQL calls it.
+const ALSO: &[(&str, &str)] = &[
+    ("signum", "spark_sign"), ("position", "spark_locate"), ("regexp", "spark_rlike"), ("any", "spark_some"), ("first_value", "spark_first"),
+    ("last_value", "spark_last"), ("any_value", "spark_first"), // (any_value is the first value, NULL too, as Spark's)
+    ("string_agg", "spark_listagg"),
+];
+
+/// Spark's higher-order functions, each a lambda over an array's elements (and their 0-based index), two arrays' (zip_with)
+/// or a map's entries, as Pondra's functions of one-parameter lambdas (`array_transform`, `array_filter`,
+/// `array_any_match`) over a zip or the map's entries (`higher`). NULL where an array or a map is.
+const HIGHER: &[&str] = &["spark_transform", "spark_filter", "spark_exists", "spark_forall", "spark_zip_with", "spark_map_filter", "spark_transform_keys", "spark_transform_values", "spark_map_zip_with"];
+
+/// Spark SQL's names of the rules (and their other names) → the call the turn writes.
+pub(crate) fn names() -> impl Iterator<Item = (String, String)> {
+    RULES.iter().map(|(n, _)| *n).chain(HIGHER.iter().copied()).map(|n| (n.trim_start_matches("spark_").to_string(), n.to_string()))
+        .chain(ALSO.iter().map(|(n, to)| (n.to_string(), to.to_string())))
+}
+
+/// The front's look of this module (`passes.rs`): a rule's name in the text.
+pub(crate) fn pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "sparksql.rules", order: 7, words: RULES.iter().map(|(n, _)| *n).chain(HIGHER.iter().copied()).collect(), marks: vec![], run: crate::passes::Run::Wants(called) }
+}
+
+/// Whether a text names a rule's call.
+fn called(sql: &str) -> bool {
+    let (b, part) = (sql.as_bytes(), |c: u8| c.is_ascii_alphanumeric() || c == b'_');
+    RULES.iter().map(|(n, _)| *n).chain(HIGHER.iter().copied()).any(|n| {
+        // (a whole word, as the pass's trigger is: `spark_e` isn't in `spark_element_at`)
+        let n = n.as_bytes();
+        b.windows(n.len()).enumerate().any(|(i, w)| w.eq_ignore_ascii_case(n) && (i == 0 || !part(b[i - 1])) && b.get(i + n.len()).is_none_or(|&c| !part(c)))
+    })
+}
+
+/// The front's tree pass of this module (`front::Trees`), after the expander (a function's body, a request's view may call
+/// a rule): each rule's call written out as its SQL. A view's, a macro's or a function's own statement keeps its text,
+/// which is written out where it is read.
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.rules", order: 35, looks: &["sparksql.rules"], run: tree } }
+
+fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    Box::pin(async move { written(stmts) })
+}
+
+/// Each rule's call in `stmts` written out as its SQL (an argument's own calls first): whether there was one.
+pub(crate) fn written(stmts: &mut [Statement]) -> Result<bool> {
+    let mut any = false;
+    let kept = |s: &Statement| matches!(s, Statement::CreateMacro { .. } | Statement::CreateFunction(_) | Statement::CreateView(ast::CreateView { materialized: false, .. }));
+    for s in stmts.iter_mut().filter(|s| !kept(s)) {
+        if let ControlFlow::Break(e) = crate::walk::visit_expressions_mut(s, |e| match out(e) {
+            Ok(Some(to)) => {
+                *e = to;
+                any = true;
+                ControlFlow::Continue(())
+            }
+            Ok(None) => ControlFlow::Continue(()),
+            Err(err) => ControlFlow::Break(err),
+        }) {
+            return Err(e);
+        }
+    }
+    Ok(any)
+}
+
+/// A rule's call as its SQL; None for any other expression.
+fn out(e: &Expr) -> Result<Option<Expr>> {
+    let Expr::Function(f) = e else { return Ok(None) };
+    if f.name.0.len() != 1 {
+        return Ok(None);
+    }
+    let name = crate::text::object(&f.name);
+    let Some((name, forms)) = RULES.iter().find(|(n, _)| *n == name).map(|(n, f)| (*n, *f)).or_else(|| HIGHER.iter().find(|n| **n == name).map(|n| (*n, &[][..]))) else { return Ok(None) };
+    let shown = name.trim_start_matches("spark_");
+    let (given, list) = match &f.args {
+        FunctionArguments::None => (vec![], None),
+        FunctionArguments::List(l) => {
+            let mut given = vec![];
+            for a in &l.args {
+                match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => given.push(x.clone()),
+                    _ => bail!("{shown}({}): its arguments are values, by position", l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")),
+                }
+            }
+            (given, Some(l))
+        }
+        FunctionArguments::Subquery(_) => bail!("{shown}: its arguments are values, not a query"),
+    };
+    if HIGHER.contains(&name) {
+        let plain = f.over.is_none() && f.filter.is_none() && f.null_treatment.is_none() && f.within_group.is_empty()
+            && list.is_none_or(|l| l.duplicate_treatment.is_none() && l.clauses.is_empty());
+        anyhow::ensure!(plain, "{shown}(…) takes no OVER, FILTER, DISTINCT, ORDER BY or IGNORE NULLS");
+        return higher(name, &given).map(Some);
+    }
+    let Some((_, sql)) = forms.iter().find(|(n, _)| *n == given.len()) else {
+        let takes = forms.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>().join(" or ");
+        bail!("{shown} takes {takes} argument{}, not {}", if takes == "1" { "" } else { "s" }, given.len())
+    };
+    let ignoring = matches!(name, "spark_first" | "spark_last") && given.len() == 2 && first_ignoring(shown, &given[1])?;
+    let mut to = crate::expander::filled(sql, &given, crate::expander::grouped)?;
+    let around = f.over.is_some() || f.filter.is_some() || f.null_treatment.is_some() || !f.within_group.is_empty() || ignoring
+        || list.is_some_and(|l| l.duplicate_treatment.is_some() || !l.clauses.is_empty());
+    if around {
+        let Expr::Function(g) = &mut to else { bail!("{shown}(…) takes no OVER, FILTER, DISTINCT, ORDER BY or IGNORE NULLS") };
+        g.over = f.over.clone().or(g.over.take());
+        g.filter = f.filter.clone().or(g.filter.take());
+        g.null_treatment = if ignoring { Some(ast::NullTreatment::IgnoreNulls) } else { f.null_treatment.clone().or(g.null_treatment.take()) };
+        let sorted = name == "spark_listagg" && !f.within_group.is_empty(); // (an ordered call: string_agg's own ORDER BY)
+        if !f.within_group.is_empty() && !sorted {
+            g.within_group = f.within_group.clone();
+        }
+        if let (FunctionArguments::List(theirs), Some(l)) = (&mut g.args, list) {
+            theirs.duplicate_treatment = l.duplicate_treatment.clone().or(theirs.duplicate_treatment.take());
+            theirs.clauses.extend(l.clauses.iter().cloned());
+            if sorted {
+                theirs.clauses.push(ast::FunctionArgumentClause::OrderBy(f.within_group.clone()));
+            }
+        }
+    }
+    Ok(Some(to))
+}
+
+/// A higher-order function's call (`HIGHER`) as Pondra's: its lambda's parameters bound to the elements, their index, or
+/// the entry's key and value, in a one-parameter lambda of a name its body has none of (`fresh`).
+fn higher(name: &str, given: &[Expr]) -> Result<Expr> {
+    let shown = name.trim_start_matches("spark_");
+    let takes = if matches!(name, "spark_zip_with" | "spark_map_zip_with") { 3 } else { 2 };
+    anyhow::ensure!(given.len() == takes, "{shown} takes {takes} arguments, the last a function (x -> …), not {}", given.len());
+    let (params, body) = lambda_of(shown, &given[takes - 1])?;
+    let z = fresh(&body);
+    let at = |field: &str| crate::expander::parse_expr(&format!("{z}['{field}']"));
+    let var = || crate::expander::parse_expr(&z);
+    let one = |n: usize, way: &str| -> Result<()> {
+        anyhow::ensure!(params.len() == n, "{shown}: its function takes {way}, not {} parameters", params.len());
+        Ok(())
+    };
+    let (template, values): (&str, Vec<Expr>) = match (name, params.len()) {
+        ("spark_transform", 1) => ("CASE WHEN $_1 IS NULL THEN NULL ELSE array_transform($_1, Z -> $_2) END", vec![var()?]),
+        ("spark_transform", 2) => ("CASE WHEN $_1 IS NULL THEN NULL ELSE array_transform(arrays_zip($_1, range(0, cardinality($_1))), Z -> $_2) END", vec![at("1")?, at("2")?]),
+        ("spark_filter", 1) => ("CASE WHEN $_1 IS NULL THEN NULL ELSE array_filter($_1, Z -> $_2) END", vec![var()?]),
+        ("spark_filter", 2) => ("CASE WHEN $_1 IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip($_1, range(0, cardinality($_1))), Z -> $_2), Z -> Z['1']) END", vec![at("1")?, at("2")?]),
+        ("spark_transform" | "spark_filter", _) => bail!("{shown}: its function takes an element, or an element and its index (x -> …, (x, i) -> …), not {} parameters", params.len()),
+        // (three-valued, as Spark's: NULL where no element is true and one's answer is NULL)
+        ("spark_exists", _) => {
+            one(1, "one element (x -> …)")?;
+            ("CASE WHEN $_1 IS NULL THEN NULL ELSE array_any_match($_1, Z -> $_2) END", vec![var()?])
+        }
+        ("spark_forall", _) => {
+            one(1, "one element (x -> …)")?;
+            ("CASE WHEN $_1 IS NULL THEN NULL ELSE (NOT array_any_match($_1, Z -> NOT $_2)) END", vec![var()?])
+        }
+        ("spark_zip_with", _) => {
+            one(2, "an element of each array ((x, y) -> …)")?;
+            ("CASE WHEN $_1 IS NULL OR $_3 IS NULL THEN NULL ELSE array_transform(arrays_zip($_1, $_3), Z -> $_2) END", vec![at("1")?, at("2")?])
+        }
+        ("spark_map_filter", _) => {
+            one(2, "a key and its value ((k, v) -> …)")?;
+            ("CASE WHEN $_1 IS NULL THEN NULL ELSE map_from_entries(array_filter(map_entries($_1), Z -> $_2)) END", vec![at("key")?, at("value")?])
+        }
+        ("spark_transform_keys", _) => {
+            one(2, "a key and its value ((k, v) -> …)")?;
+            ("CASE WHEN $_1 IS NULL THEN NULL ELSE map_from_entries(array_transform(map_entries($_1), Z -> named_struct('key', $_2, 'value', Z['value']))) END", vec![at("key")?, at("value")?])
+        }
+        ("spark_transform_values", _) => {
+            one(2, "a key and its value ((k, v) -> …)")?;
+            ("CASE WHEN $_1 IS NULL THEN NULL ELSE map_from_entries(array_transform(map_entries($_1), Z -> named_struct('key', Z['key'], 'value', $_2))) END", vec![at("key")?, at("value")?])
+        }
+        // (each key of either map, the first's in its order and then the second's new ones; a value a map lacks is NULL)
+        _ => {
+            one(3, "a key and its value in each map ((k, v1, v2) -> …)")?;
+            let value = |m: &Expr| crate::expander::filled(&format!("array_element(map_extract($_1, {z}), 1)"), std::slice::from_ref(m), crate::expander::grouped);
+            ("CASE WHEN $_1 IS NULL OR $_3 IS NULL THEN NULL ELSE map_from_entries(array_transform(array_distinct(array_concat(map_keys($_1), map_keys($_3))), \
+              Z -> named_struct('key', Z, 'value', $_2))) END", vec![var()?, value(&given[0])?, value(&given[1])?])
+        }
+    };
+    let body = bound(&named(body), &params.iter().cloned().zip(values).collect::<Vec<_>>());
+    let other = given.get(1).filter(|_| takes == 3).cloned().unwrap_or_else(|| given[0].clone());
+    crate::expander::filled(&template.replace('Z', &z), &[given[0].clone(), body, other], crate::expander::grouped)
+}
+
+/// A function argument as a lambda's parameters and body: Spark's grammar reads `x -> …` as one, Pondra's as JSON's arrow
+/// (`friendly::lambda`).
+fn lambda_of(shown: &str, e: &Expr) -> Result<(Vec<String>, Expr)> {
+    let l = match e {
+        Expr::Lambda(l) => l.clone(),
+        Expr::Nested(x) => return lambda_of(shown, x),
+        other => match crate::friendly::lambda(other) {
+            Some(Expr::Lambda(l)) => l,
+            _ => bail!("{shown}: its last argument is a function (x -> …), not {e}"),
+        },
+    };
+    let params = match &l.params {
+        ast::OneOrManyWithParens::One(p) => vec![p.name.value.clone()],
+        ast::OneOrManyWithParens::Many(ps) => ps.iter().map(|p| p.name.value.clone()).collect(),
+    };
+    Ok((params, *l.body))
+}
+
+/// A lambda's parameter name that `body` has none of: `__spark<n>`, n past every one in it (an inner lambda's own, from a
+/// rule written out first, takes fewer of them).
+fn fresh(body: &Expr) -> String { format!("__spark{}", body.to_string().matches("__spark").count()) }
+
+/// `body` with each parameter (in any case, as Spark reads names) as its value.
+fn bound(body: &Expr, values: &[(String, Expr)]) -> Expr {
+    let mut b = body.clone();
+    let _ = crate::walk::visit_expressions_mut(&mut b, |e| {
+        if let Expr::Identifier(i) = e {
+            if let Some((_, v)) = values.iter().find(|(n, _)| n.eq_ignore_ascii_case(&i.value)) {
+                *e = if matches!(v, Expr::CompoundFieldAccess { .. }) { v.clone() } else { crate::expander::grouped(v.clone()) }; // (`z['1']` binds tightly)
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    b
+}
+
+/// A body of a tuple, `(y, x)`, as Spark's struct of it: each field named by its column or parameter, else `col1`, … (as
+/// `struct(…)` names them, `struct_of`).
+fn named(body: Expr) -> Expr {
+    match body {
+        Expr::Tuple(items) => struct_of(&items),
+        other => other,
+    }
+}
+
+/// Spark's `struct(a, b, …)`: `named_struct`, each field named as Spark names it: one written `x AS n` by its name, a column
+/// by its name (`t.a` is `a`), anything else `col` and its place (`col1`).
+pub(crate) fn struct_of(items: &[Expr]) -> Expr {
+    let name = |i: usize, e: &Expr| match e {
+        Expr::Named { name, .. } | Expr::Identifier(name) => name.value.clone(),
+        Expr::CompoundIdentifier(parts) => parts.last().map_or_else(|| format!("col{}", i + 1), |p| p.value.clone()),
+        _ => format!("col{}", i + 1),
+    };
+    let values: Vec<Expr> = items.iter().map(|e| if let Expr::Named { expr, .. } = e { (**expr).clone() } else { e.clone() }).collect();
+    let template = (0..items.len()).map(|i| format!("{}, $_{}", crate::friendly::quote(&name(i, &items[i])), i + 1)).collect::<Vec<_>>().join(", ");
+    crate::expander::filled(&format!("named_struct({template})"), &values, crate::expander::grouped).expect("a template that parses")
+}
+
+/// first's (and last's) second argument, whether NULLs are passed over: true or false, as Spark takes it.
+fn first_ignoring(name: &str, flag: &Expr) -> Result<bool> {
+    match flag {
+        Expr::Value(v) if matches!(v.value, ast::Value::Boolean(_)) => Ok(v.value == ast::Value::Boolean(true)),
+        Expr::Nested(x) => first_ignoring(name, x),
+        _ => bail!("{name}(x, {flag}): its second argument, whether NULLs are passed over, is true or false"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(sql: &str) -> String {
+        let mut stmts = crate::parsed::pondra(sql).unwrap();
+        written(&mut stmts).unwrap();
+        stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn rules_are_written_out() {
+        assert_eq!(w("SELECT spark_lcase(a) FROM t"), "SELECT lower(CAST(a AS VARCHAR)) FROM t");
+        assert_eq!(w("SELECT spark_count_if(a > 1) FROM t"), "SELECT count(CASE WHEN (a > 1) THEN 1 END) FROM t");
+        // (an argument's own call first; an OVER on the call goes on the SQL's call)
+        assert_eq!(w("SELECT spark_lcase(spark_ucase(a)) FROM t"), "SELECT lower(CAST(upper(CAST(a AS VARCHAR)) AS VARCHAR)) FROM t");
+        assert_eq!(w("SELECT spark_count_if(a) OVER (PARTITION BY b) FROM t"), "SELECT count(CASE WHEN a THEN 1 END) OVER (PARTITION BY b) FROM t");
+        assert_eq!(w("SELECT spark_first(a, true) FROM t"), "SELECT first_value(a) IGNORE NULLS FROM t");
+        assert_eq!(w("SELECT spark_last(a ORDER BY b) FROM t"), "SELECT last_value(a ORDER BY b) FROM t");
+        assert_eq!(w("SELECT spark_e()"), "SELECT exp(1.0)");
+        assert_eq!(w("SELECT spark_regexp_replace(a, 'b', 'X', 3) FROM t"), "SELECT concat(SUBSTRING(a, 1, 3 - 1), regexp_replace(SUBSTRING(a, 3), 'b', 'X', 'g')) FROM t");
+        // (a lambda's parameters bound to the zip's fields; an inner rule's lambda first, the outer's of a name past it)
+        assert_eq!(w("SELECT spark_transform(a, (x, i) -> x + i) FROM t"),
+                   "SELECT CASE WHEN a IS NULL THEN NULL ELSE array_transform(arrays_zip(a, range(0, cardinality(a))), __spark0 -> (__spark0['1'] + __spark0['2'])) END FROM t");
+        assert_eq!(w("SELECT spark_exists(a, x -> spark_exists(b, y -> y = x)) FROM t"),
+                   "SELECT CASE WHEN a IS NULL THEN NULL ELSE array_any_match(a, __spark2 -> CASE WHEN b IS NULL THEN NULL ELSE array_any_match(b, __spark0 -> (__spark0 = __spark2)) END) END FROM t");
+        assert_eq!(w("SELECT spark_zip_with(a, b, (x, y) -> (y, x)) FROM t"),
+                   "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE array_transform(arrays_zip(a, b), __spark0 -> named_struct('y', __spark0['2'], 'x', __spark0['1'])) END FROM t");
+        assert_eq!(w("SELECT spark_listagg(a) WITHIN GROUP (ORDER BY a DESC) FROM t"), "SELECT string_agg(a, '' ORDER BY a DESC) FROM t");
+        assert_eq!(w("SELECT spark_percentile(a, 0.3) OVER () FROM t"), "SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY a) OVER () FROM t");
+        // (a view keeps its text: it is written out where it is read)
+        assert_eq!(w("CREATE VIEW v AS SELECT spark_lcase(a) FROM t"), "CREATE VIEW v AS SELECT spark_lcase(a) FROM t");
+    }
+
+    #[test]
+    fn a_call_rules_dont_take_is_refused() {
+        let refused = |sql: &str| {
+            let mut stmts = crate::parsed::pondra(sql).unwrap();
+            written(&mut stmts).unwrap_err().to_string()
+        };
+        assert_eq!(refused("SELECT spark_lcase(a, b) FROM t"), "lcase takes 1 argument, not 2");
+        assert_eq!(refused("SELECT spark_locate(a) FROM t"), "locate takes 2 or 3 arguments, not 1");
+        assert!(refused("SELECT spark_first(a, b) FROM t").contains("true or false"));
+        assert!(refused("SELECT spark_isnull(a) OVER () FROM t").contains("takes no OVER"));
+        assert!(refused("SELECT spark_exists(a, (x, i) -> x > i) FROM t").contains("one element"));
+        assert!(refused("SELECT spark_transform(a, 1) FROM t").contains("a function (x -> …)"));
+    }
+
+    #[test]
+    fn each_rule_reads() {
+        for (name, forms) in RULES {
+            for (n, sql) in *forms {
+                let parts: Vec<Expr> = (0..*n).map(|i| Expr::Identifier(ast::Ident::new(format!("a{i}")))).collect();
+                crate::expander::filled(sql, &parts, crate::expander::grouped).unwrap_or_else(|e| panic!("{name}/{n}: {e}"));
+                assert!(!sql.contains(&format!("$_{}", n + 1)), "{name}/{n} names an argument past its {n}");
+            }
+        }
+    }
+}

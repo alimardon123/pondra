@@ -335,9 +335,14 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
     };
     let mut ctx = SessionContext::new();
     let mut set: BTreeMap<(String, &'static str), (&'static str, usize)> = now(&ctx).into_iter().map(|(k, p)| (k, ("datafusion", p))).collect();
+    // Each set's functions, kept till the end. A set that builds its session again (`pg_json::planned`) lets go of the
+    // ones before, and a function it then makes could take a freed one's place in memory, reading as unchanged: which
+    // set got `to_timestamp` (the engine's `Zoned`, wrapped in Postgres's `Templated`) changed from run to run.
+    let mut kept = vec![ctx.state()];
     for s in &r.section::<Functions>().0 {
         let Tier::Process(add) = s.tier else { continue }; // (a lake's are its sessions' only)
         ctx = add(ctx);
+        kept.push(ctx.state());
         let has = now(&ctx);
         set.retain(|k, _| has.contains_key(k)); // (a set may take a name away)
         for (k, p) in has {
@@ -880,9 +885,12 @@ mod tests {
         let rows = crate::lists::rows(list);
         let set = |name: &str, kind: &str| rows.iter().find(|r| r["name"] == name && r["kind"] == kind).map(|r| r["source"].as_str().unwrap_or_default().to_string());
         assert_eq!(
-            [set("abs", "scalar"), set("pmod", "scalar"), set("pondra_json_text", "scalar"), set("quote_ident", "scalar"), set("ai_embed", "scalar"), set("pondra_match", "window"), set("sum", "aggregate"), set("generate_series", "table")],
-            [Some("datafusion"), Some("spark"), Some("engine"), Some("postgres"), Some("ai"), Some("match_recognize"), Some("engine"), Some("postgres")].map(|s| s.map(String::from))
+            [set("abs", "scalar"), set("pmod", "scalar"), set("pondra_json_text", "scalar"), set("quote_ident", "scalar"), set("ai_embed", "scalar"), set("pondra_match", "window"), set("sum", "aggregate"), set("generate_series", "table"), set("to_timestamp", "scalar")],
+            [Some("datafusion"), Some("spark"), Some("engine"), Some("postgres"), Some("ai"), Some("match_recognize"), Some("engine"), Some("postgres"), Some("postgres")].map(|s| s.map(String::from))
         );
+        for _ in 0..4 {
+            assert_eq!(crate::lists::rows(list), rows, "the same list every time (`to_timestamp`'s set changed from run to run)");
+        }
         let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         let state = ctx.state();
         assert_eq!(rows.iter().filter(|r| r["kind"] == "scalar").count(), state.scalar_functions().len(), "every scalar function a session has, once");

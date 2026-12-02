@@ -28,8 +28,10 @@ pub fn register(ctx: &SessionContext) {
 
 /// How long one group's string may grow in a session of `config`, in bytes: an eighth of a partition's share of its node's
 /// memory for queries (11-09 audit M9), as it takes up to three times its length while it grows and its length again as
-/// the answer, in a partial aggregate and a final one at once. A build with no lake has no pool to share.
-fn cap(config: &datafusion::prelude::SessionConfig) -> usize {
+/// the answer, in a partial aggregate and a final one at once. A build with no lake has no pool to share. Spark's
+/// `sequence` holds one batch's arrays to it too, and Spark's XML functions a document's nodes (`sparksql::arrays::SparkSequence`,
+/// `sparksql::xpath::Doc::read`): values no pool can spill.
+pub(crate) fn cap(config: &datafusion::prelude::SessionConfig) -> usize {
     #[cfg(feature = "lake")]
     return {
         let memory = crate::env::node_memory_of(config, crate::store::memory_limit);

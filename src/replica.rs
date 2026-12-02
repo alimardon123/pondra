@@ -51,10 +51,14 @@ impl Ack {
         match self {
             Ack::Durable => 1,
             Ack::Replicated { copies } => copies,
-            Ack::Auto { copies } if nodes >= 3 => copies,
+            Ack::Auto { copies } if Ack::auto_replicates(nodes) => copies,
             Ack::Auto { .. } => 1,
         }
     }
+
+    /// `--ack auto`'s one rule: replicated in a lake of `nodes` live nodes (the leader's among them) from 3 on, durable
+    /// below. A follower's acks (`copies_with`) and the leader's commits (`store::Catalog::need`) both go by it.
+    pub fn auto_replicates(nodes: usize) -> bool { nodes >= 3 }
 
     /// Its word, as `--ack` takes it.
     pub fn word(self) -> &'static str {

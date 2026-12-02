@@ -13,6 +13,7 @@
 //!
 //! Other lakes are attached with `--attach name=dir` when a node starts, or in SQL with
 //! `ATTACH 'dir' AS name` (kept in the catalog, so every node attaches it) and `DETACH name`.
+use crate::delta::Copies;
 use crate::store::{json, table_key, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -187,7 +188,8 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
         // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there)
         let about: std::collections::HashMap<String, String> =
             l.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
-        let materialized: std::collections::HashMap<String, String> = l.cat.scan::<Value>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default()))).collect();
+        let mut materialized: std::collections::HashMap<String, String> = l.cat.scan::<Value>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default()))).collect();
+        materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
         for (k, m) in l.cat.scan::<TableMeta>("t/", "t0").await? {
             let name = &k[2..];
             if crate::sys::hidden(name) {
@@ -373,7 +375,14 @@ pub enum Ddl {
     AlterColumn { table: String, column: String, change: Change }, // ALTER TABLE … RENAME/DROP/ALTER COLUMN (ADR-022)
     RenameTable { name: String, to: String }, // ALTER TABLE | VIEW … RENAME TO (ADR-030)
     Swap { name: String, with: String }, // ALTER TABLE … SWAP WITH … (write-audit-publish)
-    ReplaceTable { name: String, staged: String }, // CREATE OR REPLACE TABLE: the staged table takes name's place in one commit (`replace::replace`, audit M3)
+    // CREATE OR REPLACE TABLE: the staged table takes name's place in one commit (`replace::replace`, audit M3); a rewrite's
+    // (ALTER TABLE … ADD PRIMARY KEY) says what it read, so a change since refuses it (`replace::Rewrite`)
+    ReplaceTable {
+        name: String,
+        staged: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewrite: Option<crate::replace::Rewrite>,
+    },
     CreateRoutine { name: String, routine: crate::expander::Routine, replace: bool }, // CREATE MACRO, CREATE PROCEDURE (ADR-023)
     DropRoutine { name: String, if_exists: bool },
     CreateSecret { name: String, params: std::collections::BTreeMap<String, String>, replace: bool, if_not_exists: bool }, // (ADR-026: `ext.rs`)
@@ -401,6 +410,7 @@ pub enum Ddl {
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
+    KeepView { name: String, set: Vec<(String, String)>, reset: Vec<String> }, // ALTER MATERIALIZED VIEW v SET (lateness = '…') | RESET (idle): how it's kept (M5)
     About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW | SCHEMA x [ALTER [COLUMN] c] SET (label = …) | RESET (…): what it means (`about.rs`)
     Question(crate::questions::Change), // ALTER SCHEMA | VIEW x ADD QUESTION … | DROP QUESTION …: its verified questions (`questions.rs`)
     ViewFacts { view: String, #[serde(default)] if_exists: bool, change: crate::constraints::Change }, // ALTER [MATERIALIZED] VIEW [IF EXISTS] v ADD | DROP CONSTRAINT: a view's key facts (ADR-065 §2, `facts.rs`)
@@ -471,6 +481,7 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
         Ddl::CreateMaterialized { name, .. } => ("CREATE MATERIALIZED VIEW", name),
         Ddl::DropView { name, .. } => ("DROP VIEW", name),
         Ddl::DetachView { name } => ("ALTER MATERIALIZED VIEW … DETACH", name),
+        Ddl::KeepView { name, .. } => ("ALTER MATERIALIZED VIEW … SET", name),
         Ddl::CreateRoutine { name, routine, .. } => (if routine.kind == crate::expander::Kind::Procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, name),
         Ddl::DropRoutine { name, .. } => ("DROP FUNCTION", name), // (or a procedure: the text says which, the name is the same)
         Ddl::Sequence(crate::seq::Change::Create { name, .. }) => ("CREATE SEQUENCE", name),
@@ -522,12 +533,13 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::DropView { name, if_exists } => Ddl::DropView { name: here(name), if_exists },
         Ddl::RenameTable { name, to } => Ddl::RenameTable { name: here(name), to },
         Ddl::Swap { name, with } => Ddl::Swap { name: here(name), with: here(with) },
-        Ddl::ReplaceTable { name, staged } => Ddl::ReplaceTable { name: here(name), staged: here(staged) },
+        Ddl::ReplaceTable { name, staged, rewrite } => Ddl::ReplaceTable { name: here(name), staged: here(staged), rewrite },
         Ddl::CreateRoutine { name, routine, replace } => Ddl::CreateRoutine { name: here(name), routine, replace },
         Ddl::DropRoutine { name, if_exists } => Ddl::DropRoutine { name: here(name), if_exists },
         Ddl::Unless { name, kind, then } => Ddl::Unless { name: here(name), kind, then },
         Ddl::Replacing { name, then } => Ddl::Replacing { name: here(name), then },
         Ddl::DetachView { name } => Ddl::DetachView { name: here(name) },
+        Ddl::KeepView { name, set, reset } => Ddl::KeepView { name: here(name), set, reset },
         Ddl::ViewFacts { view, if_exists, change } => Ddl::ViewFacts { view: here(view), if_exists, change },
         Ddl::PlaceViewColumn { view, column, place, materialized } => Ddl::PlaceViewColumn { view: here(view), column, place, materialized },
         d => d,
@@ -565,6 +577,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             Ok(made)
         }
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
+        Ddl::KeepView { name, set, reset } => crate::views::keep(lake, &new_name(lake, &name).await?, &set, &reset).await,
         Ddl::About(c) => crate::about::apply(lake, c).await,
         Ddl::Question(c) => crate::questions::apply(lake, c).await,
         Ddl::PlaceViewColumn { view, column, place, materialized } => {
@@ -818,7 +831,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::AlterColumn { table, column, change } => alter_column(lake, &table, &column, change).await,
         Ddl::RenameTable { name, to } => rename(lake, &name, &to).await,
         Ddl::Swap { name, with } => swap(lake, &name, &with).await,
-        Ddl::ReplaceTable { name, staged } => crate::replace::replace(lake, &name, &staged).await,
+        Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref()).await,
         Ddl::CreateRoutine { name, routine, replace } => crate::routines::create(lake, &name, routine, replace).await,
         Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists).await,
         Ddl::CreateSecret { name, params, replace, if_not_exists } => crate::ext::create(lake, &name, params, replace, if_not_exists).await,
@@ -1397,6 +1410,14 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
         ensure!(if_exists, "no table {name}");
         return Ok(j!({"table": name, "dropped": false}));
     };
+    let mut d = dropping(lake, name, &meta, purge).await?;
+    lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
+    d.dropped(lake).await
+}
+
+/// The checks every DROP TABLE meets, as the leader drops the table (`dropping`) and as a transaction's DROP TABLE comes
+/// (`txn::kept_ddl`): not a view's own table or one a topic feeds (`table_only`), and read by no view or task.
+pub(crate) async fn droppable(lake: &Lake, name: &str) -> Result<()> {
     table_only(lake, name, "dropped").await?;
     let readers = readers(lake, name).await?;
     if !readers.is_empty() {
@@ -1405,22 +1426,50 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
         let how = if views_only { format!("DROP TABLE {name} CASCADE drops them too, or drop them first") } else { "drop them first".to_string() };
         bail!("{name} is read by {}: {how}", readers.join(", "));
     }
-    let kept = keeps(name, &meta, purge);
+    Ok(())
+}
+
+/// A table's drop worked out by the leader, under the lake's lock, but not written: its checks met (`droppable`), its rows
+/// in files and none coming until it is written (`still`), and the commit's puts and deletes, which `drop_table` commits at
+/// once and a transaction's DROP TABLE writes in the commit that writes the rest of it (step 10, T2: `txn::write_changes`).
+/// Then `dropped`, once that commit is in.
+pub(crate) struct Dropping {
+    pub name: String,
+    pub puts: Vec<(String, Vec<u8>)>,
+    pub gone: Vec<String>,
+    copies: Copies,
+    meta: TableMeta,
+    kept: bool,
+    from: Vec<String>,
+    _held: Option<crate::log::Hold>, // (until it's gone: rows sent since are sent again, to whichever table has the name then)
+}
+
+/// `name`'s drop (`Dropping`), its entry `meta` as the leader read it.
+pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: bool) -> Result<Dropping> {
+    droppable(lake, name).await?;
+    let kept = keeps(name, meta, purge);
     let deleted = crate::sys::deleted(name);
     let _held = match kept {
-        true => Some(still(lake, &[name.to_string(), deleted.clone()]).await?), // (until it's gone: rows sent since are refused)
+        true => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
         false => None,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
-    let copies = crate::delta::Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
+    let copies = Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
     let gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
-    lake.cat.commit(puts, &gone).await?;
-    copies.delete(lake).await;
-    if !kept {
-        crate::seq::drop_owned(lake, &meta).await?; // (a table kept to be undropped keeps its identity's sequences)
+    Ok(Dropping { name: name.to_string(), puts, gone, copies, meta, kept, from, _held })
+}
+
+impl Dropping {
+    /// Its commit is in: its published copies' objects go, and a table not kept to be undropped lets its identity's sequences
+    /// go. The drop's answer.
+    pub(crate) async fn dropped(self, lake: &Lake) -> Result<Value> {
+        self.copies.delete(lake).await;
+        if !self.kept {
+            crate::seq::drop_owned(lake, &self.meta).await?; // (a table kept to be undropped keeps its identity's sequences)
+        }
+        Ok(left_shares(j!({"table": self.name, "dropped": true}), self.from))
     }
-    Ok(left_shares(j!({"table": name, "dropped": true}), from))
 }
 
 /// What a statement on a table leaves alone, for `doing` (the verb its refusal names: "dropped", "renamed", "swapped",
@@ -1700,33 +1749,65 @@ async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
 /// old name reads whatever takes that name next (dbt's rename-and-replace); a share hands out the
 /// renamed table, under the name it had there.
 async fn rename(lake: &Lake, name: &str, to: &str) -> Result<Value> {
-    let name = local(lake, name).ok_or_else(|| anyhow::anyhow!("{name} is an attached lake's: rename it from a node of that lake"))?;
-    let to = match to.split('.').collect::<Vec<_>>()[..] {
-        [t] => join(split(&name).0, t), // (Postgres: the same schema)
-        _ => local(lake, to).ok_or_else(|| anyhow::anyhow!("{to}: a table is renamed within its lake"))?,
-    };
-    let to = new_name(lake, &to).await?;
-    let taken = lake.cat.get::<TableMeta>(&table_key(&to)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(&to)).await?.is_some()
-        || lake.cat.get::<Value>(&crate::views::view_key(&to)).await?.is_some();
-    ensure!(!taken, "{to} exists already");
+    let (name, to) = rename_names(lake, name, to).await?;
+    ensure!(!taken(lake, &to).await?, "{to} exists already");
     unclaimed(lake, &to).await?;
     if let Some(v) = lake.cat.get::<StoredView>(&query_key(&name)).await? {
         made_from(lake, &name, "rename").await?;
         lake.cat.commit(vec![(query_key(&to), json(&v))], &[query_key(&name)]).await?;
         return Ok(j!({"view": name, "renamed": to}));
     }
-    table_only(lake, &name, "renamed").await?;
-    ensure!(!crate::sys::hidden(&name), "{name} is written by Pondra alone");
-    ensure!(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some(), "no table or view {name}");
-    no_followers(lake, &name, "they follow it by name").await?;
+    renamable(lake, &name).await?;
     // Its rows in the log go to files, so none is left under the old name; its changed rows' old
     // versions (`{name}$deleted`) too, or they would show again. Appends wait meanwhile, then go to
     // whatever has the name, or are refused if nothing does.
     let _held = still(lake, &[name.clone(), crate::sys::deleted(&name)]).await?;
-    let (mut puts, gone) = move_entry(lake, &name, &to, |_| {}).await?;
-    puts.extend(crate::shares::tables_moved(lake, &[(name.as_str(), Some(to.as_str()))]).await?.0); // (shared under the name it had)
+    let (puts, gone) = moved(lake, &[(&name, &to)], &[]).await?;
     lake.cat.commit(puts, &gone).await?;
     Ok(j!({"table": name, "renamed": to}))
+}
+
+/// The names `ALTER TABLE name RENAME TO to` means: this lake's `name`, and `to`, in `name`'s schema unless it names one (as
+/// Postgres has it). At once (`rename`) and in a transaction (`txn::kept_ddl`).
+pub(crate) async fn rename_names(lake: &Lake, name: &str, to: &str) -> Result<(String, String)> {
+    let name = local(lake, name).ok_or_else(|| anyhow::anyhow!("{name} is an attached lake's: rename it from a node of that lake"))?;
+    let to = match to.split('.').collect::<Vec<_>>()[..] {
+        [t] => join(split(&name).0, t), // (Postgres: the same schema)
+        _ => local(lake, to).ok_or_else(|| anyhow::anyhow!("{to}: a table is renamed within its lake"))?,
+    };
+    let to = new_name(lake, &to).await?;
+    Ok((name, to))
+}
+
+/// Does the lake have a table or view called `name`? (A sequence's or an index's name: `unclaimed`.)
+pub(crate) async fn taken(lake: &Lake, name: &str) -> Result<bool> {
+    Ok(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
+        || lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some())
+}
+
+/// What a table's rename asks of it, at once (`rename`) and at a transaction's COMMIT (`txn::write_changes`): a table of its
+/// own (not part of a materialized view), not one Pondra writes alone, that nothing follows by name.
+pub(crate) async fn renamable(lake: &Lake, name: &str) -> Result<()> {
+    table_only(lake, name, "renamed").await?;
+    ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
+    ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some(), "no table or view {name}");
+    no_followers(lake, name, "they follow it by name").await
+}
+
+/// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
+/// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
+/// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
+/// appends held (`still`) first.
+pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut puts, mut gone) = (vec![], vec![]);
+    for (from, to) in renames {
+        let (p, g) = move_entry(lake, from, to, |_| {}).await?;
+        puts.extend(p);
+        gone.extend(g);
+    }
+    let moves: Vec<(&str, Option<&str>)> = dropped.iter().map(|d| (*d, None)).chain(renames.iter().map(|(f, t)| (*f, Some(*t)))).collect();
+    puts.extend(crate::shares::tables_moved(lake, &moves).await?.0);
+    Ok((puts, gone))
 }
 
 /// A table's entries under another name (`rename`, `replace`): its entry and its `$deleted` entry move, each with the folder it
@@ -1776,6 +1857,12 @@ async fn swap(lake: &Lake, name: &str, with: &str) -> Result<Value> {
     Ok(j!({"table": a, "swapped": b}))
 }
 
+/// The share that hands table `n` out, if one does: its recipients read its files by name, so a swap or a rewrite
+/// (`replace::add_key`) of it is refused.
+pub(crate) async fn share_of(lake: &Lake, n: &str) -> Result<Option<String>> {
+    Ok(crate::shares::shares(lake).await?.into_iter().find(|(_, s)| s.tables.iter().any(|x| x.table == n)).map(|(s, _)| s))
+}
+
 /// What a swap needs of one of its tables: a table, not a view or part of a materialized view,
 /// that nothing keeps rows derived from, and that no other engine reads or a share hands out.
 async fn swappable(lake: &Lake, n: &str) -> Result<()> {
@@ -1786,7 +1873,7 @@ async fn swappable(lake: &Lake, n: &str) -> Result<()> {
     // (a stored view reads by name, so it keeps working after a swap; what keeps rows derived from the table does not)
     no_followers(lake, n, "they keep rows derived from what it holds").await?;
     // (a share publishes its table as Delta, so its share is named before its publishing)
-    if let Some((s, _)) = crate::shares::shares(lake).await?.into_iter().find(|(_, s)| s.tables.iter().any(|x| x.table == n)) {
+    if let Some(s) = share_of(lake, n).await? {
         bail!("{n} is in share {s}: its recipients read its files by name");
     }
     ensure!(meta.publish.is_empty(), "{n} is published ({}): other engines read its folder, which a swap doesn't move", meta.publish.join(", "));
@@ -1934,6 +2021,26 @@ fn not_held(column: &str, t: &str) -> String {
 /// (`TableMeta::columns`); `names` says what SQL calls it, `dropped` that nothing reads it again.
 /// A type only widens (what every file holds still reads as it). Refused while a view or task
 /// names the table's columns: it would break.
+/// A column whose name says it is the system's (`_row_id`, `_deleted`, a stored name's `~2`…): no ALTER changes it.
+fn system_column(c: &str) -> bool { crate::text::NAMES.contains(&c) || c == "_old_version" || c == "_deleted" || c.contains('~') }
+
+/// What an ALTER of table `name`'s `column` asks first (`alter_column`, and a transaction's, `txn::kept_ddl`): a table not a
+/// materialized view's own, whose columns are its query's, and a column of its own, not the system's.
+pub(crate) async fn column_alterable(lake: &Lake, name: &str, column: &str) -> Result<()> {
+    if let Some(owner) = query_owned(lake, name).await? {
+        bail!("{name} is materialized view {owner}'s: its columns are its query's");
+    }
+    ensure!(!system_column(column), "{column} is a system column: it stays as it is");
+    Ok(())
+}
+
+/// The materialized view whose rows table `name` holds (its own, `{v}_final`, or a run's), if one does: its columns are its query's.
+pub(crate) async fn query_owned(lake: &Lake, name: &str) -> Result<Option<String>> {
+    let owner = name.strip_suffix("_final").unwrap_or(name);
+    let owned = lake.cat.get::<Value>(&crate::views::view_key(owner)).await?.is_some() || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(name))).await?.is_some();
+    Ok(owned.then(|| owner.to_string()))
+}
+
 async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) -> Result<Value> {
     let name = local(lake, table).ok_or_else(|| anyhow::anyhow!("{table} is an attached lake's: ALTER it from a node of that lake"))?;
     if let Change::Place(place) = &change {
@@ -1945,25 +2052,38 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         }
     }
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else { anyhow::bail!("no table {name}") };
-    let owner = name.strip_suffix("_final").unwrap_or(&name);
-    ensure!(lake.cat.get::<Value>(&crate::views::view_key(owner)).await?.is_none() && lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(&name))).await?.is_none(),
-        "{name} is materialized view {owner}'s: its columns are its query's");
-    let system = |c: &str| crate::text::NAMES.contains(&c) || c == "_old_version" || c == "_deleted" || c.contains('~');
-    ensure!(!system(column), "{column} is a system column: it stays as it is");
+    column_alterable(lake, &name, column).await?;
     if let c @ (Change::Default(_) | Change::NotNull(_)) = change {
         return crate::defaults::alter(lake, &name, column, c).await; // (no name or type changes: a view that reads the table doesn't stop it)
     }
     if let Change::Place(place) = change {
         return place_column(lake, &name, m, column, &place).await;
     }
+    let Some(what) = column_changed(lake, &name, &mut m, column, change).await? else { return Ok(j!({"table": name, "unchanged": true})) };
+    let mut puts = vec![(table_key(&name), json(&m))];
+    puts.extend(deleted_follows(lake, &name, &m).await?);
+    lake.cat.commit(puts, &[]).await?;
+    if !m.publish.is_empty() {
+        crate::delta::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
+    }
+    Ok(j!({"table": name, "altered": what}))
+}
+
+/// `RENAME COLUMN a TO b`, `DROP COLUMN [IF EXISTS] a`, `ALTER COLUMN a TYPE t` made to table `name`'s entry `m`, as
+/// `alter_column` makes it at once, but not written: what changed (None: nothing did, a column dropped IF EXISTS that isn't
+/// there or a type it has). A transaction keeps it until COMMIT (step 10, T3b: `txn::kept_ddl`), and the leader makes it again
+/// there on the entry it holds. Refused as at once: a view or task that names the table's columns, a column there or not, a
+/// role a dropped column has, a type that doesn't widen.
+pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, column: &str, change: Change) -> Result<Option<Value>> {
+    let system = system_column;
     // (Postgres's codes for a column a view uses: `rules::alter::used_by`)
-    let readers = readers(lake, &name).await?;
+    let readers = readers(lake, name).await?;
     if !readers.is_empty() {
-        return Err(crate::rules::alter::used_by(&name, &readers, matches!(change, Change::Drop { .. })));
+        return Err(crate::rules::alter::used_by(name, &readers, matches!(change, Change::Drop { .. })));
     }
     let Some(stored) = m.stored(column).map(str::to_string) else {
-        ensure!(matches!(change, Change::Drop { if_exists: true }), crate::rules::alter::no_column(&name, column));
-        return Ok(j!({"table": name, "unchanged": true}));
+        ensure!(matches!(change, Change::Drop { if_exists: true }), crate::rules::alter::no_column(name, column));
+        return Ok(None);
     };
     // (its own: the edits below take the entry; a spec before it too, `TableMeta::specs`, whose files are read, and published,
     // by its columns)
@@ -1972,7 +2092,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         Change::Rename(to) => {
             ensure!(!to.is_empty(), "a column needs a name");
             ensure!(!system(&to), "{to} is a system column's name");
-            ensure!(m.stored(&to).is_none(), crate::rules::alter::has_column(&name, &to));
+            ensure!(m.stored(&to).is_none(), crate::rules::alter::has_column(name, &to));
             m.rename_column(&stored, &to);
             for (_, condition) in &mut m.checks {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
@@ -1987,11 +2107,11 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
                 _ if m.order.as_ref() == Some(&stored) => "order_by",
                 _ => "",
             };
-            ensure!(role.is_empty(), crate::rules::alter::stays(&name, column, role));
-            ensure!(m.live().count() > 1 + usize::from(m.stored("_deleted").is_some()), crate::rules::alter::last_column(&name, column));
+            ensure!(role.is_empty(), crate::rules::alter::stays(name, column, role));
+            ensure!(m.live().count() > 1 + usize::from(m.stored("_deleted").is_some()), crate::rules::alter::last_column(name, column));
             m.cluster.retain(|c| *c != stored);
             m.merge.remove(&stored);
-            crate::constraints::without_column(&mut m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
+            crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
             m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks)
             m.drop_column(&stored);
             j!({"dropped": column})
@@ -2002,7 +2122,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
                 if held.as_deref() != Some(t) {
                     return Err(crate::codes::coded("42804", not_held(column, t)));
                 }
-                return Ok(j!({"table": name, "unchanged": true}));
+                return Ok(None);
             }
             let ctx = datafusion::prelude::SessionContext::new();
             ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
@@ -2011,7 +2131,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
             if let Some(wanted) = declared.filter(|_| old == new) {
                 // A length on text only grows: the rows there were checked against the one it had.
                 match (held.as_deref().and_then(crate::rules::typed::length), crate::rules::typed::length(&wanted)) {
-                    (Some(k), Some(n)) if n == k => return Ok(j!({"table": name, "unchanged": true})),
+                    (Some(k), Some(n)) if n == k => return Ok(None),
                     (Some(k), Some(n)) if n > k => {}
                     (Some(k), _) => return Err(crate::codes::coded("42804", format!("{column} is VARCHAR({k}): its length only grows, since its rows may be {k} characters long (VARCHAR({k}) or more, or TEXT)"))),
                     (None, _) => return Err(crate::codes::coded("42804", format!("{column} can't take a length: a column's length holds only from when it is made, since the rows there were never checked against one (a new {} column can take them: UPDATE … SET new = {column})", wanted.to_uppercase()))),
@@ -2023,7 +2143,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
                     // (a uuid, a length or an enum is text held a way: as text, every row reads as it did, as Postgres casts them)
                     m.hold_column(&stored, None);
                 } else if old == new {
-                    return Ok(j!({"table": name, "unchanged": true}));
+                    return Ok(None);
                 }
                 if !(old == new || widens(&old, &new)) {
                     // (a type of the types section by its own name, a FILE's not its struct: `column_types`)
@@ -2035,41 +2155,27 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
         }
-        Change::Default(_) | Change::NotNull(_) => unreachable!("defaults::alter takes them, above"),
-        Change::Place(_) => unreachable!("place_column takes it, above"),
+        Change::Default(_) | Change::NotNull(_) | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
     };
-    let mut puts = vec![(table_key(&name), json(&m))];
-    let del = crate::sys::deleted(&name);
-    if let Some(mut d) = lake.cat.get::<TableMeta>(&table_key(&del)).await? {
+    Ok(Some(what))
+}
+
+/// The table of table `name`'s replaced rows (`sys::deleted`), if it has one, with `m`'s columns (`follow_columns`): its put,
+/// to go in the commit with `m`.
+pub(crate) async fn deleted_follows(lake: &Lake, name: &str, m: &TableMeta) -> Result<Option<(String, Vec<u8>)>> {
+    let del = crate::sys::deleted(name);
+    Ok(lake.cat.get::<TableMeta>(&table_key(&del)).await?.map(|mut d| {
         // (its replaced rows' table follows: the same columns, before its `_old_version`)
-        d.follow_columns(&m);
-        puts.push((table_key(&del), json(&d)));
-    }
-    lake.cat.commit(puts, &[]).await?;
-    if !m.publish.is_empty() {
-        crate::delta::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
-    }
-    Ok(j!({"table": name, "altered": what}))
+        d.follow_columns(m);
+        (table_key(&del), json(&d))
+    }))
 }
 
 /// `ALTER TABLE t ALTER COLUMN c FIRST | AFTER b`: the order SQL lists the columns in changes (`TableMeta::set_order`); the
 /// stored order, which every file's field ids are places in, and the files never do. What reads the table's columns by
 /// position keeps reading them as it did, in the same commit (`keep_readers`): a move is never refused for it.
 async fn place_column(lake: &Lake, name: &str, mut m: TableMeta, column: &str, place: &Place) -> Result<Value> {
-    ensure!(m.stored(column).is_some(), crate::rules::alter::no_column(name, column));
-    if let Place::After(b) = place {
-        ensure!(b == column || (m.stored(b).is_some() && b != "_deleted"), crate::rules::alter::no_column(name, b));
-    }
-    let order: Vec<String> = m.sql_names(); // (SQL's names, SQL's order)
-    let new = place.put(&order, column).map_err(|e| crate::codes::coded("42P10", e))?; // (Postgres's invalid column reference)
-    if new == order {
-        return Ok(j!({"table": name, "unchanged": true}));
-    }
-    let was = m.star(); // (what `SELECT *` lists)
-    let stored: Vec<String> = new.iter().map(|c| m.stored(c).expect("a live column").to_string()).collect();
-    m.set_order(stored); // (back as stored: nothing kept)
-    // (what reads it by position keeps reading it as it did, in the same commit: `keep_readers`)
-    let (mut puts, readers) = keep_readers(lake, name, column, was, m.star()).await?;
+    let Some((mut puts, readers)) = column_placed(lake, name, &mut m, column, place).await? else { return Ok(j!({"table": name, "unchanged": true})) };
     puts.push((table_key(name), json(&m)));
     lake.cat.commit(puts, &[]).await?;
     published_after_move(lake, &m, &readers).await?;
@@ -2078,6 +2184,26 @@ async fn place_column(lake: &Lake, name: &str, mut m: TableMeta, column: &str, p
         out["readers"] = j!(readers);
     }
     Ok(out)
+}
+
+/// `ALTER COLUMN c FIRST | AFTER b` made to table `name`'s entry `m`, as `place_column` makes it at once, but not written:
+/// the puts of what reads the table's columns by position (`keep_readers`), and those readers. None: it is there already.
+/// A transaction keeps it until COMMIT when nothing reads the table by position (step 10, T3b: `txn::kept_ddl`).
+pub(crate) async fn column_placed(lake: &Lake, name: &str, m: &mut TableMeta, column: &str, place: &Place) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
+    ensure!(m.stored(column).is_some(), crate::rules::alter::no_column(name, column));
+    if let Place::After(b) = place {
+        ensure!(b == column || (m.stored(b).is_some() && b != "_deleted"), crate::rules::alter::no_column(name, b));
+    }
+    let order: Vec<String> = m.sql_names(); // (SQL's names, SQL's order)
+    let new = place.put(&order, column).map_err(|e| crate::codes::coded("42P10", e))?; // (Postgres's invalid column reference)
+    if new == order {
+        return Ok(None);
+    }
+    let was = m.star(); // (what `SELECT *` lists)
+    let stored: Vec<String> = new.iter().map(|c| m.stored(c).expect("a live column").to_string()).collect();
+    m.set_order(stored); // (back as stored: nothing kept)
+    // (what reads it by position keeps reading it as it did, in the same commit: `keep_readers`)
+    keep_readers(lake, name, column, was, m.star()).await.map(Some)
 }
 
 /// Once columns moved: other engines list them in SQL's order too, the table's and its readers' that list them anew.
@@ -2578,7 +2704,7 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, keep: bool) -> Resu
     let mut copies = vec![];
     for table in &tables {
         if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? {
-            let published = crate::delta::Copies::of(lake, table, meta.folder(table), &meta.publish).await?; // (as `drop_table`'s)
+            let published = Copies::of(lake, table, meta.folder(table), &meta.publish).await?; // (as `drop_table`'s)
             gone.extend(published.keys().chain([table_key(table)]));
             copies.push(published);
         }

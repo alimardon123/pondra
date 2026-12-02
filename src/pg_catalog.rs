@@ -357,7 +357,15 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     // COMMENT ON, as `objects.rs` keeps it (`cm/relation/{name}`, `cm/column/{name}/{stored column}`).
     let notes: BTreeMap<String, String> = lake.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
     let mut rels = vec![];
-    let metas = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    let mut metas = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    // (the tables this session's transaction made: its own listings name them, nobody else's: `txn::made_in`)
+    let (made, dropped) = crate::txn::own_tables_in(lake); // (and none it dropped)
+    let made: Vec<_> = made.into_iter().filter_map(|t| Some((crate::store::table_key(&t), (*crate::txn::made_in(lake, &t)?).clone()))).collect();
+    metas.retain(|(k, _)| !dropped.iter().any(|d| k[2..] == **d) && !made.iter().any(|(m, _)| m == k));
+    if !made.is_empty() {
+        metas.extend(made);
+        metas.sort_by(|a, b| a.0.cmp(&b.0)); // (in the catalog's order, as the scan gives it)
+    }
     let logged = if counts { log_rows(lake, &metas).await? } else { BTreeMap::new() };
     for (k, m) in metas {
         let name = &k[2..];

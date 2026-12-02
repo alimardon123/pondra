@@ -1,0 +1,7 @@
++6_000
+
+The 12-02 audit's fixes in #1127: pondra.from_ossie reading a model's source back from its parse and checking a
+dataset's PONDRA statements against the forms SHOW CREATE writes (H1), pondra.find and pondra.describe calls found on
+the text's tokens (M3), MCP's owners' text quoted and cut (M2). The PR's run 46830755788 measured the module at
+9,828,749 B, 2,749 B over the line of 9,826,000; this puts the line at 9,832,000, 3,251 B above it, the README's 3 KB
+of room.
