@@ -17497,8 +17497,8 @@ def begin():
         word = c.execute("COMMIT").statusmessage
         left = listed(o, f"failed_{tag}")
     t1["alone"] = {"listed": seen, "empty": empty, "failed": failed, "word": word, "left": left}
-    # ... DDL that runs at once, and a COPY FROM STDIN into it, make it at once first, as before step 10 (the notice names it):
-    # nothing refused that ran before. On the leader and on a follower (which reads the table before the COPY writes it)
+    # ... DDL that runs at once makes it at once first, as before step 10 (the notice names it): nothing refused that ran
+    # before. A COPY FROM STDIN into it is kept with it (T4). On the leader and on a follower
     for port, door in ((pga, "leader"), (pgb, "follower")):
         d = f"host=127.0.0.1 port={port} user=u dbname=lake"
         with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
@@ -17525,8 +17525,96 @@ def begin():
         all(t1[d] == {"own": 2, "other": "42P01", "after": [1, 2], "gone": [0, 0]} for d in ("leader", "follower")) and t1["raced"] == {"second": "42P07", "rows": [1]}
     checks["… a COMMIT with no rows makes it, empty; only its transaction lists it before; a failed INSERT into it fails the transaction, whose COMMIT is a ROLLBACK and leaves no table"] = \
         t1["alone"] == {"listed": (1, 0), "empty": 0, "failed": "22P02", "word": "ROLLBACK", "left": 0}
-    checks["… DDL that runs at once (an ALTER of it) and a COPY FROM STDIN into it make it at once first, as before, the notice naming it: ROLLBACK leaves it, altered and empty; COMMIT writes its INSERT's and COPY's rows"] = \
+    checks["… DDL that runs at once (an ALTER of it) makes it at once first, as before, the notice naming it: ROLLBACK leaves it, altered and empty; COMMIT writes its INSERT's and a COPY FROM STDIN's rows into it"] = \
         all(t1[f"at once, {d}"] == {"altered": (0, ["x", "y"]), "named": True, "copied": [1, 2, 3]} for d in ("leader", "follower"))
+    # (step 10, T4) TRUNCATE of several tables, and a COPY FROM STDIN into a plain table, in a transaction are the
+    # transaction's: another session sees the rows as they were until COMMIT, ROLLBACK undoes them, and a COPY that fails
+    # fails the transaction (its COMMIT is a ROLLBACK, writing none of its rows). Out of one, each table's TRUNCATE is its
+    # own. A COPY into a keyed table still runs at once, with the notice. On the leader and on a follower.
+    t4 = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        d, a_, b_, k_ = f"host=127.0.0.1 port={port} user=u dbname=lake", f"tra_{door}_{tag}", f"trb_{door}_{tag}", f"trk_{door}_{tag}"
+        q(f"CREATE TABLE {a_} (id INT)", hp); q(f"CREATE TABLE {b_} (id INT)", hp); q(f"CREATE TABLE {k_} (id INT PRIMARY KEY, v INT)", hp)
+        fill = lambda: (q(f"INSERT INTO {a_} VALUES (1), (2)", hp), q(f"INSERT INTO {b_} VALUES (3)", hp))
+        counts = lambda conn: tuple(conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in (a_, b_))
+        fill()
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"TRUNCATE {a_}, {b_}")
+            mid = (counts(c), counts(o))
+            c.execute("ROLLBACK")
+            undone = counts(o)
+            c.execute("BEGIN")
+            c.execute(f"TRUNCATE TABLE {a_}, {b_}")
+            c.execute("COMMIT")
+            truncated = counts(o)
+            fill()
+            try:
+                c.execute(f"TRUNCATE {a_}, nope_{tag}")  # (no transaction: all or none)
+                typo = "ran"
+            except psycopg.Error as e:
+                typo = e.sqlstate
+            typo = (typo, counts(o))
+            c.execute(f"TRUNCATE {a_}, {b_}")
+            alone = counts(o)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {a_} FROM STDIN") as cp:
+                for i in (4, 5, 6):
+                    cp.write_row((i,))
+            during = (counts(c)[0], counts(o)[0])
+            c.execute("ROLLBACK")
+            rolled = counts(o)[0]
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {a_} VALUES (7)")
+            with c.cursor().copy(f"COPY {a_} FROM STDIN") as cp:
+                for i in (8, 9):
+                    cp.write_row((i,))
+            c.execute(f"DELETE FROM {a_} WHERE id = 8")
+            c.execute("COMMIT")
+            copied = [r[0] for r in o.execute(f"SELECT id FROM {a_} ORDER BY id").fetchall()]
+            kept_quiet = not any("ran at once" in m for m in notes)
+            c.execute("BEGIN")
+            try:
+                with c.cursor().copy(f"COPY {b_} FROM STDIN") as cp:
+                    cp.write(b"10\n11\nnot a number\n")
+                bad = "copied"
+            except psycopg.Error as e:
+                bad = e.sqlstate
+            try:
+                c.execute("SELECT 1")
+                after_bad = "ran"
+            except psycopg.Error as e:
+                after_bad = e.sqlstate
+            word = c.execute("COMMIT").statusmessage
+            left = counts(o)[1]
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
+                cp.write_row((1, 1))
+            c.execute("ROLLBACK")
+            keyed = (o.execute(f"SELECT count(*) FROM {k_}").fetchone()[0], any(m.startswith("COPY ran at once") for m in notes))
+        t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "typo": typo, "alone": alone, "during": during, "rolled": rolled,
+                    "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed}
+    want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "typo": ("42P01", (2, 1)), "alone": (0, 0), "during": (3, 0), "rolled": 0,
+            "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0, "keyed": (1, True)}
+    info["t4"] = t4
+    checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied, and one naming no table (42P01) empties none"] = \
+        all({k: t4[d][k] for k in ("mid", "undone", "truncated", "typo", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "typo", "alone")} for d in ("leader", "follower"))
+    checks["… COPY FROM STDIN into a plain table in a transaction is its own until COMMIT, as an INSERT's rows (no notice): seen there, unseen elsewhere, undone by ROLLBACK, and later statements change its rows"] = \
+        all({k: t4[d][k] for k in ("during", "rolled", "copied", "quiet")} == {k: want[k] for k in ("during", "rolled", "copied", "quiet")} for d in ("leader", "follower"))
+    checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows; a COPY into a keyed table still runs at once, with the notice"] = \
+        all({k: t4[d][k] for k in ("bad", "after", "word", "left", "keyed")} == {k: want[k] for k in ("bad", "after", "word", "left", "keyed")} for d in ("leader", "follower"))
+    # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
+    # each, COMMIT (at scale 1: 100,000 accounts). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits
+    # for VACUUM, step 11) and an ALTER TABLE … ADD PRIMARY KEY of a table with rows (`p`, refused by name): `-I dtg` here.
+    if shutil.which("pgbench"):
+        r = subprocess.run(["pgbench", "-i", "-I", "dtg", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
+        made = r.returncode == 0 and [q(f"SELECT count(*) AS n FROM pgbench_{t}")[0]["n"] for t in ("branches", "tellers", "accounts", "history")]
+        info["pgbench -i"] = {"code": r.returncode, "out": r.stdout[-400:], "err": r.stderr[-800:], "rows": made}
+        checks["pgbench -i -I dtg (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT): 1 branch, 10 tellers, 100,000 accounts"] = made == [1, 10, 100000, 0]
+    else:
+        info["pgbench -i"] = "not installed: not run"
     q(f"CREATE TABLE inc_{tag} (id INT, v INT)"); q(f"INSERT INTO inc_{tag} VALUES (1, 10), (2, 20)")
     with psycopg.connect(dsn, autocommit=True) as c:  # dbt's incremental model: a temp table, a DELETE … USING it, an INSERT from it, COMMIT
         for s in ["BEGIN", f"CREATE TEMP TABLE tmp_{tag} AS SELECT 2 AS id, 200 AS v UNION ALL SELECT 3, 300",
