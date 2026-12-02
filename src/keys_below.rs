@@ -43,7 +43,12 @@
 //! rows as they are (projections, exchanges, filters), or where there is none, under the first such filter of `COSTLY`
 //! conditions or more, and runs just before DataFusion's `FilterPushdown(Post)`.
 //! `KeysUnused`, just after it, takes away each `KeysExec` that no filter came down to, so other plans are as before.
-//! Neither runs on a spread query's slices (as `EarlyProbes`): `KeysExec` is no operator their analysis knows.
+//! Neither runs on a spread query's slices as they are planned (as `EarlyProbes`): `KeysExec` is no operator their
+//! analysis knows, and a join's filter would reach a scan of an earlier step, whose rows it never sees. A step of a
+//! shuffled query runs them on its own plan (`KeysBelow::in_step`), whose exchanges are leaves by then
+//! (`spmd::received`): a join's keys there cut only rows its own step reads. A step runs all its partitions at once
+//! (`spmd::drain`, `scatter`), so a `KeysExec` holding rows till one of its joins is built waits on no partition that
+//! nothing runs.
 //!
 //! A plan reset to run again (`reset_plan_states`: `fresh` keeps a streaming task's plan over a run's new rows, and
 //! runs it over the next run's) has joins that make no filter again, DataFusion's. A `KeysExec` kept the filters it
@@ -368,12 +373,21 @@ fn keep(batch: RecordBatch, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]) -
 }
 
 /// Puts a `KeysExec` under each grouping aggregate on a hash join's probe side (the module's doc).
-#[derive(Debug)]
-pub struct KeysBelow;
+#[derive(Debug, Default)]
+pub struct KeysBelow {
+    step: bool,
+}
+
+impl KeysBelow {
+    /// For one step of a shuffled query, its plan its own (the module's doc): it runs though the plan is spread.
+    pub fn in_step() -> Self {
+        KeysBelow { step: true }
+    }
+}
 
 impl PhysicalOptimizerRule for KeysBelow {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if !config.optimizer.enable_join_dynamic_filter_pushdown || crate::optimize::spread(&plan)? {
+        if !config.optimizer.enable_join_dynamic_filter_pushdown || !self.step && crate::optimize::spread(&plan)? {
             return Ok(plan);
         }
         plan.transform_up(|p| {
@@ -400,6 +414,13 @@ impl PhysicalOptimizerRule for KeysBelow {
     }
 }
 
+/// Whether `plan` passes its input's rows as they are, for the search down a join's probe side: a member's share of a
+/// table too (`spmd::ShareExec`), which a spread step's scans sit under (`KeysBelow::in_step`).
+fn passes(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>()
+        || plan.is::<crate::spmd::ShareExec>()
+}
+
 /// `plan` with a `KeysExec` under the first grouping aggregate reached through operators that pass rows as they
 /// are; None when there is none.
 fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -415,8 +436,7 @@ fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Execu
         let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(a.input().clone(), vec![]));
         return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys])?));
     }
-    let passes = plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>();
-    if !passes {
+    if !passes(plan) {
         return Ok(None);
     }
     let [child] = plan.children()[..] else { return Ok(None) };
@@ -436,8 +456,7 @@ fn under_filter(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Executio
             return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys])?));
         }
     }
-    let passes = plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>();
-    if !passes {
+    if !passes(plan) {
         return Ok(None);
     }
     let [child] = plan.children()[..] else { return Ok(None) };
@@ -623,6 +642,29 @@ mod tests {
         let ((text, rows), (_, plain_rows)) = (plan_and_rows(&ctx, on_value).await, plan_and_rows(&plain, on_value).await);
         assert!(!text.contains("KeysExec"), "no filter comes down through an aggregated value: {text}");
         assert_eq!(rows, plain_rows);
+    }
+
+    /// A spread plan (here every scan a table's share, `spmd::ShareExec`) takes no `KeysExec` as it is planned, and
+    /// does as a step's own plan (`KeysBelow::in_step`).
+    #[cfg(feature = "lake")]
+    #[tokio::test]
+    async fn a_step_of_a_spread_plan_takes_keys_below() {
+        let plain = session(&["keys_below", "keys_unused"]);
+        tables(&plain);
+        let sql = "SELECT few.k, s.total FROM few JOIN (SELECT k, sum(v) AS total FROM many GROUP BY k) s ON few.k = s.k";
+        let plan = plain.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let share = |p: Arc<dyn ExecutionPlan>| -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+            match p.children().is_empty() {
+                true => Ok(Transformed::yes(Arc::new(crate::spmd::ShareExec::new(p, "t", 1, 1, None, None)?) as Arc<dyn ExecutionPlan>)),
+                false => Ok(Transformed::no(p)),
+            }
+        };
+        let shared = plan.clone().transform_up(share).data().unwrap();
+        let config = ConfigOptions::clone(plain.state().config_options());
+        let keys = |p: Arc<dyn ExecutionPlan>| p.exists(|p| Ok(p.name() == "KeysExec")).unwrap();
+        assert!(keys(KeysBelow::default().optimize(plan, &config).unwrap()), "one node's plan");
+        assert!(!keys(KeysBelow::default().optimize(shared.clone(), &config).unwrap()), "a spread plan as it is planned");
+        assert!(keys(KeysBelow::in_step().optimize(shared, &config).unwrap()), "a step's own plan");
     }
 
     /// Rows that come before the keys of a join it waits for are held, and checked once the keys are in, its input all in

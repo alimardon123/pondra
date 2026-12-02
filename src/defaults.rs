@@ -58,26 +58,38 @@ fn alone(expr: &str) -> Option<datafusion::logical_expr::Expr> {
 
 /// A node as the write rules' host (`rules::Host`): a CHECK is planned in `BASE`, and a DEFAULT's values in a session of the
 /// lake's own, where `nextval` is the lake's sequence.
-pub struct Node<'a>(pub &'a crate::store::Lake);
+pub struct Node<'a> {
+    lake: &'a crate::store::Lake,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl<'a> Node<'a> {
+    /// The host of a write on `lake`: `now()` in a DEFAULT is the time its values are worked out.
+    pub fn new(lake: &'a crate::store::Lake) -> Self { Node { lake, at: None } }
+
+    /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
+    /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
+    pub fn at(lake: &'a crate::store::Lake, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { lake, at } }
+}
 
 impl crate::rules::Host for Node<'_> {
     fn base(&self) -> &SessionContext { &BASE }
 
-    async fn values(&self, expr: &str, n: usize) -> Result<ArrayRef> {
+    async fn values(&self, expr: &str, n: usize, t: &datafusion::arrow::datatypes::DataType) -> Result<ArrayRef> {
         let calls = crate::seq::calls(expr);
         // (most DEFAULTs run alone, without a query: `fit::values_of`)
         if !calls {
-            if let Some(values) = alone(expr).map(|e| crate::rules::fit::values_of(&BASE, e, n)).transpose()?.flatten() {
-                return Ok(values);
+            if let Some(values) = alone(expr).map(|e| crate::rules::fit::values_of(&BASE, e, n, self.at)).transpose()?.flatten() {
+                return crate::rules::fit::of_type(values, n, t);
             }
         }
         let ctx = copy();
         if calls {
-            crate::seq::register(&ctx, self.0.arc()); // (an identity's `nextval('t_id_seq')`)
+            crate::seq::register(&ctx, self.lake.arc()); // (an identity's `nextval('t_id_seq')`)
         }
         let batches = ctx.sql(&format!("SELECT {expr} AS v FROM range({n})")).await?.collect().await?;
         let rows: Vec<ArrayRef> = batches.iter().map(|b| b.column(0).clone()).collect();
-        Ok(datafusion::arrow::compute::concat(&rows.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?)
+        crate::rules::fit::strict(&datafusion::arrow::compute::concat(&rows.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?, t)
     }
 }
 
@@ -110,8 +122,26 @@ pub use crate::rules::alter::is_null; // (`DEFAULT NULL` is no default: the core
 pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Result<Value> {
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.with_context(|| format!("no table {table}"))?;
+    if let Change::NotNull(true) = change {
+        let stored = column_of(table, &m, column)?;
+        return set_not_null(lake, table, column, &stored, m).await;
+    }
+    changed(lake, table, &mut m, column, change).await?;
+    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
+    Ok(json!({"table": table, "column": column}))
+}
+
+/// The stored name of table `table`'s `column` (entry `m`), whose DEFAULT or NOT NULL changes: not an identity column's.
+fn column_of(table: &str, m: &TableMeta, column: &str) -> Result<String> {
     let stored = m.stored(column).map(str::to_string).with_context(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
     ensure!(!m.col(&stored).is_some_and(|c| c.identity.is_some()), "{column} is an identity column: its values come from its sequence, not a DEFAULT or NULL");
+    Ok(stored)
+}
+
+/// `alter`'s SET DEFAULT, DROP DEFAULT or DROP NOT NULL, made to table `table`'s entry `m` and written by the caller: `alter`
+/// at once, or a transaction's commit (step 10, T3: `txn::kept_ddl` keeps it, the leader makes it again in `write_changes`).
+pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, change: Change) -> Result<()> {
+    let stored = column_of(table, m, column)?;
     match change {
         Change::Default(None) => {
             m.set_default(&stored, None); // (none there is no error)
@@ -126,11 +156,9 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
             ensure!(!m.key.contains(&stored), "{column} is {table}'s key: a key is never NULL");
             m.set_not_null(&stored, false);
         }
-        Change::NotNull(true) => return set_not_null(lake, table, column, &stored, m).await,
-        _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs)"),
+        _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs), and SET NOT NULL to `alter`"),
     }
-    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
-    Ok(json!({"table": table, "column": column}))
+    Ok(())
 }
 
 /// SET NOT NULL, as `constraints.rs` adds an enforced UNIQUE: the column is NOT NULL from now on,
@@ -202,7 +230,7 @@ mod tests {
     #[tokio::test]
     async fn a_defaults_values_alone_are_its_querys() {
         use datafusion::arrow::array::AsArray;
-        let worked = |e: &str| alone(e).and_then(|x| crate::rules::fit::values_of(base(), x, 3).unwrap());
+        let worked = |e: &str| alone(e).and_then(|x| crate::rules::fit::values_of(base(), x, 3, None).unwrap().map(|v| v.into_array(3).unwrap()));
         let queried = |e: String| async move {
             let b = copy().sql(&format!("SELECT {e} AS v FROM range(3)")).await.unwrap().collect().await.unwrap();
             datafusion::arrow::compute::concat(&b.iter().map(|b| b.column(0).as_ref()).collect::<Vec<_>>()).unwrap()

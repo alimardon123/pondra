@@ -174,6 +174,29 @@ A view that runs its query again follows any change. To change a view's query,
 view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
 </Aside>
 
+### See how it would be kept
+
+`EXPLAIN CREATE MATERIALIZED VIEW` says how a view would be kept, and why, and makes nothing. Each row
+says one thing: `kept` (from each change, by key, or run whole, and why), `key` (the groups it keeps
+a row of), `refuses` (a change of its source it couldn't follow) and `check` (each of its checks).
+
+```sql
+EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
+  SELECT page, max(amount) AS most FROM clicks GROUP BY page;
+```
+
+```text
+plan_type  plan
+kept       from each change: a write's rows are worked into it in the write's own commit
+key        page: one row each, most (max) combined as they are read
+refuses    an UPDATE or DELETE of clicks: the view keeps a min or max
+```
+
+`EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` also runs its query once over the rows there are now, and
+keeps nothing: it adds the rows the view would hold, the rows each check would drop (or that would
+make `CREATE` refuse it), the time and the bytes read. Postgres's makes the table; this one never
+does, as a statement that makes something can't be taken back.
+
 ### From a frame
 
 A [frame](/pondra/guides/dataframes/) becomes a view the same way:

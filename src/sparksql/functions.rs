@@ -4,7 +4,7 @@ use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::arrow::array::{ArrayRef, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, StringArray};
 use datafusion::arrow::datatypes::IntervalUnit;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -23,11 +23,18 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::engine::Functions>().add("spark", add);
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::pass());
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::tree_pass());
+        r.section_mut::<crate::passes::Passes>().add(super::rules::pass()); // (Spark's functions that are Pondra's SQL: `rules.rs`)
+        r.section_mut::<crate::front::Trees>().add(super::rules::tree_pass());
+        r.section_mut::<crate::passes::Passes>().add(crate::sparksql::schemas_pass());
+        r.section_mut::<crate::front::Trees>().add(crate::sparksql::schemas_tree_pass());
         r.section_mut::<crate::languages::Languages>().add(&crate::sparksql::LANGUAGE);
     },
 };
 
 fn add(ctx: SessionContext) -> SessionContext {
+    // (what one value built whole outside the pool may hold, as string_agg's group: sequence's arrays, an XML document's
+    // nodes; 12-02 audit M8)
+    let cap = crate::string_agg::cap(ctx.state_ref().read().config());
     let more = spark_functions();
     more.scalar.iter().chain(&more.shared).for_each(|f| { ctx.register_udf(f.clone()); });
     more.aggregate.iter().for_each(|f| { ctx.register_udaf(f.clone()); });
@@ -36,12 +43,13 @@ fn add(ctx: SessionContext) -> SessionContext {
     FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
     ctx.register_udf(ScalarUDF::new_from_impl(Mask::new()));
     [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
-    ["spark_try_element_at", "spark_element_at"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
+    ["spark_try_element_at", "spark_element_at", "spark_subscript"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
+    [false, true].into_iter().for_each(|zero_based| ctx.register_udf(ScalarUDF::new_from_impl(SparkIndex::new(zero_based))));
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
-    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
@@ -56,10 +64,15 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkReverse::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConcat::new())); // (in place of datafusion_spark's, renamed: arrays too)
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkDecode::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkEncode::new()));
     [false, true].into_iter().for_each(|lenient| { ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkValidateUtf8::new(lenient))); });
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
     ctx.register_udaf(super::moments::SparkProduct::udaf());
+    super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a, cap))); });
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new(cap)));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkSchemaOfXml::new(cap)));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkToXml::new()));
     ctx
 }
 
@@ -94,27 +107,53 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
-    names.extend(["reverse", "decode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
+    names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
+    names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
+    names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
+    names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
     Spark {
-        scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
+        scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone() })).collect(), // (as Spark 4 runs them: `Renamed`)
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
         shared: shared.iter().map(renamed).collect(),
         names,
     }
 }
 
-/// Spark's version of a function DataFusion has too, under a name of its own (`spark_floor`):
-/// everything as Spark's, but the name.
+/// Spark's version of a function DataFusion has too, under a name of its own (`spark_floor`), and each of Spark's others
+/// under its own: everything as Spark's, but the name, run as Spark 4 runs it by default, with ANSI mode on (PySpark
+/// 4.0.1's `spark.sql.ansi.enabled` is `true`): `elt` past its values raises, as do `abs`, `mod`, `pmod`, `negative` and
+/// `round` where they overflow, and `size` of NULL is NULL (its -1 is Spark's legacy, with ANSI off). The session's own
+/// setting is DataFusion's, for Pondra's SQL, and stays off.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Renamed {
     name: String,
     inner: Arc<ScalarUDF>,
 }
 
+/// Spark's `size`, whose NULL `Renamed` keeps.
+const SIZE: &str = "size";
+
 fn renamed(f: &Arc<ScalarUDF>) -> ScalarUDF {
     ScalarUDF::new_from_impl(Renamed { name: format!("spark_{}", f.name()), inner: f.clone() })
+}
+
+/// datafusion-spark's ANSI errors as Spark names them: an index past `elt`'s values is `[INVALID_ARRAY_INDEX]` and an
+/// overflow (`abs`, `negative`, `mod`…) `[ARITHMETIC_OVERFLOW]`, both SQLSTATE 22003, as PySpark 4.0.1's are.
+fn spark_error(e: datafusion::common::DataFusionError) -> datafusion::common::DataFusionError {
+    let m = e.message().into_owned();
+    let m = m.strip_prefix("Compute error: ").unwrap_or(&m); // (Arrow's kind of error, not Spark's words)
+    let said = if m.starts_with('[') {
+        return e;
+    } else if m.contains(" is out of bounds. The array has ") {
+        format!("[INVALID_ARRAY_INDEX] {m} Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.")
+    } else if m.to_lowercase().contains("overflow") {
+        format!("[ARITHMETIC_OVERFLOW] {m}")
+    } else {
+        return e;
+    };
+    datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", said)))
 }
 
 impl ScalarUDFImpl for Renamed {
@@ -127,11 +166,31 @@ impl ScalarUDFImpl for Renamed {
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
         self.inner.return_type(types)
     }
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+    fn aliases(&self) -> &[String] {
+        if self.name == self.inner.name() { self.inner.aliases() } else { &[] } // (a renamed one is reached by Spark's names: `Spark::names`)
     }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
-        self.inner.invoke_with_args(args)
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
+        let field = self.inner.return_field_from_args(args)?;
+        Ok(match self.inner.name() == SIZE && !field.is_nullable() {
+            true => Arc::new(field.as_ref().clone().with_nullable(true)), // (NULL of NULL)
+            false => field,
+        })
+    }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        if !args.config_options.execution.enable_ansi_mode {
+            let mut ansi = args.config_options.as_ref().clone();
+            ansi.execution.enable_ansi_mode = true;
+            args.config_options = Arc::new(ansi);
+        }
+        if self.inner.name() != SIZE {
+            return self.inner.invoke_with_args(args).map_err(spark_error);
+        }
+        let (of, n) = (args.args[0].clone(), args.number_rows);
+        let sizes = self.inner.invoke_with_args(args).map_err(spark_error)?.to_array(n)?;
+        let of = of.to_array(n)?;
+        let nulls = datafusion::arrow::buffer::NullBuffer::union(sizes.nulls(), of.logical_nulls().as_ref());
+        let sizes = sizes.to_data().into_builder().nulls(nulls).build()?;
+        Ok(ColumnarValue::Array(datafusion::arrow::array::make_array(sizes)))
     }
     fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
         self.inner.coerce_types(types)
@@ -406,8 +465,9 @@ fn unbase64(s: &str) -> Option<Vec<u8>> {
 /// Spark's `try_element_at(collection, extraction)` as `spark_try_element_at`: of an array, the element at a 1-based index
 /// (a negative one counts from the end), NULL where there is none (0 and out of range); of a map, the value at the key, NULL
 /// when the key is absent. Simplified to DataFusion's `array_element`, and of a map to `map_extract` then `array_element`
-/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is the same
-/// one as `spark_element_at`, Spark's answer without ANSI (NULL past the end), but for index 0, NULL here where Spark raises.
+/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is
+/// `spark_element_at`, and its `a[i]` `spark_subscript` (an array's index from 0): each an error past an array's end (and
+/// at `element_at`'s 0), as Spark's in ANSI mode, its default (`SparkIndex`); of a map, the same lookup.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TryElementAt {
     name: &'static str,
@@ -472,7 +532,12 @@ impl ScalarUDFImpl for TryElementAt {
         let call = |f: Arc<ScalarUDF>, args: Vec<Expr>| Expr::ScalarFunction(ScalarFunction::new_udf(f, args));
         let element = datafusion::functions_nested::extract::array_element_udf();
         Ok(ExprSimplifyResult::Simplified(match info.get_data_type(&collection)? {
-            DataType::List(_) | DataType::LargeList(_) => call(element, vec![collection, cast(extraction, DataType::Int64)]),
+            DataType::List(_) | DataType::LargeList(_) if self.name == "spark_try_element_at" => call(element, vec![collection, cast(extraction, DataType::Int64)]),
+            DataType::List(_) | DataType::LargeList(_) => {
+                let size = cast(call(datafusion::functions_nested::cardinality::cardinality_udf(), vec![collection.clone()]), DataType::Int64);
+                let index = Arc::new(ScalarUDF::new_from_impl(SparkIndex::new(self.name == "spark_subscript")));
+                call(element, vec![collection, call(index, vec![size, cast(extraction, DataType::Int64)])])
+            }
             DataType::Map(entries, _) => {
                 let (key, _) = map_types(&entries).ok_or_else(|| datafusion::common::DataFusionError::Plan(format!("{short}: a map's entries are a struct of its key and value")))?;
                 let found = call(datafusion::functions_nested::map_extract::map_extract_udf(), vec![collection, cast(extraction, key)]);
@@ -480,6 +545,56 @@ impl ScalarUDFImpl for TryElementAt {
             }
             _ => lit(ScalarValue::Null),
         }))
+    }
+}
+
+/// An array's index as Spark's ANSI mode takes it, as the 1-based one `array_element` takes (`spark_index(size, index)`):
+/// `element_at`'s (`spark_element_index`), from 1 and from the end where negative, and `a[i]`'s (`spark_subscript_index`),
+/// from 0. Past either end, or `element_at`'s 0, an error with Spark's words (22003, as Spark's SQLSTATE); NULL in, NULL out.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkIndex {
+    zero_based: bool,
+    signature: Signature,
+}
+
+impl SparkIndex {
+    fn new(zero_based: bool) -> SparkIndex {
+        SparkIndex { zero_based, signature: Signature::exact(vec![DataType::Int64, DataType::Int64], Volatility::Immutable) }
+    }
+
+    /// The 1-based index of `i` into `n` elements, or Spark's error.
+    fn index(&self, n: i64, i: i64) -> std::result::Result<i64, String> {
+        match (self.zero_based, i) {
+            (true, i) if (0..n).contains(&i) => Ok(i + 1),
+            (true, i) => Err(format!("[INVALID_ARRAY_INDEX] The index {i} is out of bounds. The array has {n} elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.")),
+            (false, 0) => Err("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).".into()),
+            (false, i) if i.unsigned_abs() <= n.unsigned_abs() => Ok(i),
+            (false, i) => Err(format!("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index {i} is out of bounds. The array has {n} elements. Use `try_element_at` to tolerate accessing element at invalid index and return NULL instead.")),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkIndex {
+    fn name(&self) -> &str {
+        if self.zero_based { "spark_subscript_index" } else { "spark_element_index" }
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(DataType::Int64)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        use datafusion::arrow::array::{AsArray, Int64Array};
+        use datafusion::arrow::datatypes::Int64Type;
+        let rows = args.number_rows;
+        let arrays = args.args.iter().map(|a| a.to_array(rows)).collect::<datafusion::common::Result<Vec<_>>>()?;
+        let (sizes, indexes) = (arrays[0].as_primitive::<Int64Type>(), arrays[1].as_primitive::<Int64Type>());
+        let out: Int64Array = sizes.iter().zip(indexes.iter())
+            .map(|(n, i)| n.zip(i).map(|(n, i)| self.index(n, i)).transpose())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", e))))?;
+        Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
 
@@ -1034,6 +1149,46 @@ mod tests {
         assert!(refused.contains("year(bigint): Spark's year takes a date, a timestamp or text of one"), "{refused}");
     }
 
+    /// Spark's functions run as Spark 4 runs them, with ANSI mode on (`Renamed`): `elt` past its values and `abs` of the
+    /// least INT raise, as PySpark 4.0.1's do; `size` of NULL is NULL, of an array its length; the rest are as they were.
+    #[tokio::test]
+    async fn spark_s_functions_run_with_ansi_on() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [
+            ("SELECT elt(4, 'a', 'b')", "[INVALID_ARRAY_INDEX] The index 4 is out of bounds. The array has 2 elements. Use the SQL function `get()`"),
+            ("SELECT spark_abs(CAST(-2147483648 AS INT))", "[ARITHMETIC_OVERFLOW] Int32 overflow on abs"),
+        ] {
+            let e = text_of(&ctx, sql).await.err().map(|e| anyhow::anyhow!(e)).unwrap_or_else(|| anyhow::anyhow!(""));
+            assert!(e.to_string().contains(said), "{sql}: {e}");
+            assert_eq!(crate::codes::of(&e), "22003", "{sql}: Spark's SQLSTATE");
+        }
+        for (sql, said) in [
+            ("SELECT elt(2, 'a', 'b')", "b"),
+            ("SELECT size(CAST(NULL AS INT[]))", "NULL"),
+            ("SELECT size(make_array(1, 2))", "2"),
+            ("SELECT size(map(['a'], [1]))", "1"),
+            ("SELECT spark_abs(-3)", "3"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
+        }
+    }
+
+    /// `spark_wall` reads a timestamp's wall-clock time in a zone, and leaves anything else as it was: a date, text, and a
+    /// number that a cast to text reads (`CAST(n AS STRING)` in a session zone, through F or Spark SQL's text).
+    #[tokio::test]
+    async fn a_wall_clock_time_is_a_timestamp_s_only() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [
+            ("SELECT CAST(spark_wall(TIMESTAMP '2024-01-02 07:00:00', 'America/Los_Angeles') AS VARCHAR)", "2024-01-01T23:00:00"),
+            ("SELECT CAST(spark_wall(5, 'America/Los_Angeles') AS VARCHAR)", "5"),
+            ("SELECT spark_wall(DATE '2024-01-02', 'PST')", "2024-01-02"),
+            ("SELECT spark_wall('2024-01-02 07:00', 'PST')", "2024-01-02 07:00"),
+            ("SELECT spark_wall(true, 'PST')", "true"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
+        }
+    }
+
     /// The first value of a query's first column as text (`NULL` where it is NULL).
     async fn text_of(ctx: &datafusion::prelude::SessionContext, sql: &str) -> datafusion::common::Result<String> {
         use datafusion::arrow::array::Array;
@@ -1100,6 +1255,22 @@ mod tests {
         assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({map}, 'c')")).await.unwrap(), "NULL");
         assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({array}, 2)")).await.unwrap(), "b"); // (Spark's element_at, the same lookup)
         assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({map}, 'b')")).await.unwrap(), "2.0");
+        // (element_at past an array's end, or at 0, and a[i] from 0, past either end: errors, as Spark's in ANSI mode, its
+        // default; a map's missing key is NULL either way; a NULL array NULL)
+        let error = |sql: String| {
+            let ctx = &ctx;
+            async move { text_of(ctx, &sql).await.err().map(|e| e.to_string()).unwrap_or_default() }
+        };
+        assert!(error(format!("SELECT spark_element_at({array}, 4)")).await.contains("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index 4 is out of bounds. The array has 3 elements."));
+        assert!(error(format!("SELECT spark_element_at({array}, 0)")).await.contains("[INVALID_INDEX_OF_ZERO]"));
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({array}, -3)")).await.unwrap(), "a");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({array}, 0)")).await.unwrap(), "a");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({array}, 2)")).await.unwrap(), "c");
+        assert!(error(format!("SELECT spark_subscript({array}, 3)")).await.contains("[INVALID_ARRAY_INDEX] The index 3 is out of bounds. The array has 3 elements."));
+        assert!(error(format!("SELECT spark_subscript({array}, -1)")).await.contains("[INVALID_ARRAY_INDEX] The index -1"));
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({map}, 'c')")).await.unwrap(), "NULL");
+        assert_eq!(text_of(&ctx, "SELECT spark_subscript(CAST(NULL AS INT[]), 5)").await.unwrap(), "NULL");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({array}, 4)")).await.unwrap(), "NULL");
         let named = text_of(&ctx, "SELECT spark_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(named.contains("element_at(collection, extraction) takes an array or a map, not bigint") && !named.contains("try_"), "{named}");
         let not_a_collection = text_of(&ctx, "SELECT spark_try_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();

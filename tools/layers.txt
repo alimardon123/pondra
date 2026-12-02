@@ -101,6 +101,7 @@ branch engine
 backup engine
 casts engine
 change engine
+change_feed engine
 follow engine
 constraints engine
 copy engine
@@ -117,6 +118,7 @@ eager engine
 engine engine
 expander engine
 explain engine
+explain_view engine
 ext engine
 ext_names engine
 table_formats engine
@@ -127,6 +129,7 @@ find engine
 describe engine
 measure_query engine
 finish engine
+few_groups engine
 fresh engine
 friendly engine
 front engine
@@ -139,6 +142,7 @@ history engine
 host engine
 hot engine
 in_task engine
+in_turn engine
 index engine
 intervals engine
 json_rows engine
@@ -166,6 +170,7 @@ pages engine
 panics engine
 past engine
 past_names engine
+view_check engine
 path engine
 protect engine
 query engine
@@ -244,6 +249,8 @@ pattern extensions:match_recognize
 mcp extensions:mcp
 measures extensions:semantic
 behind extensions:semantic
+publish extensions:semantic
+ossie extensions:semantic
 pg extensions:postgres
 pg_bytea extensions:postgres
 pg_casts extensions:postgres

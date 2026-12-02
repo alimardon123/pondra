@@ -253,7 +253,7 @@ impl App {
     /// so do a session's queries while it holds temporary secrets, which only this node has.
     /// `here_only_for`, for a query planned for `scope`.
     pub async fn here_only_for(&self, query: &str, scope: &crate::rights::Scope) -> bool {
-        crate::query::sent() || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
+        crate::query::sent() || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
             || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await)
     }
 
@@ -567,15 +567,15 @@ impl App {
 
     /// A one-off writer's last steps (`Node::finish`: a guest that led the lake for its statement), what a node's loops
     /// would do, done here once each is due, since no node may ever run this lake. Under both bounds a write costs what
-    /// it did. The catalog's level 0: each one-off writer's stop leaves a file there, and once `CATALOG_FILES` wait, this
-    /// one compacts them before it lets go (the stop's flush waits on a full level 0, 10 s a write). The log: past what
+    /// it did. The catalog's level 0: each one-off writer's stop leaves a file there, and once its store says it is
+    /// crowded (`Kv::crowded`), this one compacts them before it lets go (the stop's flush waits on a full level 0, 10 s a
+    /// write). The log: past what
     /// is tiered it grows a segment a write, and every later reader replays it; once it holds `LONG_SEGMENTS` segments
     /// or `LONG_ROWS` rows, this one tiers it, as a node's round does (no Parquet file a write under that).
     pub async fn tidy_one_off(&self) -> anyhow::Result<u64> {
-        const CATALOG_FILES: usize = 32; // (of the 64 a flush waits at: `kv::slate`)
         const LONG_SEGMENTS: u64 = 64;
         const LONG_ROWS: u64 = 100_000;
-        if self.lake.cat.waiting() >= CATALOG_FILES {
+        if self.lake.cat.crowded() {
             // (and the write-ahead-log objects the writers before it left, once a minute old, are cleared with it)
             self.lake.cat.tidy(8, Duration::from_secs(60), true).await?;
         }
@@ -617,7 +617,7 @@ impl App {
             Some(seq) => {
                 crate::views::fill_all(self).await?; // (the leader: views filled from the rows already there)
                 crate::views::join_all(&self.lake, self.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await?; // (and stream joins)
-                crate::rerun::run_all(&self.lake, seq, &self.lock).await // (and views kept by key: each in a task of its own)
+                crate::rerun::run_all(self, seq).await // (and views kept by key: each in a task of its own)
             }
             None => Ok(()),
         }

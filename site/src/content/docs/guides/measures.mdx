@@ -413,3 +413,228 @@ join onto a view takes the view's `PRIMARY KEY` as a key.
 To find every measure and key in a lake, use `pondra.find` (see the [system tables](/pondra/sql/system-tables/#parts-and-finding-things)),
 or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
 To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).
+
+## Draw the schema
+
+`SHOW CREATE SCHEMA` writes a schema again as SQL. With `WITH (format = 'mermaid')` it draws it instead, as one
+[Mermaid](https://mermaid.js.org/syntax/entityRelationshipDiagram.html) `erDiagram` in its `definition`, which GitHub,
+GitLab and most Markdown viewers draw.
+
+```sql
+CREATE SCHEMA shop;
+CREATE TABLE shop.customers (id BIGINT, email VARCHAR, PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED);
+CREATE TABLE shop.orders (id BIGINT, customer_id BIGINT, amount DOUBLE, PRIMARY KEY (id) NOT ENFORCED,
+  FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED);
+CREATE VIEW shop.sales AS SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
+SHOW CREATE SCHEMA shop WITH (format = 'mermaid');
+```
+
+Its `definition`:
+
+```text
+erDiagram
+    customers
+    orders
+    orders }o..|| customers : "orders_customer_id_fkey"
+```
+
+- `level = 'conceptual'`, the default, draws the tables and views that have a key or a link, and their links.
+- `level = 'logical'` draws every table and view of the schema with its columns and their types. A column of a key
+  is marked `PK` (`UK` for a `UNIQUE` one), a link's column `FK`, and a measure shows its expression.
+- A link is drawn many to one, or one to one when its columns are its own table's key; solid when its table's key
+  holds its columns, dashed when not. Whether a column may be NULL isn't drawn.
+- A link to a table of another schema draws that table by its name, with nothing inside.
+- What is drawn is what you may see: a column you may not read isn't drawn, and neither is a key or link that names one.
+- `format = 'sql'` is the default and gives the statements, as `SHOW CREATE SCHEMA shop` does. A `level` with it is
+  refused (`42601`), and so is an unknown format or level (`22023`) or a format for a kind it doesn't draw (`0A000`).
+  `pondra.kinds` lists every other format (`WHERE "is" = 'format'`), with the `SHOW CREATE` statements that take it.
+
+```sql
+SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical');
+```
+
+```text
+erDiagram
+    customers {
+        bigint id PK
+        varchar email UK
+    }
+    orders {
+        bigint id PK
+        bigint customer_id FK
+        double amount
+    }
+    sales {
+        bigint customer_id
+        double revenue "measure sum(amount)"
+    }
+    orders }o..|| customers : "orders_customer_id_fkey"
+```
+
+## Write it as an Ossie model
+
+[Apache Ossie](https://ossie.apache.org/) (incubating) is the open format other tools read a semantic model in: YAML
+of datasets, their fields and keys, the relationships between them, and metrics. `WITH (format = 'ossie')` writes a
+schema as one, or `SHOW CREATE VIEW v WITH (format = 'ossie')` one view.
+
+```sql
+SHOW CREATE SCHEMA shop WITH (format = 'ossie');
+```
+
+```yaml
+# Apache Ossie 0.3.0.dev0: schema shop of database lake, written by Pondra
+version: 0.3.0.dev0
+name: shop
+datasets:
+- name: customers
+  source: lake.shop.customers
+  primary_key:
+  - id
+  unique_keys:
+  - - email
+  fields:
+  - name: id
+    expression:
+      sql: id
+    datatype: Integer
+  - name: email
+    expression:
+      sql: email
+    datatype: String
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE TABLE shop.customers (
+          id BIGINT,
+          email VARCHAR,
+          CONSTRAINT customers_pkey PRIMARY KEY (id) NOT ENFORCED,
+          CONSTRAINT customers_email_key UNIQUE (email) NOT ENFORCED
+        );
+- name: orders
+  source: lake.shop.orders
+  primary_key:
+  - id
+  fields:
+  - name: id
+    expression:
+      sql: id
+    datatype: Integer
+  - name: customer_id
+    expression:
+      sql: customer_id
+    datatype: Integer
+  - name: amount
+    expression:
+      sql: amount
+    datatype: Float
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE TABLE shop.orders (
+          id BIGINT,
+          customer_id BIGINT,
+          amount DOUBLE,
+          CONSTRAINT orders_pkey PRIMARY KEY (id) NOT ENFORCED,
+          CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES shop.customers(id) NOT ENFORCED
+        );
+- name: sales
+  source: lake.shop.orders
+  fields:
+  - name: customer_id
+    expression:
+      sql: customer_id
+    datatype: Integer
+  metrics:
+  - name: revenue
+    expression:
+      sql: sum(source.amount)
+    datatype: Float
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE VIEW shop.sales AS
+        SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
+relationships:
+- name: orders_customer_id_fkey
+  from: orders
+  to: customers
+  from_columns:
+  - customer_id
+  to_columns:
+  - id
+```
+
+- The model is the schema: its comment is the `description`, and its instructions, synonyms and questions are the
+  `ai_context`.
+- Each table and view is a dataset, its key facts its `primary_key` and `unique_keys`, each column that isn't a measure
+  a field with its `datatype`.
+- A view with measures over one table is written over that table, as Ossie means a model: the table (with the view's
+  `WHERE`, as a query) is its `source`, each field is its expression and each measure a metric of its aggregate,
+  the table's columns written `source.c` and a measure it names written out. A view with measures over a join is its
+  own `source`, each measure `AGG(source.m)`.
+- Links between the schema's tables are its `relationships`. One to a table of another schema can't be, and the
+  document's head says so in a comment, as it says anything else it leaves out.
+- Each dataset carries the statements that make it again (labels, formats, tags and questions too) under
+  `nonportable_extensions`, vendor `PONDRA`, which other tools keep as they are.
+- What is written is what you may see, as for the diagram, and a view's code only if you may see code.
+- The version written is the spec's current draft, `0.3.0.dev0`. `format = 'ossie'` takes no `level` (`42601`).
+
+### Read a model in
+
+`pondra.from_ossie('<document>' [, into => 'schema'])` reads an Ossie document, YAML or JSON, and gives the statements
+that make it here: one row for each thing it holds, with its `kind`, its `item`, its `outcome` (`kept`, `changed` or
+`dropped`), the `reason`, and the `statement`. Nothing runs: read the rows, then run the statements.
+
+```sql
+SELECT outcome, item, coalesce(statement, reason) AS what FROM pondra.from_ossie($$
+version: 0.3.0.dev0
+name: web
+datasets:
+  - name: orders
+    source: shop.orders
+    primary_key: [id]
+    fields:
+      - {name: id, expression: {sql: id}}
+      - {name: customer_id, expression: {sql: customer_id}}
+    metrics:
+      - {name: revenue, expression: {sql: SUM(source.amount)}}
+    ai_context:
+      synonyms: [purchases]
+      examples: [Who spends most?]
+$$);
+```
+
+```text
+[{"outcome":"kept","item":"web","what":"CREATE SCHEMA IF NOT EXISTS web"},
+ {"outcome":"kept","item":"web.orders","what":"CREATE VIEW web.orders (PRIMARY KEY (id) NOT ENFORCED) AS SELECT id, customer_id, SUM(source.amount) AS MEASURE revenue FROM shop.orders AS source"},
+ {"outcome":"dropped","item":"web.orders","what":"ai_context's examples: a question here is its words and the query that answers it (ALTER … ADD QUESTION name 'words' AS SELECT …)"},
+ {"outcome":"kept","item":"web.orders","what":"ALTER VIEW web.orders SET (synonyms = ['purchases'])"},
+ {"outcome":"kept","item":"web.orders.id","what":"a column of the view"},
+ {"outcome":"kept","item":"web.orders.customer_id","what":"a column of the view"},
+ {"outcome":"kept","item":"web.orders.revenue","what":"a measure of the view"}]
+```
+
+A row with no `statement` says why in its `reason`: the fields and the metric are in the view's statement, and the
+example question is dropped.
+
+- A dataset becomes a view over its source, which the view names `source`: each field a column, each metric a
+  measure, its keys the view's key facts, its `description` a comment, and its `ai_context` instructions and synonyms
+  (and a field's `label`) what it means.
+- A model's metric of one dataset becomes that dataset's measure (`changed`). One across datasets is `dropped`, saying
+  which it reads: a measure is one view's.
+- A relationship becomes a link, `ALTER VIEW … ADD CONSTRAINT … FOREIGN KEY (…) REFERENCES … NOT ENFORCED`, written
+  from its many side.
+- An example question is `dropped`: a question here is its words and the query that answers it. So is another
+  vendor's `nonportable_extensions`, by the vendor's name, and anything else Ossie holds that nothing here says.
+- Without `into`, a dataset Pondra wrote gives back the statements it was written from, its labels, formats, tags
+  and questions too. With `into`, each one is made from its Ossie parts, in that schema.
+- A document from elsewhere brings no statement of its own. A `source` is a table's name or one query that only
+  reads, written back as it parses; anything else drops its dataset. Statements under vendor `PONDRA` are taken only
+  when each is one `SHOW CREATE` writes for that dataset (its `CREATE`, a `COMMENT ON` it or its columns, an `ALTER`
+  that says what it means); else that row is `dropped` and the dataset is made from its Ossie parts.
+- The older shape is read too (0.1.1's `semantic_model` list, `dialects` and `custom_extensions`). An expression only
+  in another dialect is kept as written and marked `changed`.
+- A document that isn't YAML or JSON is refused (`22P02`), and so is `into` for a document of several models (`22023`).

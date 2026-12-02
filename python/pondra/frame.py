@@ -858,8 +858,8 @@ class Frame:
     def to_view(self, name, temporary=False, materialized=False, replace=None, **options):
         """A view of this frame others read by name: `.sql` files, SQL clients, BI (`db.view(name,
         frame)` is the same). `temporary`: this connection's only; `materialized`: kept up to date
-        as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: window,
-        size_secs, …)."""
+        as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: lateness,
+        refresh, lag, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`)."""
         if options and not materialized:
             raise ValueError(f"{', '.join(options)}: options of a materialized view (materialized=True)")
         if temporary:
@@ -868,8 +868,10 @@ class Frame:
         if self._sent:
             raise ValueError("a view can't keep data sent from Python: write_table it first")
         if materialized:
+            key = options.pop("primary_key", None)
+            key = f" (PRIMARY KEY ({key if isinstance(key, str) else ', '.join(key)}))" if key else ""
             opts = " WITH (" + ", ".join(f"{k} = {_literal(v)}" for k, v in options.items()) + ")" if options else ""
-            self._con._run(f"CREATE MATERIALIZED VIEW {name}{opts} AS {self.sql}", self._params)
+            self._con._run(f"CREATE MATERIALIZED VIEW {name}{key}{opts} AS {self.sql}", self._params)
         else:
             self._con._run(f"CREATE {'OR REPLACE ' if replace is not False else ''}VIEW {name} AS {self.sql}", self._params)
         return self._con.table(name)

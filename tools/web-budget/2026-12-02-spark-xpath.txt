@@ -1,0 +1,7 @@
++4_400
+
+Spark's xpath functions (xpath, xpath_string, xpath_int, … in spark.sql and F) as one Rust rule both doors call
+(#1101), reading XML with quick-xml, which the page didn't hold before. Measured on CI's modules at brotli 11 as
+web_check.mjs runs it: this PR's module (run 46787078764) is wasm 61,340,411 B, 69,843 B over main 6bd92212's 61,270,568
+(run 46782865634); brotli 9,758,994 against 9,732,416, 26.6 KB over. The budget was 9,757,600, so this is the 1.4 KB
+over it plus 3 KB of room.
