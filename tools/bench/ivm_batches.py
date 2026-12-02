@@ -10,6 +10,9 @@ runs once; `load` only inserts, the cost every mode pays, so `kept` less `load` 
 answer and `rerun` less `load` that of finding it again. Each batch records its rows, wall seconds, the engine
 process's CPU seconds (and of them `insert_s`, `insert_cpu_s`, until the last insert is taken; Feldera takes
 it once its views have it) and whether the answer was DuckDB's; each mode its peak resident memory and totals.
+With `--first K`, batch 1 takes parts 1..K at once and each later batch one part: small changes to a big table
+(`--batches 1000 --first 990`: 99% at once, then ten batches of 0.1%), where keeping an answer should cost
+far less than finding it again.
 
 Pondra: one node per mode on port 8291, the parts appended over HTTP as Arrow IPC. Feldera: pipelines
 ivm-q5-kept and ivm-q5-rerun on the pipeline manager at --feldera-api, the parts pushed as Parquet, the
@@ -19,7 +22,7 @@ only when asked for. Fairness: each engine's own process is metered; Feldera's c
 order for every engine. Pondra gets Arrow IPC, Feldera Parquet, DuckDB Arrow in memory.
 
   ivm_batches.py [--sf 10] [--batches 10] [--engines pondra,feldera,duckdb] [--modes kept,rerun,load] [--data DIR]
-                 [--feldera-api URL] [--feldera-workers N]    (PONDRA_BIN: the Pondra binary)
+                 [--first K] [--feldera-api URL] [--feldera-workers N]    (PONDRA_BIN: the Pondra binary)
 
 Written by a Haiku worker, reviewed by the thread
 """
@@ -40,6 +43,7 @@ ARROW = {"content-type": "application/vnd.apache.arrow.stream"}
 TEXT = open(os.path.join(HERE, "tpch-queries", "q5.sql")).read().strip().rstrip(";")
 VIEW = re.sub(r"\s+order\s+by\s[\s\S]*$", "", TEXT, flags=re.I)  # (the view keeps no ORDER BY)
 ANSWER = "SELECT n_name, revenue FROM q5"
+FIRST = 1  # (the parts batch 1 takes: --first)
 
 
 def part_path(data, t, i):
@@ -74,12 +78,14 @@ def ddl(t, data, materialized=False):
 
 
 def batch(data, i):
-    """Batch i's tables in insert order, read and cast: [(table, rows, Arrow table)]."""
+    """Batch i's tables in insert order, read and cast: [(table, rows, Arrow table)]. Batch 1 is parts 1..FIRST,
+    batch i after it part FIRST + i - 1."""
     out = []
+    parts = range(1, FIRST + 1) if i == 1 else [FIRST + i - 1]
     for t in TABLES:
         if i > 1 and t in ONCE:
             continue
-        tab = pq.read_table(part_path(data, t, i))
+        tab = pa.concat_tables([pq.read_table(part_path(data, t, j)) for j in parts if j == 1 or t not in ONCE])
         tab = tab.cast(cast_schema(tab.schema))
         if i == 1 and t in ONCE:
             assert tab.num_rows == ROWS[t], f"{t}: {tab.num_rows} rows, not {ROWS[t]}"
@@ -264,18 +270,21 @@ def main():
     ap.add_argument("--batches", type=int, default=10)
     ap.add_argument("--engines", default="pondra,feldera,duckdb")
     ap.add_argument("--modes", default="kept,rerun,load")
+    ap.add_argument("--first", type=int, default=1, help="parts batch 1 takes at once (default 1)")
     ap.add_argument("--data", help="tpchgen's parts (default /tmp/ivm-tpch-sf{SF}-b{B}; made if missing)")
     ap.add_argument("--feldera-api", default="http://127.0.0.1:8080")
     ap.add_argument("--feldera-workers", type=int, default=os.cpu_count())
     a = ap.parse_args()
+    global FIRST
+    FIRST, n = a.first, a.batches - a.first + 1  # (n batches)
     engines, modes = a.engines.split(","), a.modes.split(",")
     data = a.data or f"/tmp/ivm-tpch-sf{a.sf:g}-b{a.batches}"
     generate(a.sf, a.batches, data)
-    out = {"suite": "tpch-q5-batches", "sf": a.sf, "batches": a.batches, "cores": os.cpu_count()}
+    out = {"suite": "tpch-q5-batches", "sf": a.sf, "batches": n, "parts": a.batches, "first": a.first, "cores": os.cpu_count()}
     try:
-        dk, want = run_duckdb(data, a.batches)  # (the reference, always)
+        dk, want = run_duckdb(data, n)  # (the reference, always)
     except Exception as e:
-        dk, want = err(e), [None] * a.batches
+        dk, want = err(e), [None] * n
     if "duckdb" in engines:
         out["duckdb"] = dk
     if "pondra" in engines:
