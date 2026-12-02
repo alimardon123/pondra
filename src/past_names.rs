@@ -28,6 +28,9 @@ impl Spec {
     pub(crate) fn of(name: &str) -> Result<Spec> {
         Ok(serde_json::from_slice(&B64.decode(name.trim_start_matches("at:"))?)?)
     }
+
+    /// Its table's name, `at:` and base64url of its JSON: what `of` reads.
+    pub(crate) fn name(&self) -> Result<String> { Ok(format!("at:{}", B64.encode(serde_json::to_vec(self)?))) }
 }
 
 /// The front's pass of this module (`passes.rs`): `syntax`, triggered by `AS OF` and `=>`.
@@ -54,6 +57,9 @@ pub fn syntax(sql: &str) -> Cow<'_, str> {
         _ => None,
     };
     let is = |k: usize, kw: Keyword| word(k).is_some_and(|w| w.quote_style.is_none() && w.keyword == kw);
+    if is(0, Keyword::ATTACH) {
+        return Cow::Borrowed(sql); // (`ATTACH shop AS shop_nov1 AT (…)` is its own: `attach_at.rs`)
+    }
     // (the `(` of a subquery in a FROM that the `)` at `k` closes: after FROM, JOIN or a comma, before SELECT or WITH)
     let opening = |k: usize| {
         let mut depth = 0;
