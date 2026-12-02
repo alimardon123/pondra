@@ -43,16 +43,27 @@ def queries(suite, folder):
     return {f"q{int(n[1:-4])}": open(os.path.join(folder, n)).read().strip().rstrip(";") for n in names}
 
 
+def looked(node):
+    """The node's counters and what the nodes sent each other, waited for while a node starts again (a failover mid-gate
+    ends that query's runs, said in its row, not the gate)."""
+    for _ in range(90):
+        try:
+            return driver.metrics(node), driver.moved(NODES)
+        except (OSError, RuntimeError):  # (refused, or a 503 while it starts)
+            time.sleep(2)
+    return driver.metrics(node), driver.moved(NODES)
+
+
 def timed(node, sql, spread):
     """One run: (seconds, rows, how it ran, MB the nodes sent each other, s their steps waited), or the error."""
-    before, (wire0, wait0) = driver.metrics(node), driver.moved(NODES)
+    before, (wire0, wait0) = looked(node)
     t0 = time.time()
     try:
         rows = driver.call(node, "POST", f"/sql?spread={spread}", f"{sql} -- {next(TURN)}".encode(), timeout=A.timeout)
     except Exception as e:  # (a refusal or the timeout: said, and the next query goes on)
         return {"error": str(e)[:300], "s": round(time.time() - t0, 3)}
     took = round(time.time() - t0, 3)
-    after, (wire1, wait1) = driver.metrics(node), driver.moved(NODES)
+    after, (wire1, wait1) = looked(node)
     ran = lambda m: after.get(f"pondra_{m}_queries_total", 0) > before.get(f"pondra_{m}_queries_total", 0)
     how = "shuffled" if ran("shuffled") else "gathered" if ran("spread") else "one node"
     return {"s": took, "rows": rows, "how": how, "wire_mb": round((wire1 - wire0) / 1e6, 1), "wait_s": round(wait1 - wait0, 3)}

@@ -8,6 +8,7 @@
 # On the client VM in ~/pondra (gcp.sh sync; duckdb and pyarrow in $PY's venv). TPC-H is made on the nodes
 # (tpch_parts.sh), TPC-DS on the client by DuckDB (tpcds_check.py prepare) while TPC-H runs. Results in ~/out/gate/
 # (and the bucket's out/): gate-tpch.json and gate-tpcds.json, each node's log and the fallbacks it logged.
+# Both lakes are removed at the end, so a rerun of some queries (steps_gate.py --only) loads its suite again (--load).
 set -uo pipefail
 cd ~/pondra
 . ./env.sh; export PONDRA_ADMIN_TOKEN
