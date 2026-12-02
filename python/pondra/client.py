@@ -77,12 +77,10 @@ def _json_rows(out):
 
 
 
-_BARE = re.compile(r"[a-z_][a-z0-9_]*$")
-
-
 def _cell_condition(column, value):
-    """One cell's condition as SQL: `region = 'north'`, `day IS NULL`; a column name quoted unless it is a bare lower-case word."""
-    name = column if _BARE.match(column) else '"' + column.replace('"', '""') + '"'
+    """One cell's condition as SQL: `"region" = 'north'`, `"day" IS NULL`; a column's name always quoted, so a word SQL
+    keeps (`order`) is a column too, as the node's MCP door writes it (12-02 audit L8)."""
+    name = '"' + column.replace('"', '""') + '"'
     return f"{name} IS NULL" if value is None else f"{name} = {_literal(value)}"
 
 

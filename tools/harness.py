@@ -26064,6 +26064,9 @@ def measures():
         and abs(sum(r["amount"] for r in py_rb) - north_sql[0]["s"]) < 1e-6
     checks["Python's Frame.rows_behind on a query's frame gives the same number of rows as the view's cell"] = \
         isinstance(frame_rb, list) and isinstance(py_rb, list) and len(frame_rb) == len(py_rb) > 0
+    from pondra.client import _cell_condition
+    checks["a cell's column is quoted as MCP's door quotes it, a word SQL keeps too (12-02 audit L8)"] = \
+        _cell_condition("order", 1) == '"order" = 1' and _cell_condition("day", None) == '"day" IS NULL'
     many_sql = answer_or_error("SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region IN ('north', 'south')")
     many_hand = answer_or_error(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region IN ('north', 'south')")
     checks["rows behind many numbers at once: one WHERE IN gives the rows of both regions, summed as the hand query sums them"] = \
