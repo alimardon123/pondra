@@ -19361,9 +19361,9 @@ def objects():
     checks["VERSION AS OF, TIMESTAMP AS OF, FOR SYSTEM_TIME AS OF: a table's past, as AT (…) reads it; its moment read as any query (DATEADD, GETDATE)"] = \
         then == [[{"n": 1}], [{"n": 1}], [{"n": 3}], [{"n": 3}], [{"n": 3}], [{"n": 3}], [{"n": 3}]] and joined == [{"n": 1}]
     refreshed = http("REFRESH MATERIALIZED VIEW w")
-    not_one = [http(f"REFRESH MATERIALIZED VIEW {t}")[0] for t in ("orders", "eu")]  # (eu is a table since its DETACH)
+    not_one = [http(f"REFRESH MATERIALIZED VIEW {t}")[0] for t in ("orders", "eu")]  # (eu is a table since its DETACH: 42809, a table, not a materialized view)
     analyzed = [http(s)[0] for s in ("ANALYZE", "ANALYZE orders")]
-    checks["REFRESH MATERIALIZED VIEW of a view kept in each commit and ANALYZE taken (nothing to do); REFRESH of a table refused"] = refreshed[0] == 200 and not_one == [500, 500] and analyzed == [200, 200]
+    checks["REFRESH MATERIALIZED VIEW of a view kept in each commit and ANALYZE taken (nothing to do); REFRESH of a table refused"] = refreshed[0] == 200 and not_one == [400, 400] and analyzed == [200, 200]
     # CREATE TABLE … LIKE takes the columns (it made a table of none); SHOW lists every kind
     q("CREATE TABLE liked LIKE orders")
     cols = lambda t: [(r["column_name"], r["data_type"]) for r in q(f"DESCRIBE {t}")]
