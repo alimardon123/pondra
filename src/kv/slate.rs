@@ -123,7 +123,9 @@ impl Writer {
         let (cache, blocks) = caches();
         let wal = WholeWal::over(store.clone());
         let db = Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
-        let upkeep = upkeep(store, lake, compactor_options.unwrap_or_default(), garbage_collector_options.unwrap_or_default(), local, &node);
+        wal.publish(db.manifest().id());
+        // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
+        let upkeep = upkeep(wal.clone() as Store, lake, compactor_options.unwrap_or_default(), garbage_collector_options.unwrap_or_default(), local, &node);
         Ok(Writer { db, upkeep, blocks, wal, flush_now: local, node })
     }
 }
@@ -165,6 +167,10 @@ impl Kv for Writer {
 
     fn is_writer(&self) -> bool {
         true
+    }
+
+    fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.wal.published.subscribe())
     }
 
     async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
@@ -255,6 +261,10 @@ impl Kv for Reader {
         false
     }
 
+    fn heard(&self, at: Option<u64>) {
+        self.wal.hear(at)
+    }
+
     async fn write(&self, _puts: &[(String, Bytes)], _deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
         Err(Error::new(false, "read-only node"))
     }
@@ -309,11 +319,48 @@ async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>,
 /// is always asked of the bucket (a file the collector deleted is gone, not kept). Kept: files of `WHOLE_FILE` at most,
 /// `WHOLE_KEPT` bytes in all, each for `WHOLE_FOR`; a bigger file is read as SlateDB asks. Its bytes are the catalog's
 /// (`Charged::held`).
+///
+/// It also carries what the leader's stream says of the catalog's manifests (`Told`), and, on the leader, the newest
+/// manifest written (`published`).
 #[derive(Debug)]
 struct WholeWal {
     store: Store,
     kept: Mutex<std::collections::VecDeque<Kept>>,
     last: std::sync::atomic::AtomicU64, // the last WAL file written through it (0: none), the catalog's snapshot's mark (`Kv::snapshot`)
+    told: Told,
+    published: tokio::sync::watch::Sender<u64>,
+}
+
+/// A follower's reader polls the bucket every `store::FOLLOWER_POLL` for the manifest after its newest, and reads SlateDB's
+/// GC boundary (`gc/manifest.boundary`) beside it: two GETs a second a follower, idle or not, most of an idle 3-node lake's
+/// requests (12-02: 4.5 of 8.7 a second). While the leader's stream is up it says which manifest is the newest (`at`,
+/// `Kv::heard`), so the next one's GET is answered here, not found, and the boundary as the bucket last answered it
+/// (`boundary`: its copy, or not found), until a newer manifest is published (`checked`: the newest when it was last
+/// asked). Only the manifest right after `at` is answered so: one the reader is past is asked of the bucket.
+#[derive(Debug, Default)]
+struct Told {
+    live: std::sync::atomic::AtomicBool,
+    at: std::sync::atomic::AtomicU64,
+    checked: std::sync::atomic::AtomicU64,
+    boundary: Mutex<Option<Option<(object_store::ObjectMeta, object_store::Attributes, Bytes)>>>,
+}
+
+/// A whole object's answer to a GET, from its parts.
+fn answer(meta: object_store::ObjectMeta, attributes: object_store::Attributes, bytes: Bytes) -> object_store::GetResult {
+    use futures::StreamExt;
+    let range = 0..meta.size;
+    let payload = object_store::GetResultPayload::Stream(futures::stream::once(async move { Ok(bytes) }).boxed());
+    object_store::GetResult { payload, meta, range, attributes, extensions: Default::default() }
+}
+
+/// A GET of all of an object, as it is now: no condition, range or version, and not a HEAD.
+fn plain(opts: &object_store::GetOptions) -> bool {
+    opts.if_match.is_none() && opts.if_none_match.is_none() && opts.if_modified_since.is_none() && opts.if_unmodified_since.is_none() && opts.version.is_none()
+}
+
+/// SlateDB's GC boundary of the catalog's manifests.
+fn boundary(at: &object_store::path::Path) -> bool {
+    at.as_ref().ends_with("gc/manifest.boundary")
 }
 
 /// A WAL file read whole (`WholeWal`).
@@ -332,7 +379,52 @@ const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a rep
 
 impl WholeWal {
     fn over(store: Store) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default() })
+        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default(), told: Told::default(), published: tokio::sync::watch::Sender::new(0) })
+    }
+
+    /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.
+    fn manifest(at: &object_store::path::Path) -> Option<u64> {
+        let at = at.as_ref();
+        let (dir, file) = at.rsplit_once('/').unwrap_or(("", at));
+        (dir.rsplit('/').next() == Some("manifest")).then_some(())?;
+        file.strip_suffix(".manifest")?.parse().ok()
+    }
+
+    /// A GET the leader's stream already answered (`Told`), and its answer.
+    fn told(&self, at: &object_store::path::Path, opts: &object_store::GetOptions) -> Option<object_store::Result<object_store::GetResult>> {
+        use std::sync::atomic::Ordering::Acquire;
+        let t = &self.told;
+        let heard = t.at.load(Acquire);
+        if !t.live.load(Acquire) || heard == 0 {
+            return None;
+        }
+        let (path, source) = (at.to_string(), "the leader's stream says so".into());
+        if let Some(id) = WholeWal::manifest(at) {
+            return (id == heard + 1).then_some(Err(object_store::Error::NotFound { path, source }));
+        }
+        if !boundary(at) || opts.head || opts.range.is_some() || t.checked.load(Acquire) != heard {
+            return None;
+        }
+        match (t.boundary.lock().unwrap().clone()?, plain(opts)) {
+            (Some((meta, attributes, bytes)), true) => Some(Ok(answer(meta, attributes, bytes))),
+            (None, true) => Some(Err(object_store::Error::NotFound { path, source })),
+            (Some((meta, ..)), false) => (opts.if_none_match.is_some() && opts.if_none_match == meta.e_tag && opts.if_match.is_none() && opts.version.is_none()).then_some(Err(object_store::Error::NotModified { path, source })),
+            (None, false) => None,
+        }
+    }
+
+    /// What the leader's stream says (`Told`; None: it is down).
+    fn hear(&self, at: Option<u64>) {
+        use std::sync::atomic::Ordering::Release;
+        if let Some(at) = at {
+            self.told.at.store(at, Release);
+        }
+        self.told.live.store(at.is_some(), Release);
+    }
+
+    /// A manifest is in the bucket: the newest, if no newer one is (`Kv::published`).
+    fn publish(&self, id: u64) {
+        self.published.send_if_modified(|newest| (id > *newest).then(|| *newest = id).is_some());
     }
 
     /// One of SlateDB's WAL files: `…/wal/<id>.sst`.
@@ -376,8 +468,31 @@ impl std::fmt::Display for WholeWal {
 impl object_store::ObjectStore for WholeWal {
     async fn get_opts(&self, at: &object_store::path::Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
         use futures::StreamExt;
-        let plain = opts.if_match.is_none() && opts.if_none_match.is_none() && opts.if_modified_since.is_none() && opts.if_unmodified_since.is_none() && opts.version.is_none();
-        if !plain || !WholeWal::wal(at) {
+        if let Some(told) = self.told(at, &opts) {
+            return told;
+        }
+        if boundary(at) && plain(&opts) && !opts.head && opts.range.is_none() {
+            // (kept: what the boundary says from here on is as of the newest manifest heard now: `Told`)
+            let heard = self.told.at.load(std::sync::atomic::Ordering::Acquire);
+            let keep = |kept| {
+                *self.told.boundary.lock().unwrap() = Some(kept);
+                self.told.checked.store(heard, std::sync::atomic::Ordering::Release);
+            };
+            return match self.store.get_opts(at, opts).await {
+                Ok(got) => {
+                    let (meta, attributes) = (got.meta.clone(), got.attributes.clone());
+                    let bytes = got.bytes().await?;
+                    keep(Some((meta.clone(), attributes.clone(), bytes.clone())));
+                    Ok(answer(meta, attributes, bytes))
+                }
+                Err(object_store::Error::NotFound { path, source }) => {
+                    keep(None);
+                    Err(object_store::Error::NotFound { path, source })
+                }
+                Err(e) => Err(e),
+            };
+        }
+        if !plain(&opts) || !WholeWal::wal(at) {
             return self.store.get_opts(at, opts).await;
         }
         if !opts.head {
@@ -406,6 +521,9 @@ impl object_store::ObjectStore for WholeWal {
         // (counted once it is in the bucket: before SlateDB says the writes in it are durable)
         if let Some(n) = WholeWal::wal(at).then(|| at.filename()?.strip_suffix(".sst")?.parse::<u64>().ok()).flatten() {
             self.last.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(id) = WholeWal::manifest(at) {
+            self.publish(id);
         }
         Ok(put)
     }
