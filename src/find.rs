@@ -4,7 +4,7 @@
 //! added there is found as soon as its lister yields it.
 
 use crate::text::{join, PUBLIC};
-use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, sql_type, Object, PARTS, PATTERNS, all_kinds};
+use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, sql_type, Object, PARTS, PATTERNS, all_kinds, publishers};
 use crate::store::{table_key, Lake};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::prelude::SessionContext;
@@ -288,11 +288,12 @@ fn fields(list: &[(&'static str, Option<&str>)]) -> Vec<(&'static str, String)> 
     list.iter().filter_map(|&(label, text)| text.map(|t| (label, t.to_lowercase()))).collect()
 }
 
-/// Every kind, part and pattern, each as a concept of its own: found by its name, its `also` and its line.
+/// Every kind, part, pattern and format, each as a concept of its own: found by its name, its `also` and its line.
 fn concepts() -> Vec<Candidate> {
     let entries = all_kinds().map(|k| ("object", k.name, k.also, k.about))
         .chain(PARTS.iter().map(|p| ("part", p.name, p.also, p.about)))
-        .chain(PATTERNS.iter().map(|p| ("pattern", p.name, p.also, p.about)));
+        .chain(PATTERNS.iter().map(|p| ("pattern", p.name, p.also, p.about)))
+        .chain(publishers().iter().map(|p| ("format", p.format, p.also, p.about)));
     entries.map(|(is, name, also, about)| {
         let also = also.join(", ");
         let found = Found { rank: 0, is, kind: name.into(), lake: None, schema: None, object: None, name: name.into(), about: Some(about.into()), matched: "" };
@@ -380,9 +381,9 @@ fn calls(sql: &str) -> Result<Vec<(Range<usize>, String, Option<String>)>> {
     Ok(out)
 }
 
-/// Is `name` a kind, a part or a pattern: what `pondra.find`'s kind may name?
+/// Is `name` a kind, a part, a pattern or a format: what `pondra.find`'s kind may name?
 fn known_kind(name: &str) -> bool {
-    kind(name).is_some() || PARTS.iter().any(|p| p.name == name) || PATTERNS.iter().any(|p| p.name == name)
+    kind(name).is_some() || PARTS.iter().any(|p| p.name == name) || PATTERNS.iter().any(|p| p.name == name) || publishers().iter().any(|p| p.format == name)
 }
 
 /// Found rows as a subquery of VALUES (one batch). With no rows, one row of NULLs that `WHERE false`
@@ -407,7 +408,7 @@ pub fn mcp_tools() -> Vec<Value> {
             "kind": {"type": "string", "description": "only this kind: table, view, column, key, link, …"}}, "required": ["text"]},
         "description": "Find tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, \
             and the concepts Pondra has under other products' names (\"field\" finds column, \"relationship\" finds link). \
-            Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
+            Each row: rank, is (object, part, pattern or format), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
         j!({"name": "questions", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema"}}, "required": []},
         "description": "The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. \

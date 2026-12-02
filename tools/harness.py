@@ -24584,11 +24584,13 @@ def registry():
     checks["every kind is checked: made here, or named in ELSEWHERE (a kind added without a check fails here)"] = object_kinds == made_kinds | set(ELSEWHERE)
     names = [k["kind"] for k in kinds]
     object_names = {k["kind"] for k in kinds if k["is"] == "object"}
-    checks["pondra.kinds and GET /kinds are one list: objects, parts and patterns, each answering its questions"] = \
+    checks["pondra.kinds and GET /kinds are one list: objects, parts, patterns and formats, each answering its questions"] = \
         sorted((r["kind"], r["is"]) for r in listed_kinds) == sorted((k["kind"], k["is"]) for k in kinds) and len(set(names)) == len(names) \
         and all(k["statements"] and k["on_clone"] in ("copy", "pin", "leave") for k in kinds if k["is"] == "object") \
         and all(k["inside"] and set(k["inside"]) <= object_names for k in kinds if k["is"] == "part") \
         and all(k["lists"] for k in kinds if k["is"] == "pattern") \
+        and {k["kind"] for k in kinds if k["is"] == "format"} >= {"mermaid", "ossie"} \
+        and all(k["about"] and k["statements"] and all(s.startswith("SHOW CREATE ") for s in k["statements"]) for k in kinds if k["is"] == "format") \
         and {k["kind"] for k in kinds if k["is"] == "object" and k["on_clone"] == "leave"} == {"secret", "share", "recipient"}
     checks["pondra.functions lists each function under the set that gives it"] = \
         q("SELECT source FROM pondra.functions WHERE name = 'quote_ident' AND kind = 'scalar'") == [{"source": "postgres"}] \
@@ -26164,6 +26166,89 @@ def measures():
     checks["MCP's rows_behind takes a query"] = \
         not mcp_q["isError"] and isinstance(mcp_q_rows, list) and len(mcp_q_rows) > 0 and all(r.get("_measure") == "revenue" for r in mcp_q_rows) \
         and mcp_q_answer.get("sql") == f"WITH q AS ({Q_SQL}) SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north' LIMIT 1000"
+    # SHOW CREATE SCHEMA … WITH (format = 'mermaid'): a schema's keys and links as one erDiagram, its columns at level
+    # logical (S1-8a, Trellis T3); the same text over the Postgres port; the options refused by name
+    for s in ["CREATE SCHEMA shop",
+              "CREATE TABLE shop.customers (id BIGINT, email VARCHAR, PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED)",
+              "CREATE TABLE shop.orders (id BIGINT, customer_id BIGINT, amount DOUBLE, PRIMARY KEY (id) NOT ENFORCED, "
+              "FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED)",
+              "CREATE TABLE shop.notes (body VARCHAR)",
+              "CREATE VIEW shop.sales AS SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders"]:
+        q(s)
+    def definition(s):
+        a = answer_or_error(s)
+        return a[0].get("definition") if isinstance(a, list) and a else a
+    concept = definition("SHOW CREATE SCHEMA shop WITH (format = 'mermaid')")
+    logical = definition("SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical')")
+    plain = definition("SHOW CREATE SCHEMA shop")
+    concept_pg = _try(lambda: over_pg("SHOW CREATE SCHEMA shop WITH (format = 'mermaid')")[1])
+    info["mermaid"] = [concept, logical, plain, concept_pg]
+    concept_lines = concept.splitlines() if isinstance(concept, str) else []
+    checks["SHOW CREATE SCHEMA … WITH (format = 'mermaid'): its keyed tables and their links, as one erDiagram"] = \
+        concept_lines[:1] == ["erDiagram"] and "    customers" in concept_lines and "    orders" in concept_lines \
+        and "    notes" not in concept_lines and "    sales" not in concept_lines \
+        and any(l.startswith("    orders }o..|| customers : \"") for l in concept_lines) \
+        and isinstance(concept_pg, list) and [r.get("definition") for r in concept_pg] == [concept]
+    checks["… level = 'logical': every table and view with its columns, keys, links and measures"] = \
+        isinstance(logical, str) and "    notes {\n        varchar body\n    }" in logical \
+        and "    customers {\n        bigint id PK\n        varchar email UK\n    }" in logical \
+        and "        bigint customer_id FK\n" in logical and "revenue \"measure sum(amount)\"" in logical \
+        and isinstance(plain, str) and plain.startswith("CREATE SCHEMA")
+    mermaid_refusals = [
+        ("SHOW CREATE SCHEMA shop WITH (level = 'logical')", "a level is a diagram's"),
+        ("SHOW CREATE SCHEMA shop WITH (format = 'png')", "the formats are 'sql', 'mermaid'"),
+        ("SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'physical')", "levels are 'conceptual', 'logical'"),
+        ("SHOW CREATE TABLE shop.orders WITH (format = 'mermaid')", "writes a SCHEMA"),
+        ("SHOW CREATE SCHEMA shop WITH (colour = 'red')", "its options are format"),
+    ]
+    mermaid_refused = [(s, http(s), phrase) for s, phrase in mermaid_refusals]
+    info["mermaid"] += [mermaid_refused]
+    found_format = answer_or_error("SELECT \"is\", kind FROM pondra.find('ER diagram')")
+    info["mermaid"] += [found_format]
+    checks["pondra.find('ER diagram') finds the mermaid format, which pondra.kinds lists"] = \
+        isinstance(found_format, list) and {"is": "format", "kind": "mermaid"} in found_format \
+        and q("SELECT statements FROM pondra.kinds WHERE kind = 'ossie'") == [{"statements": "SHOW CREATE SCHEMA, SHOW CREATE VIEW"}]
+    checks["SHOW CREATE … WITH (…): a level with SQL, an unknown format or level, a kind a format doesn't write, refused by name"] = \
+        all((400 <= st_code < 500 or st_code == 501) and phrase in text for _, (st_code, text), phrase in mermaid_refused)  # (0A000 is 501)
+    # SHOW CREATE … WITH (format = 'ossie'): the schema as one Apache Ossie semantic model (S1-8b); a measure view over one
+    # table is written over the table, each measure a metric of its aggregate; each dataset carries its statements
+    import yaml
+    ossie_text = definition("SHOW CREATE SCHEMA shop WITH (format = 'ossie')")
+    ossie_view = definition("SHOW CREATE VIEW shop.sales WITH (format = 'ossie')")
+    model = _try(lambda: yaml.safe_load(ossie_text))
+    one = _try(lambda: yaml.safe_load(ossie_view))
+    info["ossie"] = [ossie_text, ossie_view]
+    by_name = {d["name"]: d for d in model.get("datasets", [])} if isinstance(model, dict) else {}
+    sales_ds = by_name.get("sales", {})
+    checks["SHOW CREATE SCHEMA … WITH (format = 'ossie'): datasets, keys, a relationship, a measure view written over its table"] = \
+        isinstance(model, dict) and model.get("version") == "0.3.0.dev0" and model.get("name") == "shop" \
+        and sorted(by_name) == ["customers", "notes", "orders", "sales"] \
+        and by_name["customers"].get("primary_key") == ["id"] and by_name["customers"].get("unique_keys") == [["email"]] \
+        and [(r["from"], r["to"], r["from_columns"], r["to_columns"]) for r in model.get("relationships", [])] == [("orders", "customers", ["customer_id"], ["id"])] \
+        and str(sales_ds.get("source", "")).endswith(".shop.orders") \
+        and [(m["name"], m["expression"]["sql"]) for m in sales_ds.get("metrics", [])] == [("revenue", "sum(source.amount)")] \
+        and [f["name"] for f in sales_ds.get("fields", [])] == ["customer_id"] \
+        and all(str(d.get("nonportable_extensions", [{}])[0].get("data", {}).get("sql", "")).startswith("CREATE ") for d in by_name.values())
+    checks["SHOW CREATE VIEW … WITH (format = 'ossie'): one view's model"] = \
+        isinstance(one, dict) and [d["name"] for d in one.get("datasets", [])] == ["sales"]
+    # pondra.from_ossie: a model read back as statements, each row saying what became of one thing (S1-8c); into another
+    # schema, its views give the same answers as the views it was written from; as it was, Pondra's own statements
+    q("INSERT INTO shop.customers VALUES (1, 'a@x'), (2, 'b@x'), (3, 'c@x')")
+    q("INSERT INTO shop.orders VALUES (1, 1, 10.5), (2, 1, 4.5), (3, 2, 7.0), (4, NULL, 1.0)")
+    back = answer_or_error("SELECT kind, item, outcome, reason, statement FROM pondra.from_ossie($$" + str(ossie_text) + "$$, into => 'shop2')")
+    ran = [(r.get("statement"), _try(lambda r=r: q(r["statement"]))) for r in (back if isinstance(back, list) else []) if r.get("statement")]
+    by_customer = "SELECT customer_id, MEASURE(revenue) AS r FROM {}.sales GROUP BY customer_id"
+    was, now = answer_or_error(by_customer.format("shop")), answer_or_error(by_customer.format("shop2"))
+    as_written = answer_or_error("SELECT item, statement FROM pondra.from_ossie($$" + str(ossie_text) + "$$) WHERE kind = 'dataset' AND item = 'shop.customers'")
+    shown = definition("SHOW CREATE TABLE shop.customers")
+    info["ossie"] += [back, [s for s, r in ran if r is None], was, now, as_written]
+    checks["pondra.from_ossie: a schema's model read into another schema gives the same answers, every row kept"] = \
+        isinstance(back, list) and len(back) > 0 and all(r.get("outcome") == "kept" for r in back) \
+        and not [s for s, r in ran if r is None] and isinstance(now, list) and len(now) == 3 and same(was, now, ["customer_id", "r"])
+    checks["pondra.from_ossie: read as it was written, a dataset is Pondra's own statements"] = \
+        isinstance(as_written, list) and len(as_written) == 1 and isinstance(shown, str) and as_written[0].get("statement") == shown.rstrip(";")
+    ossie_refused = http("SHOW CREATE TABLE shop.orders WITH (format = 'ossie')")
+    checks["… format = 'ossie' writes a schema or a view, and says so"] = ossie_refused[0] == 501 and "writes a SCHEMA or VIEW" in ossie_refused[1]
     checks["verified questions: MCP's questions tool gives each question's words and query, all or one object's"] = \
         [{k: r[k] for k in ("object", "name", "question", "sql")} for r in mcp_one] == [{"object": "meant", "name": "by_area", "question": "Which areas sell most?", "sql": by_area}] \
         and sorted((r["object"], r["name"]) for r in mcp_all) == [("meant", "by_area"), ("meant_s", "revenue_total")]

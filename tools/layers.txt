@@ -244,6 +244,8 @@ pattern extensions:match_recognize
 mcp extensions:mcp
 measures extensions:semantic
 behind extensions:semantic
+publish extensions:semantic
+ossie extensions:semantic
 pg extensions:postgres
 pg_bytea extensions:postgres
 pg_casts extensions:postgres
