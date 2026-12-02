@@ -353,7 +353,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     let key = scd_key(kv)?.or_else(|| kv.get("history").cloned()); // (`history = 'id'`: a view made before M10)
     let history = key.map(|k| Ok::<_, anyhow::Error>(History {
         key: list(&k),
-        sequence_by: kv.get("sequence_by").cloned().context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
+        sequence_by: kv.get("sequence_by").map(|s| if s.starts_with('"') { crate::text::object_of(s) } else { s.clone() }).context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
         deletes: kv.contains_key("delete_when"),
     })).transpose()?;
     ensure!(history.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
@@ -420,8 +420,8 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>, Option<Vec<
     if !head.starts_with("CREATE") || !head.contains("MATERIALIZED") {
         return Ok(None); // (every other statement, as fast as before)
     }
-    let Some(tokens) = crate::text::tokens(sql) else { return Ok(None) };
-    let tokens = &tokens.toks;
+    let Some(t) = crate::text::tokens(sql) else { return Ok(None) };
+    let tokens = &t.toks;
     let solid: Vec<usize> = (0..tokens.len()).filter(|&i| !matches!(tokens[i], Token::Whitespace(_))).collect();
     let word = |i: usize| match solid.get(i).map(|&j| &tokens[j]) {
         Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_uppercase(),
@@ -466,7 +466,8 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>, Option<Vec<
         item.push(i);
     };
     items.push(item);
-    let text = |a: usize, b: usize| tokens[solid[a]..=solid[b]].iter().map(|t| t.to_string()).collect::<String>();
+    // (each part as written, from its bytes: a token's own Display drops a string's doubled quote, `'it''s'`)
+    let text = |a: usize, b: usize| sql[t.start[solid[a]]..t.end[solid[b]]].to_string();
     let (mut columns, mut expect, mut key) = (vec![], vec![], None::<Vec<String>>);
     for it in items.into_iter().filter(|it| !it.is_empty()) {
         let (mut k, mut name) = (it[0], None);
@@ -529,7 +530,7 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>, Option<Vec<
         return Ok(None);
     }
     let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
-    let rest = tokens[solid[close] + 1..].iter().map(|t| t.to_string()).collect::<String>();
+    let rest = &sql[t.end[solid[close]]..];
     Ok(Some((format!("{}{list}{rest}", text(0, open - 1)), expect, key)))
 }
 
@@ -2768,13 +2769,14 @@ mod tests {
     /// and the older option names the new form.
     #[test]
     fn a_views_key_with_scd_2_keeps_every_version() {
-        let (rest, expect, key) = constraints("CREATE MATERIALIZED VIEW c (PRIMARY KEY (id, \"Region\"), CHECK (x > 0)) WITH (scd = 2, sequence_by = at) AS SELECT 1").unwrap().unwrap();
-        assert_eq!((key, expect.len()), (Some(vec!["id".to_string(), "Region".to_string()]), 1));
-        assert!(rest.starts_with("CREATE MATERIALIZED VIEW c WITH") || rest.starts_with("CREATE MATERIALIZED VIEW c  WITH"), "{rest}");
+        let (rest, expect, key) = constraints("CREATE MATERIALIZED VIEW c (PRIMARY KEY (id, \"Region\"), CHECK (s <> 'it''s')) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT 'a''b'").unwrap().unwrap();
+        assert_eq!((key, expect.len(), expect[0].check.as_str()), (Some(vec!["id".to_string(), "Region".to_string()]), 1, "s <> 'it''s'"));
+        assert_eq!(rest, "CREATE MATERIALIZED VIEW c WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT 'a''b'", "a string's doubled quote kept");
         assert!(constraints("CREATE MATERIALIZED VIEW c (PRIMARY KEY (a), PRIMARY KEY (b)) AS SELECT 1").is_err(), "one key");
         let kv = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
         let h = options(&kv(&[(KEY, "id, region"), ("scd", "2"), ("sequence_by", "at"), ("delete_when", "op = 'D'")])).unwrap().history.unwrap();
         assert_eq!((h.key, h.sequence_by.as_str(), h.deletes), (vec!["id".to_string(), "region".to_string()], "at", true));
+        assert_eq!(options(&kv(&[(KEY, "id"), ("scd", "2"), ("sequence_by", "\"At\"")])).unwrap().history.unwrap().sequence_by, "At", "a name in quotes");
         let old = options(&kv(&[("history", "id"), ("sequence_by", "at")])).unwrap().history.unwrap();
         assert_eq!(old.key, ["id"], "a view made with history = 'id' is read as before");
         let code = |pairs: &[(&str, &str)]| {
