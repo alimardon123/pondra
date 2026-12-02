@@ -757,10 +757,28 @@ pub(crate) fn expect_sql(e: &crate::views::Expect) -> String {
     }
 }
 
+// A history view's deletes (M10): a column of its rows saying which versions end their key, around its query as written.
+// Here, beside SHOW CREATE, which takes it apart again; `views.rs` puts it around the query.
+const HISTORY_HEAD: &str = "SELECT *, coalesce((";
+const HISTORY_MID: &str = "), false) AS \"__delete\" FROM (";
+const HISTORY_TAIL: &str = ") AS __history";
+
+/// A history view's query with its deletes' condition `gone` around it, as it is stored.
+pub(crate) fn history_wrapped(gone: &str, sql: &str) -> String { format!("{HISTORY_HEAD}{gone}{HISTORY_MID}{sql}{HISTORY_TAIL}") }
+
+/// A history view's stored query, apart: its `delete_when` condition and its query as written (`SHOW CREATE`). None: no
+/// deletes column around it.
+pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
+    let rest = sql.strip_prefix(HISTORY_HEAD)?.strip_suffix(HISTORY_TAIL)?;
+    let at = rest.find(HISTORY_MID)?;
+    Some((&rest[..at], &rest[at + HISTORY_MID.len()..]))
+}
+
 /// `CREATE MATERIALIZED VIEW`: its expectations, its options and its query.
 pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<&TableMeta>) -> String {
     // (its expectations, then its key facts (ADR-065 §2): one list, which `facts::parse` reads back)
-    let mut expect: Vec<String> = v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))).collect();
+    let mut expect: Vec<String> = meta.and_then(|m| m.history.as_ref()).map(|h| format!("PRIMARY KEY ({})", h.key.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();
+    expect.extend(v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))));
     expect.extend(meta.map(|m| m.described().constraints).unwrap_or_default().iter().filter(|c| !c.enforced).map(|c| c.sql(&ident)));
     let list = if expect.is_empty() { String::new() } else { format!(" (\n  {}\n)", expect.join(",\n  ")) };
     if let Some((sql, with)) = crate::once::written(v) {
@@ -781,8 +799,14 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         with.extend((!jn.time.is_empty()).then(|| format!("time = {}", literal(&jn.time.join(", ")))));
         with.extend(jn.within_secs.map(|w| format!("within_secs = {w}")));
     }
+    // (a history view: its key in its list and SCD type 2 (M10), its deletes' condition taken back out of its query)
+    let mut query = v.query();
     if let Some(h) = meta.and_then(|m| m.history.as_ref()) {
-        with.push(format!("history = {}, sequence_by = {}", literal(&h.key.join(", ")), literal(&h.sequence_by)));
+        with.push(format!("scd = 2, sequence_by = {}", ident(&h.sequence_by)));
+        if let Some((gone, inner)) = history_written(query).filter(|_| h.deletes) {
+            with.push(format!("delete_when = {}", literal(gone)));
+            query = inner;
+        }
     }
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
@@ -790,7 +814,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         with.extend(b.lag_secs.map(|s| format!("lag = '{s} seconds'")));
     }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
-    let query = crate::authored::Authored::of(&v.authored, v.query()).map_or_else(|| crate::views::shown(v.query()), str::to_string); // (as written: `authored.rs`)
+    let query = crate::authored::Authored::of(&v.authored, query).map_or_else(|| crate::views::shown(query), str::to_string); // (as written: `authored.rs`)
     format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}{after}")
 }
 

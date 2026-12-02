@@ -96,9 +96,11 @@ def array_position(col, value):
 
 
 def _generated(sql, name, of, src=None, kind=None):
-    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL) and `kind` (the
-    generator, as Spark names it) are for select, which plans `spark_generate(src, kind)` (`sparksql/generate.rs`, Spark's
-    rule) to learn the columns it makes: an array's element, a map's `key` and `value`, an array of structs' fields."""
+    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL; stack's count
+    and values) and `kind` (the generator, as Spark names it) are for select, which writes the node's marker,
+    `spark_generator(kind, names, src)`: the node writes out the columns it makes by the source's type, as it does Spark
+    SQL's (`sparksql/generate.rs`, one rule): an array's element, a map's `key` and `value`, an array of structs' fields,
+    posexplode's `pos` first, stack's `col0`…"""
     c = Column(sql, name)
     c._explode_of = of
     c._gen = (src, kind) if src is not None else None
@@ -145,15 +147,13 @@ def posexplode(col):
     its columns (`df.select("*", F.posexplode("a"))`); a map's entry is two, `key` and `value`. A NULL or empty array drops
     its row."""
     x = _col(col)
-    return _Columns([_generated(_gen_field(x, "posexplode", "pos"), "pos", x._name),
-                     _generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
+    return _Columns([_generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
 
 
 def posexplode_outer(col):
     """As posexplode, but a NULL or empty array keeps its row, with NULL position and element."""
     x = _col(col)
-    return _Columns([_generated(_gen_field(x, "posexplode_outer", "pos"), "pos", x._name),
-                     _generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
+    return _Columns([_generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
 
 
 def _int_arg(name, v):
@@ -172,12 +172,9 @@ def stack(n, *cols):
     if n < 1:
         raise NotImplementedError("stack(n, …): n is at least 1")
     vals = [_col(c) for c in cols]
-    width = -(-len(vals) // n)  # (ceil: the columns, each of n values)
-    out = []
-    for j in range(width):
-        slots = [vals[i * width + j].sql if i * width + j < len(vals) else "NULL" for i in range(n)]
-        out.append(_generated(f"unnest(make_array({', '.join(slots)}))", f"col{j}", None))
-    return _Columns(out)
+    if not vals:
+        raise NotImplementedError("stack(n): its values come after the count, stack(2, 'a', 'b')")
+    return _Columns([_generated("NULL", "col0", None, ", ".join([str(n)] + [v.sql for v in vals]), "stack")])  # (its columns: the node's)
 
 
 def inline(col):
@@ -1651,8 +1648,8 @@ def try_element_at(col, extraction):
 
 
 def element_at(col, extraction):
-    """As try_element_at, but a string is a value (a map's key), not a column's name, as PySpark takes it. Index 0 is NULL,
-    where PySpark raises."""
+    """As try_element_at, but a string is a value (a map's key), not a column's name, as PySpark takes it, and an index past
+    an array's end, or 0, raises, as PySpark's in ANSI mode, its default."""
     x, e = _col(col), (extraction if isinstance(extraction, Column) else _lit(extraction))
     return Column(f"spark_element_at({x.sql}, {e.sql})", f"element_at({x._name}, {e._name})")
 

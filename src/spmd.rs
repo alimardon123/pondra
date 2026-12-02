@@ -674,22 +674,46 @@ fn deal_out(parts: &mut [Part], load: &mut [u64], splits: impl Iterator<Item = c
     }
 }
 
-/// A file of the lake's own as `deal` deals it over `n` members: whole, or cut into equal byte ranges, each at least
-/// `least` bytes (the size DataFusion cuts a file at on one node) and at most `4 n` of them, when it is at least twice
-/// `least`, `n` is more than one and its table is read plain (`cuts`). Dealt whole, a big file sorted by a column a
-/// filter keeps a window of was one member's work: TPC-DS q72's inventory, 6 files of 120 MB by date, a year of which
-/// kept rows in 2, which went to 2 of 3 members (18.1 M rows, 9.0 M and none). A file with deleted rows or a lineage
-/// isn't cut (its rows go by their place in the whole file), nor one of a format that reads no file by ranges.
+/// A file of the lake's own as `deal` deals it over `n` members: whole, or cut into byte ranges at its row groups, each
+/// about `least` bytes or more (the size DataFusion cuts a file at on one node) and at most `4 n` of them, when it is at
+/// least twice `least`, `n` is more than one and its table is read plain (`cuts`). Dealt whole, a big file sorted by a
+/// column a filter keeps a window of was one member's work: TPC-DS q72's inventory, 6 files of 120 MB by date, a year of
+/// which kept rows in 2, which went to 2 of 3 members (18.1 M rows, 9.0 M and none). A file with deleted rows or a
+/// lineage isn't cut (its rows go by their place in the whole file), nor one of a format that reads no file by ranges.
+///
+/// A range reads the row groups whose first page starts in it (`parquet::groups_within`), so a range holds whole groups
+/// (`starts`) and none is cut finer than they are: in equal ranges of `least`, TPC-H's lineitem (123 MB files of four
+/// groups of a million rows) had its groups start in ranges 0, 3, 6 and 9 of twelve, every one dealt to the first member
+/// (GCP 12-02, 3 nodes: q19 2.5 s spread, 1.5 s with the files dealt whole).
 fn cut(f: DataFile, n: usize, least: u64, cuts: bool) -> Vec<crate::table_formats::Split> {
     let ranges = crate::file_formats::of(&f).is_ok_and(|ff| ff.ranges());
-    let k = match cuts && ranges && n > 1 && least > 0 && f.lineage.is_none() && f.deletes.is_empty() {
-        true => (f.bytes / least).min(4 * n as u64),
-        false => 1,
-    };
-    match k {
-        0 | 1 => vec![crate::table_formats::Split { file: f, range: None }],
-        k => (0..k).map(|i| crate::table_formats::Split { range: Some((i * f.bytes / k, (i + 1) * f.bytes / k)), file: f.clone() }).collect(),
+    if !(cuts && ranges && n > 1 && least > 0 && f.lineage.is_none() && f.deletes.is_empty()) {
+        return vec![crate::table_formats::Split { file: f, range: None }];
     }
+    let (starts, exact) = starts(&f);
+    let (g, k) = (starts.len(), (starts.len() as u64).min(f.bytes / least).min(4 * n as u64) as usize);
+    if k < 2 {
+        return vec![crate::table_formats::Split { file: f, range: None }];
+    }
+    // (range j holds groups j g / k to (j + 1) g / k: cut at the first one's start, or between it and the one before
+    // when the starts are guessed, so a guess off by under half a group still finds each group in its range)
+    let at = |a: usize| if exact { starts[a] } else { (starts[a - 1] + starts[a]) / 2 };
+    let cuts: Vec<u64> = std::iter::once(0).chain((1..k).map(|j| at(j * g / k))).chain(std::iter::once(f.bytes)).collect();
+    cuts.windows(2).map(|w| crate::table_formats::Split { range: Some((w[0], w[1])), file: f.clone() }).collect()
+}
+
+/// Where `f`'s row groups start, and whether that is known (its `split_offsets`) or guessed: groups of as many rows as
+/// the writer puts in one at most (`parquet::writer`: Parquet's default, unless a group reaches `ROW_GROUP_BYTES`
+/// first), spread over its bytes as its rows are. A file of wide rows has more groups than that, so its ranges hold
+/// several each; none is ever guessed bigger than it is.
+fn starts(f: &DataFile) -> (Vec<u64>, bool) {
+    let known = &f.split_offsets;
+    if known.len() > 1 && known.windows(2).all(|w| w[0] < w[1]) && known.iter().all(|&o| o < f.bytes) {
+        return (known.clone(), true);
+    }
+    let per = datafusion::parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT as u128;
+    let g = (f.rows as u128).div_ceil(per).max(1);
+    ((0..g).map(|i| (i * per * f.bytes as u128 / (f.rows as u128).max(1)) as u64).collect(), false)
 }
 
 /// An outside table's files as its format cuts them (`table_formats::splits`) for `n` members: about four splits a
@@ -2291,20 +2315,27 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 ///
 /// And each of the step's own joins offers its filter to the scans of its probe side within the step, as on one node
 /// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
+/// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
+/// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
+/// the step itself reads.
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
     let mut config = datafusion::common::config::ConfigOptions::clone(state.config_options());
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
-    let Some(filter) = job.probes.get(&sh.step) else {
-        return Ok(datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?);
+    let top = crate::keys_below::KeysBelow::in_step().optimize(top, &config)?;
+    let top = match job.probes.get(&sh.step) {
+        None => datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?,
+        Some(filter) => {
+            match sh.filters.iter().find(|(k, _)| *k == sh.step) {
+                Some((_, sent)) => give(job, sh.step, Some(sent))?,
+                None if !sh.streamed => filter.mark_complete(),
+                None => {}
+            }
+            crate::join_filters::offered(top, filter.clone(), &config)?
+        }
     };
-    match sh.filters.iter().find(|(k, _)| *k == sh.step) {
-        Some((_, sent)) => give(job, sh.step, Some(sent))?,
-        None if !sh.streamed => filter.mark_complete(),
-        None => {}
-    }
-    crate::join_filters::offered(top, filter.clone(), &config)
+    Ok(crate::keys_below::KeysUnused.optimize(top, &config)?)
 }
 
 /// A shuffled job's session's switch for joins' filters (`enable_join_dynamic_filter_pushdown`), which its planning turns
@@ -2389,12 +2420,14 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
         maybe_crash("after_shuffle_write", &job.node); // (a member gone with its files written, not recorded: the sim's)
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
         return Ok((with_shown(format!("{}\n{}", job.shape, serde_json::to_string(&wrote)?), analyze, &top)?, vec![]));
     }
     if last {
         let out = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("out-{tag}"), &job.node).await?;
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed); // (the sweep frees its scratch shortly)
+        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
         return Ok((with_shown(job.shape.clone(), analyze, &top)?, out));
     }
     // Split by the exchange's hash (the same on every node): a bucket per node and partition. A
@@ -3126,10 +3159,10 @@ mod tests {
         Ok(())
     }
 
-    /// A big file of the lake's own is dealt by byte ranges taken in turn (step 11.12a): each member reads a range of every
+    /// A big file of the lake's own is dealt by byte ranges taken in turn (step 11.12a): each member reads ranges of every
     /// stretch of it, so a filter that keeps a window of a file sorted by its column spreads over them. Twelve ranges of
-    /// 120 MB over three members (four each, interleaved, the file listed once in each part); none under the least; a
-    /// small file, one with deleted rows or a lineage, or a keyed or changed table's, whole.
+    /// 120 MB over three members (about four each, interleaved, the file listed once in each part); none under the least;
+    /// a small file, one with deleted rows or a lineage, or a keyed or changed table's, whole.
     #[test]
     fn a_big_lake_file_is_dealt_by_ranges_in_turn() {
         let mb = 1u64 << 20;
@@ -3141,9 +3174,18 @@ mod tests {
         };
         let parts = dealt(vec![file("data/inv/a.parquet", 120 * mb), file("data/inv/b.parquet", 5 * mb)], true);
         let ranges: Vec<Vec<(u64, u64)>> = parts.iter().map(|p| p.splits.iter().map(|s| s.range.expect("a range")).collect()).collect();
-        let tenth = |i: u64| (i * 120 * mb / 12, (i + 1) * 120 * mb / 12);
-        assert_eq!(ranges, [[tenth(0), tenth(3), tenth(6), tenth(9)], [tenth(1), tenth(4), tenth(7), tenth(10)], [tenth(2), tenth(5), tenth(8), tenth(11)]], "in turn");
-        assert_eq!(parts.iter().map(|p| p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec!["data/inv/a.parquet", "data/inv/b.parquet"], vec!["data/inv/a.parquet"], vec!["data/inv/a.parquet"]], "listed once a part; the small file whole");
+        let mut all: Vec<(u64, u64)> = ranges.concat();
+        all.sort_unstable();
+        assert_eq!(all.len(), 12, "twelve ranges: {all:?}");
+        assert!(all[0].0 == 0 && all[11].1 == 120 * mb && all.windows(2).all(|w| w[0].1 == w[1].0), "the whole file, each byte once: {all:?}");
+        assert!(ranges.iter().all(|r| (3..=5).contains(&r.len())), "about four a member: {ranges:?}");
+        for (from, to) in [(0, 60 * mb), (60 * mb, 120 * mb)] {
+            assert!(ranges.iter().all(|r| r.iter().any(|&(a, b)| a < to && from < b)), "each half of the file reaches every member: {ranges:?}");
+        }
+        let listed = |path: &str| parts.iter().map(|p| p.files.iter().filter(|f| f.path == path).count()).collect::<Vec<_>>();
+        assert_eq!(listed("data/inv/a.parquet"), [1, 1, 1], "listed once a part");
+        assert_eq!(listed("data/inv/b.parquet").iter().sum::<usize>(), 1, "the small file whole, to one part");
+        assert!(parts.iter().flat_map(|p| &p.splits).all(|s| s.file.path == "data/inv/a.parquet"), "the small file uncut");
         assert_eq!(cut(file("x", 25 * mb), 3, 10 * mb, true).len(), 2, "none under the least");
         assert_eq!(cut(file("x", 19 * mb), 3, 10 * mb, true).len(), 1, "under twice the least: whole");
         assert_eq!(cut(file("x", 120 * mb), 1, 10 * mb, true).len(), 1, "one member: whole");
@@ -3153,6 +3195,25 @@ mod tests {
             assert_eq!(cut(f, 3, 10 * mb, true).len(), 1, "{why}: whole");
         }
         assert!(dealt(vec![file("data/k/a.parquet", 120 * mb)], false).iter().all(|p| p.splits.is_empty()), "a keyed or changed table's: whole");
+    }
+
+    /// A file's ranges hold whole row groups: a read of a range reads the groups whose first page starts in it, so ranges
+    /// finer than the groups dealt them unevenly. Six of TPC-H's lineitem files (123 MB, 3.3 M rows, groups of a million
+    /// rows starting every 34 MB): in ranges of the least (10 MB) every group started in a range of the first member's;
+    /// cut at the groups, each member gets about a third. Starts a file lists (`split_offsets`) are cut at exactly.
+    #[test]
+    fn a_big_lake_file_is_cut_at_its_row_groups_not_finer() {
+        let mb = 1u64 << 20;
+        let lineitem = |i: usize| DataFile { path: format!("data/lineitem/{i}.parquet"), bytes: 123 * mb, rows: 3_300_000, ..Default::default() };
+        let (mut parts, mut load) = (vec![Part::default(); 3], vec![0u64; 3]);
+        deal_out(&mut parts, &mut load, (0..6).flat_map(|i| cut(lineitem(i), 3, 10 * mb, true)));
+        let groups = [0, 34 * mb, 68 * mb, 102 * mb]; // (where the writer's groups start: the bytes aren't spread as the rows are)
+        let held: Vec<usize> = parts.iter().map(|p| p.splits.iter().map(|s| groups.iter().filter(|&&g| s.range.is_some_and(|(from, to)| (from..to).contains(&g))).count()).sum()).collect();
+        assert_eq!(held.iter().sum::<usize>(), 24, "every group once: {held:?}");
+        assert!(held.iter().all(|&h| (6..=10).contains(&h)), "about a third of the 24 groups each: {held:?}");
+        let known = DataFile { split_offsets: vec![4, 34 * mb, 68 * mb, 102 * mb], ..lineitem(0) };
+        let ranges: Vec<(u64, u64)> = cut(known, 3, 10 * mb, true).iter().map(|s| s.range.expect("a range")).collect();
+        assert_eq!(ranges, [(0, 34 * mb), (34 * mb, 68 * mb), (68 * mb, 102 * mb), (102 * mb, 123 * mb)], "at the starts it lists");
     }
 
     #[test]
