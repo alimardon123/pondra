@@ -154,9 +154,10 @@ round, DDL in a transaction was refused by name).
      entry is kept with the transaction (`txn::Made`, in its savepoints too), which its statements read and write and
      nobody else sees; the leader makes it again at COMMIT under the lake's lock and writes it in the commit that
      appends its rows (`Flush::defined`), refusing 42P07 if the name was taken meanwhile. ROLLBACK leaves no table, and
-     so does a DROP TABLE of it in the transaction. DDL that runs at once (and a COPY FROM STDIN into such a table)
+     so does a DROP TABLE of it in the transaction. DDL that runs at once (and a COPY FROM STDIN that runs at once, into such a table)
      makes the transaction's tables at once first, as before, the notice naming them; their kept rows stay the
-     transaction's. The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
+     transaction's. `TRUNCATE a, b, …` truncates each table as a DELETE of all its rows, in the transaction's one
+     commit (T4; outside one, each table is a commit of its own). The rest of this rule stands for the other DDL until step 10's later pieces. A DDL that moves a table's entry (a rename, a swap, a kept drop, a clone) doesn't close the gate: the sequencer holds the table's appends until its commit (invariant 283).
    - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
@@ -213,8 +214,16 @@ round, DDL in a transaction was refused by name).
   appends) upsert without waiting for row locks. A change outside a transaction
   may overwrite a row that landed between its working-out and its append, and says nothing; inside a
   transaction its COMMIT catches it as 40001 (rule 6). Postgres's own writers would wait instead.
-- `COPY … FROM STDIN` in a transaction runs at once, as DDL does (rule 8): ROLLBACK doesn't undo it, and
-  a notice says so. A READ ONLY transaction refuses it (25006), a failed one answers 25P02.
+- `COPY … FROM STDIN` in a transaction into a table whose rows take no locks (no key, no merge, no enforced
+  UNIQUE: the plain table pgbench, pandas and dbt load) is the transaction's, as an INSERT's rows are (amended
+  12-01, step 10, T4): kept until COMMIT, unseen elsewhere, undone by ROLLBACK, and a COPY that fails fails the
+  transaction. Its rows wait in memory, as an INSERT's do, up to a quarter of the node's memory for queries; past
+  that the COPY is refused (53200) and fails the transaction (Postgres writes them to disk instead; staging them in
+  files is a later piece). Into any other table it runs at once, as DDL does (rule 8): ROLLBACK doesn't undo it, and a
+  notice says so. A READ ONLY transaction refuses it (25006), a failed one answers 25P02.
+- `TRUNCATE a, b` is all or none, as Postgres's: in a transaction it is the transaction's, and outside one a transaction
+  of its own (`txn::as_one`). Its tables' rows are read into memory, as a `DELETE` in a transaction reads them, where
+  Postgres's `TRUNCATE` reads none. A one-table `TRUNCATE` outside a transaction is a `DELETE` of every row, as before.
 
 ## What it costs
 

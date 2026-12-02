@@ -3255,20 +3255,25 @@ def until(f, want, secs=60):
 
 
 def windows():
-    """Event-time windows that emit once: 1-minute windows, 10 s allowed lateness. The watermark
-    is the newest event time less the lateness, so a window closes as soon as the data has moved
-    10 s past its end — not when a later window starts. Rows up to 10 s out of order still count;
-    each window reaches `{view}_final` once, final; a later row updates the view but not what was
-    emitted; a restart of the leader emits nothing twice."""
+    """Event-time windows that emit once, made over HTTP (`POST /views/{v}?lateness=10%20seconds`, the
+    query ending EMIT FINAL): 1-minute windows, 10 s allowed lateness. The watermark is the newest
+    event time less the lateness, so a window closes as soon as the data has moved 10 s past its end,
+    not when a later window starts. Rows up to 10 s out of order still count; each window is kept
+    once, final; a later row for one is counted late, not kept again; a restart of the leader keeps
+    nothing twice. The older options (`window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`)
+    are refused, each naming the form that took its place (M16)."""
     import datetime
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=1).start()
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)")
-    per_minute = b"SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n FROM clicks GROUP BY 1, 2"
+    per_minute = b"SELECT date_bin(INTERVAL '1 minute', ts) AS w, user, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL"
     for _ in range(2):  # (asked twice, the same: the second changes nothing)
-        call(A.port, "POST", "/views/per_minute?window=w&size_secs=60&lateness_secs=10", per_minute)
-    other = [_raises(lambda o=o: call(A.port, "POST", f"/views/per_minute{o}", per_minute)) for o in ("", "?window=w&size_secs=30&lateness_secs=10")]
+        call(A.port, "POST", "/views/per_minute?lateness=10%20seconds", per_minute)
+    other = [_raises(lambda o=o: call(A.port, "POST", f"/views/per_minute{o}", per_minute)) for o in ("", "?lateness=30%20seconds")]
+    plain = per_minute.replace(b" EMIT FINAL", b"")
+    retired = {o: _raises_text(lambda o=o: call(A.port, "POST", f"/views/old?{o}", plain)) for o in ("window=w&size_secs=60", "session=ts&gap_secs=30", "window=w&size_secs=60&lateness_secs=10")}
+    retired["SQL"] = _raises_text(lambda: q("CREATE MATERIALIZED VIEW old WITH (window = 'w', size_secs = 60) AS " + plain.decode()))
     base = 1_790_000_000 // 60 * 60
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     seq = 0
@@ -3279,34 +3284,39 @@ def windows():
     for m in range(5):  # minutes 0-4, in order: a 20 clicks and b 10 in each, in its first 30 s
         send([{"user": "a" if i % 3 else "b", "ts": iso(base + m * 60 + i)} for i in range(30)])
     minutes = lambda rows: sorted({(datetime.datetime.fromisoformat(r["w"]).replace(tzinfo=datetime.timezone.utc).timestamp() - base) // 60 for r in rows})
-    emitted = lambda: minutes(q("SELECT w FROM per_minute_final"))
+    emitted = lambda: minutes(q("SELECT w FROM per_minute"))
     first = until(emitted, [0, 1, 2, 3])  # newest 4:29, watermark 4:19: minutes 0-3 have ended
     send([{"user": "a", "ts": iso(base + 4 * 60 + 55)}])  # the watermark moves to 4:45…
     send([{"user": "a", "ts": iso(base + 4 * 60 + 40)}])  # …and a row 15 s out of order still counts: minute 4 is open
     send([{"user": "a", "ts": iso(base + 5)}])  # late, for minute 0 (already final)
     time.sleep(3)
     middle = emitted()
+    late = {r["name"]: r.get("late_rows") for r in q("SELECT name, late_rows FROM pondra.flows")}.get("per_minute")
     send([{"user": "b", "ts": iso(base + 5 * 60 + 10)}])  # 5:10: the watermark reaches 5:00, the end of minute 4
     until(emitted, [0, 1, 2, 3, 4])
     node.kill()
-    node = Node(lake, A.port, tier_secs=1).start()  # (a new leader: nothing emitted twice)
+    node = Node(lake, A.port, tier_secs=1).start()  # (a new leader: nothing kept twice)
     time.sleep(3)
-    final = q("SELECT w, user, n FROM per_minute_final ORDER BY w, user")
+    final = q("SELECT w, user, n FROM per_minute ORDER BY w, user")
     view0 = q(f"SELECT n FROM per_minute WHERE user = 'a' AND w = '{iso(base)}'")
     node.kill()
     want = lambda r: (22 if (minutes([r]) == [4]) else 20) if r["user"] == "a" else 10
     checks = {
         "a window closes when event time passes its end, not when the next one starts": first == [0, 1, 2, 3] and middle == [0, 1, 2, 3],
         "each window once, final, with rows up to the lateness out of order": minutes(final) == [0, 1, 2, 3, 4] and len(final) == 10 and all(r["n"] == want(r) for r in final),
-        "late row: in the view, not re-emitted": view0 == [{"n": 21}],
+        "a late row: counted in pondra.flows, the window kept as it was": view0 == [{"n": 20}] and late == 1,
         "the same view asked for again changes nothing; with other options, it is refused": all(other),
+        "window, size_secs, session, gap_secs and lateness_secs: refused over HTTP and SQL, each naming the form that took its place":
+            all("retired" in t for t in retired.values()) and "EMIT FINAL" in retired["window=w&size_secs=60"] and "EMIT FINAL" in retired["SQL"]
+            and "SESSION(ts, INTERVAL" in retired["session=ts&gap_secs=30"] and "30 seconds" in retired["session=ts&gap_secs=30"]
+            and "lateness = " in retired["window=w&size_secs=60&lateness_secs=10"] and "10 seconds" in retired["window=w&size_secs=60&lateness_secs=10"],
     }
     ok = all(checks.values())
     print(json.dumps({"windows": checks, "ok": ok}, indent=1))
     if not ok:
-        print(first, middle, final, view0, other)
+        print(first, middle, final, view0, late, other, retired)
         sys.exit(1)
-    return "event-time windows: closed by the data's own time, each emitted once, final; rows out of order within the lateness count; late rows update the view only; a leader restart emits nothing twice"
+    return "event-time windows over HTTP (EMIT FINAL): closed by the data's own time, each kept once, final; rows out of order within the lateness count; late rows counted; a leader restart keeps nothing twice; the older options refused by name"
 
 
 def sessions():
@@ -3320,8 +3330,8 @@ def sessions():
     node = Node(lake, A.port, tier_secs=1).start()
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE visits (user VARCHAR, ts TIMESTAMP, amount BIGINT)")
-    call(A.port, "POST", "/views/user_sessions?session=ts&gap_secs=30&lateness_secs=5",
-         b"SELECT user, count(*) AS n, sum(amount) AS spent FROM visits GROUP BY user")
+    call(A.port, "POST", "/views/user_sessions?lateness=5%20seconds",
+         b"SELECT user, count(*) AS n, sum(amount) AS spent FROM visits GROUP BY user, SESSION(ts, INTERVAL '30 seconds') EMIT FINAL")
     base = 1_790_000_000 // 60 * 60
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     seq = 0
@@ -3419,7 +3429,7 @@ def finals():
     once, when event time passes it, equal to the same query run ad hoc over the rows it had; any
     bucket that only grows (`date_bin`, a date, minutes since the epoch), one that comes back round
     refused; a late row counted in `pondra.flows`, the groups kept unchanged; `lateness`; `idle`
-    keeps a quiet source's last group; `SESSION(ts, INTERVAL …)` as the options form; `SHOW CREATE`
+    keeps a quiet source's last group; `SESSION(ts, INTERVAL …)`; `SHOW CREATE`
     runs again; `DROP`, `OR REPLACE`; a leader restart keeps nothing twice, nor three nodes whose
     leader is killed twice."""
     import datetime
@@ -3449,8 +3459,6 @@ def finals():
     send([("a" if i % 3 else "b", m * 60 + i, m + i) for m in range(2) for i in range(30)])
     for k in ("per_day", "by_epoch", "quiet", "visits"):
         q(made[k])
-    q(made["visits"].replace("visits", "visits_by_options").replace(" EMIT FINAL", "").replace(", SESSION(ts, INTERVAL '20 seconds')", "")
-      .replace("lateness = '5 seconds'", "session = 'ts', gap_secs = 20, lateness_secs = 5"))
     send([("a" if i % 3 else "b", m * 60 + i, m + i) for m in range(2, 4) for i in range(30)])
     minutes = lambda t, col="minute": sorted({int(datetime.datetime.fromisoformat(r[col]).replace(tzinfo=datetime.timezone.utc).timestamp() - base) // 60 for r in q(f"SELECT {col} FROM {t}")})
     first = until(lambda: minutes("per_minute"), [0, 1, 2])  # newest 3:29, lateness 10 s: minutes 0-2 are over
@@ -3475,8 +3483,8 @@ def finals():
     epoch = q("SELECT m, n FROM by_epoch ORDER BY m")
     per_m = q(f"SELECT CAST(floor(date_part('epoch', ts) / 60) AS DOUBLE) AS m, count(*) AS n FROM clicks WHERE visitor <> 'late' AND ts < '{iso(base + 240)}' GROUP BY 1 ORDER BY 1")
     sessions = lambda t: q(f"SELECT visitor, session_start, session_end, n, spent FROM {t} ORDER BY 1, 2")
-    both = until(lambda: sessions("visits") == sessions("visits_by_options") and len(sessions("visits")) == 10, True)
-    kept_sessions = {t: sessions(t) for t in ("visits", "visits_by_options")}
+    both = until(lambda: len(sessions("visits")) == 10, True)
+    kept_sessions = {"visits": sessions("visits")}
     sliding = q("SELECT minute, sum(n) OVER (ORDER BY minute RANGE BETWEEN INTERVAL '2 minutes' PRECEDING AND CURRENT ROW) AS three FROM quiet ORDER BY minute")
     refused = {
         "comes back round": _raises_text(lambda: q("CREATE MATERIALIZED VIEW hourly AS SELECT hour(ts) AS h, count(*) AS n FROM clicks GROUP BY 1 EMIT FINAL")),
@@ -3509,7 +3517,7 @@ def finals():
         "a late row: counted in pondra.flows, the groups kept unchanged": late.get("per_minute") == 1 and late.get("by_epoch") == 1 and late.get("per_day") == 1
             and not any(r["visitor"] == "late" for r in kept),
         "idle keeps a quiet source's last group; without it the group waits": quiet == [0, 1, 2, 3, 4] and waits == [0, 1, 2, 3],
-        "SESSION(ts, INTERVAL …) EMIT FINAL == the options form; a row behind the watermark whose session isn't over is kept": both is True
+        "SESSION(ts, INTERVAL …) EMIT FINAL: each session once; a row behind the watermark whose session isn't over is kept": both is True
             and any(r["visitor"] == "c" for r in kept_sessions["visits"]),
         "a sliding window is a window frame over the kept minutes": [r["three"] for r in sliding] == want_sliding and len(sliding) == 5,
         "a bucket that comes back round, no bucket, DROP TABLE: refused by name": "comes back round" in refused["comes back round"]
@@ -4355,16 +4363,16 @@ def schemas():
     # materialized views in SQL
     q("CREATE MATERIALIZED VIEW dbo.per_k AS SELECT k, count(*) AS n, sum(v) AS s FROM dbo.t GROUP BY k", 1)
     q("CREATE TABLE clicks (w_ts TIMESTAMP, u VARCHAR)")
-    q("CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60) AS SELECT date_bin(INTERVAL '1 minute', w_ts) AS w, count(*) AS n FROM clicks GROUP BY 1", 2)
+    q("CREATE MATERIALIZED VIEW per_min AS SELECT date_bin(INTERVAL '1 minute', w_ts) AS w, count(*) AS n FROM clicks GROUP BY 1 EMIT FINAL", 2)
     q("INSERT INTO dbo.t VALUES (1, 5.0)")
     q("INSERT INTO dbo.t VALUES (1, 1.0), (3, 3.0)", 2)
     want = q("SELECT k, count(*) AS n, sum(v) AS s FROM dbo.t GROUP BY k ORDER BY k")  # (the rows already there too: ADR-022)
     got = until(lambda: q("SELECT k, n, s FROM dbo.per_k ORDER BY k"), want, 30)
-    checks["CREATE MATERIALIZED VIEW: the rows already there and those written after; WITH (window …) emits to _final; bad options refused"] = got == want and len(want) == 3 \
-        and n("per_min_final") == 0 and err("CREATE MATERIALIZED VIEW m2 WITH (windw = 'w') AS SELECT k FROM t") is not None
-    # a view of a view (a flow, ADR-036): of a GROUP BY view's partial rows a rollup, or run whole (ADR-059); of a _final, as of a table
-    over = [err("CREATE MATERIALIZED VIEW m3 AS SELECT k FROM dbo.per_k"), err("CREATE MATERIALIZED VIEW m4 AS SELECT w FROM per_min_final")]
-    checks["a materialized view of a GROUP BY view that isn't a rollup runs whole; of a _final, made"] = over == [None, None] \
+    checks["CREATE MATERIALIZED VIEW: the rows already there and those written after; EMIT FINAL keeps each window once; bad options refused"] = got == want and len(want) == 3 \
+        and n("per_min") == 0 and err("CREATE MATERIALIZED VIEW m2 WITH (windw = 'w') AS SELECT k FROM t") is not None
+    # a view of a view (a flow, ADR-036): of a GROUP BY view's partial rows a rollup, or run whole (ADR-059); of an EMIT FINAL view, as of a table
+    over = [err("CREATE MATERIALIZED VIEW m3 AS SELECT k FROM dbo.per_k"), err("CREATE MATERIALIZED VIEW m4 AS SELECT w FROM per_min")]
+    checks["a materialized view of a GROUP BY view that isn't a rollup runs whole; of an EMIT FINAL view, made"] = over == [None, None] \
         and q("SELECT k FROM m3 ORDER BY k") == q("SELECT k FROM dbo.per_k ORDER BY k") and q("SELECT refresh FROM pondra.flows WHERE name = 'm3'") == [{"refresh": "full"}]
     q("DROP MATERIALIZED VIEW m3")
     # clients see the schemas
@@ -7756,7 +7764,9 @@ def writes():
     q("CREATE TABLE sales (region VARCHAR, amount DOUBLE) WITH (publish = 'iceberg')")
     q("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total FROM sales GROUP BY region")
     q("CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR) WITH (publish = 'iceberg')")
+    q("CREATE TABLE races (id BIGINT) WITH (publish = 'iceberg')")
     q("INSERT INTO events VALUES (1, 'a', 1.5), (2, 'b', 2.5)")
+    q("INSERT INTO races VALUES (1), (2)")
     # (on a bucket, PyIceberg writes its files with this environment's credentials, as any writer would)
     io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
           "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}  # (fsspec: on R2, pyarrow's multipart upload is refused; lake-format.md says so)
@@ -7775,6 +7785,16 @@ def writes():
     two.append(rows(3000, 3100))  # (written on the snapshot before: 409, then PyIceberg retries on top)
     checks["two writers at once: the second gets 409, retries, and each append is in once"] = \
         q("SELECT count(*) AS n FROM events WHERE id >= 2000") == [{"n": 200}]
+    # (a writer that started from a snapshot a later version let go of, a purge rewriting the file it named: refused (409), it
+    # loads the table again, finds the snapshot it started from (PyIceberg's CommitWindow) and goes on top: L6's train run 12-01)
+    until(lambda: _try(lambda: cat.load_table("default.races").current_snapshot() is not None), True, 15)
+    stale = cat.load_table("default.races")
+    q("DELETE FROM races WHERE id = 1")
+    q("CHECKPOINT")
+    purged = until(lambda: _try(lambda: cat.load_table("default.races").current_snapshot().summary.operation.value), "replace", 15)
+    retried = _try(lambda: stale.append(pa.table({"id": pa.array([3, 4], pa.int64())})) or "appended")
+    checks["a writer that started from a snapshot a purge has since let go of gets 409, loads the table, finds that snapshot and goes on top"] = \
+        purged == "replace" and retried == "appended" and q("SELECT sum(id) AS s FROM races") == [{"s": 9}]
     _Twice.port = A.port
     proxy = http.server.ThreadingHTTPServer(("127.0.0.1", A.port + 9), _Twice)
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
@@ -9948,6 +9968,13 @@ def found():
     checks["FROM-first with WHERE and ORDER BY; a comment before CREATE FUNCTION"] = \
         q("FROM orders WHERE region = 'eu' ORDER BY id") == [{"id": 1, "region": "eu", "amount": 99}, {"id": 4, "region": "eu", "amount": 40}] \
         and q("SELECT twice(21) AS n") == [{"n": 42}]
+    # An INSERT's rows FROM first, with or without its columns named, and a UNION's side: the rows, never a row of NULLs.
+    q("CREATE TABLE ff (id BIGINT, region VARCHAR)")
+    q("INSERT INTO ff FROM (SELECT 7 AS id, 'us' AS region)")
+    q("INSERT INTO ff (region, id) FROM (SELECT 'jp' AS region, 8 AS id)")
+    q("INSERT INTO ff SELECT 9, 'uk' UNION ALL FROM (SELECT 10 AS id, 'de' AS region)")
+    checks["INSERT INTO t FROM …, its columns named or not, and UNION ALL FROM …: DuckDB's FROM first writes its rows"] = \
+        q("SELECT * FROM ff ORDER BY id") == [{"id": 7, "region": "us"}, {"id": 8, "region": "jp"}, {"id": 9, "region": "uk"}, {"id": 10, "region": "de"}]
     # COPY … TO STDOUT with a header counts the rows, not the header.
     with psycopg.connect(f"host=127.0.0.1 port={pgport} dbname=pondra user=u", autocommit=True) as c:
         cur = c.cursor()
@@ -17548,8 +17575,8 @@ def begin():
         word = c.execute("COMMIT").statusmessage
         left = listed(o, f"failed_{tag}")
     t1["alone"] = {"listed": seen, "empty": empty, "failed": failed, "word": word, "left": left}
-    # ... DDL that runs at once, and a COPY FROM STDIN into it, make it at once first, as before step 10 (the notice names it):
-    # nothing refused that ran before. On the leader and on a follower (which reads the table before the COPY writes it)
+    # ... DDL that runs at once makes it at once first, as before step 10 (the notice names it): nothing refused that ran
+    # before. A COPY FROM STDIN into it is kept with it (T4). On the leader and on a follower
     for port, door in ((pga, "leader"), (pgb, "follower")):
         d = f"host=127.0.0.1 port={port} user=u dbname=lake"
         with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
@@ -17576,8 +17603,96 @@ def begin():
         all(t1[d] == {"own": 2, "other": "42P01", "after": [1, 2], "gone": [0, 0]} for d in ("leader", "follower")) and t1["raced"] == {"second": "42P07", "rows": [1]}
     checks["… a COMMIT with no rows makes it, empty; only its transaction lists it before; a failed INSERT into it fails the transaction, whose COMMIT is a ROLLBACK and leaves no table"] = \
         t1["alone"] == {"listed": (1, 0), "empty": 0, "failed": "22P02", "word": "ROLLBACK", "left": 0}
-    checks["… DDL that runs at once (an ALTER of it) and a COPY FROM STDIN into it make it at once first, as before, the notice naming it: ROLLBACK leaves it, altered and empty; COMMIT writes its INSERT's and COPY's rows"] = \
+    checks["… DDL that runs at once (an ALTER of it) makes it at once first, as before, the notice naming it: ROLLBACK leaves it, altered and empty; COMMIT writes its INSERT's and a COPY FROM STDIN's rows into it"] = \
         all(t1[f"at once, {d}"] == {"altered": (0, ["x", "y"]), "named": True, "copied": [1, 2, 3]} for d in ("leader", "follower"))
+    # (step 10, T4) TRUNCATE of several tables, and a COPY FROM STDIN into a plain table, in a transaction are the
+    # transaction's: another session sees the rows as they were until COMMIT, ROLLBACK undoes them, and a COPY that fails
+    # fails the transaction (its COMMIT is a ROLLBACK, writing none of its rows). Out of one, each table's TRUNCATE is its
+    # own. A COPY into a keyed table still runs at once, with the notice. On the leader and on a follower.
+    t4 = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        d, a_, b_, k_ = f"host=127.0.0.1 port={port} user=u dbname=lake", f"tra_{door}_{tag}", f"trb_{door}_{tag}", f"trk_{door}_{tag}"
+        q(f"CREATE TABLE {a_} (id INT)", hp); q(f"CREATE TABLE {b_} (id INT)", hp); q(f"CREATE TABLE {k_} (id INT PRIMARY KEY, v INT)", hp)
+        fill = lambda: (q(f"INSERT INTO {a_} VALUES (1), (2)", hp), q(f"INSERT INTO {b_} VALUES (3)", hp))
+        counts = lambda conn: tuple(conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in (a_, b_))
+        fill()
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"TRUNCATE {a_}, {b_}")
+            mid = (counts(c), counts(o))
+            c.execute("ROLLBACK")
+            undone = counts(o)
+            c.execute("BEGIN")
+            c.execute(f"TRUNCATE TABLE {a_}, {b_}")
+            c.execute("COMMIT")
+            truncated = counts(o)
+            fill()
+            try:
+                c.execute(f"TRUNCATE {a_}, nope_{tag}")  # (no transaction: all or none)
+                typo = "ran"
+            except psycopg.Error as e:
+                typo = e.sqlstate
+            typo = (typo, counts(o))
+            c.execute(f"TRUNCATE {a_}, {b_}")
+            alone = counts(o)
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {a_} FROM STDIN") as cp:
+                for i in (4, 5, 6):
+                    cp.write_row((i,))
+            during = (counts(c)[0], counts(o)[0])
+            c.execute("ROLLBACK")
+            rolled = counts(o)[0]
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {a_} VALUES (7)")
+            with c.cursor().copy(f"COPY {a_} FROM STDIN") as cp:
+                for i in (8, 9):
+                    cp.write_row((i,))
+            c.execute(f"DELETE FROM {a_} WHERE id = 8")
+            c.execute("COMMIT")
+            copied = [r[0] for r in o.execute(f"SELECT id FROM {a_} ORDER BY id").fetchall()]
+            kept_quiet = not any("ran at once" in m for m in notes)
+            c.execute("BEGIN")
+            try:
+                with c.cursor().copy(f"COPY {b_} FROM STDIN") as cp:
+                    cp.write(b"10\n11\nnot a number\n")
+                bad = "copied"
+            except psycopg.Error as e:
+                bad = e.sqlstate
+            try:
+                c.execute("SELECT 1")
+                after_bad = "ran"
+            except psycopg.Error as e:
+                after_bad = e.sqlstate
+            word = c.execute("COMMIT").statusmessage
+            left = counts(o)[1]
+            c.execute("BEGIN")
+            with c.cursor().copy(f"COPY {k_} FROM STDIN") as cp:
+                cp.write_row((1, 1))
+            c.execute("ROLLBACK")
+            keyed = (o.execute(f"SELECT count(*) FROM {k_}").fetchone()[0], any(m.startswith("COPY ran at once") for m in notes))
+        t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "typo": typo, "alone": alone, "during": during, "rolled": rolled,
+                    "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed}
+    want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "typo": ("42P01", (2, 1)), "alone": (0, 0), "during": (3, 0), "rolled": 0,
+            "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0, "keyed": (1, True)}
+    info["t4"] = t4
+    checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied, and one naming no table (42P01) empties none"] = \
+        all({k: t4[d][k] for k in ("mid", "undone", "truncated", "typo", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "typo", "alone")} for d in ("leader", "follower"))
+    checks["… COPY FROM STDIN into a plain table in a transaction is its own until COMMIT, as an INSERT's rows (no notice): seen there, unseen elsewhere, undone by ROLLBACK, and later statements change its rows"] = \
+        all({k: t4[d][k] for k in ("during", "rolled", "copied", "quiet")} == {k: want[k] for k in ("during", "rolled", "copied", "quiet")} for d in ("leader", "follower"))
+    checks["… a COPY that fails (22P02) fails its transaction (25P02), whose COMMIT is a ROLLBACK writing none of its rows; a COPY into a keyed table still runs at once, with the notice"] = \
+        all({k: t4[d][k] for k in ("bad", "after", "word", "left", "keyed")} == {k: want[k] for k in ("bad", "after", "word", "left", "keyed")} for d in ("leader", "follower"))
+    # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
+    # each, COMMIT (at scale 1: 100,000 accounts). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits
+    # for VACUUM, step 11) and an ALTER TABLE … ADD PRIMARY KEY of a table with rows (`p`, refused by name): `-I dtg` here.
+    if shutil.which("pgbench"):
+        r = subprocess.run(["pgbench", "-i", "-I", "dtg", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
+        made = r.returncode == 0 and [q(f"SELECT count(*) AS n FROM pgbench_{t}")[0]["n"] for t in ("branches", "tellers", "accounts", "history")]
+        info["pgbench -i"] = {"code": r.returncode, "out": r.stdout[-400:], "err": r.stderr[-800:], "rows": made}
+        checks["pgbench -i -I dtg (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT): 1 branch, 10 tellers, 100,000 accounts"] = made == [1, 10, 100000, 0]
+    else:
+        info["pgbench -i"] = "not installed: not run"
     q(f"CREATE TABLE inc_{tag} (id INT, v INT)"); q(f"INSERT INTO inc_{tag} VALUES (1, 10), (2, 20)")
     with psycopg.connect(dsn, autocommit=True) as c:  # dbt's incremental model: a temp table, a DELETE … USING it, an INSERT from it, COMMIT
         for s in ["BEGIN", f"CREATE TEMP TABLE tmp_{tag} AS SELECT 2 AS id, 200 AS v UNION ALL SELECT 3, 300",
@@ -24562,7 +24677,7 @@ def registry():
         ("view", "eu_orders", "CREATE VIEW eu_orders AS SELECT id, amount FROM sales.orders WHERE region = 'eu'"),
         ("materialized view", "pages", "CREATE MATERIALIZED VIEW pages (CONSTRAINT some_page EXPECT (page IS NOT NULL) ON VIOLATION DROP ROW) AS SELECT ts, page FROM clicks"),
         ("materialized view", "per_page", "CREATE MATERIALIZED VIEW per_page AS SELECT page, count(*) AS n FROM clicks GROUP BY page"),
-        ("materialized view", "per_minute", "CREATE MATERIALIZED VIEW per_minute WITH (window = 'minute', size_secs = 60, lateness_secs = 5) AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM clicks GROUP BY 1"),
+        ("materialized view", "per_minute", "CREATE MATERIALIZED VIEW per_minute WITH (lateness = '5 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, count(*) AS n FROM clicks GROUP BY 1 EMIT FINAL"),
         ("macro", "twice", "CREATE MACRO twice(x) AS x * 2"),
         ("function", "net", "CREATE FUNCTION net(x DOUBLE, rate DOUBLE DEFAULT 0.2) RETURNS DOUBLE IMMUTABLE RETURN x * (1 - rate)"),
         ("table function", "big_orders", "CREATE FUNCTION big_orders(least DOUBLE) RETURNS TABLE (id BIGINT, amount DOUBLE) LANGUAGE sql AS $$ SELECT id, CAST(amount AS DOUBLE) FROM sales.orders WHERE amount > least $$"),

@@ -37,6 +37,12 @@ pub fn emit_final(sql: &str) -> Option<String> {
     END.captures(sql).map(|c| c[1].to_string())
 }
 
+/// A view's query that ends `EMIT FINAL` (`POST /views/{v}`'s body): the query without its last two words.
+pub fn final_query(sql: &str) -> Option<String> {
+    static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(.*?)\s+EMIT\s+FINAL\s*;?\s*$").expect("a regex"));
+    END.captures(sql).map(|c| c[1].to_string())
+}
+
 /// The view `d` makes keeps each group once (`emit = 'final'`); false if `d` makes none.
 pub fn mark(d: &mut Ddl) -> bool {
     match d {

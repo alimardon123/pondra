@@ -42,6 +42,30 @@ async fn a_second_member_follows_and_its_writes_go_to_the_leader() {
     }
 }
 
+/// A node catching up with its term's leader asks for that term's last commit (`/cluster/committed?term=`), and only the
+/// node leading the term answers it. The node that claimed term 2 answers as the follower it was while its requests
+/// finish, from a catalog without the commits its followers held that the bucket didn't have yet: a follower restarted
+/// into term 2 caught up with that, and its reads went back 96 batches (L2's CI run 46757248474, the resilience check's
+/// `cutoff`).
+#[tokio::test(start_paused = true)]
+async fn only_a_terms_leader_answers_its_last_commit_to_a_node_catching_up() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.start(1).await.unwrap();
+        assert_eq!((c.role(0).await.as_deref(), c.role(1).await.as_deref()), (Some("leader"), Some("follower")), "seed {seed}");
+        let asked = |m: usize, term: &str| {
+            let c = &c;
+            let path = format!("/cluster/committed{term}");
+            async move { c.ask(m, "GET", &path, vec![]).await.unwrap().0 }
+        };
+        assert_eq!(asked(0, "?term=1").await, 200, "seed {seed}: term 1's leader answers");
+        assert_eq!(asked(1, "?term=1").await, 503, "seed {seed}: a follower leads no term");
+        assert_eq!(asked(0, "?term=2").await, 503, "seed {seed}: nobody leads term 2 yet");
+        assert_eq!(asked(1, "").await, 200, "seed {seed}: asked for no term (a follower's read of its own writes), any node answers");
+    }
+}
+
 /// The harness's `fence`: the leader freezes (its calls wait, as SIGSTOP makes them), the follower that heard it takes
 /// over once the lease is out, and the old leader, thawed, has its write refused (fenced), rejoins as a follower, and
 /// nothing is lost.
