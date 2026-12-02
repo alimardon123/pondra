@@ -2786,7 +2786,7 @@ mod tests {
         }
         let old = options(&kv(&[("window", "w"), ("size_secs", "60"), ("lateness_secs", "10")])).unwrap();
         assert!(old.emit.is_some_and(|e| (e.size_secs, e.lateness_secs) == (60, 10)) && options(&kv(&[("session", "ts")])).unwrap().sessions.is_some());
-        assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are lateness, idle, refresh, lag"));
+        assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are scd, sequence_by, delete_when, track, lateness, idle, refresh, lag"));
     }
 
     /// M10: a view's PRIMARY KEY comes out of its list beside its checks, and with scd = 2 and sequence_by keeps every version
