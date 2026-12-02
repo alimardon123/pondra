@@ -282,8 +282,8 @@ pub struct FormatId(u16);
 
 /// The handle of the format `name`s (`format`).
 pub fn format_id(name: Option<&str>) -> FormatId {
-    let f = format(name);
-    FormatId(FORMATS.iter().position(|e| std::ptr::eq(e, f)).unwrap_or(0) as u16)
+    // (by name: a `const` slice may be a copy of its own where each function uses it, so its entries' addresses differ)
+    FormatId(name.and_then(|n| FORMATS.iter().position(|f| f.name == n)).unwrap_or(0) as u16)
 }
 
 /// The format a handle names (JSON's for one this build doesn't have).

@@ -627,6 +627,10 @@ example question is dropped.
   vendor's `nonportable_extensions`, by the vendor's name, and anything else Ossie holds that nothing here says.
 - Without `into`, a dataset Pondra wrote gives back the statements it was written from, its labels, formats, tags
   and questions too. With `into`, each one is made from its Ossie parts, in that schema.
+- A document from elsewhere brings no statement of its own. A `source` is a table's name or one query that only
+  reads, written back as it parses; anything else drops its dataset. Statements under vendor `PONDRA` are taken only
+  when each is one `SHOW CREATE` writes for that dataset (its `CREATE`, a `COMMENT ON` it or its columns, an `ALTER`
+  that says what it means); else that row is `dropped` and the dataset is made from its Ossie parts.
 - The older shape is read too (0.1.1's `semantic_model` list, `dialects` and `custom_extensions`). An expression only
   in another dialect is kept as written and marked `changed`.
 - A document that isn't YAML or JSON is refused (`22P02`), and so is `into` for a document of several models (`22023`).

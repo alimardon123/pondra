@@ -239,7 +239,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
 | `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
-| `pondra_view_runs_away_total` | counter | views' runs (windows, sessions) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
+| `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
 | `pondra_visible_segment` | gauge | newest log segment readable here |
 | `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |
 {/* /metrics */}

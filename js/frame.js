@@ -67,9 +67,10 @@ export function literal(v) {
   throw new TypeError(`${typeof v} isn't a SQL value here: use numbers, text, true or false, Dates, arrays or null`);
 }
 
-/** One cell's condition as SQL (`region = 'north'`, `day IS NULL`); a column name is quoted unless it is a bare lower-case word. */
+/** One cell's condition as SQL (`"region" = 'north'`, `"day" IS NULL`); a column's name always quoted, so a word SQL keeps
+ * (`order`) is a column too, as the node's MCP door writes it (12-02 audit L8). */
 export function cellCondition(column, value) {
-  const name = /^[a-z_][a-z0-9_]*$/.test(column) ? column : `"${String(column).replaceAll('"', '""')}"`;
+  const name = `"${String(column).replaceAll('"', '""')}"`;
   return value === null || value === undefined ? `${name} IS NULL` : `${name} = ${literal(value)}`;
 }
 
