@@ -119,8 +119,8 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           finish.rs (a grouped view's last step, applied as it is read: invariant 252) and rerun.rs (a
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
           counts in the query memory: invariant 414); keys_below.rs (a join's keys cut the rows an aggregate under it
-          groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); or_ranges.rs (an OR of ranges of one column that meet as one
-          range: invariant 438); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
+          groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481); or_ranges.rs (an OR of ranges of one column that meet as one
+          range: invariant 438); in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
           pondra://host:port, ADR-072 §8, invariant 299); replace.rs (CREATE OR REPLACE TABLE: a staged table filled, then put
           in the old one's place in one commit: invariant 425); round 36 statement.rs (one statement's
           path behind every door: a door reads its wire into a request and writes the answer back in
@@ -2096,11 +2096,16 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    statement can use it, even with USAGE granted, so a clone of one schema can't read another's files
    by URL. `environments_check.py`: "the key ali was lent reads its base for ali's tables alone…".
 278. **A brand-new database is made as the files are now** (`apply::new_database`, `Project::holds`):
-   nothing in the project's schemas and nothing applied (or only first applies that failed), never a
-   clone. Its migrations are recorded as run, never run, and `seeds/` load once, each under the job
-   `seed:{project}:{file}`. `project_check.py`: "a new database made after the rename (apply local,
-   its lake gone): the migration recorded, not run, and the seed's rows loaded"; prod (which holds
-   another schema first) gets its seed on its first apply.
+   nothing in the project's schemas and nothing of the project applied (or only its first applies, which
+   failed), never a clone. Only the project's own applies count: another team's applies to the same
+   database don't make it old to this one. Its migrations are recorded as run, never run, and `seeds/`
+   load once, each under the job `seed:{project}:{file}`. `project_check.py`: "a new database made after
+   the rename (apply local, its lake gone): the migration recorded, not run, and the seed's rows loaded";
+   prod (which holds another schema first) gets its seed on its first apply; "a second project's first
+   apply: its seed loaded…". A materialized view fed by a topic is one to an apply, `pondra export` and
+   `pondra.objects`, not a table of its name (the registry's `objects::KeptViews`: an extension whose record keeps a
+   materialized view, `feeds::KEPT`, says where and how it is written; `apply::current` and the listings read
+   them beside `v/`): before, every apply of a project with one made it again and was refused.
 279. **An apply's kinds are the registry's, and each changes only as its data allows** (`apply::Kind` over
    `objects::KINDS`: `project`, `order`): every kind `GET /kinds` says a project may declare goes through
    export and apply, so a new kind fails `project_check.py` until a project declares it. A sequence changes
@@ -3137,13 +3142,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    semi join below that already cut the rows), and the others go on. In-process at SF1 against main, interleaved:
    q20 71.0 -> 36.7 ms (CPU 231 -> 104 ms; DuckDB 2.0 31 ms), TPC-DS q59 127.6 -> 89.7 ms, TPC-H 0.97x and TPC-DS's
    20 queries with one 0.99x in all, none slower past the A/A band; of TPC-H only q20's plan changes, and TPC-DS's 99
-   answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices.
+   answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
+   planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
    `cargo test --lib keys_below::`
 
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
    q <= 20) OR (q >= 20 AND q <= 30)` is `q >= 1 AND q <= 30`, two comparisons a row instead of six and no ORs.
    DataFusion derives such ORs for a scan from a query's ORed conditions (TPC-H q19, TPC-DS q13, q48, q85) and works
-   them out on every row. `RangesOnce` rewrites each filter's predicate just before `AndsOnce`. A row's answer is the
+   them out on every row. `RangesOnce` rewrites each filter's predicate just before `Turns` (480). A row's answer is the
    same (a value is in the union exactly when it is in the one range; a NULL is NULL either way); only columns whose
    values order as the kernels order them (not floats: -0 and NaN), bounds of the column's own type, parts that
    overlap or touch at a value one has, and no part no value is in. In-process at SF1 against main, interleaved,
@@ -3271,6 +3277,41 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
    `cargo test --lib undrop::`
+480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only
+   the columns it reads, as DuckDB's selection vectors do. DataFusion works an AND out a level at a time and copies a
+   batch, all its columns, for the next level only where one condition alone keeps a fifth of the rows or fewer;
+   otherwise every condition runs on every row. `InTurn` runs the conditions on the whole batch while they keep more
+   than a fifth of its rows (a mask, ANDed), then on the rows left (their indices, each condition's own columns taken).
+   A row's answer is the same, no condition runs on a row it didn't before (no error the written order hid shows up),
+   and the conditions keep their written order. `Turns`, last of the physical rules, wraps each filter of two or more
+   conditions in an `InTurnExec`, which is that filter to everything that looks at a plan (its downcasts through
+   `downcast_delegate`, its name, its EXPLAIN text, its properties and estimates) and runs it with `InTurn` for its
+   predicate. It replaces `AndsOnce`'s right-deep ANDs. q6's five conditions: 14.2-17.8 ns a row as DataFusion plans
+   them, 8.5-10.0 right-deep, 4.9-5.6 in turn. In a node, hot, TPC-H SF10: q6 0.65x, q12 0.64x, q19 0.82x, the other
+   12 it touches level; TPC-DS SF1 0.98x in all (q28 0.53x); SF10 the same within the noise (the 34 that swung, cold:
+   0.97x, 0.87x to 1.03x each); every answer the same (`logs/round36/in-turn-2026-12-01.txt`).
+   `cargo test --lib in_turn::`
+481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
+   a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
+   of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
+   third of the query. `FewGroupsExec` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
+   bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
+   probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
+   rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
+   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a key string
+   longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
+   the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
+   to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   physical rules, wraps a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
+   filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
+   them or one string (one fixed-width key DataFusion finds about as fast); the wrapper is that aggregate to
+   everything that looks at a plan, as `in_turn::InTurnExec` is its filter. TPC-H SF10 hot, both nodes up and
+   interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
+   and q21 (which it takes or hands on) 0.98-1.01x; q3, q7, q9, q12, q16, q20 and q22 level within their A/A spread.
+   TPC-DS SF1 0.995x over the 99, the ten it flagged level when run 41 times in both orders, every answer the same;
+   SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
+   one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
+   `cargo test --lib few_groups::`
 
 ```bash
 cargo build --release

@@ -29,8 +29,8 @@ SELECT id, v FROM a ORDER BY id
 ----
 1 x
 
-# A savepoint: ROLLBACK TO goes back to it and keeps it, RELEASE forgets it. DDL runs at once (ADR-067 §8), so the table
-# made after the savepoint stays, and the row written into it goes with the ROLLBACK TO.
+# A savepoint: ROLLBACK TO goes back to it and keeps it, RELEASE forgets it. A plain CREATE TABLE is the transaction's
+# (ADR-067 §8, step 10), so the table made after the savepoint goes with the ROLLBACK TO, as its row does.
 statement ok
 BEGIN
 
@@ -67,10 +67,8 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
-query I
+statement error 42P01
 SELECT count(*) FROM b
-----
-0
 
 # A failed statement fails its transaction: the ones after it are refused (25P02) until it ends, and its COMMIT is a
 # ROLLBACK. A savepoint that isn't there fails it too (3B001).

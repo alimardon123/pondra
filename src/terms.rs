@@ -342,6 +342,15 @@ const RUNG_AGAIN: Duration = Duration::from_secs(30);
 
 fn rung_key(store: &Store, t: &Term) -> (String, u64, String) { (store.to_string(), t.n, t.lock.clone()) }
 
+/// How `Ear::rung` rings the bell: whatever (`ring`, for a request left in the inbox); only when there is an answer to
+/// watch for (`deaf`); or for a claimer a follower can't reach, here too and just after an answer (`ring_slow`).
+#[derive(Clone, Copy, PartialEq)]
+enum Ring {
+    Always,
+    Watched,
+    Slow,
+}
+
 /// A writer's watch on a claimer's mark, from the moment it rang the bell (`deaf`, `inbox::send`).
 pub struct Ear {
     key: (String, u64, String),
@@ -354,15 +363,15 @@ impl Ear {
     /// Ring the inbox's bell (`id` its body), and watch whether term `t`'s claimer marks itself after it. None when its
     /// answer can't tell (see `deaf`), or the bucket refused the ring (the claimer may hear nothing new); the bell rings
     /// anyway, for the request just left in the inbox (`inbox::send`).
-    pub async fn ring(store: &Store, t: Option<&Term>, id: &str, claims: Option<&Claims>) -> Option<Ear> { Ear::rung(store, t, id, true, claims).await }
+    pub async fn ring(store: &Store, t: Option<&Term>, id: &str, claims: Option<&Claims>) -> Option<Ear> { Ear::rung(store, t, id, Ring::Always, claims).await }
 
-    /// `ring`; `always` false rings only when there is an answer to watch for (`deaf`).
-    async fn rung(store: &Store, t: Option<&Term>, id: &str, always: bool, claims: Option<&Claims>) -> Option<Ear> {
+    /// `ring`, as `how` says (`Ring`).
+    async fn rung(store: &Store, t: Option<&Term>, id: &str, how: Ring, claims: Option<&Claims>) -> Option<Ear> {
         let watch = match t {
-            Some(t) => Ear::before(store, t, claims).await,
+            Some(t) => Ear::before(store, t, claims, how == Ring::Slow).await,
             None => None,
         };
-        if watch.is_none() && !always {
+        if watch.is_none() && how != Ring::Always {
             return None;
         }
         let rung = crate::inbox::ring(store, id).await;
@@ -374,23 +383,23 @@ impl Ear {
     /// `still_there`): on this machine too, where its lock file says only that its process lives, not that it runs
     /// (frozen, or busy). None when its claimer doesn't answer the bell (an older release's, a replicating one's) or the
     /// ring or its mark can't be read: it can't tell then.
-    pub async fn ring_slow(store: &Store, t: &Term) -> Option<Ear> {
-        if !t.bell {
-            return None;
-        }
-        let mark = mark_of(t.n);
-        let m = store.head(&mark).await.ok()?;
-        crate::inbox::ring(store, &uuid::Uuid::new_v4().to_string()).await.then(|| Ear { key: rung_key(store, t), mark, before: (m.last_modified, m.e_tag), rang: tokio::time::Instant::now() })
-    }
+    pub async fn ring_slow(store: &Store, t: &Term) -> Option<Ear> { Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), Ring::Slow, None).await }
 
-    async fn before(store: &Store, t: &Term, claims: Option<&Claims>) -> Option<((String, u64, String), Path, (chrono::DateTime<chrono::Utc>, Option<String>))> {
+    /// Has it been `HEARD` since the ring? A claimer that marked itself once since then may have hung after: `Cluster`'s
+    /// `still_there` rings it again, and keeps its term only on a new mark.
+    pub fn old(&self) -> bool { self.rang.elapsed() >= HEARD }
+
+    /// What a ring of term `t`'s claimer watches: its mark as it is now. None when its answer can't tell: an older
+    /// release's claimer, one on this machine or that answered in `RUNG_AGAIN` (not `slow`: see `ring_slow`), or a mark
+    /// that can't be read.
+    async fn before(store: &Store, t: &Term, claims: Option<&Claims>, slow: bool) -> Option<((String, u64, String), Path, (chrono::DateTime<chrono::Utc>, Option<String>))> {
         // (its own claim, or one made on this machine by this user: the lock file decides, `gone_here`. A lake in this
         // process's memory has no claimer elsewhere)
         let held = claims.is_some_and(|c| c.0.lock().unwrap().contains_key(&t.n));
-        let here = held || lock_path(t).is_some_and(|p| p.exists()) || crate::memory_lake::held_in_memory(store);
+        let here = || held || lock_path(t).is_some_and(|p| p.exists()) || crate::memory_lake::held_in_memory(store);
         let key = rung_key(store, t);
-        let lately = RUNG.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied().flatten().is_some_and(|at| at.elapsed() < RUNG_AGAIN);
-        if !t.bell || here || lately {
+        let lately = || RUNG.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied().flatten().is_some_and(|at| at.elapsed() < RUNG_AGAIN);
+        if !t.bell || (!slow && (here() || lately())) {
             return None;
         }
         let mark = mark_of(t.n);
@@ -423,7 +432,7 @@ impl Ear {
 /// (`Term::bell`), one on this machine (`gone_here` decides), or one that answered in the last `RUNG_AGAIN`: then the bell
 /// isn't rung. False too when the bucket refused the ring.
 pub async fn deaf(store: &Store, t: &Term, node: Option<At<'_>>) -> bool {
-    let Some(ear) = Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), false, claims_of(node)).await else { return false };
+    let Some(ear) = Ear::rung(store, Some(t), &uuid::Uuid::new_v4().to_string(), Ring::Watched, claims_of(node)).await else { return false };
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if let Some(gone) = ear.gone(store).await {

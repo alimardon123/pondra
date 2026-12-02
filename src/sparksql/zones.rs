@@ -2,7 +2,8 @@
 //! it (UTC's microseconds), so the session's zone matters only where Spark reads wall-clock time as an instant, or an
 //! instant as wall-clock time (l2-wip/spark-tz-plan.md):
 //! - `spark_wall(x, zone)`: a TIMESTAMP as its wall-clock time in `zone` (what `hour`, `date_format`, `to_date` and a
-//!   shown row read); a date or text is wall-clock time already, and is as it was.
+//!   shown row read); a date or text is wall-clock time already, and is as it was, as anything else is (a number a cast
+//!   to text reads).
 //! - `spark_instant(x, zone)`: wall-clock time in `zone` as its instant: a TIMESTAMP's own fields (what `date_trunc`
 //!   makes of `spark_wall`'s), a date's midnight, or text's date and time (`'2015-07-22 10:00:00'`); text that names its
 //!   own zone or offset (`…Z`, `…+02:00`) is that instant.
@@ -19,6 +20,7 @@ use datafusion::arrow::compute::kernels::cast_utils::string_to_datetime;
 use datafusion::arrow::datatypes::{DataType, Date32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{exec_err, plan_err, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::sql::sqlparser::ast;
 use std::sync::Arc;
 
 /// Which way a function reads its value: see the module's words.
@@ -145,6 +147,7 @@ impl ScalarUDFImpl for SparkZone {
         }
         let x = match &types[0] {
             DataType::Timestamp(..) | DataType::Null => DataType::Timestamp(TimeUnit::Microsecond, None),
+            t if self.way == Way::Wall => t.clone(), // (anything but a timestamp is as it was: a date, text, a number cast to text)
             DataType::Date32 | DataType::Date64 => DataType::Date32,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
             t if t.is_integer() && self.way == Way::Cast => DataType::Int64,
@@ -155,13 +158,13 @@ impl ScalarUDFImpl for SparkZone {
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         Ok(match (&types[0], self.way) {
-            (DataType::Date32 | DataType::Utf8, Way::Wall) => types[0].clone(), // (wall-clock time already)
+            (t, Way::Wall) if !matches!(t, DataType::Timestamp(..)) => t.clone(), // (wall-clock time already, or no time)
             _ => DataType::Timestamp(TimeUnit::Microsecond, None),
         })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let n = args.number_rows;
-        if self.way == Way::Wall && matches!(args.args[0].data_type(), DataType::Date32 | DataType::Utf8) {
+        if self.way == Way::Wall && !matches!(args.args[0].data_type(), DataType::Timestamp(..)) {
             return Ok(args.args[0].clone());
         }
         let xs = args.args[0].to_array(n)?;
@@ -202,6 +205,145 @@ impl ScalarUDFImpl for SparkZone {
         Ok(ColumnarValue::Array(Arc::new(TimestampMicrosecondArray::from(out))))
     }
 }
+
+/// Spark SQL's text in a session zone (`sparksql::statements_in`), as the turn reads it before it renames Spark's
+/// functions: what F's functions write for the same call (python/pondra/spark/functions.py's `_wall`, `_instant` and
+/// `_timestamp` callers), so `spark.sql`, `F.expr` and a filter's text read the zone as F does.
+/// - `TIMESTAMP 'text'`, `CAST(x AS TIMESTAMP)`, `timestamp(x)` and `to_timestamp(x[, pattern])` (its `_ltz` and `_ntz`
+///   too): `spark_timestamp(x, zone[, pattern])`; `try_to_timestamp(x)` and `TRY_CAST` NULL where the text is no timestamp.
+/// - What reads a timestamp's wall-clock time (`WALLS`, a cast to a date or text, `EXTRACT`): its argument as
+///   `spark_wall(x, zone)`, which leaves anything else as it is.
+/// - `unix_timestamp`, `from_unixtime`, `current_date`, `from_utc_timestamp`, `to_utc_timestamp`, `convert_timezone` and
+///   `make_timestamp` without a zone (its `try_` and `_ltz` forms too): F's forms.
+/// None: the expression as it is (an argument maybe walled), for the turn.
+pub(super) fn before(e: &mut ast::Expr, z: &str) -> anyhow::Result<Option<ast::Expr>> {
+    let q = quoted(z);
+    Ok(match e {
+        ast::Expr::TypedString(t) if instant_type(&t.data_type) => Some(super::expr(&format!("spark_timestamp({}, {q})", t.value))?),
+        ast::Expr::Cast { kind, expr: x, data_type, format: None, .. } if instant_type(data_type) => Some(super::expr(&match kind {
+            ast::CastKind::TryCast | ast::CastKind::SafeCast => tried(&x.to_string(), &q),
+            _ => format!("spark_timestamp({x}, {q})"),
+        })?),
+        ast::Expr::Cast { expr: x, data_type, format: None, .. } if wall_type(data_type) => {
+            **x = called("spark_wall", x, z)?;
+            None
+        }
+        ast::Expr::Extract { expr: x, .. } => {
+            **x = called("spark_wall", x, z)?;
+            None
+        }
+        ast::Expr::Function(f) if f.name.0.len() == 1 && f.over.is_none() && f.filter.is_none() => function(f, z)?,
+        _ => None,
+    })
+}
+
+/// Whether the turn's answer for this call is wall-clock time made in the zone, to be read as its instant there
+/// (`spark_instant`): `date_trunc` of a timestamp's wall-clock time, `make_timestamp_ntz`'s parts, `try_to_timestamp`'s
+/// text in a pattern.
+pub(super) fn after(e: &ast::Expr) -> bool {
+    let ast::Expr::Function(f) = e else { return false };
+    let n = match &f.args {
+        ast::FunctionArguments::List(l) => l.args.len(),
+        _ => 0,
+    };
+    f.name.0.len() == 1 && matches!((crate::text::object(&f.name).as_str(), n), ("date_trunc", 2) | ("make_timestamp_ntz" | "try_make_timestamp_ntz", _) | ("try_to_timestamp", 2))
+}
+
+/// `f(x, zone)`, a function of the zone's (`spark_wall`, `spark_instant`).
+pub(super) fn called(f: &str, x: &ast::Expr, z: &str) -> anyhow::Result<ast::Expr> {
+    super::expr(&format!("{f}({x}, {})", quoted(z)))
+}
+
+/// Spark's functions of a timestamp that read its wall-clock time, each with the arguments that are one, and how many it
+/// takes where a form with more is another function (`datediff(unit, a, b)`, `dateadd(unit, n, t)`).
+const WALLS: &[(&str, &[usize], Option<usize>)] = &[
+    ("year", &[0], None), ("quarter", &[0], None), ("month", &[0], None), ("day", &[0], None), ("dayofmonth", &[0], None),
+    ("dayofyear", &[0], None), ("weekofyear", &[0], None), ("dayofweek", &[0], None), ("dayname", &[0], None), ("weekday", &[0], None),
+    ("monthname", &[0], None), ("hour", &[0], None), ("minute", &[0], None), ("second", &[0], None), ("date_part", &[1], None),
+    ("datepart", &[1], None), ("date_format", &[0], None), ("to_date", &[0], None), ("date", &[0], None), ("string", &[0], None),
+    ("trunc", &[0], None), ("date_trunc", &[1], Some(2)), ("datediff", &[0, 1], Some(2)), ("date_diff", &[0, 1], Some(2)),
+    ("date_add", &[0], Some(2)), ("date_sub", &[0], Some(2)), ("dateadd", &[0], Some(2)), ("last_day", &[0], None),
+    ("add_months", &[0], None), ("next_day", &[0], None), ("months_between", &[0, 1], None), ("unix_date", &[0], None),
+];
+
+/// A call of Spark's that reads the zone, as `before` says.
+fn function(f: &mut ast::Function, z: &str) -> anyhow::Result<Option<ast::Expr>> {
+    let name = crate::text::object(&f.name);
+    let q = quoted(z);
+    let ast::FunctionArguments::List(list) = &mut f.args else {
+        // (`current_date`, without its parentheses)
+        return Ok(match name.as_str() {
+            "current_date" | "curdate" => Some(super::expr(&format!("CAST(spark_wall(now(), {q}) AS DATE)"))?),
+            _ => None,
+        });
+    };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return Ok(None);
+    }
+    let args = list.args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let t = |x: &str| format!("spark_timestamp({x}, {q})");
+    let sql = match (name.as_str(), &args[..]) {
+        ("current_date" | "curdate", []) => format!("CAST(spark_wall(now(), {q}) AS DATE)"),
+        ("timestamp" | "to_timestamp" | "to_timestamp_ltz" | "to_timestamp_ntz", [x]) => t(x),
+        ("to_timestamp" | "to_timestamp_ltz" | "to_timestamp_ntz", [x, p]) => format!("spark_timestamp({x}, {q}, {p})"),
+        ("try_to_timestamp", [x]) => tried(x, &q),
+        ("unix_timestamp" | "to_unix_timestamp", [x]) => format!("unix_seconds(spark_timestamp({x}, {q}, 'yyyy-MM-dd HH:mm:ss'))"),
+        ("unix_timestamp" | "to_unix_timestamp", [x, p]) => format!("unix_seconds(spark_timestamp({x}, {q}, {p}))"),
+        ("unix_seconds" | "unix_millis" | "unix_micros", [x]) => format!("{name}({})", t(x)),
+        ("from_unixtime", [n]) => format!("date_format(spark_wall(to_timestamp_seconds(CAST({n} AS BIGINT)), {q}), 'yyyy-MM-dd HH:mm:ss')"),
+        ("from_unixtime", [n, p]) => format!("date_format(spark_wall(to_timestamp_seconds(CAST({n} AS BIGINT)), {q}), {p})"),
+        ("from_utc_timestamp", [x, tz]) => format!("spark_wall({}, {tz})", t(x)),
+        ("to_utc_timestamp", [x, tz]) => format!("spark_instant({}, {tz})", t(x)),
+        // (wall-clock time, a timestamp's in the session's zone, in the source zone (the session's where none is given) as
+        // wall-clock time in the target's)
+        ("convert_timezone", [to, x]) => format!("spark_instant(spark_wall(spark_instant(spark_wall({x}, {q}), {q}), {to}), {q})"),
+        ("convert_timezone", [from, to, x]) => format!("spark_instant(spark_wall(spark_instant(spark_wall({x}, {q}), {from}), {to}), {q})"),
+        ("make_timestamp" | "try_make_timestamp" | "make_timestamp_ltz" | "try_make_timestamp_ltz", [_, _, _, _, _, _]) => {
+            list.args.push(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(super::expr(&q)?))); // (the parts in the session's zone)
+            return Ok(None);
+        }
+        _ => {
+            if let Some((_, at, n)) = WALLS.iter().find(|(w, ..)| *w == name) {
+                if n.is_none_or(|n| n == args.len()) {
+                    for &i in at.iter() {
+                        if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))) = list.args.get_mut(i) {
+                            *x = called("spark_wall", x, z)?;
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+    };
+    Ok(Some(super::expr(&sql)?))
+}
+
+/// `try_to_timestamp(x)`: NULL where the text is no timestamp, as `TRY_CAST` reads it; else its instant in the zone.
+fn tried(x: &str, q: &str) -> String {
+    format!("(CASE WHEN TRY_CAST({x} AS TIMESTAMP) IS NULL THEN NULL ELSE spark_timestamp({x}, {q}) END)")
+}
+
+/// A zone as a string of Pondra's SQL.
+fn quoted(z: &str) -> String {
+    format!("'{}'", z.replace('\'', "''"))
+}
+
+/// The type's name, as Spark writes it, in upper case, without its sizes (`VARCHAR(3)`: `VARCHAR`).
+fn type_name(t: &ast::DataType) -> String {
+    let t = t.to_string().to_ascii_uppercase();
+    t.split(['(', ' ']).next().unwrap_or_default().to_string()
+}
+
+/// A timestamp's type (TIMESTAMP, its `_LTZ` and `_NTZ`): text or a date cast to one is read in the zone.
+fn instant_type(t: &ast::DataType) -> bool {
+    matches!(type_name(t).as_str(), "TIMESTAMP" | "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" | "DATETIME")
+}
+
+/// A date's or text's type: a timestamp cast to one is its wall-clock time.
+fn wall_type(t: &ast::DataType) -> bool {
+    matches!(type_name(t).as_str(), "DATE" | "STRING" | "VARCHAR" | "TEXT" | "CHAR")
+}
+
 
 #[cfg(test)]
 mod tests {

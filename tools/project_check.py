@@ -8,7 +8,8 @@
   records the migration instead of running it, and loads the seed;
 - a materialized view changed is made again with what follows it;
 - a failed test fails the apply; a plan shown before someone else applied is refused;
-- another project can't change this one's objects; a pipeline in YAML or Python under objects/ is refused by name (1.1);
+- another project can't change this one's objects; a second project's first apply loads its seeds, and its view over a
+  topic applied again has nothing to change; a pipeline in YAML or Python under objects/ is refused by name (1.1);
 - `pondra export` of prod, applied into an empty database, exports the same;
 - `pondra login` with no URL: the project's server;
 - `pondra apply test`: a clone made once and kept; `--fresh` makes it again; a name nobody declared is a branch of prod;
@@ -300,6 +301,22 @@ def project_check(bin, work, port, checks):
     other = {"pondra.toml": '[project]\nname = "crm"\n', "objects/o.sql": "CREATE VIEW sales.big AS SELECT 1 AS x;\n"}
     p = call("POST", "/db/prod/plan", {"files": other})
     checks["another project declaring this one's view: refused, naming its owner"] = any("project sales's" in r for r in p["plan"]["refused"])
+
+    # A second project in the database: its first apply is new to it, so its seed loads (another project's applies
+    # made it look old before), and a materialized view over a topic is one there (it was a table to the plan, and
+    # made again, refused, at every apply), so applied again it has nothing to change.
+    events = {"pondra.toml": '[project]\nname = "events"\n', "seeds/001-kinds.sql": "INSERT INTO events.kinds VALUES ('click'), ('view');\n",
+              "objects/events.sql": "CREATE SCHEMA events;\nCREATE TABLE events.kinds (k VARCHAR);\n"
+              "CREATE MATERIALIZED VIEW events.clicks AS SELECT key, value FROM 'kafka://127.0.0.1:9/clicks';\n"}
+    try:
+        made, again = [call("POST", "/db/prod/apply", {"files": events, "env": "prod"}) for _ in range(2)]
+    except RuntimeError as e:
+        made, again = {"error": str(e)}, {}
+    second = made.get("ok") is True and rows("prod", "SELECT count(*) FROM events.kinds") == [(2,)] and again.get("ok") is True \
+        and again.get("steps") == [] and rows("prod", "SELECT kind FROM pondra.objects WHERE name = 'clicks'") == [("materialized view",)]
+    checks["a second project's first apply: its seed loaded; a view over a topic applied again: nothing to change"] = second
+    if not second:
+        checks["(second project)"] = [made, again]
 
     # A pipeline or a dashboard in YAML, and a pipeline in Python, come in 1.1: a plan of the folder refuses each by its
     # name, rather than skipping it and then reading it differently in 1.1.
