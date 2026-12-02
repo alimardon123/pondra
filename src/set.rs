@@ -814,8 +814,8 @@ mod tests {
 
     /// An `EXECUTE` is what its PREPARE runs, so a durable session's prepared write waits for the bucket as the write
     /// does (`statement::acked`); any other text, or a name the session didn't prepare, runs nothing kept.
-    #[test]
-    fn an_execute_runs_what_its_session_prepared() {
+    #[tokio::test]
+    async fn an_execute_runs_what_its_session_prepared() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
