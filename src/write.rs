@@ -154,16 +154,17 @@ pub(crate) fn deferrable(spec: &str) -> Result<bool> {
 /// A new table's entry as `create_table` makes it, its checks done, but not written (`Def::Later`): its name as the lake
 /// has it, the entry, and the answer its CREATE gives. A transaction's CREATE TABLE keeps one until COMMIT (`txn::kept_ddl`),
 /// made on its node, and the leader makes it again under the lake's lock and writes it in the commit that appends its rows
-/// (`txn::write_changes`). None: a definition `table_def` must write (`deferrable`). 42P07: the name is taken.
-pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String, TableMeta, Value)>> {
+/// (`txn::write_changes`). None: a definition `table_def` must write (`deferrable`). 42P07: the name is taken, unless
+/// `dropped`: the transaction dropped the table under it (step 10, T2), and its new one is made as if the name were free.
+pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str, dropped: bool) -> Result<Option<(String, TableMeta, Value)>> {
     if !deferrable(spec)? {
         return Ok(None);
     }
     let name = new_table(lake, name).await?;
-    if lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
+    if !dropped && lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
         return Err(already(&name)); // (before `table_def`, which would take it as the same definition sent again)
     }
-    match table_def(lake, &name, spec, true).await? {
+    match table_def_as(lake, &name, spec, true, dropped).await? {
         Def::Later(name, meta, out) => Ok(Some((name, *meta, out))),
         Def::Made(_) => bail!("{name}: written at once, where it was to be kept"), // (not for a new, deferrable table)
     }
@@ -171,7 +172,10 @@ pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str) -> Result<Opt
 
 /// `create_table`; with `defer`, a new table with no sequence, key, constraint, partitions or publishing to make, nothing
 /// that reads it by position, isn't written but given back (`Def::Later`), its checks done as for one written.
-pub(crate) async fn table_def(lake: &Lake, name: &str, spec: &str, defer: bool) -> Result<Def> {
+pub(crate) async fn table_def(lake: &Lake, name: &str, spec: &str, defer: bool) -> Result<Def> { table_def_as(lake, name, spec, defer, false).await }
+
+/// `table_def`; `dropped`: the table under the name is one the caller's transaction dropped (`entry_for`), so a new one is made.
+async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped: bool) -> Result<Def> {
     let name = &new_table(lake, name).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
@@ -242,7 +246,10 @@ pub(crate) async fn table_def(lake: &Lake, name: &str, spec: &str, defer: bool) 
     if file_format.as_ref().is_some_and(|f| !f.is_empty()) {
         crate::format::require(lake, crate::format::FORMATS, "a table's files in another format than Parquet").await?;
     }
-    let there = lake.cat.get::<TableMeta>(&table_key(name)).await?;
+    let there = match dropped {
+        true => None,
+        false => lake.cat.get::<TableMeta>(&table_key(name)).await?,
+    };
     let fresh = there.is_none();
     let mut meta = match there {
         // (A new table reads the log from now on: a table of this name dropped earlier left rows
@@ -1051,6 +1058,18 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
 }
 
 /// Create a table (or change it: a spec sent again) from any node: the leader does it.
+/// `DROP TABLE name` carried out at once: here, under the lake's lock, when this node leads, else by the leader (a
+/// transaction's drop that must land before a statement that runs at once: `txn::made_at_once`).
+pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool) -> Result<Value> {
+    match app.seq {
+        None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(crate::ddl::Ddl::DropTable { name: name.into(), if_exists: false, purge, made_by: None })).await,
+        Some(_) => {
+            let _guard = app.lock.lock().await;
+            crate::ddl::drop_table(&app.lake, name, false, purge, None).await
+        }
+    }
+}
+
 pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Value> {
     let out: Value = match app.seq {
         None => post(&app.lake.node, &app.members.leader().addr, &Request::Table(name.into(), spec.into())).await?, // (the leader's refusal, by name)
@@ -1231,9 +1250,9 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
 /// stay `VALUES`, so they still go through the log.
 pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str, scope: &crate::rights::Scope) -> Result<String> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
-    let made = other.is_none().then(|| crate::txn::made_in(lake, &name)).flatten(); // (a table this session's transaction made)
-    let meta = match made {
-        Some(m) => m,
+    let own = other.is_none().then(|| crate::txn::own_in(lake, &name)).flatten(); // (a table this session's transaction made, or dropped)
+    let meta = match own {
+        Some(m) => m.with_context(|| format!("no table {table}"))?,
         None => other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?, // (as parsed: `Catalog::parsed`)
     };
     whole_rows_of(lake, table, &meta, names, query, scope).await
@@ -1271,7 +1290,7 @@ pub(crate) async fn in_sql_order(lake: &Lake, stmt: Stmt, scope: &crate::rights:
         _ => return Ok((stmt, None)),
     };
     let Ok((other, name)) = crate::ddl::resolve(lake, &t).await else { return Ok((stmt, None)) }; // (refused by name further on)
-    let Some(meta) = other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await? else { return Ok((stmt, None)) };
+    let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok((stmt, None)) };
     let placed = other.is_none().then(|| (name, meta.placed())); // (another lake's leader records its own: not checked)
     let Stmt::Insert(t, q) = &stmt else { return Ok((stmt, placed)) };
     if !meta.moved() {
@@ -1279,6 +1298,15 @@ pub(crate) async fn in_sql_order(lake: &Lake, stmt: Stmt, scope: &crate::rights:
     }
     let names = filled(lake, &meta, t, q, scope).await?;
     Ok((Stmt::InsertInto(t.clone(), names, q.clone()), placed))
+}
+
+/// Table `name`'s entry as a statement of this session reads it: in `other` (an attached lake) as that lake has it; here, its
+/// transaction's own if it made the table, none if it dropped it (`txn::own_in`), else the lake's.
+async fn entry_as_read(lake: &Lake, other: Option<&Lake>, name: &str) -> Result<Option<Arc<TableMeta>>> {
+    if let Some(own) = other.is_none().then(|| crate::txn::own_in(lake, name)).flatten() {
+        return Ok(own);
+    }
+    other.unwrap_or(lake).cat.meta(&table_key(name)).await
 }
 
 /// The columns a query without a column list fills, in SQL's order: as many as it gives (planned, when its text doesn't say).
@@ -2041,8 +2069,8 @@ async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
         return Ok(true);
     }
     let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { return Ok(true) };
-    if other.is_none() && crate::txn::made_in(lake, &name).is_some() {
-        return Ok(true); // (made by this session's transaction)
+    if let Some(own) = other.is_none().then(|| crate::txn::own_in(lake, &name)).flatten() {
+        return Ok(own.is_some()); // (made by this session's transaction, or dropped by it)
     }
     Ok(other.as_deref().unwrap_or(lake).cat.get::<TableMeta>(&table_key(&name)).await?.is_some())
 }
@@ -2593,7 +2621,7 @@ pub(crate) async fn identity(lake: &Lake, stmt: &Stmt) -> Result<()> {
     let table = stmt.table();
     // (a name not in a lake here, say an outside catalog's table: its own path takes it)
     let Ok((other, name)) = crate::ddl::resolve(lake, &table).await else { return Ok(()) };
-    let Some(meta) = other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await? else { return Ok(()) }; // (as parsed once a version: `rules` is the memo)
+    let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (as parsed once a version: `rules` is the memo)
     if !meta.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.always)) {
         return Ok(());
     }
