@@ -261,6 +261,7 @@ struct Txn {
     marks: Vec<Mark>,       // its savepoints, oldest first (ADR-067 §9)
     made: Vec<Made>,        // the tables it made, in order: its own until COMMIT (`kept_ddl`)
     dropped: Vec<Dropped>,  // the tables it dropped that were there before it: theirs until COMMIT (`kept_ddl`)
+    altered: Vec<Altered>,  // the tables it altered, in the order of their first ALTER: its own until COMMIT (`kept_ddl`)
     failed: Option<String>,
     used: Instant,          // when a statement last ended (or began): the idle timeout counts from it
     busy: usize,            // statements in progress (`Busy`): a statement that waits for a lock keeps it alive
@@ -276,6 +277,7 @@ struct Mark {
     reads: BTreeMap<String, Reads>,
     made: Vec<Made>,
     dropped: Vec<Dropped>,
+    altered: Vec<Altered>,
     keys: BTreeMap<String, Vec<String>>, // (each keyed table's key whose rows it kept: a DROP since forgets its `ByKey`)
 }
 
@@ -313,6 +315,76 @@ impl Dropped {
 
     /// Is `meta` the table the DROP read?
     fn is(&self, meta: &TableMeta) -> bool { meta.made == self.made && meta.marks == self.marks && meta.folder(&self.name) == self.folder }
+}
+
+/// An ALTER TABLE a transaction keeps until COMMIT (step 10, T3a: l3/step10-t3a-plan.md): none changes a row it kept (an added
+/// column is NULL in them, by name: `fit::conform`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Alter {
+    /// `ADD [COLUMN] c type [FIRST | AFTER b]` (`write::column_added`)
+    Add { column: String, sql_type: String, #[serde(default)] place: Option<crate::ddl::Place> },
+    /// `ALTER [COLUMN] c SET DEFAULT e` (Some), `DROP DEFAULT` (None) (`defaults::changed`)
+    Default { column: String, expr: Option<String> },
+    /// `ALTER [COLUMN] c DROP NOT NULL` (`defaults::changed`)
+    Nullable { column: String },
+}
+
+impl Alter {
+    /// Made to table `name`'s entry `m`, as at once but not written: the puts that go with it (an added column's, `column_added`).
+    async fn made(&self, lake: &Lake, name: &str, m: &mut TableMeta) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+        use crate::ddl::Change;
+        match self {
+            Alter::Add { column, sql_type, place } => crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await,
+            Alter::Default { column, expr } => crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|_| Default::default()),
+            Alter::Nullable { column } => crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|_| Default::default()),
+        }
+    }
+
+    /// Made at once (`made_at_once`): as the statement would have run outside a transaction.
+    async fn now(&self, app: &crate::app::App, name: &str) -> Result<Value> {
+        use crate::ddl::{Change, Ddl};
+        let column = |column: &str, change| Ddl::AlterColumn { table: name.to_string(), column: column.to_string(), change };
+        match self {
+            Alter::Add { column, sql_type, place } => crate::write::add_column_now(app, name, column, sql_type, place.clone()).await,
+            Alter::Default { column: c, expr } => crate::write::ddl_now(app, column(c, Change::Default(expr.clone()))).await,
+            Alter::Nullable { column: c } => crate::write::ddl_now(app, column(c, Change::NotNull(false))).await,
+        }
+    }
+}
+
+/// A table a transaction altered (`Alter`), which its statements read as `meta` until COMMIT and everyone else reads as it was.
+/// `read`: the table its first ALTER read; None for one the transaction made (`Made`), whose ALTERs the leader makes on the
+/// entry it makes from the CREATE TABLE. At COMMIT the leader makes `alters` again, in order, on the table there, which must be
+/// the one `read` names, its columns in the same order (`Read::is`; 40001 otherwise), and writes it in the commit with the rest.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Altered {
+    pub name: String,
+    #[serde(default)]
+    pub read: Option<Read>,
+    pub alters: Vec<Alter>,
+    #[serde(skip)]
+    meta: Arc<TableMeta>,
+}
+
+/// The table an ALTER read (`Altered`): as `Dropped` names one (when it was made, its marks' own name, its folder), and its
+/// columns in SQL's order (`TableMeta::placings`' last: their stored names, so a rename leaves it, an added or moved column
+/// doesn't). A transaction's INSERTs without a column list put their values by that order.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Read {
+    #[serde(default)]
+    pub made: Option<(u64, u64)>,
+    #[serde(default)]
+    pub marks: Option<String>,
+    pub folder: String,
+    pub order: u64,
+}
+
+impl Read {
+    fn of(name: &str, meta: &TableMeta) -> Self { Read { made: meta.made, marks: meta.marks.clone(), folder: meta.folder(name).to_string(), order: meta.order_placed() } }
+
+    /// Is `meta` the table read, with its columns in the order read?
+    fn is(&self, name: &str, meta: &TableMeta) -> bool { meta.made == self.made && meta.marks == self.marks && meta.folder(name) == self.folder && meta.order_placed() == self.order }
 }
 
 /// Every session's transaction, and whether the upkeep loop runs (`upkeep`): one lock for all of it. A node's sessions
@@ -381,13 +453,13 @@ pub fn id() -> Option<String> { with_txn(|t| t.id.clone()) }
 /// Is a write in the session's open transaction pending on `table` (rows it kept)?
 pub fn touched(table: &str) -> bool { with_txn(|t| t.tables.get(table).is_some_and(pending)).unwrap_or(false) }
 
-/// The entry of a table of `lake` this session's open transaction made (`kept_ddl`), as its own statements read and write
-/// it: None for any other name or lake, outside a transaction, and under `at_once`, so DDL that runs at once and the
+/// The entry of a table of `lake` this session's open transaction made or altered (`kept_ddl`), as its own statements read and
+/// write it: None for any other name or lake, outside a transaction, and under `at_once`, so DDL that runs at once and the
 /// leader's COMMIT never see it.
 pub fn made_in(lake: &Lake, name: &str) -> Option<Arc<TableMeta>> { own_in(lake, name).flatten() }
 
 /// What this session's open transaction has of its own of table `name` of `lake`, as its statements read it: Some(Some), a
-/// table it made (`made_in`); Some(None), one it dropped (step 10, T2), which they read as no table whatever the lake has until
+/// table it made or altered (`made_in`); Some(None), one it dropped (step 10, T2), which they read as no table whatever the lake has until
 /// COMMIT. None: nothing of its own (the lake's entry as it is), and outside a transaction and under `at_once`.
 pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
     if once() {
@@ -397,23 +469,27 @@ pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
         if !t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
             return None;
         }
-        match t.made.iter().find(|m| m.name == name) {
-            Some(m) => Some(Some(m.meta.clone())),
+        // (an ALTER's entry first: a table it made and then altered reads as altered)
+        match t.altered.iter().find(|a| a.name == name).map(|a| &a.meta).or_else(|| t.made.iter().find(|m| m.name == name).map(|m| &m.meta)) {
+            Some(m) => Some(Some(m.clone())),
             None => t.dropped.iter().any(|d| d.name == name).then_some(None),
         }
     })
     .flatten()
 }
 
-/// The tables this session's open transaction made in `lake`, and the ones it dropped and didn't make again (`own_in`), for a
-/// statement that reads or lists every table (`query::session_reading`, `pg_catalog`). Empty outside a transaction and
-/// under `at_once`.
+/// The tables this session's open transaction made or altered in `lake` (its own entries), and the ones it dropped and didn't
+/// make again (`own_in`), for a statement that reads or lists every table (`query::session_reading`, `pg_catalog`). Empty
+/// outside a transaction and under `at_once`.
 pub fn own_tables_in(lake: &Lake) -> (Vec<String>, Vec<String>) {
     if once() {
         return Default::default();
     }
     with_txn(|t| match t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
-        true => (t.made.iter().map(|m| m.name.clone()).collect(), t.dropped.iter().filter(|d| !t.made.iter().any(|m| m.name == d.name)).map(|d| d.name.clone()).collect()),
+        true => (
+            t.made.iter().map(|m| &m.name).chain(t.altered.iter().filter(|a| a.read.is_some()).map(|a| &a.name)).cloned().collect(),
+            t.dropped.iter().filter(|d| !t.made.iter().any(|m| m.name == d.name)).map(|d| d.name.clone()).collect(),
+        ),
         false => Default::default(),
     })
     .unwrap_or_default()
@@ -540,15 +616,15 @@ fn last_of_each(rows: &RecordBatch, texts: Vec<String>) -> Result<(RecordBatch, 
 }
 
 /// Might `kept_ddl` keep this statement? DDL only, and not under `at_once`: asked before its future is made.
-pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_)) && !once() }
+pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_) | Stmt::AddColumn(..)) && !once() }
 
 /// DDL that is the open transaction's own until COMMIT (step 10, T1 and T2: l3/step10-txn-ddl-plan.md), under READ
 /// COMMITTED: a CREATE TABLE of a plain table (no query, key, identity, constraint, partitions or publishing:
 /// `write::deferrable`), kept as `Made` (its statements read and write it, nobody else sees it, ROLLBACK forgets it); and a
 /// DROP TABLE of this lake's tables, which forgets a table it made and the rows it kept, and keeps the drop of one that was
 /// there before as `Dropped` (its statements read no such table, everyone else reads it until COMMIT, ROLLBACK forgets the
-/// drop), forgetting the rows it kept for it too. None: not such a statement (the rest runs at once: `ddl_at_once`), or no
-/// transaction is open.
+/// drop), forgetting the rows it kept for it too; and an ALTER TABLE … ADD COLUMN, SET or DROP DEFAULT or DROP NOT NULL of
+/// either (T3a: `alter_kept`). None: not such a statement (the rest runs at once: `ddl_at_once`), or no transaction is open.
 pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
     if once() || with_txn(|t| t.level) != Some(Level::Committed) {
         return Ok(None); // (REPEATABLE READ's snapshot can't hold a table made after it: refused there, `at_once_notice`)
@@ -589,12 +665,14 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                 if other.is_some() {
                     return Ok(None); // (an attached lake's: its own leader's, at once)
                 }
+                let made = with_txn(|t| t.made.iter().any(|m| m.name == name)).unwrap_or(false);
                 let what = match own_in(lake, &name) {
-                    Some(Some(_)) => Some(None),
+                    Some(Some(_)) if made => Some(None),
                     Some(None) => None, // (dropped already)
                     // (a view, an external table and a table Pondra writes alone are dropped at once, as before)
                     None if crate::sys::hidden(&name) || lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some() => return Ok(None),
-                    None => match lake.cat.get::<TableMeta>(&table_key(&name)).await? {
+                    // (one that was there, altered or not: its ALTERs go with it)
+                    _ => match lake.cat.get::<TableMeta>(&table_key(&name)).await? {
                         Some(meta) => {
                             crate::ddl::droppable(lake, &name).await?; // (refused now as at once; met again at COMMIT, `write_changes`)
                             Some(Some(Dropped::of(&name, &meta, *purge)))
@@ -612,6 +690,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                     let Some(what) = what else { continue };
                     // (its rows kept, its reads and the table it made go: nothing of the table is left to write)
                     t.made.retain(|m| m.name != name);
+                    t.altered.retain(|a| a.name != name);
                     t.tables.remove(&name);
                     t.by_key.remove(&name);
                     t.reads.remove(&name);
@@ -621,8 +700,95 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             .context(NO_SESSION)?;
             Ok(Some(out))
         }
+        Stmt::AddColumn(table, column, sql_type, if_not_exists, place) => {
+            let alter = Alter::Add { column: column.clone(), sql_type: sql_type.clone(), place: place.clone() };
+            alter_kept(lake, table, alter, *if_not_exists).await
+        }
+        Stmt::Ddl(ds) => match &ds[..] {
+            [crate::ddl::Ddl::AlterColumn { table, column, change: crate::ddl::Change::Default(expr) }] => {
+                alter_kept(lake, table, Alter::Default { column: column.clone(), expr: expr.clone() }, false).await
+            }
+            [crate::ddl::Ddl::AlterColumn { table, column, change: crate::ddl::Change::NotNull(false) }] => {
+                alter_kept(lake, table, Alter::Nullable { column: column.clone() }, false).await
+            }
+            _ => Ok(None),
+        },
         _ => Ok(None),
     }
+}
+
+/// An ALTER TABLE kept until COMMIT (`kept_ddl`, step 10, T3a): made to table `table`'s entry as this transaction reads it (its
+/// own, `own_in`, or the lake's) and kept with it (`Altered`), so its statements read the new entry, everyone else the old,
+/// and ROLLBACK forgets it. Refused as at once where it would be (a column there, without IF NOT EXISTS; a DEFAULT of another
+/// type…). None: one that runs at once, as before: an attached lake's table, a view's, a materialized view's, one Pondra writes
+/// alone, none at all (the ALTER's own refusal), and an ADD COLUMN that what reads the table by position follows.
+async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool) -> Result<Option<Value>> {
+    let (other, name) = crate::ddl::resolve(lake, table).await?;
+    if other.is_some() || crate::sys::hidden(&name) || lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some() || crate::ddl::query_owned(lake, &name).await?.is_some() {
+        return Ok(None);
+    }
+    writable("ALTER TABLE")?;
+    // (what it has of the table: an ALTER's entry, a table it made, or one it dropped)
+    let own = with_txn(|t| match t.altered.iter().find(|a| a.name == name) {
+        Some(a) => Some((Some(a.meta.clone()), a.read.clone())),
+        None => match t.made.iter().find(|m| m.name == name) {
+            Some(m) => Some((Some(m.meta.clone()), None)),
+            None => t.dropped.iter().any(|d| d.name == name).then_some((None, None)),
+        },
+    })
+    .context(NO_SESSION)?;
+    let (base, read) = match own {
+        Some((Some(m), read)) => (m, read),
+        Some((None, _)) => bail!("no table {name}"), // (it dropped it)
+        None => match lake.cat.meta(&table_key(&name)).await? {
+            Some(m) => {
+                let read = Read::of(&name, &m);
+                (m, Some(read))
+            }
+            None => return Ok(None),
+        },
+    };
+    let mut m = (*base).clone();
+    let column = match &alter {
+        Alter::Add { column, .. } => column,
+        Alter::Default { column, .. } | Alter::Nullable { column } => {
+            crate::ddl::column_alterable(lake, &name, column).await?;
+            column
+        }
+    };
+    if matches!(alter, Alter::Add { .. }) && m.stored(column).is_some() {
+        ensure!(if_not_exists, crate::rules::alter::has_column(&name, column));
+        return Ok(Some(j!({"table": name, "unchanged": true})));
+    }
+    let (_, readers) = alter.made(lake, &name, &mut m).await?;
+    if !readers.is_empty() {
+        return Ok(None); // (they'd read its columns anew at COMMIT, and the transaction's statements read them as they are: at once)
+    }
+    let out = match &alter {
+        Alter::Add { .. } => j!({"table": name, "publish": m.publish}),
+        _ => j!({"table": name, "column": column}),
+    };
+    with_txn(|t| {
+        // (its INSERTs without a column list put their values by the order it had, which `base` still has unless the table moved
+        // since: their rows hold them by name now, so the order the ALTER makes is the one met from here, `write_changes`)
+        if let Some(c) = t.tables.get_mut(&name) {
+            if c.placed.iter().any(|p| !base.places(*p)) {
+                return Err(crate::codes::coded("40001", crate::log::moved(&name)));
+            }
+            c.placed.clear();
+        }
+        let meta = Arc::new(m);
+        match t.altered.iter_mut().find(|a| a.name == name) {
+            Some(a) => {
+                a.alters.push(alter);
+                a.meta = meta;
+            }
+            None => t.altered.push(Altered { name: name.clone(), read, alters: vec![alter], meta }),
+        }
+        Ok(())
+    })
+    .context(NO_SESSION)??;
+    Ok(Some(out))
 }
 
 /// What marks a table a transaction made, in its entry (`made_by`) and its definition: its job, or its id.
@@ -767,7 +933,7 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), made: t.made.clone(), dropped: t.dropped.clone(), keys: key_columns_of(t) });
+        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), made: t.made.clone(), dropped: t.dropped.clone(), altered: t.altered.clone(), keys: key_columns_of(t) });
         Ok(())
     })
 }
@@ -792,10 +958,10 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { tables, reads, made, dropped, keys, .. } = t.marks[i].clone();
+        let Mark { tables, reads, made, dropped, altered, keys, .. } = t.marks[i].clone();
         let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
-        (t.tables, t.reads, t.made, t.dropped) = (tables, reads, made, dropped);
+        (t.tables, t.reads, t.made, t.dropped, t.altered) = (tables, reads, made, dropped, altered);
         t.marks.truncate(i + 1);
         t.failed = None;
         Ok(())
@@ -865,7 +1031,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
-        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], made: vec![], dropped: vec![], failed: None,
+        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], made: vec![], dropped: vec![], altered: vec![], failed: None,
         used: Instant::now(), busy: 0, next: -1,
     };
     book.txns.insert(s.to_string(), txn);
@@ -1105,7 +1271,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
                     gone.push(place(t));
                     t.locked = false;
                 }
-                (t.state, t.tables, t.by_key, t.reads, t.marks, t.made, t.dropped) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![], vec![], vec![]);
+                (t.state, t.tables, t.by_key, t.reads, t.marks, t.made, t.dropped, t.altered) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![], vec![], vec![], vec![]);
             }
             book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
             let holding: Vec<Place> = book.txns.values().filter(|t| t.locked && t.state == State::Open).map(place).collect();
@@ -1189,9 +1355,10 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
 /// Runs the DDL this session's transaction kept at once, each statement as it ran before step 10, for a statement that runs at
 /// once and may name or read its tables (DDL: `ddl_at_once`; a COPY FROM STDIN: `pg.rs`): nobody else would see them, it
 /// included. Its drops first (`Dropped`: a table made under a name it dropped comes after the drop), each of the table it read
-/// (40001 otherwise), then the tables it made (`Made`), whose rows kept so far stay the transaction's, written at COMMIT as any
-/// table's. So what isn't kept yet runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a and
-/// the CREATE TABLE of b"), None for nothing.
+/// (40001 otherwise), then the tables it made (`Made`), then its ALTERs (`Altered`: of a table it made, or of the one it read,
+/// 40001 otherwise), whose rows kept so far stay the transaction's, written at COMMIT as any table's. So what isn't kept yet
+/// runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a, the CREATE TABLE of b and the ALTER
+/// TABLE of c"), None for nothing.
 pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
     let dropped = with_txn(|t| t.dropped.clone()).unwrap_or_default();
     for d in &dropped {
@@ -1215,9 +1382,43 @@ pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
             t.marks.iter_mut().for_each(|k| k.made.retain(|x| x.name != m.name));
         });
     }
+    let altered = with_txn(|t| t.altered.clone()).unwrap_or_default();
+    for a in &altered {
+        if let Some(read) = &a.read {
+            if !app.lake.cat.get::<TableMeta>(&table_key(&a.name)).await?.is_some_and(|m| read.is(&a.name, &m)) {
+                return Err(altered_meanwhile(&a.name, None));
+            }
+        }
+        for alter in &a.alters {
+            Box::pin(at_once(alter.now(app, &a.name))).await?;
+        }
+        crate::write::seen_there(&app.lake, Some(table_key(&a.name))).await; // (a follower reads its new entry before what follows)
+        with_txn(|t| {
+            t.altered.retain(|x| x.name != a.name);
+            t.marks.iter_mut().for_each(|k| k.altered.retain(|x| x.name != a.name));
+        });
+    }
     let names = |n: Vec<String>, word: &str| (!n.is_empty()).then(|| format!("the {word} of {}", n.join(", ")));
-    let ran: Vec<String> = [names(dropped.into_iter().map(|d| d.name).collect(), "DROP TABLE"), names(made.into_iter().map(|m| m.name).collect(), "CREATE TABLE")].into_iter().flatten().collect();
-    Ok((!ran.is_empty()).then(|| ran.join(" and ")))
+    let mut ran: Vec<String> = [
+        names(dropped.into_iter().map(|d| d.name).collect(), "DROP TABLE"),
+        names(made.into_iter().map(|m| m.name).collect(), "CREATE TABLE"),
+        names(altered.into_iter().map(|a| a.name).collect(), "ALTER TABLE"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    Ok(ran.pop().map(|last| match ran.is_empty() {
+        true => last,
+        false => format!("{} and {last}", ran.join(", ")),
+    }))
+}
+
+/// The refusal for a transaction's ALTER TABLE of a table that another statement changed while the transaction ran: dropped,
+/// renamed, made again under the name, its columns added, dropped or moved (`Read::is`), or so that an ALTER of the
+/// transaction's no longer goes (`why`): 40001, so a client runs it again.
+fn altered_meanwhile(name: &str, why: Option<anyhow::Error>) -> anyhow::Error {
+    let why = why.map_or_else(|| "the table was dropped, renamed, made again or had its columns changed while the transaction ran".to_string(), |e| format!("{} (the table changed while the transaction ran)", crate::codes::words(&e)));
+    crate::codes::coded("40001", format!("could not serialize the ALTER TABLE {name}: {why}. Run it again"))
 }
 
 /// The refusal for a transaction's DROP TABLE of a table that another statement dropped, renamed or made again under the name
@@ -2136,6 +2337,10 @@ pub struct Commit {
     /// the rest (`write_changes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<Dropped>,
+    /// The tables it altered (`Altered`), whose ALTERs the leader makes again, in order, and writes in the commit with the rest
+    /// (`write_changes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub altered: Vec<Altered>,
     /// Per keyed table a COPY in the transaction gave keys of (`Changes::loads`), as IPC (`loaded`): its new rows whose keys
     /// it took from the table, which replace whatever holds those keys, as the COPY outside a transaction writes its rows
     /// (`tables` holds the rest), and the COPY's keys it holds no row of now, whose rows in the table are deleted (`write_changes`).
@@ -2218,7 +2423,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
         return Ok(("ROLLBACK", None, j!({})));
     }
-    if t.made.is_empty() && t.dropped.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty()) {
+    if t.made.is_empty() && t.dropped.is_empty() && t.altered.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty()) {
         release_txn(&t); // (it only read)
         return Ok(("COMMIT", None, j!({})));
     }
@@ -2248,7 +2453,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     }
     let placed = t.tables.iter().filter(|(_, c)| !c.placed.is_empty()).map(|(n, c)| (n.clone(), c.placed.clone())).collect();
     let made = t.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made_for, made, dropped: t.dropped.clone(), loads, load_rows };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made_for, made, dropped: t.dropped.clone(), altered: t.altered.clone(), loads, load_rows };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
@@ -2377,6 +2582,7 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
     // marks answer. Any other there is 42P07, and nothing is written.
     let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
     let mut defined: Vec<(String, Arc<TableMeta>)> = vec![];
+    let mut made_now: Vec<&str> = vec![]; // (made at once here: this leader publishes the tables it makes)
     for (name, spec) in &c.made {
         // (under a name it dropped: the table there is the one this commit drops)
         if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await?.filter(|_| !dropping(name)) {
@@ -2397,7 +2603,37 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
             // (this leader publishes the tables it makes, `--publish`, which its node didn't: written first, as at once; not under a
             // name this commit drops, which would be written over the table it drops before the drop)
             None if dropping(name) => return Err(crate::codes::coded("0A000", format!("this server's leader publishes the tables it makes (--publish), so {name} is made at once, before its DROP TABLE could be: run the DROP TABLE {name} in a transaction of its own first"))),
-            None => drop(Box::pin(crate::write::create_table(lake, name, spec)).await?),
+            None => {
+                drop(Box::pin(crate::write::create_table(lake, name, spec)).await?);
+                made_now.push(name);
+            }
+        }
+    }
+    // The tables it altered (step 10, T3a): each the table its first ALTER read, its columns in the order read (40001 otherwise),
+    // or the one it made, as made here; its ALTERs made again on that entry, in order, and written in the commit below with the
+    // rest (`Flush::defined`, which its rows are packed for, and `Flush::puts`, what goes with them). An ALTER that no longer
+    // goes is 40001 too: the table changed while the transaction ran.
+    let mut altered: Vec<(String, Arc<TableMeta>)> = vec![];
+    let (mut alter_puts, mut readers) = (vec![], vec![]);
+    for a in &c.altered {
+        let made = defined.iter().position(|(n, _)| *n == a.name);
+        let mut m = match (&a.read, made) {
+            (None, Some(i)) => (*defined[i].1).clone(),
+            (None, None) if !made_now.contains(&a.name.as_str()) => continue, // (made under its mark already: this COMMIT sent again, its ALTERs in)
+            (Some(_), Some(_)) => bail!("{}: altered as the table that was there, and made", a.name), // (a DROP forgets its ALTERs: `kept_ddl`)
+            (read, _) => match lake.cat.get::<TableMeta>(&table_key(&a.name)).await?.filter(|m| read.as_ref().is_none_or(|r| r.is(&a.name, m))) {
+                Some(m) => m,
+                None => return Err(altered_meanwhile(&a.name, None)),
+            },
+        };
+        for alter in &a.alters {
+            let (puts, by_position) = Box::pin(alter.made(lake, &a.name, &mut m)).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))?;
+            alter_puts.extend(puts);
+            readers.extend(by_position);
+        }
+        match made {
+            Some(i) => defined[i].1 = Arc::new(m),
+            None => altered.push((a.name.clone(), Arc::new(m))),
         }
     }
     let mut pending = vec![];
@@ -2407,7 +2643,7 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
             Some((n, o)) => (n.clone(), o.clone()),
             None => (unipc(new)?, unipc(old)?),
         };
-        let stored = match defined.iter().find(|(n, _)| n == name) {
+        let stored = match defined.iter().chain(&altered).find(|(n, _)| n == name) {
             Some((_, m)) => m.clone(),
             None => lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name} (dropped while the transaction ran)"))?,
         };
@@ -2465,14 +2701,17 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref())).await?;
         pending.extend(p);
     }
-    if pending.is_empty() && defined.is_empty() && drops.is_empty() {
+    if pending.is_empty() && defined.is_empty() && drops.is_empty() && altered.is_empty() {
         return Ok(j!({"committed": true}));
     }
-    // (the drops' records; a table made again under a dropped name puts its own entry, which a delete would undo: `Kv::write`)
-    let puts: Vec<(String, Vec<u8>)> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts)).collect();
+    // (the drops' records, and the ALTERs'; a table made again under a dropped name puts its own entry, which a delete would
+    // undo: `Kv::write`)
+    let puts: Vec<(String, Vec<u8>)> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts)).chain(alter_puts).collect();
     let deletes: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).filter(|k| !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
-    let outcome = crate::change::submit_defining(lake, seq, &pending, &defined, &puts, &deletes).await?;
-    if !defined.is_empty() || !drops.is_empty() {
+    // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
+    let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
+    let outcome = crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?;
+    if !entries.is_empty() || !drops.is_empty() {
         // (a flush that makes tables is written whole or not at all: `log::commit`. Not written, nothing was)
         match &outcome {
             crate::log::Outcome::Refused(why) => bail!("{why}"),
@@ -2485,6 +2724,10 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
     for d in drops {
         d.dropped(lake).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
     }
+    // (other engines read the new columns once its commit is in, as after an ALTER at once: `table_def_as`)
+    let added = |n: &str| c.altered.iter().any(|a| a.name == n && a.alters.iter().any(|x| matches!(x, Alter::Add { .. })));
+    let shown = altered.iter().find(|(n, m)| added(n) && !m.publish.is_empty()).map(|(_, m)| m.clone());
+    crate::write::published(lake, &shown.unwrap_or_default(), &readers).await?;
     Ok(j!({"committed": true, "duplicate": matches!(outcome, crate::log::Outcome::Acks(a) if a.iter().any(|a| a.duplicate))}))
 }
 
@@ -2762,6 +3005,33 @@ mod tests {
     }
 
     #[test]
+    fn an_alter_is_of_the_table_it_read_with_its_columns_in_that_order() {
+        let mut read = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]);
+        (read.made, read.marks) = (Some((5, 1_000)), Some("m1".into()));
+        let r = Read::of("t", &read);
+        assert!(r.is("t", &read), "the table it read");
+        let mut same = read.clone();
+        same.rows_at = 9; // (rows added and sent to files since)
+        same.rename_column("b", "c"); // (a column renamed: stored as it was)
+        assert!(r.is("t", &same), "the same table, its columns in the same order");
+        let mut added = read.clone();
+        added.add_column("z", "Int64", None, None);
+        assert!(!r.is("t", &added), "a column added: an INSERT without a column list put its values by the order read");
+        let mut moved = read.clone();
+        moved.set_order(vec!["b".into(), "a".into()]);
+        assert!(!r.is("t", &moved), "a column moved");
+        let mut dropped = read.clone();
+        dropped.drop_column("b");
+        assert!(!r.is("t", &dropped), "a column dropped");
+        let mut again = read.clone();
+        (again.made, again.marks) = (Some((7, 2_000)), Some("m2".into()));
+        assert!(!r.is("t", &again), "a table made again under the name");
+        let sent: Altered = serde_json::from_str(&serde_json::to_string(&Altered { name: "t".into(), read: Some(r), alters: vec![Alter::Add { column: "z".into(), sql_type: "BIGINT".into(), place: Some(crate::ddl::Place::First) }, Alter::Nullable { column: "b".into() }], meta: Arc::new(read.clone()) }).expect("json")).expect("read back");
+        assert!(sent.read.as_ref().is_some_and(|r| r.is("t", &read) && !r.is("t", &added)), "as the leader reads it from a follower's commit");
+        assert!(matches!(&sent.alters[..], [Alter::Add { place: Some(crate::ddl::Place::First), .. }, Alter::Nullable { .. }]), "its ALTERs, in order");
+    }
+
+    #[test]
     fn a_keys_text_is_its_columns_joined() {
         use datafusion::arrow::array::StringArray;
         let b = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1, -2])) as ArrayRef), ("name", Arc::new(StringArray::from(vec!["a", ""])) as ArrayRef)]).expect("a batch");
@@ -2872,7 +3142,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], made: vec![], dropped: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], made: vec![], dropped: vec![], altered: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -2906,7 +3176,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], made: vec![], dropped: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], made: vec![], dropped: vec![], altered: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });

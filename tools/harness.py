@@ -17474,8 +17474,8 @@ def begin():
             notes = []
             c.add_notice_handler(lambda n: notes.append(n.message_primary))
             c.execute("BEGIN")
-            c.execute(f"CREATE TABLE altered_{door}_{tag} (x INT)")
-            c.execute(f"ALTER TABLE altered_{door}_{tag} ADD COLUMN y INT")
+            c.execute(f"CREATE TABLE altered_{door}_{tag} (x INT, y INT)")
+            c.execute(f"ALTER TABLE altered_{door}_{tag} SET (cluster_by = 'y')")  # (a table's options: set at once, not kept)
             c.execute(f"INSERT INTO altered_{door}_{tag} VALUES (1, 2)")
             c.execute("ROLLBACK")
             altered = (o.execute(f"SELECT count(*) FROM altered_{door}_{tag}").fetchone()[0], [x.name for x in o.execute(f"SELECT * FROM altered_{door}_{tag}").description])
@@ -17494,7 +17494,7 @@ def begin():
         all(t1[d] == {"own": 2, "other": "42P01", "after": [1, 2], "gone": [0, 0]} for d in ("leader", "follower")) and t1["raced"] == {"second": "42P07", "rows": [1]}
     checks["… a COMMIT with no rows makes it, empty; only its transaction lists it before; a failed INSERT into it fails the transaction, whose COMMIT is a ROLLBACK and leaves no table"] = \
         t1["alone"] == {"listed": (1, 0), "empty": 0, "failed": "22P02", "word": "ROLLBACK", "left": 0}
-    checks["… DDL that runs at once (an ALTER of it) makes it at once first, as before, the notice naming it: ROLLBACK leaves it, altered and empty; COMMIT writes its INSERT's and a COPY FROM STDIN's rows into it"] = \
+    checks["… DDL that runs at once (an ALTER TABLE … SET of it) makes it at once first, as before, the notice naming it: ROLLBACK leaves it, empty; COMMIT writes its INSERT's and a COPY FROM STDIN's rows into it"] = \
         all(t1[f"at once, {d}"] == {"altered": (0, ["x", "y"]), "named": True, "copied": [1, 2, 3]} for d in ("leader", "follower"))
     # (step 10, T4) TRUNCATE of several tables, and a COPY FROM STDIN into a plain table, in a transaction are the
     # transaction's: another session sees the rows as they were until COMMIT, ROLLBACK undoes them, and a COPY that fails
@@ -17703,6 +17703,112 @@ def begin():
         all({k: t2[d][k] for k in ("undrop", "rolled")} == {k: want2[k] for k in ("undrop", "rolled")} for d in ("leader", "follower"))
     checks["… a table dropped and made again meanwhile refuses its COMMIT (40001), leaving the other's; a view's table refused as outside one; DROP TABLE a, b drops one it made and one there; DDL at once after it runs the drop first, the notice naming it"] = \
         all({k: t2[d][k] for k in ("raced", "view", "both", "at once")} == {k: want2[k] for k in ("raced", "view", "both", "at once")} for d in ("leader", "follower"))
+    # (step 10, T3a) ALTER TABLE … ADD COLUMN, SET / DROP DEFAULT and DROP NOT NULL in a transaction are its own until COMMIT:
+    # its statements read and write the new column (its rows kept before it hold NULL there), its INSERTs take the DEFAULT it
+    # set, and another session reads the table as it was; COMMIT writes the ALTERs with the rows, ROLLBACK and ROLLBACK TO forget
+    # them. One after the transaction's INSERT into the table is taken (refused 0A000 before), on a keyed table too, and so is
+    # one of a table it made; an INSERT without a column list before and after an ADD COLUMN … FIRST commits by each order.
+    # A column added meanwhile by another session refuses the COMMIT (40001), writing nothing. DDL that runs at once after it
+    # runs the ALTER at once first (the notice names it). On the leader and on a follower.
+    t3 = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}_{door}_{tag}"
+        for n, made, rows in (("ac", "(id INT)", "(1), (2)"), ("rb", "(id INT)", "(1), (2)"), ("ad", "(id INT, v INT NOT NULL)", "(1, 10)"), ("rc", "(id INT)", "(1), (2)"),
+                              ("ao", "(id INT)", "(1), (2)"), ("pl", "(a INT, b INT)", "(5, 6)"), ("kd", "(id INT PRIMARY KEY, v INT)", "(1, 10), (2, 20)")):
+            q(f"CREATE TABLE {t(n)} {made}", hp)
+            q(f"INSERT INTO {t(n)} VALUES {rows}", hp)
+        def err(conn, sql):
+            try:
+                conn.execute(sql)
+                return None
+            except psycopg.Error as e:
+                return e.sqlstate
+        cols = lambda conn, n: [x.name for x in conn.execute(f"SELECT * FROM {n} LIMIT 0").description]
+        listed = lambda conn, n: conn.execute(f"SELECT count(*) FROM information_schema.columns WHERE table_name = '{n}'").fetchone()[0]
+        rows = lambda conn, n, by="id": [tuple(x) for x in conn.execute(f"SELECT * FROM {n} ORDER BY {by}").fetchall()]
+        r = {}
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {t('ac')} VALUES (3)")
+            c.execute(f"ALTER TABLE {t('ac')} ADD COLUMN note TEXT")
+            c.execute(f"INSERT INTO {t('ac')} VALUES (4, 'four')")
+            c.execute(f"UPDATE {t('ac')} SET note = 'one' WHERE id = 1")
+            r["mid"] = (rows(c, t("ac")), cols(o, t("ac")), len(rows(o, t("ac"))), (listed(c, t("ac")), listed(o, t("ac"))))
+            c.execute("COMMIT")
+            r["after"] = (rows(o, t("ac")), cols(o, t("ac")))
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('rb')} ADD COLUMN z INT")
+            c.execute("ROLLBACK")
+            gone = cols(o, t("rb"))
+            c.execute("BEGIN")
+            c.execute("SAVEPOINT s")
+            c.execute(f"ALTER TABLE {t('rb')} ADD COLUMN z INT")
+            c.execute("ROLLBACK TO SAVEPOINT s")
+            c.execute(f"INSERT INTO {t('rb')} VALUES (3)")
+            c.execute("COMMIT")
+            r["rolled"] = (gone, cols(o, t("rb")), len(rows(o, t("rb"))))
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('ad')} ALTER COLUMN v SET DEFAULT 5")
+            c.execute(f"ALTER TABLE {t('ad')} ALTER COLUMN v DROP NOT NULL")
+            c.execute(f"INSERT INTO {t('ad')} (id) VALUES (2)")
+            c.execute(f"INSERT INTO {t('ad')} VALUES (4, NULL)")
+            mid = rows(c, t("ad"))
+            other = err(o, f"INSERT INTO {t('ad')} (id) VALUES (3)")  # (NOT NULL, and no DEFAULT, to it)
+            c.execute("COMMIT")
+            o.execute(f"INSERT INTO {t('ad')} (id) VALUES (5)")
+            r["defaults"] = (mid, other, rows(o, t("ad")))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('mk')} (id INT)")
+            c.execute(f"INSERT INTO {t('mk')} VALUES (1)")
+            c.execute(f"ALTER TABLE {t('mk')} ADD COLUMN w TEXT")
+            c.execute(f"INSERT INTO {t('mk')} VALUES (2, 'two')")
+            c.execute(f"ALTER TABLE {t('mk')} ALTER COLUMN w SET DEFAULT 'd'")
+            c.execute(f"INSERT INTO {t('mk')} (id) VALUES (3)")
+            unseen = err(o, f"SELECT 1 FROM {t('mk')}")
+            c.execute("COMMIT")
+            o.execute(f"INSERT INTO {t('mk')} (id) VALUES (4)")
+            r["made"] = (unseen, rows(o, t("mk")))
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {t('pl')} VALUES (1, 2)")
+            c.execute(f"ALTER TABLE {t('pl')} ADD COLUMN z INT FIRST")
+            c.execute(f"INSERT INTO {t('pl')} VALUES (0, 3, 4)")
+            c.execute("COMMIT")
+            r["placed"] = (cols(o, t("pl")), rows(o, t("pl"), "a"))
+            c.execute("BEGIN")
+            c.execute(f"UPDATE {t('kd')} SET v = 11 WHERE id = 1")
+            c.execute(f"ALTER TABLE {t('kd')} ADD COLUMN n TEXT")
+            c.execute(f"UPDATE {t('kd')} SET n = 'x' WHERE id = 1")
+            c.execute(f"INSERT INTO {t('kd')} VALUES (3, 30, 'y')")
+            c.execute("COMMIT")
+            r["keyed"] = rows(o, t("kd"))
+            r["quiet"] = not any("ran at once" in m for m in notes)
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('rc')} ADD COLUMN a INT")
+            c.execute(f"INSERT INTO {t('rc')} VALUES (3, 30)")
+            o.execute(f"ALTER TABLE {t('rc')} ADD COLUMN b INT")
+            r["raced"] = (err(c, "COMMIT"), cols(o, t("rc")), len(rows(o, t("rc"))))
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            c.execute(f"ALTER TABLE {t('ao')} ADD COLUMN k INT")
+            c.execute(f"INSERT INTO {t('ao')} VALUES (3, 30)")
+            c.execute(f"CREATE TABLE {t('ao')}_x AS SELECT 1 AS z")  # (runs at once: the ALTER first)
+            c.execute("COMMIT")
+            r["at once"] = (cols(o, t("ao")), rows(o, t("ao")), len(rows(o, f"{t('ao')}_x", "z")), any(f"So did the ALTER TABLE of {t('ao')}" in m for m in notes))
+        t3[door] = r
+    info["t3"] = t3
+    want3 = {"mid": ([(1, "one"), (2, None), (3, None), (4, "four")], ["id"], 2, (2, 1)), "after": ([(1, "one"), (2, None), (3, None), (4, "four")], ["id", "note"]),
+             "rolled": (["id"], ["id"], 3), "defaults": ([(1, 10), (2, 5), (4, None)], "23502", [(1, 10), (2, 5), (4, None), (5, 5)]),
+             "made": ("42P01", [(1, None), (2, "two"), (3, "d"), (4, "d")]), "placed": (["z", "a", "b"], [(None, 1, 2), (0, 3, 4), (None, 5, 6)]),
+             "keyed": [(1, 11, "x"), (2, 20, None), (3, 30, "y")], "quiet": True, "raced": ("40001", ["id", "b"], 2),
+             "at once": (["id", "k"], [(1, None), (2, None), (3, 30)], 1, True)}
+    checks["ALTER TABLE … ADD COLUMN in a transaction is its own until COMMIT (T3a, leader and follower): its statements write and read the column, NULL in rows kept before it; the table as it was to others; COMMIT writes both, ROLLBACK and ROLLBACK TO forget it, with no notice"] = \
+        all({k: t3[d][k] for k in ("mid", "after", "rolled", "quiet")} == {k: want3[k] for k in ("mid", "after", "rolled", "quiet")} for d in ("leader", "follower"))
+    checks["… SET DEFAULT and DROP NOT NULL too: its INSERTs take them, another session's don't until COMMIT (23502); a table it made, altered after its rows; one it wrote, keyed or not; an INSERT without a column list before and after ADD COLUMN … FIRST each by its order"] = \
+        all({k: t3[d][k] for k in ("defaults", "made", "placed", "keyed")} == {k: want3[k] for k in ("defaults", "made", "placed", "keyed")} for d in ("leader", "follower"))
+    checks["… a column added meanwhile by another session refuses its COMMIT (40001), writing nothing; DDL that runs at once after it runs the ALTER at once first, the notice naming it, and its rows commit"] = \
+        all({k: t3[d][k] for k in ("raced", "at once")} == {k: want3[k] for k in ("raced", "at once")} for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
@@ -17735,7 +17841,7 @@ def begin():
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("BEGIN"); c.execute(f"INSERT INTO inc_{tag} VALUES (5, 50)")
         try:
-            c.execute(f"ALTER TABLE inc_{tag} ADD COLUMN x INT")
+            c.execute(f"ALTER TABLE inc_{tag} SET (cluster_by = 'v')")  # (DDL that runs at once: an ADD COLUMN is kept, T3a)
         except psycopg.Error as e:
             refused["written"] = (e.sqlstate, "COMMIT first" in str(e))
         c.execute("ROLLBACK")
@@ -17753,7 +17859,7 @@ def begin():
         except psycopg.Error as e:
             refused["read only"] = e.sqlstate
         c.execute("ROLLBACK")
-    checks["DDL on a table the transaction wrote: 0A000, saying COMMIT first; under REPEATABLE READ: 0A000, saying what to do; READ ONLY: 25006"] = \
+    checks["DDL that runs at once on a table the transaction wrote: 0A000, saying COMMIT first; under REPEATABLE READ: 0A000, saying what to do; READ ONLY: 25006"] = \
         refused == {"written": ("0A000", True), "repeatable": ("0A000", True), "read only": "25006"}
     # Savepoints over psycopg's nested transactions: the inner one's writes and its error undone, the outer's kept.
     q(f"CREATE TABLE sp_{tag} (id INT)")

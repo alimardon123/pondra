@@ -1974,6 +1974,26 @@ fn not_held(column: &str, t: &str) -> String {
 /// (`TableMeta::columns`); `names` says what SQL calls it, `dropped` that nothing reads it again.
 /// A type only widens (what every file holds still reads as it). Refused while a view or task
 /// names the table's columns: it would break.
+/// A column whose name says it is the system's (`_row_id`, `_deleted`, a stored name's `~2`…): no ALTER changes it.
+fn system_column(c: &str) -> bool { crate::text::NAMES.contains(&c) || c == "_old_version" || c == "_deleted" || c.contains('~') }
+
+/// What an ALTER of table `name`'s `column` asks first (`alter_column`, and a transaction's, `txn::kept_ddl`): a table not a
+/// materialized view's own, whose columns are its query's, and a column of its own, not the system's.
+pub(crate) async fn column_alterable(lake: &Lake, name: &str, column: &str) -> Result<()> {
+    if let Some(owner) = query_owned(lake, name).await? {
+        bail!("{name} is materialized view {owner}'s: its columns are its query's");
+    }
+    ensure!(!system_column(column), "{column} is a system column: it stays as it is");
+    Ok(())
+}
+
+/// The materialized view whose rows table `name` holds (its own, `{v}_final`, or a run's), if one does: its columns are its query's.
+pub(crate) async fn query_owned(lake: &Lake, name: &str) -> Result<Option<String>> {
+    let owner = name.strip_suffix("_final").unwrap_or(name);
+    let owned = lake.cat.get::<Value>(&crate::views::view_key(owner)).await?.is_some() || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(name))).await?.is_some();
+    Ok(owned.then(|| owner.to_string()))
+}
+
 async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) -> Result<Value> {
     let name = local(lake, table).ok_or_else(|| anyhow::anyhow!("{table} is an attached lake's: ALTER it from a node of that lake"))?;
     if let Change::Place(place) = &change {
@@ -1985,11 +2005,8 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         }
     }
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else { anyhow::bail!("no table {name}") };
-    let owner = name.strip_suffix("_final").unwrap_or(&name);
-    ensure!(lake.cat.get::<Value>(&crate::views::view_key(owner)).await?.is_none() && lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(&name))).await?.is_none(),
-        "{name} is materialized view {owner}'s: its columns are its query's");
-    let system = |c: &str| crate::text::NAMES.contains(&c) || c == "_old_version" || c == "_deleted" || c.contains('~');
-    ensure!(!system(column), "{column} is a system column: it stays as it is");
+    column_alterable(lake, &name, column).await?;
+    let system = system_column;
     if let c @ (Change::Default(_) | Change::NotNull(_)) = change {
         return crate::defaults::alter(lake, &name, column, c).await; // (no name or type changes: a view that reads the table doesn't stop it)
     }
