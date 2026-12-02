@@ -15,9 +15,29 @@ use std::time::Duration;
 
 impl From<slatedb::Error> for Error {
     fn from(e: slatedb::Error) -> Self {
-        Error::new(matches!(e.kind(), ErrorKind::Closed(_)), e)
+        match e.kind() {
+            ErrorKind::Closed(slatedb::CloseReason::Fenced) => Error::fenced(e),
+            ErrorKind::Closed(_) => Error::new(true, e),
+            _ => Error::new(false, e),
+        }
     }
 }
+
+/// SlateDB, as the catalog's stores name it (`kv::Stores`, filled by `hosted.rs`). Its fenced writer's error says it
+/// "detected newer DB client".
+pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, fenced: "newer DB client" };
+
+fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move { Ok(Arc::new(Writer::open(store, &lake, cache_dir, local, node).await?) as Arc<dyn Kv>) })
+}
+
+fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move { Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>) })
+}
+
+/// The level-0 files a flush waits at, and past which a one-off writer compacts before it lets go (`Kv::crowded`): half.
+const L0_MOST: usize = 64;
+const CROWDED: usize = L0_MOST / 2;
 
 /// The leader's SlateDB writer, with its upkeep: `close` stops the upkeep first, then the writer.
 pub(crate) struct Writer {
@@ -71,7 +91,7 @@ impl Writer {
         let garbage_collector_options = Some(GarbageCollectorOptions { wal_options: every(wal, wal), manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() });
         // (the compactor and the garbage collector start once the node serves: their first reads
         // were most of a cold start's, C5; `upkeep`)
-        let settings = Settings { garbage_collector_options: None, flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(10), l0_sst_size_bytes: 16 << 20, l0_max_ssts: 64, l0_max_ssts_per_key: 32, max_unflushed_bytes: 64 << 20, compactor_options: None, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
+        let settings = Settings { garbage_collector_options: None, flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(10), l0_sst_size_bytes: 16 << 20, l0_max_ssts: L0_MOST, l0_max_ssts_per_key: 32, max_unflushed_bytes: 64 << 20, compactor_options: None, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
         // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
@@ -145,8 +165,8 @@ impl Kv for Writer {
         Ok(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable }).await?)
     }
 
-    fn waiting(&self) -> usize {
-        self.db.manifest().l0().len()
+    fn crowded(&self) -> bool {
+        self.db.manifest().l0().len() >= CROWDED
     }
 
     async fn compact(&self, below: usize, cap: Duration) -> Result<(), Error> {
@@ -154,7 +174,7 @@ impl Kv for Writer {
         let deadline = tokio::time::Instant::now() + cap;
         while tokio::time::Instant::now() < deadline {
             self.db.refresh_manifest().await?; // (the compactor's work is in the manifest it wrote)
-            if self.waiting() < below {
+            if self.db.manifest().l0().len() < below {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

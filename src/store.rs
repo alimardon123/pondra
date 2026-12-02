@@ -4285,7 +4285,7 @@ impl Catalog {
     }
 
     /// Leader: the catalog's level-0 files waiting for compaction.
-    pub fn waiting(&self) -> usize { self.kv.waiting() }
+    pub fn crowded(&self) -> bool { self.kv.crowded() }
 
     /// A leader that lives for one statement (`pondra sql`): runs the compactor until fewer than `below` level-0 files
     /// wait (`cap` at most), so a flush doesn't wait on it. Each one-off writer's stop leaves one level-0 file, and none
