@@ -170,16 +170,17 @@ struct Tokens {
 /// yet (Layout B) gets no ci: its notice (step 4) says what to run there, and ci_init again after that.
 async fn ci_users(at: &Where, toml: &Toml) -> Result<Tokens> {
     let prod = node(at, toml, "prod").await?;
-    let prod_token = ci_user(&prod, "ci_prod").await?;
+    let token = token_name(Path::new(&at.project));
+    let prod_token = ci_user(&prod, "ci_prod", &token).await?;
     prod.sql("GRANT APPLY ON DATABASE prod TO ci_prod").await?;
     let mut waiting = vec![]; // (the servers that don't attach prod yet)
-    let dev = ci_on(at, toml, &prod, "dev", &mut waiting).await?;
+    let dev = ci_on(at, toml, &prod, "dev", &token, &mut waiting).await?;
     let has_test = toml.env.contains_key("test");
     let test_apart = has_test && server_of(toml, "test") != server_of(toml, "dev");
     let test = match (has_test, test_apart) {
         (false, _) => None,
         (true, false) => dev.clone(), // (on the branches' server: the same token)
-        (true, true) => ci_on(at, toml, &prod, "test", &mut waiting).await?,
+        (true, true) => ci_on(at, toml, &prod, "test", &token, &mut waiting).await?,
     };
     let mut said = vec![format!("ci_prod on {}", server_name(toml, "prod", &prod.base))];
     if dev.is_some() {
@@ -190,20 +191,20 @@ async fn ci_users(at: &Where, toml: &Toml) -> Result<Tokens> {
     }
     say(&format!("✓ users: {}\n", said.join(", ")));
     if !waiting.is_empty() {
-        link_prod(&prod, &waiting).await?;
+        link_prod(&prod, &token, &waiting).await?;
     }
     Ok(Tokens { dev, test, prod: prod_token })
 }
 
 /// Makes `ci` on the server `env`'s branches (or test) are made on, with CLONE on prod there, and gives back its
 /// token. A server that doesn't attach prod yet gets no user: it is named in `waiting` for step 4.
-async fn ci_on(at: &Where, toml: &Toml, prod: &Node, env: &str, waiting: &mut Vec<String>) -> Result<Option<String>> {
+async fn ci_on(at: &Where, toml: &Toml, prod: &Node, env: &str, token: &str, waiting: &mut Vec<String>) -> Result<Option<String>> {
     let node = maker(at, toml, env, "prod").await?;
     if node.base != prod.base && !attaches_prod(&node).await? {
         waiting.push(server_name(toml, env, &prod.base));
         return Ok(None);
     }
-    let token = ci_user(&node, "ci").await?;
+    let token = ci_user(&node, "ci", token).await?;
     node.sql("GRANT CLONE ON DATABASE prod TO ci").await?;
     Ok(Some(token))
 }
@@ -220,22 +221,39 @@ async fn attaches_prod(node: &Node) -> Result<bool> {
     Ok(rows[0]["n"].as_u64().unwrap_or(0) > 0)
 }
 
-/// Makes `user` on `node` if it isn't there, and gives it a fresh token named `github`: the old one is dropped
-/// first, so running ci init again rotates it. Returns the new token.
-async fn ci_user(node: &Node, user: &str) -> Result<String> {
+/// The name of the tokens this repository's CI signs in with: `github_` and the repository, its `origin`'s path
+/// (`acme/sales`), else its folder's name. The users are a server's, shared by every repository whose CI signs in
+/// there: each repository rotates its own token, never another's (one token named `github` for all, a second
+/// repository's ci init dropped the first one's, and its pipeline could no longer sign in).
+fn token_name(dir: &Path) -> String {
+    let origin = std::process::Command::new("git").arg("-C").arg(dir).args(["remote", "get-url", "origin"]).output().ok().filter(|o| o.status.success());
+    let origin = origin.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches('/').trim_end_matches(".git").to_string()).unwrap_or_default();
+    // (`git@github.com:acme/sales.git` and `https://github.com/acme/sales` alike: the last two parts of the path)
+    let parts: Vec<&str> = origin.rsplit(['/', ':']).take(2).filter(|p| !p.is_empty()).collect();
+    let repo = match parts[..] {
+        [name, owner] => format!("{owner}_{name}"),
+        _ => std::fs::canonicalize(dir).ok().and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_default(),
+    };
+    let repo: String = repo.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("github_{repo}")
+}
+
+/// Makes `user` on `node` if it isn't there, and gives it a fresh token named `token` (`token_name`): the old one is
+/// dropped first, so running ci init again rotates it. Returns the new token.
+async fn ci_user(node: &Node, user: &str, token: &str) -> Result<String> {
     node.sql(&format!("CREATE USER IF NOT EXISTS {user}")).await?;
     // (the first run has no token to drop: that is not an error)
-    if let Err(e) = node.sql(&format!("DROP TOKEN github FOR USER {user}")).await {
+    if let Err(e) = node.sql(&format!("DROP TOKEN {token} FOR USER {user}")).await {
         ensure!(format!("{e:#}").contains("has no token"), "{e:#}");
     }
-    let made = node.sql(&format!("CREATE TOKEN github FOR USER {user}")).await?;
+    let made = node.sql(&format!("CREATE TOKEN {token} FOR USER {user}")).await?;
     Ok(made["token"].as_str().context("CREATE TOKEN gave no token")?.to_string())
 }
 
 /// Step 4 (Layout B): for each server that doesn't attach prod yet, the statements that attach it, with a token of
 /// ci_link (CLONE on prod) that lets its branches clone prod. The token is printed here, and only here.
-async fn link_prod(prod: &Node, waiting: &[String]) -> Result<()> {
-    let token = ci_user(prod, "ci_link").await?;
+async fn link_prod(prod: &Node, name: &str, waiting: &[String]) -> Result<()> {
+    let token = ci_user(prod, "ci_link", name).await?;
     prod.sql("GRANT CLONE ON DATABASE prod TO ci_link").await?;
     let rows = prod.sql("SELECT location FROM pondra.databases WHERE name = 'prod'").await?;
     let location = rows[0]["location"].as_str().context("prod's location")?;

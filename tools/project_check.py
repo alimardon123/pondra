@@ -601,6 +601,18 @@ def project_check(bin, work, port, checks):
     checks["pondra ci init again: the workflow kept as it was, the tokens rotated (the old one refused)"] = \
         "pondra.yml (as it was)" in again and dev_again != dev_tok and isinstance(whoami(dev_tok), int) and whoami(dev_again) == "ci"
 
+    # Another repository whose CI signs in to the same server, as the same users: its ci init rotates its own tokens,
+    # and this one's still sign in (one token named `github` for every repository, its init dropped this one's).
+    prod_again, other = given("secret", "set", "PONDRA_PROD_TOKEN", "--env", "prod"), os.path.join(work, "crm")
+    put(other, "pondra.toml", open(os.path.join(proj, "pondra.toml")).read())
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=other, env=env, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "git@github.com:acme/crm.git"], cwd=other, env=env, check=True)
+    r = subprocess.run([bin, "ci", "init"], cwd=other, env=env, capture_output=True, text=True, timeout=300)
+    dev_other = given("secret", "set", "PONDRA_DEV_TOKEN")
+    checks["pondra ci init in another repository on the same server: its own tokens, and this repository's still sign in"] = \
+        r.returncode == 0 and dev_other not in (dev_tok, dev_again) and whoami(dev_other) == "ci" and whoami(dev_again) == "ci" \
+        and whoami(prod_again) == "ci_prod" or f"exit {r.returncode}: {whoami(dev_again)}\n{r.stdout[-400:]}{r.stderr[-400:]}"
+
     # A workflow that differs is kept and said so; the steps after it still run (the tokens rotate); --force writes ours.
     write(".github/workflows/pondra.yml", "# mine\n" + ours)
     differs = pondra("ci", "init")
