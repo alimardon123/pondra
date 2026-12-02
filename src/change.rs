@@ -910,6 +910,9 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         let takes: Vec<String> = m.clauses.iter().filter(|c| c.kind == Kind::Matched).map(|c| format!("WHEN coalesce(({}), false) THEN 1", c.when.as_deref().unwrap_or("true"))).collect();
         // (the source is read again by each clause, and by the check below: one that draws a volatile function, `random()` in a
         // subquery or a view, could give a row other values each time, so it could take two clauses or none: 12-01 audit M1)
+        // (but ON false matches nothing: its NOT MATCHED BY SOURCE clauses take every target row and read no source row, and one
+        // NOT MATCHED clause reads each source row once; pondra.spark's insertInto(overwrite=True): 12-02 audit M5)
+        let once = m.on.trim().eq_ignore_ascii_case("false") && m.clauses.iter().filter(|c| c.kind == Kind::NotMatched).count() <= 1;
         let drawn_here = || crate::codes::coded("0A000", format!("{what}: a source with a volatile function (random()) isn't taken here: its clauses read it one by one, so a row could be drawn differently for each and take two clauses or none. Work it out into a table first (CREATE TEMPORARY TABLE … AS SELECT …, random() AS r) and merge from that"));
         if twice && !takes.is_empty() {
             let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE WHEN NOT coalesce(({on}), false) THEN 0 {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
@@ -923,7 +926,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             if check.count().await? > 0 {
                 return Err(matched_twice());
             }
-        } else if m.clauses.len() > 1 && !upsert {
+        } else if m.clauses.len() > 1 && !upsert && !once {
             // (an upsert's source is its proposed rows, worked out once: `proposed_rows`)
             let sql = format!("SELECT * FROM {s}");
             if drawn(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &crate::asof::as_of(&sql)?).await?.logical_plan())? {
@@ -1243,9 +1246,13 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 }
 
 /// Appends as one flush, packed again while the views change under it.
-pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> {
+pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[]).await }
+
+/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new tables, `txn::write_changes`).
+pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)]) -> Result<Outcome> {
     loop {
-        let flush = crate::log::Flush { checked: true, ..pack(lake, pending).await? }; // (its rows met the UNIQUE constraints: `appends`)
+        // (its rows met the UNIQUE constraints: `appends`)
+        let flush = crate::log::Flush { checked: true, defined: defined.to_vec(), ..pack(lake, pending).await? };
         match seq.submit(flush).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),
