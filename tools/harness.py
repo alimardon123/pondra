@@ -7705,7 +7705,9 @@ def writes():
     q("CREATE TABLE sales (region VARCHAR, amount DOUBLE) WITH (publish = 'iceberg')")
     q("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total FROM sales GROUP BY region")
     q("CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR) WITH (publish = 'iceberg')")
+    q("CREATE TABLE races (id BIGINT) WITH (publish = 'iceberg')")
     q("INSERT INTO events VALUES (1, 'a', 1.5), (2, 'b', 2.5)")
+    q("INSERT INTO races VALUES (1), (2)")
     # (on a bucket, PyIceberg writes its files with this environment's credentials, as any writer would)
     io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
           "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}  # (fsspec: on R2, pyarrow's multipart upload is refused; lake-format.md says so)
@@ -7724,6 +7726,16 @@ def writes():
     two.append(rows(3000, 3100))  # (written on the snapshot before: 409, then PyIceberg retries on top)
     checks["two writers at once: the second gets 409, retries, and each append is in once"] = \
         q("SELECT count(*) AS n FROM events WHERE id >= 2000") == [{"n": 200}]
+    # (a writer that started from a snapshot a later version let go of, a purge rewriting the file it named: refused (409), it
+    # loads the table again, finds the snapshot it started from (PyIceberg's CommitWindow) and goes on top: L6's train run 12-01)
+    until(lambda: _try(lambda: cat.load_table("default.races").current_snapshot() is not None), True, 15)
+    stale = cat.load_table("default.races")
+    q("DELETE FROM races WHERE id = 1")
+    q("CHECKPOINT")
+    purged = until(lambda: _try(lambda: cat.load_table("default.races").current_snapshot().summary.operation.value), "replace", 15)
+    retried = _try(lambda: stale.append(pa.table({"id": pa.array([3, 4], pa.int64())})) or "appended")
+    checks["a writer that started from a snapshot a purge has since let go of gets 409, loads the table, finds that snapshot and goes on top"] = \
+        purged == "replace" and retried == "appended" and q("SELECT sum(id) AS s FROM races") == [{"s": 9}]
     _Twice.port = A.port
     proxy = http.server.ThreadingHTTPServer(("127.0.0.1", A.port + 9), _Twice)
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
