@@ -290,7 +290,7 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Drop a constraint | `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name` |
 | Change the layout | `ALTER TABLE t CLUSTER BY (user)`, `ALTER TABLE t TTL ts + INTERVAL '2 hours'`, `ALTER TABLE t SEQUENCE BY ts` |
 | Change options | `ALTER TABLE t SET (publish = delta, retention = '7 days')` |
-| Empty | `TRUNCATE [TABLE] t` |
+| Empty | `TRUNCATE [TABLE] t [, t2 …]` (several: all of them or none, in one commit) |
 | Drop | `DROP TABLE [IF EXISTS] t [, t2 …] [PURGE]` |
 | Bring back what was dropped | `UNDROP TABLE t`, `UNDROP VIEW v`, `UNDROP FUNCTION f`, … (`pondra.dropped` lists each) |
 | Bring back a deleted file | `UNDROP FILE 'notes/a.txt'` |
@@ -1260,9 +1260,8 @@ follow this table, as the node lists them.
 | `ROLLBACK TO` an unknown savepoint | refused (`3B001`) and the transaction fails until its `ROLLBACK` |
 | `SERIALIZABLE`, in `BEGIN`, `SET TRANSACTION` or a session's default | refused (`0A000`): REPEATABLE READ is snapshot isolation, which allows write skew |
 | `SKIP LOCKED` | refused (`0A000`): a locked row is waited for, or refused at once with `NOWAIT` (`55P03`) |
-| `CREATE`, `ALTER`, `DROP` inside `BEGIN` … `COMMIT` on a table the transaction has written, or under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. Otherwise it runs at once, as its own commit, with a notice; `ROLLBACK` doesn't undo it |
+| `CREATE`, `ALTER`, `DROP` inside `BEGIN` … `COMMIT` on a table the transaction has written, or under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. A plain `CREATE TABLE` is the transaction's until `COMMIT`, as in Postgres; other DDL runs at once, as its own commit, with a notice, and `ROLLBACK` doesn't undo it |
 | `ON CONFLICT ON CONSTRAINT name` | refused: `name the columns instead, ON CONFLICT (id) …` |
-| `TRUNCATE a, b` | refused: `TRUNCATE one table at a time` |
 | `INSERT OR ABORT` | refused: `Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …` |
 | `INSERT … DEFAULT VALUES` | refused: `Inserts without a source not supported` |
 | `CREATE TEMPORARY SEQUENCE` | refused: `isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` |

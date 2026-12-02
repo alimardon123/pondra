@@ -104,7 +104,7 @@ async fn shown_as_stored(lake: &Lake, name: &str, m: &TableMeta, sql: &[String],
 }
 
 /// A CREATE TABLE of a table that's there, refused as Postgres refuses it (42P07).
-fn already(name: &str) -> anyhow::Error {
+pub(crate) fn already(name: &str) -> anyhow::Error {
     crate::codes::coded("42P07", format!("table {name} already exists (CREATE TABLE IF NOT EXISTS leaves it as it is; CREATE OR REPLACE TABLE makes it anew)"))
 }
 
@@ -131,6 +131,42 @@ pub async fn create_table(lake: &Lake, name: &str, spec: &str) -> Result<Value> 
 pub(crate) enum Def {
     Made(Value),
     Later(String, Box<TableMeta>, Value),
+}
+
+/// Can `table_def` make this definition's table without writing anything (`Def::Later`)? A new table with no key, identity,
+/// constraint, partitions, publishing (asked, or the node's `--publish`) or file format but Parquet's: what a transaction's
+/// CREATE TABLE keeps until its COMMIT (`txn::kept_ddl`, `entry_for`).
+pub(crate) fn deferrable(spec: &str) -> Result<bool> {
+    Ok(match serde_json::from_str::<TableSpec>(spec)? {
+        TableSpec::Columns(_) => default_publish().is_empty(),
+        TableSpec::Full { key, identity, constraints, partition_by, publish, file_format, shown, .. } => {
+            key.is_empty()
+                && identity.is_empty()
+                && constraints.is_empty()
+                && partition_by.as_deref().is_none_or(str::is_empty)
+                && publish.unwrap_or_else(default_publish).is_empty()
+                && file_format.is_none_or(|f| f.is_empty() || f.eq_ignore_ascii_case("parquet"))
+                && shown.is_none()
+        }
+    })
+}
+
+/// A new table's entry as `create_table` makes it, its checks done, but not written (`Def::Later`): its name as the lake
+/// has it, the entry, and the answer its CREATE gives. A transaction's CREATE TABLE keeps one until COMMIT (`txn::kept_ddl`),
+/// made on its node, and the leader makes it again under the lake's lock and writes it in the commit that appends its rows
+/// (`txn::write_changes`). None: a definition `table_def` must write (`deferrable`). 42P07: the name is taken.
+pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String, TableMeta, Value)>> {
+    if !deferrable(spec)? {
+        return Ok(None);
+    }
+    let name = new_table(lake, name).await?;
+    if lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
+        return Err(already(&name)); // (before `table_def`, which would take it as the same definition sent again)
+    }
+    match table_def(lake, &name, spec, true).await? {
+        Def::Later(name, meta, out) => Ok(Some((name, *meta, out))),
+        Def::Made(_) => bail!("{name}: written at once, where it was to be kept"), // (not for a new, deferrable table)
+    }
 }
 
 /// `create_table`; with `defer`, a new table with no sequence, key, constraint, partitions or publishing to make, nothing
@@ -382,6 +418,7 @@ pub enum Stmt {
     InsertInto(String, Vec<String>, String),             // INSERT INTO t (b, a) …: the columns it names (`whole_rows`)
     Update(String, Vec<(String, String)>, Option<String>), // table, column = expression, WHERE
     Delete(String, Option<String>),                      // table, WHERE
+    Truncate(Vec<String>),                               // TRUNCATE a, b, …: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>),           // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600')
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
@@ -416,6 +453,7 @@ impl Stmt {
             Stmt::Update(..) => return Kind::new("UPDATE"),
             Stmt::Delete(..) if words.first().is_some_and(|w| w == "TRUNCATE") => return Kind::new("TRUNCATE TABLE"),
             Stmt::Delete(..) => return Kind::new("DELETE"),
+            Stmt::Truncate(_) => return Kind::new("TRUNCATE TABLE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "MERGE") => return Kind::new("MERGE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "INSERT") => return Kind::new("INSERT"),
             Stmt::Merge(_) => return Kind::new(words.first().cloned().unwrap_or_default()),
@@ -445,6 +483,7 @@ impl Stmt {
             Stmt::Ddl(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) => String::new(),
             Stmt::TempView(v, ..) | Stmt::TempSecret(v, ..) | Stmt::TempRoutine(v, ..) => v.clone(),
             Stmt::Merge(m) => m.target.clone(),
+            Stmt::Truncate(ts) => ts.first().cloned().unwrap_or_default(), // (the first: each is asked and written as its own, `truncate_each`)
         }
     }
 
@@ -816,7 +855,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         Statement::Truncate(t) => match &t.table_names[..] {
             [one] => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
-            _ => Stmt::Invalid("TRUNCATE one table at a time".into()),
+            many => Stmt::Truncate(many.iter().map(|t| object(&t.name)).collect()), // (pgbench -i's: `truncate_each`)
         },
         Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, .. } => {
             Stmt::Ddl(vec![Ddl::CreateSchema { name: object(&n), if_not_exists }])
@@ -1171,7 +1210,7 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
             ensure!(deletes, "DELETE needs an upsert table with a Boolean _deleted column");
             Ok(select(&|c: &str| if c == "_deleted" { "true".into() } else { q(c) }, t, cond))
         }
-        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) => unreachable!("not a row write here"),
+        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::Truncate(_) => unreachable!("not a row write here"),
     }
 }
 
@@ -1180,7 +1219,11 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
 /// stay `VALUES`, so they still go through the log.
 pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str, scope: &crate::rights::Scope) -> Result<String> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
-    let meta = other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?; // (as parsed: `Catalog::parsed`)
+    let made = other.is_none().then(|| crate::txn::made_in(lake, &name)).flatten(); // (a table this session's transaction made)
+    let meta = match made {
+        Some(m) => m,
+        None => other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?, // (as parsed: `Catalog::parsed`)
+    };
     whole_rows_of(lake, table, &meta, names, query, scope).await
 }
 
@@ -1973,6 +2016,9 @@ async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
         return Ok(true);
     }
     let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { return Ok(true) };
+    if other.is_none() && crate::txn::made_in(lake, &name).is_some() {
+        return Ok(true); // (made by this session's transaction)
+    }
     Ok(other.as_deref().unwrap_or(lake).cat.get::<TableMeta>(&table_key(&name)).await?.is_some())
 }
 
@@ -1988,7 +2034,7 @@ fn no_table(table: &str) -> anyhow::Error {
 /// could read it from before the write (`smoke.py`'s CREATE TABLE … AS SELECT into another
 /// database counted 0 rows, once, on macOS). It waits until the view holds the write's own mark
 /// (`mark`: its job's progress, or the table made), 5 s at most.
-async fn seen_there(other: &Lake, mark: Option<String>) {
+pub(crate) async fn seen_there(other: &Lake, mark: Option<String>) {
     let Some(key) = mark else { return };
     let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(5);
     while !matches!(other.cat.get::<Value>(&key).await, Ok(Some(_))) && crate::clock::Instant::now() < deadline {
@@ -2039,6 +2085,9 @@ impl Drop for Undo {
 #[inline(never)]
 fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
+        if let Stmt::Truncate(tables) = stmt {
+            return Box::pin(truncate_each(app, tables, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
+        }
         let stmt = crate::protect::door(&app.lake, stmt, &by.name).await?; // (a project's objects in a protected database: an apply's only)
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
@@ -2048,10 +2097,36 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
     })
 }
 
+/// `TRUNCATE a, b, …` (pgbench -i's): all of them or none, as Postgres's one statement. In a transaction each table's rows are
+/// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
+/// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
+/// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
+/// (`rights::may_run`).
+async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let all = || async {
+        let mut rows = 0;
+        for table in &tables {
+            rows += on_node_listed(app, Stmt::Delete(table.clone(), None), None, files, by).await?["rows"].as_u64().unwrap_or(0);
+        }
+        Ok(j!({"rows": rows}))
+    };
+    if crate::txn::open() {
+        return all().await;
+    }
+    Ok(crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
+}
+
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
+    // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
+    // (asked only of DDL: the rest doesn't make its future, ~46 KB copied for each single-row INSERT, 12-01 callgrind)
+    if crate::txn::keeps(&stmt) {
+        if let Some(out) = Box::pin(crate::txn::kept_ddl(app, &stmt, files, by)).await? {
+            return Ok(out);
+        }
+    }
     if let Some(note) = Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
@@ -3076,6 +3151,7 @@ mod section {
             Some(Stmt::InsertInto(t, c, q)) => format!("insert into {t} {c:?} {q}"),
             Some(Stmt::Update(t, set, w)) => format!("update {t} {set:?} {w:?}"),
             Some(Stmt::Delete(t, w)) => format!("delete {t} {w:?}"),
+            Some(Stmt::Truncate(ts)) => format!("truncate {ts:?}"),
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o)) => format!("set options {t} {o:?}"),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
@@ -3134,6 +3210,13 @@ mod section {
         // DataFusion's planner refuses it as before)
         assert!(super::parse("ALTER TABLE t ALTER COLUMN FIRST").is_none());
         Ok(())
+    }
+
+    /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`); one table's is its DELETE of every row.
+    #[test]
+    fn truncate_names_each_table() {
+        assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"]"#);
+        assert_eq!(shown(&super::parse("TRUNCATE TABLE a")), "delete a None");
     }
 
     /// The forms the parser refused before PR 8, each now its family's reader's, in the family's form.
