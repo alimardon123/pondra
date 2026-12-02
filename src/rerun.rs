@@ -959,8 +959,12 @@ pub async fn refresh(app: &crate::app::App, name: &str, who: crate::routines::Wh
     let l = other.as_deref().unwrap_or(lake);
     let (schema, view) = crate::text::split(&local);
     let here = crate::ddl::lake_name(l);
-    let found = crate::ddl::listed_for(l, &who.scope).await?.into_iter().any(|t| t.lake == here && t.schema == schema && t.name == view && t.kind == "materialized view");
-    ensure!(found, "REFRESH MATERIALIZED VIEW {name}: there is no materialized view of that name");
+    let kind = crate::ddl::listed_for(l, &who.scope).await?.into_iter().find(|t| t.lake == here && t.schema == schema && t.name == view).map(|t| t.kind);
+    match kind.as_deref() {
+        Some("materialized view") => {}
+        Some(other) => return Err(coded("42809", format!("REFRESH MATERIALIZED VIEW {name}: {name} is a {other}, not a materialized view"))),
+        None => return Err(coded("42P01", format!("REFRESH MATERIALIZED VIEW {name}: there is no materialized view of that name"))),
+    }
     let done = || Ok(crate::answer::Answer::done(serde_json::json!({"command": "REFRESH MATERIALIZED VIEW"})));
     if l.cat.get::<View>(&crate::views::view_key(&local)).await?.is_none_or(|v| v.rerun.is_none()) {
         return done(); // (kept in each write's commit: current)
