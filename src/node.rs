@@ -1469,9 +1469,9 @@ mod tests {
     }
 
     /// 12-02 audit M1: a view with measures its asker may not read is no view with measures to them. `pondra.rows_behind`
-    /// and `pondra.measures` of it, and a read of its measures, are refused as any read of it is (42P01 or 42501), never
-    /// written over the tables under it, which the asker may read: those would show the view's measures and the rows its
-    /// own rights hide. One who may read it reads all three.
+    /// and `pondra.measures` of it, and a read of its measures, are answered as for a name nobody made, never written over
+    /// the tables under it, which the asker may read: those would show the view's measures and the rows its own rights
+    /// hide. One who may read it reads all three.
     #[tokio::test]
     async fn a_view_one_may_not_read_shows_no_measures() {
         use crate::users::{Access, Grant, On};
@@ -1482,16 +1482,27 @@ mod tests {
                         "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders WHERE amount > 6"] {
                 crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("orders".into()), columns: vec![], rows: None }])));
-            let read = |sql: &'static str, scope: crate::rights::Scope| {
+            let granted = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("orders".into()), columns: vec![], rows: None }])));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: granted, ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            // (as every door runs a statement, `statement::run`: MCP's query tool's way)
+            let read = |sql: &'static str, who: crate::auth::Principal| {
                 let app = &app;
-                async move { app.query_front(&crate::routines::expand_front(&app.lake, sql, &scope).await?, &[], Some("0"), &scope).await }
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+                    anyhow::Ok(crate::statement::whole(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)
+                }
             };
-            for sql in ["SELECT * FROM pondra.rows_behind(sales.revenue)", "SELECT * FROM pondra.measures('sales', ['revenue'])", "SELECT region, MEASURE(revenue) FROM sales GROUP BY region"] {
+            let forms = [("SELECT * FROM pondra.rows_behind(sales.revenue)", "SELECT * FROM pondra.rows_behind(nope.revenue)"),
+                         ("SELECT * FROM pondra.measures('sales', ['revenue'])", "SELECT * FROM pondra.measures('nope', ['revenue'])"),
+                         ("SELECT region, MEASURE(revenue) FROM sales GROUP BY region", "SELECT region, MEASURE(revenue) FROM nope GROUP BY region")];
+            for (sql, none) in forms {
+                // (to ann, the view is as one that isn't there: the same answer as a name nobody made)
                 let e = read(sql, ann.clone()).await.expect_err(sql);
-                assert!(["42P01", "42501"].contains(&crate::codes::of(&e)), "{sql}: {e:#}");
+                let not_there = read(none, node.clone()).await.expect_err(none);
+                assert_eq!(crate::codes::of(&e), crate::codes::of(&not_there), "{sql}: {e:#}; {none}: {not_there:#}");
                 assert!(!format!("{e:#}").contains("amount > 6"), "{sql}: {e:#}");
-                let rows: usize = read(sql, node.scope.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).iter().map(|b| b.num_rows()).sum();
+                let rows: usize = read(sql, node.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).iter().map(|b| b.num_rows()).sum();
                 assert_eq!(rows, 1, "{sql}: one who may read the view");
             }
             let rows: usize = read("SELECT * FROM orders", ann.clone()).await.unwrap().iter().map(|b| b.num_rows()).sum();
