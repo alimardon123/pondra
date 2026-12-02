@@ -803,6 +803,21 @@ def _utf8_valid(name):
 validate_utf8, try_validate_utf8 = _utf8_valid("validate_utf8"), _utf8_valid("try_validate_utf8")
 
 
+def _xpath(name):
+    """`xpath` and its kin: an XPath 1.0 path, a literal (`F.lit('a/b/text()')`), evaluated on the XML text of each row, as
+    Spark's; the node's `spark_<name>`, which refuses text that isn't XML."""
+    def go(xml, path):
+        x, p = _col(xml), _col(path)
+        return Column(f"spark_{name}({x.sql}, {p.sql})", f"{name}({x._name}, {p._name})")
+    go.__name__ = name
+    return go
+
+
+xpath, xpath_boolean, xpath_double, xpath_number, xpath_float, xpath_int, xpath_long, xpath_short, xpath_string = (
+    _xpath(n) for n in ("xpath", "xpath_boolean", "xpath_double", "xpath_number", "xpath_float", "xpath_int", "xpath_long",
+                        "xpath_short", "xpath_string"))
+
+
 # A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
 _ZONE = re.compile(r"(?:[A-Za-z][A-Za-z_]*(?:/[A-Za-z0-9_+-]+)+|UTC|GMT|[+-]\d\d:?\d\d)$")
 # The short names Spark reads as Java does (`ZoneId.SHORT_IDS`): each one's zone id.

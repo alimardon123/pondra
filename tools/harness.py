@@ -27039,6 +27039,24 @@ def sparksql():
         and sm["names"] == ["skewness(c)", "kurtosis(c)", "c2", "c3", "grouping_id()", "grouping_id()"] \
         and sm["decode"] == [["abcd", "SparkSQL", "x"], ["é", "two", "nul", "other", None]] and "UTF-8" in sm["bad bytes"] \
         and sm["Pondra's SQL"] == [{"c": "a", "r": [2, 1]}]
+    # (Spark's xpath functions: an XPath 1.0 path on XML text, F's and spark.sql's one each, the node's spark_xpath…)
+    xs = spark.createDataFrame([("<a><b>b1</b><b>b2</b><b>b3</b><c x='9'>c1</c></a>",), ("<a><b>1</b><b>2</b></a>",), ("",), (None,)], ["x"])
+    got["xpath"] = tried(lambda: {
+        "rows": [list(r) for r in xs.select(F.xpath(xs.x, F.lit("a/b/text()")), F.xpath(xs.x, F.lit("a/*")), F.xpath_string(xs.x, F.lit("a/c")),
+                                            F.xpath_boolean(xs.x, F.lit("a/c/@x = 9")), F.xpath_double("x", F.lit("count(a/b) div 2")),
+                                            F.xpath_int(xs.x, F.lit("count(//b)"))).collect()],
+        "names": xs.select(F.xpath(xs.x, F.lit("a/b/text()")), F.xpath_number("x", F.lit("sum(a/b)"))).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT xpath('<a><b>1</b><b>2</b></a>', 'a/b/text()') AS a, xpath_long('<a><b>1</b><b>2</b></a>', 'sum(a/b)') AS b, "
+                                                 "xpath_short('<a>70000</a>', 'a') AS c, xpath_float('<a/>', '1 div 4') AS d, xpath_string('<a>x</a>', 'name(*)') AS e").collect()],
+        "not XML": _raises_text(lambda: spark.sql("SELECT xpath_string('<a>', 'a') AS a").collect()),
+        "Pondra's SQL": q("SELECT spark_xpath_int('<a><b>4</b></a>', 'a/b * 2') AS i"),
+    })
+    xp = got["xpath"]
+    checks["Spark's xpath, xpath_string, xpath_boolean, xpath_double, xpath_number, xpath_int, xpath_long, xpath_short and xpath_float evaluate an XPath 1.0 path on XML text (an element's value is NULL, an empty text NULL, text that isn't XML an error, a short Java's cast): F's and spark.sql's are Spark's; Pondra's SQL has spark_xpath…"] = \
+        isinstance(xp, dict) and xp["rows"] == [[["b1", "b2", "b3"], [None, None, None, None], "c1", True, 1.5, 3], [["1", "2"], [None, None], "", False, 1.0, 2],
+                                                [None] * 6, [None] * 6] \
+        and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
+        and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
