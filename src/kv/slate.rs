@@ -32,7 +32,33 @@ fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bo
 }
 
 fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
-    Box::pin(async move { Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>) })
+    Box::pin(async move {
+        // (a reader of one view, which never polls, reads the catalog's snapshot when the bucket shows nothing newer: four
+        // requests, two after two, where SlateDB's open is about 25, mostly one after another)
+        if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
+            let latest = Box::pin(async { crate::terms::newest(&store).await.ok().flatten() });
+            if let Some(kv) = super::snapshot::opened(&store, latest, |mark| written_after(store.clone(), mark)).await {
+                return Ok(kv);
+            }
+        }
+        Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>)
+    })
+}
+
+/// The catalog's WAL: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
+const WAL: &str = "catalog/wal";
+
+/// Did anyone write to the catalog after WAL file `mark`: a commit, or a writer's open? One listing, from the file after.
+pub(crate) fn written_after(store: Store, mark: u64) -> BoxFuture<'static, Result<bool, Error>> {
+    Box::pin(async move {
+        use futures::StreamExt;
+        let after = object_store::path::Path::from(format!("{WAL}/{mark:020}.sst"));
+        match store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &after).next().await {
+            None => Ok(false),
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(Error::new(false, e)),
+        }
+    })
 }
 
 /// The level-0 files a flush waits at, and past which a one-off writer compacts before it lets go (`Kv::crowded`): half.
@@ -186,6 +212,18 @@ impl Kv for Writer {
         (self.upkeep.1)().await;
     }
 
+    async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> {
+        // (the last WAL file this writer wrote, its fence at least: every write made is in it or before it, and nothing
+        // after the turn is let go is)
+        let Some(mark) = self.wal.last() else { return Ok(None) };
+        let still = self.db.snapshot().await?;
+        let store = self.wal.store.clone();
+        Ok(Some(Box::pin(async move {
+            let all = collect(still.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await?;
+            super::snapshot::write(&store, super::snapshot::Name { c, term, mark }, &all).await
+        })))
+    }
+
     async fn close(&self) -> Result<(), Error> {
         self.upkeep.stop().await;
         Ok(self.db.close().await?)
@@ -275,6 +313,7 @@ async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>,
 struct WholeWal {
     store: Store,
     kept: Mutex<std::collections::VecDeque<Kept>>,
+    last: std::sync::atomic::AtomicU64, // the last WAL file written through it (0: none), the catalog's snapshot's mark (`Kv::snapshot`)
 }
 
 /// A WAL file read whole (`WholeWal`).
@@ -293,13 +332,18 @@ const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a rep
 
 impl WholeWal {
     fn over(store: Store) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default() })
+        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default() })
     }
 
     /// One of SlateDB's WAL files: `…/wal/<id>.sst`.
     fn wal(at: &object_store::path::Path) -> bool {
         let at = at.as_ref();
         at.ends_with(".sst") && at.rsplit('/').nth(1) == Some("wal")
+    }
+
+    /// The number of the last WAL file written through it, once one is.
+    fn last(&self) -> Option<u64> {
+        Some(self.last.load(std::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     /// The bytes kept.
@@ -358,7 +402,12 @@ impl object_store::ObjectStore for WholeWal {
         Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions })
     }
     async fn put_opts(&self, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
-        self.store.put_opts(at, body, opts).await
+        let put = self.store.put_opts(at, body, opts).await?;
+        // (counted once it is in the bucket: before SlateDB says the writes in it are durable)
+        if let Some(n) = WholeWal::wal(at).then(|| at.filename()?.strip_suffix(".sst")?.parse::<u64>().ok()).flatten() {
+            self.last.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(put)
     }
     async fn put_multipart_opts(&self, at: &object_store::path::Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.store.put_multipart_opts(at, opts).await

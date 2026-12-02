@@ -1,6 +1,7 @@
 //! The catalog's key-value store, behind one trait: the catalog (`store.rs`) keeps its keys here and names no
 //! other store. On a node it is SlateDB (`kv::slate`); on a page it is a log in the lake's own store (`kv::page`,
-//! designs/page-same-core.md).
+//! designs/page-same-core.md). A leader also writes the whole of it now and then as one object, its snapshot, which a
+//! reader of one view opens from while nothing newer is there (`kv::snapshot`).
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
@@ -11,6 +12,9 @@ pub(crate) mod slate;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod page;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod snapshot;
 
 pub(crate) mod remote;
 
@@ -95,6 +99,11 @@ pub(crate) trait Kv: crate::ledger::Charged {
     /// Its garbage collector once, now: old WAL, manifests and compacted files that no reader needs. A store that deletes
     /// what it folded as it folds has nothing to do.
     async fn collect(&self) {}
+    /// Leader, with nothing in flight (the commit turn held, every write made in the bucket): the store as it stands, to
+    /// write as the catalog's snapshot object for commit `c` under term `term` (`kv::snapshot`), which a reader of one view
+    /// opens the lake from. What it returns reads the store as it stood and writes the object, once the turn is let go.
+    /// None: a store without (a page's catalog is its log, read whole already).
+    async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
     async fn close(&self) -> Result<(), Error>;
 }
 

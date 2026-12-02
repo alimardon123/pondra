@@ -610,9 +610,16 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         });
         // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
         // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
-        // of the catalog's WAL files. Looked at each second.
-        let l = lake.clone();
-        every(&app.lake.node, Duration::from_secs(1), move || { let l = l.clone(); async move { l.cat.checkpoint_due().await } });
+        // of the catalog's WAL files; and write its snapshot, for a `pondra sql` read to open from, a minute after the
+        // last at most (`Catalog::snapshot_due`). Looked at each second.
+        let (l, term) = (lake.clone(), app.members.leader().n);
+        every(&app.lake.node, Duration::from_secs(1), move || {
+            let l = l.clone();
+            async move {
+                l.cat.checkpoint_due().await?;
+                l.cat.snapshot_due(term).await
+            }
+        });
         if lake.cat.replicas > 1 {
             replica::members(lake.clone(), app.members.clone());
         }

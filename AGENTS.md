@@ -3312,6 +3312,17 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
    one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
    `cargo test --lib few_groups::`
+485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
+   l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the
+   whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
+   stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
+   it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
+   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
+   terms side by side, then reads the newest and lists the WAL after its mark side by side, and trusts it only when its
+   term is the latest and the WAL holds nothing after the mark: every commit, and every writer's open (its fence), adds
+   a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
+   Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
+   waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
 
 ```bash
 cargo build --release
