@@ -1,0 +1,7 @@
++16_300
+
+A select's generators through one rule for both doors (#1152: `sparksql/generate.rs`, its front pass and tree pass, which
+plan a generator's source and write out its columns by type), in the page as in the node. Measured on CI at brotli 11 as
+web_check.mjs runs it: main 9e6cbd57's module 9,938,152 B (run 46885531230), and #1152 on main a392a7b7 9,970,416 B (run
+46897315798), 13,116 B over the line. a392a7b7 adds #1139 and #1141 to 9e6cbd57, measured by no main build yet, so #1152's
+own share is at most 32,264 B. This puts the line at 9,973,600 B, 3,184 B above #1152's module, the README's 3 KB of room.
