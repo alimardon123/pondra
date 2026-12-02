@@ -248,6 +248,7 @@ Nothing runs until you ask for rows.
 | `show(n=20)` | print the first `n` rows as a text table |
 | `explain()` | Pondra's plan, and whether it would spread over the nodes. It works on a frame of any number of steps |
 | `watch()` | for a table or materialized view: its new rows as they commit |
+| `rows_behind(where=None, limit=None, **cell)` | the rows this frame's numbers are made of, each with its `_table`, `_row_id` and `_version`, as [`pondra.rows_behind`](/pondra/guides/measures/#the-rows-behind-a-number) gives them: each aggregate column is a measure of the frame's own rows. Each keyword of `cell` is a column and its value (`None` is `IS NULL`), `where` a condition added to them and `limit` the rows: `frame.rows_behind(region="north", limit=10)` |
 
 `rows()`, `item()` and `show()` work without pyarrow. `collect()`, `to_pandas()` and `to_polars()`
 need `pip install pyarrow`.
@@ -279,7 +280,7 @@ print(top_rows.to_pandas().shape, top_rows.to_polars().height)
 
 | Method | Meaning |
 |---|---|
-| `to_view(name, temporary=False, materialized=False, replace=None, **options)` | save the frame as a view others read by name. `materialized=True` keeps it up to date, and `options` are a materialized view's: `window`, `size_secs`, and the rest of [table options](/pondra/sql/table-options/#materialized-views). `temporary=True` keeps it to this connection |
+| `to_view(name, temporary=False, materialized=False, replace=None, **options)` | save the frame as a view others read by name. `materialized=True` keeps it up to date, and `options` are a materialized view's: `lateness`, `emit`, `refresh`, and the rest of [table options](/pondra/sql/table-options/#materialized-views). `temporary=True` keeps it to this connection |
 | `write_table(name, mode="create")` | rows into a table: `create` (`CREATE TABLE … AS`), `append` (`INSERT … SELECT`, a plain insert: into a keyed table a key it holds is refused, `23505`; `db.append` or `MERGE` replaces), `overwrite` (a new table in its place, in one commit: `CREATE OR REPLACE TABLE … AS`, so one that fails leaves the old table) |
 | `write_parquet(path, partition_by=None, mode=None)` | Parquet files: a file, or a folder if `path` ends in `/` or `partition_by` names columns |
 | `write_csv(path, separator=None, include_header=True, partition_by=None, mode=None)` | CSV files |

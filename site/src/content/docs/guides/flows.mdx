@@ -1,6 +1,6 @@
 ---
 title: Flows
-description: Materialized views that follow each other in one commit (bronze, silver, gold), expectations that keep, drop or refuse rows, history per key (SCD type 2), and the flow's graph.
+description: Materialized views that follow each other in one commit (bronze, silver, gold), checks that keep, drop or refuse rows, history per key (SCD type 2), and the flow's graph.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -23,8 +23,8 @@ INSERT INTO orders VALUES
   (4, 'us', 'cat', 50, 'test');
 ```
 
-Silver keeps the real, paid orders, with two **expectations**: one drops a row that breaks it,
-the other keeps the row and counts it.
+Silver keeps the real, paid orders, with two **checks**: one must hold and drops a row that breaks it,
+the other should hold and keeps the row and counts it.
 
 ```sql
 CREATE MATERIALIZED VIEW silver (
@@ -57,33 +57,38 @@ eu      2       50
 us      1       12
 ```
 
-Order 2 (a negative amount) was dropped by silver's expectation; order 3 (no buyer) was kept and
+Order 2 (a negative amount) was dropped by silver's check; order 3 (no buyer) was kept and
 counted; order 4 is a test and never entered silver.
 
-## Expectations
+## Checks
 
-An expectation is a condition each of a view's rows should meet, checked as the rows are written.
-A row breaks it when the condition is false (`NULL` passes, as with a `CHECK` in Postgres).
+A check is a condition each of a view's rows meets, tested as the rows are written. A row breaks it
+when the condition is false (`NULL` passes, as with a `CHECK` in Postgres). `CHECK` must hold, as in
+Postgres; `EXPECT` should hold, as in Databricks' pipelines:
 
 | You write | A row that breaks it |
 |---|---|
-| `CONSTRAINT c EXPECT (…)` | is kept, and counted |
-| `CONSTRAINT c CHECK (…) ON VIOLATION DROP ROW` (or `EXPECT … ON VIOLATION DROP ROW`) | is left out, and counted |
-| `CONSTRAINT c CHECK (…)` (or `… ON VIOLATION FAIL`) | refuses the write that brought it, with Postgres's `check_violation` (23514) |
+| `CHECK (…)` | refuses the write that brought it, with Postgres's `check_violation` (23514) |
+| `CHECK (…) ON VIOLATION DROP ROW` | is left out, counted, and kept in `pondra.rejects` |
+| `EXPECT (…)` | is kept, and counted |
+
+`EXPECT` takes no `ON VIOLATION`: to leave a row out, the condition must hold, so it is a `CHECK`.
+`CONSTRAINT name` before either is optional: a check without one is named as Postgres names it, from
+the view and the condition's first column (`silver_amount_check`, or `silver_buyer_expect`).
 
 A refused write is only the writer's: many clients' rows are committed together, and only the
-`INSERT` that brought the bad row fails. `pondra.expectations` shows each expectation and how many
-rows broke it, counted in the same commits as the rows, so the numbers are exact:
+`INSERT` that brought the bad row fails. `pondra.checks` shows each check and how many rows broke
+it, counted in the same commits as the rows, so the numbers are exact:
 
-<Ways sql={`SELECT view, expectation, on_violation, failed_rows FROM pondra.expectations ORDER BY expectation`} />
+<Ways sql={`SELECT object, rule, on_violation, failed_rows FROM pondra.checks ORDER BY rule`} />
 
 ```text
-view    expectation  on_violation  failed_rows
+object  rule         on_violation  failed_rows
 silver  has_buyer    keep          1
 silver  positive     drop          1
 ```
 
-The rows a `DROP ROW` expectation left out are kept in `pondra.rejects`, each with the rule it broke,
+The rows a `DROP ROW` check left out are kept in `pondra.rejects`, each with the rule it broke,
 the row as JSON, the write that brought it and when, for the view's retention: a dropped row can
 be looked at, fixed and written again.
 
@@ -103,8 +108,8 @@ INSERT INTO orders VALUES (6, 'eu', 'ann', 5000, 'paid');
 -- ERROR 23514: new row for relation "strict" violates check constraint "small": CHECK (amount < 1000)
 ```
 
-Expectations go on row-by-row views, not on a view with `GROUP BY`: a grouped view's table keeps
-partial sums, not totals, so its totals can't be checked there. Put the expectation on a view of the
+Checks go on row-by-row views, not on a view with `GROUP BY`: a grouped view's table keeps
+partial sums, not totals, so its totals can't be checked there. Put the check on a view of the
 same source without `GROUP BY`, and let the grouped view follow that one.
 
 ## What a view of a view may be
@@ -294,13 +299,13 @@ customer_id  name  city   tier
 ## The flow
 
 `pondra.flows` lists every materialized view: what it follows, its kind, what else it reads
-and its expectations. The console's details panel draws each table's and view's flow, from
+and its checks. The console's details panel draws each table's and view's flow, from
 its tables to what follows it.
 
-<Ways sql={`SELECT name, follows, kind, expectations FROM pondra.flows ORDER BY name`} />
+<Ways sql={`SELECT name, follows, kind, checks FROM pondra.flows ORDER BY name`} />
 
 ```text
-name             follows              kind       expectations
+name             follows              kind       checks
 accounts         lb_accounts_history  history    0
 address_history  address_loads        history    0
 by_region        gold                 aggregate  0
@@ -319,3 +324,22 @@ cost is that every stage's SQL runs as the rows arrive. A view that must see eve
 as a top N over all time or a filter on a total, runs its query whole again after a change instead
 ([Views kept current](/pondra/guides/views/#anything-else-run-whole)).
 </Aside>
+
+### Check a view against its query
+
+`view_check('name')` runs a materialized view's query now and gives the rows where the view, as
+kept, differs from it: `insert`, a row the query gives that the view lacks, and `delete`, one the
+view keeps that the query doesn't (rows its `ON VIOLATION DROP ROW` checks leave out are left out of
+the query too). A view that is right gives none, so a test of a flow can ask for that:
+
+```sql
+SELECT count(*) AS differ FROM view_check('silver');
+```
+
+```text
+differ
+0
+```
+
+A view that keeps what is over (`EMIT FINAL`, sessions, matches), pairs streams in a time window, or
+keeps every version of a key holds rows a fresh run doesn't give, so it is refused (`0A000`).

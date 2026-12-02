@@ -195,7 +195,15 @@ class Column:
     def cast(self, t):
         # (Spark names a cast of a column or an alias after it, and any other's `CAST(x AS STRING)`)
         # (in a struct it is `colN` either way: a cast isn't a named value there)
-        return Column(_cast_sql(self.sql, _type(t)), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+        # (in a session zone that isn't UTC, text or a date cast to a timestamp is read in it, and a timestamp cast to a date
+        # or text is its wall-clock time there: `functions._timestamp`, `_wall`)
+        from . import functions as F
+        sql_t, x = _type(t), self.sql
+        if F._session_zone() is not None and sql_t.split("(")[0] in ("TIMESTAMP", "DATE", "VARCHAR", "STRING", "TEXT"):
+            if sql_t == "TIMESTAMP":
+                return Column(F._timestamp(x), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+            x = F._wall(x)
+        return Column(_cast_sql(x, sql_t), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
 
     astype = cast
 
@@ -216,7 +224,7 @@ class Column:
         return Column(f"({self.sql} LIKE {_literal(pattern)})", f"{self._name} LIKE {pattern}")
 
     def rlike(self, pattern):
-        return Column(f"regexp_like({self.sql}, {_literal(pattern)})", f"RLIKE({self._name}, {pattern})")
+        return Column(f"spark_rlike({self.sql}, {_literal(pattern)})", f"RLIKE({self._name}, {pattern})")
 
     def contains(self, s):
         return Column(f"(strpos({self.sql}, {_literal(s)}) > 0)", f"contains({self._name}, {s})")
@@ -544,8 +552,9 @@ class SparkSession:
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
         order = None
         if _client._is_query(query):
+            from . import functions as F
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
-            query = f"SELECT * FROM spark_sql({_literal(query)})"  # (the node runs it as the query itself, its sort included)
+            query = f"SELECT * FROM spark_sql({F._zoned(query)})"  # (the node runs it as the query itself, its sort included; in the session's zone)
         caller = sys._getframe(1)
         while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
             caller = caller.f_back
@@ -1305,7 +1314,8 @@ class DataFrame:
 
     # rows
     def filter(self, condition):
-        c = condition if isinstance(condition, Column) else Column(f"spark_expr({_literal(condition)})", condition)  # (text: Spark SQL)
+        from . import functions as F
+        c = condition if isinstance(condition, Column) else Column(f"spark_expr({F._zoned(condition)})", condition)  # (text: Spark SQL, in the session's zone)
         c = self._bound([c])[0]
         if self._join:
             src, conds, sel = self._join
@@ -1594,7 +1604,23 @@ class DataFrame:
 
     # results
     def toArrow(self):
-        return self._settled().collect()
+        return self._shown().collect()
+
+    def _shown(self):
+        """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
+        there (`spark_wall`), as Spark shows and collects them. (A timestamp in a struct or an array is UTC's.)"""
+        from . import functions as F
+        frame, zone = self._settled(), F._session_zone()
+        if zone is None:
+            return frame
+        fields = list(frame.schema)
+        names = [f.name for f in fields]
+        if not any(str(f.type).startswith("timestamp") for f in fields) or len(set(names)) != len(names):
+            return frame
+        z = _literal(zone)
+        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if str(f.type).startswith("timestamp") else _quote(f.name)
+                         for f in fields)
+        return frame._step(lambda r: f"SELECT {cols} FROM {r}", frame._kept())
 
     def toPandas(self):
         return self.toArrow().to_pandas()
