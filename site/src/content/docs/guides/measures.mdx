@@ -223,7 +223,7 @@ ALTER VIEW accounts SET (time = 'day');
 <Ways sql={`SELECT region, balance FROM accounts GROUP BY region ORDER BY region`} />
 
 ```text
-SEMI_OUTPUT
+[{"region":"north","balance":120.0},{"region":"south","balance":30.0}]
 ```
 
 North's last day is the 2nd, where only a1 has a row, so north's balance is a1's 120: the total at the
