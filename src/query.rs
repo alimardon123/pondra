@@ -2035,7 +2035,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         let target = target.as_ref().filter(|(t, ..)| t == name);
         if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
             let meta = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
-                Some(m) => m, // (a table this session's transaction made: nobody else's yet)
+                Some(m) => crate::txn::read_in(lake, name, m).await?, // (a table this session's transaction made: nobody else's yet; or altered: its ALTERs over the table now)
                 None => lake.cat.parsed(&key, &raw)?, // (only the tables it names: decoding every one was half of a small query's time)
             };
             let touched = crate::txn::touched(name);

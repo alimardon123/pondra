@@ -1144,6 +1144,10 @@ impl TableMeta {
     /// the first columns, so they aren't (11-07 audit L3).
     pub fn places(&self, placed: u64) -> bool { self.placings().any(|p| p == placed) }
 
+    /// `placed` of the whole order (`placings`' last): another when a column is added, dropped or moved, the same when one is
+    /// renamed or retyped. A transaction's ALTER notes it of the table it read (`txn::Read`).
+    pub fn order_placed(&self) -> u64 { self.placings().last().unwrap_or(PLACED_NONE) }
+
     /// `placed` of the order's first column, of its first two, and on to all of them (FNV-1a over the stored names, each
     /// ended by a 0).
     fn placings(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1254,6 +1258,14 @@ impl TableMeta {
     /// SQL's order of the live columns, by stored name: kept only when it isn't the stored order (or its start), so a
     /// table whose columns are back in stored order keeps nothing and pays nothing (`moved`).
     pub fn set_order(&mut self, stored: Vec<String>) { self.edit(|f| f.set_order(stored)) }
+
+    /// This table as it is (its files, its log, its marks), with `other`'s columns (`Stored`: their names, types, order,
+    /// DEFAULTs and NOT NULLs): a transaction's ALTER of the table, laid over its entry now (`txn::read_in`).
+    pub fn with_columns_of(&self, other: &TableMeta) -> TableMeta {
+        let mut m = self.clone();
+        m.edit(|f| *f = other.record.list.clone());
+        m
+    }
 
     /// SET or DROP DEFAULT.
     pub fn set_default(&mut self, stored: &str, expr: Option<String>) { self.edit(|f| f.set_default(stored, expr)) }

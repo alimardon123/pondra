@@ -637,17 +637,38 @@ with it, and `UNDROP TABLE` brings it back whole. If another session drops the t
 new one under its name first, the `COMMIT` is refused with `40001` and nothing of the transaction is written:
 run it again.
 
+`ALTER TABLE`'s column changes belong to the transaction as well: `ADD COLUMN`, `RENAME COLUMN`,
+`DROP COLUMN`, a type that widens (`ALTER COLUMN … TYPE`), a move (`ALTER COLUMN … FIRST | AFTER`), and
+`SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL`. That holds whether the transaction made the table or not,
+and even after it wrote to it. Its statements see each change at once: rows it wrote before hold `NULL` in
+a new column, go by a column's new name and type, and lose a dropped column, so one added again under its
+name is `NULL` in them, as on Postgres. Its inserts take a new default. Other sessions see the table as it
+was until `COMMIT`, which writes the change with the transaction's rows. So a migration's step and the rows
+it writes land together, or not at all:
+
+```sql
+BEGIN;
+ALTER TABLE parcels ADD COLUMN signed BOOLEAN;
+UPDATE parcels SET signed = true WHERE status = 'delivered';
+COMMIT;
+```
+
+These take no lock either. If another session adds, drops or moves a column of the table first, or drops
+it, the `COMMIT` is refused with `40001`: run it again. So is any transaction's `COMMIT` whose rows hold a
+column another session renamed or dropped meanwhile, rather than their values going nowhere.
+
 A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
 other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
-transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `ALTER`, views and the rest each run
-at once as a commit of their own, and `ROLLBACK` doesn't undo them.
+transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `SET NOT NULL`, the `ALTER`s of the table itself
+(`RENAME TO`, keys, constraints, options), views and the rest each
+run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:
 
 ```text
 CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
 ```
 
-DDL that runs at once first runs the transaction's drops and makes its tables at once too, as before: the
+DDL that runs at once first runs the transaction's drops, tables and `ALTER`s at once too, as before: the
 notice names them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
 
 A `COPY … FROM STDIN` in a transaction keeps its rows until `COMMIT`, as an `INSERT` does. So pgbench's load
@@ -660,8 +681,8 @@ in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bi
 (`53200`), and runs outside a transaction, where its rows stream. A `COPY` into a merge table or one with an
 enforced `UNIQUE` runs at once, with a notice that says so.
 
-Two kinds of DDL are refused (`0A000`): DDL on a table the transaction has already written to, and any
-DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
+Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
+to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
 
 ### Idle transactions
 
