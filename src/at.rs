@@ -276,6 +276,9 @@ fn ours(e: &Expr) -> Option<(String, Vec<&Expr>)> {
 /// Is `e` a measure at a changed context (`pondra_at(…)`)?
 pub(crate) fn is_at(e: &Expr) -> bool { ours(e).is_some_and(|(n, _)| n == AT) }
 
+/// The measure a use at a changed context reads (`revenue` of `revenue AT (ALL region)`), when `e` is one.
+pub(crate) fn at_measure(e: &Expr) -> Option<&Expr> { ours(e).filter(|(n, _)| n == AT).and_then(|(_, args)| args.first().copied()) }
+
 /// Does `e`, or anything inside it, hold `AT (…)`?
 pub(crate) fn holds_at(e: &Expr) -> bool {
     crate::walk::visit_expressions(e, |x| if is_at(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
@@ -399,7 +402,7 @@ pub(crate) fn own_measure(d: &Definition, e: &Expr) -> Result<String> {
 
 /// `e` with each outermost part `f` answers for replaced by its answer, which isn't walked again. Subqueries are left
 /// alone: they have their own rewrite.
-fn replaced(e: &Expr, f: &mut dyn FnMut(&Expr) -> Result<Option<Expr>>) -> Result<Expr> {
+pub(crate) fn replaced(e: &Expr, f: &mut dyn FnMut(&Expr) -> Result<Option<Expr>>) -> Result<Expr> {
     struct Outer<'a> {
         f: &'a mut dyn FnMut(&Expr) -> Result<Option<Expr>>,
         depth: usize,
