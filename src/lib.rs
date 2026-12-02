@@ -88,6 +88,7 @@ mod languages;
 mod dialect;
 mod passes;
 mod past_names;
+mod change_feed;
 mod diff;
 mod redirect;
 mod diff_steps;
@@ -106,9 +107,16 @@ mod pattern;
 mod lateral;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the one writer of a measures query: the front's pass and a node's doors call it)
+mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod measures;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
+mod behind;
+#[cfg(feature = "lake")] mod publish; // (a schema as a diagram or a model file: SHOW CREATE's publishers)
+#[cfg(feature = "lake")] mod ossie; // (Apache Ossie's semantic model, written by the publisher `ossie`)
 mod about;
+mod questions;
 // Postgres's JSON and text functions: every session has them (the `postgres` extension: `pg_functions::POSTGRES`), a page's too.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 mod pg_formats;
@@ -134,6 +142,8 @@ mod one_row;
 mod set_all;
 mod optimize;
 mod or_ranges;
+mod in_turn;
+mod few_groups;
 mod zeros_in;
 mod held;
 mod keys_below;
@@ -207,6 +217,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod flight;
 #[cfg(feature = "lake")] mod fresh;
 #[cfg(feature = "lake")] mod frugal;
+#[cfg(feature = "lake")] mod describe;
 #[cfg(feature = "lake")] mod find;
 #[cfg(feature = "lake")] mod git;
 #[cfg(feature = "lake")] mod hot;
@@ -267,6 +278,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
 #[cfg(feature = "lake")] mod past;
+#[cfg(feature = "lake")] mod view_check;
 #[cfg(feature = "lake")] mod path;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;

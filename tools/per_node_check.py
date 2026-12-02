@@ -73,6 +73,7 @@ PROCESS = {
     "console.rs:SERVER": "the server's page, built into the binary",
     "constraints.rs:TURN": LOCK,
     "defaults.rs:BASE": "the functions every session has, with no tables, for CHECK, DEFAULT and expectation expressions: nothing of a lake (what registers one gets a copy)",
+    "defaults.rs:KEPT": "a DEFAULT's text parsed and analyzed in BASE, by its text: what BASE gives for it, which no lake or node changes (bounded at 1,024 texts)",
     "ledger.rs:ROOTS": "the process's memory, every node's budget held on it (redesign step 2, review change 4): one root for the sizes its machine and settings gave, so one in any process but a test's",
     "library.rs:OPEN": "whether a library's node is open in the process: one at a time, since the machine and network its first start installs are the process's",
     "library.rs:R": "a library's runtime, kept for the next open: its threads are the process's, as the queries' runtime's are",
@@ -91,7 +92,7 @@ PROCESS = {
     "history.rs:S": SETTING + " (PONDRA_SLOW_MS)",
     "intervals.rs:SCALE": "a function's definition",
     "live.rs:OPEN": GAUGE,
-    "log.rs:N": SETTING + " (PONDRA_INLINE_KB, PONDRA_REPLICAS)",
+    "log.rs:GIVEN": SETTING + " (PONDRA_INLINE_KB)",
     "main.rs:ALLOC": "the allocator: one a process, the program's (ADR-061 §1)",
     "metrics.rs:RUNNING": "a gauge of the process's queries running now: a stopped node's last ones count themselves down (set back to 0, it would wrap)",
     "metrics.rs:WAITING": "a gauge of the process's queries waiting for a turn, as RUNNING",
@@ -178,7 +179,8 @@ PLAIN = {"std", "sync", "collections", "time", "path", "num", "borrow", "regex",
          "crate", "registry", "BuiltIn",  # (a built-in extension's `registry::BuiltIn`: its names and a function, nothing to change)
          "languages", "Language",  # (a language of the registry's, `languages::Language`: its names and a function too)
          "node_metrics", "Metric",  # (a metric of the registry's, `node_metrics::Metric`: its words and how to read it, as well)
-         "Refused"}  # (a refused statement of the registry's, `refusals::Refused`: its words and what it says)
+         "Refused",  # (a refused statement of the registry's, `refusals::Refused`: its words and what it says)
+         "Publisher"}  # (a publisher of the registry's, `objects::Publisher`: its format, kinds, levels and a function)
 # Where a `"PONDRA_…"` name isn't a setting anything reads, by file, with the reason.
 NOT_READ = {
     "ci.rs": "GitHub secrets' names, which `pondra ci init` sets for a repository's workflows",

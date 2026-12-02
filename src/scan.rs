@@ -188,6 +188,17 @@ pub async fn read(ctx: &datafusion::prelude::SessionContext, files: &[&crate::da
 
 const SEQ: &str = "__pondra_seq";
 
+/// `files` as `own` lists them from `of` (in its order), each file `cuts` names read by its byte ranges there instead of
+/// whole (a spread query's share of a big file of the lake's own: `spmd::deal`), each range with its share of the file's
+/// statistics, inexact: no answer is read from a range's (`share`).
+pub(crate) fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::collections::HashMap<String, Vec<(u64, u64)>>) -> Files {
+    files.files = files.files.into_iter().zip(of).flat_map(|(file, f)| match cuts.get(&f.path) {
+        Some(ranges) => ranges.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(share(&file.stats, to - from, f.bytes)), ..file.clone() }).collect(),
+        None => vec![file],
+    }).collect();
+    files
+}
+
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
 /// the plan when no `read` took them (`read`: another reader would read the files whole, each split on every member).
@@ -775,6 +786,60 @@ mod tests {
             }
             all.sort_unstable();
             assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "{k} ranges: every row once");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A split of a file with deleted rows keeps the whole file's deletes and adds its range (12-01 audit L4): each range
+    /// read alone leaves out exactly the deleted rows in it, so across 3 and 7 ranges every row not deleted is read once.
+    /// The file's deletes are an Iceberg position-delete file naming every seventh row, and a run of rows across a cut.
+    #[tokio::test]
+    async fn a_files_ranges_with_deleted_rows_read_each_kept_row_once() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-ranges-del-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let (path, deletes) = (dir.join("t.parquet"), dir.join("deletes.parquet"));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
+        w.close()?;
+        let named = format!("file://{}", path.display());
+        let gone: Vec<i64> = (0..10_000).filter(|i| i % 7 == 0 || (4_990..5_010).contains(i)).collect();
+        let pos_schema = Arc::new(Schema::new(vec![Field::new("file_path", DataType::Utf8, false), Field::new("pos", DataType::Int64, false)]));
+        let paths = datafusion::arrow::array::StringArray::from_iter_values(gone.iter().map(|_| named.as_str()));
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&deletes)?, pos_schema.clone(), None)?;
+        w.write(&RecordBatch::try_new(pos_schema, vec![Arc::new(paths), Arc::new(Int64Array::from(gone.clone()))])?)?;
+        w.close()?;
+        let bytes = std::fs::metadata(&path)?.len();
+        let delete = Delete::Positions { path: format!("file://{}", deletes.display()), file: named.clone(), rows: 0, bytes: 0 };
+        let outside = Outside { deletes: vec![delete], rows: Some(10_000), ..Default::default() };
+        let file = crate::data_file::DataFile { path: named, bytes, rows: 10_000, outside: Some(Box::new(outside)), ..Default::default() };
+        let read = |cut: Option<(u64, u64)>| {
+            let (file, schema) = (file.clone(), schema.clone());
+            async move {
+                let ctx = datafusion::prelude::SessionContext::new();
+                if let Some(r) = cut {
+                    let by = [(file.path.clone(), vec![r])].into_iter().collect();
+                    ctx.state_ref().write().config_mut().set_extension(Arc::new(Ranges { by, read: Default::default() }));
+                }
+                let df = read(&ctx, &[&file], &schema, None).await?;
+                let n = df.clone().count().await?;
+                let ids: Vec<i64> = df.collect().await?.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+                anyhow::Ok((n, ids))
+            }
+        };
+        let kept: Vec<i64> = (0..10_000).filter(|i| gone.binary_search(i).is_err()).collect();
+        assert_eq!(read(None).await?.1.len(), kept.len(), "the whole file, its deleted rows left out");
+        for k in [3u64, 7] {
+            let mut all = vec![];
+            for i in 0..k {
+                let (n, ids) = read(Some((i * bytes / k, (i + 1) * bytes / k))).await?;
+                assert_eq!(n, ids.len(), "a range's count is its own kept rows (range {i} of {k})");
+                all.extend(ids);
+            }
+            all.sort_unstable();
+            assert_eq!(all, kept, "{k} ranges: every row not deleted, once");
         }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

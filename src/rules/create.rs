@@ -436,8 +436,8 @@ enum Takes {
 /// Postgres 16's storage parameters of a table's heap, as `CREATE TABLE … WITH`
 /// and `ALTER TABLE … SET` take them: how its pages fill and when autovacuum runs. They tune Postgres's heap, which Pondra
 /// doesn't have (its files are rewritten whole and merged as rows arrive), so they are taken and kept nowhere, as `ANALYZE`
-/// is (`set::current`): pgbench's `WITH (fillfactor=100)` and pg_dump's `WITH (autovacuum_enabled='false')` run. (Its TOAST
-/// table's, `toast.…`, don't parse here: a dotted option name.)
+/// is (`set::current`): pgbench's `WITH (fillfactor=100)` and pg_dump's `WITH (autovacuum_enabled='false')` run. Its TOAST
+/// table's (pg_dump's `toast.autovacuum_enabled`) don't parse, a dotted option name: refused with what to write (`toast_pass`).
 const STORAGE: [(&str, Takes); 22] = [
     ("fillfactor", Takes::Int(10, 100)),
     ("toast_tuple_target", Takes::Int(128, 8160)),
@@ -463,6 +463,9 @@ const STORAGE: [(&str, Takes); 22] = [
     ("user_catalog_table", Takes::Bool),
 ];
 
+/// Is `key` (lowercase) one of Postgres's storage parameters of a table (`STORAGE`), whatever its value?
+pub fn is_storage_parameter(key: &str) -> bool { STORAGE.iter().any(|(k, _)| *k == key) }
+
 /// Is `key` (lowercase) one of Postgres's storage parameters of a table (`STORAGE`), its value one Postgres takes? Ok(false):
 /// not one. Refused as Postgres refuses a value it doesn't take (22023).
 pub fn storage_parameter(key: &str, value: &str) -> Result<bool> {
@@ -485,6 +488,69 @@ pub fn storage_parameter(key: &str, value: &str) -> Result<bool> {
         _ => {}
     }
     Ok(true)
+}
+
+/// The front's refusal of a TOAST table's storage parameter, with what to write (pg_dump's `toast.autovacuum_enabled = 'false'`
+/// in `CREATE TABLE … WITH (…)` and `ALTER TABLE … SET (…)`: 12-01 audit L11). The parser takes no dotted option name and no
+/// hook reads one; a text pass writing it as one name would add a form written before the parse, whose count may only fall
+/// (`passes::tests`). Pondra has no TOAST table for it to tune, so leaving it out loses nothing.
+pub(crate) fn toast_pass() -> crate::passes::Pass {
+    fn run(sql: &str) -> Result<()> {
+        match toast(sql) {
+            Some(name) => Err(crate::codes::coded("0A000", format!("storage parameter toast.{name}: Pondra has no TOAST table for it to tune; leave the toast.… parameters out (the table's own storage parameters, such as {name}, are taken and kept nowhere)"))),
+            None => Ok(()),
+        }
+    }
+    crate::passes::Pass { name: "create.toast", order: 40, words: vec![], marks: vec![&["toast", "."]], run: crate::passes::Run::Refuse(run) }
+}
+
+/// The first `toast.name =` that starts an item of a CREATE or ALTER statement's `WITH (…)` or `SET (…)`: its name. None where
+/// there is none. Strings, quoted names and comments are left out (the tokens').
+fn toast(sql: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let t = crate::text::tokens(sql)?;
+    let code: Vec<usize> = (0..t.toks.len()).filter(|&i| !matches!(t.toks[i], Token::Whitespace(_))).collect(); // (the tokens but whitespace and comments)
+    let word = |i: usize, w: &str| matches!(&t.toks[i], Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    if !code.first().is_some_and(|&i| word(i, "create") || word(i, "alter")) {
+        return None;
+    }
+    let (mut depth, mut list) = (0usize, None::<usize>); // (`list`: the depth inside an option list's parenthesis)
+    for (n, &i) in code.iter().enumerate() {
+        match &t.toks[i] {
+            Token::LParen => {
+                depth += 1;
+                if list.is_none() && n > 0 && (word(code[n - 1], "with") || word(code[n - 1], "set")) {
+                    list = Some(depth);
+                }
+            }
+            Token::RParen => {
+                if list == Some(depth) {
+                    list = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ if list == Some(depth) && word(i, "toast") && matches!(t.toks[code[n - 1]], Token::LParen | Token::Comma) => {
+                let at = |k: usize| code.get(n + k).map(|&j| &t.toks[j]);
+                if let (Some(Token::Period), Some(Token::Word(w)), Some(Token::Eq)) = (at(1), at(2), at(3)) {
+                    if w.quote_style.is_none() {
+                        return Some(w.value.to_lowercase());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The NOTICE that says the storage parameters a statement gave were taken and kept nowhere (`storage_parameter`).
+pub(crate) fn kept_nowhere(names: &[&str]) {
+    if names.is_empty() {
+        return;
+    }
+    let (s, they) = if names.len() == 1 { ("", "it tunes") } else { ("s", "they tune") };
+    let names = names.join(", ");
+    crate::routines::heard(crate::answer::Notice::notice(format!("storage parameter{s} {names}: taken and kept nowhere, as {they} Postgres's heap, which Pondra doesn't have")));
 }
 
 /// What a `CREATE TABLE` declares, read from its AST alone. `write::create_spec` keeps it in a table's spec. It is computed
@@ -562,9 +628,13 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         return Err(crate::codes::coded("0A000", format!("CREATE TABLE {} … {o}: a table's options go in WITH (name = value, …)", c.name)));
     }
     // (Postgres's storage parameters: checked as Postgres checks them, and kept nowhere)
+    let mut taken = vec![];
     for (k, v) in &opts {
-        storage_parameter(k, v)?;
+        if storage_parameter(k, v)? {
+            taken.push(k.as_str());
+        }
     }
+    kept_nowhere(&taken);
     opts.retain(|k, v| !matches!(storage_parameter(k, v), Ok(true)));
     if let Some(k) = opts.keys().find(|k| !OPTIONS.contains(&k.as_str())) {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
@@ -781,6 +851,17 @@ mod tests {
             assert_eq!((crate::codes::of(&e), crate::codes::words(&e)), ("22023", words.to_string()), "{sql}");
         }
         assert!(storage_parameter("vacuum_index_cleanup", "AUTO")? && !storage_parameter("publish", "delta")?);
+        // (pg_dump's TOAST table's: refused with what to write, 12-01 audit L11)
+        let dumped = "CREATE TABLE public.t (a integer)\nWITH (autovacuum_enabled='false', TOAST . autovacuum_enabled='false')";
+        assert_eq!(toast(dumped).as_deref(), Some("autovacuum_enabled"));
+        assert_eq!(toast("ALTER TABLE t SET (toast.vacuum_truncate = on)").as_deref(), Some("vacuum_truncate"));
+        for left in ["SELECT * FROM toast WHERE (toast.x = 1)", "CREATE TABLE u AS SELECT * FROM toast WHERE (toast.x = 1)", "CREATE TABLE t (a int) WITH (publish = 'toast.x = 1')", "UPDATE t SET (toast.a) = (1)"] {
+            assert_eq!(toast(left), None, "{left}");
+        }
+        let crate::passes::Run::Refuse(refuse) = toast_pass().run else { panic!("a refusal") };
+        let e = refuse(dumped).unwrap_err();
+        assert_eq!(crate::codes::of(&e), "0A000");
+        assert!(crate::codes::words(&e).starts_with("storage parameter toast.autovacuum_enabled: Pondra has no TOAST table"), "{e}");
         Ok(())
     }
 

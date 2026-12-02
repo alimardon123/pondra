@@ -599,9 +599,49 @@ pub fn show(sql: &str) -> Option<String> {
     if name(&n).contains('.') {
         return None;
     }
+    if n == "ack" {
+        return Some(ack()); // (the node's, now: `replica::Ack`, from `pondra.metrics`, which reads the lake)
+    }
     let v = now(&n)?;
     Some(format!("SELECT '{}' AS {n}", v.replace('\'', "''")))
 }
+
+/// `SHOW ack`: what a write's acknowledgement promises in this session now, in `replica::Ack::promise`'s words (which
+/// `/stats` says): a session's `SET ack = 'durable'` (`durable`), else its node's, from its `ack_copies` metric: the copies an
+/// ack waits for, and the node's `--ack`.
+fn ack() -> String {
+    use crate::replica::{AUTO, DURABLE, REPLICATED};
+    let q = |s: &str| s.replace('\'', "''");
+    if durable() {
+        return format!("SELECT '{}' AS ack", q(&format!("{DURABLE}{SESSION_DURABLE}")));
+    }
+    format!(
+        "SELECT CASE WHEN value > 1 THEN '{}' || CAST(CAST(value AS BIGINT) AS VARCHAR) || '{}' ELSE '{}' END || CASE WHEN labels = 'ack=auto' THEN '{}' ELSE '' END AS ack FROM pondra.metrics WHERE name = 'ack_copies'",
+        q(REPLICATED.0), q(REPLICATED.1), q(DURABLE), q(AUTO)
+    )
+}
+
+/// What `SHOW ack` adds to the durable promise in a session that asked for it.
+pub const SESSION_DURABLE: &str = " (this session: SET ack = 'durable'; RESET ack for the node's)";
+
+/// The statement `sql` runs when it is an `EXECUTE name(…)` of a statement this session prepared (its PREPARE's, its
+/// parameters not bound: what it does is what counts, `statement::acked`); None for any other text.
+pub fn executed(sql: &str) -> Option<String> {
+    if crate::text::first_words(sql, 1) != ["EXECUTE"] {
+        return None;
+    }
+    let Some(Statement::Execute { name: Some(name), .. }) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop() else { return None };
+    let name = name.to_string().to_lowercase();
+    let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
+    match Parser::parse_sql(&GenericDialect {}, &kept).ok()?.pop()? {
+        Statement::Prepare { statement, .. } => Some(statement.to_string()),
+        _ => None,
+    }
+}
+
+/// Did the current session ask for durable acks (`SET ack = 'durable'`): each write answered once it is in the bucket
+/// (`statement::acked`, `App::durable`), whatever its node's `--ack`?
+pub fn durable() -> bool { shown("ack").is_some_and(|v| v.trim().eq_ignore_ascii_case("durable")) }
 
 /// The byte budget an `agent` answer is cut to in the current session (`agent_answer_bytes`), if the session sets one.
 pub fn agent_budget() -> Option<usize> { shown("agent_answer_bytes")?.trim().parse().ok() }
@@ -772,6 +812,22 @@ mod tests {
         at.end(&s);
     }
 
+    /// An `EXECUTE` is what its PREPARE runs, so a durable session's prepared write waits for the bucket as the write
+    /// does (`statement::acked`); any other text, or a name the session didn't prepare, runs nothing kept.
+    #[tokio::test]
+    async fn an_execute_runs_what_its_session_prepared() {
+        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
+            assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
+            assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
+            assert_eq!(executed("EXECUTE other(6)"), None, "not prepared");
+            assert_eq!(executed("SELECT 1"), None);
+        });
+        at.end(&s);
+        assert_eq!(executed("EXECUTE put(6)"), None, "no session");
+    }
+
     #[tokio::test]
     async fn discard_is_a_sessions() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
@@ -798,13 +854,41 @@ mod tests {
         assert!(!is("-- DISCARD ALL\nSELECT 1"));
     }
 
+    /// A session may ask for durable acks alone (`SET ack = 'durable'`), each of its writes then answered once it is in the
+    /// bucket (`statement::run`), whatever its node's `--ack`: `SHOW ack` says so, the other modes are refused saying what
+    /// a session may ask, and RESET leaves it to the node's again (`SHOW ack` then reads the node's metric).
+    #[tokio::test]
+    async fn a_session_may_ask_for_durable_acks_alone() {
+        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            let node_s = show("SHOW ack").expect("SHOW ack");
+            assert!(!durable() && node_s.contains("FROM pondra.metrics WHERE name = 'ack_copies'"), "the node's: {node_s}");
+            for v in ["replicated", "auto", "Fast"] {
+                let e = set(&s, "ack", v.into()).unwrap_err();
+                assert_eq!(crate::codes::of(&e), "22023", "{v}");
+                assert!(e.to_string().starts_with(&format!("ack = '{v}': a session may ask for durable acks alone")) && e.to_string().contains("RESET ack"), "{e}");
+            }
+            assert!(!durable(), "a refused value sets nothing");
+            set(&s, "ACK", " Durable".into()).unwrap();
+            assert!(durable());
+            assert_eq!(show("show ack").as_deref(), Some("SELECT 'durable: a write is acknowledged once it is in the bucket (this session: SET ack = ''durable''; RESET ack for the node''s)' AS ack"));
+            reset(&s, Some("ack")).unwrap();
+            assert!(!durable() && show("SHOW ack").as_deref() == Some(node_s.as_str()), "RESET: the node's again");
+            set(&s, "ack", "durable".into()).unwrap();
+            set(&s, "ack", "DEFAULT".into()).unwrap();
+            assert!(!durable(), "DEFAULT: the node's");
+        });
+        at.end(&s);
+    }
+
     /// The node's settings a session may set over it are the registry's rows that say so (`pondra.settings`' `session`), each
-    /// read here by its name: the defaults kept here, the language, the statement timeout (`users::quota`).
+    /// read here by its name: the defaults kept here, the language, the statement timeout (`users::quota`), durable acks
+    /// (`durable`).
     #[test]
     fn the_settings_a_session_sets_over_its_nodes_are_the_registrys() {
         let mut rows: Vec<(String, &str)> = crate::settings::all().iter().filter(|s| s.session && s.who != Who::Session).map(|s| (s.name(), s.var)).collect();
         rows.sort();
-        let mut kept: Vec<(String, &str)> = [&TABLE, &FILE].iter().map(|d| (d.name.to_string(), d.var)).chain([("language".into(), "PONDRA_LANGUAGE"), ("statement_timeout".into(), "PONDRA_STATEMENT_TIMEOUT")]).collect();
+        let mut kept: Vec<(String, &str)> = [&TABLE, &FILE].iter().map(|d| (d.name.to_string(), d.var)).chain([("ack".into(), "PONDRA_ACK"), ("language".into(), "PONDRA_LANGUAGE"), ("statement_timeout".into(), "PONDRA_STATEMENT_TIMEOUT")]).collect();
         kept.sort();
         assert_eq!(rows, kept);
     }

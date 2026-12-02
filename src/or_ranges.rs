@@ -8,7 +8,7 @@
 //! NULL either way. Only columns whose values order as the comparison kernels order them are merged (integers,
 //! decimals, dates, times, durations and strings: not floats, whose -0 and NaN a kernel orders differently than a
 //! value does), against bounds of the column's own type. `RangesOnce` rewrites the filters' predicates where they
-//! will run, just before `optimize::AndsOnce`, which then ANDs the range's comparisons with the rest.
+//! will run, just before `in_turn::Turns`, which then works the range's comparisons out in turn with the rest.
 
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
@@ -51,7 +51,7 @@ impl PhysicalOptimizerRule for RangesOnce {
 }
 
 /// `e` with each OR in it that is one range written as several, as that range.
-fn merged(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+pub(crate) fn merged(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     e.transform_up(|e| {
         Ok(match one_range(&e, schema) {
             Some(range) => Transformed::yes(range),

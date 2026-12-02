@@ -12,8 +12,9 @@
 //! one key (`change::Merge::point_upsert`) is a transaction of its own (`autocommit`, §7), appended through the log under the
 //! job's producer.
 //!
-//! A failed statement fails the transaction: until `ROLLBACK` (or `COMMIT`), every statement is refused with 25P02. DDL
-//! runs at once (`ddl_at_once`); savepoints are `Mark`s; a READ ONLY transaction refuses its writes (25006). An idle
+//! A failed statement fails the transaction: until `ROLLBACK` (or `COMMIT`), every statement is refused with 25P02. A plain
+//! CREATE TABLE is the transaction's until COMMIT (`kept_ddl`, `Made`), the rest of DDL runs at once (`ddl_at_once`);
+//! savepoints are `Mark`s; a READ ONLY transaction refuses its writes (25006). An idle
 //! transaction ends after `PONDRA_TXN_IDLE_SECS` (600): its writes are dropped, its locks let go, and its session's
 //! statements are refused (25P03) until a transaction word ends it.
 use crate::store::*;
@@ -22,7 +23,7 @@ use crate::set::SERIALIZABLE;
 use crate::write::Stmt;
 pub use crate::rules::txn::Level;
 use crate::rules::txn::{aborted, begin_modes, plan, read_only, savepoint_name, write_word};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, UInt64Type};
 use datafusion::sql::sqlparser::ast::{
@@ -44,12 +45,17 @@ use std::time::Duration;
 /// them, and new versions, which keep theirs), and the snapshot's rows it replaces or deletes. Under SQL's names. `placed`:
 /// the orders of the table's columns its INSERTs without a column list put their values by (`log::placed_for`), which the
 /// leader checks at COMMIT (`write_changes`). `made_for`: the rules its statements shaped the new rows for (`MadeFor`).
+/// `loads`: a keyed table's keys its COPYs gave, as batches of the key's columns (`keep_load`), whose rows replace whatever
+/// holds those keys at COMMIT. `written`: a statement other than a keyed COPY kept rows of it (`keep`); until one does, its new
+/// rows are the COPYs' alone, each holding one of their keys, which COMMIT then needn't sort (`loaded`).
 #[derive(Default, Clone)]
 struct Changes {
     new: Vec<RecordBatch>,
     old: Vec<RecordBatch>,
     placed: BTreeSet<u64>,
     made_for: MadeFor,
+    loads: Vec<RecordBatch>,
+    written: bool,
 }
 
 /// The table's rules a transaction's new rows of it were shaped for, statement by statement (`Writer::shape`): one set of
@@ -112,7 +118,7 @@ impl ByKey {
     fn of(key: &[String], c: Option<&Changes>) -> Result<ByKey> {
         let mut by = ByKey { key: key.to_vec(), ..Default::default() };
         if let Some(c) = c {
-            c.old.iter().try_for_each(|b| by.taken(b))?;
+            c.old.iter().chain(&c.loads).try_for_each(|b| by.taken(b))?; // (a COPY's keys: the table's rows of them it replaced)
             c.new.iter().try_for_each(|b| by.added(b))?;
         }
         Ok(by)
@@ -120,12 +126,16 @@ impl ByKey {
 
     /// The transaction's own rows `b` are kept.
     fn added(&mut self, b: &RecordBatch) -> Result<()> {
-        let texts = key_texts(b, &self.key)?;
+        self.add(b, key_texts(b, &self.key)?);
+        Ok(())
+    }
+
+    /// `added`, with the rows' keys' texts made already (`key_texts`).
+    fn add(&mut self, b: &RecordBatch, texts: Vec<String>) {
         if let Some(rows) = self.rows.as_mut() {
             index(rows, &texts, b);
         }
         texts.into_iter().for_each(|k| *self.live.entry(k).or_default() += 1);
-        Ok(())
     }
 
     /// The transaction's own rows `b` are replaced (by a new version, or deleted). A key that keeps another of its own rows makes
@@ -249,6 +259,8 @@ struct Txn {
     by_key: BTreeMap<String, ByKey>, // (a keyed table's kept rows' keys: `ByKey`)
     reads: BTreeMap<String, Reads>,
     marks: Vec<Mark>,       // its savepoints, oldest first (ADR-067 §9)
+    made: Vec<Made>,        // the tables it made, in order: its own until COMMIT (`kept_ddl`)
+    dropped: Vec<Dropped>,  // the tables it dropped that were there before it: theirs until COMMIT (`kept_ddl`)
     failed: Option<String>,
     used: Instant,          // when a statement last ended (or began): the idle timeout counts from it
     busy: usize,            // statements in progress (`Busy`): a statement that waits for a lock keeps it alive
@@ -262,6 +274,45 @@ struct Mark {
     name: String,
     tables: BTreeMap<String, Changes>,
     reads: BTreeMap<String, Reads>,
+    made: Vec<Made>,
+    dropped: Vec<Dropped>,
+    keys: BTreeMap<String, Vec<String>>, // (each keyed table's key whose rows it kept: a DROP since forgets its `ByKey`)
+}
+
+/// A table a transaction made (step 10, T1: l3/step10-txn-ddl-plan.md): its CREATE TABLE's definition, and the entry it
+/// gives, which the transaction's statements read and write as the table's until COMMIT, where the leader makes it again
+/// from the definition and writes it in the commit that appends its rows (`write_changes`). Nobody else sees it before.
+#[derive(Clone)]
+struct Made {
+    name: String,
+    spec: String,
+    meta: Arc<TableMeta>,
+}
+
+/// A table a transaction dropped that was there before it (step 10, T2: l3/step10-txn-ddl-plan.md): its statements read no
+/// table of the name (`own_in`), everyone else reads it until COMMIT, where the leader drops it as `ddl::drop_table` does, in
+/// the commit that writes the rest of the transaction, if it is still the table the DROP read (`is`; 40001 otherwise).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Dropped {
+    pub name: String,
+    #[serde(default)]
+    pub purge: bool,
+    /// The table the DROP read: when it was made, its marks' own name and its folder. An ALTER since, or rows added, leave
+    /// it the same table; a drop, a rename or a table made again under the name don't.
+    #[serde(default)]
+    pub made: Option<(u64, u64)>,
+    #[serde(default)]
+    pub marks: Option<String>,
+    pub folder: String,
+}
+
+impl Dropped {
+    fn of(name: &str, meta: &TableMeta, purge: bool) -> Self {
+        Dropped { name: name.to_string(), purge, made: meta.made, marks: meta.marks.clone(), folder: meta.folder(name).to_string() }
+    }
+
+    /// Is `meta` the table the DROP read?
+    fn is(&self, meta: &TableMeta) -> bool { meta.made == self.made && meta.marks == self.marks && meta.folder(&self.name) == self.folder }
 }
 
 /// Every session's transaction, and whether the upkeep loop runs (`upkeep`): one lock for all of it. A node's sessions
@@ -318,6 +369,10 @@ fn ended(s: &str) -> bool { crate::temp::here().is_some_and(|n| n.at.book.lock()
 /// The session's open transaction's snapshot, if it has one: every read in it is as of then.
 pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
 
+/// The snapshot of this session's REPEATABLE READ transaction, if one is open: each of its statements reads every table as
+/// it was then, whatever was tiered since (`query::table_read`).
+pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable).then_some(t.snapshot)).flatten() }
+
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::here().is_some_and(|n| held(&n.at, &n.name)) }
 
@@ -329,6 +384,253 @@ pub fn id() -> Option<String> { with_txn(|t| t.id.clone()) }
 
 /// Is a write in the session's open transaction pending on `table` (rows it kept)?
 pub fn touched(table: &str) -> bool { with_txn(|t| t.tables.get(table).is_some_and(pending)).unwrap_or(false) }
+
+/// The entry of a table of `lake` this session's open transaction made (`kept_ddl`), as its own statements read and write
+/// it: None for any other name or lake, outside a transaction, and under `at_once`, so DDL that runs at once and the
+/// leader's COMMIT never see it.
+pub fn made_in(lake: &Lake, name: &str) -> Option<Arc<TableMeta>> { own_in(lake, name).flatten() }
+
+/// What this session's open transaction has of its own of table `name` of `lake`, as its statements read it: Some(Some), a
+/// table it made (`made_in`); Some(None), one it dropped (step 10, T2), which they read as no table whatever the lake has until
+/// COMMIT. None: nothing of its own (the lake's entry as it is), and outside a transaction and under `at_once`.
+pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
+    if once() {
+        return None;
+    }
+    with_txn(|t| {
+        if !t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
+            return None;
+        }
+        match t.made.iter().find(|m| m.name == name) {
+            Some(m) => Some(Some(m.meta.clone())),
+            None => t.dropped.iter().any(|d| d.name == name).then_some(None),
+        }
+    })
+    .flatten()
+}
+
+/// The tables this session's open transaction made in `lake`, and the ones it dropped and didn't make again (`own_in`), for a
+/// statement that reads or lists every table (`query::session_reading`, `pg_catalog`). Empty outside a transaction and
+/// under `at_once`.
+pub fn own_tables_in(lake: &Lake) -> (Vec<String>, Vec<String>) {
+    if once() {
+        return Default::default();
+    }
+    with_txn(|t| match t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
+        true => (t.made.iter().map(|m| m.name.clone()).collect(), t.dropped.iter().filter(|d| !t.made.iter().any(|m| m.name == d.name)).map(|d| d.name.clone()).collect()),
+        false => Default::default(),
+    })
+    .unwrap_or_default()
+}
+
+/// Does a COPY FROM STDIN into `table` keep its rows in this session's open transaction (step 10, T4: `copied`), as an
+/// INSERT's are, or a keyed table's as the rows they replace (`copied`)? For a table with row ids (as an INSERT in a
+/// transaction asks: `stored_table`), not a merge table and with no enforced UNIQUE. Then the transaction's id, which each
+/// chunk's rows are kept under. None: no transaction open (or `at_once`), or another table, whose COPY runs at once as before,
+/// its notice saying so.
+pub async fn copy_kept(lake: &Lake, table: &str) -> Result<Option<String>> {
+    if once() {
+        return Ok(None);
+    }
+    let Some(id) = with_txn(|t| t.id.clone()) else { return Ok(None) };
+    let stored = match own_in(lake, table) {
+        Some(Some(m)) => m,
+        Some(None) => bail!("no table {table}"), // (it dropped it: nothing is written to it, now or at COMMIT)
+        None => match lake.cat.meta(&table_key(table)).await? {
+            Some(m) => m,
+            None => return Ok(None), // (no table: the COPY's own refusal says so)
+        },
+    };
+    let kept = stored.ids && stored.merge.is_empty() && !crate::constraints::checked(&stored);
+    Ok(kept.then_some(id))
+}
+
+/// A COPY's rows kept in memory until COMMIT may take a quarter of the node's memory for queries (`kept`: its bytes so far);
+/// past it the COPY is refused (53200), naming what streams instead.
+fn copy_room(kept: usize) -> Result<()> {
+    let room = crate::store::memory_limit() / 4;
+    if kept > room {
+        return Err(crate::codes::coded("53200", format!("a COPY in a transaction keeps its rows in memory until COMMIT, and this one's passed {} MB, a quarter of the node's memory for queries: COPY outside the transaction, where its rows stream to the table, or {}", room >> 20, crate::env::raise_memory())));
+    }
+    Ok(())
+}
+
+/// A COPY FROM STDIN's rows, shaped by its writer for `made_for`, kept in this session's open transaction `id` as an INSERT's
+/// are (`keep`), so its COMMIT writes them with the rest and ROLLBACK drops them (`copy_kept` says which COPY's). They wait in
+/// memory, so the COPY's (`kept`: its bytes so far) may hold a quarter of the node's memory for queries; past it the COPY is
+/// refused (53200), naming what streams instead. Into a keyed table (step 10, T7) each row replaces its key's, as the COPY
+/// outside a transaction writes it (`keep_load`), and a key the chunk gives twice keeps its last row.
+pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_for: &Arc<crate::rules::Table>, id: &str, kept: &mut usize) -> Result<()> {
+    *kept += rows.rows().get_array_memory_size();
+    copy_room(*kept)?;
+    let key = stored_table(lake, table).await?.logical_ref().key.clone();
+    if key.is_empty() {
+        let at = snapshot().context(NO_SESSION)?;
+        return keep(table, &[], vec![], vec![rows.into_rows()], made_for, at, None, id);
+    }
+    let (rows, texts) = last_of_each(rows.rows(), key_texts(rows.rows(), &key)?)?;
+    keep_load(table, &key, rows, texts, made_for, id)
+}
+
+/// A keyed COPY's chunk `rows` (each key once: `last_of_each`) kept in transaction `id` (`copied`). Nothing is read: each row
+/// replaces its key's whatever holds it at COMMIT, as the COPY outside a transaction writes it (`write_changes`, by the keys
+/// kept in `Changes::loads`), so the COPY costs what it does outside a transaction. Here a row of the transaction's own that
+/// holds one of its keys goes (the COPY's is newer), and the table's rows of its keys are taken away for what the transaction
+/// reads and checks (`ByKey::gone`: its overlay hides them, and a key the transaction then deletes is free for its INSERT).
+fn keep_load(table: &str, key: &[String], rows: RecordBatch, texts: Vec<String>, made_for: &Arc<crate::rules::Table>, id: &str) -> Result<()> {
+    if rows.num_rows() == 0 {
+        return Ok(());
+    }
+    let keys = rows.project(&key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
+    let n = crate::temp::here().context(NO_SESSION)?;
+    let mut book = n.at.book.lock().unwrap();
+    let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
+    if t.id != id {
+        return Err(ended_since());
+    }
+    if let Some(why) = &t.failed {
+        return Err(aborted(why)); // (as `keep`'s)
+    }
+    let c = t.tables.entry(table.to_string()).or_default();
+    let by = t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: key.to_vec(), ..Default::default() });
+    // (looked for only when one of its keys is one of the transaction's own: a load of new keys goes over nothing it kept)
+    if texts.iter().any(|k| by.live.contains_key(k)) {
+        let these: HashSet<&str> = texts.iter().map(String::as_str).collect();
+        let mut mine = HashSet::new();
+        for b in c.new.iter().filter(|b| b.num_rows() > 0) {
+            let held = BooleanArray::from(key_texts(b, key)?.iter().map(|k| Some(these.contains(k.as_str()))).collect::<Vec<_>>());
+            let going = datafusion::arrow::compute::filter_record_batch(b, &held)?;
+            if going.num_rows() > 0 {
+                by.dropped(&going)?;
+                mine.extend(going.column_by_name(crate::text::ROW_ID).context("new rows' ids")?.as_primitive::<Int64Type>().iter().flatten());
+            }
+        }
+        drop_rows(&mut c.new, &mine, Some(&mut *by))?;
+    }
+    by.gone.extend(texts.iter().cloned());
+    c.loads.push(keys);
+    add_rows(&mut t.next, c, Some((by, Some(texts))), rows, made_for)?;
+    t.used = Instant::now();
+    Ok(())
+}
+
+/// The rows a keyed COPY's keys `keys` (the key's columns, SQL's names) find in `table` as of commit `at`, with their
+/// `_row_id`, `_created_at` and `_version`, as a DELETE's old rows are: COMMIT deletes them for a COPY's key the transaction
+/// then deleted or moved (`write_changes`). One query, the keys as a table of their own, so the files' key ranges prune.
+async fn held_rows(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    const KEYS: &str = "__pondra_loaded_keys";
+    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+    let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(|c| format!("t.{}", q(c))).collect::<Vec<_>>().join(", ");
+    let on = meta.key.iter().map(|k| format!("t.{0} = n.{0}", q(k))).collect::<Vec<_>>().join(" AND ");
+    let sql = format!("SELECT {cols} FROM {} AS t JOIN {KEYS} AS n ON {on}", crate::write::sql_name(table));
+    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
+    ctx.register_batch(KEYS, keys.clone())?;
+    Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
+}
+
+/// `rows` keeping each key's last row (`texts`: their keys' texts, `key_texts`), in the rows' order, with those rows' texts: what a
+/// COPY of a key's rows leaves.
+fn last_of_each(rows: &RecordBatch, texts: Vec<String>) -> Result<(RecordBatch, Vec<String>)> {
+    let mut seen = HashSet::new();
+    let mut keep = vec![false; texts.len()];
+    for (i, k) in texts.iter().enumerate().rev() {
+        keep[i] = seen.insert(k.as_str());
+    }
+    if keep.iter().all(|k| *k) {
+        return Ok((rows.clone(), texts));
+    }
+    let texts = texts.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(t, _)| t).collect();
+    Ok((datafusion::arrow::compute::filter_record_batch(rows, &BooleanArray::from(keep))?, texts))
+}
+
+/// Might `kept_ddl` keep this statement? DDL only, and not under `at_once`: asked before its future is made.
+pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_)) && !once() }
+
+/// DDL that is the open transaction's own until COMMIT (step 10, T1 and T2: l3/step10-txn-ddl-plan.md), under READ
+/// COMMITTED: a CREATE TABLE of a plain table (no query, key, identity, constraint, partitions or publishing:
+/// `write::deferrable`), kept as `Made` (its statements read and write it, nobody else sees it, ROLLBACK forgets it); and a
+/// DROP TABLE of this lake's tables, which forgets a table it made and the rows it kept, and keeps the drop of one that was
+/// there before as `Dropped` (its statements read no such table, everyone else reads it until COMMIT, ROLLBACK forgets the
+/// drop), forgetting the rows it kept for it too. None: not such a statement (the rest runs at once: `ddl_at_once`), or no
+/// transaction is open.
+pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
+    if once() || with_txn(|t| t.level) != Some(Level::Committed) {
+        return Ok(None); // (REPEATABLE READ's snapshot can't hold a table made after it: refused there, `at_once_notice`)
+    }
+    let lake = &app.lake;
+    match stmt {
+        Stmt::Create(c) if c.query.is_none() && !c.or_replace && !c.temporary && !c.external && c.location.is_none() && c.like.is_none() && c.clone.is_none() => {
+            let (other, name) = crate::ddl::resolve(lake, &crate::text::object(&c.name)).await?;
+            if other.is_some() {
+                return Ok(None); // (an attached lake's: its own leader's, at once)
+            }
+            let id = with_txn(|t| t.job.clone().unwrap_or_else(|| t.id.clone())).context(NO_SESSION)?;
+            // (the transaction's mark on it: a COMMIT sent again finds its own table, `write_changes`)
+            let spec = crate::write::made_by_job(crate::write::create_spec(c, lake, files, &by.scope).await?, &made_by(&id))?;
+            if !crate::write::deferrable(&spec)? {
+                return Ok(None);
+            }
+            writable("CREATE TABLE")?;
+            let own = own_in(lake, &name);
+            let dropped = matches!(own, Some(None)); // (a table it dropped: the name is free for it)
+            if own.is_some_and(|m| m.is_some()) || !dropped && lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
+                return match c.if_not_exists {
+                    true => Ok(Some(j!({"table": name, "exists": true}))),
+                    false => Err(crate::write::already(&name)),
+                };
+            }
+            let Some((name, meta, out)) = crate::write::entry_for(lake, &name, &spec, dropped).await? else { return Ok(None) };
+            with_txn(|t| t.made.push(Made { name, spec, meta: Arc::new(meta) })).context(NO_SESSION)?;
+            Ok(Some(out))
+        }
+        Stmt::Ddl(ds) if !ds.is_empty() && ds.iter().all(|d| matches!(d, crate::ddl::Ddl::DropTable { made_by: None, .. })) => {
+            writable("DROP TABLE")?;
+            // (each name's drop worked out first, so a refusal of one keeps none: `DROP TABLE a, b` is one statement)
+            let mut drops: Vec<(String, Option<Option<Dropped>>)> = vec![]; // (None: no table, IF EXISTS; Some(None): one it made)
+            for d in ds {
+                let crate::ddl::Ddl::DropTable { name, if_exists, purge, .. } = d else { return Ok(None) };
+                let (other, name) = crate::ddl::resolve(lake, name).await?;
+                if other.is_some() {
+                    return Ok(None); // (an attached lake's: its own leader's, at once)
+                }
+                let what = match own_in(lake, &name) {
+                    Some(Some(_)) => Some(None),
+                    Some(None) => None, // (dropped already)
+                    // (a view, an external table and a table Pondra writes alone are dropped at once, as before)
+                    None if crate::sys::hidden(&name) || lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some() => return Ok(None),
+                    None => match lake.cat.get::<TableMeta>(&table_key(&name)).await? {
+                        Some(meta) => {
+                            crate::ddl::droppable(lake, &name).await?; // (refused now as at once; met again at COMMIT, `write_changes`)
+                            Some(Some(Dropped::of(&name, &meta, *purge)))
+                        }
+                        None => None,
+                    },
+                };
+                ensure!(what.is_some() || *if_exists, "no table {name}");
+                drops.push((name, what));
+            }
+            let mut out = j!({});
+            with_txn(|t| {
+                for (name, what) in drops {
+                    out = j!({"table": name, "dropped": what.is_some()});
+                    let Some(what) = what else { continue };
+                    // (its rows kept, its reads and the table it made go: nothing of the table is left to write)
+                    t.made.retain(|m| m.name != name);
+                    t.tables.remove(&name);
+                    t.by_key.remove(&name);
+                    t.reads.remove(&name);
+                    t.dropped.extend(what);
+                }
+            })
+            .context(NO_SESSION)?;
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What marks a table a transaction made, in its entry (`made_by`) and its definition: its job, or its id.
+fn made_by(id: &str) -> String { format!("txn:{id}") }
 
 /// The leader a transaction on this node keeps its locks at, and this node, which calls it (None: this node leads).
 fn leader_of(app: &crate::app::App) -> Option<crate::locks::Leader> {
@@ -469,10 +771,13 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone() });
+        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), made: t.made.clone(), dropped: t.dropped.clone(), keys: key_columns_of(t) });
         Ok(())
     })
 }
+
+/// Each keyed table's key the transaction keeps rows' keys of (`ByKey`).
+fn key_columns_of(t: &Txn) -> BTreeMap<String, Vec<String>> { t.by_key.iter().map(|(n, b)| (n.clone(), b.key.clone())).collect() }
 
 /// `RELEASE [SAVEPOINT] name`: forgets the savepoint and those taken after it. Their writes stay.
 fn release_savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
@@ -491,9 +796,10 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { tables, reads, .. } = t.marks[i].clone();
-        t.by_key = t.by_key.iter().map(|(name, b)| Ok((name.clone(), ByKey::of(&b.key, tables.get(name))?))).collect::<Result<_>>()?;
-        (t.tables, t.reads) = (tables, reads);
+        let Mark { tables, reads, made, dropped, keys, .. } = t.marks[i].clone();
+        let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
+        t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
+        (t.tables, t.reads, t.made, t.dropped) = (tables, reads, made, dropped);
         t.marks.truncate(i + 1);
         t.failed = None;
         Ok(())
@@ -563,7 +869,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
-        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], failed: None,
+        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], made: vec![], dropped: vec![], failed: None,
         used: Instant::now(), busy: 0, next: -1,
     };
     book.txns.insert(s.to_string(), txn);
@@ -739,8 +1045,9 @@ fn word_of(stmt: &Stmt) -> &'static str {
         Stmt::Insert(..) | Stmt::InsertInto(..) => "INSERT",
         Stmt::Update(..) => "UPDATE",
         Stmt::Delete(..) => "DELETE",
+        Stmt::Truncate(_) => "TRUNCATE TABLE",
         Stmt::Merge(_) => "MERGE",
-        Stmt::AddColumn(..) | Stmt::SetOptions(..) => "ALTER TABLE",
+        Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => "ALTER TABLE",
         Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::Theirs => "COPY",
         Stmt::UndropFile(_) => "UNDROP FILE",
         Stmt::Ddl(ds) => match ds.first() {
@@ -802,7 +1109,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
                     gone.push(place(t));
                     t.locked = false;
                 }
-                (t.state, t.tables, t.by_key, t.reads, t.marks) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![]);
+                (t.state, t.tables, t.by_key, t.reads, t.marks, t.made, t.dropped) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![], vec![], vec![]);
             }
             book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
             let holding: Vec<Place> = book.txns.values().filter(|t| t.locked && t.state == State::Open).map(place).collect();
@@ -835,7 +1142,7 @@ fn once() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
 fn is_ddl(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Create(c) => !c.temporary,
-        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) => true,
+        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => true,
         _ => false,
     }
 }
@@ -875,7 +1182,52 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
     if let Some(name) = with_txn(|t| names.iter().find(|n| t.tables.get(*n).is_some_and(pending)).cloned()).flatten() {
         return Err(crate::rules::txn::ddl_pending(&name));
     }
-    Ok(Some(note))
+    // (it may name or read a table this transaction made or dropped, which nobody else sees: those run at once first, as before)
+    let ran = Box::pin(made_at_once(app)).await?; // (boxed: its future is made for DDL in a transaction alone)
+    Ok(Some(match ran {
+        None => note,
+        Some(ran) => format!("{note}. So did {ran} before it in this transaction"),
+    }))
+}
+
+/// Runs the DDL this session's transaction kept at once, each statement as it ran before step 10, for a statement that runs at
+/// once and may name or read its tables (DDL: `ddl_at_once`; a COPY FROM STDIN: `pg.rs`): nobody else would see them, it
+/// included. Its drops first (`Dropped`: a table made under a name it dropped comes after the drop), each of the table it read
+/// (40001 otherwise), then the tables it made (`Made`), whose rows kept so far stay the transaction's, written at COMMIT as any
+/// table's. So what isn't kept yet runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a and
+/// the CREATE TABLE of b"), None for nothing.
+pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
+    let dropped = with_txn(|t| t.dropped.clone()).unwrap_or_default();
+    for d in &dropped {
+        if !app.lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.is_some_and(|m| d.is(&m)) {
+            return Err(dropped_meanwhile(&d.name));
+        }
+        Box::pin(at_once(crate::write::drop_now(app, &d.name, d.purge))).await?;
+        crate::write::seen_here(app).await; // (a follower reads it gone before what follows)
+        with_txn(|t| {
+            t.dropped.retain(|x| x.name != d.name);
+            t.marks.iter_mut().for_each(|k| k.dropped.retain(|x| x.name != d.name));
+        });
+    }
+    let made = with_txn(|t| t.made.clone()).unwrap_or_default();
+    for m in &made {
+        // (its definition carries the transaction's mark: a COMMIT finds it its own, `write_changes`)
+        Box::pin(at_once(crate::write::define(app, &m.name, &m.spec))).await?;
+        crate::write::seen_there(&app.lake, Some(table_key(&m.name))).await; // (a follower reads it before what follows: a COPY's writer)
+        with_txn(|t| {
+            t.made.retain(|x| x.name != m.name);
+            t.marks.iter_mut().for_each(|k| k.made.retain(|x| x.name != m.name));
+        });
+    }
+    let names = |n: Vec<String>, word: &str| (!n.is_empty()).then(|| format!("the {word} of {}", n.join(", ")));
+    let ran: Vec<String> = [names(dropped.into_iter().map(|d| d.name).collect(), "DROP TABLE"), names(made.into_iter().map(|m| m.name).collect(), "CREATE TABLE")].into_iter().flatten().collect();
+    Ok((!ran.is_empty()).then(|| ran.join(" and ")))
+}
+
+/// The refusal for a transaction's DROP TABLE of a table that another statement dropped, renamed or made again under the name
+/// while the transaction ran (`Dropped::is`): 40001, so a client runs it again.
+fn dropped_meanwhile(name: &str) -> anyhow::Error {
+    crate::codes::coded("40001", format!("could not serialize the DROP TABLE {name}: the table was dropped, renamed or made again while the transaction ran. Run it again"))
 }
 
 /// Does a table have writes this transaction kept (rows it adds or replaces)?
@@ -885,7 +1237,7 @@ fn pending(c: &Changes) -> bool { !c.new.is_empty() || !c.old.is_empty() }
 fn ddl_tables(stmt: &Stmt) -> Vec<String> {
     match stmt {
         Stmt::Create(c) => vec![crate::text::object(&c.name)],
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) => vec![t.clone()],
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) => vec![t.clone()],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_names).collect(),
         _ => vec![],
     }
@@ -1081,16 +1433,19 @@ fn tally(old: &[RecordBatch], new: &[RecordBatch]) -> Value {
 
 /// A table's stored meta, which must hold row ids (made by Pondra 0.19 or later).
 async fn stored_table(lake: &Lake, name: &str) -> Result<Arc<TableMeta>> {
-    let stored = lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name}"))?;
+    let stored = match own_in(lake, name) {
+        Some(Some(m)) => m, // (a table this transaction made: its entry is the transaction's own until COMMIT)
+        Some(None) => bail!("no table {name}"), // (one it dropped: nobody else's drop until COMMIT, but its own now)
+        None => lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name}"))?,
+    };
     ensure!(stored.ids, "{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy");
     Ok(stored)
 }
 
 /// What a change of `name` may not do, refused by name before anything is worked out (ADR-067 §3): a view's table is changed
 /// through the table it follows; a merge table's rows add up as they're read, so UPDATE, DELETE and MERGE aren't taken (an
-/// INSERT adds rows, which it takes as they are); an UPDATE doesn't set a key column (the row would move to another key:
-/// delete it and insert it with its new key). Called by a transaction's statements, by autocommit and by the leader's
-/// changes (`change::rows_of`).
+/// INSERT adds rows, which it takes as they are). (An UPDATE that sets a key column moves its rows to other keys: `moved_keys`.)
+/// Called by a transaction's statements, by autocommit and by the leader's changes (`change::rows_of`).
 pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stmt) -> Result<()> {
     if lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.is_some() {
         return Err(crate::codes::coded("0A000", format!("{name} is a view's: change the table it follows")));
@@ -1099,12 +1454,43 @@ pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stm
     if !meta.merge.is_empty() && !adds {
         return Err(crate::codes::coded("0A000", format!("{name} {MERGE_TABLE}")));
     }
-    if let Stmt::Update(_, set, _) = stmt {
-        if let Some((column, _)) = set.iter().find(|(c, _)| meta.key.contains(c)) {
-            return Err(crate::codes::coded("0A000", format!("UPDATE of {name}'s key column {column} isn't taken here: delete the row, then insert it with its new key")));
-        }
-    }
     Ok(())
+}
+
+/// Does the statement set a column of the table's key (`meta`, as SQL names it): an UPDATE's SET, a MERGE's WHEN MATCHED …
+/// UPDATE or an upsert's DO UPDATE? Then it moves rows to other keys (`moved_keys`).
+pub fn sets_key(meta: &TableMeta, stmt: &Stmt) -> bool {
+    match stmt {
+        _ if meta.key.is_empty() => false,
+        Stmt::Update(_, set, _) => set.iter().any(|(c, _)| meta.key.contains(c)),
+        Stmt::Merge(m) => m.sets(&meta.key),
+        _ => false,
+    }
+}
+
+/// A change that sets a key column moves its rows to other keys: in one commit the old key's row is deleted and the new key's
+/// written (`change::upserts`), the row keeping its id. A new key must be one no other row holds, and no two new rows may give
+/// one key (23505, Postgres's words), checked as the SQL standard checks a key, once the statement is done: a key one of its
+/// own old rows had is free (a swap, `SET id = id + 1`, a key it leaves as it was). `stored` is the table as it is stored;
+/// `old` and `new` are the change's rows, under SQL's names. In a transaction, a key its own kept rows hold is held and one it
+/// took away is free (`ByKey::kept`), as a plain INSERT's statement asks, and COMMIT checks them again (`write_changes`). Its
+/// new keys are its locks by now (`write_keys`), so a key another writer committed while it waited is held.
+async fn moved_keys(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], in_txn: bool) -> Result<()> {
+    let key: Vec<String> = stored.key.iter().map(|c| stored.name_of(c).to_string()).collect(); // (SQL's names)
+    let parts = new.iter().filter(|b| b.num_rows() > 0).map(|b| Ok(b.project(&key.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<RecordBatch>>>()?;
+    let Some(schema) = parts.first().map(|b| b.schema()) else { return Ok(()) };
+    let all = datafusion::arrow::compute::concat_batches(&schema, &parts.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?)?;
+    let mut freed = HashSet::new();
+    for b in old.iter().filter(|b| b.num_rows() > 0) {
+        freed.extend(key_texts(b, &key)?);
+    }
+    let texts = key_texts(&all, &key)?;
+    let theirs = match in_txn {
+        true => with_txn(|t| t.by_key.get(name).map(|by| by.kept(&texts))).flatten(),
+        false => None,
+    };
+    let kept: Vec<Option<bool>> = texts.iter().enumerate().map(|(i, k)| if freed.contains(k) { Some(false) } else { theirs.as_ref().and_then(|t| t[i]) }).collect();
+    crate::constraints::key_check_over(lake, name, stored, &all, &kept, false).await
 }
 
 /// A merge table adds an inserted row to its key's rows as they are read (`TableMeta::merge`): a writer a filter on the
@@ -1172,7 +1558,13 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
             }
             (vec![], vec![rows.into_rows()], at, keys)
         }
-        None => change(&l, &writer, &stored, stmt, snapshot, scope).await?,
+        None => {
+            let changed = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
+            if stored.key_checked() && sets_key(&meta, stmt) {
+                moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?; // (at its statement, as Postgres checks it: a SAVEPOINT can roll it back)
+            }
+            changed
+        }
     };
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
@@ -1225,6 +1617,9 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
     let (old, new, _, _) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
+    if stored.key_checked() && sets_key(&meta, stmt) {
+        moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
+    }
     if upsert {
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, &name, false).await?;
@@ -1351,6 +1746,7 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
         return Err(aborted(why));
     }
     let c = t.tables.entry(table.to_string()).or_default();
+    c.written = true;
     c.placed.extend(crate::log::placed_for(table)); // (an INSERT without a column list: the order this node put its values by)
     let mut by = (!key.is_empty()).then(|| t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: key.to_vec(), ..Default::default() }));
     let mut mine = HashSet::new(); // (rows of its own it replaces: no `_version`)
@@ -1369,27 +1765,40 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
     if !mine.is_empty() {
         drop_rows(&mut c.new, &mine, by.as_deref_mut())?;
     }
-    for b in new.into_iter().filter(|b| b.num_rows() > 0) {
-        let given = b.column_by_name(crate::text::ROW_ID).map(|c| datafusion::arrow::compute::cast(c, &DataType::Int64)).transpose()?;
-        let mut ids = Vec::with_capacity(b.num_rows());
-        for i in 0..b.num_rows() {
-            ids.push(match &given {
-                Some(g) if g.is_valid(i) => g.as_primitive::<Int64Type>().value(i),
-                _ => {
-                    t.next -= 1; // (a temporary id: the commit stamps the real one)
-                    t.next + 1
-                }
-            });
-        }
-        let kept = set(&b, crate::text::ROW_ID, Arc::new(Int64Array::from(ids)))?;
-        if let Some(by) = by.as_mut() {
-            by.added(&kept)?;
-        }
-        c.new.push(kept);
-        c.made_for.and(made_for);
+    for b in new {
+        add_rows(&mut t.next, c, by.as_deref_mut().map(|by| (by, None)), b, made_for)?;
     }
     note(t.reads.entry(table.to_string()).or_default(), keys, at);
     t.used = Instant::now();
+    Ok(())
+}
+
+/// Keeps new rows `b` (shaped for `made_for`) in a table's changes `c`: each new row takes a temporary id from `next`, which
+/// the commit stamps a real one over; a new version keeps its own. `by`: the table's keys, for a keyed table, and the rows'
+/// keys' texts when they were made already.
+fn add_rows(next: &mut i64, c: &mut Changes, by: Option<(&mut ByKey, Option<Vec<String>>)>, b: RecordBatch, made_for: &Arc<crate::rules::Table>) -> Result<()> {
+    if b.num_rows() == 0 {
+        return Ok(());
+    }
+    let given = b.column_by_name(crate::text::ROW_ID).map(|c| datafusion::arrow::compute::cast(c, &DataType::Int64)).transpose()?;
+    let mut ids = Vec::with_capacity(b.num_rows());
+    for i in 0..b.num_rows() {
+        ids.push(match &given {
+            Some(g) if g.is_valid(i) => g.as_primitive::<Int64Type>().value(i),
+            _ => {
+                *next -= 1; // (a temporary id: the commit stamps the real one)
+                *next + 1
+            }
+        });
+    }
+    let kept = set(&b, crate::text::ROW_ID, Arc::new(Int64Array::from(ids)))?;
+    match by {
+        Some((by, Some(texts))) => by.add(&kept, texts),
+        Some((by, None)) => by.added(&kept)?,
+        None => {}
+    }
+    c.new.push(kept);
+    c.made_for.and(made_for);
     Ok(())
 }
 
@@ -1484,12 +1893,37 @@ pub fn overlaid(ctx: &datafusion::prelude::SessionContext, table: &str, key: &[S
 
 /// Each row's key as one text: its columns' (`keys_of`) joined by KEY_SEP. The overlay's IN list, `ByKey` and a plain
 /// INSERT's check (`constraints::key_check`) name a key so.
-pub(crate) fn key_texts(b: &RecordBatch, key: &[String]) -> Result<Vec<String>> { Ok(keys_of(b, key)?.into_iter().map(|k| k.join(KEY_SEP)).collect()) }
+/// Made straight into one text a row (a key of one column: its text), not a list joined, so a COPY's 50,000 keys take one
+/// allocation each.
+pub(crate) fn key_texts(b: &RecordBatch, key: &[String]) -> Result<Vec<String>> {
+    let cols = key_columns(b, key)?;
+    let cols: Vec<_> = cols.iter().map(|c| c.as_string::<i32>()).collect();
+    Ok((0..b.num_rows())
+        .map(|i| match cols.as_slice() {
+            [c] => c.value(i).to_string(),
+            cols => {
+                let mut text = String::with_capacity(cols.iter().map(|c| c.value(i).len() + 1).sum());
+                for (n, c) in cols.iter().enumerate() {
+                    if n > 0 {
+                        text.push_str(KEY_SEP);
+                    }
+                    text.push_str(c.value(i));
+                }
+                text
+            }
+        })
+        .collect())
+}
 
 /// Each row's key, as text.
 fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
-    let cols = key.iter().map(|k| Ok(datafusion::arrow::compute::cast(b.column_by_name(k).with_context(|| format!("no key column {k}"))?, &DataType::Utf8)?)).collect::<Result<Vec<ArrayRef>>>()?;
+    let cols = key_columns(b, key)?;
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
+}
+
+/// A batch's key columns as text.
+fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
+    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(b.column_by_name(k).with_context(|| format!("no key column {k}"))?, &DataType::Utf8)?)).collect()
 }
 
 // ---------------------------------------------------------------- locking reads (SELECT … FOR UPDATE)
@@ -1566,7 +2000,12 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     if lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?.is_some() {
         return Err(crate::codes::coded("0A000", format!("{name} is a view's: lock the table it follows")));
     }
-    let Some(stored) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else {
+    let stored = match own_in(lake, &name) {
+        Some(Some(m)) => Some(m), // (one it made, or dropped: as its statements read them)
+        Some(None) => return Err(crate::codes::coded("42P01", format!("no table {name}"))),
+        None => lake.cat.meta(&table_key(&name)).await?,
+    };
+    let Some(stored) = stored else {
         return Err(crate::codes::coded("0A000", format!("{name} isn't a table: FOR UPDATE locks a table's rows")));
     };
     let meta = stored.logical_ref();
@@ -1693,6 +2132,22 @@ pub struct Commit {
     /// With `rows`, table by table: the rules the new rows were shaped for, if one set (`MadeFor`).
     #[serde(skip)]
     pub made_for: Vec<Option<Arc<crate::rules::Table>>>,
+    /// The tables the transaction made, in order (`Made`): each name and its CREATE TABLE's definition, which the leader
+    /// makes again under the lake's lock and writes in the commit that appends their rows (`write_changes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<(String, String)>,
+    /// The tables it dropped that were there before it (`Dropped`), which the leader drops first, in the commit that writes
+    /// the rest (`write_changes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<Dropped>,
+    /// Per keyed table a COPY in the transaction gave keys of (`Changes::loads`), as IPC (`loaded`): its new rows whose keys
+    /// it took from the table, which replace whatever holds those keys, as the COPY outside a transaction writes its rows
+    /// (`tables` holds the rest), and the COPY's keys it holds no row of now, whose rows in the table are deleted (`write_changes`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub loads: BTreeMap<String, (String, String)>,
+    /// With `rows`: `loads` as they are.
+    #[serde(skip)]
+    pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
 }
 
 /// The batches that have rows, in one schema: what a commit's rows are, sent as IPC or handed over (`commit`).
@@ -1732,6 +2187,31 @@ fn unipc(s: &str) -> Result<Vec<RecordBatch>> {
     Ok(if s.is_empty() { vec![] } else { crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(s)?)? })
 }
 
+/// A keyed table's kept rows at COMMIT when a COPY gave some of its keys (`Changes::loads`, `keep_load`), in three: its new rows
+/// whose keys it doesn't hold from the table (`ByKey::gone`: neither a COPY's nor one whose row it replaced or deleted), which
+/// COMMIT checks as a plain INSERT's; the rest, which replace whatever holds their keys, as the COPY outside a transaction writes
+/// its rows (a key the transaction read or changed first is among its old rows, and checked by those); and each of the COPY's
+/// keys it holds no row of now and took no row of before it (it deleted or moved the COPY's), whose row in the table COMMIT deletes.
+fn loaded(c: &Changes, by: &ByKey) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Vec<RecordBatch>)> {
+    if !c.written {
+        return Ok((vec![], c.new.clone(), vec![])); // (only its COPYs kept rows of it: each of their keys holds one, which replaces it)
+    }
+    let (mut checked, mut free) = (vec![], vec![]);
+    for b in c.new.iter().filter(|b| b.num_rows() > 0) {
+        let taken = BooleanArray::from(key_texts(b, &by.key)?.iter().map(|k| Some(by.gone.contains(k))).collect::<Vec<_>>());
+        free.push(datafusion::arrow::compute::filter_record_batch(b, &taken)?);
+        checked.push(datafusion::arrow::compute::filter_record_batch(b, &datafusion::arrow::compute::not(&taken)?)?);
+    }
+    let read: HashSet<String> = c.old.iter().map(|b| key_texts(b, &by.key)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+    let mut seen = HashSet::new();
+    let mut lone = vec![];
+    for b in c.loads.iter().filter(|b| b.num_rows() > 0) {
+        let gone = key_texts(b, &by.key)?.into_iter().map(|k| Some(!by.live.contains_key(&k) && !read.contains(&k) && seen.insert(k))).collect::<Vec<_>>();
+        lone.push(datafusion::arrow::compute::filter_record_batch(b, &BooleanArray::from(gone))?);
+    }
+    Ok((checked, free, lone))
+}
+
 /// Sends the transaction's writes to the leader, here or over HTTP, and ends the transaction: its locks go (`release_txn`)
 /// whatever the answer. A failed send lets go too, and the lease covers a send that never arrived.
 /// COMMIT: the tag and warning Postgres gives, and what the leader answered (`duplicate`: a job's commit sent again).
@@ -1742,23 +2222,37 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
         return Ok(("ROLLBACK", None, j!({})));
     }
-    if t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty()) {
+    if t.made.is_empty() && t.dropped.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty()) {
         release_txn(&t); // (it only read)
         return Ok(("COMMIT", None, j!({})));
     }
     let local = app.seq.is_some(); // (this node leads: its rows go to `commit_here` as they are)
-    let (mut tables, mut rows, mut made_for) = (vec![], vec![], vec![]);
+    let (mut tables, mut rows, mut made_for, mut loads, mut load_rows) = (vec![], vec![], vec![], BTreeMap::new(), BTreeMap::new());
     for (n, c) in &t.tables {
+        let (new, load) = match t.by_key.get(n).filter(|_| !c.loads.is_empty()) {
+            Some(by) => {
+                let (checked, free, lone) = loaded(c, by)?;
+                (checked, Some((free, lone)))
+            }
+            None => (c.new.clone(), None),
+        };
         if local {
             tables.push((n.clone(), String::new(), String::new()));
-            rows.push((unified(&fresh(c.new.clone())?)?, unified(&c.old)?));
+            rows.push((unified(&fresh(new)?)?, unified(&c.old)?));
             made_for.push(c.made_for.rules());
+            if let Some((free, lone)) = load {
+                load_rows.insert(n.clone(), (unified(&fresh(free)?)?, unified(&lone)?));
+            }
         } else {
-            tables.push((n.clone(), ipc(&fresh(c.new.clone())?)?, ipc(&c.old)?));
+            tables.push((n.clone(), ipc(&fresh(new)?)?, ipc(&c.old)?));
+            if let Some((free, lone)) = load {
+                loads.insert(n.clone(), (ipc(&fresh(free)?)?, ipc(&lone)?));
+            }
         }
     }
     let placed = t.tables.iter().filter(|(_, c)| !c.placed.is_empty()).map(|(n, c)| (n.clone(), c.placed.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made_for };
+    let made = t.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, rows, made_for, made, dropped: t.dropped.clone(), loads, load_rows };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
@@ -1869,6 +2363,47 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio:
 }
 
 async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> Result<Value> {
+    // The tables it dropped (step 10, T2), first: each still the table its DROP read (40001 otherwise), worked out as a DROP TABLE
+    // outside a transaction is (its checks again, its rows into files and held there), and written in the commit below, so its
+    // drops, new tables and rows land together or not at all. (A transaction a job names runs no DDL, `as_one`: a commit sent
+    // again holds no drop.)
+    let mut drops: Vec<crate::ddl::Dropping> = vec![];
+    for d in &c.dropped {
+        match lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.filter(|m| d.is(m)) {
+            Some(meta) => drops.push(Box::pin(crate::ddl::dropping(lake, &d.name, &meta, d.purge)).await?),
+            None => return Err(dropped_meanwhile(&d.name)),
+        }
+    }
+    let dropping = |name: &str| drops.iter().any(|d| d.name == name);
+    // The tables it made (step 10, T1): made again here, under the lake's lock, from their definitions, and written in the
+    // commit that appends their rows (`Flush::defined`), so both land or neither. One there already under this transaction's
+    // mark is its own, written by this COMMIT sent before (a retry over HTTP): its rows are the duplicates their producers'
+    // marks answer. Any other there is 42P07, and nothing is written.
+    let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
+    let mut defined: Vec<(String, Arc<TableMeta>)> = vec![];
+    for (name, spec) in &c.made {
+        // (under a name it dropped: the table there is the one this commit drops)
+        if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await?.filter(|_| !dropping(name)) {
+            match m.made_by.as_deref() == Some(mark.as_str()) {
+                true => continue,
+                false => return Err(crate::write::already(name)),
+            }
+        }
+        // (boxed, as below: `table_def`'s future would otherwise be carried by every statement's, which may commit)
+        match Box::pin(crate::write::entry_for(lake, name, spec, dropping(name))).await? {
+            Some((name, meta, _)) => {
+                // (two new tables of one commit never share a folder: each chose its own as if it were the only new one)
+                if defined.iter().any(|(n, m)| m.folder(n) == meta.folder(&name)) {
+                    return Err(crate::codes::coded("40001", format!("could not serialize the CREATE TABLE {name}: its folder is another new table's of this transaction. Run it again")));
+                }
+                defined.push((name, Arc::new(meta)));
+            }
+            // (this leader publishes the tables it makes, `--publish`, which its node didn't: written first, as at once; not under a
+            // name this commit drops, which would be written over the table it drops before the drop)
+            None if dropping(name) => return Err(crate::codes::coded("0A000", format!("this server's leader publishes the tables it makes (--publish), so {name} is made at once, before its DROP TABLE could be: run the DROP TABLE {name} in a transaction of its own first"))),
+            None => drop(Box::pin(crate::write::create_table(lake, name, spec)).await?),
+        }
+    }
     let mut pending = vec![];
     for (i, (name, new, old)) in c.tables.iter().enumerate() {
         // (a commit from this node's own transaction carries its rows; one sent over HTTP carries them as IPC)
@@ -1876,7 +2411,10 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
             Some((n, o)) => (n.clone(), o.clone()),
             None => (unipc(new)?, unipc(old)?),
         };
-        let stored = lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name} (dropped while the transaction ran)"))?;
+        let stored = match defined.iter().find(|(n, _)| n == name) {
+            Some((_, m)) => m.clone(),
+            None => lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name} (dropped while the transaction ran)"))?,
+        };
         // (an INSERT without a column list whose node put its values by an order of the columns the table no longer has: a
         // follower that hadn't seen a move yet, as `log::placed_for` checks an autocommitted one; under the lock DDL takes too)
         if c.placed.get(name).is_some_and(|placed| placed.iter().any(|p| !stored.places(*p))) {
@@ -1884,13 +2422,30 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         }
         let meta = stored.logical_ref();
         let append = meta.key.is_empty();
+        // A keyed COPY's rows (`loaded`): written over whatever holds their keys, as the COPY outside a transaction writes them,
+        // so neither checked as a plain INSERT's nor against what committed since; and the table's rows of the COPY's keys the
+        // transaction then deleted or moved, read here under the lake's lock, deleted with its own old rows (a table this
+        // commit makes has none).
+        let (free, lone) = match (c.load_rows.get(name), c.loads.get(name)) {
+            (Some((f, l)), _) => (f.clone(), l.clone()),
+            (None, Some((f, l))) => (unipc(f)?, unipc(l)?),
+            (None, None) => (vec![], vec![]),
+        };
+        let loading = !free.is_empty() || !lone.is_empty();
+        let old_rows = old.len(); // (the transaction's own old rows: those deleted here come after them)
+        let mut old = old;
+        if !append && !defined.iter().any(|(n, _)| n == name) {
+            for b in lone.iter().filter(|b| b.num_rows() > 0) {
+                old.extend(held_rows(lake, name, &meta, b, lake.visible()).await?);
+            }
+        }
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, name, append).await?;
             if let Some(v) = crate::views::filling(lake, name).await? {
                 return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows")));
             }
         }
-        let mut mine: HashSet<Vec<String>> = write_keys(&meta, &old, &new)?.into_iter().collect();
+        let mut mine: HashSet<Vec<String>> = write_keys(&meta, &old[..old_rows], &new)?.into_iter().collect();
         let reads = c.reads.get(name).cloned().unwrap_or_default();
         // (an append table's conflict targets read by an INSERT … ON CONFLICT are checked here too: a row another writer put under
         // one outside a lock is caught at the commit, as a keyed table's rows are)
@@ -1902,13 +2457,38 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them,
         // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows are checked again)
         let made_for = c.made_for.get(i).cloned().flatten();
-        let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, true, false, made_for.as_ref())).await?;
+        if loading && stored.key_checked() && new.iter().any(|b| b.num_rows() > 0) {
+            // (the rest of its new rows hold keys it didn't take from the table: checked here, as `appends` checks a plain INSERT's)
+            let rest = datafusion::arrow::compute::concat_batches(&new[0].schema(), &new)?;
+            crate::constraints::key_check(lake, name, &stored, None, &rest, false).await?;
+        }
+        let (plain, new) = match loading {
+            true => (false, new.into_iter().chain(free).collect()),
+            false => (true, new),
+        };
+        let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref())).await?;
         pending.extend(p);
     }
-    if pending.is_empty() {
+    if pending.is_empty() && defined.is_empty() && drops.is_empty() {
         return Ok(j!({"committed": true}));
     }
-    let outcome = crate::change::submit(lake, seq, &pending).await?;
+    // (the drops' records; a table made again under a dropped name puts its own entry, which a delete would undo: `Kv::write`)
+    let puts: Vec<(String, Vec<u8>)> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts)).collect();
+    let deletes: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).filter(|k| !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
+    let outcome = crate::change::submit_defining(lake, seq, &pending, &defined, &puts, &deletes).await?;
+    if !defined.is_empty() || !drops.is_empty() {
+        // (a flush that makes tables is written whole or not at all: `log::commit`. Not written, nothing was)
+        match &outcome {
+            crate::log::Outcome::Refused(why) => bail!("{why}"),
+            crate::log::Outcome::Acks(a) if a.iter().any(|a| !a.duplicate && (a.gone || a.refused || a.moved || a.conflict)) => {
+                return Err(crate::codes::coded("40001", "could not serialize the transaction's commit: a table it writes changed as it committed. Run it again"));
+            }
+            _ => {}
+        }
+    }
+    for d in drops {
+        d.dropped(lake).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
+    }
     Ok(j!({"committed": true, "duplicate": matches!(outcome, crate::log::Outcome::Acks(a) if a.iter().any(|a| a.duplicate))}))
 }
 
@@ -2149,6 +2729,9 @@ pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) ->
         return Ok(None);
     }
     let Some(p) = crate::serve::point(lake, sql.trim().trim_end_matches(';'), scope).await? else { return Ok(None) };
+    if own_in(lake, &p.table).is_some() {
+        return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
+    }
     let Some(key) = p.key.iter().cloned().collect::<Option<Vec<String>>>() else { return Ok(None) };
     let Ok(key) = key_text(&p.meta, &key) else { return Ok(None) }; // (a key the text can't say: SQL answers it)
     let schema = p.schema()?;
@@ -2163,6 +2746,38 @@ pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drop_is_of_the_table_it_read_whatever_its_rows_or_columns_became() {
+        let entry = |made: (u64, u64), marks: &str| {
+            let mut m = TableMeta::default();
+            (m.made, m.marks) = (Some(made), Some(marks.into()));
+            m
+        };
+        let mut read = entry((5, 1_000), "m1");
+        let d = Dropped::of("t", &read, false);
+        read.rows_at = 9; // (rows added and sent to files since)
+        read.add_column("y", "Int64", None, None); // (an ALTER since)
+        assert!(d.is(&read), "the same table");
+        let again = entry((7, 2_000), "m2");
+        assert!(!d.is(&again), "a table made again under the name");
+        let mut moved = read.clone();
+        moved.folder = Some("u".into());
+        assert!(!d.is(&moved), "another table's folder: renamed onto the name");
+        let sent: Dropped = serde_json::from_str(&serde_json::to_string(&d).expect("json")).expect("read back");
+        assert!(sent.is(&read) && !sent.is(&again), "as the leader reads it from a follower's commit");
+    }
+
+    #[test]
+    fn a_keys_text_is_its_columns_joined() {
+        use datafusion::arrow::array::StringArray;
+        let b = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1, -2])) as ArrayRef), ("name", Arc::new(StringArray::from(vec!["a", ""])) as ArrayRef)]).expect("a batch");
+        let two = vec!["id".to_string(), "name".to_string()];
+        let joined: Vec<String> = keys_of(&b, &two).expect("keys").into_iter().map(|k| k.join(KEY_SEP)).collect();
+        assert_eq!(key_texts(&b, &two).expect("texts"), joined);
+        assert_eq!(joined, vec![format!("1{KEY_SEP}a"), format!("-2{KEY_SEP}")]);
+        assert_eq!(key_texts(&b, &["name".to_string()]).expect("texts"), vec!["a", ""], "one column: its text alone");
+    }
 
     #[test]
     fn a_transactions_keys_are_kept_as_its_rows_are() {
@@ -2264,7 +2879,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], made: vec![], dropped: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -2298,7 +2913,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], made: vec![], dropped: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });

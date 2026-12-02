@@ -119,6 +119,8 @@ True True True []
 | `db.vars` | SQL's [variables](/pondra/sql/statements/#variables): `db.vars.day` (or `db.vars["day"]`) is `$day`, `db.vars.day = date(2026, 9, 30)` sets it, `del db.vars.day` forgets it, `dict(db.vars)` has them all. `db.vars.keys()`, `db.vars.items()`, a `for` loop, `len` and `in` work too. In a procedure or a file run, they are the run's own |
 | `db.parameters(file)` | a file's parameters (a SQL file's `DECLARE PARAMETER`s and the `$name`s it uses unset; a `.py` file's `# %% tags=["parameters"]` cell): name, type, default, required, description |
 | `db.find(text, kind=None)` | every object, part and concept whose name, comment or definition has each word of `text`, best first, as a list of dicts: the rows of [`pondra.find`](/pondra/sql/system-tables/#parts-and-finding-things). `kind="column"` searches one kind |
+| `db.measures(view, measures, by=None, where=None, order=None, limit=None)` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `db.measures("sales", "revenue", by="region", order="revenue DESC", limit=2)` |
+| `db.rows_behind(measure, where=None, limit=None, **cell)` | the rows one number of a measure is made of, each with its `_table`, `_row_id` and `_version`, as the rows of [`pondra.rows_behind`](/pondra/guides/measures/#the-rows-behind-a-number). `measure` is `"view.measure"`, the measure last after the view's name as FROM writes it (or `"view.*"` for every measure of the view); each keyword of `cell` is a column and its value, the WHERE (`None` is `IS NULL`): `db.rows_behind("sales.revenue", region="north", limit=10)`. A frame has the same, on its own query: `db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region").rows_behind(region="north")` |
 | `db.save(target)` | a lake held in memory moves to `target` (a folder, or a bucket's URL) and this connection goes on over it: `ALTER DATABASE … SET LOCATION`, then the wait for the node. A move that fails raises, saying the lake stays in memory |
 
 In `sql` and `run`, a keyword argument is a `$name` parameter in the query. A keyword whose value
@@ -281,7 +283,7 @@ others read by name, and returns it as a frame. `query` is SQL or a frame.
 | `materialized=True` | keep it up to date with each new row (`CREATE MATERIALIZED VIEW`) instead of running the query when it is read |
 | `temporary=True` | the view is this connection's only, until `close()` |
 | `replace` | for a stored view, `False` refuses to replace one that exists |
-| `**options` | the options of a materialized view: `window`, `size_secs`, `slide_secs`, `lateness_secs`, `session`, `gap_secs`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
+| `**options` | the options of a materialized view: `lateness`, `idle`, `emit`, `refresh`, `lag`, `history`, `sequence_by`, `delete_when`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```python
 db.view("big_orders", "SELECT * FROM orders WHERE amount > 5")

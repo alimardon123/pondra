@@ -282,8 +282,8 @@ pub struct FormatId(u16);
 
 /// The handle of the format `name`s (`format`).
 pub fn format_id(name: Option<&str>) -> FormatId {
-    let f = format(name);
-    FormatId(FORMATS.iter().position(|e| std::ptr::eq(e, f)).unwrap_or(0) as u16)
+    // (by name: a `const` slice may be a copy of its own where each function uses it, so its entries' addresses differ)
+    FormatId(name.and_then(|n| FORMATS.iter().position(|f| f.name == n)).unwrap_or(0) as u16)
 }
 
 /// The format a handle names (JSON's for one this build doesn't have).
@@ -334,13 +334,20 @@ impl Answer {
     /// Its bytes, as a door that asked for a format writes them: each `Encoded` part as it comes, until its `End`. An
     /// error, or a stream that stops before its `End`, ends them with an error, so a client never takes a cut answer for a
     /// whole one.
-    pub fn encoded(self) -> futures::stream::BoxStream<'static, Result<bytes::Bytes>> {
+    pub fn encoded(self) -> futures::stream::BoxStream<'static, Result<bytes::Bytes>> { self.encoded_then(Ended::default()) }
+
+    /// `encoded`, and its `End`'s status put in `ended` once the bytes are done: what its statement said after its first
+    /// piece, which HTTP sends as a trailer to a client that takes them (`server::pieces`).
+    pub fn encoded_then(self, ended: Ended) -> futures::stream::BoxStream<'static, Result<bytes::Bytes>> {
         use futures::StreamExt;
-        Box::pin(futures::stream::unfold(Some(self.parts), |parts| async move {
-            let mut parts = parts?;
+        Box::pin(futures::stream::unfold(Some((self.parts, ended)), |state| async move {
+            let (mut parts, ended) = state?;
             match parts.next().await {
-                Some(Ok(Part::Encoded(_, b))) => Some((Ok(b), Some(parts))),
-                Some(Ok(Part::End(_))) => None,
+                Some(Ok(Part::Encoded(_, b))) => Some((Ok(b), Some((parts, ended)))),
+                Some(Ok(Part::End(status))) => {
+                    *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+                    None
+                }
                 Some(Ok(Part::Rows(_))) => Some((Err(anyhow::anyhow!("rows in an answer asked for in a format")), None)),
                 Some(Err(e)) => Some((Err(e), None)),
                 None => Some((Err(stopped()), None)),

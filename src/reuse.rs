@@ -62,60 +62,17 @@ pub struct Reuse;
 
 impl PhysicalOptimizerRule for Reuse {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if crate::optimize::spread(&plan)? || plan.exists(|p| Ok(p.is::<ReuseExec>()))? {
+        if plan.exists(|p| Ok(p.is::<ReuseExec>()))? {
             return Ok(plan);
         }
-        // (most plans read no table twice alike: they pay for a look at their scans alone)
-        let mut scans: HashMap<String, usize> = HashMap::new();
-        for leaf in leaves(&plan) {
-            *scans.entry(key(&leaf)).or_default() += 1;
-        }
-        if scans.values().all(|&n| n < 2) {
-            return Ok(plan);
-        }
-        // How many times each subplan appears, by its text (`key`).
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        plan.apply(|p| {
-            *seen.entry(key(p)).or_default() += 1;
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        if seen.values().all(|&n| n < 2) {
-            return Ok(plan);
-        }
-        // From the top down, the widest alike subplans worth holding, one `Held` for the uses of each.
-        let mut held: HashMap<String, Arc<Held>> = HashMap::new();
-        let plan = plan
-            .transform_down(|p| {
-                let k = key(&p);
-                if seen.get(&k).is_none_or(|&n| n < 2) || !worth(&p)? {
-                    return Ok(Transformed::no(p));
-                }
-                let held = held.entry(k).or_default().clone();
-                Ok(Transformed::new(Arc::new(ReuseExec { input: p, held }) as Arc<dyn ExecutionPlan>, true, TreeNodeRecursion::Jump))
-            })
-            .data()?;
-        // A use a join above filters as the query runs keeps its own copy (`keyed`).
-        let plan = match config.optimizer.enable_join_dynamic_filter_pushdown {
-            true => plan.transform_up(|p| keyed(p)).data()?,
-            false => plan,
-        };
-        // A copy held where it is used just once (its other uses were inside a wider one, or kept their own) runs as it did.
-        let mut uses: HashMap<*const Held, usize> = HashMap::new();
-        plan.apply(|p| {
-            if let Some(r) = p.downcast_ref::<ReuseExec>() {
-                *uses.entry(Arc::as_ptr(&r.held)).or_default() += 1;
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        plan.transform_up(|p| match p.downcast_ref::<ReuseExec>() {
-            Some(r) => {
-                let n = uses[&Arc::as_ptr(&r.held)];
-                r.held.uses.store(n, Relaxed);
-                Ok(if n < 2 { Transformed::yes(r.input.clone()) } else { Transformed::no(p) })
-            }
-            None => Ok(Transformed::no(p)),
-        })
-        .data()
+        // A spread query's slice holds only a copy that runs within one step on each node (no exchange in it:
+        // `spmd::stays`), and each node holds its own share of it from the step that runs it to the steps that read it, as
+        // one node holds all of it: TPC-DS q27's and q36's `results`, named once by each side of a union, each side
+        // grouped and shuffled in a step of its own, read `store_sales` three times. Every node decides alike: the copies
+        // are alike on each node or on none, and their statistics are the whole table's. A use a join filters keeps its
+        // own copy there too (`keyed`): the joins of a step filter its scans as it runs (`spmd::filtered`).
+        let spread = crate::optimize::spread(&plan)?;
+        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p| !spread || crate::spmd::stays(p))
     }
 
     fn name(&self) -> &str {
@@ -125,6 +82,62 @@ impl PhysicalOptimizerRule for Reuse {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// `plan` with each subplan that appears more than once alike, and `may` be, held for all its uses (`ReuseExec`), once
+/// it does real work (`worth`); with `keyed`, a use a join filters as the query runs keeps its own copy.
+fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn ExecutionPlan>) -> bool) -> Result<Arc<dyn ExecutionPlan>> {
+    // (most plans read no table twice alike: they pay for a look at their scans alone)
+    let mut scans: HashMap<String, usize> = HashMap::new();
+    for leaf in leaves(&plan) {
+        *scans.entry(key(&leaf)).or_default() += 1;
+    }
+    if scans.values().all(|&n| n < 2) {
+        return Ok(plan);
+    }
+    // How many times each subplan appears, by its text (`key`).
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    plan.apply(|p| {
+        *seen.entry(key(p)).or_default() += 1;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if seen.values().all(|&n| n < 2) {
+        return Ok(plan);
+    }
+    // From the top down, the widest alike subplans worth holding, one `Held` for the uses of each.
+    let mut held: HashMap<String, Arc<Held>> = HashMap::new();
+    let plan = plan
+        .transform_down(|p| {
+            let k = key(&p);
+            if seen.get(&k).is_none_or(|&n| n < 2) || !worth(&p)? || !may(&p) {
+                return Ok(Transformed::no(p));
+            }
+            let held = held.entry(k).or_default().clone();
+            Ok(Transformed::new(Arc::new(ReuseExec { input: p, held }) as Arc<dyn ExecutionPlan>, true, TreeNodeRecursion::Jump))
+        })
+        .data()?;
+    // A use a join above filters as the query runs keeps its own copy (`keyed`).
+    let plan = match keyed_on {
+        true => plan.transform_up(|p| keyed(p)).data()?,
+        false => plan,
+    };
+    // A copy held where it is used just once (its other uses were inside a wider one, or kept their own) runs as it did.
+    let mut uses: HashMap<*const Held, usize> = HashMap::new();
+    plan.apply(|p| {
+        if let Some(r) = p.downcast_ref::<ReuseExec>() {
+            *uses.entry(Arc::as_ptr(&r.held)).or_default() += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    plan.transform_up(|p| match p.downcast_ref::<ReuseExec>() {
+        Some(r) => {
+            let n = uses[&Arc::as_ptr(&r.held)];
+            r.held.uses.store(n, Relaxed);
+            Ok(if n < 2 { Transformed::yes(r.input.clone()) } else { Transformed::no(p) })
+        }
+        None => Ok(Transformed::no(p)),
+    })
+    .data()
 }
 
 /// A subplan as text, every detail of each of its nodes, with what each of its scans reads where the text doesn't say
@@ -140,17 +153,19 @@ fn key(p: &Arc<dyn ExecutionPlan>) -> String {
 /// What a scan reads, where its text doesn't say: its columns, and where rows held in memory are. A scan of files names
 /// them, with its columns and filters. Rows in memory (a table made in memory, a transaction's own writes, a VALUES
 /// list) show only how many batches they are, so two such tables of one shape would read alike: their batches' arrays
-/// tell them apart. A scan of one empty row or of none gives the same rows wherever it is; any other is alike only to itself.
+/// tell them apart, as the arrays a hot scan reads do (`hot::identity`). A scan of one empty row or of none gives the same
+/// rows wherever it is; any other is alike only to itself.
 fn source(leaf: &Arc<dyn ExecutionPlan>) -> String {
     let columns: Vec<String> = leaf.schema().fields().iter().map(|f| format!("{}: {}", f.name(), f.data_type())).collect();
     let at = match leaf.downcast_ref::<DataSourceExec>().map(|s| s.data_source()) {
         Some(s) if s.downcast_ref::<FileScanConfig>().is_some() => String::new(),
-        Some(s) => match s.downcast_ref::<MemorySourceConfig>() {
-            Some(m) => {
+        Some(s) => match (crate::hot::identity(s.as_ref()), s.downcast_ref::<MemorySourceConfig>()) {
+            (Some(hot), _) => hot,
+            (None, Some(m)) => {
                 let arrays = m.partitions().iter().flatten().map(|b| (b.num_rows(), b.columns().iter().map(|c| Arc::as_ptr(c) as *const () as usize).collect()));
                 format!("{:?}", arrays.collect::<Vec<(usize, Vec<usize>)>>())
             }
-            None => format!("{:p}", Arc::as_ptr(leaf) as *const ()),
+            (None, None) => format!("{:p}", Arc::as_ptr(leaf) as *const ()),
         },
         None if leaf.is::<PlaceholderRowExec>() || leaf.is::<EmptyExec>() => String::new(),
         None => format!("{:p}", Arc::as_ptr(leaf) as *const ()),
@@ -181,7 +196,7 @@ fn worth(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
 /// (`random()`, `uuidv7()`, `clock_timestamp()`, an extension's or a user's), an aggregate one, or an async one (a
 /// sequence's `nextval`, a file's read, Python, AI), which DataFusion runs in its own node and its expression tree
 /// doesn't show? Postgres runs a view named twice twice, so two uses draw two values; held once, they'd draw one.
-fn answers_otherwise(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+pub(crate) fn answers_otherwise(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     use datafusion::logical_expr::Volatility;
     p.exists(|n| {
         if n.is::<AsyncFuncExec>() {

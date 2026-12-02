@@ -50,11 +50,9 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 ## Parts
 
-**check**, inside a table: CHECK: a condition every row written must meet. Other products call it constraint.
+**check**, inside a table, materialized view: CHECK: a condition every row must hold (its write fails, or a view's ON VIOLATION DROP ROW leaves the row out); a view's EXPECT: one its rows should hold (kept and counted). Other products call it constraint, expectation, data quality check, assertion.
 
 **column**, inside a table, view, materialized view, external table: a named, typed field of every row. Other products call it field, attribute.
-
-**expectation**, inside a materialized view: a condition a view's new rows are counted against, and kept, dropped or failed by. Other products call it data quality check, assertion.
 
 **key**, inside a table, view, materialized view: PRIMARY KEY or UNIQUE: the columns that name a row. Other products call it primary key, identifier.
 
@@ -66,6 +64,8 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 **parameter**, inside a function, macro, table function, procedure: an argument a routine takes, with its type and default. Other products call it argument.
 
+**question**, inside a schema, view: a question in words and the query that answers it, naming its numbers with MEASURE(…): what agents learn from. Other products call it verified query, sample question, example query.
+
 ## Patterns
 
 **branch**: a database cloned from another with no data copied, and refreshed from it; listed by `pondra.databases`. Other products call it zero-copy clone, fork, dev environment.
@@ -75,3 +75,9 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 **history view**: a materialized view keeping every version of each row; listed by `pondra.tables`. Other products call it SCD type 2, slowly changing dimension.
 
 **task graph**: tasks that run after others (AFTER), once per tick of the first; listed by `pondra.tasks`. Other products call it pipeline, workflow, job.
+
+## Formats
+
+**mermaid**, written by `SHOW CREATE … WITH (format = 'mermaid')` of a schema: a schema's tables and views as one Mermaid entity-relationship diagram; at level conceptual (the default) the keyed and linked ones with their links, at level logical every one with its columns, keys and measures. Other products call it ER diagram, entity-relationship diagram, erDiagram.
+
+**ossie**, written by `SHOW CREATE … WITH (format = 'ossie')` of a schema or a view: a schema, or one view, as an Apache Ossie semantic model in YAML (datasets, fields, metrics and relationships, with the statements that make each one here); `pondra.from_ossie` reads one in. Other products call it semantic model, semantic layer file.
