@@ -88,7 +88,7 @@ SELECT stuff('abc', 1, 1, 'x')
 statement error 42883 write regexp_instr
 SELECT patindex('%b%', 'abc')
 
-statement error 42883 write monthname
+statement error 42883 write to_char
 SELECT datename(month, DATE '2024-01-01')
 
 statement error 42883 write CAST

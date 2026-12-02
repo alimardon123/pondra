@@ -43,7 +43,7 @@ pub(crate) static OURS: &[RefusedName] = &[
     ours("datalength", "{} is SQL Server's: write octet_length(s)"),
     ours("stuff", "{} is SQL Server's: write overlay(s PLACING x FROM start FOR n)"),
     ours("patindex", "{} is SQL Server's: write regexp_instr(s, re), a regular expression in place of LIKE's % and _"),
-    ours("datename", "{} is SQL Server's: write monthname(d), or dayname(d) for a weekday's name"),
+    ours("datename", "{} is SQL Server's: write to_char(d, '%B') for a month's name, or dayname(d) for a weekday's"),
     ours("to_number", "{} is Snowflake's: write CAST(s AS DECIMAL(38, 0))"),
     ours("regexp_substr", "{} is Snowflake's: write regexp_extract(s, re)"),
 ];
