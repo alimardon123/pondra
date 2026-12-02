@@ -243,6 +243,7 @@ matches extensions:match_recognize
 pattern extensions:match_recognize
 mcp extensions:mcp
 measures extensions:semantic
+behind extensions:semantic
 pg extensions:postgres
 pg_bytea extensions:postgres
 pg_casts extensions:postgres
