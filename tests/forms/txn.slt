@@ -247,6 +247,41 @@ SELECT id, v FROM c8
 ----
 3 kept
 
+# A CREATE TABLE with a key or an identity in a transaction is its own too: ROLLBACK leaves no table, COMMIT makes it, its
+# identity numbering from 1.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k10 (id serial PRIMARY KEY, v TEXT)
+
+query IT
+SELECT id, v FROM k10
+----
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM k10
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k10 (id serial PRIMARY KEY, v TEXT)
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO k10 (v) VALUES ('one')
+
+query IT
+SELECT id, v FROM k10
+----
+1 one
+
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.
 statement ok
