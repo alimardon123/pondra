@@ -69,7 +69,7 @@ export function summarize(values, type) {
   return s;
 }
 /** Where a value of this type sits on a line: numbers as they are, dates and times by their instant. */
-export const spread = t => numeric(t) ? v => Number(v) : /^(Date|Timestamp|DATE|TIMESTAMP)/.test(t || '') ? v => Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : String(v).replace(' ', 'T') + (String(v).length > 10 ? 'Z' : 'T00:00:00Z')) : null;
+export const spread = t => numeric(t) ? v => Number(v) : /^(date|timestamp)/i.test(t || '') ? v => Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : String(v).replace(' ', 'T') + (String(v).length > 10 ? 'Z' : 'T00:00:00Z')) : null;
 /** A filter in words: the column, how it compares, with what. */
 export const filterText = (f, cols) => `${cols[f.c].name} ${f.values ? `is ${[...f.values].slice(0, 3).map(v => v ?? 'NULL').join(', ')}${f.values.size > 3 ? ` +${f.values.size - 3}` : ''}` : OPS[f.op][0] + (OPS[f.op][1] ? ' ' + f.v : '')}`;
 // ------------------------------------------------------------------ the grid

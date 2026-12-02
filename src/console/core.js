@@ -121,13 +121,13 @@ export const ICONS = {
 export const icon = (name, cls = 'ic', size = { tg: 13, kk: 12 }[cls] || 16) => h('span', { class: cls, 'aria-hidden': 'true', html: svg(name, size) });
 export const svg = (name, size = 16, sw = 1.7) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.t_other}</svg>`;
 /** A column type's kind — text, number, decimal, date, time, true/false, JSON-like, list, bytes —
- * and its icon, coloured by the kind (`--t-text`, …). `t` is a type as the node names it: by its SQL name in the
- * catalog (`information_schema`, `DESCRIBE`: `BIGINT`, `VARCHAR[]`), or Arrow's in an answer's columns (`Int64`). */
+ * and its icon, coloured by the kind (`--t-text`, …). `t` is a type as the node names it, read by its SQL name
+ * (`sqlType`): the catalog's (`information_schema`, `DESCRIBE`: `BIGINT`, `VARCHAR[]`), or Arrow's in an answer's
+ * columns (`Int64`). */
 export function typeKind(t = '') {
-  return /\[\d*\]$|^((Large|FixedSize)?List|VECTOR\()/.test(t) ? 'list' : /^(U?Int\d|(TINY|SMALL|BIG)?INT(EGER)?\b)/.test(t) ? 'num'
-    : /^(Float|Decimal|DOUBLE|REAL|DECIMAL)/.test(t) ? 'dec' : /^(Utf8|LargeUtf8|Utf8View|Dictionary|VARCHAR)/.test(t) ? 'text' : /^(Date|DATE)/.test(t) ? 'date'
-    : /^(Timestamp|Time|Duration|Interval|TIME|INTERVAL)/.test(t) ? 'time' : /^(Boolean|BOOLEAN)/.test(t) ? 'bool' : /^(Struct|Map|STRUCT|MAP)/.test(t) ? 'json'
-    : /Binary|^BYTEA/.test(t) ? 'bin' : 'other';
+  t = sqlType(t);
+  return /\]$|^VECTOR/.test(t) ? 'list' : /^(STRUCT|MAP)/.test(t) ? 'json' : /INT\b/.test(t) ? 'num' : /^(DEC|DOUBLE|REAL)/.test(t) ? 'dec' : /^VARCHAR/.test(t) ? 'text'
+    : /^DATE/.test(t) ? 'date' : /^(TIME|INTERVAL)/.test(t) ? 'time' : t == 'BOOLEAN' ? 'bool' : t == 'BYTEA' ? 'bin' : 'other';
 }
 export const typeIcon = t => 't_' + typeKind(t);
 export const typeMark = t => h('span', { class: 'ty-i k-' + typeKind(t), 'aria-hidden': 'true', html: svg(typeIcon(t), 13, 2) });
@@ -137,13 +137,12 @@ export const typeMark = t => h('span', { class: 'ty-i k-' + typeKind(t), 'aria-h
 export function sqlType(t = '') {
   const b = (t.match(/^\w+/) || [t])[0];
   if (t.endsWith('[]')) return sqlType(t.slice(0, -2)) + '[]';
-  if (b === 'Timestamp') { const tz = /,/.test(t) && !/None\)/.test(t), u = (t.match(/^Timestamp\((\w+)/) || [])[1]; return `TIMESTAMP${{ Second: '(0)', s: '(0)', Millisecond: '(3)', ms: '(3)', Nanosecond: '(9)', ns: '(9)' }[u] || ''}${tz ? ' WITH TIME ZONE' : ''}`; }
+  if (b === 'Timestamp') return 'TIMESTAMP' + (/,/.test(t) && !/None\)/.test(t) ? ' WITH TIME ZONE' : '');
   if (/^Decimal/.test(b)) { const p = t.match(/\((\d+),\s*(-?\d+)\)/); return p ? `DECIMAL(${p[1]}, ${p[2]})` : 'DECIMAL'; }
-  const fixed = t.match(/^FixedSizeList\((\d+) x (?:nullable |non-null )?(.+)\)$/); // (a VECTOR(n) is Float32's: one spelling, pgvector's)
-  if (fixed) return fixed[2] === 'Float32' ? `VECTOR(${fixed[1]})` : `${sqlType(fixed[2])}[${fixed[1]}]`;
   if (/^(Large|FixedSize)?List/.test(b)) { const i = t.match(/\((?:nullable |non-null )?(?:Field \{[^}]*data_type: )?(\w+[^,)]*)/); return (i ? sqlType(i[1]) : '') + '[]'; }
-  const m = { Int8: 'TINYINT', Int16: 'SMALLINT', Int32: 'INT', Int64: 'BIGINT', UInt8: 'TINYINT UNSIGNED', UInt16: 'SMALLINT UNSIGNED', UInt32: 'INT UNSIGNED', UInt64: 'BIGINT UNSIGNED', Float16: 'REAL', Float32: 'REAL', Float64: 'DOUBLE', Utf8: 'VARCHAR', LargeUtf8: 'VARCHAR', Utf8View: 'VARCHAR', Boolean: 'BOOLEAN', Date32: 'DATE', Date64: 'DATE', Binary: 'BYTEA', LargeBinary: 'BYTEA', BinaryView: 'BYTEA', FixedSizeBinary: 'BYTEA', Null: 'NULL', Time32: 'TIME', Time64: 'TIME', Interval: 'INTERVAL', Duration: 'INTERVAL', Struct: 'STRUCT', Map: 'MAP', Dictionary: 'VARCHAR' };
-  return m[b] || t;
+  if (b.startsWith('UInt')) return sqlType(b.slice(1)) + ' UNSIGNED';
+  return { Int8: 'TINYINT', Int16: 'SMALLINT', Int32: 'INT', Int64: 'BIGINT', Float64: 'DOUBLE', Boolean: 'BOOLEAN', Null: 'NULL', Struct: 'STRUCT', Map: 'MAP' }[b]
+    || [[/Utf8|^Dict/, 'VARCHAR'], [/Binary/, 'BYTEA'], [/^Float/, 'REAL'], [/^Date/, 'DATE'], [/^Time/, 'TIME'], [/^(Interval|Duration)/, 'INTERVAL']].find(([r]) => r.test(b))?.[1] || t;
 }
 export const numeric = t => /^(num|dec)$/.test(typeKind(t || ''));
 
