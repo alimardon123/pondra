@@ -1,8 +1,7 @@
 //! Spark's `months_between` and its `make_timestamp` family, as `spark_months_between`, `spark_make_timestamp`, … (Pondra's
 //! own SQL keeps the names free; Spark SQL's and `F`'s are these, through `Spark::names`), so both doors answer by one rule
 //! (12-01 audit M2).
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
-use datafusion::arrow::array::timezone::Tz;
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Int32Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{exec_err, plan_err, Result};
@@ -135,12 +134,8 @@ fn made(parts: [i32; 5], micros: i128, zone: Option<&str>) -> std::result::Resul
     let at = match zone {
         None => local.and_utc(),
         Some(zone) => {
-            let tz = zone.parse::<Tz>().map_err(|_| format!("{zone} isn't a time zone (a region's name, Europe/Berlin, or an offset, +01:00)"))?;
-            match tz.from_local_datetime(&local).earliest() {
-                Some(at) => at.to_utc(),
-                // (in a gap: as the time before it, which Java's ZonedDateTime moves past the gap)
-                None => (local - tz.from_utc_datetime(&(local - chrono::Duration::days(1))).offset().fix()).and_utc(),
-            }
+            let tz = super::zones::zone(zone)?; // (as every zone is read: a region, an offset, or Java's short name, PST)
+            super::zones::instant(local, &tz) // (in a gap: as the time before it, which Java's ZonedDateTime moves past the gap)
         }
     };
     Ok(at.timestamp_micros())
@@ -218,6 +213,7 @@ mod tests {
         assert_eq!(made(parts, 45_887_000, None), Ok(micros("2014-12-28 06:30:45.887"))); // (PySpark's docstrings, in UTC)
         assert_eq!(made(parts, 45_887_000, Some("CET")), Ok(micros("2014-12-28 05:30:45.887"))); // (CET's 06:30 is UTC's 05:30)
         assert_eq!(made(parts, 45_887_000, Some("+01:00")), Ok(micros("2014-12-28 05:30:45.887")));
+        assert_eq!(made(parts, 45_887_000, Some("PST")), Ok(micros("2014-12-28 14:30:45.887"))); // (Java's short name, as from_utc_timestamp reads it)
         assert_eq!(made([2019, 6, 30, 23, 59], 60_000_000, None), Ok(micros("2019-07-01 00:00:00"))); // (60 seconds: the next minute)
         assert_eq!(made([2021, 3, 28, 2, 30], 0, Some("Europe/Berlin")), Ok(micros("2021-03-28 01:30:00"))); // (in the gap: as the time before it)
         assert_eq!(made([2021, 10, 31, 2, 30], 0, Some("Europe/Berlin")), Ok(micros("2021-10-31 00:30:00"))); // (in the overlap: the earlier)
