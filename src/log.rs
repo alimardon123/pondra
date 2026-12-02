@@ -173,13 +173,23 @@ pub struct Flush {
     /// never checked.
     #[serde(skip)]
     pub checked: bool,
+    /// New tables' entries to write in this commit (a transaction's CREATE TABLEs, made by the leader under the lake's lock:
+    /// `txn::write_changes`), whose rows its parts carry: the flush is then written whole or not at all. Never sent.
+    #[serde(skip)]
+    pub defined: Vec<(String, Arc<TableMeta>)>,
+    /// Catalog records to put and to delete in this commit (a transaction's DROP TABLEs, worked out by the leader under the lake's
+    /// lock: `txn::write_changes`): the flush is then written whole or not at all, as with `defined`. Never sent.
+    #[serde(skip)]
+    pub puts: Vec<(String, Vec<u8>)>,
+    #[serde(skip)]
+    pub deletes: Vec<String>,
 }
 
 impl Flush {
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
-        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none()
+        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty()
     }
 }
 
@@ -1161,8 +1171,10 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         }
         // 1. Rows for a table whose entry is moving (a rename, a swap, a drop: `Sequencer::hold`)
         // go back to be sent again once it has moved, to whichever table has the name then.
+        // (a table this flush makes is a new one under the name, not the held one: a transaction that dropped and made it again)
         let written = |p: &&Part| p.src.is_some() && p.rows > 0;
-        if f.parts.iter().filter(written).any(|p| held.lock().unwrap().contains_key(&p.table)) {
+        let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
+        if f.parts.iter().filter(written).filter(|p| !made_here(p)).any(|p| held.lock().unwrap().contains_key(&p.table)) {
             replies.push((reply, Outcome::Retry(vec![])));
             continue;
         }
@@ -1172,8 +1184,14 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // only by the columns' order the table has (a node may not have seen a move: `Part::placed`).
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
+        // (a table this flush makes is its own entry: `defined`)
+        let entry = |t: &str| f.defined.iter().find(|(n, _)| n == t).map(|(_, m)| m.clone());
         for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| written(p)) {
-            match lake.cat.meta(&table_key(&p.table)).await? {
+            let meta = match entry(&p.table) {
+                Some(m) => Some(m),
+                None => lake.cat.meta(&table_key(&p.table)).await?,
+            };
+            match meta {
                 None => acks[i].gone = true,
                 Some(m) if !f.checked && crate::constraints::checked(&m) => acks[i].refused = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
@@ -1189,7 +1207,10 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         let refused = bad.clone();
         for (i, src) in f.parts.iter().enumerate().filter(|(i, _)| !refused.contains(i)).filter_map(|(i, p)| Some((i, p.src.as_ref().filter(|s| !s.producer.is_empty())?))) {
             let meta = match (src.door, metas.get(&i)) {
-                (true, None) => lake.cat.meta(&table_key(&f.parts[i].table)).await?, // (a batch of no rows: its seq alone)
+                (true, None) => match entry(&f.parts[i].table) {
+                    Some(m) => Some(m),
+                    None => lake.cat.meta(&table_key(&f.parts[i].table)).await?, // (a batch of no rows: its seq alone)
+                },
                 (_, m) => m.cloned(),
             };
             let name = meta.map_or(std::borrow::Cow::Borrowed(src.producer.as_str()), |m| mark_name(src, &m));
@@ -1204,8 +1225,8 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             }
             bad.push(i);
         }
-        if !bad.is_empty() && !f.filed.is_empty() {
-            replies.push((reply, Outcome::Acks(acks))); // (a file commit already in: its job's seq)
+        if !bad.is_empty() && (!f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
+            replies.push((reply, Outcome::Acks(acks))); // (a file commit already in: its job's seq; new tables and their rows, or drops: neither)
             continue;
         }
         if !bad.is_empty() && f.parts.iter().any(|p| p.src.is_none()) {
@@ -1214,6 +1235,13 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             continue;
         }
         seqs.extend(mine);
+        // (new tables' entries, in the commit that appends their first rows: `txn::write_changes`)
+        for (table, meta) in std::mem::take(&mut f.defined) {
+            puts.push((table_key(&table), json(&*meta)));
+        }
+        // (and its drops' records: `txn::write_changes`)
+        puts.append(&mut f.puts);
+        lost.append(&mut f.deletes);
         // 4. An object flush becomes the next segment, and so does a file commit; inline flushes
         // all go into one (below).
         let filings = std::mem::take(&mut f.filed);

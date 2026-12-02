@@ -1,0 +1,6 @@
++6_000
+
+Room for a plain CREATE TABLE in a transaction (#1105, step 10 T1) on main as it is now: the train's run 46809790307 with
+#1105 alone on main measured the module at 9,822,791 B, 2,791 B over the line (main moved since the 14,100 B that
+2026-12-02-shape-and-txn-create.txt measured for #1104 and #1105 together). This puts the line at 9,826,000 B, 3,209 B
+above that module, the README's 3 KB of room.
