@@ -3880,8 +3880,8 @@ def refreshed():
     q("REFRESH MATERIALIZED VIEW hourly")
     asked_now = [held, q("SELECT n FROM hourly")]
     q("CREATE MATERIALIZED VIEW in_commit AS SELECT region, count(*) AS n FROM orders GROUP BY region")
-    asked_now.append([http(s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
-                                           "REFRESH MATERIALIZED VIEW hourly WITH NO DATA", "REFRESH hourly")])
+    asked_now.append([_http_post(A.port, s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
+                                           "REFRESH MATERIALIZED VIEW hourly WITH NO DATA", "REFRESH hourly", "REFRESH MATERIALIZED VIEW nope")])
     q("DROP MATERIALIZED VIEW in_commit")
     # What follows a full view takes its rows back.
     q("CREATE MATERIALIZED VIEW top_names AS SELECT customer FROM top WHERE amount > 150")
@@ -3929,7 +3929,7 @@ def refreshed():
         "a row that came out the same isn't written again": kept_as_is and any(r["customer"] == "zz" for r in after),
         "a view calling now() follows the clock with no write (lag)": clock,
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
-            asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 500, 400, 400]],
+            asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
         "what follows it takes its rows back": follows,
         "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS)
             and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and "DISTINCT" in listed["kinds"]["reason"]
