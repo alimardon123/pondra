@@ -960,9 +960,10 @@ impl Backend {
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         crate::writer::may(None, &crate::auth::catalog_name(&c.table), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
-        // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), into a table
-        // whose rows take no locks. Into another, they go to the log as they come, as before (as DDL does, ADR-067 §7), and a
-        // notice says it ran at once. READ ONLY and a failed transaction refuse the COPY (25006, 25P02).
+        // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
+        // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
+        // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
+        // transaction refuse the COPY (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
         let (other, table) = crate::ddl::resolve(&self.app.lake, &c.table).await.map_err(self.err())?;
         if other.is_some() {
@@ -1052,11 +1053,12 @@ impl Backend {
             // audit M1)
             let placed = p.copy.columns.is_empty().then(|| (p.copy.table.clone(), writer.meta().placed()));
             let rows = match &p.kept {
-                // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's: `txn::keep`)
+                // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
+                // table's each replacing its key's: `txn::copied`)
                 Some(id) => {
                     let shaped = writer.shape(crate::rules::Rows::Named(b, left_out)).await.map_err(|r| err(r.into()))?;
                     let rows = shaped.rows().num_rows() as u64;
-                    let kept = crate::log::placed_as(placed, crate::txn::copied(&p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes));
+                    let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes));
                     crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
                     rows
                 }

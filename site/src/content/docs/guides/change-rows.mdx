@@ -602,12 +602,15 @@ CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won
 DDL that runs at once first makes the tables the transaction made at once too, as before: the notice names
 them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
 
-A `COPY … FROM STDIN` in a transaction into a table with no key, merge or enforced `UNIQUE` keeps its rows
-until `COMMIT`, as an `INSERT` does. So pgbench's load (`pgbench -i -I dtgp`) and a client's
-`BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions see the table as it was until
-`COMMIT`, and a `COPY` that fails fails the transaction. Its rows wait in memory until `COMMIT`, up to a
-quarter of the node's memory for queries: a bigger load is refused (`53200`), and runs outside a
-transaction, where its rows stream. A `COPY` into another table runs at once, with a notice that says so.
+A `COPY … FROM STDIN` in a transaction keeps its rows until `COMMIT`, as an `INSERT` does. So pgbench's load
+(`pgbench -i -I dtgp`) and a client's `BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions
+see the table as it was until `COMMIT`, and a `COPY` that fails fails the transaction. Into a keyed table it
+is kept as an upsert of its rows, as it writes them outside a transaction: a key's row is written whole (a
+column the `COPY` doesn't give takes its default), and a key it gives twice keeps its last row. Nothing is
+read or locked for it until `COMMIT`, so it takes about as long as outside a transaction. Its rows wait
+in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bigger load is refused
+(`53200`), and runs outside a transaction, where its rows stream. A `COPY` into a merge table or one with an
+enforced `UNIQUE` runs at once, with a notice that says so.
 
 Two kinds of DDL are refused (`0A000`): DDL on a table the transaction has already written to, and any
 DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
