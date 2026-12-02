@@ -1416,6 +1416,9 @@ async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     s["row_locks"] = j!(crate::locks::count(&app.lake)); // (ADR-067 §3: the row locks this lake's leader holds now)
     if let Some(seq) = &app.seq {
         s["untiered_rows"] = j!(app.lake.backlog.load(std::sync::atomic::Ordering::Relaxed));
+        // (tasks on a schedule and views fed from a topic: work it starts by itself, which keeps a folder server's database
+        // up while nobody uses it, `dbserver::reap`)
+        s["scheduled"] = j!(crate::runs::scheduled(&app.lake).await.unwrap_or(0) + crate::feeds::count(&app.lake).await.unwrap_or(0));
         let mut ms = seq.commit_ms.lock().unwrap().clone();
         ms.sort_by(f64::total_cmp);
         let pct = |p: f64| ms.get(((ms.len() as f64 * p) as usize).min(ms.len().saturating_sub(1))).copied();

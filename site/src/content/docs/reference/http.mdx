@@ -474,8 +474,8 @@ project answers `500`, with the reason.
 `shard_runs`, `python_workers`, `live_queries`, `version` (the node's release), `format` (the
 lake's, see [upgrades](/pondra/guides/upgrades/#which-releases-can-open-a-lake)) and `keys` (how the
 lake's own keys are kept: `sealed` by the master key, `clear`, or `none` until the lake makes them). On the leader it also has
-`untiered_rows`, `commits`, `commit_ms_p50`, `commit_ms_p95` and `releases` (each live node's
-release, by address).
+`untiered_rows`, `scheduled` (its tasks on a schedule and views fed from a topic), `commits`,
+`commit_ms_p50`, `commit_ms_p95` and `releases` (each live node's release, by address).
 
 ```bash
 curl -s http://localhost:8080/stats

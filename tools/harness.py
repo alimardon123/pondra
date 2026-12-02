@@ -11513,7 +11513,8 @@ def server():
     prefix), served as databases —
     found as such, or named so (`--lakes`). psql and HTTP reach each by name, and queries join
     across them; the console is at `/`; CREATE DATABASE makes one, and DROP DATABASE keeps one to be
-    undropped (PURGE deletes it); a database idle for PONDRA_DATABASE_IDLE_SECS stops, and starts again when next used; each
+    undropped (PURGE deletes it); a database idle for PONDRA_DATABASE_IDLE_SECS stops (one with a task on a schedule runs it
+    instead), and starts again when next used; each
     database's node runs in the server's own process (no child processes) and gets `pondra serve`'s options; a connection open (or a request in flight)
     keeps its database's node running; another node joins a database's cluster through
     the server; the server killed and started again serves the same databases; each database signs
@@ -11576,6 +11577,21 @@ def server():
         kept = held.execute("SELECT count(*) FROM people").fetchall() == [(1,)] and running().get("hr") is True
     let_go = until(lambda: running().get("hr"), False, 30)
     checks["a database with a connection open isn't stopped, however long it is idle; closed, it stops"] = kept and let_go is False
+    # A database with a task on a schedule runs it, used or not: its node isn't stopped while the task is there (a
+    # database stopped once idle ran no task until the next query started it again), and stops once it is dropped.
+    pq("hr", "CREATE TABLE ticks (at TIMESTAMP)")
+    pq("hr", "CREATE TASK tick SCHEDULE '4 seconds' AS INSERT INTO ticks SELECT now()")
+    up = []
+    for _ in range(24):  # (idle past PONDRA_DATABASE_IDLE_SECS, 3, and two looks of the server's, every 10 s)
+        time.sleep(1)
+        up.append(running().get("hr"))
+    ticks = pq("hr", "SELECT count(*) FROM ticks")[0][0]
+    pq("hr", "DROP TASK tick")
+    dropped = until(lambda: running().get("hr"), False, 30)
+    checks["a database with a scheduled task isn't stopped while idle, and runs it; the task dropped, it stops"] = \
+        all(up) and ticks >= 4 and dropped is False
+    if not checks["a database with a scheduled task isn't stopped while idle, and runs it; the task dropped, it stops"]:
+        print(f"scheduled: running {up}, {ticks} runs, after the drop {dropped}")
     # Another node joins a database's cluster through the server (its node advertises host:port/db/sales).
     pq("sales", "SELECT 1")
     other = Node(os.path.join(folder, "sales"), port + 2).start()

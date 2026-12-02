@@ -57,11 +57,13 @@ or a request names it. The process passes that database's traffic through to its
 - HTTP requests under `/db/{name}/…`, which is that database's whole API.
 
 A database stops once no connection to it is open, no request is on its way, nothing has come for
-`PONDRA_DATABASE_IDLE_SECS` (600 seconds), and it has nothing left to tier. A statement that runs
-longer than that, or a connection a BI tool keeps open, keeps it running. The next query starts it
+`PONDRA_DATABASE_IDLE_SECS` (600 seconds), it has nothing left to tier, and it has no task on a
+schedule and no view fed from a topic. A statement that runs longer than that, or a connection a BI
+tool keeps open, keeps it running, as its scheduled tasks and feeds do. The next query starts it
 again, and the database answers as a node does once it is up. So a database nobody uses costs
 nothing, and each one keeps everything a node does: leading its cluster, tiering, views, tasks and
-recovery after a crash.
+recovery after a crash. After the server itself starts, a database starts with its first connection or
+request, its tasks with it.
 
 ## Connect
 

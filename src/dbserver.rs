@@ -2,8 +2,9 @@
 //! database server serves its databases. The server holds no lake itself: each database is a
 //! node of its own, in this process (`node::Options::database`, invariant 301), kept by a supervisor of
 //! its own (`node::kept`), started the first time a connection or request names it and
-//! stopped once nothing has used it for `PONDRA_DATABASE_IDLE_SECS` (600) and it has nothing
-//! left to tier. A database's node binds no port: the server reaches it here.
+//! stopped once nothing has used it for `PONDRA_DATABASE_IDLE_SECS` (600), it has nothing
+//! left to tier, and no task on a schedule nor feed of its own. A database's node binds no port: the server reaches it
+//! here.
 //!
 //! * Postgres (`--pg`): by the startup message's `database`, then the connection is its node's
 //!   (handed to its Postgres door, `pg::Door`);
@@ -207,16 +208,18 @@ impl Server {
         Ok((doors, busy))
     }
 
-    /// Stop the nodes nobody used lately, once they have nothing left to tier.
+    /// Stop the nodes nobody used lately, once they have nothing left to tier and nothing to run by themselves: a task on
+    /// a schedule or a view fed from a topic keeps its database up, as a connection does (stopped, it ran none of them
+    /// until the next query started it again).
     async fn reap(&self) {
         let idle: Vec<(String, Option<axum::Router>)> = self.nodes.lock().await.iter().filter(|(_, n)| n.activity.idle()).map(|(k, n)| (k.clone(), n.doors().ok().map(|d| d.router))).collect();
         for (name, router) in idle {
-            let untiered = match router {
-                Some(router) => untiered_rows(router).await,
-                None => 0, // (failed, or starting again: nothing of it to wait for)
+            let stats = match router {
+                Some(router) => stats(router).await,
+                None => Value::Null, // (failed, or starting again: nothing of it to wait for)
             };
-            if untiered > 0 {
-                continue; // (it tiers first: another look next time)
+            if stats["untiered_rows"].as_u64().unwrap_or(0) > 0 || stats["scheduled"].as_u64().unwrap_or(0) > 0 {
+                continue; // (it tiers first, or it has work of its own: another look next time)
             }
             let mut nodes = self.nodes.lock().await;
             if !nodes.get(&name).is_some_and(|n| n.activity.idle()) {
@@ -264,13 +267,13 @@ impl Server {
     }
 }
 
-/// How many of a database's rows aren't tiered yet, as its `/stats` says (asked in this process, from this machine).
-async fn untiered_rows(router: axum::Router) -> u64 {
+/// A database's `/stats` (asked in this process, from this machine): its rows not tiered yet, its work on a schedule.
+async fn stats(router: axum::Router) -> Value {
     use tower::ServiceExt;
-    let Ok(req) = crate::node::request("GET", "/stats", &[], vec![], None) else { return 0 };
+    let Ok(req) = crate::node::request("GET", "/stats", &[], vec![], None) else { return Value::Null };
     let res = router.oneshot(req).await.unwrap_or_else(|never| match never {});
     let body = axum::body::to_bytes(res.into_body(), 16 << 20).await.unwrap_or_default();
-    serde_json::from_slice::<Value>(&body).ok().and_then(|s| s["untiered_rows"].as_u64()).unwrap_or(0)
+    serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null)
 }
 
 /// Run the server until stopped. Each database's node starts with `start` (`pondra serve`'s flags for a lake).

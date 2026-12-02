@@ -794,6 +794,12 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool) -> Result<serde
     Ok(serde_json::json!({"task": name, "dropped": true}))
 }
 
+/// How many of this lake's tasks run on a schedule of their own (not suspended): work its node starts by itself, which
+/// keeps a folder server's database up while nobody uses it (`dbserver::reap`).
+pub(crate) async fn scheduled(lake: &Lake) -> Result<usize> {
+    Ok(tasks(lake).await?.iter().filter(|(_, t)| !t.schedule.is_empty() && !t.suspended).count())
+}
+
 /// This lake's tasks, read again only after a commit.
 pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
     let kept = lake.state::<Kept>()?;
