@@ -362,23 +362,54 @@ pub(crate) fn keeps_calls(sql: &str) -> bool {
 /// `pondra.find(` that doesn't read as `pondra.find('words' [, kind => 'k'])` is refused, and so is a
 /// call with no words, or with a kind that is none of the registry's.
 fn calls(sql: &str) -> Result<Vec<(Range<usize>, String, Option<String>)>> {
-    static OPEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.find\s*\(").expect("a regex"));
-    static WHOLE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^pondra\.find\s*\(\s*'((?:[^']|'')*)'\s*(?:,\s*kind\s*=>\s*'((?:[^']|'')*)'\s*)?\)").expect("a regex"));
+    use datafusion::sql::sqlparser::tokenizer::Token;
     let mut out = vec![];
-    for open in OPEN.find_iter(sql) {
-        // (anchored at the call's start: a call that doesn't read whole is refused, not skipped)
-        let Some(c) = WHOLE.captures(&sql[open.start()..]) else {
-            bail!("pondra.find('words' [, kind => 'column']): the words to look for, in quotes");
+    for (at, args) in calls_of(sql, "find") {
+        // (a call that doesn't read whole is refused, not skipped)
+        let (text, named) = match &args[..] {
+            [Token::SingleQuotedString(t)] => (t.clone(), None),
+            [Token::SingleQuotedString(t), Token::Comma, Token::Word(w), Token::RArrow, Token::SingleQuotedString(k)] if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("kind") => (t.clone(), Some(k.clone())),
+            _ => bail!("pondra.find('words' [, kind => 'column']): the words to look for, in quotes"),
         };
-        let text = c[1].replace("''", "'");
-        let named = c.get(2).map(|k| k.as_str().replace("''", "'"));
         ensure!(!text.trim().is_empty(), "pondra.find: give the words to look for");
         if let Some(k) = &named {
             ensure!(known_kind(k), "pondra.find: no kind {k} (pondra.kinds lists them)");
         }
-        out.push((open.start()..open.start() + c[0].len(), text, named));
+        out.push((at, text, named));
     }
     Ok(out)
+}
+
+/// The calls of `pondra.<function>(…)` in `sql`'s code, each where it is (from `pondra` to its closing parenthesis) and
+/// its arguments' tokens, without whitespace and comments. Read from the text's tokens, so a string, a quoted name or a
+/// comment that holds the words is no call (12-02 audit M3), and the rest of the text is left as written. No calls in a
+/// text the tokenizer refuses (an unclosed string), which the parser then answers for, nor a call never closed.
+pub(crate) fn calls_of(sql: &str, function: &str) -> Vec<(Range<usize>, Vec<datafusion::sql::sqlparser::tokenizer::Token>)> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let Some(t) = crate::text::tokens(sql) else { return vec![] };
+    let solid = t.solid();
+    let word = |i: usize, w: &str| matches!(solid.get(i).map(|s| s.token), Some(Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let mut out = vec![];
+    let mut i = 0;
+    while i < solid.len() {
+        if !(word(i, "pondra") && matches!(solid.get(i + 1).map(|s| s.token), Some(Token::Period)) && word(i + 2, function) && matches!(solid.get(i + 3).map(|s| s.token), Some(Token::LParen))) {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let close = (i + 3..solid.len()).find(|&j| {
+            match solid[j].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let Some(close) = close else { break };
+        out.push((solid[i].start..solid[close].end, solid[i + 4..close].iter().map(|s| s.token.clone()).collect()));
+        i = close + 1;
+    }
+    out
 }
 
 /// Is `name` a kind, a part, a pattern or a format: what `pondra.find`'s kind may name?
@@ -670,6 +701,11 @@ mod tests {
         assert!(calls("pondra.find('  ')").unwrap_err().to_string().contains("give the words"));
         assert!(calls("pondra.find('x', kind => 'nope')").unwrap_err().to_string().contains("no kind nope"));
         assert!(calls("SELECT 1").unwrap().is_empty());
+        // (in a string or a comment the words are no call, 12-02 audit M3)
+        assert!(calls("INSERT INTO notes VALUES ('pondra.find(x)') -- pondra.find(").unwrap().is_empty());
+        let sql = "SELECT * FROM pondra.find( 'a', KIND => 'column' ) /* pondra.find('b') */";
+        let one = calls(sql).unwrap();
+        assert_eq!((one.len(), &sql[one[0].0.clone()], one[0].2.as_deref()), (1, "pondra.find( 'a', KIND => 'column' )", Some("column")));
     }
 
     #[test]
