@@ -187,3 +187,6 @@ DROP TABLE at2
 
 statement ok
 DROP TABLE at3
+
+statement ok
+CHECKPOINT
