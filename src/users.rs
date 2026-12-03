@@ -61,7 +61,9 @@ pub struct User {
 /// nothing to the lake, whatever it is granted), `max_rows` (`MAX_ROWS 1000`: an answer it is sent has at most that
 /// many rows, cut and said so: `App::run_query`), and `max_memory` (`MAX_MEMORY '2 GB'`, in bytes: what its running
 /// statements on a node hold together, at most; past it a spilling operator spills and anything else is refused naming
-/// it: `memory`). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_STATEMENT_TIMEOUT` (as `statement_timeout` is written).
+/// it: `memory`), and `to_branch` (`WRITES TO BRANCH [EXPIRING '1 day']`: its writes go to a branch of its own, which
+/// lasts `branch_expiring` seconds; built in a later piece). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_STATEMENT_TIMEOUT`
+/// (as `statement_timeout` is written).
 /// A principal is held to the tightest of its own, its roles' and public's (`tightest`); a superuser to none. None is
 /// unset, so a user with none sees no change.
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Debug)]
@@ -76,6 +78,10 @@ pub struct Limits {
     pub max_rows: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_memory: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_branch: Option<bool>, // (WRITES TO BRANCH: Some(true); NO WRITES TO BRANCH: Some(false))
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_expiring: Option<u64>, // (EXPIRING, in seconds; 0 or None: never)
 }
 
 impl Limits {
@@ -89,11 +95,16 @@ impl Limits {
             read_only: (self.read_only == Some(true) || other.read_only == Some(true)).then_some(true),
             max_rows: least(self.max_rows, other.max_rows),
             max_memory: least(self.max_memory, other.max_memory),
+            to_branch: (self.to_branch == Some(true) || other.to_branch == Some(true)).then_some(true),
+            branch_expiring: least(self.branch_expiring, other.branch_expiring),
         }
     }
 
     /// Is it READ ONLY?
     pub fn read_only(&self) -> bool { self.read_only == Some(true) }
+
+    /// Does its writes go to a branch of its own? READ ONLY wins: it writes nowhere, so it needs no branch.
+    pub fn writes_to_branch(&self) -> bool { self.to_branch == Some(true) && !self.read_only() }
 }
 
 /// A password as SCRAM-SHA-256 keeps it (RFC 5802, 7677): what checks it, never what makes it.
@@ -231,7 +242,8 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
             let (mut verifier, mut superuser, mut login2, mut limits) = (None, None, None, Limits::default());
             let mut said: Vec<&str> = vec![]; // (each option once: a second is a mistake, not a change of mind)
             while !w.0.is_empty() {
-                let option = ["password", "superuser", "nosuperuser", "login", "nologin", "max_queries", "statement_timeout", "read", "max_rows", "max_memory"].into_iter().find(|o| w.peek_word().as_deref() == Some(*o));
+                let no_branch = w.peek_word().as_deref() == Some("no") && w.0.iter().rev().nth(1).is_some_and(|x| x.word() == "writes"); // (NO WRITES TO BRANCH: `no` is this only before `writes`)
+                let option = if no_branch || w.peek_word().as_deref() == Some("writes") { Some("writes to branch") } else { ["password", "superuser", "nosuperuser", "login", "nologin", "max_queries", "statement_timeout", "read", "max_rows", "max_memory"].into_iter().find(|o| w.peek_word().as_deref() == Some(*o)) };
                 if let Some(o) = option {
                     let same = |x: &str| x == o || [("superuser", "nosuperuser"), ("login", "nologin")].iter().any(|(a, b)| (x == *a && o == *b) || (x == *b && o == *a));
                     if said.iter().any(|x| same(x)) {
@@ -285,6 +297,25 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                     } else {
                         bail!("READ ONLY (it reads, and writes nothing to the lake, whatever it is granted) or READ WRITE {}", w.near())
                     });
+                } else if no_branch {
+                    w.expect_all(&["no", "writes", "to", "branch"])?;
+                    limits.to_branch = Some(false);
+                    limits.branch_expiring = None;
+                } else if w.is("writes") {
+                    w.expect_all(&["to", "branch"])?;
+                    let expiring = || crate::codes::coded("22023", "EXPIRING is a span: '1 day' (or hours, minutes)");
+                    limits.to_branch = Some(true);
+                    limits.branch_expiring = Some(if w.is("expiring") {
+                        match w.next() {
+                            Some(W::Str(s)) => match crate::runs::every(&s) {
+                                Ok(crate::runs::Every::Seconds(s)) if s > 0 => s,
+                                _ => return Err(expiring()),
+                            },
+                            _ => return Err(expiring()),
+                        }
+                    } else {
+                        0 // (no EXPIRING: none, so an ALTER without it clears an earlier one)
+                    });
                 } else if w.is("max_model_calls") {
                     return Err(crate::codes::coded("0A000", "MAX_MODEL_CALLS comes with ai_agent, in 1.1: a role's model calls aren't counted yet"));
                 } else if w.is("statement_timeout") {
@@ -298,7 +329,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                         _ => bail!("STATEMENT_TIMEOUT '5 minutes' (or seconds, hours; 0: none)"),
                     });
                 } else {
-                    bail!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', READ ONLY or READ WRITE {}", w.near());
+                    bail!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', READ ONLY, READ WRITE, WRITES TO BRANCH [EXPIRING '…'] or NO WRITES TO BRANCH {}", w.near());
                 }
             }
             Ok(match verb.as_str() {
@@ -306,7 +337,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                 _ => {
                     // (a usage error, 42601, as Postgres's syntax errors are: 11-08 audit M12)
                     if verifier.is_none() && superuser.is_none() && login2.is_none() && limits == Limits::default() {
-                        return Err(crate::codes::coded("42601", format!("ALTER USER {name} PASSWORD '…' | SUPERUSER | NOSUPERUSER | LOGIN | NOLOGIN | MAX_QUERIES n | STATEMENT_TIMEOUT '…' | MAX_ROWS n | MAX_MEMORY '…' | READ ONLY | READ WRITE")));
+                        return Err(crate::codes::coded("42601", format!("ALTER USER {name} PASSWORD '…' | SUPERUSER | NOSUPERUSER | LOGIN | NOLOGIN | MAX_QUERIES n | STATEMENT_TIMEOUT '…' | MAX_ROWS n | MAX_MEMORY '…' | READ ONLY | READ WRITE | WRITES TO BRANCH [EXPIRING '…'] | NO WRITES TO BRANCH")));
                     }
                     Change::Alter { name, verifier, superuser, limits, login: login2 }
                 }
@@ -508,7 +539,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 return Ok(j!({"user": name, "unchanged": true}));
             }
             ensure!(name != "public", "public is every user: GRANT … TO public");
-            let limits = Limits { read_only: limits.read_only.filter(|r| *r), max_rows: limits.max_rows.filter(|n| *n > 0), max_memory: limits.max_memory.filter(|n| *n > 0), ..limits }; // (READ WRITE, MAX_ROWS 0: as none)
+            let branch = limits.to_branch.filter(|b| *b);
+            let limits = Limits { read_only: limits.read_only.filter(|r| *r), max_rows: limits.max_rows.filter(|n| *n > 0), max_memory: limits.max_memory.filter(|n| *n > 0), to_branch: branch, branch_expiring: limits.branch_expiring.filter(|s| *s > 0 && branch.is_some()), ..limits }; // (READ WRITE, MAX_ROWS 0: as none; an EXPIRING without WRITES TO BRANCH: none)
             let u = User { login, verifier, superuser, created_ms: crate::log::now_ms(), limits, ..Default::default() };
             lake.cat.commit(vec![put(&name, &u)], &[]).await?;
             j!({ if login { "user" } else { "role" }: name })
@@ -535,6 +567,10 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             }
             if let Some(n) = limits.max_memory {
                 u.limits.max_memory = Some(n).filter(|n| *n > 0);
+            }
+            if let Some(b) = limits.to_branch {
+                u.limits.to_branch = Some(b).filter(|b| *b);
+                u.limits.branch_expiring = if b { limits.branch_expiring.filter(|s| *s > 0) } else { None };
             }
             if let Some(s) = superuser {
                 u.superuser = s;
@@ -1754,6 +1790,8 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<(&'
         ("read_only", Arc::new(all.iter().map(|(_, u)| Some(u.limits.read_only())).collect::<BooleanArray>()) as ArrayRef), // (its own: a role's reaches its members)
         ("max_rows", Arc::new(all.iter().map(|(_, u)| u.limits.max_rows.map(|n| n as i64)).collect::<datafusion::arrow::array::Int64Array>()) as ArrayRef),
         ("max_memory", s(&|_, u| u.limits.max_memory.map(crate::ledger::size_text))),
+        ("writes_to_branch", Arc::new(all.iter().map(|(_, u)| Some(u.limits.to_branch == Some(true))).collect::<BooleanArray>()) as ArrayRef), // (its own, as read_only's is)
+        ("branch_expiring", s(&|_, u| u.limits.branch_expiring.map(span))),
         ("created", Arc::new(all.iter().map(|(_, u)| (u.created_ms > 0).then_some(u.created_ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
     ])?;
     let rows: Vec<(String, &Grant)> = all.iter().flat_map(|(k, u)| u.grants.iter().map(move |g| (k[2..].to_string(), g))).collect();
@@ -2038,7 +2076,7 @@ mod tests {
             }
             let t = crate::rights::Object::Table("t");
             let bot = principal(&lake, "bot").await?;
-            assert_eq!(bot.scope.limits(), Some(Limits { max_queries: Some(2), timeout_secs: Some(10), read_only: Some(true), max_rows: Some(100), max_memory: Some(1 << 30) }), "its role's 2, 100 rows and 1 GB, public's role's 10 s");
+            assert_eq!(bot.scope.limits(), Some(Limits { max_queries: Some(2), timeout_secs: Some(10), read_only: Some(true), max_rows: Some(100), max_memory: Some(1 << 30), ..Default::default() }), "its role's 2, 100 rows and 1 GB, public's role's 10 s");
             assert_eq!(bot.role, Role::Read, "a reader, though granted INSERT");
             assert!(crate::rights::may(&bot, crate::rights::Action::Select, t).is_ok());
             assert_eq!(crate::rights::may(&bot, crate::rights::Action::Insert, t).err().map(|r| r.text).as_deref(),
@@ -2051,8 +2089,78 @@ mod tests {
                 crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
             }
             let bot = principal(&lake, "bot").await?;
-            assert_eq!(bot.scope.limits(), Some(Limits { max_queries: Some(5), timeout_secs: Some(10), read_only: None, max_rows: Some(500), max_memory: Some(2 << 30) }), "READ WRITE and 0 take the role's back: its own 5, 500 rows and 2 GB");
+            assert_eq!(bot.scope.limits(), Some(Limits { max_queries: Some(5), timeout_secs: Some(10), read_only: None, max_rows: Some(500), max_memory: Some(2 << 30), ..Default::default() }), "READ WRITE and 0 take the role's back: its own 5, 500 rows and 2 GB");
             assert!(bot.role == Role::Write && crate::rights::may(&bot, crate::rights::Action::Insert, t).is_ok());
+            anyhow::Ok(())
+        })
+        .await
+    }
+
+    /// `WRITES TO BRANCH` (step 6 piece 6d): an option of its own, given once with `NO WRITES TO BRANCH` (`EXPIRING` a span,
+    /// else none); a principal's is the tightest of its roles', the least EXPIRING of them; READ ONLY wins over it.
+    #[tokio::test]
+    async fn writes_to_branch_is_an_option_of_its_own_and_its_roles() -> Result<()> {
+        let said = |s: &str| match crate::write::parse(s) {
+            Some(crate::write::Stmt::Refused(code, e)) => format!("{code}: {e}"),
+            Some(crate::write::Stmt::Invalid(e)) => e,
+            Some(_) => "ok".into(),
+            None => "none".into(),
+        };
+        assert_eq!(said("ALTER USER bot WRITES TO BRANCH"), "ok");
+        assert_eq!(said("ALTER USER bot WITH WRITES TO BRANCH EXPIRING '1 day'"), "ok");
+        assert_eq!(said("ALTER USER bot NO WRITES TO BRANCH"), "ok");
+        assert_eq!(said("ALTER USER bot WRITES TO BRANCH NO WRITES TO BRANCH"), "42601: WRITES TO BRANCH is given twice: each option once");
+        assert_eq!(said("ALTER USER bot NO WRITES TO BRANCH WRITES TO BRANCH EXPIRING '1 day'"), "42601: WRITES TO BRANCH is given twice: each option once");
+        for bad in ["ALTER USER bot WRITES TO BRANCH EXPIRING 5", "ALTER USER bot WRITES TO BRANCH EXPIRING 'soon'"] {
+            assert_eq!(said(bad), "22023: EXPIRING is a span: '1 day' (or hours, minutes)", "{bad}");
+        }
+        crate::auth::as_node(async move {
+            let dir = std::env::temp_dir().join(format!("pondra-writes-to-branch-{}", uuid::Uuid::new_v4()));
+            let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+            crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
+            for sql in ["CREATE ROLE agent WRITES TO BRANCH EXPIRING '1 day'", "CREATE ROLE brief WRITES TO BRANCH EXPIRING '2 hours'", "CREATE USER bot PASSWORD 'long enough'",
+                        "CREATE USER ann PASSWORD 'long enough' WRITES TO BRANCH EXPIRING '1 day'", "CREATE USER boss PASSWORD 'long enough' SUPERUSER",
+                        "GRANT agent TO bot", "GRANT brief TO bot", "GRANT agent TO boss"] {
+                let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(sql) else { panic!("{sql}") };
+                for d in ds {
+                    crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
+                }
+            }
+            let bot = principal(&lake, "bot").await?;
+            let l = bot.scope.limits().expect("its roles' options");
+            assert_eq!((l.to_branch, l.branch_expiring), (Some(true), Some(7200)), "its roles': the least EXPIRING, 2 hours");
+            assert!(l.writes_to_branch());
+            assert!(principal(&lake, "boss").await?.scope.limits().is_none(), "a superuser takes no option from a role");
+            // (READ ONLY wins: it writes nowhere, so it needs no branch; the option itself is kept)
+            let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse("ALTER ROLE brief READ ONLY") else { panic!() };
+            for d in ds {
+                crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
+            }
+            let l = principal(&lake, "bot").await?.scope.limits().expect("its roles' options");
+            assert_eq!(l.to_branch, Some(true));
+            assert!(!l.writes_to_branch(), "READ ONLY: no branch");
+            // (NO WRITES TO BRANCH takes it back, as READ WRITE takes READ ONLY back; neither leaves an expiry)
+            for sql in ["ALTER ROLE agent NO WRITES TO BRANCH", "ALTER ROLE brief NO WRITES TO BRANCH READ WRITE"] {
+                let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(sql) else { panic!("{sql}") };
+                for d in ds {
+                    crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
+                }
+            }
+            let l = principal(&lake, "bot").await?.scope.limits().unwrap_or_default();
+            assert_eq!((l.to_branch, l.branch_expiring), (None, None));
+            // (pondra.users: the option of its own, and its span as `statement_timeout` shows one)
+            let shown = tables(&lake, &crate::rights::Scope::everything()).await?;
+            let ctx = datafusion::prelude::SessionContext::new();
+            for (name, table) in shown {
+                ctx.register_table(name, table)?;
+            }
+            let batches = ctx.sql("SELECT writes_to_branch, branch_expiring FROM users WHERE name = 'ann'").await?.collect().await?;
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+            let b = &batches[0];
+            let on = b.column(0).as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>().expect("a boolean");
+            let expiring = b.column(1).as_any().downcast_ref::<datafusion::arrow::array::StringArray>().expect("text");
+            assert!(on.value(0));
+            assert_eq!(expiring.value(0), span(86400));
             anyhow::Ok(())
         })
         .await
