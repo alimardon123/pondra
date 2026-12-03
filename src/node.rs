@@ -921,6 +921,29 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
+    /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
+    /// asked only by a node that may be coming back from its own restart (`cluster::coming_back`: its lock still held
+    /// here), a round trip and a request less a plain restart. One that is coming back asks, and takes its term back.
+    #[tokio::test]
+    async fn a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back() {
+        use std::sync::{atomic::Ordering::Relaxed, Arc};
+        let (before, after) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
+        let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &after.metrics);
+        let (addr, reads) = ("127.0.0.1:9", || after.metrics.object_reads.load(Relaxed));
+        let first = crate::terms::claim(&store, 1, addr, before.at("memory://r")).await.unwrap().expect("term 1");
+        crate::terms::step_down(&store, first.n, &before.claims).await;
+        drop(before); // (the process that led it ended)
+        let start = reads();
+        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        assert_eq!(reads() - start, 2, "the term's record and its mark: not `left`");
+        let start = reads();
+        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
+    }
+
     /// A node's host is its own value, handed to it (`Options::host`), not the process's: the node tells it of a failure
     /// and hands it a move while it is there, and can't move once it is gone. A node with none can't move.
     #[test]
@@ -1653,6 +1676,61 @@ mod tests {
         .await
     }
 
+    /// L2's numbers, 12-02: a key lookup sent as SQL with its key as a parameter is answered as a lookup, ahead of the
+    /// front and a script (`statement::point_first`), and answers what SQL answers it, as one with its key written in
+    /// does: a key holding a comma is that key's, not the one before the comma. What SQL reads otherwise than the text
+    /// written in its place (a number for a text key, NULL, an expression) is SQL's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_sent_with_its_key_as_a_parameter_answers_as_sql_does() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT, note VARCHAR)", "INSERT INTO kv VALUES ('a', 1, 'x'), ('a,b', 2, 'y'), ('O''Brien', 3, NULL)",
+                        "CREATE TABLE ids (id BIGINT PRIMARY KEY, name VARCHAR)", "INSERT INTO ids VALUES (1, 'one'), (-2, 'minus two')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (as the HTTP door asks: `{"sql": …, "params": {…}}`, its answer in JSON)
+            let json = |sql: String, params: serde_json::Value| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+                    let req = crate::routines::Request { sql, params, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await?.expect("an answer");
+                    let parts: Vec<bytes::Bytes> = answer.encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            for (sql, params, written) in [
+                ("SELECT v, note FROM kv WHERE k = $1", j!({"1": "a,b"}), "SELECT v, note FROM kv WHERE k = 'a,b'"),
+                ("SELECT * FROM kv WHERE k = $1", j!({"1": "O'Brien"}), "SELECT * FROM kv WHERE k = 'O''Brien'"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": -2}), "SELECT name FROM ids WHERE id = -2"),
+                ("SELECT name AS n, ids.id FROM ids WHERE id = $id", j!({"id": 1}), "SELECT name AS n, ids.id FROM ids WHERE id = 1"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": 7}), "SELECT name FROM ids WHERE id = 7"),
+            ] {
+                let want = json(format!("{written} AND true"), j!({})).await.unwrap_or_else(|e| panic!("{written}: {e:#}")); // (planned: SQL's answer)
+                assert_eq!(json(sql.into(), params.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), want, "{sql} {params}");
+                assert!(plans.holds(sql), "{sql}: answered as a lookup, its text as sent");
+                assert_eq!(json(written.into(), j!({})).await.unwrap(), want, "{written}");
+            }
+            assert_eq!(json("SELECT v FROM kv WHERE k = 'a'".into(), j!({})).await.unwrap(), j!([{"v": 1}]), "the key before the comma, its own");
+            for params in [j!({"1": 1}), j!({"1": null}), j!({"1": {"sql": "'a' || ''"}}), j!({"2": "a"})] {
+                let sql = "SELECT v FROM kv WHERE k = $1";
+                match (json(sql.into(), params.clone()).await, json(format!("{sql} AND true"), params.clone()).await) {
+                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{params}: as SQL answers it"),
+                    (Err(_), Err(_)) => {} // (refused, as SQL refuses it)
+                    (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// 12-02 audit M1: a view with measures its asker may not read is no view with measures to them. `pondra.rows_behind`
     /// and `pondra.measures` of it, and a read of its measures, are answered as for a name nobody made, never written over
     /// the tables under it, which the asker may read: those would show the view's measures and the rows its own rights
@@ -1878,6 +1956,51 @@ mod tests {
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
                 assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
             }
+        })
+        .await
+    }
+
+    /// A query's bucket requests (the catalog's measure, his 12-02 pick): EXPLAIN ANALYZE says them in a row of its own,
+    /// those it made as it ran, each one the node counted too; a read writes and deletes nothing. A plain EXPLAIN runs
+    /// nothing and says none. (A lake in memory here, whose reads it may say none of: a bucket's, where a cold `sum(v)` says
+    /// its 2 reads, are `tools/catalog_bench.py`'s.)
+    #[tokio::test]
+    async fn explain_analyze_says_a_querys_bucket_requests() {
+        use datafusion::arrow::array::AsArray;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE f (id BIGINT)", "INSERT INTO f SELECT value FROM range(0, 1000)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let said = |b: &[datafusion::arrow::array::RecordBatch]| {
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(0).as_string::<i32>().value(i).to_string(), b.column(1).as_string::<i32>().value(i).to_string())))
+                    .find(|(what, _)| what == "Bucket requests").map(|(_, n)| n)
+            };
+            let explained = app.query("EXPLAIN SELECT sum(id) FROM f", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(said(&explained), None, "a plain EXPLAIN ran nothing");
+            // (no column held, none on its way: the query reads the table's file from the store, `hot`)
+            let hot = app.lake.hot();
+            for _ in 0..2000 {
+                if hot.usage().2 == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            hot.trim(usize::MAX);
+            assert_eq!((hot.usage().0, hot.usage().2), (0, 0), "no column held or on its way");
+            let reads = || app.lake.node.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed);
+            let before = reads();
+            let analyzed = app.query("EXPLAIN ANALYZE SELECT sum(id) FROM f", Some("0"), &node.scope).await.unwrap();
+            let node_reads = reads() - before;
+            let told = said(&analyzed).expect("a row of its own");
+            let n = |name: &str| regex::Regex::new(&format!(r"{name}=(\d+)")).unwrap().captures(&told).map(|c| c[1].parse::<u64>().unwrap()).unwrap_or_else(|| panic!("{name}: {told}"));
+            eprintln!("EXPLAIN ANALYZE: {told}; the node's reads meanwhile {node_reads}"); // (the numbers, with --nocapture)
+            assert!(n("reads") + n("lists") <= node_reads + app.lake.node.metrics.object_lists.load(std::sync::atomic::Ordering::Relaxed), "each counted by the node too: {told}, the node's {node_reads}");
+            assert_eq!(n("writes") + n("deletes"), 0, "a read writes nothing: {told}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }

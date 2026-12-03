@@ -1328,8 +1328,9 @@ mod tests {
             |k| format!("{}a{}", "a[".repeat(k), "]".repeat(k)),
             |k| format!("{}1{}", "floor(".repeat(k), ")".repeat(k)),
         ];
-        // (on a thread with 1 MiB of stack, an eighth of a worker's: a path as deep as allowed answers there)
-        let run = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+        // (on a thread with 4 MiB of stack, half of a query worker's (`spawns.rs`): a path as deep as allowed answers there
+        // with room for a build's bigger frames, as a local incremental build's; 1 MiB was too few there, 12-02)
+        let run = std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
             for shape in shapes {
                 for k in [DEEPEST, 10_000, 100_000] {
                     assert_eq!(compile(&shape(k)), Err(too_deep()), "{}", &shape(k)[..20]);
