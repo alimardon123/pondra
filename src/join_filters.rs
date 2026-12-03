@@ -538,17 +538,18 @@ mod tests {
         assert_eq!(one.bounds().unwrap(), vec![(ScalarValue::Int64(Some(5)), ScalarValue::Int64(Some(9)))], "the nulls match no key");
         let filter = one.filter(&key, &schema, 150).unwrap();
         assert_eq!(passes(&filter, &[4, 5, 6, 7, 9, 10]), [false, true, false, true, true, false], "in the bounds and in the list");
-        // More distinct keys than an in-list may hold: the bounds alone.
+        // More distinct keys than an in-list may hold: the bounds and the keys' Bloom filter.
         let mut many = Keys::new(&[DataType::Int64], 1 << 20).unwrap();
         many.add(&[ints(&[Some(5), Some(9), Some(7)])]).unwrap();
-        assert_eq!(passes(&many.filter(&key, &schema, 2).unwrap(), &[6]), [true]);
-        // Over the cap, the bounds alone: 6 passes (rows that pass and match nothing stay correct: the join drops them).
+        assert_eq!(passes(&many.filter(&key, &schema, 2).unwrap(), &[6, 7]), [false, true]);
+        // Over the cap, the bounds and the Bloom filter: 6 is dropped. (A row the filter lets through and that matches
+        // nothing stays correct: the join drops it.)
         let (mut one, mut two) = (Keys::new(&[DataType::Int64], 1).unwrap(), Keys::new(&[DataType::Int64], 1).unwrap());
         one.add(&[ints(&[Some(5), Some(9)])]).unwrap();
         two.add(&[ints(&[Some(7)])]).unwrap();
         one.merge(two).unwrap();
         let filter = one.filter(&key, &schema, 150).unwrap();
-        assert_eq!(passes(&filter, &[4, 5, 6, 9, 10]), [false, true, true, true, false]);
+        assert_eq!(passes(&filter, &[4, 5, 6, 7, 9, 10]), [false, true, false, true, true, false]);
         // A few keys whose batch holds a buffer far bigger than its rows (a filter's or a coalescer's): listed all the same.
         let big = ints(&(0..100_000).map(Some).collect::<Vec<_>>());
         let mut few = Keys::new(&[DataType::Int64], 1024).unwrap();
@@ -606,15 +607,50 @@ mod tests {
     }
 
     #[test]
-    fn a_key_of_two_columns_is_filtered_by_each_column_s_bounds_and_not_listed() {
+    fn a_key_of_two_columns_is_filtered_by_each_column_s_bounds_and_the_pairs_bloom_filter_not_listed() {
         let schema = Schema::new(vec![Field::new("a", DataType::Int64, true), Field::new("b", DataType::Utf8, true)]);
         let mut keys = Keys::new(&[DataType::Int64, DataType::Utf8], 1 << 20).unwrap();
         keys.add(&[ints(&[Some(3), Some(1)]), Arc::new(StringArray::from(vec!["m", "c"]))]).unwrap();
         assert!(keys.list.is_none(), "an in-list takes one expression");
         assert_eq!(keys.bounds().unwrap(), vec![(ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(3))), (ScalarValue::from("c"), ScalarValue::from("m"))]);
         let filter = keys.filter(&[col("a", &schema).unwrap(), col("b", &schema).unwrap()], &schema, 150).unwrap();
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![ints(&[Some(2), Some(2), Some(4)]), Arc::new(StringArray::from(vec!["d", "z", "d"]))]).unwrap();
-        let out = filter.evaluate(&batch).unwrap().into_array(3).unwrap();
-        assert_eq!(out.as_any().downcast_ref::<BooleanArray>().unwrap(), &BooleanArray::from(vec![true, false, false]));
+        // (2, d) is in both columns' bounds but no pair built; (3, c) mixes two pairs' columns; (1, c) was built.
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![ints(&[Some(2), Some(2), Some(4), Some(3), Some(1)]), Arc::new(StringArray::from(vec!["d", "z", "d", "c", "c"]))]).unwrap();
+        let out = filter.evaluate(&batch).unwrap().into_array(5).unwrap();
+        assert_eq!(out.as_any().downcast_ref::<BooleanArray>().unwrap(), &BooleanArray::from(vec![false, false, false, false, true]));
+    }
+
+    #[test]
+    fn many_keys_go_as_a_bloom_filter_that_drops_almost_every_probe_row_matching_none() {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+        let key = [col("k", &schema).unwrap()];
+        // Two members' build sides of 50 K even keys each: past an in-list's 128 KB (DataFusion's cap, which spmd gives),
+        // so their Bloom filters go.
+        let cap = datafusion::common::config::ConfigOptions::new().optimizer.hash_join_inlist_pushdown_max_size;
+        let built = |m: i64| {
+            let mut keys = Keys::new(&[DataType::Int64], cap).unwrap().with_members(2);
+            keys.add(&[ints(&(0..50_000).map(|i| Some((m * 50_000 + i) * 2)).collect::<Vec<_>>())]).unwrap();
+            keys
+        };
+        let (mut one, mut two) = (built(0), built(1));
+        // The second's goes over the wire, folded to the bits its keys over both members need, and is merged into the
+        // first's, which is still whole (1 MiB): the merge folds that one to the smaller size, so both keys' bits meet.
+        let sent = two.sent().unwrap().unwrap();
+        assert!(sent.list.is_none() && sent.bloom.as_ref().is_some_and(|b| b.len() < 400_000), "a Bloom filter of 2 M bits, not a list");
+        let sent: Sent = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+        one.merge(Keys::from_sent(&sent, &[DataType::Int64], cap).unwrap().unwrap()).unwrap();
+        let filter = one.filter(&key, &schema, 150).unwrap();
+        let evens: Vec<i64> = (0..100_000).map(|i| i * 2).collect();
+        assert!(passes(&filter, &evens).into_iter().all(|p| p), "every key built passes");
+        let odds: Vec<i64> = (0..100_000).map(|i| i * 2 + 1).collect();
+        let passed = passes(&filter, &odds).into_iter().filter(|p| *p).count();
+        assert!(passed < 1_000, "{passed} of 100 K rows matching no key passed, where about 270 should");
+        assert_eq!(passes(&filter, &[-2, 200_000]), [false, false], "out of the bounds");
+        // A merged filter goes on too: what a coordinator tells the members probing.
+        let told: Sent = serde_json::from_str(&serde_json::to_string(&one.sent().unwrap().unwrap()).unwrap()).unwrap();
+        let mut back = Keys::from_sent(&told, &[DataType::Int64], cap).unwrap().unwrap();
+        let again = back.filter(&key, &schema, 150).unwrap();
+        assert_eq!(passes(&again, &odds), passes(&filter, &odds), "the same rows pass after the wire");
+        assert!(passes(&again, &evens).into_iter().all(|p| p));
     }
 }
