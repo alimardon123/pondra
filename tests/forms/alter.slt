@@ -188,9 +188,9 @@ DROP TABLE at2
 statement ok
 DROP TABLE at3
 
-# Two tables swap names by three renames (dbt's swap: a → t, b → a, t → b), the first's rows in files and the second's
-# after them still in the log: each name reads the rows of the table that has it now, not those another table wrote under
-# it before (in that one's files now).
+# Two tables swap names by three renames (dbt's swap: a → t, b → a, t → b), the second's row written after the first
+# rename sent the first's rows to files, and still in the log: each name reads the rows of the table that has it now, not
+# those another table wrote under it before (in that one's files now).
 statement ok
 CREATE TABLE sw1 (n INT)
 
@@ -201,13 +201,10 @@ statement ok
 INSERT INTO sw1 VALUES (1)
 
 statement ok
-CHECKPOINT
+ALTER TABLE sw1 RENAME TO sw_tmp
 
 statement ok
 INSERT INTO sw2 VALUES (2)
-
-statement ok
-ALTER TABLE sw1 RENAME TO sw_tmp
 
 statement ok
 ALTER TABLE sw2 RENAME TO sw1
