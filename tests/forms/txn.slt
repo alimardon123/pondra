@@ -213,6 +213,38 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
+# READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
+# savepoint word outside a transaction is 25P01.
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+INSERT INTO a VALUES (6, 'no')
+
+statement ok
+ROLLBACK
+
+statement error 0A000
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement error 0A000
+CREATE TABLE d (n INT)
+
+statement ok
+ROLLBACK
+
+statement error 25P01
+SAVEPOINT s
+
+query IT
+SELECT id, v FROM a ORDER BY id
+----
+1 x
+3 kept
+
 # The same swap by three renames in a transaction (alter.slt), the first's rows sent to files (a rename there and back
 # at once) and the second's after them still in the log: at COMMIT each name reads the rows of the table that has it now,
 # not those the other wrote under it before.
@@ -264,35 +296,3 @@ DROP TABLE pc
 
 statement ok
 DROP TABLE qc
-
-# READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
-# savepoint word outside a transaction is 25P01.
-statement ok
-BEGIN READ ONLY
-
-statement error 25006
-INSERT INTO a VALUES (6, 'no')
-
-statement ok
-ROLLBACK
-
-statement error 0A000
-BEGIN ISOLATION LEVEL SERIALIZABLE
-
-statement ok
-BEGIN ISOLATION LEVEL REPEATABLE READ
-
-statement error 0A000
-CREATE TABLE d (n INT)
-
-statement ok
-ROLLBACK
-
-statement error 25P01
-SAVEPOINT s
-
-query IT
-SELECT id, v FROM a ORDER BY id
-----
-1 x
-3 kept
