@@ -1845,6 +1845,49 @@ async fn a_member_gone_from_a_volatile_shuffle_is_not_stood_in_for() {
     }
 }
 
+/// A spread join builds the smaller of its sides by their rows, as the estimates give them: members that weighed a
+/// table's whole compressed bytes (one node's scans of the files report none) built all 1500 customers here, not the 800
+/// orders a filter leaves, and at TPC-H SF10 q13's 15 M orders, sent whole to each member, not its 1.5 M customers. Its
+/// answer is one node's.
+#[tokio::test(start_paused = true)]
+async fn a_spread_join_builds_its_smaller_side_by_rows() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE orders (id BIGINT, cust BIGINT, qty BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE customer (id BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO orders SELECT i, i % 1500, i % 5 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each)
+        }
+        c.sql(0, "INSERT INTO customer SELECT i FROM generate_series(0, 1499) AS s(i)").await.unwrap();
+        c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file of its own)
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "orders").await == Some(4000) && count(&c, m, "customer").await == Some(1500) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        // (q13's shape: every customer kept, with the orders a filter leaves, fewer rows than the customers)
+        let q = "SELECT n, count(*) AS custs FROM (SELECT c.id, count(o.id) AS n FROM customer c LEFT JOIN orders o ON o.cust = c.id AND o.qty < 1 GROUP BY c.id) GROUP BY n ORDER BY n";
+        let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+        let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+        assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let plans: Vec<String> = rows(&answer).iter().map(|r| r["plan"].as_str().unwrap_or_default().to_string()).collect();
+        assert!(plans.iter().any(|p| p.contains("ExchangeExec")), "seed {seed}: a shuffled job");
+        // (every row the join built, over all members)
+        let built: f64 = plans.iter().flat_map(|p| p.lines()).filter(|l| l.contains("HashJoinExec")).filter_map(|l| {
+            let n = l.split("build_input_rows=").nth(1)?.split([',', ']']).next()?.trim().to_string();
+            Some(match n.strip_suffix(" K") { Some(k) => k.parse::<f64>().ok()? * 1000.0, None => n.parse().ok()? })
+        }).sum();
+        assert!(built > 0.0 && built <= 800.0, "seed {seed}: the members built {built} rows, more than the 800 orders the filter leaves: {plans:#?}");
+    }
+}
+
 /// A CTE named twice, once by each side of a union whose sides are grouped and shuffled in steps of their own, runs once
 /// on each member, as on one node (`reuse`): each member holds its share of it from the step that runs it to the step
 /// that reads it again, and the sales are read once, not once a side. (TPC-DS q27 and q36 read `store_sales` three
@@ -1899,5 +1942,39 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
         assert!(held_spread, "seed {seed}: each member holds its share of r");
         assert!(kept_spread == once, "seed {seed}: the sales read once over the members ({kept_spread} rows kept by {spread} filters, {once} once)");
         println!("seed {seed}: a CTE named twice in a spread union kept {kept_spread} sales rows in {spread} filters over 3 members, one node {kept_here}");
+    }
+}
+
+/// A follower's reader asks the bucket for no manifest newer than the one the leader's stream says is the newest, and
+/// reads SlateDB's GC boundary only once a newer one was published (`Kv::heard`). Idle, each follower read both every
+/// second for nothing: 12-02, 4.5 of an idle 3-node lake's 8.7 requests a second. A manifest the leader writes still
+/// reaches them at once: a CHECKPOINT's flush is read by each follower within a few seconds.
+#[tokio::test(start_paused = true)]
+async fn an_idle_followers_reader_asks_the_bucket_nothing_the_leaders_stream_answered() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1), (2)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let reads = |m: usize| c.node(m).map_or(0, |n| n.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let before = [reads(1), reads(2)];
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let idle = [reads(1) - before[0], reads(2) - before[1]];
+        // (6 each on 12-02, about one read in 5 s; polling the bucket every second, each read it 65 times)
+        assert!(idle.iter().all(|&n| n <= 12), "seed {seed}: idle for 30 s, the followers read the bucket {idle:?} times");
+        let before = [reads(1), reads(2)];
+        c.sql(0, "INSERT INTO t VALUES (3)").await.unwrap();
+        c.sql(0, "CHECKPOINT").await.unwrap(); // (the memtable flushed: a new manifest)
+        for m in 1..3 {
+            c.until(&format!("member {m} reads the flush's manifest"), Duration::from_secs(5), || async { reads(m) > before[m - 1] }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        println!("seed {seed}: idle for 30 s, the followers read the bucket {idle:?} times");
     }
 }
