@@ -9,6 +9,12 @@
 //! its own on its entry (`TableMeta::about`); a view's in its entry (`ddl::StoredView::about` by column, `own` its
 //! own), which `CREATE OR REPLACE VIEW` keeps for the columns still there; a schema's in its entry (`ddl::Schema`).
 //! `SHOW CREATE` writes it back (`objects::about_sql`).
+//!
+//! Every other kind of object, an extension's among them, says what it means and takes tags by one rule over the
+//! registry's kinds (`of_kind`, views design V7): `ALTER <kind> name SET (label = …, synonyms = […], instructions = …) |
+//! RESET (…) | SET TAG … | UNSET TAG …`, kept apart as its comment is (`ab/{family}/{name}`), following a rename and
+//! going with a drop (`objects::follow`). What needs rows (a column's format and unit, a hierarchy) stays the tables' and
+//! views'.
 
 use crate::registry::Section;
 use crate::store::{table_key, About, Lake, TableMeta, TAGS};
@@ -49,6 +55,8 @@ pub enum Part {
     Table,
     View,
     Schema,
+    /// Any other kind of object: a task, a function, a connection (`of_kind`).
+    Object,
 }
 
 impl Part {
@@ -58,19 +66,26 @@ impl Part {
             Part::Table => "table",
             Part::View => "view",
             Part::Schema => "schema",
+            Part::Object => "object",
         }
     }
 }
 
 /// Every part: `label`, `synonyms` and `instructions` may be said of any.
-pub const EVERY: &[Part] = &[Part::Column, Part::Table, Part::View, Part::Schema];
+pub const EVERY: &[Part] = &[Part::Column, Part::Table, Part::View, Part::Schema, Part::Object];
 
 /// The key a change of tags writes beside its object's entry, the time it was made: it moves the catalog's rights version
 /// (`RIGHTS`), so a principal's masks, which step 6's rules draw from tags, are made again.
 pub const TAGGED: &str = "tg/at";
 
 /// The records this file writes beside the objects' entries (`records`).
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "tg/", owner: "about", holds: "when tags last changed (tg/at): a change moves the rights version" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[
+    crate::records::Prefix { prefix: "tg/", owner: "about", holds: "when tags last changed (tg/at): a change moves the rights version" },
+    crate::records::Prefix { prefix: "ab/", owner: "about", holds: "what an object of another kind than a table, a view or a schema means, and its tags (ab/family/name)" },
+];
+
+/// The record that keeps what an object of another kind means (`of_kind`), by its comment's key (`family/name`).
+pub(crate) fn meant_key(noted: &str) -> String { format!("ab/{noted}") }
 
 /// Its prefixes whose records say who may do what (`records::Rights`): a tag can name the columns a rule masks.
 pub const RIGHTS: &[&str] = &["tg/"];
@@ -107,7 +122,7 @@ pub(crate) const COLUMNS: &[(&str, crate::lists::Cell)] = {
 pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
     keys.sort_by_key(|k| k.name);
-    let on = |k: &Key| and_listed(&k.on.iter().map(|p| format!("{}s", p.word())).collect::<Vec<_>>());
+    let on = |k: &Key| and_listed(&k.on.iter().map(|p| match p { Part::Object => "every other kind".into(), p => format!("{}s", p.word()) }).collect::<Vec<_>>());
     keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text", Holds::Texts => "a list of text", Holds::Levels => "columns, coarsest first: 'a > b; c > d'" }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
 
@@ -120,6 +135,8 @@ pub enum On {
     View,
     MaterializedView,
     Schema,
+    /// Another kind, named in `Change::kind` (`of_kind`).
+    Other,
 }
 
 impl On {
@@ -129,6 +146,7 @@ impl On {
             On::View => "VIEW",
             On::MaterializedView => "MATERIALIZED VIEW",
             On::Schema => "SCHEMA",
+            On::Other => "OBJECT",
         }
     }
 
@@ -138,6 +156,7 @@ impl On {
             On::Table | On::MaterializedView => Part::Table,
             On::View => Part::View,
             On::Schema => Part::Schema,
+            On::Other => Part::Object,
         }
     }
 }
@@ -163,6 +182,9 @@ pub struct Change {
     /// (none). `read` makes them `Ddl::KeepView`, which `views::keep` carries out (M5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<(String, Option<String>)>,
+    /// The kind, for `On::Other` (as the registry names it: `task`, `connection`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl Change {
@@ -180,7 +202,11 @@ impl Change {
     /// `ALTER VIEW v ALTER COLUMN c`, `ALTER SCHEMA s`: the statement's object as written.
     fn named(&self) -> String {
         let column = self.column.as_ref().map(|c| format!(" ALTER COLUMN {}", crate::objects::ident(c))).unwrap_or_default();
-        format!("ALTER {} {}{column}", self.on.sql(), self.name)
+        let kind = match (&self.on, &self.kind) {
+            (On::Other, Some(k)) => k.to_uppercase(),
+            _ => self.on.sql().to_string(),
+        };
+        format!("ALTER {kind} {}{column}", self.name)
     }
 }
 
@@ -209,6 +235,62 @@ pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
     Ok(Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]))
 }
 
+/// `ALTER <kind> name SET (…) | RESET (…) | SET TAG … | UNSET TAG …` for every kind of object but those this file reads by
+/// their own entries (`objects::MEANT_ON_ENTRY`): one rule over the registry's kinds (`objects::Kinds`), so an extension's kind takes it
+/// with no edit (views design V7, his yes 12-02). The kind is the longest of the kinds' words that follow ALTER, as COMMENT
+/// ON reads it. A kind's own `SET (…)` and `RESET (…)` stay its own (`ALTER DATABASE b SET (protected = …)`, a
+/// connection's options): the rule takes a list only when every key in it is one of what things mean (`meant`). None:
+/// not one of these (the statement goes on to its kind's reader).
+pub(crate) fn of_kind(r: &crate::registry::Registry, sql: &str) -> Option<Stmt> {
+    if !crate::text::head(sql).eq_ignore_ascii_case("alter") {
+        return None;
+    }
+    let mut w = Words::of(sql)?;
+    w.next(); // (ALTER)
+    let mut kinds: Vec<&'static str> = r.find::<crate::objects::Kinds>()?.0.iter().map(|k| k.name).filter(|k| !crate::objects::MEANT_ON_ENTRY.contains(k)).collect();
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let kind = kinds.into_iter().find(|k| w.begins(&k.split(' ').collect::<Vec<_>>()))?;
+    kind.split(' ').for_each(|_| _ = w.next());
+    let name = w.name().ok()?;
+    let keys = r.find::<Keys>().map(|k| k.all()).unwrap_or_default();
+    if !meaning(&w, keys) {
+        return None;
+    }
+    let c = Change { on: On::Other, kind: Some(kind.to_string()), name, ..Default::default() };
+    Some(match body(&mut w, keys, c) {
+        Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]),
+        Err(e) if e.chain().any(|c| c.is::<crate::codes::Coded>()) => Stmt::of_error(&e, format!("{e:#}")),
+        Err(e) => Stmt::Refused("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)
+    })
+}
+
+/// Is what follows an object's name a change of what it means: `SET TAG`, `UNSET TAG`, or a `SET (…)` or `RESET (…)` each
+/// of whose keys is one of what things mean (`meant`)?
+fn meaning(w: &Words, keys: &[&Key]) -> bool {
+    if ["SET TAG", "SET TAGS", "UNSET TAG", "UNSET TAGS"].iter().any(|p| w.begins(&p.split(' ').collect::<Vec<_>>())) {
+        return true;
+    }
+    let mut look = w.clone();
+    let named: Vec<String> = match () {
+        _ if look.is("set") => match options(look.rest()) {
+            Ok(o) => o.into_iter().map(|(k, _)| k).collect(),
+            Err(_) => return false,
+        },
+        _ if look.is("reset") && look.sym('(') => {
+            let mut named = vec![];
+            while let Ok(k) = look.part() {
+                named.push(k);
+                if !look.sym(',') {
+                    break;
+                }
+            }
+            named
+        }
+        _ => return false,
+    };
+    !named.is_empty() && named.iter().all(|k| meant(keys, k))
+}
+
 fn keys() -> &'static [&'static Key] { crate::registry::get().find::<Keys>().map(|k| k.all()).unwrap_or_default() }
 
 fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
@@ -233,7 +315,12 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
         }
         false => None,
     };
-    let mut c = Change { on, name, column, ..Default::default() };
+    body(w, keys, Change { on, name, column, ..Default::default() })
+}
+
+/// What follows the object (and its column) in `read_in`'s and `of_kind`'s statements: `SET (…)`, `RESET (…)`, `SET TAG …`
+/// or `UNSET TAG …`.
+fn body(w: &mut Words, keys: &[&Key], mut c: Change) -> Result<Change> {
     let form = format!("{} SET (key = value, …) | RESET (key, …)", c.named());
     if ["UNSET", "SET TAG", "SET TAGS"].iter().any(|p| w.begins(&p.split(' ').collect::<Vec<_>>())) {
         tagged(w, &mut c)?;
@@ -438,6 +525,11 @@ const COMMENT: Key = Key { name: "comment", holds: Holds::Text, about: "what COM
 /// said of this part, or an unknown one, names the keys that are.
 fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     let part = c.part();
+    let whose = match (c.on, &c.kind) {
+        (On::Other, Some(k)) => k.as_str(),
+        _ => part.word(),
+    };
+    let whose = format!("{} {whose}'s", if whose.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" });
     if name == COMMENT.name {
         return Ok(&COMMENT);
     }
@@ -446,13 +538,13 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     }
     let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect();
     match keys.iter().find(|k| k.name == name) {
-        Some(k) if k.later.is_none() && !k.on.contains(&part) => Err(crate::codes::coded("42601", format!("{name}: a {}'s meaning takes {}", part.word(), and_listed(&now)))),
+        Some(k) if k.later.is_none() && !k.on.contains(&part) => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
         Some(k) => match k.later {
             Some(when) => Err(crate::codes::coded("0A000", format!("{name}: {when}"))),
             None => Ok(k),
         },
-        None if keys.is_empty() => Err(crate::codes::coded("42601", format!("{name}: a {}'s meaning (label, synonyms, …) comes with the semantic extension, which this node doesn't have", part.word()))),
-        None => Err(crate::codes::coded("42601", format!("{name}: a {}'s meaning takes {}", part.word(), and_listed(&now)))),
+        None if keys.is_empty() => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning (label, synonyms, …) comes with the semantic extension, which this node doesn't have"))),
+        None => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
     }
 }
 
@@ -581,6 +673,9 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     if c.on == On::Schema {
         return schema(lake, c, comment).await;
     }
+    if c.on == On::Other {
+        return other(lake, c, comment).await;
+    }
     let (other, name) = crate::ddl::resolve(lake, &c.name).await?;
     ensure!(other.is_none(), "{name} is an attached lake's: describe it from a node of that lake");
     let materialized = lake.cat.get::<Value>(&crate::views::view_key(&name)).await?.is_some();
@@ -705,10 +800,39 @@ async fn schema(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Resu
     Ok(answer(&c, &name, &s.about, &comment))
 }
 
+/// What an object of another kind means (`of_kind`), on its own record (`meant_key`) beside its comment, under the key
+/// COMMENT ON keeps that by (`objects::noted_as`), in one commit; a meaning all taken off takes the record away.
+async fn other(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Result<Value> {
+    let kind = c.kind.clone().context("the kind of object")?;
+    let Some(noted) = crate::objects::noted_as(lake, &kind, &c.name).await? else {
+        return Err(crate::codes::coded("42704", format!("no {kind} {}", c.name)));
+    };
+    let key = meant_key(&noted);
+    let about = changed(lake.cat.get::<About>(&key).await?.unwrap_or_default(), &c);
+    kept_on_entry(lake, !about.is_empty()).await?;
+    let (mut puts, mut gone) = (vec![], vec![]);
+    match about.is_empty() {
+        true => gone.push(key),
+        false => puts.push((key, crate::store::json(&about))),
+    }
+    if c.tags() {
+        puts.push((TAGGED.into(), crate::store::json(&crate::log::now_ms())));
+    }
+    let (family, name) = noted.split_once('/').context("an object's key")?;
+    match &comment {
+        Some(Some(text)) => puts.push((crate::objects::comment_key(family, name), crate::store::json(text))),
+        Some(None) => gone.push(crate::objects::comment_key(family, name)),
+        None => {}
+    }
+    lake.cat.commit(puts, &gone).await?;
+    Ok(answer(&c, &c.name, &about, &comment))
+}
+
 /// The answer: the object, the column if one, what it means now, and its comment if the change said one.
 fn answer(c: &Change, name: &str, about: &About, comment: &Option<Option<String>>) -> Value {
-    let mut a = match c.on {
-        On::Schema => j!({"schema": name}),
+    let mut a = match (c.on, &c.kind) {
+        (On::Schema, _) => j!({"schema": name}),
+        (On::Other, Some(kind)) => j!({kind: name}),
         _ => j!({"table": name}),
     };
     if let Some(col) = &c.column {
