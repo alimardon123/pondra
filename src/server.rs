@@ -676,7 +676,7 @@ async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Pr
 /// stream from its own node, and the leader serves one stream per follower, not per page. A caller that isn't one of
 /// the nodes (`nodes_own`) gets each change's readable keys only (`for_caller`). Its sign-in revoked or expired, the
 /// stream ends with the commit that does it (`rights::follow_until`).
-async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap) -> Response {
+async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
     let operator = nodes_own(&app).await; // (read now: the stream is polled after this request's scope has ended)
     let header = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
     let need = crate::auth::Auth::needed("/cluster/log", "GET"); // (a superuser's own sign-in, as `guard` lets it follow the stream)
@@ -689,7 +689,19 @@ async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::P
     let start = Frame::Start { term: app.members.leader().n, replicated: cat.replicas > 1 };
     let (recent, rx) = cat.subscribe();
     let live = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.ok().map(|f| (f, rx)) }); // a lagging follower reconnects
-    let frames = futures::stream::iter([start].into_iter().chain(recent)).chain(live).map(move |f| {
+    // (a follower that asks hears the newest manifest too, now and as it changes, after `start`: `Frame::Published`)
+    let asked = query.as_deref().is_some_and(|q| q.split('&').any(|p| p == "published"));
+    let published = asked.then(|| cat.published()).flatten().map(|rx| {
+        futures::stream::unfold((rx, true), |(mut rx, first)| async move {
+            if !first {
+                rx.changed().await.ok()?;
+            }
+            let at = *rx.borrow_and_update();
+            Some((Frame::Published(at), (rx, false)))
+        })
+    });
+    let rest = futures::stream::select(futures::stream::iter(recent).chain(live), futures::stream::iter(published).flatten());
+    let frames = futures::stream::once(async move { start }).chain(rest).map(move |f| {
         let _ = (&streamed, &page);
         Ok::<_, std::io::Error>(for_caller(f, operator).encode())
     });

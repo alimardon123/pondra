@@ -1901,3 +1901,37 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
         println!("seed {seed}: a CTE named twice in a spread union kept {kept_spread} sales rows in {spread} filters over 3 members, one node {kept_here}");
     }
 }
+
+/// A follower's reader asks the bucket for no manifest newer than the one the leader's stream says is the newest, and
+/// reads SlateDB's GC boundary only once a newer one was published (`Kv::heard`). Idle, each follower read both every
+/// second for nothing: 12-02, 4.5 of an idle 3-node lake's 8.7 requests a second. A manifest the leader writes still
+/// reaches them at once: a CHECKPOINT's flush is read by each follower within a few seconds.
+#[tokio::test(start_paused = true)]
+async fn an_idle_followers_reader_asks_the_bucket_nothing_the_leaders_stream_answered() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1), (2)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let reads = |m: usize| c.node(m).map_or(0, |n| n.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let before = [reads(1), reads(2)];
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let idle = [reads(1) - before[0], reads(2) - before[1]];
+        // (6 each on 12-02, about one read in 5 s; polling the bucket every second, each read it 65 times)
+        assert!(idle.iter().all(|&n| n <= 12), "seed {seed}: idle for 30 s, the followers read the bucket {idle:?} times");
+        let before = [reads(1), reads(2)];
+        c.sql(0, "INSERT INTO t VALUES (3)").await.unwrap();
+        c.sql(0, "CHECKPOINT").await.unwrap(); // (the memtable flushed: a new manifest)
+        for m in 1..3 {
+            c.until(&format!("member {m} reads the flush's manifest"), Duration::from_secs(5), || async { reads(m) > before[m - 1] }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        println!("seed {seed}: idle for 30 s, the followers read the bucket {idle:?} times");
+    }
+}

@@ -68,8 +68,11 @@ pub(crate) const FENCED: &str = "fenced out by a newer writer";
 /// What its block caches hold is what it says it holds (`ledger::Charged`: `/metrics`' `catalog_blocks`).
 ///
 /// A follower sees the leader's commits on the leader's stream, and its store's reader polls the bucket beside it (for
-/// what the stream missed, and to let go of what it held inline: `store::FOLLOWER_POLL`). A store that can say when it
-/// changed (a database's notifications) would answer that instead of a poll: a method this trait doesn't have yet.
+/// what the stream missed, and to let go of what it held inline: `store::FOLLOWER_POLL`), asking only for what the leader
+/// says changed (`published`, `heard`). Both are optional: a store that keeps their defaults works as it is, its
+/// readers polling on their own; one that overrides them lets an idle follower ask nothing until the leader says
+/// something changed. A store that can say when it changed itself (a database's notifications, as Postgres's LISTEN)
+/// would answer through the same two methods.
 #[async_trait::async_trait]
 pub(crate) trait Kv: crate::ledger::Charged {
     /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
@@ -105,6 +108,13 @@ pub(crate) trait Kv: crate::ledger::Charged {
     /// None: a store without (a page's catalog is its log, read whole already).
     async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
     async fn close(&self) -> Result<(), Error>;
+    /// A writer: the number of the newest form of the store it left in the bucket (SlateDB's newest manifest, its own
+    /// or its compactor's), which only grows. The leader's stream tells it to its followers (`Frame::Published`), so their
+    /// readers ask the bucket only when it moved (`heard`). None: a store with nothing to tell.
+    fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> { None }
+    /// A reader: the leader's stream says the newest form is `at` (`published`), and the reader asks the bucket for none
+    /// newer than that; None when the stream is down, and it polls the bucket as before.
+    fn heard(&self, _at: Option<u64>) {}
 }
 
 /// One batch's handle: `durable` resolves once the batch is in the bucket.

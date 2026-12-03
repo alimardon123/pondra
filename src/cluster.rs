@@ -609,7 +609,7 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
     // The stream is read by `members::follow`, which a joined page reads the same way. What is this node's alone (its replica
     // log, and the acks that say what it holds) rides on each frame, before the lake takes it.
     let mut term = None; // the leader's term, when its commits are replicated (`Frame::Start`)
-    let frame = move |f: &Frame, _: &Lake| match (f, &replica) {
+    let frame = move |f: &Frame, lake: &Lake| match (f, &replica) {
         (Frame::Start { term: t, replicated }, log) => {
             term = replicated.then_some(*t);
             log.iter().for_each(|log| log.start(*t));
@@ -624,6 +624,7 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
             }
         }
         (Frame::Durable(upto), log) => log.iter().for_each(|log| log.prune(*upto)),
+        (Frame::Published(at), _) => lake.cat.heard(Some(*at)),
         (Frame::Committed(_), _) => {}
     };
     let down_open = down.clone(); // (the stream's: `open` says it is up)
@@ -631,7 +632,8 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
     let open = move || -> futures::future::BoxFuture<'static, std::result::Result<crate::dial::Reply, members::Open>> {
         let (down, node, leader) = (down_open.clone(), node_open.clone(), leader.clone());
         Box::pin(async move {
-            match crate::dial::call(&node, &leader, Call::get("/cluster/log")).await.and_then(crate::dial::Reply::checked) {
+            // (`published`: its reader asks the bucket only for what the leader says is there: `Kv::heard`)
+            match crate::dial::call(&node, &leader, Call::get("/cluster/log?published")).await.and_then(crate::dial::Reply::checked) {
                 Ok(r) => {
                     down.store(false, std::sync::atomic::Ordering::Relaxed);
                     Ok(r)
@@ -640,7 +642,12 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
             }
         })
     };
-    lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, move || down.store(true, std::sync::atomic::Ordering::Relaxed), true));
+    let gone = Arc::downgrade(&lake); // (the stream is down: its reader polls the bucket again)
+    let down = move || {
+        down.store(true, std::sync::atomic::Ordering::Relaxed);
+        gone.upgrade().iter().for_each(|lake| lake.cat.heard(None));
+    };
+    lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, down, true));
 }
 
 /// A client (a connection pool) for calls between nodes, sending `token` (none: unsigned), the `release` it says it runs, and who
