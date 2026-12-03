@@ -254,14 +254,14 @@ fn compiled(bytes: &[u8], sha256: &str) -> Result<Component> {
 }
 
 /// Loads a part from its bytes: compiled (or read from the cache), linked against what this Pondra offers (`OFFERED`), and
-/// asked what it has. A part that imports anything else is refused by the import's name (`needs pondra:http/http@1.0.0,
-/// which this Pondra doesn't offer …`, 0A000: the caller names the extension); one whose `describe()` can't be read is
+/// asked what it has. A part that imports anything else is refused by the import's name and this Pondra's version (`needs
+/// pondra:http/http@1.0.0, which Pondra 1.2.0 doesn't offer …`, 0A000: the caller names the extension); one whose `describe()` can't be read is
 /// refused saying why. Every function of a part that imports the clock is volatile.
 pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     let component = compiled(bytes, sha256)?;
     let imports: Vec<String> = component.component_type().imports(engine()).map(|(import, _)| import.to_string()).collect();
     if let Some(missing) = imports.iter().find(|i| !OFFERED.contains(&i.as_str())) {
-        return Err(coded("0A000", format!("needs {missing}, which this Pondra doesn't offer (it offers {})", OFFERED.join(" and "))));
+        return Err(coded("0A000", format!("needs {missing}, which Pondra {} doesn't offer (it offers {})", env!("CARGO_PKG_VERSION"), OFFERED.join(" and "))));
     }
     let mut linker: Linker<Held> = Linker::new(engine());
     Extension::add_to_linker::<Held, wasmtime::component::HasSelf<Held>>(&mut linker, |held| held)?;
@@ -547,7 +547,7 @@ mod tests {
         assert_eq!(lines[100], "extension clocked: 50 more lines not written (a call writes at most 100)");
         assert!(!words().functions[0].volatile, "a part without the clock keeps describe()'s word");
         let e = load(NEEDS_HTTP, "needs-http-test").unwrap_err();
-        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", "needs pondra:http/http@1.0.0, which this Pondra doesn't offer (it offers pondra:log/log@1.0.0 and pondra:clock/clock@1.0.0)"));
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:http/http@1.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0 and pondra:clock/clock@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
     }
 
     /// `extensions/hello`, written with the kit (`extensions/kit`, E4): its functions over plain Rust values.
@@ -579,6 +579,27 @@ mod tests {
             squares += b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>().iter().flatten().sum::<i64>();
         }
         assert_eq!((batches, squares), (3, 2500 * 2501 * 5001 / 6));
+    }
+
+    /// Each part in tests/fixtures/extensions/released/ was built for an earlier Pondra and stays as it was
+    /// (tools/extension_fixture.sh never writes there): every later build loads it and gets its answers, as the extension
+    /// contract promises (docs/extension-contract.md: "a newer Pondra loads an older extension"). A release adds its own.
+    #[test]
+    fn every_released_part_still_loads_and_answers() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extensions/released");
+        let mut loaded = vec![];
+        for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+            let part = load(&std::fs::read(&path).unwrap(), "released").unwrap_or_else(|e| panic!("{} no longer loads: {e:#}", path.display()));
+            assert!(!part.functions.is_empty(), "{} has functions", path.display());
+            loaded.push(format!("{} {}", part.name, part.version));
+            if part.name == "words" {
+                let text: ArrayRef = Arc::new(StringArray::from(vec![Some("built for 0.33"), None]));
+                let counted = part.call("word_count", &[text], 2).unwrap();
+                assert_eq!(counted.as_any().downcast_ref::<Int64Array>().unwrap(), &Int64Array::from(vec![Some(3), None]));
+            }
+        }
+        loaded.sort();
+        assert!(loaded.contains(&"words 0.1".to_string()), "words 0.1 is kept: {loaded:?}");
     }
 
     #[test]

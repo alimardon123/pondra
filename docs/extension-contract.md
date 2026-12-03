@@ -1,0 +1,57 @@
+# The extension contract
+
+What an installed extension may count on from every Pondra 1.x, how it moves from one release to the next, and how long a
+part that is going away stays. It is the one reference for extension authors and for the core: ADR-075 (accepted 10-24)
+decided the shape, and redesign step 15 builds the rest on it (`designs/redesign/redesign.md`, row 15). Built-in
+extensions, compiled into the binary, are not held to it: they use the registry's Rust, which may change in any release.
+
+## What 1.0 keeps
+
+Kept by every 1.x and checked by `docs/surface.json` (`tools/surface.py`): once the file is promised, a pull request that
+removes or changes one of these fails.
+
+- **The world** `pondra:extension@1.0.0` (`wit/extension.wit`): `describe`, `call`, and in `extension-with-tables`
+  `open`, `next` and `close`. A later world adds exports and keeps these.
+- **Each import at `@1`:** `pondra:log/log@1.0.0` and `pondra:clock/clock@1.0.0` today; `request`, `http`, `secret`,
+  `files` and `settings` as step 15 adds them (`wit/deps/`).
+- **`describe()`'s JSON:** `name`, `version`, and each function's `name`, `arguments`, `returns`, `volatile` and
+  `columns` (each `name` and `type`), a type written as Arrow's `DataType` displays it. The JSON only grows, and a host
+  passes over fields it doesn't know, so an extension may say more than the host it runs on reads.
+- **SQL and the request API**, as ADR-068 keeps them: what an extension says to Pondra through `request@1` is what a
+  client may say through a door.
+
+Not part of the contract: anything in Rust (the registry's types, DataFusion's traits, the sections' code), the catalog's
+keys, and the `/cluster/*` routes. An extension never links Pondra's Rust, which is why no release asks for a rebuild.
+
+## How versions move
+
+- **The rule:** a Pondra loads an extension when it offers every import the extension needs, and calls only the exports
+  it knows (ADR-075 §3).
+- **Backward, always:** a newer Pondra loads an older extension. No 1.x removes an import, an export or a field. The parts
+  in `tests/fixtures/extensions/released/`, each built for an earlier Pondra and never rebuilt, are loaded and called by
+  every build's tests.
+- **Forward, when nothing newer is needed:** an older Pondra loads a newer extension that imports only what it offers;
+  otherwise the refusal names the import it lacks and its own version (`needs pondra:http/http@1.0.0, which Pondra 1.2.0
+  doesn't offer …`).
+- **New powers are additions:** a new capability is a new import; a changed one is an `@2` beside its `@1`, which stays. A
+  new kind of export (an aggregate, a file format) is a new export: a host that doesn't know it loads the rest.
+- **An extension's own version is semver** (`describe()`'s `version`). `INSTALL … VERSION 'v'` asks for one exactly.
+
+## How long a deprecated part lasts
+
+A part of the contract that is deprecated (an import version, an export, a `describe()` field) stays for the rest of its
+major release, and at least 12 months after the release that deprecates it. While it stays it works as before, and an
+extension that uses it gets a notice at `INSTALL` and in `SHOW EXTENSIONS`. It is removed only at the next major release.
+
+## Whose rights a call has
+
+- A call runs with its caller's rights, narrowed to the extension's grants. Nothing an extension does reaches past
+  either.
+- SQL or a request it makes (`request@1`) enters the statement pipeline as its caller, as if the caller had sent it.
+- A job it starts runs as the job's owner, whose rights are checked again each time it runs.
+- `http@1` reaches only the hosts its grants name, through the same check that keeps the doors off private addresses.
+- Grants are given once, at `INSTALL … WITH (network = '…', secrets = '…', files = '…')`. An extension that asks for
+  grants it wasn't given is refused, and the refusal lists the `WITH` to write.
+
+These four are step 15's to build (pieces 15-3 and 15-4); until they are, an installed extension imports only the log
+and the clock, which reach nothing.

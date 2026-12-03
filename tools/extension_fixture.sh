@@ -4,7 +4,9 @@
 # (hello-0.1.wasm, written with the kit, extensions/kit: E4; tools/smoke.py runs it on every platform), and needs-http.wasm
 # from tests/extensions/needs-http.wat (a part needing a capability 1.0 doesn't offer). Needs the wasm32-unknown-unknown target
 # (rustup target add wasm32-unknown-unknown) and wasm-tools (cargo install wasm-tools). Built for the bare target and made a
-# component here, so a part imports only the capabilities it uses: no WASI, as ADR-075 §2 asks.
+# component here, so a part imports only the capabilities it uses: no WASI, as ADR-075 §2 asks. It never writes `released/`:
+# those parts were built for an earlier Pondra and stay as they were, so each build proves it still loads them
+# (docs/extension-contract.md).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 target="${CARGO_TARGET_DIR:-$root/target}/extensions"
