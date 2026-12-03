@@ -25,6 +25,8 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::tree_pass());
         r.section_mut::<crate::passes::Passes>().add(super::rules::pass()); // (Spark's functions that are Pondra's SQL: `rules.rs`)
         r.section_mut::<crate::front::Trees>().add(super::rules::tree_pass());
+        r.section_mut::<crate::passes::Passes>().add(super::generate::pass()); // (a generator's columns, by its source's type: `generate.rs`)
+        r.section_mut::<crate::front::Trees>().add(super::generate::tree_pass());
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::schemas_pass());
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::schemas_tree_pass());
         r.section_mut::<crate::languages::Languages>().add(&crate::sparksql::LANGUAGE);

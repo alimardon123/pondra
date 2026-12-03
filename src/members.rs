@@ -141,7 +141,7 @@ pub async fn follow(
                     match &f {
                         Frame::Change(d) => live.hold(d.clone()),
                         Frame::Committed(upto) => live.commit_upto(*upto),
-                        Frame::Start { .. } | Frame::Durable(_) => {}
+                        Frame::Start { .. } | Frame::Durable(_) | Frame::Published(_) => {}
                     }
                     if resend && relays(&f, &mut relayed) {
                         live.cat.relay(f);
@@ -183,6 +183,7 @@ fn relays(f: &Frame, relayed: &mut Relayed) -> bool {
             relayed.durable = relayed.durable.max(*upto);
             fresh
         }
+        Frame::Published(_) => false, // (the leader's own, to its followers that asked: `Kv::heard`)
         Frame::Start { term, .. } => {
             let changed = relayed.term.replace(*term).is_some_and(|was| was != *term);
             if changed {
