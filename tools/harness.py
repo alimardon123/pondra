@@ -12877,6 +12877,8 @@ def row_filters():
                 "load": copied("w", "40\tus\t0\n", "dee"), "load in": copied("w", "41\teu\t0\n", "dee"),
                 "append": as_(dee, '{"id": 42, "region": "us", "v": 0}\n', path="/append/w?producer=dee-out&seq=1"),
                 "append in": as_(dee, '{"id": 43, "region": "eu", "v": 0}\n', path="/append/w?producer=dee-in&seq=1"),
+                # (/insert takes a query's rows as files, unread one by one: a filter on the rows its writer may insert refuses it)
+                "files": as_(dee, "SELECT 44, 'eu', 0", path="/insert/w?job=dee-files"),
                 "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
     # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
@@ -12890,6 +12892,7 @@ def row_filters():
         and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and refusal in inserted["load"] \
         and inserted["load in"] == "copied" and str(inserted["append"]).startswith("ERROR 403") and refusal in str(inserted["append"]) \
         and "ERROR" not in str(inserted["append in"]) and inserted["after"] == [1, 3, 5, 10, 11, 12, 41, 43] \
+        and str(inserted["files"]).startswith("ERROR 403") and "lets dee insert some rows only" in str(inserted["files"]) \
         and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")

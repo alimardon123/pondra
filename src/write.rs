@@ -2488,7 +2488,19 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
                 None => {
                     match everywhere(app, &table, query, &job, stamped, &to, files || meta.is_none(), &by.scope).await? {
                         Some(f) => f,
-                        None => write_files(lake, &open(session_for(lake, query, "", None, &by.scope).await?), &table, query, &job, stamped).await?,
+                        None => {
+                            let ctx = open(session_for(lake, query, "", None, &by.scope).await?);
+                            match &stored {
+                                // (its writer's other end: the statement's rights, asked as its writer opens, `Ask::Sql`)
+                                Some(m) => {
+                                    let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
+                                    let writer = crate::writer::Writer::with(app, Some(by.clone()), &table, m.clone(), m.rules()?, crate::rules::How::Load, ask)?;
+                                    writer.stage(&ctx, query, &job, stamped).await?
+                                }
+                                // (a table the INSERT makes has no entry yet, so no rules: its rows go as the query gives them)
+                                None => write_files(lake, &ctx, &table, query, &job, stamped).await?,
+                            }
+                        }
                     }
                 }
             };
