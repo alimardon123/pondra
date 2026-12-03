@@ -44,7 +44,11 @@ Where a transaction's 3 ms in the node go (`PONDRA_TRACE_PG=1`): `BEGIN` 0.05 ms
    enforced: a write in such a transaction is refused with 25006. `SHOW transaction_isolation`,
    `transaction_read_only` and their defaults say what runs. REPEATABLE READ takes its snapshot at
    the transaction's first statement that isn't a setting, as Postgres does, not at BEGIN: a commit
-   made between BEGIN and that statement is seen, one made after it isn't (`txn::gate`).
+   made between BEGIN and that statement is seen, one made after it isn't (`txn::gate`). Its statements
+   read every table as of that snapshot, also once a tier round or a file commit has moved later rows
+   into the table's files, as `AT (VERSION => n)` reads it (`query::table_read`, `past::in_snapshot`;
+   amended 12-02: those rows were read, round 7's N3 under load). A table with no past to read so (keyed
+   with a ttl, a merge table, published) refuses the statement then (40001).
 
 2. **In READ COMMITTED each statement reads the newest commit its node sees when the statement
    starts**, with the transaction's own writes over it (the overlay, as now). A row it read and

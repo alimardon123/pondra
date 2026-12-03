@@ -58,26 +58,38 @@ fn alone(expr: &str) -> Option<datafusion::logical_expr::Expr> {
 
 /// A node as the write rules' host (`rules::Host`): a CHECK is planned in `BASE`, and a DEFAULT's values in a session of the
 /// lake's own, where `nextval` is the lake's sequence.
-pub struct Node<'a>(pub &'a crate::store::Lake);
+pub struct Node<'a> {
+    lake: &'a crate::store::Lake,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl<'a> Node<'a> {
+    /// The host of a write on `lake`: `now()` in a DEFAULT is the time its values are worked out.
+    pub fn new(lake: &'a crate::store::Lake) -> Self { Node { lake, at: None } }
+
+    /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
+    /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
+    pub fn at(lake: &'a crate::store::Lake, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { lake, at } }
+}
 
 impl crate::rules::Host for Node<'_> {
     fn base(&self) -> &SessionContext { &BASE }
 
-    async fn values(&self, expr: &str, n: usize) -> Result<ArrayRef> {
+    async fn values(&self, expr: &str, n: usize, t: &datafusion::arrow::datatypes::DataType) -> Result<ArrayRef> {
         let calls = crate::seq::calls(expr);
         // (most DEFAULTs run alone, without a query: `fit::values_of`)
         if !calls {
-            if let Some(values) = alone(expr).map(|e| crate::rules::fit::values_of(&BASE, e, n)).transpose()?.flatten() {
-                return Ok(values);
+            if let Some(values) = alone(expr).map(|e| crate::rules::fit::values_of(&BASE, e, n, self.at)).transpose()?.flatten() {
+                return crate::rules::fit::of_type(values, n, t);
             }
         }
         let ctx = copy();
         if calls {
-            crate::seq::register(&ctx, self.0.arc()); // (an identity's `nextval('t_id_seq')`)
+            crate::seq::register(&ctx, self.lake.arc()); // (an identity's `nextval('t_id_seq')`)
         }
         let batches = ctx.sql(&format!("SELECT {expr} AS v FROM range({n})")).await?.collect().await?;
         let rows: Vec<ArrayRef> = batches.iter().map(|b| b.column(0).clone()).collect();
-        Ok(datafusion::arrow::compute::concat(&rows.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?)
+        crate::rules::fit::strict(&datafusion::arrow::compute::concat(&rows.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?, t)
     }
 }
 
@@ -218,7 +230,7 @@ mod tests {
     #[tokio::test]
     async fn a_defaults_values_alone_are_its_querys() {
         use datafusion::arrow::array::AsArray;
-        let worked = |e: &str| alone(e).and_then(|x| crate::rules::fit::values_of(base(), x, 3).unwrap());
+        let worked = |e: &str| alone(e).and_then(|x| crate::rules::fit::values_of(base(), x, 3, None).unwrap().map(|v| v.into_array(3).unwrap()));
         let queried = |e: String| async move {
             let b = copy().sql(&format!("SELECT {e} AS v FROM range(3)")).await.unwrap().collect().await.unwrap();
             datafusion::arrow::compute::concat(&b.iter().map(|b| b.column(0).as_ref()).collect::<Vec<_>>()).unwrap()

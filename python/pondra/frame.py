@@ -820,6 +820,20 @@ class Frame:
         r = self._con._frame_rows(self)
         return r if isinstance(r, list) else r.to_pylist()
 
+    def rows_behind(self, where=None, limit=None, **cell):
+        """The rows behind this frame's numbers: `WITH q AS (<this query>) SELECT * FROM pondra.rows_behind(q.*)`, the cell's keywords
+        and `where` as its WHERE, `limit` as its LIMIT. Each aggregate column of the frame is a measure of its own rows."""
+        from .client import _cell_condition
+        conditions = [_cell_condition(k, v) for k, v in cell.items()]
+        if where is not None:
+            conditions.append(f"({where})")
+        sql = f"WITH q AS ({self.sql})\nSELECT * FROM pondra.rows_behind(q.*)"
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        return self._con._run(sql, self._params, self._sent).rows()
+
     def item(self):
         """The one value of a one-row, one-column answer."""
         r = self._con._frame_rows(self)
@@ -844,8 +858,8 @@ class Frame:
     def to_view(self, name, temporary=False, materialized=False, replace=None, **options):
         """A view of this frame others read by name: `.sql` files, SQL clients, BI (`db.view(name,
         frame)` is the same). `temporary`: this connection's only; `materialized`: kept up to date
-        as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: window,
-        size_secs, …)."""
+        as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: lateness,
+        refresh, lag, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`)."""
         if options and not materialized:
             raise ValueError(f"{', '.join(options)}: options of a materialized view (materialized=True)")
         if temporary:
@@ -854,8 +868,10 @@ class Frame:
         if self._sent:
             raise ValueError("a view can't keep data sent from Python: write_table it first")
         if materialized:
+            key = options.pop("primary_key", None)
+            key = f" (PRIMARY KEY ({key if isinstance(key, str) else ', '.join(key)}))" if key else ""
             opts = " WITH (" + ", ".join(f"{k} = {_literal(v)}" for k, v in options.items()) + ")" if options else ""
-            self._con._run(f"CREATE MATERIALIZED VIEW {name}{opts} AS {self.sql}", self._params)
+            self._con._run(f"CREATE MATERIALIZED VIEW {name}{key}{opts} AS {self.sql}", self._params)
         else:
             self._con._run(f"CREATE {'OR REPLACE ' if replace is not False else ''}VIEW {name} AS {self.sql}", self._params)
         return self._con.table(name)

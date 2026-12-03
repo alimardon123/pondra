@@ -581,6 +581,10 @@ fn ended(s: &str) -> bool { crate::temp::here().is_some_and(|n| n.at.book.lock()
 /// The session's open transaction's snapshot, if it has one: every read in it is as of then.
 pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
 
+/// The snapshot of this session's REPEATABLE READ transaction, if one is open: each of its statements reads every table as
+/// it was then, whatever was tiered since (`query::table_read`).
+pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable).then_some(t.snapshot)).flatten() }
+
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::here().is_some_and(|n| held(&n.at, &n.name)) }
 

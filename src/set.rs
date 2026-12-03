@@ -31,35 +31,17 @@ pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: 
 /// Is this one of the statements kept here? (`USE`, too: the session's search path, `path.rs`.)
 pub fn is(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase();
-    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "REFRESH" | "USE")
+    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "USE")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
 }
 
-/// What Postgres's tools send that has nothing to do here (dbt and BI tools send both): `ANALYZE
-/// [t]`, since statistics are kept with every write, and `REFRESH MATERIALIZED VIEW v`, since a
-/// view is current as rows arrive. Refused for a name that isn't one.
-async fn current(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Done>> {
-    let name = {
-        let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
-        let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
-        if word(&mut p, "analyze") || word(&mut p, "analyse") {
-            return Ok(Some(Done::Said(Kind::new("ANALYZE"))));
-        }
-        if !word(&mut p, "refresh") {
-            return Ok(None);
-        }
-        ensure!(word(&mut p, "materialized") && word(&mut p, "view"), "REFRESH MATERIALIZED VIEW name");
-        let _ = word(&mut p, "concurrently");
-        crate::text::object(&p.parse_object_name(false)?)
-    };
-    let (other, local) = crate::ddl::resolve(lake, &name).await?;
-    let l = other.as_deref().unwrap_or(lake);
-    let (schema, view) = crate::text::split(&local);
-    let here = crate::ddl::lake_name(l);
-    let found = crate::ddl::listed_for(l, scope).await?.into_iter().any(|t| t.lake == here && t.schema == schema && t.name == view && t.kind == "materialized view");
-    ensure!(found, "REFRESH MATERIALIZED VIEW {name}: there is no materialized view of that name");
-    Ok(Some(Done::Said(Kind::new("REFRESH MATERIALIZED VIEW"))))
+/// What Postgres's tools send that has nothing to do here (dbt and BI tools send it): `ANALYZE [t]`, since statistics
+/// are kept with every write. (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
+fn current(sql: &str) -> Result<Option<Done>> {
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
+    Ok((word(&mut p, "analyze") || word(&mut p, "analyse")).then(|| Done::Said(Kind::new("ANALYZE"))))
 }
 
 /// What a statement kept here comes to.
@@ -76,7 +58,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         crate::routines::heard(crate::answer::Notice::notice(said.notice));
         return Ok(Done::Said(Kind::new(said.tag)));
     }
-    if let Some(done) = current(lake, sql, scope).await? {
+    if let Some(done) = current(sql)? {
         return Ok(done);
     }
     let session = crate::temp::current();
@@ -624,8 +606,23 @@ fn ack() -> String {
 /// What `SHOW ack` adds to the durable promise in a session that asked for it.
 pub const SESSION_DURABLE: &str = " (this session: SET ack = 'durable'; RESET ack for the node's)";
 
+/// The statement `sql` runs when it is an `EXECUTE name(…)` of a statement this session prepared (its PREPARE's, its
+/// parameters not bound: what it does is what counts, `statement::acked`); None for any other text.
+pub fn executed(sql: &str) -> Option<String> {
+    if crate::text::first_words(sql, 1) != ["EXECUTE"] {
+        return None;
+    }
+    let Some(Statement::Execute { name: Some(name), .. }) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop() else { return None };
+    let name = name.to_string().to_lowercase();
+    let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
+    match Parser::parse_sql(&GenericDialect {}, &kept).ok()?.pop()? {
+        Statement::Prepare { statement, .. } => Some(statement.to_string()),
+        _ => None,
+    }
+}
+
 /// Did the current session ask for durable acks (`SET ack = 'durable'`): each write answered once it is in the bucket
-/// (`statement::run`, `App::durable`), whatever its node's `--ack`?
+/// (`statement::acked`, `App::durable`), whatever its node's `--ack`?
 pub fn durable() -> bool { shown("ack").is_some_and(|v| v.trim().eq_ignore_ascii_case("durable")) }
 
 /// The byte budget an `agent` answer is cut to in the current session (`agent_answer_bytes`), if the session sets one.
@@ -795,6 +792,22 @@ mod tests {
             assert!(refused.to_string().contains("(the languages are pondra (Pondra's SQL) or spark (Spark SQL))"), "{refused}");
         });
         at.end(&s);
+    }
+
+    /// An `EXECUTE` is what its PREPARE runs, so a durable session's prepared write waits for the bucket as the write
+    /// does (`statement::acked`); any other text, or a name the session didn't prepare, runs nothing kept.
+    #[tokio::test]
+    async fn an_execute_runs_what_its_session_prepared() {
+        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
+            assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
+            assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
+            assert_eq!(executed("EXECUTE other(6)"), None, "not prepared");
+            assert_eq!(executed("SELECT 1"), None);
+        });
+        at.end(&s);
+        assert_eq!(executed("EXECUTE put(6)"), None, "no session");
     }
 
     #[tokio::test]

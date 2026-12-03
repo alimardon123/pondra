@@ -17,7 +17,7 @@ server = ["lake", "doors", "datafusion/compression"]
 # (designs/page-same-core.md §1). A page is to build it too: the deps here that a page can't build (SlateDB, moka,
 # aws-lc-rs, sysinfo, libc, tonic, tokio-rustls) go behind the platform layer, and `cargo check --no-default-features
 # --features lake` counts what is left.
-lake = ["dep:http", "dep:slatedb", "dep:slatedb-common", "dep:reqwest", "tokio/full", "dep:toml", "dep:chrono-tz", "dep:postgres-types",
+lake = ["dep:http", "dep:slatedb", "dep:slatedb-common", "dep:reqwest", "tokio/full", "dep:toml", "dep:serde_yaml", "dep:chrono-tz", "dep:postgres-types",
         "dep:zstd", "dep:object_store", "dep:object_store_df", "dep:aws-lc-rs", "dep:sysinfo", "dep:libc", "dep:moka",
         "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:tokio-rustls", "dep:rustls-platform-verifier",
         "dep:sha1", "dep:sha2", "dep:hmac", "dep:subtle", "dep:getrandom", "dep:wasmtime"]
@@ -63,6 +63,7 @@ jiter = "0.17" # (a JSON walk that reads only the bytes it needs: `pg_json.rs`; 
 anyhow = "1"
 log = { version = "0.4", optional = true } # (SlateDB's error records, which the command says on stderr: `cli::main`; already in Cargo.lock)
 toml = { version = "0.8", default-features = false, features = ["parse"], optional = true } # pondra.toml (already built for slatedb's figment)
+serde_yaml = { version = "0.9", optional = true } # Apache Ossie's YAML (`ossie.rs`; already built for slatedb's figment)
 bytes = "1"
 uuid = { version = "1", features = ["v4", "v7"] } # (every form: the casts' functions, `pg_casts.rs`, make and check uuids on a page too)
 clap = { version = "4", features = ["derive", "string"], optional = true } # (`string`: flags named at run time, from the settings table)
@@ -77,6 +78,7 @@ http = { version = "1", optional = true } # (an AWS catalog's requests signed by
 datafusion-functions-json = "0.55" # json_get(…), ->, ->> over JSON strings (Kafka raw values, semi-structured columns)
 datafusion-spark = "55.1" # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+quick-xml = { version = "0.41", default-features = false } # (Spark's xpath functions read XML: sparksql/xpath.rs; already built for object_store's bucket listings)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 csv-core = "0.1.13" # (the CSV reader Arrow reads with: a COPY INTO refusal's line is found by reading the file as it does)
 postgres-types = { version = "0.2", optional = true } # (DECIMAL as NUMERIC over the Postgres protocol; already built for pgwire)

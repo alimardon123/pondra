@@ -91,6 +91,15 @@ rows' old versions, back through earlier replaces, and `RESTORE` to then works w
 the same. Once it is gone (its retention ended, or UNDROP took it back), that moment is refused,
 saying so. A clone's past starts at the clone.
 
+A view is read at a moment too (`v AT (…)`, 2026-12-02, V4 of the views design): its query as it
+is now, with every table, materialized view and view in it read at the one moment, worked out once
+(a version as given; a time or an offset to the microsecond). Each table in it gets a name of its
+own within the view, registered for the view's plan alone and guarded as a plain read of the view
+guards it, so a user granted the view alone is refused at its base table, as a plain read is. A
+table's own `AT` inside the view keeps its moment. A view of files or a topic, which keep no past, a
+temporary or system table in it, and another database's table by this database's version are
+refused by name: read it `AT (TIMESTAMP => …)`, which that database's tables take.
+
 **4. `RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF`, Delta's words) is one MERGE**
 from `t AT (…)` (`past::restore`, where SQL comes in, so every door has it): matched by `_row_id`, a
 row whose values differ gets the old ones (and keeps its id), a row made since goes (`WHEN NOT

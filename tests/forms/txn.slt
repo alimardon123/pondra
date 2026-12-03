@@ -313,3 +313,55 @@ SELECT id, v FROM a ORDER BY id
 ----
 1 x
 3 kept
+
+# The same swap by three renames in a transaction (alter.slt), the first's rows sent to files (a rename there and back
+# at once) and the second's after them still in the log: at COMMIT each name reads the rows of the table that has it now,
+# not those the other wrote under it before.
+statement ok
+CREATE TABLE pc (n INT)
+
+statement ok
+CREATE TABLE qc (n INT)
+
+statement ok
+INSERT INTO pc VALUES (1)
+
+statement ok
+ALTER TABLE pc RENAME TO pc0
+
+statement ok
+ALTER TABLE pc0 RENAME TO pc
+
+statement ok
+INSERT INTO qc VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE pc RENAME TO pc_tmp
+
+statement ok
+ALTER TABLE qc RENAME TO pc
+
+statement ok
+ALTER TABLE pc_tmp RENAME TO qc
+
+statement ok
+COMMIT
+
+query I
+SELECT n FROM qc
+----
+1
+
+query I
+SELECT n FROM pc
+----
+2
+
+statement ok
+DROP TABLE pc
+
+statement ok
+DROP TABLE qc

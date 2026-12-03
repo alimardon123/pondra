@@ -233,7 +233,7 @@ Other ways to see a change as it happens:
 | A materialized view's row on another node | When that node sees the row it comes from (another node, above) | A view's row commits with the rows it comes from |
 | A stream-join pair | 14 ms median after the second row's acknowledgement (24 ms at worst) | |
 
-A window view's `_final` table gets each window once, when the watermark passes its end. The
+A view whose query ends `EMIT FINAL` gets each window once, when the watermark passes its end. The
 watermark is the newest event time in the stream, less the lateness you allow.
 
 <Aside type="caution">
