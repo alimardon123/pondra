@@ -91,9 +91,6 @@ SELECT patindex('%b%', 'abc')
 statement error 42883 write to_char
 SELECT datename(month, DATE '2024-01-01')
 
-statement error 42883 write CAST
-SELECT to_number('12')
-
 statement error 42883 write regexp_extract
 SELECT regexp_substr('abc', 'b')
 

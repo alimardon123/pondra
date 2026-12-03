@@ -44,7 +44,6 @@ pub(crate) static OURS: &[RefusedName] = &[
     ours("stuff", "{} is SQL Server's: write overlay(s PLACING x FROM start FOR n)"),
     ours("patindex", "{} is SQL Server's: write regexp_instr(s, re), a regular expression in place of LIKE's % and _"),
     ours("datename", "{} is SQL Server's: write to_char(d, '%B') for a month's name, or dayname(d) for a weekday's"),
-    ours("to_number", "{} is Snowflake's: write CAST(s AS DECIMAL(38, 0))"),
     ours("regexp_substr", "{} is Snowflake's: write regexp_extract(s, re)"),
 ];
 
@@ -55,10 +54,12 @@ pub(crate) static OURS: &[RefusedName] = &[
 pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterator<Item = &'a str>) -> datafusion::error::DataFusionError {
     use datafusion::{common::{Column, Diagnostic, SchemaError}, error::DataFusionError};
     // (a column named alone that isn't there: the ones that are, and the one it may have meant, named as a query writes
-    // them, `category` and not `'foods.csv'.category`, where no other has that name)
+    // them, `category` and not `s.category`, where no other has that name)
     if let DataFusionError::SchemaError(s, _) = e.find_root() {
         let SchemaError::FieldNotFound { field, valid_fields } = s.as_ref() else { return e };
-        let alone = |c: &Column| valid_fields.iter().filter(|o| o.name == c.name).count() == 1;
+        // (a file's columns keep its name, which says what was read: `rights::said` writes it as SQL does)
+        let file = |c: &Column| c.relation.as_ref().is_some_and(|r| r.table().starts_with("ext:") || r.table().contains(['/', '.']));
+        let alone = |c: &Column| !file(c) && valid_fields.iter().filter(|o| o.name == c.name).count() == 1;
         if field.relation.is_some() || !valid_fields.iter().any(|c| c.relation.is_some() && alone(c)) {
             return e;
         }
@@ -118,7 +119,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("rlike", 2) => format!("regexp_like({}, {})", a[0], a[1]),
         ("editdistance", 2) => format!("levenshtein({}, {})", a[0], a[1]),
         ("to_varchar", 1) => format!("CAST({} AS VARCHAR)", a[0]),
-        ("to_varchar", 2) => format!("to_char({}, {})", a[0], a[1]),
         ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE {0} / {1} END", a[0], a[1]),
         ("dayname", 1) => format!("to_char({}, '%A')", a[0]),
         ("n_unique", 1) => format!("count(DISTINCT {})", a[0]),
@@ -521,12 +521,16 @@ mod tests {
         assert!(said("len").ends_with("Invalid function 'len'.\nDid you mean 'length'?"), "{}", said("len"));
         assert!(said("nope").ends_with("Invalid function 'nope'."), "{}", said("nope"));
         assert_eq!(hinted(unknown("len"), names).diagnostic().and_then(|d| d.span), span, "where it stood");
-        let field = |r: Option<&str>, n: &str| match r { Some(r) => Column::new(Some(r), n), None => Column::new_unqualified(n) };
-        let missing = |f: Column| DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: Box::new(f), valid_fields: vec![field(Some("foods.csv"), "id"), field(Some("foods.csv"), "category")] }), Box::new(None));
-        let plain = hinted(missing(field(None, "categry")), names).to_string();
+        let field = |r: Option<&str>, n: &str| match r { Some(r) => Column::new(Some(datafusion::common::TableReference::bare(r)), n), None => Column::new_unqualified(n) };
+        let missing = |r: &str, f: Column| DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: Box::new(f), valid_fields: vec![field(Some(r), "id"), field(Some(r), "category")] }), Box::new(None));
+        let plain = hinted(missing("s", field(None, "categry")), names).to_string();
         assert!(plain.contains("Did you mean 'category'?") && plain.contains("Valid fields are id, category."), "{plain}");
-        let qualified = hinted(missing(field(Some("foods.csv"), "categry")), names).to_string();
-        assert!(qualified.contains("foods.csv"), "named qualified, hinted so: {qualified}");
+        let qualified = hinted(missing("s", field(Some("s"), "categry")), names).to_string();
+        assert!(qualified.contains("s.category"), "named qualified, hinted so: {qualified}");
+        for file in ["'foods.csv'", "ext:9f2c"] {
+            let named = hinted(missing(file, field(None, "categry")), names).to_string();
+            assert!(named.contains(file) && !named.contains("are id, category"), "a file's columns keep its name: {named}");
+        }
     }
 
     fn said(sql: &str) -> Option<String> { try_said(sql).unwrap() }

@@ -1394,7 +1394,6 @@ Each function name here is refused where it is called, with the function to call
 | `stuff` | `STUFF is SQL Server's: write overlay(s PLACING x FROM start FOR n)` (`42883`) |
 | `timestamp_add` | `TIMESTAMP_ADD is BigQuery's: write ts + INTERVAL 1 HOUR` (`42883`) |
 | `timestamp_sub` | `TIMESTAMP_SUB is BigQuery's: write ts - INTERVAL 1 HOUR` (`42883`) |
-| `to_number` | `TO_NUMBER is Snowflake's: write CAST(s AS DECIMAL(38, 0))` (`42883`) |
 | `try_parse_json` | `TRY_PARSE_JSON is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')` (`42883`) |
 | `try_to_date` | `TRY_TO_DATE is Snowflake's: write TRY_CAST(s AS DATE)` (`42883`) |
 | `try_to_decimal` | `TRY_TO_DECIMAL is Snowflake's: write TRY_CAST(s AS DECIMAL(38, 0))` (`42883`) |
