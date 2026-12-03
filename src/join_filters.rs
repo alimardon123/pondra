@@ -1,9 +1,9 @@
 //! Join filters across nodes (redesign step 11, piece 11.8): what a shuffled join's build side hashed, summed up by
 //! each member as it hashes it (`Keys`), merged by the coordinator into one (`Keys::merge`), and made into one filter
 //! for the probe side's scans on every member (`Keys::filter`): per key column, its least and greatest value, and the
-//! keys themselves while they are few. A member's own join filter never reaches a scan whose rows are shuffled (its
-//! build side holds only its own partitions' keys); this one holds every member's, so it drops only probe rows that
-//! can't match anywhere.
+//! keys themselves while they are few, or a Bloom filter of them while they are many (`Bloom`). A member's own join
+//! filter never reaches a scan whose rows are shuffled (its build side holds only its own partitions' keys); this one
+//! holds every member's, so it drops only probe rows that can't match anywhere (and a Bloom filter's few false hits).
 use anyhow::Result;
 use base64::Engine;
 use datafusion::arrow::array::{Array, ArrayRef};
@@ -57,22 +57,28 @@ pub(crate) fn allowed(j: &HashJoinExec) -> bool {
 /// The top of a probe side's step: it offers its join's merged filter to the scans below it, in DataFusion's Post phase
 /// of filter pushdown, as a join offers its own (`offered`), and keeps back the rows that pass none of it itself, so
 /// what a scan couldn't prune (a row group whose keys span the build's) is still not shuffled.
+///
+/// With `wait`, it reads nothing until its filter is complete (or `wait` has passed): a build side expected small
+/// against its probe (`waits`) is in before long, and filtered, the probe sends a few of its rows, not all of them.
+/// TPC-H q22 at SF10 on 3 nodes, 12-03: 63 K customers built, and all 15 M orders shuffled to probe them.
 #[derive(Debug)]
 pub(crate) struct OfferExec {
     input: Arc<dyn ExecutionPlan>,
     filter: Arc<DynamicFilterPhysicalExpr>,
+    wait: Option<std::time::Duration>,
 }
 
-/// `top` with `filter` offered to its scans (pushed down once, by DataFusion's own rule, under `config`).
-pub(crate) fn offered(top: Arc<dyn ExecutionPlan>, filter: Arc<DynamicFilterPhysicalExpr>, config: &datafusion::common::config::ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+/// `top` with `filter` offered to its scans (pushed down once, by DataFusion's own rule, under `config`), read once
+/// it is complete when `wait` is given (at most that long).
+pub(crate) fn offered(top: Arc<dyn ExecutionPlan>, filter: Arc<DynamicFilterPhysicalExpr>, wait: Option<std::time::Duration>, config: &datafusion::common::config::ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
-    let offer: Arc<dyn ExecutionPlan> = Arc::new(OfferExec { input: top, filter });
+    let offer: Arc<dyn ExecutionPlan> = Arc::new(OfferExec { input: top, filter, wait });
     Ok(datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(offer, config)?)
 }
 
 impl DisplayAs for OfferExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "OfferExec: filter={}", self.filter)
+        write!(f, "OfferExec: filter={}{}", self.filter, if self.wait.is_some() { ", waits for it" } else { "" })
     }
 }
 
@@ -85,11 +91,18 @@ impl ExecutionPlan for OfferExec {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(OfferExec { input: children[0].clone(), filter: self.filter.clone() }))
+        Ok(Arc::new(OfferExec { input: children[0].clone(), filter: self.filter.clone(), wait: self.wait }))
     }
     fn execute(&self, partition: usize, ctx: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
-        let (rows, filter) = (self.input.execute(partition, ctx)?, self.filter.clone());
-        let schema = rows.schema();
+        let (input, filter, wait, schema) = (self.input.clone(), self.filter.clone(), self.wait, self.input.schema());
+        // (its scans opened after the wait: they prune by the filter as it is then)
+        let rows = futures::TryStreamExt::try_flatten(futures::stream::once(async move {
+            if let Some(wait) = wait {
+                let _ = tokio::time::timeout(wait, filter.wait_complete()).await;
+            }
+            input.execute(partition, ctx)
+        }));
+        let filter = self.filter.clone();
         // (read for each batch: steps at once, the keys may come while it runs, `spmd::told`)
         let kept = futures::StreamExt::map(rows, move |b| {
             let (b, now) = (b?, filter.current()?);
@@ -115,12 +128,15 @@ impl ExecutionPlan for OfferExec {
 
 /// A member's `Keys` as its step's reply carries them to the coordinator, and the coordinator's merge to the members:
 /// each key column's least and greatest value (none: no key of it hashed), and the listed keys, every value in
-/// `crate::bounds`' encoding (base64), as the catalog's file bounds are.
+/// `crate::bounds`' encoding (base64), as the catalog's file bounds are; or, where there are too many to list, their
+/// Bloom filter's bits (base64 of its words, little-endian).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Sent {
     pub bounds: Vec<Option<(String, String)>>,
     #[serde(default)]
     pub list: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom: Option<String>,
 }
 
 fn put(v: &ScalarValue) -> Option<String> {
@@ -132,20 +148,30 @@ fn got(s: &str, t: &DataType) -> Option<ScalarValue> {
 }
 
 /// What a build side hashed, by key column: the least and greatest value (nulls never match a key, so they don't
-/// count), and the keys themselves while they come to at most `cap` bytes, for a one-column key only (an in-list takes
-/// one expression).
+/// count), the keys themselves while they come to at most `cap` bytes, for a one-column key only (an in-list takes
+/// one expression), and a Bloom filter of the keys, of any columns (`Bloom`; none once too full to drop much).
 pub(crate) struct Keys {
     bounds: Vec<(MinAccumulator, MaxAccumulator)>,
     list: Option<Vec<ArrayRef>>,
     bytes: usize,
     cap: usize,
+    bloom: Option<Bloom>,
+    count: usize,
+    members: usize,
 }
 
 impl Keys {
-    /// None hashed yet, of key columns of `types`, listing keys up to `cap` bytes.
+    /// None hashed yet, of key columns of `types`, listing keys up to `cap` bytes. Its Bloom filter is sized, when sent,
+    /// for its keys on each of `members` members (`with_members`; one by default).
     pub(crate) fn new(types: &[datafusion::arrow::datatypes::DataType], cap: usize) -> Result<Keys> {
         let bounds = types.iter().map(|t| Ok((MinAccumulator::try_new(t)?, MaxAccumulator::try_new(t)?))).collect::<Result<_>>()?;
-        Ok(Keys { bounds, list: (types.len() == 1 && cap > 0).then(Vec::new), bytes: 0, cap })
+        Ok(Keys { bounds, list: (types.len() == 1 && cap > 0).then(Vec::new), bytes: 0, cap, bloom: Some(Bloom::new(Bloom::MOST)), count: 0, members: 1 })
+    }
+
+    /// As it is, its Bloom filter sized for `members` members' keys, each about as many as its own.
+    pub(crate) fn with_members(mut self, members: usize) -> Keys {
+        self.members = members.max(1);
+        self
     }
 
     /// The key columns of a batch it hashed.
@@ -153,6 +179,12 @@ impl Keys {
         for ((min, max), c) in self.bounds.iter_mut().zip(columns) {
             min.update_batch(std::slice::from_ref(c))?;
             max.update_batch(std::slice::from_ref(c))?;
+        }
+        if let Some(bloom) = self.bloom.as_mut() {
+            self.count += bloom.insert(columns)?;
+            if self.count > Bloom::MOST / Bloom::BITS_A_KEY * 4 {
+                self.bloom = None; // (a quarter of the bits a key at its most: too full to drop much, and not hashed on)
+            }
         }
         if let (Some(list), [c]) = (self.list.as_mut(), columns) {
             // (its keys copied out, nulls left: a batch's column may hold a buffer far bigger than its rows, a filter's or
@@ -168,12 +200,23 @@ impl Keys {
         Ok(())
     }
 
-    /// Another member's, for the same join: the bounds of both, and both lists while together they stay under the cap.
+    /// Another member's, for the same join: the bounds of both, both lists while together they stay under the cap, and
+    /// both Bloom filters, one made of a list's keys where a member listed them all and sent none.
     pub(crate) fn merge(&mut self, other: Keys) -> Result<()> {
         for ((min, max), (mut omin, mut omax)) in self.bounds.iter_mut().zip(other.bounds) {
             min.merge_batch(&[omin.evaluate()?.to_array()?])?;
             max.merge_batch(&[omax.evaluate()?.to_array()?])?;
         }
+        self.count += other.count;
+        self.bloom = match (self.bloom.take(), other.bloom) {
+            (Some(mut a), Some(b)) => {
+                a.or(b);
+                Some(a)
+            }
+            (Some(mut a), None) => other.list.as_ref().map(|list| list.iter().try_for_each(|k| a.insert(std::slice::from_ref(k)).map(|_| ()))).transpose()?.map(|_| a),
+            (None, Some(mut b)) => self.list.as_ref().map(|list| list.iter().try_for_each(|k| b.insert(std::slice::from_ref(k)).map(|_| ()))).transpose()?.map(|_| b),
+            (None, None) => None,
+        };
         self.bytes += other.bytes;
         self.list = match (self.list.take(), other.list) {
             (Some(mut list), Some(more)) if self.bytes <= self.cap => {
@@ -187,8 +230,9 @@ impl Keys {
 
     /// The filter for the probe side's key expressions `probe` (in the build side's key order), over `schema`: each
     /// key between its least and greatest value, and in the list when there is one of at most `distinct` keys (the
-    /// shapes DataFusion's pruning knows: not BETWEEN, not a struct IN; its own cap on an in-list's keys). False when no
-    /// key was hashed on any member: no probe row can match.
+    /// shapes DataFusion's pruning knows: not BETWEEN, not a struct IN; its own cap on an in-list's keys), or else in
+    /// the Bloom filter while it is half empty or more (one made of the list when only it came). False when no key was
+    /// hashed on any member: no probe row can match.
     pub(crate) fn filter(&mut self, probe: &[Arc<dyn PhysicalExpr>], schema: &Schema, distinct: usize) -> Result<Arc<dyn PhysicalExpr>> {
         let mut parts: Vec<Arc<dyn PhysicalExpr>> = vec![];
         for ((min, max), key) in self.bounds.iter_mut().zip(probe) {
@@ -213,7 +257,20 @@ impl Keys {
                 let mut keys: Vec<ScalarValue> = keys.into_iter().collect();
                 keys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)); // (the same filter on every member, run after run)
                 parts.push(Arc::new(InListExpr::try_new_from_array(key.clone(), ScalarValue::iter_to_array(keys)?, false, schema)?));
+                return Ok(parts.into_iter().reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::And, b)) as Arc<dyn PhysicalExpr>).unwrap_or_else(|| lit(true)));
             }
+        }
+        let bloom = match (&self.bloom, &self.list) {
+            (Some(b), _) => Some(b.clone()),
+            (None, Some(list)) => {
+                let mut b = Bloom::new(Bloom::sized(list.iter().map(|a| a.len()).sum::<usize>()));
+                list.iter().try_for_each(|k| b.insert(std::slice::from_ref(k)).map(|_| ()))?;
+                Some(b)
+            }
+            (None, None) => None,
+        };
+        if let Some(b) = bloom.filter(|b| b.useful()) {
+            parts.push(Arc::new(BloomExpr { keys: probe.to_vec(), bloom: Arc::new(b) }));
         }
         Ok(parts.into_iter().reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::And, b)) as Arc<dyn PhysicalExpr>).unwrap_or_else(|| lit(true)))
     }
@@ -246,7 +303,15 @@ impl Keys {
             }
             None => None,
         };
-        Ok(Some(Sent { bounds, list }))
+        // (its Bloom filter only where its keys aren't all listed: a list makes one again, `merge`, `filter`)
+        let bloom = match (&list, self.bloom.as_mut()) {
+            (None, Some(b)) => {
+                b.fold(Bloom::sized(self.count * self.members));
+                b.useful().then(|| b.sent())
+            }
+            _ => None,
+        };
+        Ok(Some(Sent { bounds, list, bloom }))
     }
 
     /// What the wire carried, for key columns of `types`, listing up to `cap` bytes. None where a value doesn't read as
@@ -276,6 +341,7 @@ impl Keys {
             }
             _ => None,
         };
+        keys.bloom = sent.bloom.as_deref().and_then(Bloom::got);
         Ok(Some(keys))
     }
 
@@ -283,6 +349,160 @@ impl Keys {
     #[cfg(test)]
     fn bounds(&mut self) -> Result<Vec<(ScalarValue, ScalarValue)>> {
         self.bounds.iter_mut().map(|(min, max)| Ok((min.evaluate()?, max.evaluate()?))).collect()
+    }
+}
+
+/// A Bloom filter of a build side's keys: `HASHES` bits a key in a power of two of bits, each bit's place the low bits of
+/// the key's hash plus a multiple of its high ones (DataFusion's fixed-seed `create_hashes`: the same on every member and
+/// for the probe side's rows, whatever the key's columns). Folded in half it is the filter of half the bits (a place is
+/// a sum's low bits, and half of them are the low bits of half), so members' filters of different sizes merge (`or`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Bloom {
+    words: Vec<u64>,
+}
+
+impl Bloom {
+    /// Its bits a key, where it is sized for them (`sized`): one in about 200 keys not hashed passes.
+    const BITS_A_KEY: usize = 16;
+    /// The most bits one has (1 MiB): 2 M keys and more fill half of it.
+    const MOST: usize = 1 << 23;
+    const LEAST: usize = 1 << 12;
+    const HASHES: u64 = 3;
+
+    fn new(bits: usize) -> Bloom {
+        Bloom { words: vec![0; bits / 64] }
+    }
+
+    /// The bits a filter of `keys` keys has: a power of two between `LEAST` and `MOST`.
+    fn sized(keys: usize) -> usize {
+        keys.saturating_mul(Self::BITS_A_KEY).next_power_of_two().clamp(Self::LEAST, Self::MOST)
+    }
+
+    fn bits(&self) -> u64 {
+        self.words.len() as u64 * 64
+    }
+
+    fn state() -> datafusion::common::hash_utils::RandomState {
+        datafusion::common::hash_utils::RandomState::with_seed(0x706f_6e64_7261) // ("pondra")
+    }
+
+    /// Each row's hash of `columns`, and whether it has a key (no column null: a null matches nothing).
+    fn hashes(columns: &[ArrayRef]) -> Result<(Vec<u64>, Option<datafusion::arrow::buffer::NullBuffer>)> {
+        let rows = columns.first().map_or(0, |c| c.len());
+        let mut hashes = vec![0; rows];
+        datafusion::common::hash_utils::create_hashes(columns, &Self::state(), &mut hashes)?;
+        let nulls = columns.iter().fold(None, |all: Option<datafusion::arrow::buffer::NullBuffer>, c| datafusion::arrow::buffer::NullBuffer::union(all.as_ref(), c.logical_nulls().as_ref()));
+        Ok((hashes, nulls))
+    }
+
+    /// Hash `h`'s `i`th bit's place in `bits` bits.
+    fn place(h: u64, i: u64, bits: u64) -> usize {
+        (h.wrapping_add(i.wrapping_mul((h >> 32) | 1)) & (bits - 1)) as usize
+    }
+
+    /// The keys of `columns` (a row with a null in any of them is none), how many it took.
+    fn insert(&mut self, columns: &[ArrayRef]) -> Result<usize> {
+        let (hashes, nulls) = Self::hashes(columns)?;
+        let mut took = 0;
+        for (i, h) in hashes.into_iter().enumerate() {
+            if nulls.as_ref().is_none_or(|n| n.is_valid(i)) {
+                let bits = self.bits();
+                for k in 0..Self::HASHES {
+                    let at = Self::place(h, k, bits);
+                    self.words[at / 64] |= 1 << (at % 64);
+                }
+                took += 1;
+            }
+        }
+        Ok(took)
+    }
+
+    fn holds(&self, h: u64) -> bool {
+        let bits = self.bits();
+        (0..Self::HASHES).all(|k| {
+            let at = Self::place(h, k, bits);
+            self.words[at / 64] & (1 << (at % 64)) != 0
+        })
+    }
+
+    /// Folded to `bits` bits, where it has more.
+    fn fold(&mut self, bits: usize) {
+        while self.words.len() > (bits / 64).max(1) {
+            let half = self.words.len() / 2;
+            let (low, high) = self.words.split_at_mut(half);
+            low.iter_mut().zip(high.iter()).for_each(|(l, h)| *l |= h);
+            self.words.truncate(half);
+        }
+    }
+
+    /// Both its keys and `other`'s, in the smaller's bits.
+    fn or(&mut self, mut other: Bloom) {
+        let bits = self.words.len().min(other.words.len()) * 64;
+        self.fold(bits);
+        other.fold(bits);
+        self.words.iter_mut().zip(other.words).for_each(|(a, b)| *a |= b);
+    }
+
+    /// Whether it drops enough to be worth a probe row's hash: half of its bits or fewer set (one row in eight not
+    /// hashed then passes, at most).
+    fn useful(&self) -> bool {
+        self.words.iter().map(|w| w.count_ones() as u64).sum::<u64>() * 2 <= self.bits()
+    }
+
+    fn sent(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())
+    }
+
+    /// What `sent` made, where it reads as one.
+    fn got(s: &str) -> Option<Bloom> {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+        let words: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
+        (bytes.len() % 8 == 0 && words.len().is_power_of_two()).then_some(Bloom { words })
+    }
+}
+
+/// A probe row's keys (`keys`, in the build side's key order) in a build side's Bloom filter: false where they aren't,
+/// or where one is null.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BloomExpr {
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+    bloom: Arc<Bloom>,
+}
+
+impl std::fmt::Display for BloomExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let keys: Vec<String> = self.keys.iter().map(|k| k.to_string()).collect();
+        write!(f, "bloom({}, {} KB)", keys.join(", "), self.bloom.bits() / 8 / 1024)
+    }
+}
+
+impl PhysicalExpr for BloomExpr {
+    fn data_type(&self, _: &Schema) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn nullable(&self, _: &Schema) -> datafusion::error::Result<bool> {
+        Ok(false)
+    }
+
+    fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        let rows = batch.num_rows();
+        let columns = self.keys.iter().map(|k| k.evaluate(batch)?.into_array(rows)).collect::<datafusion::error::Result<Vec<_>>>()?;
+        let (hashes, nulls) = Bloom::hashes(&columns).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+        let kept = datafusion::arrow::buffer::BooleanBuffer::collect_bool(rows, |i| nulls.as_ref().is_none_or(|n| n.is_valid(i)) && self.bloom.holds(hashes[i]));
+        Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(datafusion::arrow::array::BooleanArray::new(kept, None))))
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        self.keys.iter().collect()
+    }
+
+    fn with_new_children(self: Arc<Self>, keys: Vec<Arc<dyn PhysicalExpr>>) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(BloomExpr { keys, bloom: self.bloom.clone() }))
+    }
+
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self}")
     }
 }
 

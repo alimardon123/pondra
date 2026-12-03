@@ -1511,7 +1511,8 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
 /// A run of steps' cells (`cells`, each a step and a member), all at once (`runs`), answered in cell order. As the last
 /// member's part of a join's build step answers, the members' keys merged are told to every member running the join's
 /// probe step in the same run (`tell`, step 11.8b): its scans prune what they have not read yet by them, and its rows not
-/// yet sent are dropped. No step waits for them; a build step that failed tells nothing.
+/// yet sent are dropped. A probe step that waits for them (`waits`) is told too where there are none (a member said
+/// nothing, or a build part failed), and then reads unfiltered.
 async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &std::ops::Range<usize>, runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
     use futures::StreamExt;
     let mut outs: Vec<Option<Result<(String, Vec<Spill>)>>> = (0..cells.len()).map(|_| None).collect();
@@ -1529,12 +1530,13 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
                     if built.clone().any(|o| o.is_none()) {
                         return true; // (a member's part still running)
                     }
-                    let Some(keys) = built.by_ref().map(Option::flatten).collect::<Option<Vec<&str>>>() else { return false }; // (one failed)
-                    if let Ok(Some(merged)) = merged_keys(job, f, keys.into_iter()) {
+                    let keys = built.by_ref().map(Option::flatten).collect::<Option<Vec<&str>>>(); // (None: one failed)
+                    let merged = keys.and_then(|keys| merged_keys(job, f, keys.into_iter()).ok().flatten());
+                    if merged.is_some() {
                         crate::metrics::add(&lake.node.metrics.join_filters, 1);
-                        let probe = f.probe;
-                        telling.push(async move { tell(lake, job, here, hosts, probe, &merged).await });
                     }
+                    let probe = f.probe;
+                    telling.push(async move { tell(lake, job, here, hosts, probe, merged.as_ref()).await });
                     false
                 });
             }
@@ -2327,15 +2329,31 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     let top = match job.probes.get(&sh.step) {
         None => datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?,
         Some(filter) => {
+            let mut wait = None;
             match sh.filters.iter().find(|(k, _)| *k == sh.step) {
                 Some((_, sent)) => give(job, sh.step, Some(sent))?,
                 None if !sh.streamed => filter.mark_complete(),
-                None => {}
+                None => wait = (!sh.again && !sh.stands_in && waits(job, sh.step)).then_some(KEYS_WAITED),
             }
-            crate::join_filters::offered(top, filter.clone(), &config)?
+            crate::join_filters::offered(top, filter.clone(), wait, &config)?
         }
     };
     Ok(crate::keys_below::KeysUnused.optimize(top, &config)?)
+}
+
+/// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
+/// have, reading them as they come.
+const KEYS_WAITED: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether streamed probe step `step` waits for its join's merged build keys before it reads (`join_filters::OfferExec`):
+/// when its build step runs at once with it (`segments`: the coordinator tells it once that step is in, `built`), and
+/// the plan expects the build side to fit a Bloom filter that drops much (2 M rows or fewer) and the probe side to be
+/// four times its size or more. The build then answers before long, and a probe filtered by it sends few of its rows.
+fn waits(job: &Job, step: usize) -> bool {
+    let Some(f) = job.filters.iter().find(|f| f.probe == step) else { return false };
+    let together = segments(&job.joins, job.exchanges.len()).iter().any(|r| r.contains(&f.build) && r.contains(&f.probe));
+    let rows = |k: usize| job.exchanges[k].plan.partition_statistics(None).ok().and_then(|s| s.num_rows.get_value().copied());
+    together && matches!((rows(f.build), rows(f.probe)), (Some(build), Some(probe)) if build <= 2_000_000 && probe >= build.saturating_mul(4))
 }
 
 /// A shuffled job's session's switch for joins' filters (`enable_join_dynamic_filter_pushdown`), which its planning turns
@@ -2367,9 +2385,10 @@ pub fn told(lake: &Lake, id: &str, step: usize, keys: Option<&crate::join_filter
     jobs.iter().try_for_each(|job| give(job, step, keys))
 }
 
-/// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`), each host once: the
-/// coordinator's own job here directly. A member that can't be told runs its step unfiltered, which is still right.
-async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: &crate::join_filters::Sent) {
+/// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`; None: there are none, and
+/// its probe reads unfiltered), each host once: the coordinator's own job here directly. A member that can't be told
+/// runs its step unfiltered, which is still right (one that waits, once `KEYS_WAITED` has passed).
+async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: Option<&crate::join_filters::Sent>) {
     let id = shuffle_of(&job.id).to_string();
     let mut to: Vec<&String> = hosts.iter().collect();
     (to.sort(), to.dedup());
@@ -2377,8 +2396,8 @@ async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize,
         let id = id.clone();
         async move {
             let out = match host == here {
-                true => told(lake, &id, step, Some(keys)),
-                false => ask::<_, ()>(&lake.node, host, &format!("shuffle/filter?id={id}&step={step}"), keys).await,
+                true => told(lake, &id, step, keys),
+                false => ask::<_, ()>(&lake.node, host, &format!("shuffle/filter?id={id}&step={step}"), &keys).await,
             };
             if let Err(e) = out {
                 eprintln!("shuffle: {host} was not told step {step}'s join filter: {e:#}");
@@ -2583,7 +2602,7 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
         let (plan, ctx, dir, exprs, tag, summed) = (plan.clone(), ctx.clone(), dir.clone(), exprs.clone(), tag.to_string(), summed.clone());
         async move {
             let mut into = crate::spill::Buckets::new((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect(), format!("shuffle buckets {tag}-p{p}"), ctx.memory_pool());
-            let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap)).transpose()?, exprs.clone());
+            let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap).map(|k| k.with_members(nodes))).transpose()?, exprs.clone());
             let (mut split, mut rows) = (BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)?, plan.execute(p, ctx)?);
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
                 let (mut wrote, b) = (Ok(()), b?);
