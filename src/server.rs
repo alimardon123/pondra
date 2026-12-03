@@ -2,7 +2,6 @@
 //! writes (tables, views, tasks, bulk inserts, tiering) go to the leader (followers forward them).
 use crate::app::App;
 use crate::log::{decode_flush, Ack, Src};
-use crate::query::{latest_sql, raw};
 use crate::store::*;
 use crate::tasks::Task;
 use axum::body::{Body, Bytes};
@@ -448,13 +447,13 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
 /// the cluster's own calls, the other bulk writes or a live query, which lives as long as its client.
 fn stoppable(path: &str, query: Option<&str>) -> bool {
     let staged = || path.starts_with("/insert/") && query.is_some_and(|q| q.split('&').any(|p| p == "staged=1"));
-    matches!(path, "/sql" | "/mcp") || path.starts_with("/sql/pages/") || staged()
+    matches!(path, "/sql" | "/mcp") || path.starts_with("/sql/pages/") || path.starts_with("/lookup/") || staged()
 }
 
 /// The routes whose work is queries' (`panics::work`): planned and run on a runtime of their own,
 /// so appends, commits, heartbeats and the commit stream keep theirs.
 fn queries(path: &str) -> bool {
-    matches!(path, "/sql" | "/mcp" | "/live" | "/tier" | "/cluster/stage" | "/cluster/copy" | "/cluster/insert" | "/cluster/job") || path.starts_with("/sql/pages/") || path.starts_with("/insert/")
+    matches!(path, "/sql" | "/mcp" | "/live" | "/tier" | "/cluster/stage" | "/cluster/copy" | "/cluster/insert" | "/cluster/job") || path.starts_with("/sql/pages/") || path.starts_with("/insert/") || path.starts_with("/lookup/") // (a lookup is a query to `/sql`)
 }
 
 /// A 401 for MCP says where its identity providers are (RFC 9728, as MCP's clients look for them):
@@ -1161,45 +1160,39 @@ async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Exte
     Ok(Json(out))
 }
 
-/// `GET /lookup/{table}/{key}`: the current row of one key, for serving reads — same answer as
-/// `SELECT … WHERE key = …`. Upsert tables skip SQL entirely (`serve.rs`); merge tables combine
-/// the key's partial rows with a filter + GROUP BY on one thread. Composite keys are
-/// comma-separated, in the key's column order.
-async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Path((name, key)): Path<(String, String)>) -> Result<Response, E> {
-    let who = signed_of(who);
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(&name))?; // (a user's: the whole row)
-    let lake = &app.lake;
-    let meta = lake.table_meta(&name).await?;
-    ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
-    // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
-    let in_order = |b: RecordBatch| meta.in_sql_order(&b);
-    if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
-        let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
-        let row = crate::serve::lookup(lake, &name, &meta, &key).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
-        let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
-        return Ok(([("content-type", "application/json")], crate::answer::json(&row)?).into_response());
+/// `GET /lookup/{table}/{key}`: the current row of one key, for serving reads: `SELECT * FROM table WHERE k1 = $1 AND …`'s
+/// answer in JSON, the key's values its parameters, run as `/sql` runs it (`statement::sql`). A keyed table's is answered
+/// ahead of any planning (`statement::point_first`), any other's by the query. A composite key's values are
+/// comma-separated, in the key's column order. A whole-table door: the caller reads every column and row (`SelectAll`).
+async fn lookup(State(app): State<App>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, mut headers: HeaderMap, Path((name, key)): Path<(String, String)>) -> Response {
+    let body = match looked_up(&app, &name, &key).await {
+        Ok(body) => body,
+        Err(e) => return E(e).into_response(),
+    };
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    self::sql(State(app), Query(Default::default()), role, who, headers, body.into()).await
+}
+
+/// `/lookup`'s request to `/sql`: the key's query, each of its values a parameter (a number for a column that isn't text,
+/// when it is one; else its text, which the column's type reads).
+async fn looked_up(app: &App, name: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name))?; // (a user's: the whole row)
+    let meta = app.lake.table_meta(name).await?;
+    anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
+    let values: Vec<&str> = key.split(',').collect();
+    if values.len() != meta.key.len() {
+        return Err(crate::codes::coded("22023", format!("the key of {name} has {} parts", meta.key.len())));
     }
-    let mut where_ = vec![];
-    for (col, val) in meta.key.iter().zip(key.split(',')) {
-        let text = meta.columns().any(|(c, t)| c == col && (t == "Utf8" || t == "LargeUtf8"));
-        ensure!(!val.contains('\''), "quote in key");
-        where_.push(match text {
-            true => format!("\"{col}\" = '{val}'"),
-            false => format!("\"{col}\" = {val}"),
+    let (mut on, mut params) = (vec![], serde_json::Map::new());
+    for (i, (c, v)) in meta.key.iter().zip(values).enumerate() {
+        let text = meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
+        on.push(format!("\"{}\" = ${}", c.replace('"', "\"\""), i + 1));
+        params.insert((i + 1).to_string(), match serde_json::from_str::<serde_json::Number>(v) {
+            Ok(n) if !text => Value::Number(n),
+            _ => Value::from(v),
         });
     }
-    let (ctx, where_) = (lake.session_with(1), where_.join(" AND "));
-    ctx.register_table("__raw", raw(lake, &ctx, &name, &meta, None, &who.scope).await?.into_view())?;
-    let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-    let sql = match meta.merge.is_empty() {
-        // Upsert table: the newest version of the key wins (no window over the whole table).
-        true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
-        // Merge table: combine that key's partial rows.
-        false => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
-    };
-    let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
-    let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(([("content-type", "application/json")], crate::answer::json(&batches)?).into_response())
+    Ok(serde_json::to_vec(&j!({"sql": format!("SELECT * FROM {} WHERE {}", crate::write::sql_name(name), on.join(" AND ")), "params": params}))?)
 }
 
 /// `POST /sql`: statements (SQL, or JSON with `$name` parameters, or that and tables of the

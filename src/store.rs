@@ -1487,7 +1487,7 @@ impl TableMeta {
     }
 
     /// Is `row` past the TTL, as `ttl_sql` keeps it out? A key lookup applies this to the row it found, so a lookup and a
-    /// statement agree (`serve::lookup`, `serve::lookup_versioned`). Its timestamp column (a date counts from its midnight, UTC)
+    /// statement agree (`serve::Point::row`, `serve::lookup_versioned`). Its timestamp column (a date counts from its midnight, UTC)
     /// is older than the TTL's seconds before `now_us` (microseconds since the epoch), or NULL, which that comparison keeps out
     /// too. A column the row lacks is NULL. A table with no TTL keeps every row. `row` is one row.
     pub fn past_ttl(&self, row: &RecordBatch, now_us: i64) -> Result<bool> {
