@@ -127,6 +127,9 @@ the snapshot and filter, and the node answers with the files to read. The client
   client.
 - **A big plan comes in pages.** Past 10,000 files, the answer holds the first ones and a token for each later
   page. The client fetches each page with `POST …/tables/{table}/tasks`, so no answer holds every file at once.
+- **Each node keeps the files of the snapshots it planned lately.** A snapshot's files never change, so a plan
+  and its pages read them once, and each plan prunes them by its own filter in memory. They count against the
+  node's memory, which takes them back when queries need it.
 - **An incremental scan (`start-snapshot-id`) is refused.** Plan each snapshot's scan instead.
 
 To plan on the client, as before, set the client's own `scan-planning-mode` to `client`. It reads the

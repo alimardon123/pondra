@@ -256,28 +256,39 @@ pub async fn pruned(lake: &Lake, meta: &TableMeta, manifests: Option<&[Manifest]
             &owned
         }
     };
-    let kept = keep(&listed.iter().map(|m| m as &dyn Ranged).collect::<Vec<_>>(), filters, schema);
-    let wanted: Vec<&Manifest> = listed.iter().zip(kept).filter(|(_, k)| *k).map(|(m, _)| m).collect();
+    let wanted: Vec<&Manifest> = listed.iter().zip(lists_kept(listed, filters, schema)).filter(|(_, k)| *k).map(|(m, _)| m).collect();
     let loads: Vec<_> = wanted.into_iter().map(|m| files(lake, m)).collect();
     let loaded: Vec<DataFile> = futures::StreamExt::buffered(futures::stream::iter(loads), 32).try_collect::<Vec<Vec<DataFile>>>().await?.into_iter().flatten().collect();
     // (the entry's own files are judged where they are: only those kept are copied)
-    let kept = keep(&loaded.iter().chain(&meta.files).map(|f| f as &dyn Ranged).collect::<Vec<_>>(), filters, schema);
+    let kept = may_match(meta, &loaded.iter().chain(&meta.files).collect::<Vec<_>>(), filters, schema);
     let (from_lists, from_entry) = kept.split_at(loaded.len());
     let mut files: Vec<DataFile> = loaded.into_iter().zip(from_lists).filter(|(_, k)| **k).map(|(f, _)| f).collect();
     files.extend(meta.files.iter().zip(from_entry).filter(|(_, k)| **k).map(|(f, _)| f.clone()));
-    // (a bucket's files by their parts: no range says which bucket a file holds; each file under the spec it was split by)
-    if meta.partition.is_some() || !meta.specs.is_empty() {
-        let list = meta.column_list();
-        let mut keeps: BTreeMap<u32, Option<Box<dyn Fn(&str) -> bool + Send + Sync>>> = BTreeMap::new();
-        files.retain(|f| {
-            let keep = keeps.entry(f.spec).or_insert_with(|| meta.spec_of(f).and_then(|spec| crate::partition::wanted(spec, filters, |c| list.of_stored(c).map(|c| c.name.clone()), schema)));
-            keep.as_ref().is_none_or(|keep| keep(&f.part))
-        });
-    }
     let total = listed.iter().map(|m| m.files).sum::<u64>() + meta.files.len() as u64;
     crate::metrics::add(&lake.node.metrics.files_scanned, files.len() as u64);
     crate::metrics::add(&lake.node.metrics.files_skipped, total - files.len() as u64);
     Ok(files)
+}
+
+/// Which of a table's manifests (`listed`) can hold rows matching `filters`, by their ranges: `pruned`'s first step.
+pub fn lists_kept(listed: &[Manifest], filters: &[Expr], schema: &SchemaRef) -> Vec<bool> {
+    keep(&listed.iter().map(|m| m as &dyn Ranged).collect::<Vec<_>>(), filters, schema)
+}
+
+/// Which of a table's `files` can hold rows matching `filters`: by their ranges, then by their parts (a bucket's files by
+/// their parts: no range says which bucket a file holds; each file under the spec it was split by). `pruned`'s second step,
+/// and a plan's of the files a node keeps (`iceberg::Versions`).
+pub fn may_match(meta: &TableMeta, files: &[&DataFile], filters: &[Expr], schema: &SchemaRef) -> Vec<bool> {
+    let mut kept = keep(&files.iter().map(|f| *f as &dyn Ranged).collect::<Vec<_>>(), filters, schema);
+    if meta.partition.is_some() || !meta.specs.is_empty() {
+        let list = meta.column_list();
+        let mut keeps: BTreeMap<u32, Option<Box<dyn Fn(&str) -> bool + Send + Sync>>> = BTreeMap::new();
+        for (f, k) in files.iter().zip(kept.iter_mut()).filter(|(_, k)| **k) {
+            let wanted = keeps.entry(f.spec).or_insert_with(|| meta.spec_of(f).and_then(|spec| crate::partition::wanted(spec, filters, |c| list.of_stored(c).map(|c| c.name.clone()), schema)));
+            *k = wanted.as_ref().is_none_or(|wanted| wanted(&f.part));
+        }
+    }
+    kept
 }
 
 // ---------------------------------------------------------------- sealing (the leader)
