@@ -944,6 +944,9 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if let Some((name, args)) = crate::runs::execute_of(sql) {
         return Box::pin(crate::runs::execute(app, name, args, who)).await; // (EXECUTE TASK: a tick now, ADR-045)
     }
+    if let Some(name) = crate::rerun::refresh_of(sql) {
+        return Box::pin(crate::rerun::refresh(app, &name?, who)).await; // (REFRESH MATERIALIZED VIEW: a run now, M17)
+    }
     if crate::set::is(sql) {
         // SET, RESET, PREPARE, EXECUTE, DEALLOCATE: the session's (round 31)
         return match Box::pin(crate::set::statement(&app.lake, sql, &who.scope)).await? {
@@ -1163,7 +1166,7 @@ pub fn start_of(sql: &str) -> Option<(String, Vec<FunctionArg>, String)> {
 }
 
 /// Does `sql` run a procedure (`CALL`, `pondra.start`)? Then it goes to `one`, not to a query.
-pub fn runs_procedure(sql: &str) -> bool { call_of(sql).is_some() || start_of(sql).is_some() || do_of(sql).is_some() || crate::script::is(sql) || crate::runs::execute_of(sql).is_some() }
+pub fn runs_procedure(sql: &str) -> bool { call_of(sql).is_some() || start_of(sql).is_some() || do_of(sql).is_some() || crate::script::is(sql) || crate::runs::execute_of(sql).is_some() || crate::rerun::refresh_of(sql).is_some() }
 
 /// `DO LANGUAGE python $$ … $$` (Postgres's anonymous code block; the language may come after
 /// the code): (language, body). What a console's Python cell sends (ADR-030).

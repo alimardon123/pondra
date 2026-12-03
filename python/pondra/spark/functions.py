@@ -4,7 +4,6 @@ Each builds a `Column` — its SQL, and the name PySpark would give its column (
 `(a + 1)`) — where PySpark's meaning differs from SQL's, the SQL says PySpark's (a string
 concatenation with a null is null, `dayofweek` counts from Sunday = 1, …).
 """
-import csv as _csv_mod
 import inspect
 import itertools
 import json as _json_mod
@@ -96,9 +95,11 @@ def array_position(col, value):
 
 
 def _generated(sql, name, of, src=None, kind=None):
-    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL) and `kind` (the
-    generator, as Spark names it) are for select, which plans `spark_generate(src, kind)` (`sparksql/generate.rs`, Spark's
-    rule) to learn the columns it makes: an array's element, a map's `key` and `value`, an array of structs' fields."""
+    """A generator's column (explode and its kin): `of` is the source column's name. `src` (the source's SQL; stack's count
+    and values) and `kind` (the generator, as Spark names it) are for select, which writes the node's marker,
+    `spark_generator(kind, names, src)`: the node writes out the columns it makes by the source's type, as it does Spark
+    SQL's (`sparksql/generate.rs`, one rule): an array's element, a map's `key` and `value`, an array of structs' fields,
+    posexplode's `pos` first, stack's `col0`…"""
     c = Column(sql, name)
     c._explode_of = of
     c._gen = (src, kind) if src is not None else None
@@ -145,15 +146,13 @@ def posexplode(col):
     its columns (`df.select("*", F.posexplode("a"))`); a map's entry is two, `key` and `value`. A NULL or empty array drops
     its row."""
     x = _col(col)
-    return _Columns([_generated(_gen_field(x, "posexplode", "pos"), "pos", x._name),
-                     _generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
+    return _Columns([_generated(_gen_field(x, "posexplode", "col"), "col", x._name, x.sql, "posexplode")])
 
 
 def posexplode_outer(col):
     """As posexplode, but a NULL or empty array keeps its row, with NULL position and element."""
     x = _col(col)
-    return _Columns([_generated(_gen_field(x, "posexplode_outer", "pos"), "pos", x._name),
-                     _generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
+    return _Columns([_generated(_gen_field(x, "posexplode_outer", "col"), "col", x._name, x.sql, "posexplode_outer")])
 
 
 def _int_arg(name, v):
@@ -172,12 +171,9 @@ def stack(n, *cols):
     if n < 1:
         raise NotImplementedError("stack(n, …): n is at least 1")
     vals = [_col(c) for c in cols]
-    width = -(-len(vals) // n)  # (ceil: the columns, each of n values)
-    out = []
-    for j in range(width):
-        slots = [vals[i * width + j].sql if i * width + j < len(vals) else "NULL" for i in range(n)]
-        out.append(_generated(f"unnest(make_array({', '.join(slots)}))", f"col{j}", None))
-    return _Columns(out)
+    if not vals:
+        raise NotImplementedError("stack(n): its values come after the count, stack(2, 'a', 'b')")
+    return _Columns([_generated("NULL", "col0", None, ", ".join([str(n)] + [v.sql for v in vals]), "stack")])  # (its columns: the node's)
 
 
 def inline(col):
@@ -808,9 +804,9 @@ xpath, xpath_boolean, xpath_double, xpath_number, xpath_float, xpath_int, xpath_
                         "xpath_short", "xpath_string"))
 
 
-def _xml_options(options):
-    """An XML function's options as the node's literal map, `map(make_array(k, …), make_array(v, …))`: Spark's text (a bool
-    as `true` or `false`). The node reads the options Spark's XML functions have, and refuses the others by name."""
+def _options_map(options):
+    """A CSV or XML function's options as the node's literal map, `map(make_array(k, …), make_array(v, …))`: Spark's text (a
+    bool as `true` or `false`). The node reads the options Spark's functions have, and refuses the others by name."""
     if not options:
         return ""
     keys = ", ".join(_lit(str(k)).sql for k in options)
@@ -822,7 +818,7 @@ def schema_of_xml(xml, options=None):
     """PySpark's schema_of_xml: the DDL Spark infers from a literal XML text (`STRUCT<a: BIGINT>`), the node's
     `spark_schema_of_xml`. from_xml reads it as its schema."""
     x = _lit(xml) if isinstance(xml, str) else xml
-    return Column(f"spark_schema_of_xml({x.sql}{_xml_options(options)})", f"schema_of_xml({x._name})")
+    return Column(f"spark_schema_of_xml({x.sql}{_options_map(options)})", f"schema_of_xml({x._name})")
 
 
 def from_xml(col, schema, options=None):
@@ -835,14 +831,14 @@ def from_xml(col, schema, options=None):
     else:
         raise TypeError(f"from_xml(col, schema): the schema is a DDL string, a StructType or schema_of_xml(…), not {type(schema).__name__}")
     x = _col(col)
-    return Column(f"spark_from_xml({x.sql}, {s.sql}{_xml_options(options)})", f"from_xml({x._name})")
+    return Column(f"spark_from_xml({x.sql}, {s.sql}{_options_map(options)})", f"from_xml({x._name})")
 
 
 def to_xml(col, options=None):
     """PySpark's to_xml: a struct as XML text, its fields a line each (`rowTag` names its element), the node's
     `spark_to_xml`."""
     x = _col(col)
-    return Column(f"spark_to_xml({x.sql}{_xml_options(options)})", f"to_xml({x._name})")
+    return Column(f"spark_to_xml({x.sql}{_options_map(options)})", f"to_xml({x._name})")
 
 
 # A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
@@ -1135,151 +1131,35 @@ def months_between(date1, date2, roundOff=True):
     return Column(f"spark_months_between({_wall(a.sql)}, {_wall(b.sql)}, {flag})", f"months_between({a._name}, {b._name}, {flag})")
 
 
-def _csv_options(options, name, keys):
-    """The separator (`sep` or `delimiter`, a comma by default) and the flags of CSV's options that `name` takes (`keys`, by their
-    names in Spark's casing). Another option is refused by name."""
-    sep, flags = ",", {}
-    for k, v in (options or {}).items():
-        key = k.lower()
-        if key in ("sep", "delimiter"):
-            sep = v
-        elif key in {x.lower() for x in keys}:
-            flags[key] = v in (True, "true", "True")
-        else:
-            raise NotImplementedError(f"{name}(…, options): the option {k!r} isn't here; the options are "
-                                      f"{', '.join(['sep', *keys]) or 'sep'}, and other CSV options are written in spark.sql")
-    if not isinstance(sep, str) or len(sep) != 1:
-        raise NotImplementedError(f"{name}(…, options): the separator is one character")
-    return sep, flags
-
-
 def to_csv(col, options=None):
-    """PySpark's to_csv: a struct's fields as one CSV line, joined by the separator. NULL is nothing, an empty text is `""`, and a
-    text with the separator, a quote or a line break is quoted (its quotes doubled). The struct is built in the call with
-    F.struct, since a column's fields aren't known until its frame is; a field's text is its CAST to text (a date or a
-    timestamp isn't Spark's CSV form)."""
-    sep, _ = _csv_options(options, "to_csv", ())
-    fields = getattr(col, "_fields", None)
-    if fields is None:
-        raise NotImplementedError("to_csv(col): the struct's fields aren't known to a call on a column; build the struct in the call "
-                                  "(to_csv(struct('a', 'b'))), or write the line from its fields in spark.sql")
-    s, empty, q, qq = _lit(sep).sql, _lit("").sql, _lit('"').sql, _lit('""').sql
-    quote_me = _lit('["\r\n]').sql
-    parts = []
-    for c in fields:
-        t = f"CAST({c.sql} AS VARCHAR)"
-        parts.append(f"(CASE WHEN {c.sql} IS NULL THEN {empty} WHEN {t} = {empty} THEN {qq} "
-                     f"WHEN strpos({t}, {s}) > 0 OR regexp_like({t}, {quote_me}) THEN {q} || replace({t}, {q}, {qq}) || {q} "
-                     f"ELSE {t} END)")
-    line = ", ".join(p if i == 0 else f"{s}, {p}" for i, p in enumerate(parts))
-    return Column(f"concat({line})", f"to_csv({col._name})")
-
-
-# The types of a from_csv schema, as the node casts them (Spark's names, and the aliases it also takes).
-_CSV_TYPES = {"INT": "INT", "INTEGER": "INT", "BIGINT": "BIGINT", "LONG": "BIGINT", "DOUBLE": "DOUBLE", "BOOLEAN": "BOOLEAN",
-              "STRING": "STRING"}
-
-
-def _csv_schema(schema, name):
-    """The fields of a schema, as [(name, type)]: a DDL string (`a INT, b STRING`), or schema_of_csv's answer of a literal."""
-    text = getattr(schema, "_csv_schema", None) if isinstance(schema, Column) else schema
-    if not isinstance(text, str):
-        raise NotImplementedError(f"{name}(col, schema): the schema is a DDL string (\"a INT, b STRING\") or schema_of_csv of a "
-                                  "literal line; a column's values don't give a schema")
-    body = text.strip()
-    if body.upper().startswith("STRUCT<") and body.endswith(">"):
-        body = body[len("STRUCT<"):-1]
-    fields = []
-    for part in body.split(","):
-        bits = part.split(":", 1) if ":" in part else part.split(None, 1)
-        if len(bits) != 2 or not bits[0].strip():
-            raise NotImplementedError(f"{name}(col, {text!r}): a field is a name and a type, as 'a INT'")
-        field, kind = bits[0].strip().strip("`"), bits[1].strip().upper()
-        if kind not in _CSV_TYPES:
-            raise NotImplementedError(f"{name}(col, {text!r}): the types are {', '.join(_CSV_TYPES)}; {kind} is written in spark.sql")
-        fields.append((field, _CSV_TYPES[kind]))
-    return fields
-
-
-def _csv_cells(line, sep):
-    """The fields of a CSV line, quotes read as Spark's reader reads them: a quoted field keeps its separators, and "" in it is a
-    quote. The line is cut at its quotes: the odd pieces are inside quotes and kept as they are; in the others the separators
-    become \x01 (where the line is cut afterwards), and an empty one between two quoted pieces is an escaped quote."""
-    pieces = f"string_to_array(CAST({line} AS VARCHAR), '\"')"  # (typed: the node's lambda takes its variable's type from the plan)
-    z = f"z_{next(_LAMBDA_IDS)}"
-    piece, at = f"{z}['1']", f"{z}['2']"
-    each = (f"CASE WHEN {at} % 2 = 1 THEN {piece} "
-            f"WHEN {piece} = '' AND {at} > 0 AND {at} < cardinality({pieces}) - 1 THEN '\"' "
-            f"ELSE replace({piece}, {_lit(sep).sql}, chr(1)) END")
-    read = f"string_to_array(array_to_string(array_transform(arrays_zip({pieces}, range(0, cardinality({pieces}))), {z} -> {each}), ''), chr(1))"
-    return f"(CASE WHEN strpos({line}, '\"') = 0 THEN string_to_array({line}, {_lit(sep).sql}) ELSE {read} END)"
+    """PySpark's to_csv, the node's `spark_to_csv` (Spark SQL's `to_csv` too): a struct's fields as one CSV line, as Spark's
+    writer puts them: NULL is nothing, an empty text `""`, a text with the separator, a quote or a line break quoted (a quote
+    in it `\\"`), a DOUBLE as Java prints it, an array, struct or map as `[1, 2, null]`, `{a, b}`, `{k -> v}`. The options
+    are Spark's: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue."""
+    x = _col(col)
+    return Column(f"spark_to_csv({x.sql}{_options_map(options)})", f"to_csv({x._name})")
 
 
 def from_csv(col, schema, options=None):
-    """PySpark's from_csv: a line of text as a struct of the schema's fields, each cut at the separator and read as its type; a
-    field that doesn't read as its type, or is empty, is NULL. A quoted field keeps its separators, and "" in it is a quote."""
-    sep, flags = _csv_options(options, "from_csv", ("ignoreLeadingWhiteSpace",))
-    fields = _csv_schema(schema, "from_csv")
+    """PySpark's from_csv, the node's `spark_from_csv` (Spark SQL's `from_csv` too): a line of text as a struct of the schema's
+    fields, read as Spark's reader reads it: a quoted field keeps its separators, `\\"` or `""` in it is a quote, and a field
+    that is empty, is the nullValue or doesn't read as its type is NULL. The schema is a DDL string (`a INT, b STRING`), a
+    StructType, or schema_of_csv of a literal: a literal, as Spark's."""
+    if isinstance(schema, Column):
+        s = schema
+    elif isinstance(schema, str) or hasattr(schema, "fields"):
+        s = _lit(_json_ddl(schema))
+    else:
+        raise TypeError(f"from_csv(col, schema): the schema is a DDL string, a StructType or schema_of_csv(…), not {type(schema).__name__}")
     x = _col(col)
-    cells = _csv_cells(x.sql, sep)
-    pairs = []
-    for i, (field, kind) in enumerate(fields):
-        raw = f"array_element({cells}, {i + 1})"
-        if flags.get("ignoreleadingwhitespace"):
-            raw = f"ltrim({raw})"
-        t = f"NULLIF({raw}, {_lit('').sql})"
-        if kind in ("INT", "BIGINT"):
-            value = f"(CASE WHEN regexp_like({t}, {_lit('^[+-]?[0-9]+$').sql}) THEN TRY_CAST({t} AS {kind}) END)"
-        elif kind == "BOOLEAN":
-            value = f"(CASE WHEN regexp_like({t}, {_lit('^(?i)(true|false)$').sql}) THEN TRY_CAST({t} AS BOOLEAN) END)"
-        elif kind == "DOUBLE":
-            value = f"TRY_CAST({t} AS DOUBLE)"
-        else:
-            value = t
-        pairs.append(f"{_lit(field).sql}, {value}")
-    return Column(f"(CASE WHEN {x.sql} IS NULL THEN NULL ELSE named_struct({', '.join(pairs)}) END)", f"from_csv({x._name})")
-
-
-_CSV_INT = re.compile(r"[+-]?\d+")
-_CSV_DOUBLE = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
-
-
-def _csv_kind(text):
-    """The type schema_of_csv infers for one field's text (quotes already off): Spark's INT, BIGINT, DOUBLE, BOOLEAN or STRING."""
-    if re.match(r"\d{4}-\d{2}-\d{2}", text) or text.lstrip("+-") in ("NaN", "Infinity"):
-        raise NotImplementedError(f"schema_of_csv({text!r}): a date, timestamp or NaN is inferred as Spark does, not here; "
-                                  "write the schema as a DDL string")
-    if text == "":
-        return "STRING"
-    if text.lower() in ("true", "false"):
-        return "BOOLEAN"
-    if _CSV_INT.fullmatch(text):
-        n = int(text)
-        if -2**31 <= n < 2**31:
-            return "INT"
-        if -2**63 <= n < 2**63:
-            return "BIGINT"
-        raise NotImplementedError(f"schema_of_csv({text!r}): a number beyond a BIGINT is a DECIMAL in Spark, not here")
-    if _CSV_DOUBLE.fullmatch(text):
-        return "DOUBLE"
-    return "STRING"
+    return Column(f"spark_from_csv({x.sql}, {s.sql}{_options_map(options)})", f"from_csv({x._name})")
 
 
 def schema_of_csv(csv, options=None):
-    """PySpark's schema_of_csv: the DDL of a literal CSV line's fields, as `STRUCT<_c0: INT, _c1: STRING>`, each typed from its text
-    (quotes off). It takes a literal (F.lit or a str), since the schema is set when the call is made; from_csv reads it."""
-    sep, _ = _csv_options(options, "schema_of_csv", ())
+    """PySpark's schema_of_csv, the node's `spark_schema_of_csv`: the DDL Spark infers from a literal CSV line, as
+    `STRUCT<_c0: INT, _c1: STRING>`. from_csv reads it as its schema."""
     c = _lit(csv) if isinstance(csv, str) else csv
-    if not (isinstance(c, Column) and isinstance(c._name, str) and c.sql == _lit(c._name).sql):
-        raise NotImplementedError("schema_of_csv(csv): the line is a literal (F.lit(…), or a str), as the schema is set when the call "
-                                  "is made; a column's values don't give one, so write the schema as a DDL string")
-    fields = next(_csv_mod.reader([c._name], delimiter=sep), [])
-    if not fields:
-        raise NotImplementedError("schema_of_csv: the line has no fields")
-    ddl = "STRUCT<" + ", ".join(f"_c{i}: {_csv_kind(v)}" for i, v in enumerate(fields)) + ">"
-    out = Column(_lit(ddl).sql, f"schema_of_csv({c._name})")
-    out._csv_schema = ddl
-    return out
+    return Column(f"spark_schema_of_csv({c.sql}{_options_map(options)})", f"schema_of_csv({c._name})")
 
 
 # JSON is text here: a value is read from its parent's text by json_get_json (its raw text), and typed as Spark's JSON reader
@@ -1879,9 +1759,7 @@ def struct(*cols):
     cs = [c if isinstance(c, Column) else _col(c) for c in cols]
     names = [c._name if c._named else f"col{i + 1}" for i, c in enumerate(cs)]
     fields = ", ".join(f"{_lit(n).sql}, {c.sql}" for n, c in zip(names, cs))
-    out = Column(f"named_struct({fields})", f"struct({', '.join(c._name for c in cs)})")
-    out._fields = cs  # (to_csv writes a struct built here field by field)
-    return out
+    return Column(f"named_struct({fields})", f"struct({', '.join(c._name for c in cs)})")
 
 
 def shuffle(col, seed=None):
