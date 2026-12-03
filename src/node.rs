@@ -921,6 +921,29 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
+    /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
+    /// asked only by a node that may be coming back from its own restart (`cluster::coming_back`: its lock still held
+    /// here), a round trip and a request less a plain restart. One that is coming back asks, and takes its term back.
+    #[tokio::test]
+    async fn a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back() {
+        use std::sync::{atomic::Ordering::Relaxed, Arc};
+        let (before, after) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
+        let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &after.metrics);
+        let (addr, reads) = ("127.0.0.1:9", || after.metrics.object_reads.load(Relaxed));
+        let first = crate::terms::claim(&store, 1, addr, before.at("memory://r")).await.unwrap().expect("term 1");
+        crate::terms::step_down(&store, first.n, &before.claims).await;
+        drop(before); // (the process that led it ended)
+        let start = reads();
+        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        assert_eq!(reads() - start, 2, "the term's record and its mark: not `left`");
+        let start = reads();
+        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
+    }
+
     /// A node's host is its own value, handed to it (`Options::host`), not the process's: the node tells it of a failure
     /// and hands it a move while it is there, and can't move once it is gone. A node with none can't move.
     #[test]

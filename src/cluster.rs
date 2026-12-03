@@ -95,11 +95,12 @@ impl Cluster {
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                // (ours, alive or not. A term that stepped down is over, and taken again it would look dead to everyone
-                // (`alive`): a new one, below. One we're coming back to after our own restart is taken back: the exec let
-                // go of its lock)
-                Holder::Led(t) | Holder::Free(Some(t)) if t.addr == addr && !stepped_down(store, t.n).await => {
-                    if coming_back(&t, Some(&node.claims)) {
+                // (ours, alive or not. One we're coming back to after our own restart is taken back: the exec let go of its
+                // lock. A term that stepped down is over, and taken again it would look dead to everyone (`alive`): the next
+                // one, as any other restart of ours takes. So `left` is read only when we may be coming back: a plain
+                // restart claims at once, a round trip and a request less)
+                Holder::Led(t) | Holder::Free(Some(t)) if t.addr == addr => {
+                    if coming_back(&t, Some(&node.claims)) && !stepped_down(store, t.n).await {
                         relock(&t, &node);
                         reread_clock(store, t.n, node.at(lake)).await;
                         taken_back = true;
