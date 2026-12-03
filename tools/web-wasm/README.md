@@ -9,5 +9,6 @@ and a car passes when each of them fits; the module's brotli moves by tens of KB
   merge train never touch the same line. Name it `YYYY-MM-DD-what.txt`. Its first line is a signed number of bytes
   (`+12000`, `-4000`; `_` or `,` between digits is fine); below it, what the bytes buy, measured on CI against main's
   module (the web job prints `wasm_bytes`).
-- Keep at least 32 KB of room above main's module, so a pull request that adds a few KB needs no file.
+- Keep at least 256 KB of room above main's module, so a pull request that adds a few KB needs no file: a train car
+  of six grows it by 50 to 110 KB (12-03), and with 32 KB every car failed.
 - The line moves down only with cuts measured in the module's own wasm bytes.

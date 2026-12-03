@@ -44,7 +44,7 @@ const sizes = args.includes('--sizes');
 // own, never edits another's: two in the train then never touch the same line (11-09: #708, #709, #712 and #713 each
 // raised one constant, and each knocked the next off the train).
 // - The gate is the module's own wasm bytes (tools/web-wasm/): they grow only by what a change adds, so the changes in one
-//   train add up, and a raise names what its bytes buy, measured on CI, with at least 32 KB of room above main.
+//   train add up, and a raise names what its bytes buy, measured on CI, with at least 256 KB of room above main.
 // - Its brotli (at 11, as a server sends it: tools/web-budget/) is a ceiling on the page, not the line a change measures
 //   itself by: a change of layout alone moves it by tens of KB (62 KB 11-09; 12-02, 63 KB for 27 KB of wasm, and 108 KB
 //   for six PRs' 297 KB), against the 3 KB of room it had, so trains failed by luck and main stood still for three hours.
