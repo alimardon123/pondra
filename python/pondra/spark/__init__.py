@@ -12,6 +12,7 @@ raises `NotImplementedError` with the way round it (usually `spark.sql`), never 
 RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
 """
 import collections.abc
+import copy
 import inspect
 import itertools
 import math
@@ -194,7 +195,15 @@ class Column:
     def cast(self, t):
         # (Spark names a cast of a column or an alias after it, and any other's `CAST(x AS STRING)`)
         # (in a struct it is `colN` either way: a cast isn't a named value there)
-        return Column(_cast_sql(self.sql, _type(t)), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+        # (in a session zone that isn't UTC, text or a date cast to a timestamp is read in it, and a timestamp cast to a date
+        # or text is its wall-clock time there: `functions._timestamp`, `_wall`)
+        from . import functions as F
+        sql_t, x = _type(t), self.sql
+        if F._session_zone() is not None and sql_t.split("(")[0] in ("TIMESTAMP", "DATE", "VARCHAR", "STRING", "TEXT"):
+            if sql_t == "TIMESTAMP":
+                return Column(F._timestamp(x), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+            x = F._wall(x)
+        return Column(_cast_sql(x, sql_t), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
 
     astype = cast
 
@@ -215,7 +224,7 @@ class Column:
         return Column(f"({self.sql} LIKE {_literal(pattern)})", f"{self._name} LIKE {pattern}")
 
     def rlike(self, pattern):
-        return Column(f"regexp_like({self.sql}, {_literal(pattern)})", f"RLIKE({self._name}, {pattern})")
+        return Column(f"spark_rlike({self.sql}, {_literal(pattern)})", f"RLIKE({self._name}, {pattern})")
 
     def contains(self, s):
         return Column(f"(strpos({self.sql}, {_literal(s)}) > 0)", f"contains({self._name}, {s})")
@@ -264,7 +273,10 @@ class Column:
         return Column._case(self._cases, value)
 
     def getItem(self, key):
-        return Column(f"{self.sql}[{_literal(key if not isinstance(key, int) else key + 1)}]", f"{self._name}[{key}]")
+        # (an array's item from 0, an error past its end as in ANSI mode: the node's spark_subscript, as spark.sql's a[i])
+        if isinstance(key, int):
+            return Column(f"spark_subscript({self.sql}, {key})", f"{self._name}[{key}]")
+        return Column(f"{self.sql}[{_literal(key)}]", f"{self._name}[{key}]")
 
 
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
@@ -394,8 +406,8 @@ def _struct_star(c):
 
 
 def _named(c):
-    """A column in a SELECT, named as PySpark names it."""
-    if c.sql == "*" or c.sql.endswith(".*"):
+    """A column in a SELECT, named as PySpark names it (a generator's, by the node: `DataFrame._generated`)."""
+    if c.sql == "*" or c.sql.endswith(".*") or c.sql.startswith("spark_generator("):
         return c.sql
     return c.sql if c.sql == _name_sql(c._name) else f"{c.sql} AS {_quote(c._name)}"
 
@@ -543,8 +555,9 @@ class SparkSession:
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
         order = None
         if _client._is_query(query):
+            from . import functions as F
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
-            query = f"SELECT * FROM spark_sql({_literal(query)})"  # (the node runs it as the query itself, its sort included)
+            query = f"SELECT * FROM spark_sql({F._zoned(query)})"  # (the node runs it as the query itself, its sort included; in the session's zone)
         caller = sys._getframe(1)
         while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
             caller = caller.f_back
@@ -779,8 +792,8 @@ def _schema(schema):
     return list(schema), []
 
 
-_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "false", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
-_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"false"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
+_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "true", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
+_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"true"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
 
 
 class _Conf:
@@ -1206,20 +1219,14 @@ class DataFrame:
         return self._step(f"{sql} AS x")._f.schema.field(0).type  # (a step of this frame's: its joins' and aliases' names)
 
     def _generated(self, c):
-        """A generator's columns, each a field of the one `unnest` of `spark_generate(src, kind)` (Spark's rule, in
-        `sparksql/generate.rs`), named by its type: an array's element as it is, a map's `key` and `value`, an array of
-        structs' fields (inline); posexplode's position is the column beside it."""
+        """A generator's columns: the node's marker, `spark_generator(kind, names, src)`, which it writes out as the columns
+        the generator makes, named by the source's type (`sparksql/generate.rs`, the rule Spark SQL's select calls too): an
+        array's element, a map's `key` and `value`, an array of structs' fields (inline), posexplode's `pos` first, stack's
+        `col0`…; the names `.alias` gave them, in order."""
         src, kind = c._gen
-        gen = f"spark_generate({src}, {_literal(kind)})"
-        rows = self._typed(gen).value_type
-        names = [rows.field(i).name for i in range(rows.num_fields)][1 if kind.startswith("pos") else 0:]
-        given = getattr(c, "_gen_names", None)
-        if names == ["col"] and not given:
-            return [c]  # (an array's element: the column as it is)
-        if given and len(given) != len(names):
-            raise errors.AnalysisException(f"[UDTF_ALIAS_NUMBER_MISMATCH] {kind} gives {len(names)} columns ({', '.join(names)}), "
-                                           f"and the alias names {len(given)}", "42802")
-        return [Column(f"get_field(unnest({gen}), {_literal(n)})", g) for n, g in zip(names, given or names)]
+        names = ", ".join(_literal(n) for n in getattr(c, "_gen_names", None) or ())
+        sql = f"spark_generator({_literal(kind)}, make_array({names}), {src})"
+        return [Column(sql, sql)]
 
     def _fields(self, c):
         """`s.*`: the struct's fields, each a column named as the struct names it."""
@@ -1236,7 +1243,7 @@ class DataFrame:
     # columns
     def select(self, *cols):
         cs = self._expand(self._bound(_cols(cols)))
-        _distinct(cs, self._names())
+        _distinct(cs, self._names(), lambda c: [f.name for f in self._step(c.sql)._f.schema])
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
 
@@ -1304,7 +1311,8 @@ class DataFrame:
 
     # rows
     def filter(self, condition):
-        c = condition if isinstance(condition, Column) else Column(f"spark_expr({_literal(condition)})", condition)  # (text: Spark SQL)
+        from . import functions as F
+        c = condition if isinstance(condition, Column) else Column(f"spark_expr({F._zoned(condition)})", condition)  # (text: Spark SQL, in the session's zone)
         c = self._bound([c])[0]
         if self._join:
             src, conds, sel = self._join
@@ -1593,7 +1601,23 @@ class DataFrame:
 
     # results
     def toArrow(self):
-        return self._settled().collect()
+        return self._shown().collect()
+
+    def _shown(self):
+        """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
+        there (`spark_wall`), as Spark shows and collects them. (A timestamp in a struct or an array is UTC's.)"""
+        from . import functions as F
+        frame, zone = self._settled(), F._session_zone()
+        if zone is None:
+            return frame
+        fields = list(frame.schema)
+        names = [f.name for f in fields]
+        if not any(str(f.type).startswith("timestamp") for f in fields) or len(set(names)) != len(names):
+            return frame
+        z = _literal(zone)
+        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if str(f.type).startswith("timestamp") else _quote(f.name)
+                         for f in fields)
+        return frame._step(lambda r: f"SELECT {cols} FROM {r}", frame._kept())
 
     def toPandas(self):
         return self.toArrow().to_pandas()
@@ -1701,14 +1725,17 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
-def _distinct(cs, columns):
+def _distinct(cs, columns, generated=None):
     """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
-    for `*`). Whether two names are the same is found in the text; a `t.*` whose names aren't known isn't checked."""
+    for `*`). Whether two names are the same is found in the text, and a generator's names from the node (`generated`, beside
+    other columns); a `t.*` whose names aren't known isn't checked."""
     out = []
     for c in cs:
         if c.sql == "*":
             out += columns
-        elif c.sql.endswith(".*"):
+        elif c.sql.startswith("spark_generator(") and generated and len(cs) > 1:
+            out += generated(c)
+        elif c.sql.endswith(".*") or c.sql.startswith("spark_generator("):  # (names the node gives)
             return
         else:
             out.append(c._name)
@@ -1815,6 +1842,13 @@ class _Na:
         return self.df.filter(Column(f"({cond})", cond))  # (the node's SQL, not Spark's: its names are in double quotes)
 
 
+def _resql(c, sql):
+    """`c` with its SQL written anew, as it is otherwise (its name, an alias's mark)."""
+    out = copy.copy(c)
+    out.sql = sql
+    return out
+
+
 class GroupedData:
     def __init__(self, df, keys, by=None):
         self.df, self.keys, self.by = df, keys, by  # (by: the GROUP BY's text, for rollup, cube and grouping sets)
@@ -1824,6 +1858,9 @@ class GroupedData:
             from . import functions as F
             exprs = [getattr(F, {"mean": "avg"}.get(fn, fn))(c) for c, fn in exprs[0].items()]
         cols = [*self.keys, *self.df._bound(_cols(exprs))]
+        if any("grouping_id()" in c.sql for c in cols):  # (F.grouping_id(): the bits of every column grouped by)
+            bits = f"CAST(grouping({', '.join(self.df._group_sql(k) for k in self.keys)}) AS BIGINT)"
+            cols = [_resql(c, c.sql.replace("grouping_id()", bits)) for c in cols]
         _distinct(cols, self.df._names())
         order = None if self.df._join else self.df._f._kept()  # (after a sort, first and last are in its order)
         if order:

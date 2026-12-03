@@ -59,6 +59,10 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::front::Trees>().add(tree_pass());
         r.section_mut::<crate::front::Trees>().add(calls_pass());
         ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
+        #[cfg(feature = "lake")] // (SHOW CREATE is a node's: `objects.rs`)
+        r.section_mut::<crate::objects::Publishers>().add(&crate::publish::MERMAID);
+        #[cfg(feature = "lake")]
+        r.section_mut::<crate::objects::Publishers>().add(&crate::publish::OSSIE);
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "about_options", columns: crate::about::COLUMNS, rows: crate::lists::Rows::Built(crate::about::rows) });
     },
 };
@@ -476,7 +480,7 @@ fn constraint_of(op: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
 
 /// The measure uses in one part of a select. Each is noted in `found`; with `over`, it is replaced by its measure over the base.
 /// `depth` counts the queries the walk is inside: a subquery has its own rewrite.
-struct Uses<'a> {
+pub(crate) struct Uses<'a> {
     d: &'a Definition,
     alias: &'a str,
     over: Option<&'a HashMap<String, Expr>>,
@@ -486,7 +490,7 @@ struct Uses<'a> {
 }
 
 impl<'a> Uses<'a> {
-    fn new(d: &'a Definition, alias: &'a str, over: Option<&'a HashMap<String, Expr>>, routine: &'a dyn Fn(&str) -> bool) -> Self {
+    pub(crate) fn new(d: &'a Definition, alias: &'a str, over: Option<&'a HashMap<String, Expr>>, routine: &'a dyn Fn(&str) -> bool) -> Self {
         Uses { d, alias, over, routine, found: Vec::new(), depth: 0 }
     }
 
@@ -518,7 +522,7 @@ impl<'a> Uses<'a> {
 
     /// The measure a use names: `MEASURE(m)`, `AGG(m)`, `AGGREGATE(m)`, `sum(m)` and the other BI aggregates (no DISTINCT, FILTER
     /// or OVER), or the bare `m`.
-    fn use_of(&self, e: &Expr) -> Result<Option<String>> {
+    pub(crate) fn use_of(&self, e: &Expr) -> Result<Option<String>> {
         if let Some(m) = self.measure_ref(e) {
             return Ok(Some(m));
         }
@@ -1005,23 +1009,40 @@ pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> boo
 // `pondra.measures('sales', ['revenue'], by => ['region'])` (S1-7c): the query `measure_query::sql` writes, in the
 // call's place, before the pass above reads its `MEASURE(…)` calls.
 
-/// The look of `calls_pass`: a text that calls `pondra.measures(`.
+/// The look of `calls_pass`: a text that calls `pondra.measures(`, `pondra.rows_behind(` or `pondra.from_ossie(`.
 fn asked_look() -> crate::passes::Pass {
-    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"]], run: crate::passes::Run::Wants(asked) }
+    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"]], run: crate::passes::Run::Wants(asked) }
 }
 
-/// Does `sql` call `pondra.measures(…)`?
+/// Does `sql` call `pondra.measures(…)`, `pondra.rows_behind(…)` or `pondra.from_ossie(…)`?
 fn asked(sql: &str) -> bool {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*measures\s*\(").expect("a regex"));
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie)\s*\(").expect("a regex"));
     CALL.is_match(sql)
 }
 
-/// The front's tree pass for `pondra.measures(…)` in a FROM: each call becomes its query, under the call's alias.
+/// The front's tree pass for `pondra.measures(…)` and `pondra.rows_behind(…)` in a FROM: each call becomes its query,
+/// under the call's alias.
 pub(crate) fn calls_pass() -> crate::front::TreePass { crate::front::TreePass { name: "measures.calls", order: 18, looks: &["measures.asked"], run: calls_tree } }
 
-fn calls_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+fn calls_tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
-        let done = calls_in(stmts)?;
+        let me = format!("{}.", facts.name);
+        let view = |n: &str| candidates(&text::object_of(n), &me).iter().find_map(|c| facts.measure_views.get(c).cloned());
+        // (the tables the views asked for rows behind read, with their columns: which is a table, which holds a column)
+        let mut tables = std::collections::BTreeSet::new();
+        let (names, ctes) = behind_calls(stmts);
+        for parts in names {
+            // (a WITH query of the statement by its name, wherever it is: here only to learn the tables it reads)
+            let cte = |n: &str| ctes.get(n).cloned();
+            if let Ok((d, _)) = crate::behind::asked(&parts, &cte, &view) {
+                tables.extend(d.select.from.iter().flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation))).filter_map(|r| match r {
+                    TableFactor::Table { name, args: None, .. } => Some(text::object(name)),
+                    _ => None,
+                }));
+            }
+        }
+        let columns = if tables.is_empty() { HashMap::new() } else { front.columns(tables).await? };
+        let done = calls_in(stmts, &view, &columns)?;
         if done {
             facts.expand();
         }
@@ -1029,17 +1050,58 @@ fn calls_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [St
     })
 }
 
-/// Puts each `pondra.measures(…)` call's query in its place, and says whether there was one. A view, a macro or a
-/// function is stored as written, as the measure rewrite leaves them: its calls are read when it is. `SELECT *` of the
-/// call alone, ordering nothing itself, takes the call's order: a subquery's ORDER BY doesn't order what reads it.
-pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
-    struct Calls {
+/// The name each `pondra.rows_behind(…)` call of the statements gives (a call that can't be read is refused when it is
+/// put in its place), and every WITH query of them by its name.
+fn behind_calls(stmts: &[Statement]) -> (Vec<Vec<String>>, HashMap<String, ast::Query>) {
+    let mut calls = BehindCalls(vec![], HashMap::new());
+    for stmt in stmts {
+        let _ = crate::walk::visit(stmt, &mut calls);
+    }
+    (calls.0, calls.1)
+}
+
+struct BehindCalls(Vec<Vec<String>>, HashMap<String, ast::Query>);
+
+impl ast::Visitor for BehindCalls {
+    type Break = ();
+    fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
+        for cte in q.with.iter().flat_map(|w| w.cte_tables.iter()) {
+            self.1.insert(text::ident(&cte.alias.name), (*cte.query).clone());
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, args: Some(args), .. } = t {
+            if text::object(name).eq_ignore_ascii_case("pondra.rows_behind") {
+                self.0.extend(crate::measure_query::Behind::named(&args.args).ok());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Puts each `pondra.measures(…)` and `pondra.rows_behind(…)` call's query in its place, and says whether there was one.
+/// `view` finds a view with measures by the name a call gives; `columns` holds the tables the views asked for rows behind
+/// read (`behind::sql`). A view, a macro or a function is stored as written, as the measure rewrite leaves them: its calls
+/// are read when it is. `SELECT *` of the call alone, ordering nothing itself, takes the call's order: a subquery's ORDER
+/// BY doesn't order what reads it.
+pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Arc<Definition>>, columns: &HashMap<String, Vec<String>>) -> Result<bool> {
+    struct Calls<'a> {
         changed: bool,
         made: Vec<ast::Query>,
+        view: &'a dyn Fn(&str) -> Option<Arc<Definition>>,
+        columns: &'a HashMap<String, Vec<String>>,
+        /// The WITH queries in scope, innermost last.
+        ctes: Vec<HashMap<String, ast::Query>>,
     }
-    impl VisitorMut for Calls {
+    impl VisitorMut for Calls<'_> {
         type Break = anyhow::Error;
+        fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
+            self.ctes.push(q.with.iter().flat_map(|w| w.cte_tables.iter()).map(|c| (text::ident(&c.alias.name), (*c.query).clone())).collect());
+            ControlFlow::Continue(())
+        }
         fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
+            self.ctes.pop();
             let SetExpr::Select(s) = &*q.body else { return ControlFlow::Continue(()) };
             let [only] = &s.from[..] else { return ControlFlow::Continue(()) };
             let TableFactor::Derived { subquery, .. } = &only.relation else { return ControlFlow::Continue(()) };
@@ -1051,15 +1113,24 @@ pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
         }
         fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
             let TableFactor::Table { name, args: Some(args), alias, .. } = t else { return ControlFlow::Continue(()) };
-            if !text::object(name).eq_ignore_ascii_case("pondra.measures") {
-                return ControlFlow::Continue(());
-            }
-            let query = crate::measure_query::Ask::of_call(&args.args).and_then(|a| crate::measure_query::sql(&a)).and_then(|q| {
-                crate::expander::parse_query(&q).map_err(|e| crate::codes::coded("42601", format!("pondra.measures: {e:#} in {q}")))
-            });
+            let called = text::object(name).to_lowercase();
+            let written = match called.as_str() {
+                "pondra.measures" => crate::measure_query::Ask::of_call(&args.args).and_then(|a| crate::measure_query::sql(&a)),
+                "pondra.rows_behind" => crate::measure_query::Behind::named(&args.args).and_then(|parts| {
+                    let ctes = &self.ctes;
+                    let cte = |n: &str| ctes.iter().rev().find_map(|scope| scope.get(n).cloned());
+                    let (d, a) = crate::behind::asked(&parts, &cte, self.view)?;
+                    crate::behind::sql(&d, &a, self.columns)
+                }),
+                #[cfg(feature = "lake")] // (an Ossie document's statements, as rows: `ossie.rs`)
+                "pondra.from_ossie" => crate::ossie::of_call(&args.args).and_then(|(doc, into)| Ok(crate::ossie::sql(&crate::ossie::read(&doc, into.as_deref())?))),
+                _ => return ControlFlow::Continue(()),
+            };
+            let query = written.and_then(|q| crate::expander::parse_query(&q).map_err(|e| crate::codes::coded("42601", format!("{called}: {e:#} in {q}"))));
             match query {
                 Ok(q) => {
-                    let alias = alias.take().or_else(|| Some(ast::TableAlias { explicit: true, name: ast::Ident::new("measures"), columns: vec![], at: None }));
+                    let named = called.strip_prefix("pondra.").unwrap_or("measures");
+                    let alias = alias.take().or_else(|| Some(ast::TableAlias { explicit: true, name: ast::Ident::new(named), columns: vec![], at: None }));
                     self.made.push(q.clone());
                     *t = TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None };
                     self.changed = true;
@@ -1069,7 +1140,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement]) -> Result<bool> {
             }
         }
     }
-    let mut calls = Calls { changed: false, made: vec![] };
+    let mut calls = Calls { changed: false, made: vec![], view, columns, ctes: vec![] };
     for stmt in stmts.iter_mut() {
         if matches!(stmt, Statement::CreateMacro { .. } | Statement::CreateFunction(_)) || matches!(stmt, Statement::CreateView(v) if !v.materialized) {
             continue;
@@ -1329,7 +1400,7 @@ mod tests {
     fn a_measures_call_becomes_its_query() {
         let out = |sql: &str| {
             let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).expect("parses");
-            let changed = calls_in(&mut stmts).expect("rewrites");
+            let changed = calls_in(&mut stmts, &|_: &str| None, &HashMap::new()).expect("rewrites");
             (changed, stmts[0].to_string())
         };
         let (changed, sql) = out("SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'], order => ['region'])");

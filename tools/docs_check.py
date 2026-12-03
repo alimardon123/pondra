@@ -286,12 +286,12 @@ GLOSSARY_SITE = os.path.join(ROOT, "site", "src", "content", "docs", "sql", "glo
 GLOSSARY_FILES = (GLOSSARY_MD, GLOSSARY_SITE)
 GLOSSARY_NOTE = ("Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; "
                  "`python3 tools/docs_check.py --write-glossary` writes it again.")
-GLOSSARY_DESCRIPTION = "Every kind of object, part and pattern Pondra has, what it is, and what other products call it."
+GLOSSARY_DESCRIPTION = "Every kind of object, part, pattern and format Pondra has, what it is, and what other products call it."
 
 
 def glossary(rows):
     """The glossary, from GET /kinds (`rows`): the markdown for docs/ and the site's MDX, which differ only
-    in the site's frontmatter. Each kind, part and pattern is one paragraph, sorted by name; nothing in it
+    in the site's frontmatter. Each kind, part, pattern and format is one paragraph, sorted by name; nothing in it
     is typed here, so a kind added to the registry is in it."""
     def sentence(text):
         return text if text.endswith(".") else text + "."
@@ -303,6 +303,8 @@ def glossary(rows):
         ("## Objects", paragraphs("object", lambda r: f"**{r['kind']}**: {sentence(r['about'])}{others(r)}")),
         ("## Parts", paragraphs("part", lambda r: f"**{r['kind']}**, inside a {', '.join(r['inside'])}: {sentence(r['about'])}{others(r)}")),
         ("## Patterns", paragraphs("pattern", lambda r: f"**{r['kind']}**: {r['about'].rstrip('.')}; listed by `{r['lists']}`.{others(r)}")),
+        ("## Formats", paragraphs("format", lambda r: f"**{r['kind']}**, written by `SHOW CREATE … WITH (format = '{r['kind']}')` of a "
+                                  f"{' or a '.join(s.split()[-1].lower() for s in r['statements'])}: {sentence(r['about'])}{others(r)}")),
     ]
     body = "\n\n".join([GLOSSARY_NOTE] + [f"{head}\n\n" + "\n\n".join(paras) for head, paras in sections]) + "\n"
     site = f"---\ntitle: Glossary\ndescription: {GLOSSARY_DESCRIPTION}\n---\n\n{body}"

@@ -3,6 +3,10 @@ print, from python/pyspark/sql/dataframe.py and python/pyspark/sql/functions/bui
 check.py's golden test, as extract.py reads them: the examples and their printed answers only. Nothing from
 the Spark code is run or included.
 
+sql_examples.json holds Spark SQL's function examples from Apache Spark v4.0.1, the `> SELECT …;` statements of each
+built-in function's DESCRIBE FUNCTION EXTENDED text, with the answers PySpark 4.0.1 gives for them, for check_sql.py's
+golden test, as extract_sql.py reads and runs them. Nothing from the Spark code is included.
+
 Apache Spark is licensed under the Apache License, Version 2.0 (see
 https://www.apache.org/licenses/LICENSE-2.0). Copyright 2014 and onwards The Apache Software Foundation.
 Apache Spark's NOTICE file follows.

@@ -1,6 +1,7 @@
 //! The catalog's key-value store, behind one trait: the catalog (`store.rs`) keeps its keys here and names no
 //! other store. On a node it is SlateDB (`kv::slate`); on a page it is a log in the lake's own store (`kv::page`,
-//! designs/page-same-core.md).
+//! designs/page-same-core.md). A leader also writes the whole of it now and then as one object, its snapshot, which a
+//! reader of one view opens from while nothing newer is there (`kv::snapshot`).
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
@@ -12,37 +13,70 @@ pub(crate) mod slate;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod page;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod snapshot;
+
 pub(crate) mod remote;
 
-/// The catalog's store as its leader opens it: SlateDB's writer on a node.
-#[cfg(not(target_arch = "wasm32"))]
+/// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
+/// in `DEFAULT`'s. Another store is a file of `kv/` that implements `Kv`, and a line here: nothing else in the catalog
+/// names a store (l1-wip/catalog-plan.md, piece 1b).
+pub(crate) const STORES: &[Backend] = &[
+    #[cfg(not(target_arch = "wasm32"))]
+    slate::STORE,
+    #[cfg(any(target_arch = "wasm32", test))]
+    page::STORE,
+];
+
+/// A catalog store: how a lake's leader opens it (it takes writes and fences any writer before it), how a follower or a
+/// reader opens it (it reads the bucket, `poll` apart at most), and the words its fenced writer's error says (an older
+/// node's answer carries no others: `says_fenced`).
+#[derive(Clone, Copy)]
+pub(crate) struct Backend {
+    pub name: &'static str,
+    pub writer: fn(crate::store::Store, String, Option<std::path::PathBuf>, bool, Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
+    pub reader: fn(crate::store::Store, bool, Option<std::path::PathBuf>, std::time::Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
+    pub fenced: &'static str,
+}
+
+/// The store a lake's catalog is kept in.
+pub(crate) const DEFAULT: &str = if cfg!(target_arch = "wasm32") { "log" } else { "slatedb" };
+
+fn backend(name: &str) -> Result<Backend, Error> {
+    STORES.iter().find(|b| b.name == name).copied().ok_or_else(|| Error::new(false, format!("no catalog store {name} in this build")))
+}
+
+/// The catalog's store as its leader opens it.
 pub(crate) async fn writer(store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
-    Ok(Arc::new(slate::Writer::open(store, lake, cache_dir, local, node).await?))
+    (backend(DEFAULT)?.writer)(store, lake.to_string(), cache_dir, local, node).await
 }
 
-/// The catalog's store as a follower or a reader opens it: SlateDB's reader on a node.
-#[cfg(not(target_arch = "wasm32"))]
+/// The catalog's store as a follower or a reader opens it.
 pub(crate) async fn reader(store: crate::store::Store, streamed: bool, cache_dir: Option<std::path::PathBuf>, poll: std::time::Duration) -> Result<Arc<dyn Kv>, Error> {
-    Ok(Arc::new(slate::Reader::open(store, streamed, cache_dir, poll).await?))
+    (backend(DEFAULT)?.reader)(store, streamed, cache_dir, poll).await
 }
 
-/// The catalog's store as its leader opens it on a page: a `page::Log` in the lake's own store (designs/page-same-core.md P2).
-#[cfg(target_arch = "wasm32")]
-pub(crate) async fn writer(store: crate::store::Store, _: &str, _: Option<std::path::PathBuf>, _: bool, _: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
-    Ok(Arc::new(page::Log::writer(store).await?))
-}
+/// Does `text` (an error's words, as a guest reads them in a node's answer) say a writer was fenced out: `FENCED`, or a
+/// store's own words (an answer from a node before `FENCED`)?
+pub(crate) fn says_fenced(text: &str) -> bool { text.contains(FENCED) || STORES.iter().any(|b| text.contains(b.fenced)) }
 
-/// The catalog's store as a follower or a reader opens it on a page: the same log, read only.
-#[cfg(target_arch = "wasm32")]
-pub(crate) async fn reader(store: crate::store::Store, _: bool, _: Option<std::path::PathBuf>, poll: std::time::Duration) -> Result<Arc<dyn Kv>, Error> {
-    Ok(Arc::new(page::Log::reader(store, poll).await?))
-}
+/// What a fenced writer's error says first, whichever store's (`Error`'s `Display`): the words a guest finds in an answer,
+/// where no error's kind survives.
+pub(crate) const FENCED: &str = "fenced out by a newer writer";
 
 /// The catalog's ordered key-value store: SlateDB on a node (`kv::slate`), a page's log in the lake's store (`kv::page`).
 /// What its block caches hold is what it says it holds (`ledger::Charged`: `/metrics`' `catalog_blocks`).
+///
+/// A follower sees the leader's commits on the leader's stream, and its store's reader polls the bucket beside it (for
+/// what the stream missed, and to let go of what it held inline: `store::FOLLOWER_POLL`), asking only for what the leader
+/// says changed (`published`, `heard`). Both are optional: a store that keeps their defaults works as it is, its
+/// readers polling on their own; one that overrides them lets an idle follower ask nothing until the leader says
+/// something changed. A store that can say when it changed itself (a database's notifications, as Postgres's LISTEN)
+/// would answer through the same two methods.
 #[async_trait::async_trait]
 pub(crate) trait Kv: crate::ledger::Charged {
-    /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`).
+    /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
+    /// store whose every write is in the bucket once it returns reads the same either way).
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error>;
     /// The keys in `range`, in order, with their values; `remote` as for `get`.
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error>;
@@ -55,16 +89,32 @@ pub(crate) trait Kv: crate::ledger::Charged {
     /// One atomic batch: the puts, then the deletes (a key both put and deleted ends deleted). The returned handle
     /// says when it is durable.
     async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error>;
-    /// Writes what the memtable holds into the bucket.
+    /// Writes what the memtable holds into the bucket. (A store whose every write is in the bucket once it returns, as a
+    /// page's log is, folds what it has logged when that is due, or does nothing.)
     async fn checkpoint(&self) -> Result<(), Error>;
-    /// A writer's level-0 files waiting for compaction (0: none, or a store without levels).
-    fn waiting(&self) -> usize { 0 }
+    /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
+    /// flush waits at are there (`App::tidy_one_off`). A store without levels never is.
+    fn crowded(&self) -> bool { false }
     /// A writer that lives for one statement (`pondra sql`): its compactor starts now, and this waits, `cap` at
-    /// most, until fewer than `below` level-0 files wait (none of its own runs long enough to start it alone).
+    /// most, until fewer than `below` level-0 files wait (none of its own runs long enough to start it alone). A store
+    /// without levels has nothing to do.
     async fn compact(&self, _below: usize, _cap: std::time::Duration) -> Result<(), Error> { Ok(()) }
-    /// Its garbage collector once, now: old WAL, manifests and compacted files that no reader needs.
+    /// Its garbage collector once, now: old WAL, manifests and compacted files that no reader needs. A store that deletes
+    /// what it folded as it folds has nothing to do.
     async fn collect(&self) {}
+    /// Leader, with nothing in flight (the commit turn held, every write made in the bucket): the store as it stands, to
+    /// write as the catalog's snapshot object for commit `c` under term `term` (`kv::snapshot`), which a reader of one view
+    /// opens the lake from. What it returns reads the store as it stood and writes the object, once the turn is let go.
+    /// None: a store without (a page's catalog is its log, read whole already).
+    async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
     async fn close(&self) -> Result<(), Error>;
+    /// A writer: the number of the newest form of the store it left in the bucket (SlateDB's newest manifest, its own
+    /// or its compactor's), which only grows. The leader's stream tells it to its followers (`Frame::Published`), so their
+    /// readers ask the bucket only when it moved (`heard`). None: a store with nothing to tell.
+    fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> { None }
+    /// A reader: the leader's stream says the newest form is `at` (`published`), and the reader asks the bucket for none
+    /// newer than that; None when the stream is down, and it polls the bucket as before.
+    fn heard(&self, _at: Option<u64>) {}
 }
 
 /// One batch's handle: `durable` resolves once the batch is in the bucket.
@@ -72,28 +122,43 @@ pub(crate) trait Written: Send + Sync {
     fn durable(&self) -> BoxFuture<'_, Result<(), Error>>;
 }
 
-/// A store's error. Its words are the source's: `Display` and `source` are the store's own, so every log line and
-/// every check that greps one stays the same. `closed` is the store saying it was closed (fenced out by a newer
-/// writer, or closed under us): a writer that sees it restarts (`store::fatal`).
+/// A store's error. Its words are the source's: `source` is the store's own, and `Display` its words, after `FENCED`
+/// when a newer writer fenced this one out, so every log line and every check that greps one still finds them. `closed`
+/// is the store saying it was closed (fenced out, or closed under us): a writer that sees it restarts (`store::fatal`).
 #[derive(Debug)]
 pub(crate) struct Error {
     closed: bool,
+    fenced: bool,
     source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 impl Error {
     pub(crate) fn new(closed: bool, source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
-        Error { closed, source: source.into() }
+        Error { closed, fenced: false, source: source.into() }
+    }
+
+    /// A newer writer fenced this one out: it is closed, and says so in `FENCED`'s words.
+    pub(crate) fn fenced(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Error { closed: true, fenced: true, source: source.into() }
     }
 
     /// Whether the store was closed: fenced out by a newer writer, or closed under us.
     pub(crate) fn closed(&self) -> bool {
         self.closed
     }
+
+    /// Whether a newer writer fenced this one out.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.fenced
+    }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.fenced {
+            write!(f, "{FENCED}: ")?;
+        }
         std::fmt::Display::fmt(&*self.source, f)
     }
 }
@@ -102,5 +167,28 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.source()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each store is named once; a lake's catalog opens in one this build has; a fenced writer's error says `FENCED` and
+    /// keeps its store's words, and a guest knows either in an answer's text.
+    #[test]
+    fn the_catalog_stores_are_named_once_and_say_when_a_writer_was_fenced() {
+        let mut names: Vec<&str> = STORES.iter().map(|b| b.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), STORES.len(), "two stores of one name");
+        assert!(backend(DEFAULT).is_ok() && backend("nope").is_err());
+        let e = Error::fenced("detected newer DB client");
+        assert!(e.closed() && e.is_fenced());
+        assert_eq!(e.to_string(), format!("{FENCED}: detected newer DB client"));
+        assert!(says_fenced(&e.to_string()) && says_fenced("a catalog commit failed: detected newer DB client"), "an older node's words too");
+        assert!(!says_fenced("closed under us") && !Error::new(true, "closed").is_fenced());
+        let page = Error::new(true, page::STORE.fenced);
+        assert!(says_fenced(&page.to_string()));
     }
 }

@@ -664,7 +664,7 @@ impl Backend {
             let whole = async { crate::routines::one(&self.app, &sql, who, None).await?.whole().await };
             return match whole.await.map_err(self.err())? {
                 w if w.is_rows() => Ok(Response::Query(rows(&w.schema, w.rows, format)?)),
-                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
+                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else if crate::rerun::refresh_of(&sql).is_some() { "REFRESH MATERIALIZED VIEW" } else { "CALL" }), None))),
             };
         }
         if let Some(w) = crate::with_writes::of(&sql) {
@@ -791,7 +791,12 @@ impl Backend {
             // (stopping: the statement goes to another node, as a new connection does; `drain.rs`)
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))));
         }
-        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(self.run(user, sql, format))).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
+        let answered = async {
+            let answer = self.run(user, sql, format).await?;
+            crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
+            Ok(answer)
+        };
+        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(answered)).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
         if let Err(e) = &out {
@@ -1737,6 +1742,8 @@ impl CopyHandler for Backend {
             self.copy_failed(&p, e);
         }
         loaded?;
+        // (a session that asked for durable acks: answered once its chunks are in the bucket, `statement::durably`)
+        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app)).await.map_err(self.err())?;
         // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
         client.feed(PgWireBackendMessage::CommandComplete(tag(&Kind::new("COPY"), Some(p.rows)).into())).await?;
         Ok(())
@@ -2329,7 +2336,7 @@ impl Backend {
             }
         }
         let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten().and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))); // (a key lookup's columns, unplanned, first)
-        if point.is_none() && (session_command(sql).is_some() || crate::set::is(sql) || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
+        if point.is_none() && (session_command(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
             return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
         }
         let marks = match point {

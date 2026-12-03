@@ -67,6 +67,13 @@ export function literal(v) {
   throw new TypeError(`${typeof v} isn't a SQL value here: use numbers, text, true or false, Dates, arrays or null`);
 }
 
+/** One cell's condition as SQL (`"region" = 'north'`, `"day" IS NULL`); a column's name always quoted, so a word SQL keeps
+ * (`order`) is a column too, as the node's MCP door writes it (12-02 audit L8). */
+export function cellCondition(column, value) {
+  const name = `"${String(column).replaceAll('"', '""')}"`;
+  return value === null || value === undefined ? `${name} IS NULL` : `${name} = ${literal(value)}`;
+}
+
 const SQL_TYPES = new Map(Object.entries({
   int8: "TINYINT", int16: "SMALLINT", int32: "INT", int64: "BIGINT", uint8: "TINYINT UNSIGNED", uint16: "SMALLINT UNSIGNED",
   uint32: "INT UNSIGNED", uint64: "BIGINT UNSIGNED", float32: "REAL", float64: "DOUBLE", utf8: "VARCHAR", string: "VARCHAR",
@@ -520,6 +527,18 @@ export class Frame {
 
   /** Its column names. */
   columns() { return this._names(); }
+
+  /** The rows behind this frame's numbers: `WITH q AS (<this query>) SELECT * FROM pondra.rows_behind(q.*)`, the cell's
+   * columns and `where` as its WHERE, `limit` as its LIMIT (as Python's `Frame.rows_behind`). */
+  async rowsBehind(cell = {}, { where, limit } = {}) {
+    const text = await this.sql();
+    const conditions = Object.entries(cell ?? {}).map(([k, v]) => cellCondition(k, v));
+    if (where !== undefined) conditions.push(`(${where})`);
+    let sql = `WITH q AS (${text})\nSELECT * FROM pondra.rows_behind(q.*)`;
+    if (conditions.length) sql += ` WHERE ${conditions.join(" AND ")}`;
+    if (limit !== undefined) sql += ` LIMIT ${Math.trunc(Number(limit))}`;
+    return this._con.sql(sql, this._params);
+  }
 
   _probe() {
     if (!this._types) this._types = handled(this._step((r) => `SELECT * FROM ${r} LIMIT 0`)._typed());

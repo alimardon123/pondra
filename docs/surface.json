@@ -1341,6 +1341,13 @@
    "ms Int64",
    "node Utf8View"
   ],
+  "pondra.checks": [
+   "object Utf8",
+   "rule Utf8",
+   "condition Utf8",
+   "on_violation Utf8",
+   "failed_rows Int64"
+  ],
   "pondra.databases": [
    "name Utf8",
    "location Utf8",
@@ -1363,13 +1370,6 @@
    "dropped_by Utf8",
    "undrop Utf8"
   ],
-  "pondra.expectations": [
-   "view Utf8",
-   "expectation Utf8",
-   "condition Utf8",
-   "on_violation Utf8",
-   "failed_rows Int64"
-  ],
   "pondra.flows": [
    "name Utf8",
    "follows Utf8",
@@ -1377,7 +1377,7 @@
    "refresh Utf8",
    "reason Utf8",
    "reads Utf8",
-   "expectations Int64",
+   "checks Int64",
    "late_rows Int64",
    "error Utf8",
    "definition Utf8"
@@ -1416,7 +1416,11 @@
    "learned Utf8View",
    "cpu_ms Int64",
    "bytes_read Int64",
-   "peak_memory Int64"
+   "peak_memory Int64",
+   "object_reads Int64",
+   "object_lists Int64",
+   "object_writes Int64",
+   "object_deletes Int64"
   ],
   "pondra.kinds": [
    "kind Utf8",

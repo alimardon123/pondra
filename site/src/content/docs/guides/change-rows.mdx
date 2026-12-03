@@ -340,6 +340,31 @@ delete 1 1
 How far back `after` reaches is set by `pondra serve --changelog-secs`, which keeps the log that many
 seconds as a replayable feed. Without it, the log is kept for `--retain-secs` (60 seconds).
 
+### The changes in SQL
+
+`changes(t)` reads the same changes in a `FROM`, so a query can filter, join and count them:
+
+```sql
+CREATE TABLE shelf (sku VARCHAR, qty INT);
+INSERT INTO shelf VALUES ('tea', 1), ('jam', 2);
+UPDATE shelf SET qty = 20 WHERE sku = 'jam';
+DELETE FROM shelf WHERE sku = 'tea';
+SELECT _change_type, sku, qty FROM changes(shelf) ORDER BY _version, _change_type DESC, sku;
+```
+
+```text
+_change_type      sku  qty
+insert            tea  1
+insert            jam  2
+update_preimage   jam  2
+update_postimage  jam  20
+delete            tea  1
+```
+
+`WHERE _version > 41` reads only the commits after 41, so a job that keeps the last `_version` it
+saw carries on from there. It needs `SELECT` on every column of the table, and a view keeps no
+changes of its own: read its tables' instead.
+
 ## Views follow
 
 A materialized view that only filters or projects a table follows `UPDATE` and `DELETE` of it: a row
@@ -480,6 +505,11 @@ A transaction runs as `READ COMMITTED` unless it asks for another level, as in P
 | `READ COMMITTED` (the default) | the newest commit when the statement starts | the statement waits for that transaction to end, then changes the row as it was left |
 | `REPEATABLE READ` | the newest commit when the transaction's first statement starts | nothing waits. If another commit changed a row after that snapshot, the `COMMIT` is refused with `40001` |
 | `SERIALIZABLE` | refused (`0A000`): `REPEATABLE READ` is snapshot isolation, which allows write skew | |
+
+Under `REPEATABLE READ` every read stays at the snapshot, also after the table's newer rows have moved
+into its files. A keyed table that keeps no past (one with a TTL, a merge table, or one published as
+Delta or Iceberg) can't be read as it was then once that happens, so the statement is refused with
+`40001`.
 
 Ask for a level with `BEGIN ISOLATION LEVEL REPEATABLE READ`, with `SET TRANSACTION ISOLATION LEVEL`
 before the transaction's first statement, or for a whole session with

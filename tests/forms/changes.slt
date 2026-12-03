@@ -1,0 +1,51 @@
+# A table's changes as rows in SQL (M4): changes(t), in the change feed's words.
+statement ok
+CREATE TABLE ch (id INT, v INT)
+
+statement ok
+INSERT INTO ch VALUES (1, 10), (2, 20)
+
+statement ok
+UPDATE ch SET v = 21 WHERE id = 2
+
+statement ok
+DELETE FROM ch WHERE id = 1
+
+query ITI
+SELECT id, _change_type, v FROM changes(ch) ORDER BY _version, _change_type DESC, id
+----
+1 insert 10
+2 insert 20
+2 update_preimage 20
+2 update_postimage 21
+1 delete 10
+
+query TI
+SELECT c._change_type, count(*) FROM changes(ch) AS c GROUP BY 1 ORDER BY 1
+----
+delete 1
+insert 2
+update_postimage 1
+update_preimage 1
+
+query I
+SELECT count(*) FROM changes(ch) WHERE _version > (SELECT max(_version) FROM ch)
+----
+1
+
+query I
+SELECT count(*) FROM changes('ch') WHERE _version = (SELECT min(_version) FROM changes(ch))
+----
+2
+
+statement error 42P01
+SELECT * FROM changes(no_such_table)
+
+statement error 42601
+SELECT * FROM changes(ch, 1)
+
+statement ok
+CREATE VIEW ch_v AS SELECT * FROM ch
+
+statement error 0A000
+SELECT * FROM changes(ch_v)
