@@ -633,8 +633,14 @@ impl App {
     /// filled from the rows already there, and a view kept by key works its groups out, before its CREATE answers. (Its
     /// CREATE waited ten minutes, and the view lacked those rows until a node led the lake.)
     pub(crate) async fn settle(&self, d: &crate::ddl::Ddl) -> anyhow::Result<()> {
+        self.keeping(crate::ddl::settle(&self.lake, d)).await
+    }
+
+    /// `wait`, while a guest that leads its lake for a moment takes the views' turns itself (`settle`): what a
+    /// `REFRESH MATERIALIZED VIEW` waits for is such a turn.
+    pub(crate) async fn keeping<T>(&self, wait: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
         if !(self.lake.node.life.one_off() && self.seq.is_some()) {
-            return crate::ddl::settle(&self.lake, d).await;
+            return wait.await;
         }
         let tasks = async {
             // (a failing turn backs off as a node's view runs do, 1 s doubling to 30 s, and its error is logged once)
@@ -645,8 +651,8 @@ impl App {
             }
         };
         tokio::select! {
-            done = crate::ddl::settle(&self.lake, d) => done,
-            _ = tasks => Ok(()), // (never: the loop runs until the wait ends)
+            done = wait => done,
+            _ = tasks => unreachable!("the loop runs until the wait ends"),
         }
     }
 }

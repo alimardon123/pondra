@@ -301,7 +301,7 @@ pub(crate) fn as_pondra(sql: &str) -> Result<Cow<'_, str>> {
 /// CHECKPOINT, and the statements section's (`statements::claims`: COPY, ATTACH, CREATE SEQUENCE, …).
 pub(crate) fn pondra_s_own(one: &str) -> bool {
     crate::set::is(one) || crate::text::head(one).eq_ignore_ascii_case("show") || crate::text::control(one).is_some() || crate::vars::change(one).is_some()
-        || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
+        || crate::rerun::refresh_of(one).is_some() || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
 }
 
 /// The text as sent, when it is one statement that is no variable's change and no script: the first half of the test

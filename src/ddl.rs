@@ -394,6 +394,7 @@ pub enum Ddl {
     DropTask { name: String, if_exists: bool },
     ExecuteTask { name: String, params: std::collections::HashMap<String, Value> }, // EXECUTE TASK name (…): a tick claimed now (ADR-045)
     AlterTask { name: String, suspended: bool },                  // ALTER TASK name SUSPEND | RESUME
+    RefreshView { name: String }, // REFRESH MATERIALIZED VIEW name: a view that runs its query again runs now, and this waits for it (M17)
     RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it
     AuditLog, // the audit log's (`pondra.audit`), the same way (`audit.rs`)
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
@@ -852,6 +853,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::DropTask { name, if_exists } => crate::runs::drop_task(lake, &name, if_exists).await,
         Ddl::ExecuteTask { name, params } => crate::runs::execute_task(lake, &name, params).await,
         Ddl::AlterTask { name, suspended } => crate::runs::alter_task(lake, &name, suspended).await,
+        Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (outside the lake's lock: `write::ddl_here`)
         Ddl::RunLog => crate::runs::create_log(lake).await,
         Ddl::AuditLog => crate::audit::create_log(lake).await,
         Ddl::HistoryLog => crate::history::create_log(lake).await,
