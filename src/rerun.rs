@@ -1017,11 +1017,16 @@ async fn to_run(lake: &Lake, v: &View, r: &Rerun, done: Option<u64>, now: u64, f
     }))
 }
 
+/// A session for view `v`'s query as of commit `now`, as the node's own work: a view's run is no request's.
+async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> {
+    session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await
+}
+
 /// A run's first rows kept from the change (`Work::Top`): the view's query over the rows commits (done, now] added to its
 /// source, when the view keeps first rows (`Top::of`: each key's, as it is kept by key, or of all of them, as it is run
 /// whole) and those commits only added rows. None when they deleted or replaced one, or the view is another.
 async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<Option<Work>> {
-    let ctx = session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await?;
+    let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
     let Some(top) = Top::of(&plan) else { return Ok(None) };
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
@@ -1278,7 +1283,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mute
 /// out), under its `WHERE`, each key once.
 async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Vec<RecordBatch>> {
     let joins = v.rerun.as_ref().map_or(&[][..], |r| &r.joins);
-    let ctx = session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await?;
+    let ctx = run_session(lake, v, now).await?;
     if !joins.is_empty() {
         // (windows over a join: each table's changed rows' columns equal to the keys, as the keys' types)
         let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
@@ -1391,7 +1396,7 @@ fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{
 /// The view's rows as of `now`: of the touched keys only (their rows, and nothing else, go into
 /// the `GROUP BY` or the windows), or of every key.
 async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
-    let ctx = session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await?;
+    let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
     let plan = match touched {
         Some(t) => {

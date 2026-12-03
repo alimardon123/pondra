@@ -137,9 +137,15 @@ ann   checkout  5
 bob   home      2
 ```
 
+Each key's first rows (`row_number()`, `rank()` or `dense_rank()` kept under `<= n`, as `last_click`
+is) and a top N of all rows (`ORDER BY … LIMIT n`, below) are kept from the change while rows are
+only added: a run reads the added rows and the view's own rows of their keys, never the table, as a
+row goes in only ahead of its key's n-th. An `UPDATE` or `DELETE` of the table works its keys out
+again from it, or a top N whole. `pondra.flows` says so in its `reason`.
+
 ### Anything else: run whole
 
-Every other query is a materialized view too: a top N (`ORDER BY … LIMIT`), a window over every row,
+Every other query is a materialized view too: a top N (`ORDER BY … LIMIT`) after an `UPDATE` or `DELETE`, a window over every row,
 `DISTINCT`, a subquery over its own table, a median across a join, or a filter on `now()`. Its query
 runs whole again after a commit changes a table it reads, at most so often that its runs take a
 tenth of the time (a query of 50 ms is current within half a second; one of 10 s, within 100 s),

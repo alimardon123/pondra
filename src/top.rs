@@ -113,17 +113,17 @@ impl Top {
         let mut sort: Vec<SortColumn> = self.by.iter().map(|c| Ok(SortColumn { values: col(c)?, options: None })).collect::<Result<_>>()?;
         sort.extend(self.order.iter().map(|(c, o)| Ok(SortColumn { values: col(c)?, options: Some(*o) })).collect::<Result<Vec<_>>>()?);
         let sorted = lexsort_to_indices(&sort, None)?;
-        let rows = take_record_batch(rows, &sorted)?;
-        let converted = |cols: Vec<ArrayRef>| -> Result<Rows> {
+        // (the key and order columns in that order; the rows themselves are taken once, the kept ones only)
+        let converted = |cols: &[SortColumn]| -> Result<Rows> {
+            let cols = cols.iter().map(|c| Ok(datafusion::arrow::compute::take(c.values.as_ref(), &sorted, None)?)).collect::<Result<Vec<ArrayRef>>>()?;
             let c = RowConverter::new(cols.iter().map(|a| SortField::new(a.data_type().clone())).collect())?;
             Ok(c.convert_columns(&cols)?)
         };
-        let pick = |names: Vec<&str>| names.into_iter().map(|c| Ok(rows.column(schema.index_of(c)?).clone())).collect::<Result<Vec<ArrayRef>>>();
-        let keys = converted(pick(self.by.iter().map(String::as_str).collect())?)?;
-        let places = converted(pick(self.order.iter().map(|(c, _)| c.as_str()).collect())?)?;
+        let (by, order) = sort.split_at(self.by.len());
+        let (keys, places) = (converted(by)?, converted(order)?);
         let (mut keep, mut ranks) = (vec![], vec![]);
         let (mut seen, mut rank, mut dense) = (0u64, 0u64, 0u64);
-        for i in 0..rows.num_rows() {
+        for i in 0..sorted.len() {
             let same_key = i > 0 && (self.by.is_empty() || keys.row(i) == keys.row(i - 1));
             let tied = same_key && places.row(i) == places.row(i - 1);
             seen = if same_key { seen + 1 } else { 1 };
@@ -137,11 +137,11 @@ impl Top {
                 Rank::Dense => dense,
             };
             if r <= self.n as u64 {
-                keep.push(i as u32);
+                keep.push(sorted.value(i));
                 ranks.push(r);
             }
         }
-        let mut out = take_record_batch(&rows, &UInt32Array::from(keep))?;
+        let mut out = take_record_batch(rows, &UInt32Array::from(keep))?;
         if let Some(c) = &self.ranked {
             let i = schema.index_of(c)?;
             let mut columns = out.columns().to_vec();
