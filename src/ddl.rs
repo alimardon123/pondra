@@ -1800,8 +1800,11 @@ pub(crate) async fn taken(lake: &Lake, name: &str) -> Result<bool> {
 /// own (not part of a materialized view), not one Pondra writes alone, that nothing follows by name.
 pub(crate) async fn renamable(lake: &Lake, name: &str) -> Result<()> {
     table_only(lake, name, "renamed").await?;
-    ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
-    ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some(), "no table or view {name}");
+    let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?;
+    // (but a transaction's CREATE TABLE … AS made its table under a hidden name, which its COMMIT renames: `txn::made_as`. SQL
+    // names no hidden table, `rights::asks`)
+    ensure!(!crate::sys::hidden(name) || crate::sys::staged_in_txn(name, meta.as_ref().and_then(|m| m.made_by.as_deref())), "{name} is written by Pondra alone");
+    ensure!(meta.is_some(), "no table or view {name}");
     no_followers(lake, name, "they follow it by name").await
 }
 

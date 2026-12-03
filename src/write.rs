@@ -259,13 +259,15 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
             // names), so the published copies stay where other engines read them)
-            let live = match owner != name.as_str() {
+            // (a transaction's staged table (`sys::staged_in_txn`) takes a folder of its own: the name's table may be one it
+            // dropped or renamed, and lives on, UNDROP's or under its new name)
+            let live = match owner != name.as_str() && !crate::sys::staged_in_txn(name, made_by.as_deref()) {
                 true => lake.cat.get::<TableMeta>(&table_key(owner)).await?,
                 false => None,
             };
             let folder = match live {
                 Some(old) => Some(old.folder(owner).to_string()),
-                None => crate::ddl::free_folder(lake, owner).await?.or_else(|| (owner != name.as_str()).then(|| owner.to_string())),
+                None => new_folder(lake, name).await?,
             };
             let mut identity = identity;
             for (c, i) in identity.iter_mut() {
@@ -1826,7 +1828,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
             }
             ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), "{} is a view", f.table);
             crate::ddl::unclaimed(lake, &f.table).await?;
-            if crate::ddl::free_folder(lake, &f.table).await? != made.folder {
+            if new_folder(lake, &f.table).await? != made.folder {
                 return Err(crate::codes::coded("40001", format!("could not serialize the CREATE TABLE {} … AS: its folder was taken while its rows were written. Run it again", f.table)));
             }
             *made
@@ -1914,6 +1916,13 @@ async fn existing(app: &crate::app::App, c: &ast::CreateTable) -> Result<Option<
     })
 }
 
+/// The folder a new table `name` takes, when no live table's is its (`table_def`): its name's, or a free one beside it
+/// (`ddl::free_folder`); a staged table's (`sys::staged`) its table's name's. None: its own name's.
+async fn new_folder(lake: &Lake, name: &str) -> Result<Option<String>> {
+    let owner = crate::sys::staged_for(name).unwrap_or(name);
+    Ok(crate::ddl::free_folder(lake, owner).await?.or_else(|| (owner != name).then(|| owner.to_string())))
+}
+
 /// A name a CREATE TABLE is made under: `ddl::new_name`'s, and a staged name's (`sys::staged`, which only a replace makes),
 /// checked by the table it is for.
 async fn new_table(lake: &Lake, name: &str) -> Result<String> {
@@ -1993,6 +2002,14 @@ fn writes_alone(app: &crate::app::App, query: &str) -> bool {
 fn plain(c: &ast::CreateTable) -> bool {
     let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined)
     d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
+}
+
+/// Can a transaction keep `c`, a CREATE TABLE … AS, until COMMIT (step 10, T8: `txn::made_as`)? Not a table that publishes
+/// (its copies go out once it is made, a replace's step that a rename doesn't take) or numbers its rows (its sequences are
+/// named for it as it is made): those run at once, as before.
+pub(crate) fn stageable(c: &ast::CreateTable) -> bool {
+    let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined, at once)
+    d.identity.is_empty() && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
 }
 
 /// What a leader alone did of a CREATE TABLE … AS (`in_one_commit`).
@@ -2083,6 +2100,27 @@ async fn create_on_node(app: &crate::app::App, c: &ast::CreateTable, job: &str, 
     let out = create_as(run, &app.lake, c, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
     undo.0 = None; // (answered, or refused: whatever it made is dropped by now, or is the statement's answer)
     out
+}
+
+/// A CREATE TABLE … AS in a transaction (step 10, T8: `txn::made_as`): `create_on_node`'s steps, with the table made under
+/// `staged` (`sys::staged`, hidden: nobody else reads it), which the transaction's COMMIT names. A request stopped before its
+/// steps answer drops it (`Undo`), as `create_on_node`'s does.
+pub(crate) async fn create_staged(app: &crate::app::App, c: &ast::CreateTable, staged: &str, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
+    let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
+        let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
+        Box::pin(async move { on_node_as(&app, s, Some(job), files, &by).await })
+    };
+    let mut undo = Undo(None);
+    let out = ctas(&run, &app.lake, c, staged, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
+    undo.0 = None;
+    out
+}
+
+/// Drops the table `job` made under `name`, if it is there (`made_drop`: never another's), as `by`: a transaction's staged
+/// table that its COMMIT didn't name (`txn::Staged`).
+pub(crate) async fn drop_made(app: &crate::app::App, name: &str, job: &str, by: &crate::auth::Principal) -> Result<Value> {
+    Box::pin(on_node_as(app, made_drop(name, job), None, false, by)).await
 }
 
 /// `replace::add_key` on a node: each of its statements runs here, as the caller (`on_node_as`), and its rows are written from

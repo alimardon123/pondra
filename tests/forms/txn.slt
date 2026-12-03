@@ -213,6 +213,40 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
+# A CREATE TABLE … AS in a transaction is its own until COMMIT: its rows go to files at once, under a name nobody else
+# reads; ROLLBACK leaves no table, and COMMIT names it, with its rows.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c8 AS SELECT id, v FROM a
+
+query IT
+SELECT id, v FROM c8 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM c8
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c8 AS SELECT id, v FROM a WHERE id = 3
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM c8
+----
+3 kept
+
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.
 statement ok
