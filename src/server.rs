@@ -942,24 +942,36 @@ async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Quer
 
 async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, scope: &crate::rights::Scope) -> Result<Json<Value>, E> {
     ensure!(!app.members.reader(), "read-only node");
-    if app.lake.table_meta_if(name).await?.is_none() {
-        let define = crate::rights::may_here(crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
-        if define.is_err() && !scope.whole() {
-            // (a user with grants who may not make it is told there is no such table, as of one it holds nothing on, so the code
-            // never tells a missing table from a hidden one: 11-08 audit M5)
-            return Err(crate::codes::coded("42P01", format!("no table {name}")).into());
+    // A table there is: its writer, whose rights are a door's that takes rows whole (`writer::Ask::Files`: INSERT, refused
+    // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
+    // it has no entry and so no rules.
+    let writer = match app.lake.table_meta_if(name).await? {
+        Some(_) => Some(crate::writer::Writer::open(app, None, name, crate::rules::How::Load, crate::writer::Ask::Files).await?), // (the rights before the rules)
+        None => {
+            let define = crate::rights::may_here(crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
+            if define.is_err() && !scope.whole() {
+                // (a user with grants who may not make it is told there is no such table, as of one it holds nothing on, so the
+                // code never tells a missing table from a hidden one: 11-08 audit M5)
+                return Err(crate::codes::coded("42P01", format!("no table {name}")).into());
+            }
+            define?;
+            crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
+            None
         }
-        define?;
-    }
-    crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(&name))?; // (its INSERT grant, as SQL's)
+    };
     let query = crate::routines::expand(&app.lake, &query, scope).await?;
     // (a table that moved a column: the query's columns fill SQL's first ones, as an INSERT's do: `write::in_sql_order`)
-    let query = match app.lake.table_meta_if(name).await? {
-        Some(m) if m.moved() => crate::write::whole_rows_of(&app.lake, name, &m, &crate::write::filled(&app.lake, &m, name, &query, scope).await?, &query, scope).await?,
+    let query = match writer.as_ref().map(|w| w.meta()) {
+        Some(m) if m.moved() => crate::write::whole_rows_of(&app.lake, name, m, &crate::write::filled(&app.lake, m, name, &query, scope).await?, &query, scope).await?,
         _ => query,
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-    match crate::write::write_files(&app.lake, &ctx, &name, &query, &p.job, crate::write::stamp(&app.lake, &name, Some(&app.to())).await?).await? {
+    let stamp = crate::write::stamp(&app.lake, name, Some(&app.to())).await?;
+    let files = match &writer {
+        Some(w) => w.stage(&ctx, &query, &p.job, stamp).await?,
+        None => crate::write::write_files(&app.lake, &ctx, name, &query, &p.job, stamp).await?,
+    };
+    match files {
         Some(f) => Ok(Json(app.record_files(f).await?)),
         None => Ok(Json(j!({"duplicate": true}))),
     }
