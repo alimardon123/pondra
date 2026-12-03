@@ -619,6 +619,12 @@ print(db.sql("SELECT count(*) AS n FROM fees").rows())
 If another session made a table of the same name and committed first, the `COMMIT` is refused with
 `42P07` and nothing of the transaction is written.
 
+`CREATE TABLE … AS` in a transaction belongs to it the same way. Its rows go to files as the statement runs,
+as they do outside a transaction, so a table of any size takes no more memory; other sessions don't see the
+table until `COMMIT`, which names it in the same commit as the rest of the transaction. `ROLLBACK`, a failed
+statement or a `ROLLBACK TO` leaves no table and lets its files go. A write to the new table in the same
+transaction makes the table at once first, with a notice, as before; the write stays the transaction's.
+
 A `DROP TABLE` in a transaction belongs to it too. From then on the transaction's statements see no such
 table, while other sessions read it as it was until `COMMIT`, which drops it in the same commit as the
 rest of the transaction. `ROLLBACK` keeps the table. So a migration that replaces a table works as on
@@ -672,14 +678,16 @@ ALTER TABLE totals__dbt_tmp RENAME TO totals;
 COMMIT;
 ```
 
-Three renames that swap two names are one commit the same way. A write to a renamed table runs the
+`totals__dbt_tmp` is the transaction's own, so other sessions never see it, and a run that fails anywhere leaves
+no `totals__dbt_tmp` behind. Three renames that swap two names are one commit the same way. A write to a renamed table runs the
 transaction's renames at once first, as DDL that runs at once does, with a notice; the write stays the
 transaction's. Other sessions' writes to it meanwhile land, and are renamed with it. If another session
 drops or renames it, or takes its new name, first, the `COMMIT` is refused with `40001`.
 
 A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
-other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
-transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `SET NOT NULL`, the `ALTER`s of the table itself
+other than Parquet, under `READ COMMITTED`; a `CREATE TABLE … AS` may have any of them but identity and
+publishing. The rest of DDL isn't part of a transaction yet: `CREATE OR REPLACE TABLE`, a keyed table's
+`CREATE` without a query, `SET NOT NULL`, the `ALTER`s of the table itself
 (keys, constraints, options), a view's rename, views and the rest each
 run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:

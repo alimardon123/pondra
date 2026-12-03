@@ -921,6 +921,29 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
+    /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
+    /// asked only by a node that may be coming back from its own restart (`cluster::coming_back`: its lock still held
+    /// here), a round trip and a request less a plain restart. One that is coming back asks, and takes its term back.
+    #[tokio::test]
+    async fn a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back() {
+        use std::sync::{atomic::Ordering::Relaxed, Arc};
+        let (before, after) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
+        let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &after.metrics);
+        let (addr, reads) = ("127.0.0.1:9", || after.metrics.object_reads.load(Relaxed));
+        let first = crate::terms::claim(&store, 1, addr, before.at("memory://r")).await.unwrap().expect("term 1");
+        crate::terms::step_down(&store, first.n, &before.claims).await;
+        drop(before); // (the process that led it ended)
+        let start = reads();
+        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        assert_eq!(reads() - start, 2, "the term's record and its mark: not `left`");
+        let start = reads();
+        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
+    }
+
     /// A node's host is its own value, handed to it (`Options::host`), not the process's: the node tells it of a failure
     /// and hands it a move while it is there, and can't move once it is gone. A node with none can't move.
     #[test]
@@ -1649,6 +1672,61 @@ mod tests {
             crate::statement::run_rows(&app, req, crate::statement::How::NONE, who).await.unwrap_or_else(|e| panic!("RESTORE: {e:#}"));
             assert_eq!(rows("SELECT id, v FROM k ORDER BY id".into()).await, want, "restored to version {at}");
             assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {last}) ORDER BY id")).await, model, "and its past before the restore stays");
+        })
+        .await
+    }
+
+    /// L2's numbers, 12-02: a key lookup sent as SQL with its key as a parameter is answered as a lookup, ahead of the
+    /// front and a script (`statement::point_first`), and answers what SQL answers it, as one with its key written in
+    /// does: a key holding a comma is that key's, not the one before the comma. What SQL reads otherwise than the text
+    /// written in its place (a number for a text key, NULL, an expression) is SQL's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_sent_with_its_key_as_a_parameter_answers_as_sql_does() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT, note VARCHAR)", "INSERT INTO kv VALUES ('a', 1, 'x'), ('a,b', 2, 'y'), ('O''Brien', 3, NULL)",
+                        "CREATE TABLE ids (id BIGINT PRIMARY KEY, name VARCHAR)", "INSERT INTO ids VALUES (1, 'one'), (-2, 'minus two')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (as the HTTP door asks: `{"sql": …, "params": {…}}`, its answer in JSON)
+            let json = |sql: String, params: serde_json::Value| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+                    let req = crate::routines::Request { sql, params, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await?.expect("an answer");
+                    let parts: Vec<bytes::Bytes> = answer.encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            for (sql, params, written) in [
+                ("SELECT v, note FROM kv WHERE k = $1", j!({"1": "a,b"}), "SELECT v, note FROM kv WHERE k = 'a,b'"),
+                ("SELECT * FROM kv WHERE k = $1", j!({"1": "O'Brien"}), "SELECT * FROM kv WHERE k = 'O''Brien'"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": -2}), "SELECT name FROM ids WHERE id = -2"),
+                ("SELECT name AS n, ids.id FROM ids WHERE id = $id", j!({"id": 1}), "SELECT name AS n, ids.id FROM ids WHERE id = 1"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": 7}), "SELECT name FROM ids WHERE id = 7"),
+            ] {
+                let want = json(format!("{written} AND true"), j!({})).await.unwrap_or_else(|e| panic!("{written}: {e:#}")); // (planned: SQL's answer)
+                assert_eq!(json(sql.into(), params.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), want, "{sql} {params}");
+                assert!(plans.holds(sql), "{sql}: answered as a lookup, its text as sent");
+                assert_eq!(json(written.into(), j!({})).await.unwrap(), want, "{written}");
+            }
+            assert_eq!(json("SELECT v FROM kv WHERE k = 'a'".into(), j!({})).await.unwrap(), j!([{"v": 1}]), "the key before the comma, its own");
+            for params in [j!({"1": 1}), j!({"1": null}), j!({"1": {"sql": "'a' || ''"}}), j!({"2": "a"})] {
+                let sql = "SELECT v FROM kv WHERE k = $1";
+                match (json(sql.into(), params.clone()).await, json(format!("{sql} AND true"), params.clone()).await) {
+                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{params}: as SQL answers it"),
+                    (Err(_), Err(_)) => {} // (refused, as SQL refuses it)
+                    (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }

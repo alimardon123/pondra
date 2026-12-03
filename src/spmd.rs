@@ -871,7 +871,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
                 inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_for` reads it)
             }
             ctx.deregister_table(table_ref(t))?;
-            ctx.register_table(table_ref(t), Arc::new(WholeTable { inner, name: t.clone(), size: totals(&meta) }))?;
+            ctx.register_table(table_ref(t), Arc::new(WholeTable { inner, name: t.clone(), rows: totals(&meta).0 }))?;
         }
     }
     {
@@ -892,9 +892,11 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
             // (a join's filter would reach a scan of an earlier step; `set`: the join's own switch too. Each step offers its own
             // joins' filters to its own scans when it runs: `StepFilters`)
             o.set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false")?;
-            if !matches!(sh.how, How::Ranged | How::Broadcast) {
+            match sh.how {
+                // (a join may build one table, and a side of it spread over the nodes is sent whole to each: `hashed_big`)
+                How::Ranged | How::Broadcast => _ = o.extensions.insert(Spreading { nodes: sh.nodes.len() }),
                 // Every join shuffles both sides (a broadcast side, if sliced, would be partial).
-                (o.optimizer.hash_join_single_partition_threshold, o.optimizer.hash_join_single_partition_threshold_rows) = (0, 0);
+                _ => (o.optimizer.hash_join_single_partition_threshold, o.optimizer.hash_join_single_partition_threshold_rows) = (0, 0),
             }
         }
     }
@@ -2182,6 +2184,59 @@ fn collected(p: &Arc<dyn ExecutionPlan>, line: &str, kids: &[Spread], exchanges:
     Some(out)
 }
 
+datafusion::common::extensions_options! {
+    /// The nodes a step of a spread query runs on, where its joins may build one table each (`How::Ranged`,
+    /// `How::Broadcast`; `hashed_big`).
+    pub struct Spreading {
+        /// How many (0: not spread that way).
+        pub nodes: usize, default = 0
+    }
+}
+
+impl datafusion::common::config::ConfigExtension for Spreading {
+    const PREFIX: &'static str = "pondra_spreading";
+}
+
+/// A join that builds one table, from a side spread over the nodes, has that side sent whole to every node (`collected`):
+/// each node receives the others' shares of it and builds all of it, and probes its own share of the other side, which
+/// never moves. Hashing both sides by the key instead, each node receives the others' rows of its own keys of both, and
+/// builds a node's share. Counting a row received or built alike, for `n` nodes, the first costs a node
+/// `build * (2n - 1) / n` and the second `((build + probe) * (n - 1) + build * n) / n²`: the first is cheaper only while
+/// `build * (2n - 1) < probe`, and past that the join hashes both sides (TPC-H q9's partsupp, q13's orders, each built
+/// whole on every member at SF10). Decided from the whole tables' estimates (`ShareExec`), as every node has them, so
+/// every node decides alike; run where `SharedBuilds` runs on one node, before the exchanges go in.
+pub(crate) fn hashed_big(plan: Arc<dyn ExecutionPlan>, config: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    let n = config.extensions.get::<Spreading>().map_or(0, |s| s.nodes) as u64;
+    if n < 2 {
+        return Ok(plan);
+    }
+    plan.transform_down(|p| {
+        let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| *j.partition_mode() == PartitionMode::CollectLeft && !j.null_aware) else { return Ok(Transformed::no(p)) };
+        let (Some(build), Some(probe)) = (crate::guard::bytes_out(j.left()), crate::guard::bytes_out(j.right())) else { return Ok(Transformed::no(p)) };
+        if build.saturating_mul(2 * n - 1) < probe || !sends_whole(&p) {
+            return Ok(Transformed::no(p));
+        }
+        Ok(Transformed::yes(j.builder().with_partition_mode(PartitionMode::Partitioned).build_exec()?))
+    })
+    .map(|t| t.data)
+}
+
+/// Whether a join that builds one table has its build side sent whole to every node (`collected`): a side spread over
+/// them that its other side doesn't meet where it is (`join`; the same ranges of the key, `meets`). A side that can't be
+/// told yet — an aggregate's, before the exchanges go in — counts as not: what it puts out is usually few rows.
+fn sends_whole(p: &Arc<dyn ExecutionPlan>) -> bool {
+    use Spread::*;
+    let kids = p.children();
+    let line = displayable(p.as_ref()).one_line().to_string();
+    let mut sent = vec![];
+    match (spread(kids[0], &mut sent), spread(kids[1], &mut sent).unwrap_or(Split)) {
+        (None | Some(Whole), _) => false,
+        (Some(Ranged), Ranged) if meets(p, &sent) => false,
+        (Some(l), r) => join(&line, l, r, false).is_none(),
+    }
+}
+
 /// A point-in-time join (`asof.rs`): each row of its left side looks up the rows of its key on
 /// the right, all of them, so they must be where it is — the right side read whole, both sides
 /// hashed by the key, or else the right side sent to every node.
@@ -2812,12 +2867,12 @@ pub struct ShareExec {
 }
 
 impl ShareExec {
-    pub fn new(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, range: Option<String>, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> datafusion::error::Result<ShareExec> {
+    pub fn new(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, range: Option<String>, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> datafusion::error::Result<ShareExec> {
         let input = match input.output_partitioning().partition_count() < 2 {
             true => datafusion::physical_plan::union::UnionExec::try_new(vec![input.clone(), Arc::new(datafusion::physical_plan::empty::EmptyExec::new(input.schema()))])?,
             false => input,
         };
-        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, bytes, false) }.with_columns(columns))
+        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, false) }.with_columns(columns))
     }
 
     /// Each column's distinct values and range as given (the catalog's), when they are one a column.
@@ -2830,10 +2885,12 @@ impl ShareExec {
         self
     }
 
-    fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, whole: bool) -> ShareExec {
-        use datafusion::common::stats::Precision;
+    /// Its rows, and no size in bytes, as one node's scan of the files reports none (`scan::own`): the table's bytes are
+    /// its files', every column of them compressed, and DataFusion picks a join's sides by bytes before rows. Members
+    /// that weighed a whole table's bytes against a filtered projection's built TPC-H q13's orders, not its customers.
+    fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, whole: bool) -> ShareExec {
         let mut stats = datafusion::common::Statistics::new_unknown(&input.schema());
-        (stats.num_rows, stats.total_byte_size) = (Precision::Inexact(rows as usize), Precision::Inexact(bytes as usize));
+        stats.num_rows = datafusion::common::stats::Precision::Inexact(rows as usize);
         ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), whole, range: None }
     }
 
@@ -2845,7 +2902,7 @@ impl ShareExec {
 }
 
 /// A table every node of a distributed query reads in full (a small one, a keyed one), as the
-/// coordinator saw it. Its size comes from the catalog, not from how this node happens to read it:
+/// coordinator saw it. Its rows come from the catalog, not from how this node happens to read it:
 /// decoded in memory (`hot.rs`) or from Parquet, more of it in the log or less, the sizes differ,
 /// DataFusion picks joins by size, and every node must plan alike. What is inside a whole read —
 /// the joins of a keyed table's versions — is the node's own business (`shape`).
@@ -2853,7 +2910,7 @@ impl ShareExec {
 struct WholeTable {
     inner: Arc<dyn datafusion::catalog::TableProvider>,
     name: String,
-    size: (u64, u64),
+    rows: u64,
 }
 
 #[async_trait::async_trait]
@@ -2873,7 +2930,7 @@ impl datafusion::catalog::TableProvider for WholeTable {
             Some(p) => p.iter().filter_map(|&i| s.column_statistics.get(i).cloned()).collect(),
             None => s.column_statistics,
         });
-        Ok(Arc::new(ShareExec::of(input, &self.name, self.size.0, self.size.1, true).with_columns(columns)))
+        Ok(Arc::new(ShareExec::of(input, &self.name, self.rows, true).with_columns(columns)))
     }
 }
 
@@ -3003,7 +3060,7 @@ mod tests {
         use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}};
         let share = |table: &str, columns: &[&str], range: &str| -> Arc<dyn ExecutionPlan> {
             let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(*c, DataType::Int64, true)).collect::<Vec<_>>()));
-            Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema).with_partitions(2)), table, 1000, 8000, Some(range.into()), None).unwrap())
+            Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema).with_partitions(2)), table, 1000, Some(range.into()), None).unwrap())
         };
         // (DataFusion's join of a small left side: collected whole, the right side probing)
         let join = |left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>, l: &str, r: &str| -> Arc<dyn ExecutionPlan> {
@@ -3286,7 +3343,7 @@ mod tests {
         let ranged: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("item", 1000)?, scan(2)?)?); // (a member's slice: 1000 rows a part)
         let mut planned = vec![];
         for (input, kept) in [(ranged, 2 * 100), (scan(1)? as Arc<dyn ExecutionPlan>, 200)] {
-            let share = ShareExec::new(input, "sales", 10_000, 1 << 20, Some("item".into()), Some(vec![ColumnStatistics::new_unknown(), qty.clone()]))?;
+            let share = ShareExec::new(input, "sales", 10_000, Some("item".into()), Some(vec![ColumnStatistics::new_unknown(), qty.clone()]))?;
             let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("qty", 10)?, Arc::new(share))?);
             let one_node = estimate(&query)?;
             assert!(matches!(one_node, Precision::Inexact(n) if n < 2000), "the filter's estimate above the whole table: {one_node:?}");
@@ -3312,7 +3369,7 @@ mod tests {
         use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}, repartition::RepartitionExec};
         let keyed = |table: &str| -> Arc<dyn ExecutionPlan> {
             let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
-            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), table, 1000, 8000, None, None).unwrap());
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), table, 1000, None, None).unwrap());
             let k = Arc::new(Column::new_with_schema("k", &schema).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
             Arc::new(RepartitionExec::try_new(share, Partitioning::Hash(vec![k], 4)).unwrap())
         };
@@ -3360,7 +3417,7 @@ mod tests {
             ..Default::default()
         };
         let rows = Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]])?);
-        let whole = WholeTable { inner: Arc::new(Counted(rows, stats.clone())), name: "customer".into(), size: (500_000, 1 << 20) };
+        let whole = WholeTable { inner: Arc::new(Counted(rows, stats.clone())), name: "customer".into(), rows: 500_000 };
         let ctx = SessionContext::new();
         let scan = whole.scan(&ctx.state(), Some(&vec![1]), &[], None).await?;
         assert_eq!(scan.name(), "WholeExec");
@@ -3395,12 +3452,43 @@ mod tests {
             let (l, r) = c.keys();
             // (each side sliced over the nodes, then hashed by its keys: keyed, as a shuffle makes it)
             let keyed = |side: &Arc<dyn ExecutionPlan>, keys: &[Arc<dyn PhysicalExpr>]| -> Result<Arc<dyn ExecutionPlan>> {
-                let shared: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(side.clone(), "t", 2, 0, None, None)?);
+                let shared: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(side.clone(), "t", 2, None, None)?);
                 Ok(Arc::new(RepartitionExec::try_new(shared, Partitioning::Hash(keys.to_vec(), 2))?))
             };
             let over_keyed = datafusion::physical_plan::execution_plan::replace_children_if_necessary(counts.clone(), vec![keyed(counts.children()[0], l)?, keyed(counts.children()[1], r)?])?;
             assert_eq!(spread(&over_keyed, &mut vec![]), (partitions > 1).then_some(Spread::Keyed), "over {partitions} partitions");
         }
+        Ok(())
+    }
+
+    /// A join that would send its build side whole to every node hashes both sides by the key instead once the build is a
+    /// fifth of its probe or more on 3 nodes (`hashed_big`); a smaller build is still sent, a whole one doesn't move, and a
+    /// query not spread over nodes is left alone. A share weighs rows, not bytes: one node's scan of the files reports no
+    /// bytes, and DataFusion weighs bytes before rows when it picks a join's build side.
+    #[test]
+    fn a_build_side_too_big_to_send_to_every_node_is_hashed_with_its_probe() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let side = |rows, whole| -> Arc<dyn ExecutionPlan> { Arc::new(ShareExec::of(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone()).with_partitions(2)), "t", rows, whole)) };
+        let mode = |build, probe, nodes| -> Result<PartitionMode> {
+            let on = vec![(datafusion::physical_expr::expressions::col("k", &schema)?, datafusion::physical_expr::expressions::col("k", &schema)?)];
+            let j: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(build, probe, on, None, &JoinType::Inner, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false)?);
+            let mut config = datafusion::common::config::ConfigOptions::new();
+            config.extensions.insert(Spreading { nodes });
+            let out = hashed_big(j, &config)?;
+            Ok(*out.downcast_ref::<HashJoinExec>().expect("still a hash join").partition_mode())
+        };
+        let stats = datafusion::physical_plan::statistics::StatisticsContext::new().compute(side(10, false).as_ref(), &datafusion::physical_plan::statistics::StatisticsArgs::new())?;
+        assert_eq!(stats.total_byte_size, datafusion::common::stats::Precision::Absent, "a share reports no bytes");
+        assert_eq!(mode(side(10_000, false), side(30_000, false), 3)?, PartitionMode::Partitioned, "a third of the probe: hashed with it");
+        assert_eq!(mode(side(6_000, false), side(30_000, false), 3)?, PartitionMode::Partitioned, "a fifth: as cheap either way, hashed");
+        assert_eq!(mode(side(5_000, false), side(30_000, false), 3)?, PartitionMode::CollectLeft, "less: sent to every node");
+        assert_eq!(mode(side(10_000, false), side(30_000, false), 2)?, PartitionMode::Partitioned, "on 2 nodes a third is the line");
+        assert_eq!(mode(side(9_000, false), side(30_000, false), 2)?, PartitionMode::CollectLeft, "under it, sent");
+        assert_eq!(mode(side(10_000, true), side(30_000, false), 3)?, PartitionMode::CollectLeft, "read whole on every node: nothing sent");
+        assert_eq!(mode(side(10_000, false), side(30_000, false), 0)?, PartitionMode::CollectLeft, "not spread that way: left alone");
         Ok(())
     }
 }
