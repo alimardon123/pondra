@@ -182,6 +182,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod branch;
 #[cfg(feature = "lake")] mod bridge;
 #[cfg(feature = "lake")] mod rerun;
+#[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
 #[cfg(feature = "lake")] mod auth;

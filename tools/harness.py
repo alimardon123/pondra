@@ -3732,6 +3732,11 @@ BYKEY_VIEWS = {
     "latest": ("SELECT region, customer, amount, ts FROM (SELECT *, row_number() OVER (PARTITION BY region, customer ORDER BY ts DESC, amount DESC) AS rn FROM orders) WHERE rn <= 1", "region, customer"),
     "top3": ("SELECT region, customer, amount, place, by_coupon FROM (SELECT region, customer, amount, row_number() OVER (PARTITION BY region ORDER BY amount DESC, ts) AS place, "
              "sum(amount) OVER (PARTITION BY region, coupon) AS by_coupon FROM orders WHERE coupon IS NOT NULL) WHERE place <= 3", "region, place"),
+    # each key's first rows by a rank, or the first of all: kept from the change while rows are only added (`top.rs`)
+    "ranks": ("SELECT region, amount, r FROM (SELECT region, amount, rank() OVER (PARTITION BY region ORDER BY amount DESC) AS r FROM orders) WHERE r <= 3", "region, r, amount"),
+    "dense": ("SELECT region, customer, amount, d FROM (SELECT region, customer, amount, dense_rank() OVER (PARTITION BY region ORDER BY amount DESC) AS d FROM orders) WHERE d <= 2",
+              "region, d, amount, customer"),
+    "biggest": ("SELECT region, amount FROM orders ORDER BY amount DESC, region LIMIT 4", "amount, region"),
     # windows over a join on their key: each key's rows come from its rows of both tables
     "led": ("SELECT region, customer, amount, manager FROM (SELECT o.region, o.customer, o.amount, m.manager, "
             "row_number() OVER (PARTITION BY o.region ORDER BY o.amount DESC, o.ts, m.manager) AS place FROM orders o JOIN managers m ON o.region = m.region) WHERE place <= 2",
@@ -4007,7 +4012,9 @@ def bykey():
     the same isn't written again; one that changed keeps its row's id; views of it follow; listed in
     `pondra.flows` with why; SHOW CREATE gives back what makes it; what can't be kept by key refused
     by name. Windows partitioned by columns the view selects (the latest row of each key, a top three
-    of each, two windows sharing a key, a top two over a join on the key) are kept by key too."""
+    of each, two windows sharing a key, a top two over a join on the key) are kept by key too. Each key's
+    first rows by a rank (row_number, rank, dense_rank) and the first rows of all (ORDER BY … LIMIT) are
+    kept from the change while rows are only added, and from the table after an UPDATE or a DELETE."""
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=1).start()
     q = lambda s: sql(A.port, s)
@@ -4103,7 +4110,9 @@ def bykey():
         "pondra.flows: refresh 'by key' and why": listed["medians"]["refresh"] == "by key" and "median()" in listed["medians"]["reason"]
             and listed["regulars"]["refresh"] == "by key" and "DISTINCT" in listed["regulars"]["reason"] and "asked" in listed["totals"]["reason"]
             and listed["busy"]["refresh"] == "incremental"
-            and all(listed[n]["refresh"] == "by key" and "window" in listed[n]["reason"] for n in ("latest", "top3", "led")) and listed["led"]["follows"] == "orders, managers",
+            and all(listed[n]["refresh"] == "by key" and "window" in listed[n]["reason"] for n in ("latest", "top3", "led")) and listed["led"]["follows"] == "orders, managers"
+            and all("kept from the change" in listed[n]["reason"] for n in ("latest", "ranks", "dense", "biggest")) and "kept from the change" not in listed["top3"]["reason"]
+            and listed["biggest"]["refresh"] == "full",
         "SHOW CREATE gives back what makes it (refresh = 'by key' when asked)": "refresh = 'by key'" in shown and again,
         "a restart: the same rows, and it goes on": restarted and all(after_restart.values()),
         "by key asked, refused by name: ORDER BY across groups, a join, now(), a keyed source, a key not selected (a window's too), a window over every row, a join not on the windows' key, a keyed table joined, incremental asked, EMIT FINAL; a max over one is kept by key":
