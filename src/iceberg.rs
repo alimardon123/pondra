@@ -907,21 +907,95 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
     if !asked["start-snapshot-id"].is_null() {
         return Err(bad(format!("an incremental scan of {table} (start-snapshot-id): plan the scan of each snapshot instead")));
     }
-    let failed = |e: anyhow::Error| refused(500, "ServiceFailureException", crate::ext::said(&e));
-    let no_table = || refused(404, "NoSuchTableException", format!("no table {table}"));
-    let st: Published = lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?.filter(|p: &Published| p.version > 0).ok_or_else(no_table)?;
-    let meta = lake.table_meta_if(table).await.map_err(failed)?.ok_or_else(no_table)?;
+    let st = published(lake, table).await?;
     let current = st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64());
-    let id = asked["snapshot-id"].as_i64().or(current);
-    let (layout, filter) = (Layout::of(&meta), Some(&asked["filter"]).filter(|f| !f.is_null()));
-    if id == current {
-        if let Some(parts) = in_step(lake, table, &meta, &st).await.map_err(failed)? {
-            let case = asked["case-sensitive"].as_bool().unwrap_or(true);
-            return from_record(lake, &meta, &layout, &parts, filter, case).await.map_err(failed);
+    let scan = Scan { snapshot: asked["snapshot-id"].as_i64().or(current), filter: asked["filter"].clone(), case: asked["case-sensitive"].as_bool().unwrap_or(true) };
+    Ok(paged(&scan.tasks(lake, table, &st).await?, &scan, 0, PAGE, true))
+}
+
+/// A page of a plan (`fetchScanTasks`), by the token the plan's answer gave for it (`Next`): the scan planned again, as the
+/// token says it, and the page's tasks.
+pub(crate) async fn fetched(lake: &Lake, table: &str, token: &str) -> Result<Value, Refusal> {
+    let next: Next = crate::avro::unhex(token).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| refused(404, "NoSuchPlanTaskException", format!("no plan task {token}")))?;
+    let st = published(lake, table).await?;
+    Ok(paged(&next.scan.tasks(lake, table, &st).await?, &next.scan, next.from, PAGE, false))
+}
+
+/// The most files one answer names: past it a plan answers its first files and a token for each page of the rest, which
+/// the client fetches one at a time (`fetched`), so no answer holds a big table's files at once.
+const PAGE: usize = 10_000;
+
+/// A scan as a plan's tokens carry it: its snapshot (the current one's id when it was planned), its filter, and whether its
+/// names are matched by case.
+#[derive(Serialize, Deserialize)]
+struct Scan {
+    snapshot: Option<i64>,
+    filter: Value,
+    case: bool,
+}
+
+/// A page still to fetch: the scan, and the place of its first task.
+#[derive(Serialize, Deserialize)]
+struct Next {
+    #[serde(flatten)]
+    scan: Scan,
+    from: usize,
+}
+
+/// A data file as a plan names it, and its delete files.
+struct Task {
+    data: Value,
+    deletes: Vec<Value>,
+}
+
+/// The table's published state, or no such table.
+async fn published(lake: &Lake, table: &str) -> Result<Published, Refusal> {
+    let st: Option<Published> = lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?;
+    st.filter(|p| p.version > 0).ok_or_else(|| refused(404, "NoSuchTableException", format!("no table {table}")))
+}
+
+fn failed(e: anyhow::Error) -> Refusal { refused(500, "ServiceFailureException", crate::ext::said(&e)) }
+
+impl Scan {
+    fn filter(&self) -> Option<&Value> { Some(&self.filter).filter(|f| !f.is_null()) }
+
+    /// Its files, in a plan's order (`plan`): the current snapshot's from the catalog's record while it is in step, any
+    /// other's from its manifests.
+    async fn tasks(&self, lake: &Lake, table: &str, st: &Published) -> Result<Vec<Task>, Refusal> {
+        let meta = lake.table_meta_if(table).await.map_err(failed)?.ok_or_else(|| refused(404, "NoSuchTableException", format!("no table {table}")))?;
+        let layout = Layout::of(&meta);
+        if self.snapshot == st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64()) {
+            if let Some(parts) = in_step(lake, table, &meta, st).await.map_err(failed)? {
+                return from_record(lake, &meta, &layout, &parts, self.filter(), self.case).await.map_err(failed);
+            }
+        }
+        let id = self.snapshot;
+        let (_, list) = st.snapshots.iter().find(|(s, _)| s["snapshot-id"].as_i64() == id).ok_or_else(|| bad(format!("{table} has no snapshot {}", id.map_or("at all".into(), |i| i.to_string()))))?;
+        from_manifests(lake, &layout, list).await.map_err(failed)
+    }
+}
+
+/// The answer of a plan's page from `from` (`page` tasks at most): its tasks, each with the scan's filter as its residual,
+/// and the delete files they name; a plan's own answer (`first`) says it is completed and gives a token for each page after
+/// its first.
+fn paged(tasks: &[Task], scan: &Scan, from: usize, page: usize, first: bool) -> Value {
+    let mut plan = Plan::default();
+    for t in tasks.iter().skip(from).take(page) {
+        let named = t.deletes.iter().map(|d| plan.delete(d["file-path"].as_str().unwrap_or_default(), || d.clone())).collect();
+        plan.task(t.data.clone(), named, scan.filter());
+    }
+    let mut out = json!({"delete-files": plan.deletes, "file-scan-tasks": plan.tasks});
+    if first {
+        out["status"] = json!("completed");
+        let later: Vec<String> = (from + page..tasks.len()).step_by(page.max(1)).map(|from| {
+            let next = Next { scan: Scan { snapshot: scan.snapshot, filter: scan.filter.clone(), case: scan.case }, from };
+            crate::text::hex(&serde_json::to_vec(&next).unwrap_or_default())
+        }).collect();
+        if !later.is_empty() {
+            out["plan-tasks"] = json!(later);
         }
     }
-    let (_, list) = st.snapshots.iter().find(|(s, _)| s["snapshot-id"].as_i64() == id).ok_or_else(|| bad(format!("{table} has no snapshot {}", id.map_or("at all".into(), |i| i.to_string()))))?;
-    from_manifests(lake, &layout, list, filter).await.map_err(failed)
+    out
 }
 
 /// The table's files as the catalog records them, if they are still those its last version published: its manifests of
@@ -935,26 +1009,21 @@ async fn in_step(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> 
 /// The plan from the catalog's record of the table's files (`plan`): those the filter may match by their ranges and
 /// partitions, as a query's are found (`manifest::pruned`, the inline files being the table's own); each file's delete
 /// files those it names.
-async fn from_record(lake: &Lake, meta: &TableMeta, layout: &Layout, parts: &Parts, filter: Option<&Value>, case: bool) -> Result<Value> {
+async fn from_record(lake: &Lake, meta: &TableMeta, layout: &Layout, parts: &Parts, filter: Option<&Value>, case: bool) -> Result<Vec<Task>> {
     let schema = meta.schema()?;
     let filters: Vec<datafusion::prelude::Expr> = filter.and_then(|f| pruning(meta, &schema, f, case)).into_iter().collect();
     let files = crate::manifest::pruned(lake, meta, Some(&parts.manifests), &filters, &schema).await?;
-    let mut plan = Plan::default();
-    for f in &files {
+    files.iter().map(|f| {
         crate::file_formats::published(f)?; // (a file kept in another format: no client reads it as Parquet)
         let spec = layout.id_of(f.spec);
         let fields = layout.parts_of(spec);
         let partition: Vec<Value> = fields.iter().zip(values_of(fields, &f.part)?).map(|(p, v)| json_of(p, &v)).collect();
-        let mut named = vec![];
-        for d in &f.deletes {
-            if let crate::scan::Delete::Positions { path, rows, bytes, .. } = d {
-                let full = lake.full(path);
-                named.push(plan.delete(&full, || content_file("position-deletes", spec, &partition, &full, *rows, *bytes)));
-            }
-        }
-        plan.task(content_file("data", spec, &partition, &lake.full(&f.path), f.rows, f.bytes), named, filter);
-    }
-    Ok(plan.answer())
+        let deletes = f.deletes.iter().filter_map(|d| match d {
+            crate::scan::Delete::Positions { path, rows, bytes, .. } => Some(content_file("position-deletes", spec, &partition, &lake.full(path), *rows, *bytes)),
+            _ => None,
+        }).collect();
+        Ok(Task { data: content_file("data", spec, &partition, &lake.full(&f.path), f.rows, f.bytes), deletes })
+    }).collect()
 }
 
 /// A scan's filter (Iceberg's JSON expression) as a filter on the table's stored columns, to prune its files by:
@@ -1013,7 +1082,7 @@ fn said(meta: &TableMeta, schema: &datafusion::arrow::datatypes::SchemaRef, e: &
 
 /// The plan from the Iceberg manifests a snapshot lists (its manifest list `list`, a path in the lake): a position-delete
 /// file applies to the data files of its spec and partition added at or before its sequence number, as Iceberg has it.
-async fn from_manifests(lake: &Lake, layout: &Layout, list: &str, filter: Option<&Value>) -> Result<Value> {
+async fn from_manifests(lake: &Lake, layout: &Layout, list: &str) -> Result<Vec<Task>> {
     let manifests = crate::avro::records(&lake.object(list).await?)?;
     let read = futures::future::try_join_all(manifests.iter().map(async |m| -> Result<Vec<Value>> {
         let path = inside(lake, m["manifest_path"].as_str().unwrap_or_default()).context("a manifest outside the lake")?;
@@ -1035,17 +1104,10 @@ async fn from_manifests(lake: &Lake, layout: &Layout, list: &str, filter: Option
             }
         }
     }
-    let mut plan = Plan::default();
-    for (spec, seq, file) in data {
-        let mut named = vec![];
-        for (s, q, d) in &deletes {
-            if *s == spec && *q >= seq && d["partition"] == file["partition"] {
-                named.push(plan.delete(d["file-path"].as_str().unwrap_or_default(), || d.clone()));
-            }
-        }
-        plan.task(file, named, filter);
-    }
-    Ok(plan.answer())
+    Ok(data.into_iter().map(|(spec, seq, file)| {
+        let named = deletes.iter().filter(|(s, q, d)| *s == spec && *q >= seq && d["partition"] == file["partition"]).map(|(_, _, d)| d.clone()).collect();
+        Task { data: file, deletes: named }
+    }).collect())
 }
 
 /// A plan as it is put together: its file-scan tasks, and the delete files they name, each listed once (by its place).
@@ -1076,7 +1138,6 @@ impl Plan {
         self.tasks.push(task);
     }
 
-    fn answer(self) -> Value { json!({"status": "completed", "delete-files": self.deletes, "file-scan-tasks": self.tasks}) }
 }
 
 /// A data or delete file as the REST catalog's plans name it.
@@ -1789,8 +1850,9 @@ mod tests {
             v["file-scan-tasks"].as_array_mut().unwrap().sort_by_key(|t| t["data-file"]["file-path"].as_str().unwrap().to_string());
             v
         };
-        let record = sorted(from_record(&lake, &meta, &layout, &parts, Some(&filter), true).await.unwrap());
-        let listed = sorted(from_manifests(&lake, &layout, &st.snapshots.last().unwrap().1, Some(&filter)).await.unwrap());
+        let scan = Scan { snapshot: None, filter: filter.clone(), case: true };
+        let record = sorted(paged(&from_record(&lake, &meta, &layout, &parts, scan.filter(), true).await.unwrap(), &scan, 0, PAGE, true));
+        let listed = sorted(paged(&from_manifests(&lake, &layout, &st.snapshots.last().unwrap().1).await.unwrap(), &scan, 0, PAGE, true));
         assert_eq!(record["delete-files"].as_array().unwrap().len(), 2, "{record}");
         let named = |v: &Value| v["file-scan-tasks"].as_array().unwrap().iter().map(|t| t["delete-file-references"].clone()).collect::<Vec<_>>();
         assert_eq!(named(&record), [json!([0]), Value::Null, json!([1])], "each file its own");
@@ -1828,5 +1890,27 @@ mod tests {
         assert_eq!(p(json!({"type": "eq", "term": "id", "value": "x"}), true), None, "not a value of its type");
         assert_eq!(p(json!(false), true), Some(lit(false)));
         assert_eq!(p(json!(true), true), None);
+    }
+
+    /// A plan past a page answers its first page and a token for each later one, which gives that page alone; a page lists
+    /// each delete file once.
+    #[test]
+    fn a_big_plan_answers_in_pages() {
+        let task = |i: usize| Task { data: json!({"file-path": format!("f{i}")}), deletes: if i % 2 == 0 { vec![json!({"file-path": "d"})] } else { vec![] } };
+        let tasks: Vec<Task> = (0..5).map(task).collect();
+        let scan = Scan { snapshot: Some(7), filter: json!({"type": "eq", "term": "id", "value": 1}), case: true };
+        let first = paged(&tasks, &scan, 0, 2, true);
+        assert_eq!(first["status"], "completed");
+        assert_eq!(first["file-scan-tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(first["delete-files"].as_array().unwrap().len(), 1, "each delete file once a page");
+        assert_eq!(first["file-scan-tasks"][1]["residual-filter"], scan.filter);
+        let tokens: Vec<Next> = first["plan-tasks"].as_array().unwrap().iter().map(|t| serde_json::from_slice(&crate::avro::unhex(t.as_str().unwrap()).unwrap()).unwrap()).collect();
+        assert_eq!(tokens.iter().map(|n| n.from).collect::<Vec<_>>(), [2, 4]);
+        assert!(tokens.iter().all(|n| n.scan.snapshot == Some(7) && n.scan.filter == scan.filter && n.scan.case));
+        let last = paged(&tasks, &tokens[1].scan, tokens[1].from, 2, false);
+        assert_eq!(last["file-scan-tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(last["file-scan-tasks"][0]["data-file"]["file-path"], "f4");
+        assert!(last.get("status").is_none() && last.get("plan-tasks").is_none(), "a fetched page: its tasks alone");
+        assert_eq!(paged(&tasks, &scan, 0, 10, true).get("plan-tasks"), None, "one page: no tokens");
     }
 }
