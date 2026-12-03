@@ -393,8 +393,6 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &extension::EXT_HOST,
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
-        #[cfg(feature = "doors")]
-        &flight::FLIGHT,
     ];
     BUILT_IN
 }

@@ -3471,6 +3471,10 @@ pub enum Frame {
     Committed(u64),
     /// … and is in the bucket: a follower no longer needs its copy.
     Durable(u64),
+    /// The newest form of the catalog's store in the bucket (SlateDB's manifest: `Kv::published`), only to a follower that
+    /// asks for it (`/cluster/log?published`; an older one doesn't know the frame): its reader then asks the bucket for
+    /// nothing newer (`Kv::heard`).
+    Published(u64),
 }
 
 impl Frame {
@@ -3503,6 +3507,7 @@ impl Frame {
             }
             Frame::Committed(id) => (b.push(2), b.extend(id.to_le_bytes())).1,
             Frame::Durable(id) => (b.push(3), b.extend(id.to_le_bytes())).1,
+            Frame::Published(id) => (b.push(4), b.extend(id.to_le_bytes())).1,
         }
         let n = (b.len() - 4) as u32;
         b[..4].copy_from_slice(&n.to_le_bytes());
@@ -3527,6 +3532,7 @@ impl Frame {
             }
             2 => Frame::Committed(u64_(&mut f)?),
             3 => Frame::Durable(u64_(&mut f)?),
+            4 => Frame::Published(u64_(&mut f)?),
             k => bail!("unknown frame kind {k}"),
         }))
     }
@@ -3661,6 +3667,16 @@ impl Catalog {
 
     /// The recent frames plus a receiver for every frame from now on: the leader's own stream, or a follower's, which
     /// holds the leader's frames as it relayed them (`relay`). Either serves `GET /cluster/log` the same way.
+    /// Leader: the newest form of its catalog's store in the bucket, as it changes (`Kv::published`; None: nothing to tell).
+    pub(crate) fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.kv.published()
+    }
+
+    /// Follower: what the leader's stream says of the store's newest form (`Kv::heard`; None: the stream is down).
+    pub(crate) fn heard(&self, at: Option<u64>) {
+        self.kv.heard(at)
+    }
+
     pub fn subscribe(&self) -> (Vec<Frame>, broadcast::Receiver<Frame>) {
         let rx = self.feed.subscribe();
         (self.recent.lock().unwrap().0.iter().map(|(_, f)| f.clone()).collect(), rx)

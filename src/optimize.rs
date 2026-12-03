@@ -1778,8 +1778,11 @@ impl PhysicalOptimizerRule for SharedBuilds {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::aggregates::AggregateMode;
         let most = config.optimizer.hash_join_single_partition_threshold_rows;
-        if most == 0 || spread(&plan)? {
+        if most == 0 {
             return Ok(plan); // (with no threshold every join already hashes both sides)
+        }
+        if spread(&plan)? {
+            return crate::spmd::hashed_big(plan, config); // (a side sent to every node: there by what it costs to move)
         }
         plan.transform_down(|p| {
             if let Some(a) = p.downcast_ref::<AggregateExec>() {

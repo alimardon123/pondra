@@ -315,6 +315,14 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     for o in &mut all {
         o.comment = notes.get(&o.lake).and_then(|n| n.get(&format!("{}/{}", o.family(), o.local()))).cloned();
     }
+    // (what an object of another kind means, on its own record: `about::of_kind`)
+    let mut meant: HashMap<String, BTreeMap<String, About>> = HashMap::new();
+    for (name, l) in lakes(lake, scope).await {
+        meant.insert(name, l.cat.scan::<About>("ab/", "ab0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect());
+    }
+    for o in all.iter_mut().filter(|o| o.about.is_none()) {
+        o.about = meant.get(&o.lake).and_then(|m| m.get(&format!("{}/{}", o.family(), o.local()))).cloned();
+    }
     Ok(all)
 }
 
@@ -946,6 +954,18 @@ async fn local(lake: &Lake, name: &str, family: &str) -> Result<String> {
     Ok(local)
 }
 
+/// The kinds whose meaning is kept on their own entries, `about.rs` reading their statements by entries of their own:
+/// every other kind's is kept apart, `ab/{family}/{name}`, by one rule over the kinds (`about::of_kind`).
+pub(crate) const MEANT_ON_ENTRY: &[&str] = &["table", "view", "materialized view", "schema"];
+
+/// The key a `kind`'s object `name` is noted by (`family/name`, as its comment is), if it is there: what `ALTER <kind> name
+/// SET (…)` of a kind with no entry of its own for it keeps what it means by (`about::of_kind`).
+pub(crate) async fn noted_as(lake: &Lake, kind: &str, name: &str) -> Result<Option<String>> {
+    let family = self::kind(kind).with_context(|| format!("{kind}: a kind of object"))?.family;
+    let key = format!("{family}/{}", local(lake, name, family).await?);
+    Ok(there(lake, &key).await?.then_some(key))
+}
+
 /// Is the object a comment key names (`family/name`, `column/table/stored`) there?
 async fn there(lake: &Lake, key: &str) -> Result<bool> {
     let (family, name) = key.split_once('/').unwrap_or((key, ""));
@@ -1046,33 +1066,33 @@ pub fn moves(d: &Ddl) -> bool {
 /// go with what is gone. (One commit after the statement's own; until then a comment on what
 /// went is only left over, never shown: `list` reads comments by what is there.)
 pub async fn follow(lake: &Lake, out: &Value) -> Result<()> {
-    let notes = lake.cat.scan::<String>("cm/", "cm0").await?;
-    if notes.is_empty() {
-        return Ok(());
-    }
-    let (mut put, mut gone) = (vec![], vec![]);
     let relation = out["table"].as_str().or(out["view"].as_str()).or(out["sequence"].as_str()).or(out["index"].as_str()).map(|n| ("relation", n));
     let added = all_kinds().filter(|k| k.shown.is_some()).find_map(|k| out[k.name].as_str().map(|n| (k.family, n))); // (an extension's kind answers by its name)
     let renamed = match (relation.or(out["type"].as_str().map(|n| ("type", n))).or(added), out["renamed"].as_str()) {
         (Some((family, from)), Some(to)) => Some((family, from.to_string(), to.to_string())),
         _ => None,
     };
-    for (k, text) in notes {
-        let moved = renamed.as_ref().and_then(|(family, from, to)| {
-            let rest = k.strip_prefix("cm/")?;
-            if rest == format!("{family}/{from}") {
-                Some(format!("cm/{family}/{to}"))
-            } else {
-                rest.strip_prefix(&format!("column/{from}/")).filter(|_| *family == "relation").map(|c| format!("cm/column/{to}/{c}"))
+    let (mut put, mut gone) = (vec![], vec![]);
+    // (comments, and what an object of another kind means: `about::of_kind`)
+    for prefix in ["cm/", "ab/"] {
+        let end = format!("{}0", prefix.trim_end_matches('/'));
+        for (k, v) in lake.cat.scan::<Value>(prefix, &end).await? {
+            let moved = renamed.as_ref().and_then(|(family, from, to)| {
+                let rest = k.strip_prefix(prefix)?;
+                if rest == format!("{family}/{from}") {
+                    Some(format!("{prefix}{family}/{to}"))
+                } else {
+                    rest.strip_prefix(&format!("column/{from}/")).filter(|_| *family == "relation").map(|c| format!("{prefix}column/{to}/{c}"))
+                }
+            });
+            match moved {
+                Some(to) => {
+                    put.push((to, json(&v)));
+                    gone.push(k);
+                }
+                None if !there(lake, &k[prefix.len()..]).await? => gone.push(k),
+                None => {}
             }
-        });
-        match moved {
-            Some(to) => {
-                put.push((to, json(&text)));
-                gone.push(k);
-            }
-            None if !there(lake, &k[3..]).await? => gone.push(k),
-            None => {}
         }
     }
     if !put.is_empty() || !gone.is_empty() {
@@ -1303,6 +1323,9 @@ pub async fn script(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Resul
             script.extend(said_as(&format!("ALTER {word} {named} ALTER COLUMN {}", ident(&column)), &about));
         }
         script.extend(questions_sql(&format!("ALTER {word} {named}"), entry.as_ref())); // (a view's questions: `questions.rs`)
+    }
+    if let Some(about) = o.about.as_ref().filter(|_| !MEANT_ON_ENTRY.contains(&o.kind)) {
+        script.extend(said_as(&format!("ALTER {} {named}", o.kind.to_uppercase()), about)); // (another kind's: `about::of_kind`)
     }
     Ok(format!("{};", script.join(";\n")))
 }

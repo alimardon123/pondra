@@ -626,7 +626,7 @@ fn objects_batch(all: &[Object]) -> Result<datafusion::arrow::array::RecordBatch
     use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
     let o = |f: &dyn Fn(&Object) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let mut keys = meant_keys(Part::Table);
-    keys.extend(meant_keys(Part::View).into_iter().chain(meant_keys(Part::Schema)).filter(|k| !keys.contains(k)).collect::<Vec<_>>());
+    keys.extend(meant_keys(Part::View).into_iter().chain(meant_keys(Part::Schema)).chain(meant_keys(Part::Object)).filter(|k| !keys.contains(k)).collect::<Vec<_>>());
     Ok(RecordBatch::try_from_iter(vec![
         ("kind", o(&|o| Some(o.kind.to_string()))),
         ("lake", o(&|o| Some(o.lake.clone()))),

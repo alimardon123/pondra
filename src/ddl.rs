@@ -394,6 +394,7 @@ pub enum Ddl {
     DropTask { name: String, if_exists: bool },
     ExecuteTask { name: String, params: std::collections::HashMap<String, Value> }, // EXECUTE TASK name (…): a tick claimed now (ADR-045)
     AlterTask { name: String, suspended: bool },                  // ALTER TASK name SUSPEND | RESUME
+    RefreshView { name: String }, // REFRESH MATERIALIZED VIEW name: a view that runs its query again runs now, and this waits for it (M17)
     RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it
     AuditLog, // the audit log's (`pondra.audit`), the same way (`audit.rs`)
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
@@ -852,6 +853,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::DropTask { name, if_exists } => crate::runs::drop_task(lake, &name, if_exists).await,
         Ddl::ExecuteTask { name, params } => crate::runs::execute_task(lake, &name, params).await,
         Ddl::AlterTask { name, suspended } => crate::runs::alter_task(lake, &name, suspended).await,
+        Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (outside the lake's lock: `write::ddl_here`)
         Ddl::RunLog => crate::runs::create_log(lake).await,
         Ddl::AuditLog => crate::audit::create_log(lake).await,
         Ddl::HistoryLog => crate::history::create_log(lake).await,
@@ -1798,19 +1800,26 @@ pub(crate) async fn taken(lake: &Lake, name: &str) -> Result<bool> {
 /// own (not part of a materialized view), not one Pondra writes alone, that nothing follows by name.
 pub(crate) async fn renamable(lake: &Lake, name: &str) -> Result<()> {
     table_only(lake, name, "renamed").await?;
-    ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
-    ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some(), "no table or view {name}");
+    let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?;
+    // (but a transaction's CREATE TABLE … AS made its table under a hidden name, which its COMMIT renames: `txn::made_as`. SQL
+    // names no hidden table, `rights::asks`)
+    ensure!(!crate::sys::hidden(name) || crate::sys::staged_in_txn(name, meta.as_ref().and_then(|m| m.made_by.as_deref())), "{name} is written by Pondra alone");
+    ensure!(meta.is_some(), "no table or view {name}");
     no_followers(lake, name, "they follow it by name").await
 }
 
 /// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
 /// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
 /// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
-/// appends held (`still`) first.
+/// appends held (`still`) first. Each moved entry takes the log's end now as its `tiered` mark, as a clone's does: a table
+/// reads its log rows after its mark, by name, and the log before the end may hold rows another table wrote under its new
+/// name, already in that one's files (the name's owner before a swap by three renames, `a → t, b → a, t → b`, or a dropped
+/// table's).
 pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     let (mut puts, mut gone) = (vec![], vec![]);
+    let at = lake.visible();
     for (from, to) in renames {
-        let (p, g) = move_entry(lake, from, to, |_| {}).await?;
+        let (p, g) = move_entry(lake, from, to, |m| m.tiered = m.tiered.max(at)).await?;
         puts.extend(p);
         gone.extend(g);
     }

@@ -655,7 +655,7 @@ mod tests {
         let plan = plain.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
         let share = |p: Arc<dyn ExecutionPlan>| -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
             match p.children().is_empty() {
-                true => Ok(Transformed::yes(Arc::new(crate::spmd::ShareExec::new(p, "t", 1, 1, None, None)?) as Arc<dyn ExecutionPlan>)),
+                true => Ok(Transformed::yes(Arc::new(crate::spmd::ShareExec::new(p, "t", 1, None, None)?) as Arc<dyn ExecutionPlan>)),
                 false => Ok(Transformed::no(p)),
             }
         };
