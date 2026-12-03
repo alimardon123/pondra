@@ -78,11 +78,24 @@ pub fn parse(here: &str, text: &str) -> Path {
     Path { here: here.to_string(), entries }
 }
 
-/// The path the current session set, if it set one other than this lake's public (else None).
+/// The path the current session set, if it set one other than this lake's public (else None). A session that set none,
+/// of a principal under WRITES TO BRANCH, starts in its branch once it is attached here (`home`).
 pub fn current(lake: &Lake) -> Option<Path> {
     let here = lake_name(lake);
-    let path = parse(&here, &crate::set::shown("search_path")?);
+    let path = match crate::set::shown("search_path") {
+        Some(text) => parse(&here, &text),
+        None => home(lake, &here)?,
+    };
     (path != Path::plain(&here)).then_some(path)
+}
+
+/// Where a principal under WRITES TO BRANCH starts (step 6 piece 6d): its branch's public, as `USE DATABASE` puts a
+/// session there, once its branch is attached here (`agent::ready` makes it as it signs in). None: this lake's.
+fn home(lake: &Lake, here: &str) -> Option<Path> {
+    let scope = crate::rights::scope();
+    let branch = scope.branch()?;
+    let attached = lake.attached.read().unwrap().iter().any(|(n, _)| n == branch);
+    attached.then(|| Path { here: here.to_string(), entries: vec![(branch.to_string(), PUBLIC.to_string())] })
 }
 
 /// This lake's schemas on the current session's path (`public` when none is set): what Postgres's

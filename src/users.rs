@@ -1266,7 +1266,16 @@ pub struct Access {
     grants: Vec<Grant>,
     pub(crate) names: HashSet<String>, // (itself, its roles, public: whose grants they are; `rights::Scope::names`)
     pub limits: Limits,     // (the tightest of its own, its roles' and public's: `Limits::tightest`)
+    pub(crate) branch: Option<Home>, // (WRITES TO BRANCH: where its writes land, `rights::Scope::branch`)
     key: std::sync::OnceLock<String>, // (`key`: worked out once, at the first remembered answer)
+}
+
+/// Where a principal under WRITES TO BRANCH writes (step 6 piece 6d): its branch's name here (`agent::branch_name`) and
+/// the URL of the lake it is a branch of, which its mark must name (`agent::mine`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Home {
+    pub name: String,
+    pub base: String,
 }
 
 impl Access {
@@ -1445,7 +1454,8 @@ async fn principal_with(lake: &Lake, user: &str, claimed: &[String], unmade: boo
                 grants.extend(u.grants.iter().cloned());
                 todo.extend(u.roles.iter().map(|r| (r.clone(), None, false)));
             }
-            let access = Arc::new(Access { grants, names: seen, limits, ..Default::default() });
+            let branch = limits.writes_to_branch().then(|| Home { name: crate::agent::branch_name(user), base: lake.url.clone() });
+            let access = Arc::new(Access { grants, names: seen, limits, branch, ..Default::default() });
             if let Some(s) = &signs {
                 s.access.lock().unwrap().insert(id, (version, crate::clock::Instant::now(), access.clone(), superuser));
             }
@@ -1579,6 +1589,12 @@ pub async fn across(other: &Lake, ns: &str, scope: &crate::rights::Scope) -> Res
     }
     if scope.operator() || !(crate::auth::tokens_on(&other.node) || any(other).await) {
         return Ok(());
+    }
+    // (its own branch under WRITES TO BRANCH, made for it by the node: read and written with its grants here, `Scope::own`)
+    if let Some(home) = scope.home().filter(|h| h.name == ns) {
+        if crate::agent::mine(other, scope.asker().unwrap_or_default(), &home.base).await? {
+            return Ok(());
+        }
     }
     bail!("permission denied: {ns} signs in on its own: its tables are read and written through it (the database {ns}), or with one of the nodes' tokens")
 }
