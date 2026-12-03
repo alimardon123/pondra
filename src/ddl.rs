@@ -1811,11 +1811,15 @@ pub(crate) async fn renamable(lake: &Lake, name: &str) -> Result<()> {
 /// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
 /// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
 /// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
-/// appends held (`still`) first.
+/// appends held (`still`) first. Each moved entry takes the log's end now as its `tiered` mark, as a clone's does: a table
+/// reads its log rows after its mark, by name, and the log before the end may hold rows another table wrote under its new
+/// name, already in that one's files (the name's owner before a swap by three renames, `a → t, b → a, t → b`, or a dropped
+/// table's).
 pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     let (mut puts, mut gone) = (vec![], vec![]);
+    let at = lake.visible();
     for (from, to) in renames {
-        let (p, g) = move_entry(lake, from, to, |_| {}).await?;
+        let (p, g) = move_entry(lake, from, to, |m| m.tiered = m.tiered.max(at)).await?;
         puts.extend(p);
         gone.extend(g);
     }
