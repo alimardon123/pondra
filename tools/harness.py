@@ -26597,7 +26597,12 @@ def measures():
       "FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
     replaced_def, pg_def = show("VIEW", "said"), show("VIEW", "said_pg")
     pg_columns = list(q("SELECT * FROM said_pg LIMIT 1")[0].keys())
-    info["inline_meaning"] = [said_def, replaced_def, pg_def, pg_columns]
+    # (a materialized view's outputs say it too, V5: put on its columns as it is made, and on what OR REPLACE makes)
+    q("CREATE MATERIALIZED VIEW said_mv AS SELECT status AS s WITH (label = 'Order status', synonyms = ['state']), count(*) AS n FROM orders GROUP BY status")
+    mv_def = show("MATERIALIZED VIEW", "said_mv")
+    q("CREATE OR REPLACE MATERIALIZED VIEW said_mv AS SELECT status AS s, count(*) AS n WITH (label = 'Orders') FROM orders GROUP BY status")
+    mv_replaced, mv_rows = show("MATERIALIZED VIEW", "said_mv"), q("SELECT count(*) AS k FROM said_mv")
+    info["inline_meaning"] = [said_def, replaced_def, pg_def, pg_columns, mv_def, mv_replaced, mv_rows]
     checks["a view's outputs say what they mean inline at every door: kept as ALTER VIEW … ALTER COLUMN keeps it, comment is COMMENT ON's, OR REPLACE sets over what was kept"] = \
         "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in said_def \
         and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Revenue', unit = 'USD')" in said_def \
@@ -26605,11 +26610,15 @@ def measures():
         and "ALTER VIEW said ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales'], unit = 'USD')" in replaced_def \
         and "ALTER VIEW said ALTER COLUMN area SET (synonyms = ['territory', 'zone'])" in replaced_def \
         and 'ALTER VIEW said_pg ALTER COLUMN "Status" SET (label = \'Order status\')' in pg_def and pg_columns == ["Status", "n"]
+    checks["a materialized view's outputs say what they mean inline too (V5): kept on its columns, its query plain, OR REPLACE sets over what was kept"] = \
+        "ALTER MATERIALIZED VIEW said_mv ALTER COLUMN s SET (label = 'Order status', synonyms = ['state'])" in mv_def and "WITH (label" not in mv_def \
+        and "ALTER MATERIALIZED VIEW said_mv ALTER COLUMN n SET (label = 'Orders')" in mv_replaced \
+        and "ALTER MATERIALIZED VIEW said_mv ALTER COLUMN s SET (label = 'Order status', synonyms = ['state'])" in mv_replaced and mv_rows[0]["k"] > 0
     inline_refusals = [
-        ("SELECT status AS s WITH (label = 'x') FROM orders", "in a view's definition only"),
-        ("SELECT sum(amount) AS MEASURE m WITH (label = 'x') FROM orders", "in a view's definition only"),
-        ("CREATE VIEW said_n AS SELECT * FROM (SELECT status AS s WITH (label = 'x') FROM orders) o", "in a view's definition only"),
-        ("CREATE MATERIALIZED VIEW said_mv AS SELECT status AS s WITH (label = 'x') FROM orders", "isn't taken yet"),
+        ("SELECT status AS s WITH (label = 'x') FROM orders", "materialized view's definition only"),
+        ("SELECT sum(amount) AS MEASURE m WITH (label = 'x') FROM orders", "materialized view's definition only"),
+        ("CREATE VIEW said_n AS SELECT * FROM (SELECT status AS s WITH (label = 'x') FROM orders) o", "materialized view's definition only"),
+        ("CREATE MATERIALIZED VIEW said_mk AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
         ("CREATE TEMP VIEW said_t AS SELECT status AS s WITH (label = 'x') FROM orders", "temporary view"),
         ("CREATE VIEW said_l (s) AS SELECT status AS st WITH (label = 'x') FROM orders", "in a list after its name"),
         ("CREATE VIEW said_k AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
@@ -26617,9 +26626,9 @@ def measures():
         ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (over_time = 'last') FROM orders", "S3"),
     ]
     inline_refused = [http(s) for s, _ in inline_refusals]
-    none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mv', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
+    none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mk', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
     info["inline_meaning_refused"] = [inline_refused, none_made]
-    checks["inline meaning: outside a view's own SELECT, in a materialized, temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
+    checks["inline meaning: outside a view's own SELECT, in a temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(inline_refused, inline_refusals)) \
         and none_made == [{"n": 0}]
 
@@ -27984,6 +27993,27 @@ def sparksql():
         and sr["regexp_replace"] == [["<100>-<200>", "abcaXc"]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
         and sr["F names"] == ["locate(bar, foobarbar, 5)", "sort_array(array(2, 1, NULL), false)"] \
         and sr["Pondra's SQL"] == [{"n": 1, "f": 2, "l": "ab"}] and "locate takes 2 or 3 arguments, not 1" in sr["refused"]
+    # (a select's generators, one rule for both doors: the node writes `spark_generator(kind, names, src)` out as the
+    # columns its source's type gives, `sparksql/generate.rs`; 12-02 audit M7)
+    gens = spark.sql("SELECT 1 AS id, map('a', 1, 'b', 2) AS m, array(named_struct('x', 1, 'y', 'p'), named_struct('x', 2, 'y', 'q')) AS s")
+    got["generators"] = tried(lambda: {
+        "spark.sql": [[r.asDict() for r in spark.sql(t, g=gens).collect()] for t in (
+            "SELECT id, explode(m) FROM {g}", "SELECT posexplode(m) AS (p, k, v) FROM {g}", "SELECT inline(s) FROM {g}",
+            "SELECT stack(2, 1, 2, 3) AS (a, b)", "SELECT explode_outer(map()) FROM {g}")],
+        "F": [[r.asDict() for r in df.collect()] for df in (
+            gens.select("id", F.explode("m")), gens.select(F.posexplode("m").alias("p", "k", "v")), gens.select(F.inline("s")),
+            gens.select(F.stack(F.lit(2), F.lit(1), F.lit(2), F.lit(3)).alias("a", "b")), gens.select(F.posexplode(F.array(F.lit(7), F.lit(8)))))],
+        "refused": [_raises_text(lambda: spark.sql("SELECT explode(array(1)) AS (a, b)").collect()),
+                    _raises_text(lambda: spark.sql("SELECT explode(array(1)), explode(array(2))").collect())],
+    })
+    gn = got["generators"]
+    kv = [{"key": "a", "value": 1}, {"key": "b", "value": 2}]
+    checks["a select's generators answer alike through spark.sql and F, one rule (12-02 audit M7): explode of a map its key and value, posexplode's pos first, inline an array of structs' fields, stack's columns, an alias naming them, explode_outer of an empty map a row of NULLs; an alias of another count, or two generators in a select, refused"] = \
+        isinstance(gn, dict) and gn["spark.sql"] == [[{"id": 1, **r} for r in kv], [{"p": 0, "k": "a", "v": 1}, {"p": 1, "k": "b", "v": 2}],
+                                                     [{"x": 1, "y": "p"}, {"x": 2, "y": "q"}], [{"a": 1, "b": 2}, {"a": 3, "b": None}], [{"key": None, "value": None}]] \
+        and gn["F"] == [[{"id": 1, **r} for r in kv], [{"p": 0, "k": "a", "v": 1}, {"p": 1, "k": "b", "v": 2}], [{"x": 1, "y": "p"}, {"x": 2, "y": "q"}],
+                        [{"a": 1, "b": 2}, {"a": 3, "b": None}], [{"pos": 0, "col": 7}, {"pos": 1, "col": 8}]] \
+        and "UDTF_ALIAS_NUMBER_MISMATCH" in gn["refused"][0] and "only one generator" in gn["refused"][1]
     # (Spark's from_xml, schema_of_xml and to_xml: F's and spark.sql's one each, the node's spark_<name>; schema_of_xml of a
     # literal is from_xml's schema)
     xd = spark.createDataFrame([(1, "<p><a>1</a><a>2</a><b x='y'>t</b></p>"), (2, "<p>"), (3, None)], ["k", "v"])

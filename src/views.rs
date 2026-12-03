@@ -1057,7 +1057,7 @@ async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &
         sql = split.finish(decimal, &casts);
     }
     let columns = want.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
-    Ok(Some((split.partial.clone(), partial, crate::finish::Finish { sql, columns }, split.ordered)))
+    Ok(Some((split.partial.clone(), partial, crate::finish::Finish { sql, columns, ..Default::default() }, split.ordered)))
 }
 
 /// `pondra$expectations`: what each view's expectations failed, and its late rows (`once::late`).

@@ -1185,6 +1185,36 @@ impl TableMeta {
     /// The column SQL calls `name`: its stored name.
     pub fn stored(&self, name: &str) -> Option<&str> { self.live().find(|(_, n, _)| *n == name).map(|(s, _, _)| s) }
 
+    /// What column `name` of the table as SQL reads it means (`described`'s: a finished view's answers, else its
+    /// columns): its stored column's, or a finished view's own for an answer that isn't one (`Finish::about`). None: no
+    /// such column.
+    pub fn output_about(&self, name: &str) -> Option<About> {
+        if self.finish.as_ref().is_some_and(|f| !f.columns.iter().any(|(c, _)| c == name)) {
+            return None;
+        }
+        match self.stored(name) {
+            Some(s) => Some(self.col(s).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default()),
+            None => self.finish.as_ref().map(|f| f.about.get(name).cloned().unwrap_or_default()),
+        }
+    }
+
+    /// Column `name`'s meaning set where `output_about` reads it (none: taken off). False: no such column.
+    pub fn set_output_about(&mut self, name: &str, about: About) -> bool {
+        if self.output_about(name).is_none() {
+            return false;
+        }
+        if let Some(s) = self.stored(name).map(str::to_string) {
+            self.listed_now(); // (an entry written before the lake rose to format 6 is read in format 5's shape, which has no place for it)
+            self.set_about(&s, about);
+        } else if let Some(f) = self.finish.as_mut() {
+            match about.is_empty() {
+                true => f.about.remove(name),
+                false => f.about.insert(name.to_string(), about),
+            };
+        }
+        true
+    }
+
     /// The table as SQL sees it: columns (and key, clustering, merges, partition, TTL) under their
     /// SQL names, dropped ones gone. Everything that works on SQL names uses this; storage keeps
     /// `self`.
@@ -1358,7 +1388,10 @@ impl TableMeta {
         match &self.finish {
             Some(f) => {
                 let mut t = self.logical();
-                let list = t.described_as(&f.columns);
+                let mut list = t.described_as(&f.columns);
+                for c in list.columns.iter_mut().filter(|c| f.about.contains_key(&c.name)) {
+                    c.about = f.about.get(&c.name).cloned().map(Box::new); // (an answer that isn't a stored column: its own)
+                }
                 t.set_list(list, t.record.listed);
                 t.merge = BTreeMap::new();
                 t
@@ -2290,8 +2323,9 @@ pub fn bucket_url(url: &str) -> Option<String> {
 }
 
 /// A lake's store, counting the requests that cost the most and meet a bucket's rate limits (S3: 3,500 writes a second
-/// per prefix) into its node's metrics (`GET /metrics`): writes, lists, deletes and reads. It wraps an open of a lake
-/// (`Lake::open_with`), not a store: a lake in memory's store is one value that every open of its URL shares.
+/// per prefix) into its node's metrics (`GET /metrics`): writes, lists, deletes and reads; and into the statement that
+/// makes them, when one does (`requests.rs`). It wraps an open of a lake (`Lake::open_with`), not a store: a lake in
+/// memory's store is one value that every open of its URL shares.
 #[derive(Debug)]
 pub(crate) struct Counted(Store, Arc<crate::metrics::Metrics>);
 
@@ -2300,6 +2334,16 @@ pub(crate) fn counted(store: Store, metrics: &Arc<crate::metrics::Metrics>) -> S
     let open: Store = Arc::new(Counted(store.clone(), metrics.clone()));
     crate::memory_lake::counts(&open, &store); // (a lake in memory's, it is still that lake's store: `held_in_memory`)
     open
+}
+
+impl Counted {
+    /// One request of `kind`: the node's, and this task's statement's (`requests::add`).
+    fn one(&self, kind: crate::requests::Kind) {
+        use crate::requests::Kind;
+        let m = &self.1;
+        crate::metrics::add(match kind { Kind::Read => &m.object_reads, Kind::List => &m.object_lists, Kind::Write => &m.object_writes, Kind::Delete => &m.object_deletes }, 1);
+        crate::requests::add(None, kind, 1);
+    }
 }
 
 impl std::fmt::Display for Counted {
@@ -2311,54 +2355,69 @@ impl ObjectStore for Counted {
     async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
         let r = self.0.put_opts(at, body, opts).await;
         if !matches!(r, Err(object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented { .. })) {
-            crate::metrics::add(&self.1.object_writes, 1); // (a local disk refuses SlateDB's tagged PUT before writing; it tries again untagged)
+            self.one(crate::requests::Kind::Write); // (a local disk refuses SlateDB's tagged PUT before writing; it tries again untagged)
         }
         r
     }
     async fn put_multipart_opts(&self, at: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        crate::metrics::add(&self.1.object_writes, 1);
-        Ok(Box::new(CountedParts(self.0.put_multipart_opts(at, opts).await?, self.1.clone())))
+        self.one(crate::requests::Kind::Write);
+        Ok(Box::new(CountedParts(self.0.put_multipart_opts(at, opts).await?, self.1.clone(), crate::requests::current())))
     }
     async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
-        crate::metrics::add(&self.1.object_reads, 1); // (a HEAD too: billed as a GET)
+        self.one(crate::requests::Kind::Read); // (a HEAD too: billed as a GET)
         self.0.get_opts(at, opts).await
     }
     fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<Path>>) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
         use futures::StreamExt;
-        let metrics = self.1.clone();
-        self.0.delete_stream(at.inspect(move |_| crate::metrics::add(&metrics.object_deletes, 1)).boxed())
+        let (metrics, mine) = (self.1.clone(), crate::requests::current()); // (the stream may be polled elsewhere: its statement's, as it was asked)
+        self.0.delete_stream(at.inspect(move |_| {
+            crate::metrics::add(&metrics.object_deletes, 1);
+            if let Some(r) = &mine {
+                crate::requests::add(Some(r), crate::requests::Kind::Delete, 1);
+            }
+        }).boxed())
     }
     fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        crate::metrics::add(&self.1.object_lists, 1);
+        self.one(crate::requests::Kind::List);
         self.0.list(prefix)
     }
     // (forwarded: the store's own offset, not the trait's default that lists everything)
     fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        crate::metrics::add(&self.1.object_lists, 1);
+        self.one(crate::requests::Kind::List);
         self.0.list_with_offset(prefix, offset)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
-        crate::metrics::add(&self.1.object_lists, 1);
+        self.one(crate::requests::Kind::List);
         self.0.list_with_delimiter(prefix).await
     }
     async fn copy_opts(&self, from: &Path, to: &Path, opts: object_store::CopyOptions) -> object_store::Result<()> {
-        crate::metrics::add(&self.1.object_writes, 1);
+        self.one(crate::requests::Kind::Write);
         self.0.copy_opts(from, to, opts).await
     }
 }
 
-/// A multipart upload's parts and its completion, each a request the bucket bills as a write.
+/// A multipart upload's parts and its completion, each a request the bucket bills as a write: the node's, and the
+/// statement's that began it.
 #[derive(Debug)]
-struct CountedParts(Box<dyn object_store::MultipartUpload>, Arc<crate::metrics::Metrics>);
+struct CountedParts(Box<dyn object_store::MultipartUpload>, Arc<crate::metrics::Metrics>, Option<Arc<crate::requests::Requests>>);
+
+impl CountedParts {
+    fn one(&self) {
+        crate::metrics::add(&self.1.object_writes, 1);
+        if let Some(r) = &self.2 {
+            crate::requests::add(Some(r), crate::requests::Kind::Write, 1);
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl object_store::MultipartUpload for CountedParts {
     fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
-        crate::metrics::add(&self.1.object_writes, 1);
+        self.one();
         self.0.put_part(data)
     }
     async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
-        crate::metrics::add(&self.1.object_writes, 1);
+        self.one();
         self.0.complete().await
     }
     async fn abort(&mut self) -> object_store::Result<()> { self.0.abort().await }
@@ -6039,7 +6098,7 @@ pub(crate) mod tests {
             }
             let mut v = t.clone();
             let answers: Vec<(String, String)> = t.sql_columns().into_iter().rev().chain([("x".into(), "Utf8".into())]).collect();
-            v.finish = Some(Finish { sql: String::new(), columns: answers.clone() });
+            v.finish = Some(Finish { sql: String::new(), columns: answers.clone(), ..Default::default() });
             let d = v.described();
             assert_eq!(d.list(), &was(&v, answers, true), "{:?}", t.list());
             assert!(d.merge.is_empty());
@@ -6189,8 +6248,19 @@ pub(crate) mod tests {
         assert_eq!([("b", true), ("c", true), ("a", false)].map(|(s, has)| back.col(s).unwrap().about.as_deref() == has.then_some(&about)), [true; 3], "through a rename and a drop");
         assert_eq!(t.logical().col("revenue").and_then(|c| c.about.as_deref()), Some(&about), "SQL's copy");
         let mut v = t.clone();
-        v.finish = Some(Finish { sql: String::new(), columns: vec![("revenue".into(), "Float64".into())] });
+        v.finish = Some(Finish { sql: String::new(), columns: vec![("revenue".into(), "Float64".into())], ..Default::default() });
         assert_eq!(v.described().col("revenue").and_then(|c| c.about.as_deref()), Some(&about), "a description");
+        // (a finished view's answer that isn't a stored column says its own: a sum answered as `total`)
+        let mut f = t.clone();
+        f.finish = Some(Finish { sql: String::new(), columns: vec![("total".into(), "Float64".into()), ("a".into(), "Int64".into())], ..Default::default() });
+        assert!(f.set_output_about("total", about.clone()) && f.set_output_about("a", about.clone()), "an answer, and a stored column it answers");
+        assert!(!f.set_output_about("revenue", about.clone()) && f.output_about("revenue").is_none(), "a stored column it doesn't answer");
+        let back: TableMeta = serde_json::from_slice(&json(&f)).unwrap();
+        let d = back.described();
+        assert_eq!(["total", "a"].map(|c| d.col(c).and_then(|c| c.about.as_deref()) == Some(&about)), [true; 2], "{:?}", back.finish);
+        assert!(f.set_output_about("total", About::new()) && f.finish.as_ref().is_some_and(|f| f.about.is_empty()), "taken off");
+        let older: Finish = serde_json::from_str(r#"{"sql": "SELECT 1", "columns": [["total", "Float64"]]}"#).unwrap();
+        assert!(older.about.is_empty() && !serde_json::to_string(&older).unwrap().contains("about"), "a record from before reads with none, and writes the same");
         let mut five = t.clone();
         five.record.listed = false;
         assert!(!String::from_utf8(json(&five)).unwrap().contains("synonyms"), "format 5's fields leave it out");
@@ -6574,5 +6644,36 @@ pub(crate) mod tests {
         assert!(crate::memory_lake::held_in_memory(&a) && crate::memory_lake::held_in_memory(&b), "each still the lake in memory's store (no lock file for its terms)");
         crate::memory_lake::forget_memory(&url);
         assert!(!crate::memory_lake::held_in_memory(&a), "nor once the lake is let go");
+    }
+
+    /// A request counts to its node and to the statement that makes it (`requests.rs`), each kind as the node counts it: a
+    /// multipart upload's parts and a delete stream's paths too, wherever they are polled; the node's own work, to the
+    /// node alone.
+    #[tokio::test]
+    async fn a_request_counts_to_its_node_and_its_statement() {
+        use crate::requests::{counting, Counts, Requests};
+        use futures::{StreamExt, TryStreamExt};
+        let node = NodeState::unhosted();
+        let store = counted(Arc::new(object_store::memory::InMemory::new()), &node.metrics);
+        let mine = Requests::within_current();
+        let (deletes, mut upload) = counting(mine.clone(), async {
+            store.put(&Path::from("a"), Bytes::from_static(b"1").into()).await.unwrap();
+            store.head(&Path::from("a")).await.unwrap();
+            store.get(&Path::from("a")).await.unwrap().bytes().await.unwrap();
+            store.list(None).try_collect::<Vec<_>>().await.unwrap();
+            store.list_with_delimiter(None).await.unwrap();
+            store.copy(&Path::from("a"), &Path::from("b")).await.unwrap();
+            let upload = store.put_multipart(&Path::from("c")).await.unwrap();
+            (store.delete_stream(futures::stream::iter([Ok(Path::from("a")), Ok(Path::from("b"))]).boxed()), upload)
+        })
+        .await;
+        assert_eq!(deletes.try_collect::<Vec<_>>().await.unwrap().len(), 2, "polled outside its statement");
+        upload.put_part(Bytes::from_static(b"2").into()).await.unwrap();
+        upload.complete().await.unwrap();
+        store.get(&Path::from("c")).await.unwrap(); // (the node's own)
+        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2 });
+        let m = &node.metrics;
+        let all = [&m.object_reads, &m.object_lists, &m.object_writes, &m.object_deletes].map(|c| c.load(Relaxed));
+        assert_eq!(all, [3, 2, 5, 2], "the node's: the statement's and its own");
     }
 }
