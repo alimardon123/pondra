@@ -854,7 +854,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
 /// counters first move past the base's, so what b writes next numbers after what it took (a newer
 /// keyed file's `ord` is greater: invariant 5). A view of them that b defines otherwise than its
 /// base, or one keeping state of its own (a window, sessions, a stream join), is refused by name. `asker`: who asks.
-pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex<()>, database: Option<String>, tables: Vec<String>, asker: &crate::auth::Principal) -> Result<Value> {
+pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, database: Option<String>, tables: Vec<String>, asker: &crate::auth::Principal) -> Result<Value> {
     if let Some(db) = database.filter(|d| *d != crate::ddl::lake_name(lake)) {
         // (another database's: its own leader does it, and this lake's lock isn't held meanwhile)
         let url = lake.attached.read().unwrap().iter().find(|(n, _)| *n == db).map(|(_, l)| l.url.clone());

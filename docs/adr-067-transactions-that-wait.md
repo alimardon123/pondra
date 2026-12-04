@@ -127,6 +127,20 @@ Where a transaction's 3 ms in the node go (`PONDRA_TRACE_PG=1`): `BEGIN` 0.05 ms
    every lease/3 (at most every 30 s, `upkeep`), so an idle session keeps them; a lapsed lease's
    locks are swept when a lock is taken and when `/stats` reads `row_locks`.
 
+   Group commit (amended 12-02): a `COMMIT` that writes rows alone (no table made, dropped, renamed or altered) takes a
+   turn of the lake's lock (`lake_lock::LakeLock::turn`), not the whole lock. Turns check one at a time, as the whole lock did:
+   the gate, the conflict check, the key and UNIQUE checks, and the flush queued in the log. Then the next turn's checks
+   start, and this one waits for its flush outside them, so the commits of transactions writing other rows share a flush
+   and a bucket write. A commit in flight is listed with the rows it writes (`Flown`: per table, the keys `conflicts`
+   checks); a later turn waits for one that writes a row of its own before it checks (`Turn::wait_rows`), and for any that
+   writes its table when its checks read more than its own rows (a UNIQUE's values, an ON CONFLICT's targets, a keyed
+   `COPY`'s rows: `Turn::wait_table`). So a check still sees every commit that could refuse it, as when each commit held
+   the lock through its flush. Its row locks and its gate are let go once its flush has landed, as before. Everything
+   else takes the whole lock (`LakeLock::lock`), which waits for the commits in flight to land, and no turn starts while it
+   waits: DDL, a change outside a transaction, a view's fill, tiering and a commit that defines a table see what they saw.
+   The sequencer's backpressure still pauses only while the lock is free or tiering's: a turn in flight holds it (shared),
+   so commits go on.
+
 7. **Outside a transaction, an `UPDATE` or `DELETE` of a keyed table is a transaction of its own.**
    It runs as `txn::autocommit`: one statement, READ COMMITTED, under an owner of its own (`auto-…`).
    It is no session's transaction: it has no entry in the book, takes no session and no lake lock.
