@@ -329,7 +329,7 @@ struct WholeWal {
     kept: Mutex<std::collections::VecDeque<Kept>>,
     last: std::sync::atomic::AtomicU64, // the last WAL file written through it (0: none), the catalog's snapshot's mark (`Kv::snapshot`)
     told: Told,
-    own: Own,
+    own: Arc<Own>,
     published: tokio::sync::watch::Sender<u64>,
 }
 
@@ -354,7 +354,9 @@ struct Told {
 /// until `ASK_EVERY` after the bucket last said so, so that a newer leader's files show within it. That only notices
 /// sooner: every manifest and compactions file is written only if absent, so a deposed leader's stale view can lose a
 /// compaction, never commit one. A write of any of them lets go of the boundaries held (`writes`), so the check SlateDB
-/// makes after its own write reads the bucket, and a read under way while one was written keeps nothing.
+/// makes after its own write reads the bucket, and a read under way while one was written keeps nothing. A file a LIST
+/// shows is never answered as missing (`listed`): SlateDB reads the last file it lists and lists again while that read
+/// says not found, so answering one a follower wrote (its reader's checkpoints) as missing spun it for up to `ASK_EVERY`.
 #[derive(Debug, Default)]
 struct Own {
     on: std::sync::atomic::AtomicBool,
@@ -390,6 +392,19 @@ impl Own {
         if newest[kind].is_none_or(|(n, _)| n <= id) {
             newest[kind] = Some((id, Some(crate::clock::now())));
         }
+    }
+
+    /// A LIST showed this object: a numbered file listed is found, so its GET, which SlateDB makes of the last file it
+    /// lists, is asked of the bucket (a follower's reader writes manifests too, its checkpoints).
+    fn listed(&self, m: &object_store::ObjectMeta) {
+        if let Some((kind, id)) = numbered(&m.location) {
+            self.found(kind, id)
+        }
+    }
+
+    fn listing(self: &Arc<Self>, listed: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        let own = self.clone();
+        futures::StreamExt::boxed(futures::StreamExt::inspect(listed, move |m| if let Ok(m) = m { own.listed(m) }))
     }
 
     /// Its answer to a GET, if it has one (`Own`).
@@ -472,7 +487,7 @@ const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a rep
 
 impl WholeWal {
     fn over(store: Store) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default(), told: Told::default(), own: Own::default(), published: tokio::sync::watch::Sender::new(0) })
+        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default(), told: Told::default(), own: Arc::default(), published: tokio::sync::watch::Sender::new(0) })
     }
 
     /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.
@@ -680,15 +695,18 @@ impl object_store::ObjectStore for WholeWal {
     fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
         self.store.delete_stream(at)
     }
+    // (a file listed is found: `Own`)
     fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.store.list(prefix)
+        self.own.listing(self.store.list(prefix))
     }
     // (forwarded: the store's own offset, not the trait's default that lists everything)
     fn list_with_offset(&self, prefix: Option<&object_store::path::Path>, offset: &object_store::path::Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.store.list_with_offset(prefix, offset)
+        self.own.listing(self.store.list_with_offset(prefix, offset))
     }
     async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
-        self.store.list_with_delimiter(prefix).await
+        let listed = self.store.list_with_delimiter(prefix).await?;
+        listed.objects.iter().for_each(|m| self.own.listed(m));
+        Ok(listed)
     }
     async fn copy_opts(&self, from: &object_store::path::Path, to: &object_store::path::Path, opts: object_store::CopyOptions) -> object_store::Result<()> {
         self.store.copy_opts(from, to, opts).await
@@ -873,6 +891,15 @@ mod tests {
         wal.put_opts(&file(3), PutPayload::from_static(b"m3"), object_store::PutMode::Create.into()).await?;
         behind(file(4), b"m4").await;
         assert!(missing(wal.get(&file(4)).await), "it wrote manifest 3 itself: none after it, for now");
+        // A file listed is in the bucket, whoever wrote it (a follower's checkpoint): SlateDB reads the newest listed, and
+        // reads again while it is missing, so an answer of its own spun on LIST for up to 30 s (harness flows, 12-03).
+        let listed: Vec<_> = futures::TryStreamExt::try_collect(wal.list(Some(&path("manifest")))).await?;
+        assert_eq!(listed.last().map(|m| m.location.clone()), Some(file(4)));
+        assert_eq!(wal.get(&file(4)).await?.bytes().await?, "m4", "listed: read from the bucket");
+        behind(file(6), b"m6").await;
+        let offset: Vec<_> = futures::TryStreamExt::try_collect(wal.list_with_offset(Some(&path("manifest")), &file(4))).await?;
+        assert_eq!(offset.last().map(|m| m.location.clone()), Some(file(6)));
+        assert_eq!(wal.get(&file(6)).await?.bytes().await?, "m6", "listed from an offset: read from the bucket");
         let fence = path("gc/compactions.boundary");
         let e1 = behind(fence.clone(), b"1").await;
         assert_eq!(wal.get(&fence).await?.bytes().await?, "1", "the bucket's boundary");
