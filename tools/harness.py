@@ -18412,6 +18412,63 @@ def begin():
         all({k: t8[d][k] for k in ("made", "rolled", "dbt", "big")} == {k: want8[k] for k in ("made", "rolled", "dbt", "big")} for d in ("leader", "follower"))
     checks["… another session's CREATE of its name meanwhile refuses the COMMIT (42P07); IF NOT EXISTS of a name taken does nothing; a write to it names it at once first, with a notice; a DROP of it forgets it; one under a name the transaction dropped replaces that table at COMMIT"] = \
         all({k: t8[d][k] for k in ("taken", "exists", "written", "dropped", "made again")} == {k: want8[k] for k in ("taken", "exists", "written", "dropped", "made again")} for d in ("leader", "follower"))
+    # (step 10, T10) A CREATE TABLE in a transaction that `table_def` can't keep (a key, an identity, a CHECK, partitions) is made
+    # empty at once under a hidden name, as T8's CREATE TABLE … AS is, and named at COMMIT: a migration's
+    # `CREATE TABLE … (id bigserial PRIMARY KEY, …)` is the transaction's, ROLLBACK leaves neither the table nor its identity's
+    # sequence (dropped after the answer), and no notice. Another session's CREATE of the name meanwhile refuses the COMMIT
+    # (42P07); a write to it names it at once first, with a notice (until T9).
+    t10 = {}
+    for port, door in ((pga, "leader"), (pgb, "follower")):
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}10_{door}_{tag}"
+        r = {}
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            n0 = tables_now()
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('u')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
+            inside = (rows(c, t("u")), rows(o, t("u")), tables_now() - n0)
+            c.execute("COMMIT")
+            seen = rows(o, t("u"))
+            o.execute(f"INSERT INTO {t('u')} (name) VALUES ('a')")
+            r["made"] = (inside, seen, rows(o, t("u")), notes == [])
+            n0 = tables_now()
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('k')} (id INT PRIMARY KEY, v INT CHECK (v > 0))")
+            c.execute(f"CREATE TABLE {t('s')} (id serial, v INT)")
+            c.execute("ROLLBACK")
+            settled_now = settled(n0)
+            for _ in range(50):  # (its sequence goes right after its table, in the same drop)
+                if err(o, f"SELECT nextval('{t('s')}_id_seq')") == "42P01":
+                    break
+                time.sleep(0.1)
+            r["rolled"] = (rows(o, t("k")), rows(o, t("s")), settled_now, err(o, f"SELECT nextval('{t('s')}_id_seq')"))
+            o.execute(f"CREATE TABLE {t('s')} (id serial, v INT)")  # (its sequence's name free again: the dropped one's)
+            o.execute(f"INSERT INTO {t('s')} (v) VALUES (5)")
+            r["again"] = (rows(o, t("s")), err(o, f"SELECT nextval('{t('s')}_id_seq')"))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('pt')} (id INT, k INT) WITH (partition_by = 'k')")
+            mid = rows(o, t("pt"))
+            c.execute("COMMIT")
+            o.execute(f"INSERT INTO {t('pt')} VALUES (1, 2)")
+            r["partitioned"] = (mid, rows(o, t("pt")))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('tk')} (id INT PRIMARY KEY)")
+            o.execute(f"CREATE TABLE {t('tk')} (id INT)")
+            r["taken"] = (err(c, "COMMIT"), rows(o, t("tk")))
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('w')} (id INT PRIMARY KEY)")
+            c.execute(f"INSERT INTO {t('w')} VALUES (1)")
+            noted = any("before this write" in m for m in notes)
+            c.execute("ROLLBACK")
+            r["written"] = (noted, rows(o, t("w")))
+        t10[door] = r
+    info["t10"] = t10
+    want10 = {"made": (([], "42P01", 1), [], [(1, "a")], True), "rolled": ("42P01", "42P01", True, "42P01"), "again": ([(1, 5)], None),
+              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (True, [])}
+    checks["A CREATE TABLE with a key, an identity, a CHECK or partitions in a transaction is its own until COMMIT (T10, leader and follower): others read no table until COMMIT, then the table, its identity numbering from 1; ROLLBACK leaves neither the table nor its sequence; no notice; another session's CREATE of its name meanwhile refuses the COMMIT (42P07)"] = \
+        all(t10[d] == want10 for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
@@ -27854,7 +27911,10 @@ def sparksql():
         and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
     # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
     # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
-    # built with F.struct as PySpark does (NULL empty, a comma quoted), from_csv reads it back by a DDL string; a to_csv of a column is refused)
+    # as Spark's writer does (NULL empty, a comma quoted, a quote escaped \", a DOUBLE as Java prints it), of a struct built in the call or a
+    # struct column, from_csv reads it back by a DDL string, and spark.sql's are the same; a to_csv of a text is refused; the options
+    # are Spark's map, a nested value is written as Spark's cast to text writes it, schema_of_csv infers as Spark does and from_csv
+    # takes its answer of a literal; an option not read here is refused by name)
     mb = spark.createDataFrame([("1997-02-28 10:30:00", "1996-10-30", "2024-03-15", "2024-01-15", "2024-02-29", "2023-01-31")],
                                ["d1", "d2", "e1", "e2", "f1", "f2"])
     st = spark.createDataFrame([(1, 2, 3)], ["a", "b", "c"])
@@ -27872,18 +27932,31 @@ def sparksql():
         "to_csv quoted": [r[0] for r in rq.select(F.to_csv(F.struct("a", "b", "c"))).collect()],
         "from_csv round trip": [list(r[0]) for r in rt.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
         "from_csv quoted": [list(r[0]) for r in rq.select(F.from_csv(F.to_csv(F.struct("a", "b", "c")), "a INT, b STRING, c STRING")).collect()],
-        "to_csv of a column": tried(lambda: rt.select(F.to_csv("b")).collect()),
+        "to_csv of a struct column": [r[0] for r in rt.select(F.struct("a", "b").alias("s")).select(F.to_csv("s")).collect()],
+        "csv in spark.sql": [[r[0], list(r[1])] for r in spark.sql("SELECT to_csv(named_struct('a', 1, 'b', 'x,y', 'c', 1e10)), "
+                                                                     "from_csv('1,\"x,y\",', 'a INT, b STRING, c DOUBLE')").collect()],
+        "to_csv of a text": tried(lambda: rt.select(F.to_csv("b")).collect()),
+        "csv options": [r[0] for r in rt.select(F.to_csv(F.struct("a", "b", "c"), {"sep": ";", "nullValue": "NA"})).collect()],
+        "csv nested": spark.sql("SELECT to_csv(named_struct('a', array(1, NULL), 'm', map('k', 1), 's', named_struct('x', 1, 'y', 'b')))").collect()[0][0],
+        "csv schema in spark.sql": [[[str(v) for v in r[0]], r[1]] for r in spark.sql(
+            "SELECT from_csv('1;2020-01-31', schema_of_csv('1;2020-01-31', map('sep', ';')), map('sep', ';')), "
+            "schema_of_csv('1,3000000000,2020-01-31 10:00:00,1e3,,true')").collect()],
+        "csv option refused": tried(lambda: rt.select(F.to_csv(F.struct("a"), {"quoteAll": True})).collect()),
     })
     gc = got["csv"]
-    checks["months_between is whole months on the same day or the last day of the months, else the days and seconds over 31 days, rounded to 8 digits unless roundOff is False, and spark.sql's is the same; stack spreads values over rows and .alias names its columns; to_csv and from_csv round trip as PySpark's docstrings (a quoted field's separators and quotes too), and to_csv of a column is refused by name"] = \
+    checks["months_between is whole months on the same day or the last day of the months, else the days and seconds over 31 days, rounded to 8 digits unless roundOff is False, and spark.sql's is the same; stack spreads values over rows and .alias names its columns; to_csv and from_csv round trip as PySpark's docstrings (a quoted field's separators and quotes too, a quote escaped by a backslash as Spark's writer does), to_csv takes a struct column and spark.sql's are the same, and to_csv of a text is refused by name"] = \
         isinstance(gc, dict) and abs(gc["months_between"][0][0] - 3.94959677) < 1e-9 and abs(gc["months_between"][0][1] - 3.9495967741935) < 1e-9 \
         and gc["months_between"][0][2] == 2.0 and gc["months_between"][0][3] == 13.0 \
         and gc["names"] == ["months_between(d1, d2, true)", "months_between(d1, d2, false)"] \
         and gc["months_between in spark.sql"] == [[3.94959677, 13.0]] \
         and gc["stack"] == [[1, 1, 2], [1, 3, None]] and gc["stack names"] == ["a", "b", "c", "col0", "col1"] \
-        and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q""t"'] \
+        and gc["to_csv"] == ["1,x,", "2,,z"] and gc["to_csv quoted"] == ['1,"x,y","q\\"t"'] \
         and gc["from_csv round trip"] == [[1, "x", None], [2, None, "z"]] and gc["from_csv quoted"] == [[1, "x,y", 'q"t']] \
-        and gc["to_csv of a column"].startswith("error: ") and "struct" in gc["to_csv of a column"]
+        and gc["to_csv of a struct column"] == ["1,x", "2,"] and gc["csv in spark.sql"] == [['1,"x,y",1.0E10', [1, "x,y", None]]] \
+        and gc["to_csv of a text"].startswith("error: ") and "struct" in gc["to_csv of a text"] \
+        and gc["csv options"] == ["1;x;NA", "2;NA;z"] and gc["csv nested"] == '"[1, null]",{k -> 1},"{1, b}"' \
+        and gc["csv schema in spark.sql"] == [[["1", "2020-01-31"], "STRUCT<_c0: INT, _c1: BIGINT, _c2: TIMESTAMP, _c3: DOUBLE, _c4: STRING, _c5: BOOLEAN>"]] \
+        and gc["csv option refused"].startswith("error: ") and "quoteAll" in gc["csv option refused"]
     # (from_json reads a nested struct, a blank text is NULL and an invalid one gives NULL fields; schema_of_json infers a literal's DDL,
     # and reads an unquoted key with its option; json_tuple makes a column per field; a MAP schema is refused by name)
     jt = spark.createDataFrame([("1", '{"f1": "value1", "f2": "value2"}'), ("2", '{"f1": "value12"}'), ("3", None)], ["key", "jstring"])
