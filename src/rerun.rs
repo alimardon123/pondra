@@ -651,6 +651,9 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             return Err(coded("42704", format!("AFTER {a}: no task {a} (CREATE TASK {a} SCHEDULE … AS …)")));
         }
     }
+    if !moves.is_empty() {
+        crate::format::require(lake, crate::format::MOVES, "a view that moves at a schedule's ticks or after tasks (SCHEDULE, AFTER)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    }
     let (keys, joins, full, reason) = match how {
         How::ByKey => {
             let keys = keys(plan).map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
