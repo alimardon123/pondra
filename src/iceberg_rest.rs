@@ -681,16 +681,13 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::app::App>
     }
     instead(&name, &asked).map_err(door)?;
     if let Some(to) = rollback(&current["metadata"], &asked) {
-        let (id, ms) = to.map_err(door)?;
+        let (id, back) = to.map_err(door)?;
         requirements(&current["metadata"], &asked).map_err(door)?;
         if current["metadata"]["current-snapshot-id"].as_i64() == Some(id) {
             return Ok(axum::Json(current)); // (main is there already)
         }
         let target = sql_name(&app, &parts, &lake, &schema, &table);
-        // (to the end of that millisecond: a snapshot's time is when it was published, at or after its commit, which
-        // Pondra keeps to the microsecond)
-        let us = ms * 1000 + 999;
-        let restore = format!("RESTORE TABLE {target} TO TIMESTAMP AS OF to_timestamp_micros({us})");
+        let restore = format!("RESTORE TABLE {target} TO {back}");
         // (as the host reads it: RESTORE is a MERGE from the table AT (…), `past.rs`)
         let asking = crate::host::Asking::of(&lake, &who.scope);
         let merge = crate::front::expand(&asking, &restore, &std::collections::HashMap::new()).await.map_err(|e| bad(crate::ext::said(&e)))?;
