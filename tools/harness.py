@@ -13601,7 +13601,7 @@ def idle_cost():
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     N = min(10_000, hard - 1_000)
     CONN_MAX = 32 * 1024  # bytes per idle Postgres connection (12-04: 20,630 measured)
-    SESSION_MAX = 16 * 1024  # bytes per idle session: first numbers, to be tightened once measured
+    SESSION_MAX = 8 * 1024  # bytes per idle session (12-04: 2,038 measured)
     lake = new_lake()
     a = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 10}").start()
     checks, info = {}, {"exceptions": [], "n": N}
@@ -13682,13 +13682,29 @@ def idle_cost():
         conns.clear()
         closed = settled()
         info.update({"before MB": mb(before), "after MB": mb(after), "closed MB": mb(closed), "bytes per idle connection": per_conn})
+        # (closed, they need not give the memory back to the system, but a second N must reuse it, not add to it: no leak.
+        # 12-04: closing 10,000 gave back ~10 MB of ~190 MB, perhaps since `spawns::Tasks` keeps a finished task's handle, so its
+        # cell, until its list next doubles; a second 10,000 kept 1.6 KB each more)
+        again = []
+        for _ in range(opened):
+            try:
+                again.append(pg_open())
+            except Exception as e:
+                info["error opening again"] = str(e)[:300]
+                break
+        for c in again:
+            c.close()
+        closed_again = settled()
+        grown = (closed_again - closed) // max(len(again), 1)
+        info.update({"closed again MB": mb(closed_again), "bytes kept per connection opened and closed again": grown})
 
         checks = {
             f"{N} idle Postgres connections open and are held at once": opened == N,
             "the node answers a query while they are all open": answer_open == [{"x": 1}],
             "an idle Postgres connection costs under 32 KiB of the node's memory": per_conn < CONN_MAX,
+            f"{N} more opened and closed keep under 4 KiB each: a closed connection's memory is reused, none leaks": len(again) == opened and grown < 4096,
             f"{N} idle sessions are made over HTTP, each by one SET": made == N,
-            "an idle session costs under 16 KiB of the node's memory": per_session < SESSION_MAX,
+            "an idle session costs under 8 KiB of the node's memory": per_session < SESSION_MAX,
         }
     except Exception as e:
         info["exceptions"].append(f"idle_cost: {e}"[:300])
