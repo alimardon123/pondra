@@ -13785,8 +13785,10 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"to main by name: {e}"[:300])
 
-        # 8: the row doors (HTTP /append, Kafka, Flight DoPut, COPY) write main, so they are refused and main is unchanged
+        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append, Flight DoPut and COPY FROM STDIN place `t` by
+        # its path, as SQL does, and the rows go to its branch's leader; Kafka's topics are this database's, so a produce is refused
         try:
+            before = xs(bot)
             s8, b8 = raw(bot, '{"x": 30}\n', path="/append/t?producer=bot&seq=1")
             k8 = produce({"x": 40})
             d8 = put_t(bot)
@@ -13801,12 +13803,25 @@ def agent_branch():
             finally:
                 if pc is not None:
                     pc.close()
-            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300]}
-            checks["POST /append/t as bot is refused 403, its text saying writes go to its branch bot_agent"] = s8 == 403 and BRANCH in b8
-            checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked"] = k8 != "ok"
-            checks["a Flight DoPut into t as bot is refused, its error naming writes go to its branch bot_agent"] = d8.startswith("ERROR") and BRANCH in d8
-            checks["COPY t FROM STDIN as bot over Postgres is refused"] = copy8 != "accepted"
-            checks["after the row doors' refusals, main's t still reads {1}"] = xs(boss) == [1]
+            tx8 = "accepted"
+            try:
+                with pg("bot") as pt:
+                    pt.autocommit = False  # (psycopg's default: a transaction, which keeps no other database's rows yet)
+                    with pt.cursor().copy("COPY t FROM STDIN") as cp:
+                        cp.write(b"60\n")
+                    pt.commit()
+            except psycopg.Error as e:
+                tx8 = f"{e.sqlstate} {e}"
+            after = xs(bot)
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "copy_in_txn": tx8[:300], "branch": [before, after]}
+            checks["COPY t FROM STDIN as bot in a transaction is refused 0A000 for now (step 6 piece 6d-2 D), and writes nothing"] = tx8.startswith("0A000")
+            checks["POST /append/t as bot answers 200: its row goes to its branch"] = s8 == 200
+            checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked: a topic is this database's table"] = k8 != "ok"
+            checks["a Flight DoPut into t as bot answers ok: its row goes to its branch"] = d8 == "ok"
+            checks["COPY t FROM STDIN as bot over Postgres (autocommit) is taken: its row goes to its branch"] = copy8 == "accepted"
+            checks["its branch's t gains 30 (/append), 40 (DoPut) and 50 (COPY), once each, and nothing from Kafka"] = \
+                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50])
+            checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
 
