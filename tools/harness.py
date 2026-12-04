@@ -13631,7 +13631,7 @@ def agent_branch():
             c.close()
 
     def pg(user="bot"):
-        return psycopg.connect(host="127.0.0.1", port=A.port + 10, user=user, password=PW, dbname="lake", connect_timeout=10, autocommit=True)
+        return psycopg.connect(host="127.0.0.1", port=A.port + 10, user=user, password=PW, dbname=here, connect_timeout=10, autocommit=True)
 
     def pg_run(user, q):
         """(sqlstate, text, rows) of a statement over Postgres as `user`: the error it raises (None, None when it answers), its rows."""
@@ -13691,6 +13691,7 @@ def agent_branch():
             w.done_writing()
             while r.read() is not None:
                 pass
+            w.close()  # (the call's status: a refusal that came after the batch was sent is raised here)
             return "ok"
         except Exception as e:
             return f"ERROR {e}"
@@ -13707,6 +13708,7 @@ def agent_branch():
         # Setup as the admin, the way max_memory does it: the first answer (no sign-in) makes boss, a superuser
         as_(None, f"CREATE USER boss PASSWORD '{PW}' SUPERUSER")
         until(lambda: as_(boss, "SELECT 1 AS x"), [{"x": 1}], 10)
+        here = as_(boss, "SELECT current_database() AS d")[0]["d"]  # (main's name: its folder's)
         setup = [as_(boss, q) for q in [
             "CREATE TABLE t (x INT)", "INSERT INTO t VALUES (1)",
             "CREATE TABLE kt (k INT PRIMARY KEY, v TEXT)", "INSERT INTO kt VALUES (1, 'a')",
@@ -13740,8 +13742,11 @@ def agent_branch():
             info["branch_writes"] = writes
             checks["over HTTP as bot, the inserts, updates, deletes and MERGE into t and kt all answer 200 on its branch"] = not any(isinstance(w, str) for w in writes)
             checks["as bot, its branch reads t as {1, 3, 20} and kt as (2, 'B')"] = xs(bot) == [1, 3, 20] and as_(bot, "SELECT k, v FROM kt ORDER BY k") == [{"k": 2, "v": "B"}]
-            checks["as boss, main still reads t as {1} and kt as (1, 'a'), while bot_agent.public.t reads {1, 3, 20}"] = \
-                xs(boss) == [1] and as_(boss, "SELECT k, v FROM kt ORDER BY k") == [{"k": 1, "v": "a"}] and xs(boss, "SELECT x FROM bot_agent.public.t ORDER BY x") == [1, 3, 20]
+            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot and to the nodes'
+            # tokens, `users::across`; a superuser's review of it from main is step 6 piece 6d-2's)
+            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k")]
+            info["main_and_branch"] = seen
+            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen == [[1], [{"k": 1, "v": "a"}]]
         except Exception as e:
             info["exceptions"].append(f"HTTP writes: {e}"[:300])
 
@@ -13765,10 +13770,10 @@ def agent_branch():
 
         # 7: writes to main by name are refused, naming the branch
         try:
-            s7, b7 = raw(bot, "INSERT INTO lake.public.t VALUES (9)")
-            st7, text7, _ = pg_run("bot", "INSERT INTO lake.public.t VALUES (9)")
+            s7, b7 = raw(bot, f"INSERT INTO \"{here}\".public.t VALUES (9)")
+            st7, text7, _ = pg_run("bot", f"INSERT INTO \"{here}\".public.t VALUES (9)")
             info["to_main"] = {"http": [s7, b7[:300]], "pg": [st7, text7]}
-            checks["a write to main by name, over HTTP as bot (INSERT INTO lake.public.t), is 403 with text saying writes go to its branch bot_agent"] = \
+            checks["a write to main by name, over HTTP as bot (INSERT INTO <main>.public.t), is 403 with text saying writes go to its branch bot_agent"] = \
                 s7 == 403 and BRANCH in b7
             checks["a write to main by name, over Postgres as bot, is sqlstate 42501 with the same text"] = st7 == "42501" and BRANCH in (text7 or "")
             checks["after the writes to main by name, main's t still reads {1}"] = xs(boss) == [1]
@@ -13811,7 +13816,7 @@ def agent_branch():
             as_(boss, "ALTER ROLE agent READ WRITE")
             info["read_only"] = [s10, b10[:200], ro_db]
             checks["READ ONLY beside WRITES TO BRANCH wins: bot's INSERT is 403 with text saying is READ ONLY"] = s10 == 403 and "is READ ONLY" in b10
-            checks["READ ONLY beside WRITES TO BRANCH wins: bot's current_database() is lake"] = ro_db == [{"d": "lake"}]
+            checks["READ ONLY beside WRITES TO BRANCH wins: bot's current_database() is main's"] = ro_db == [{"d": here}]
         except Exception as e:
             info["exceptions"].append(f"hidden, READ ONLY: {e}"[:300])
 
@@ -13830,13 +13835,13 @@ def agent_branch():
 
         # 12: a database named for another user's branch is reserved; an ordinary clone is not
         try:
-            s12, b12 = raw(boss, "CREATE DATABASE eve_agent CLONE lake")
-            other = as_(boss, "CREATE DATABASE other_db CLONE lake")
+            s12, b12 = raw(boss, f"CREATE DATABASE eve_agent CLONE \"{here}\"")
+            other = as_(boss, f"CREATE DATABASE other_db CLONE \"{here}\"")
             as_(boss, "DROP DATABASE other_db PURGE")
             info["reserved"] = [s12, b12[:200]]
-            checks["CREATE DATABASE eve_agent CLONE lake is refused, its text saying eve's agent branch (a reserved name)"] = \
+            checks["CREATE DATABASE eve_agent CLONE main is refused, its text saying eve's agent branch (a reserved name)"] = \
                 s12 not in (None, 200) and "eve's agent branch" in b12
-            checks["CREATE DATABASE other_db CLONE lake is not refused: a name that is no one's branch is made"] = not str(other).startswith("ERROR")
+            checks["CREATE DATABASE other_db CLONE main is not refused: a name that is no one's branch is made"] = not str(other).startswith("ERROR")
         except Exception as e:
             info["exceptions"].append(f"reserved name: {e}"[:300])
 
@@ -13862,8 +13867,8 @@ def agent_branch():
             ins14 = as_(bot, "INSERT INTO t VALUES (10)")
             db14 = as_(bot, "SELECT current_database() AS d")
             info["no_writes_to_branch"] = [ins14, db14]
-            checks["NO WRITES TO BRANCH: bot's INSERT of 10 lands on main, where boss reads it, and bot's current_database() is lake"] = \
-                not str(ins14).startswith("ERROR") and xs(boss, "SELECT x FROM t WHERE x = 10") == [10] and db14 == [{"d": "lake"}]
+            checks["NO WRITES TO BRANCH: bot's INSERT of 10 lands on main, where boss reads it, and bot's current_database() is main's"] = \
+                not str(ins14).startswith("ERROR") and xs(boss, "SELECT x FROM t WHERE x = 10") == [10] and db14 == [{"d": here}]
         except Exception as e:
             info["exceptions"].append(f"NO WRITES TO BRANCH: {e}"[:300])
     finally:
