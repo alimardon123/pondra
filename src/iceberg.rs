@@ -314,8 +314,7 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
     let went: Vec<String> = st.manifests.keys().filter(|p| !parts.manifests.iter().any(|m| m.path == **p)).cloned().collect();
     let inline_changed = st.inline.is_none() != parts.inline.is_empty() || st.inlined != inlined || st.deleted != deleted;
     let layout = Layout::of(meta);
-    let shape = std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(),
-        json!([fields, layout.spec(), layout.sort, layout.keys, meta.columns().map(|(c, _)| meta.name_of(c)).collect::<Vec<_>>(), meta.properties]).to_string()); // (a rename, say)
+    let shape = shape_of(&fields, &layout, meta);
     if st.version > 0 && fresh.is_empty() && went.is_empty() && !inline_changed && named.is_none() && st.shape == shape && !moved {
         return Ok(None);
     }
@@ -332,7 +331,7 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
     // Version N is sequence number N; its snapshot id is N too, unless another engine's commit
     // named it (`record`), so the engine finds its snapshot.
     let id = named.map_or(v as i64, |n| n.id);
-    let schema = json!({"type": "struct", "schema-id": 0, "fields": fields, "identifier-field-ids": layout.keys.iter().map(|i| i + 1).collect::<Vec<_>>()});
+    let schema = schema_of(fields, &layout);
     // The manifests this snapshot adds: one per new manifest of ours, and one for the inline files;
     // each with a delete manifest beside it if rows of its files were deleted by position.
     // A file listed before keeps the sequence number and snapshot that added it (`Published::since`).
@@ -488,6 +487,19 @@ fn forget(st: &mut Published) -> Vec<(Value, String)> {
 /// its own files is (`now`): a merge, a rewrite, a file taken out whole. Such a file is deleted once kept past
 /// --retain-secs, so every snapshot from before this version, which names it, would fail on read.
 fn lets_go(before: &std::collections::BTreeSet<String>, now: &std::collections::BTreeSet<String>) -> bool { before.iter().any(|f| !now.contains(f)) }
+
+/// A hash of what a table's metadata says of it besides its snapshots: its schema, its layout, its columns' names and its
+/// properties. A version is published when it changes (a rename, say), and the current version's metadata is built from
+/// the record only while it is the same (`recorded`).
+fn shape_of(fields: &[Value], layout: &Layout, meta: &TableMeta) -> u64 {
+    std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(),
+        json!([fields, layout.spec(), layout.sort, layout.keys, meta.columns().map(|(c, _)| meta.name_of(c)).collect::<Vec<_>>(), meta.properties]).to_string())
+}
+
+/// The metadata's one schema, of a table's `fields` (`fields`).
+fn schema_of(fields: Vec<Value>, layout: &Layout) -> Value {
+    json!({"type": "struct", "schema-id": 0, "fields": fields, "identifier-field-ids": layout.keys.iter().map(|i| i + 1).collect::<Vec<_>>()})
+}
 
 /// The snapshots the metadata lists: those kept from `from` on (a sequence number: `Published::listed_from`). The
 /// newest is always listed.
@@ -822,12 +834,39 @@ pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
     Ok(current(lake, table).await?.1)
 }
 
-/// A table's published state and its current version (`loaded`).
+/// A table's published state and its current version (`loaded`): its metadata built from the catalog's record
+/// (`recorded`), reading no object, or read from the version's file where it can't be.
 async fn current(lake: &Lake, table: &str) -> Result<(Published, Value)> {
     let st: Published = lake.cat.get(&crate::delta::state_key(table, "iceberg")).await?.filter(|p: &Published| p.version > 0).context("not published")?;
     let path = format!("data/{}/metadata/v{}.metadata.json", crate::store::folder_of(lake, table).await?, st.version);
-    let metadata: Value = serde_json::from_slice(&lake.object(&path).await?)?;
+    let metadata: Value = match recorded(lake, table, &st).await? {
+        Some(metadata) => metadata,
+        None => serde_json::from_slice(&lake.object(&path).await?)?,
+    };
     Ok((st, json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}})))
+}
+
+/// The current version's metadata as its `v{N}.metadata.json` holds it, built from the catalog's record: the table's
+/// schema and layout, and the snapshots its publishing kept (step 14c: a REST load reads no object). None where the table
+/// is no longer as that version described it (its shape changed, or its folder moved, and the next round publishes again),
+/// so its file is read.
+async fn recorded(lake: &Lake, table: &str, st: &Published) -> Result<Option<Value>> {
+    Ok(lake.table_meta_if(table).await?.and_then(|meta| built(lake, table, &meta, st)))
+}
+
+/// `recorded`, of the table's record `meta` and its published state `st`.
+fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<Value> {
+    let (fields, (last, _)) = (fields(meta)?, st.snapshots.last()?);
+    let layout = Layout::of(meta);
+    let folder = meta.folder(table);
+    let here = lake.full(&format!("data/{folder}"));
+    let moved = !st.location.is_empty() && st.location.trim_end_matches('/') != here.trim_end_matches('/');
+    if st.shape != shape_of(&fields, &layout, meta) || moved || st.uuid.is_empty() {
+        return None;
+    }
+    let at = last["timestamp-ms"].as_u64()?; // (the version's time: its snapshot's)
+    let schema = schema_of(fields, &layout);
+    Some(metadata(lake, folder, &st.uuid, st.version, at, &schema, &layout, meta, listed_from(&st.snapshots, st.listed_from)))
 }
 
 /// A table's current version as the REST catalog's `loadTable` answers it: `loaded`, its snapshots reaching back past the
@@ -1530,5 +1569,37 @@ mod tests {
         assert_eq!(back(1), Some(Ok((1, "TIMESTAMP AS OF to_timestamp_micros(1000999)".to_string()))), "published before: its time");
         assert!(back(3).is_some_and(|r| r.is_err()), "not listed");
         assert!(rollback(&meta, &json!({"updates": [{"action": "add-snapshot"}]})).is_none());
+    }
+
+    /// A version's metadata built from the catalog's record is the one its `v{N}.metadata.json` holds, version after
+    /// version (an append, a delete file, a snapshot listed from an earlier one); a table renamed or moved since reads
+    /// its file.
+    #[tokio::test]
+    async fn a_versions_metadata_from_the_record_is_its_files() {
+        let lake = Lake::open(&format!("memory://meta-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let columns = vec![("id".into(), "Int64".into()), ("day".into(), "Date32".into()), ("tag".into(), "Utf8".into())];
+        let mut meta = TableMeta::made(crate::store::Made { columns, ..Default::default() });
+        meta.partition = Some("day".into());
+        let file = |name: &str, day: &str, by: Option<&str>| DataFile {
+            path: format!("data/t/data/{name}.parquet"), rows: 3, bytes: 100, part: day.into(), deleted: by.is_some() as u64,
+            deletes: by.map(|d| crate::scan::Delete::Positions { path: format!("data/t/data/{d}.parquet"), file: lake.full(&format!("data/t/data/{name}.parquet")), rows: 1, bytes: 10 }).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut st = Published::default();
+        for (at, files) in [(1, vec![file("a", "2024-01-31", None)]), (2, vec![file("a", "2024-01-31", None), file("b", "2024-02-01", None)]), (3, vec![file("a", "2024-01-31", Some("d")), file("c", "2024-02-02", None)])] {
+            meta.files = files;
+            let (key, state) = publish(&lake, "t", &meta, None, at).await.unwrap().expect("a new version");
+            lake.cat.commit(vec![(key, state.clone())], &[]).await.unwrap();
+            st = serde_json::from_slice(&state).unwrap();
+            let file: Value = serde_json::from_slice(&lake.object(&format!("data/t/metadata/v{}.metadata.json", st.version)).await.unwrap()).unwrap();
+            assert_eq!(built(&lake, "t", &meta, &st).as_ref(), Some(&file), "version {}", st.version);
+        }
+        assert!(st.snapshots.len() >= 3, "every version's snapshot is kept");
+        let mut renamed = meta.clone();
+        renamed.rename_column("id", "key");
+        assert_eq!(built(&lake, "t", &renamed, &st), None, "renamed since: the next round publishes it");
+        let mut moved = meta.clone();
+        moved.folder = Some("elsewhere".into());
+        assert_eq!(built(&lake, "t", &moved, &st), None, "moved since");
     }
 }
