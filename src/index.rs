@@ -17,6 +17,7 @@ use datafusion::sql::sqlparser::ast;
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -37,11 +38,14 @@ pub struct Index {
     pub predicate: Option<String>, // a partial index's WHERE
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<String>, // storage parameters, as written
+    /// The transaction's mark (`txn::made_by`) on an index it kept until COMMIT: a COMMIT sent again finds its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
 }
 
 impl Index {
     /// The stored columns it names: its keys' expressions', its predicate's and its include.
-    fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
+    pub(crate) fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
 }
 
 /// One of an index's keys: an expression, then its operator class and order as written.
@@ -58,6 +62,9 @@ pub enum Change {
     Create { name: Option<String>, table: String, keys: Vec<Key>, using: Option<String>, include: Vec<String>, predicate: Option<String>, with: Vec<String>, if_not_exists: bool },
     Rename { name: String, to: String, if_exists: bool },
     Drop { names: Vec<String>, if_exists: bool },
+    /// Writes an index a transaction kept (`txn::made_at_once`): its table as the transaction names it, its columns stored names,
+    /// checked as `Create` checks them (the name free, or its own under its transaction's mark).
+    Put { name: String, index: Index },
 }
 
 /// `CREATE [UNIQUE] INDEX`, read from sqlparser's tree, which reads each of its forms: the statements section's entries'
@@ -154,44 +161,24 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 None if lake.cat.get::<Value>(&crate::ddl::query_key(&table)).await?.is_some() => bail!("\"{table}\" is a view: an index is on a table or a materialized view"),
                 None => bail!("relation \"{table}\" does not exist"),
             };
-            let stored = |n: &str| meta.stored(n).map(str::to_string).with_context(|| format!("column \"{n}\" does not exist in {table}"));
-            let mut kept = vec![];
-            for k in &keys {
-                kept.push(Key { expr: rewrite(&k.expr, true, &stored)?, rest: k.rest.clone() });
-            }
-            let include = include.iter().map(|c| stored(c)).collect::<Result<Vec<_>>>()?;
-            let predicate = predicate.map(|p| rewrite(&p, true, &stored)).transpose()?;
-            let (schema, t) = crate::text::split(&table);
-            let name = match name {
-                Some(n) => match n.rsplit_once('.') {
-                    Some((s, n)) => {
-                        ensure!(s == schema, "an index is in its table's schema ({schema}), not {s}");
-                        crate::text::join(schema, n)
-                    }
-                    None => crate::text::join(schema, &n),
-                },
-                None => {
-                    // (Postgres's name: the table's, its columns', `idx`; then idx1, idx2… while taken)
-                    let words: Vec<String> = kept.iter().map(|k| plain(&k.expr).map_or("expr".to_string(), |c| meta.name_of(&c).to_string())).collect();
-                    let base = crate::text::join(schema, &format!("{t}_{}_idx", words.join("_")));
-                    let mut i = 0;
-                    loop {
-                        let n = if i == 0 { base.clone() } else { format!("{base}{i}") };
-                        if !taken(lake, &n).await? {
-                            break n;
-                        }
-                        i += 1;
-                    }
+            let c = Change::Create { name, table: table.clone(), keys, using, include, predicate, with, if_not_exists };
+            Ok(match made(lake, &meta, c, &BTreeSet::new(), &BTreeSet::new()).await? {
+                Ok((name, index)) => {
+                    lake.cat.commit(vec![(key(&name), json(&index))], &[]).await?;
+                    answer_made(&name, &table)
                 }
-            };
-            crate::ddl::new_name(lake, &name).await?;
-            if lake.cat.get::<Value>(&key(&name)).await?.is_some() && if_not_exists {
-                return Ok(j!({"index": name, "exists": true, "notice": format!("relation \"{name}\" already exists, skipping")}));
-            }
-            ensure!(!taken(lake, &name).await?, "relation \"{name}\" already exists");
-            let index = Index { table: table.clone(), keys: kept, using, include, predicate, with };
+                Err(name) => answer_exists(&name),
+            })
+        }
+        Change::Put { name, index } => {
+            let meta = lake.cat.get::<TableMeta>(&table_key(&index.table)).await?.filter(|_| !crate::sys::hidden(&index.table));
+            let meta = meta.with_context(|| format!("relation \"{}\" does not exist", index.table))?;
+            ensure!(index.columns().iter().all(|c| meta.live().any(|(s, _, _)| s == c)), "an index's column does not exist in {}", index.table);
+            // (its own, under its transaction's mark, is written over: a COMMIT sent again)
+            let own = lake.cat.get::<Index>(&key(&name)).await?.is_some_and(|i| i.made_by.is_some() && i.made_by == index.made_by);
+            ensure!(own || !taken(lake, &name).await?, "relation \"{name}\" already exists");
             lake.cat.commit(vec![(key(&name), json(&index))], &[]).await?;
-            Ok(j!({"index": name, "on": table, "notice": format!("index {name} on {table} is kept as an object; {NOTICE}")}))
+            Ok(answer_made(&name, &index.table))
         }
         Change::Rename { name, to, if_exists } => {
             let Some((name, index)) = find(lake, &name).await? else {
@@ -229,10 +216,71 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     }
 }
 
+/// The index a `CREATE INDEX` makes on a table, checked as far as the lake goes and as `held` and `freed` say (`apply` gives none;
+/// a transaction's kept one, `txn::index_kept`, gives the names it holds and the lake's index names its dropped tables free).
+/// `c` names its table as the statement does, resolved, and `meta` is the table's entry. Its name is the written one, or
+/// Postgres's `{table}_{columns}_idx`, then `1`, `2`… while the lake or `held` has it. Err(name): IF NOT EXISTS, and an index
+/// has the name; nothing is made.
+pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeSet<String>, freed: &BTreeSet<String>) -> Result<Result<(String, Index), String>> {
+    let Change::Create { name, table, keys, using, include, predicate, with, if_not_exists } = c else { bail!("an index: not a CREATE INDEX") };
+    let stored = |n: &str| meta.stored(n).map(str::to_string).with_context(|| format!("column \"{n}\" does not exist in {table}"));
+    let mut kept = vec![];
+    for k in &keys {
+        kept.push(Key { expr: rewrite(&k.expr, true, &stored)?, rest: k.rest.clone() });
+    }
+    let include = include.iter().map(|c| stored(c)).collect::<Result<Vec<_>>>()?;
+    let predicate = predicate.map(|p| rewrite(&p, true, &stored)).transpose()?;
+    let (schema, t) = crate::text::split(&table);
+    let name = match name {
+        Some(n) => match n.rsplit_once('.') {
+            Some((s, n)) => {
+                ensure!(s == schema, "an index is in its table's schema ({schema}), not {s}");
+                crate::text::join(schema, n)
+            }
+            None => crate::text::join(schema, &n),
+        },
+        None => {
+            // (Postgres's name: the table's, its columns', `idx`; then idx1, idx2… while taken. The table is the name the statement used)
+            let words: Vec<String> = kept.iter().map(|k| plain(&k.expr).map_or("expr".to_string(), |c| meta.name_of(&c).to_string())).collect();
+            let base = crate::text::join(schema, &format!("{t}_{}_idx", words.join("_")));
+            let mut i = 0;
+            loop {
+                let n = if i == 0 { base.clone() } else { format!("{base}{i}") };
+                let clash = held.contains(&n) || (taken(lake, &n).await? && !freed.contains(&n));
+                if !clash {
+                    break n;
+                }
+                i += 1;
+            }
+        }
+    };
+    crate::ddl::new_name(lake, &name).await?;
+    let there = held.contains(&name) || (lake.cat.get::<Value>(&key(&name)).await?.is_some() && !freed.contains(&name));
+    if if_not_exists && there {
+        return Ok(Err(name));
+    }
+    let clash = held.contains(&name) || (taken(lake, &name).await? && !freed.contains(&name));
+    ensure!(!clash, "relation \"{name}\" already exists");
+    Ok(Ok((name, Index { table, keys: kept, using, include, predicate, with, made_by: None })))
+}
+
+/// What a `CREATE INDEX` answers once it is kept, `apply`'s and a transaction's (`txn::index_kept`).
+pub(crate) fn answer_made(name: &str, table: &str) -> Value {
+    j!({"index": name, "on": table, "notice": format!("index {name} on {table} is kept as an object; {NOTICE}")})
+}
+
+/// What a `CREATE INDEX IF NOT EXISTS` answers for a name an index has.
+pub(crate) fn answer_exists(name: &str) -> Value {
+    j!({"index": name, "exists": true, "notice": format!("relation \"{name}\" already exists, skipping")})
+}
+
 /// Does a relation of the lake (a table, a view, a sequence, an index) have this name?
-async fn taken(lake: &Lake, name: &str) -> Result<bool> {
+pub(crate) async fn taken(lake: &Lake, name: &str) -> Result<bool> { taken_but(lake, name, &[]).await }
+
+/// `taken`, but for the catalog keys `gone` (a commit's deletes, which free them).
+pub(crate) async fn taken_but(lake: &Lake, name: &str, gone: &[String]) -> Result<bool> {
     for k in [table_key(name), crate::ddl::query_key(name), crate::seq::key(name), key(name)] {
-        if lake.cat.get::<Value>(&k).await?.is_some() {
+        if !gone.contains(&k) && lake.cat.get::<Value>(&k).await?.is_some() {
             return Ok(true);
         }
     }
@@ -382,4 +430,48 @@ pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entrie
         }
     }
     Ok((put, gone.iter().map(|k| k.strip_prefix("ix/").unwrap_or(k.as_str()).to_string()).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_made_index_is_named_as_postgres_names_it_unless_a_name_is_taken() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-index-made-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("email".into(), "Utf8".into())]);
+        let create = |name: Option<&str>, if_not_exists: bool| Change::Create {
+            name: name.map(str::to_string),
+            table: "m".into(),
+            keys: vec![Key { expr: "email".into(), rest: String::new() }],
+            using: None,
+            include: vec![],
+            predicate: None,
+            with: vec![],
+            if_not_exists,
+        };
+        let none = BTreeSet::new();
+        let (name, index) = made(&lake, &meta, create(None, false), &none, &none).await?.expect("a new name");
+        assert_eq!((name.as_str(), index.table.as_str(), index.made_by.is_none()), ("m_email_idx", "m", true));
+        let held: BTreeSet<String> = ["m_email_idx".to_string()].into();
+        assert_eq!(made(&lake, &meta, create(None, false), &held, &none).await?.expect("1").0, "m_email_idx1");
+        // (the lake has it: 1 again, and the transaction's own 1 makes 2)
+        lake.cat.commit(vec![(key("m_email_idx"), json(&index))], &[]).await?;
+        assert_eq!(made(&lake, &meta, create(None, false), &none, &none).await?.expect("1").0, "m_email_idx1");
+        let held: BTreeSet<String> = ["m_email_idx1".to_string()].into();
+        assert_eq!(made(&lake, &meta, create(None, false), &held, &none).await?.expect("2").0, "m_email_idx2");
+        // (an index on a table this transaction dropped frees its name)
+        let freed: BTreeSet<String> = ["m_email_idx".to_string()].into();
+        assert_eq!(made(&lake, &meta, create(None, false), &none, &freed).await?.expect("freed").0, "m_email_idx");
+        assert_eq!(made(&lake, &meta, create(Some("m_named"), false), &none, &none).await?.expect("written").0, "m_named");
+        assert!(made(&lake, &meta, create(Some("m_email_idx"), false), &none, &none).await?.is_err(), "taken, without IF NOT EXISTS");
+        assert_eq!(made(&lake, &meta, create(Some("m_email_idx"), true), &none, &none).await?.expect_err("exists"), "m_email_idx");
+        let held: BTreeSet<String> = ["m_named".to_string()].into();
+        assert_eq!(made(&lake, &meta, create(Some("m_named"), true), &held, &none).await?.expect_err("held"), "m_named");
+        assert!(made(&lake, &meta, create(Some("m_named"), false), &held, &none).await?.is_err(), "held, without IF NOT EXISTS");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }
