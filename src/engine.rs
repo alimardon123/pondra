@@ -611,7 +611,11 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
         Some(stmt) => state.statement_to_plan(stmt).await,
         None => state.create_logical_plan(sql).await,
     }
-    .map_err(|e| crate::pattern::reworded(crate::rights::said(e), sql))
+    .map_err(|e| {
+        // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
+        let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
+        crate::pattern::reworded(crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str))), sql)
+    })
 }
 
 /// Where DataFusion's planner says `e` stood in the text it planned: the line and column (both from 1, the column in
