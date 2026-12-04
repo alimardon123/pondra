@@ -30,12 +30,12 @@ export function statView(s) {
  * commonest values of each (at most 24 columns), each shown in its box's `.ps` as it comes. */
 const iso = v => typeof v === 'string' ? v.replace(/^(\d{4}-\d\d-\d\d)T(\d)/, '$1 $2') : v; // (a time as the grid shows it: a space, not a T)
 export async function profile(from, all, boxes, btn, params) {
-  const cols = all.slice(0, 24), q = ident, simple = c => !/^(List|LargeList|FixedSizeList|Struct|Map|Binary|LargeBinary|BinaryView)|\[\]$/.test(c.d), label = btn.lastChild.textContent;
+  const cols = all.slice(0, 24), q = ident, simple = c => !/^((large|fixedsize)?list|struct|map|(large)?binary|bytea|vector)|\[\d*\]$/i.test(c.d), label = btn.lastChild.textContent;
   const rows = async sql => { const r = await run(sql, undefined, params); return r.kind === 'rows' ? r.rows.map(a => Object.fromEntries(r.columns.map((c, i) => [c.name, a[i]]))) : []; };
   const t = { q: from };
   btn.disabled = true; btn.lastChild.textContent = 'Profiling…';
   try {
-    const distinct = c => /^Float/.test(c.d) ? `CAST(${q(c.n)} AS VARCHAR)` : q(c.n); // (DataFusion's approx_distinct takes no floats)
+    const distinct = c => /^(float|double|real)/i.test(c.d) ? `CAST(${q(c.n)} AS VARCHAR)` : q(c.n); // (DataFusion's approx_distinct takes no floats)
     const parts = cols.flatMap((c, i) => [`count(${q(c.n)}) AS "v${i}"`, simple(c) ? `approx_distinct(${distinct(c)}) AS "d${i}"` : `NULL AS "d${i}"`,
       simple(c) ? `CAST(min(${q(c.n)}) AS VARCHAR) AS "lo${i}"` : `NULL AS "lo${i}"`, simple(c) ? `CAST(max(${q(c.n)}) AS VARCHAR) AS "hi${i}"` : `NULL AS "hi${i}"`]);
     const [a] = await rows(`SELECT count(*) AS n, ${parts.join(', ')} FROM ${t.q}`);
@@ -99,7 +99,7 @@ export function objectDetail(t) {
     h('div', { class: 'dsect' }, 'Columns'), ...cols];
 }
 // A materialized view's flow: what it follows, back to its tables, and what follows it; its
-// expectations with the rows that broke each (pondra.flows, pondra.expectations: ADR-036).
+// checks with the rows that broke each (pondra.flows, pondra.checks: ADR-036, M19).
 function flowOf(t, box) {
   const me = t.s === 'public' ? t.t : `${t.s}.${t.t}`;
   rows('SELECT name, follows FROM pondra.flows').then(async r => {
@@ -111,9 +111,9 @@ function flowOf(t, box) {
     box.append(h('div', { class: 'dsect' }, 'Flow'), h('div', { class: 'flow' }, ...[...up, me].flatMap((n, i) => [i ? arr() : null, nm(n)]),
       ...(down.length ? [arr(), ...down.map(nm)] : [])));
     if (!by.has(me)) return;
-    const e = await rows(`SELECT expectation, condition, on_violation, failed_rows FROM pondra.expectations WHERE view = '${me.replace(/'/g, "''")}'`);
-    if (e.length) box.append(h('div', { class: 'dsect' }, 'Expectations'), ...e.map(x => h('div', { class: 'pc' },
-      h('div', { class: 'line1' }, h('span', { class: 'nm' }, x.expectation), h('span', { class: 'ty' }, { keep: 'kept, counted', drop: 'dropped', fail: 'refused' }[x.on_violation])),
+    const e = await rows(`SELECT rule, condition, on_violation, failed_rows FROM pondra.checks WHERE object = '${me.replace(/'/g, "''")}'`);
+    if (e.length) box.append(h('div', { class: 'dsect' }, 'Checks'), ...e.map(x => h('div', { class: 'pc' },
+      h('div', { class: 'line1' }, h('span', { class: 'nm' }, x.rule), h('span', { class: 'ty' }, { keep: 'kept, counted', drop: 'dropped', fail: 'refused' }[x.on_violation])),
       h('div', { class: 'sub' }, h('code', {}, x.condition), x.failed_rows > 0 ? ` · ${count(x.failed_rows)} row${x.failed_rows === 1 ? '' : 's'} broke it` : ''))));
   }, () => {});
 }

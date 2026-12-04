@@ -29,8 +29,8 @@ SELECT id, v FROM a ORDER BY id
 ----
 1 x
 
-# A savepoint: ROLLBACK TO goes back to it and keeps it, RELEASE forgets it. DDL runs at once (ADR-067 §8), so the table
-# made after the savepoint stays, and the row written into it goes with the ROLLBACK TO.
+# A savepoint: ROLLBACK TO goes back to it and keeps it, RELEASE forgets it. A plain CREATE TABLE is the transaction's
+# (ADR-067 §8, step 10), so the table made after the savepoint goes with the ROLLBACK TO, as its row does.
 statement ok
 BEGIN
 
@@ -67,10 +67,8 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
-query I
+statement error 42P01
 SELECT count(*) FROM b
-----
-0
 
 # A failed statement fails its transaction: the ones after it are refused (25P02) until it ends, and its COMMIT is a
 # ROLLBACK. A savepoint that isn't there fails it too (3B001).
@@ -107,18 +105,182 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
-# DDL on a table the transaction has written is refused: the writes were made against the shape it would change.
+# An ALTER TABLE … ADD COLUMN after the transaction's INSERT is the transaction's until COMMIT, its rows kept before it NULL
+# there; DDL that runs at once on a table the transaction has written is refused: the writes were made against the shape
+# it would change. ROLLBACK forgets both.
 statement ok
 BEGIN
 
 statement ok
 INSERT INTO a VALUES (5, 'pending')
 
-statement error 0A000
+statement ok
 ALTER TABLE a ADD COLUMN w INT
+
+query ITI
+SELECT id, v, w FROM a ORDER BY id
+----
+1 x NULL
+3 kept NULL
+5 pending NULL
+
+statement error 0A000
+ALTER TABLE a SET (cluster_by = 'id')
 
 statement ok
 ROLLBACK
+
+query IT
+SELECT * FROM a ORDER BY id
+----
+1 x
+3 kept
+
+# A RENAME COLUMN there is the transaction's too: its rows kept before go by the new name, until ROLLBACK forgets it.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO a VALUES (6, 'six')
+
+statement ok
+ALTER TABLE a RENAME COLUMN v TO note
+
+query IT
+SELECT id, note FROM a ORDER BY id
+----
+1 x
+3 kept
+6 six
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, v FROM a ORDER BY id
+----
+1 x
+3 kept
+
+# A RENAME TO of a table the transaction hasn't written is its own until COMMIT: it reads the table by the new name,
+# ROLLBACK forgets it, and COMMIT renames it. A write to the renamed table takes the rename at once first, so ROLLBACK
+# then undoes the write alone.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a RENAME TO a2
+
+query IT
+SELECT id, v FROM a2 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a RENAME TO a2
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM a2 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE a2 RENAME TO a
+
+statement ok
+INSERT INTO a VALUES (7, 'seven')
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT id, v FROM a ORDER BY id
+----
+1 x
+3 kept
+
+# A CREATE TABLE … AS in a transaction is its own until COMMIT: its rows go to files at once, under a name nobody else
+# reads; ROLLBACK leaves no table, and COMMIT names it, with its rows.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c8 AS SELECT id, v FROM a
+
+query IT
+SELECT id, v FROM c8 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM c8
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c8 AS SELECT id, v FROM a WHERE id = 3
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM c8
+----
+3 kept
+
+# A CREATE TABLE with a key or an identity in a transaction is its own too: ROLLBACK leaves no table, COMMIT makes it, its
+# identity numbering from 1.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k10 (id serial PRIMARY KEY, v TEXT)
+
+query IT
+SELECT id, v FROM k10
+----
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM k10
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k10 (id serial PRIMARY KEY, v TEXT)
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO k10 (v) VALUES ('one')
+
+query IT
+SELECT id, v FROM k10
+----
+1 one
 
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.
@@ -151,3 +313,55 @@ SELECT id, v FROM a ORDER BY id
 ----
 1 x
 3 kept
+
+# The same swap by three renames in a transaction (alter.slt), the first's rows sent to files (a rename there and back
+# at once) and the second's after them still in the log: at COMMIT each name reads the rows of the table that has it now,
+# not those the other wrote under it before.
+statement ok
+CREATE TABLE pc (n INT)
+
+statement ok
+CREATE TABLE qc (n INT)
+
+statement ok
+INSERT INTO pc VALUES (1)
+
+statement ok
+ALTER TABLE pc RENAME TO pc0
+
+statement ok
+ALTER TABLE pc0 RENAME TO pc
+
+statement ok
+INSERT INTO qc VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE pc RENAME TO pc_tmp
+
+statement ok
+ALTER TABLE qc RENAME TO pc
+
+statement ok
+ALTER TABLE pc_tmp RENAME TO qc
+
+statement ok
+COMMIT
+
+query I
+SELECT n FROM qc
+----
+1
+
+query I
+SELECT n FROM pc
+----
+2
+
+statement ok
+DROP TABLE pc
+
+statement ok
+DROP TABLE qc

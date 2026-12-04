@@ -2439,7 +2439,7 @@ pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
 
 /// `x -> body` (or `(x, y) -> body`) read as JSON's arrow, as a lambda. The arrow binds tighter
 /// than AND and OR, so `x -> a AND b` came as `(x -> a) AND b`: the body takes what follows.
-fn lambda(e: &Expr) -> Option<Expr> {
+pub(crate) fn lambda(e: &Expr) -> Option<Expr> {
     match e {
         Expr::BinaryOp { left, op: BinaryOperator::Arrow, right } => {
             let param = |i: &Ident| LambdaFunctionParameter { name: i.clone(), data_type: None };

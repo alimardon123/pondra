@@ -66,8 +66,9 @@ PONDRA_SECRET_KEY="$SECRET" pondra serve lake
 | `PONDRA_HOME` | `~/.pondra` (from `HOME`, or `USERPROFILE` on Windows) | the folder where `pondra login` keeps the tokens it saved, in `login.json` |
 
 [`pondra ci init`](/pondra/guides/projects/#continuous-integration) also makes three
-GitHub secrets: `PONDRA_DEV_TOKEN` (for the server branches are made on), `PONDRA_TEST_TOKEN` (test's
-server) and `PONDRA_PROD_TOKEN` (in the `prod` environment, which a reviewer approves). The workflow it
+GitHub secrets. `PONDRA_DEV_TOKEN` is the repository's, for the server branches are made on.
+`PONDRA_TEST_TOKEN` is the `test` environment's, for test's server. `PONDRA_PROD_TOKEN` is the `prod`
+environment's, which a reviewer approves. Both environments take jobs from `main` only. The workflow it
 writes hands each job the one it needs as `PONDRA_TOKEN`; Pondra itself never reads them.
 
 ## Finding things
@@ -89,7 +90,7 @@ writes hands each job the one it needs as `PONDRA_TOKEN`; Pondra itself never re
 | `PONDRA_MEMORY_LAKE_GB` | a quarter of the machine's memory | what a lake held in memory (`connect()`, `:memory:`) keeps in memory. Past it, its new files and log go to a folder of the process's own on disk (under `PONDRA_SPILL_DIR`, or `PONDRA_CACHE_DIR` when set, else the temporary directory, or the user's cache folder where that is held in memory), removed when the lake is closed, instead of the process running out of memory |
 | `PONDRA_QUERIES` | four a core, 16 at least | how many queries a node runs at once. The others wait their turn, in the order they came (`pondra_queries_running` and `pondra_queries_waiting` in [`/metrics`](/pondra/reference/http/)) |
 | `PONDRA_QUEUE_SECS` | `60` | how long a query waits for its turn. Past it, it is refused with SQLSTATE `53300`: try again, or ask another node |
-| `PONDRA_STREAM_MB` | `8` | an answer this big or bigger (as Arrow) is sent over HTTP in pieces as it is written, as JSON, CSV, TSV, NDJSON or Arrow, never as one body in memory. The bytes are the same either way |
+| `PONDRA_STREAM_MB` | `1` | an answer this big or bigger (as Arrow) is sent over HTTP in pieces as it is written, as JSON, CSV, TSV, NDJSON or Arrow, never as one body in memory. The bytes are the same either way |
 | `PONDRA_CACHE_DIR` | `<temp dir>/pondra-cache-<uid>` (0700, the node's user's alone) | where a node keeps its local SSD copy of a lake's recent objects, what a shuffle spills, and a follower's copy of the log while acks are replicated. The same as `--cache-dir` |
 | `PONDRA_CACHE_GB` | 20, or a quarter of the free disk if that is less | the size of that SSD copy. `0` turns it off. The same as `--cache-gb` |
 | `PONDRA_MEMORY_CACHE_MB` | `1024` | the query read cache in memory (a bucket's byte ranges; half as much again for lookups' row groups). Set, it is that cache's own budget, beside `PONDRA_MEMORY_GB`; unset, the cache sits inside `PONDRA_MEMORY_GB` |

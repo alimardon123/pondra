@@ -1,11 +1,14 @@
 """Flink's side of `nexmark.py` (PyFlink, streaming mode): the three streams from bounded datagen
-sources (in Flink's own process: no ingest cost), each query alone into a blackhole sink, then all of
-them over one set of sources. Prints one JSON line. Where it runs: a local MiniCluster, or with
+sources (in Flink's own process: no ingest cost), with `alone` each query by itself into a blackhole sink,
+then all of them over one set of sources. Prints one JSON line, with each job's CPU-seconds and peak
+resident memory when it runs here (this process and its JVM, which PyFlink starts as its child). Where it runs: a local MiniCluster, or with
 `remote` (nexmark.py --flink-remote, flink.sh's cluster) the cluster, its slots `parallelism`.
 `check`: instead, each stream's counts and sums, in batch mode, to compare with DuckDB's rows.
   flink_nexmark.py SPEC_JSON"""
 import json, os, sys, tempfile, time
 t0 = time.time()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import procstat
 from pyflink.common import Configuration
 from pyflink.table import EnvironmentSettings, TableEnvironment
 spec = json.load(open(sys.argv[1]))
@@ -32,6 +35,9 @@ if spec.get("state") == "rocksdb":
     conf.set("state.backend.type", "rocksdb")
     if not remote:
         conf.set("taskmanager.memory.managed.size", spec["managed"])  # (RocksDB's memory: local execution keeps a size it is given)
+if not remote:  # (all twenty queries in one job at parallelism 8 need more than the default 64 MB of network buffers)
+    conf.set("taskmanager.memory.network.min", "1gb")
+    conf.set("taskmanager.memory.network.max", "1gb")
 conf.set("table.local-time-zone", "UTC")
 conf.set("table.exec.mini-batch.enabled", "true")  # (Flink's advice for aggregations)
 conf.set("table.exec.mini-batch.allow-latency", "200 ms")
@@ -77,25 +83,40 @@ def why(e):
     return (said[-1] if said else lines[0] if lines else repr(e))[:400]
 
 
+def job(names):
+    """One job of these queries over one set of sources: `(secs, cpu_s, peak_rss_mb)`, the meters None on a cluster."""
+    ss = env.create_statement_set()
+    for k in names:
+        ss.add_insert_sql(f"INSERT INTO {k}_sink {queries[k]}")
+    cpu0, peak, t = (None, None, time.time()) if remote else (procstat.cpu_s(os.getpid()), procstat.Peak(os.getpid()), time.time())
+    try:
+        ss.execute().wait()
+    finally:
+        most = peak and peak.stop()
+    return round(time.time() - t, 2), (None if remote else round(procstat.cpu_s(os.getpid()) - cpu0, 1)), most
+
+
 queries = spec["queries"]
 out = {"engine": "flink", "events": sum(spec["counts"].values()), "state": spec.get("state", "heap"), "jvm_args": os.environ.get("JVM_ARGS", ""),
-       "startup_s": round(time.time() - t0, 2), "alone_s": {}, "failed": {}}
+       "startup_s": round(time.time() - t0, 2), "failed": {}}
 for k, sql in queries.items():
     try:
         sink(k, sql)
-        t = time.time()
-        env.execute_sql(f"INSERT INTO {k}_sink {sql}").wait()
-        out["alone_s"][k] = round(time.time() - t, 2)
     except Exception as e:
         out["failed"][k] = why(e)
-if spec.get("together", True) and out["alone_s"]:
+if spec.get("alone"):
+    out.update(alone_s={}, alone_cpu_s={}, alone_peak_mb={})
+    for k in queries:
+        if k not in out["failed"]:
+            try:
+                out["alone_s"][k], out["alone_cpu_s"][k], out["alone_peak_mb"][k] = job([k])
+            except Exception as e:
+                out["failed"][k] = why(e)
+ok = [k for k in queries if k not in out["failed"]]
+if ok:
     t = time.time()
-    ss = env.create_statement_set()
-    for k in out["alone_s"]:
-        ss.add_insert_sql(f"INSERT INTO {k}_sink {queries[k]}")
     try:
-        ss.execute().wait()
-        out["secs"] = round(time.time() - t, 2)
+        out["secs"], out["cpu_s"], out["peak_rss_mb"] = job(ok)
         out["events_per_s"] = round(out["events"] / out["secs"])
     except Exception as e:
         out["together_failed"] = f"after {time.time() - t:.0f} s: {why(e)}"

@@ -230,10 +230,10 @@ def register():
 
 
 # Alembic finds a dialect's migration code by its name, so where Alembic is installed Pondra's is
-# Postgres's with two changes. DDL in a transaction runs at once (ROLLBACK doesn't undo it: ADR-067),
-# so Alembic isn't told it can roll a failed migration's DDL back. And its version table is kept
-# without a key: Alembic moves its one row from version to version with an UPDATE of that key, which
-# a keyed table refuses (delete the row, then insert it), while an UPDATE of a plain table's row works.
+# Postgres's with one change: DDL in a transaction runs at once (ROLLBACK doesn't undo it: ADR-067),
+# so Alembic isn't told it can roll a failed migration's DDL back. Its version table is keyed, as on
+# Postgres: Alembic moves its one row from version to version with an UPDATE of that key, which moves
+# the row to its new key.
 try:
     from alembic.ddl.postgresql import PostgresqlImpl
 except ImportError:
@@ -243,7 +243,3 @@ if PostgresqlImpl is not None:
     class PondraImpl(PostgresqlImpl):
         __dialect__ = "pondra"
         transactional_ddl = False
-
-        def version_table_impl(self, *, version_table, version_table_schema, version_table_pk, **kw):
-            return super().version_table_impl(version_table=version_table, version_table_schema=version_table_schema,
-                                              version_table_pk=False, **kw)

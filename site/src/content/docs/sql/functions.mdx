@@ -60,10 +60,40 @@ Spark's `array_insert(arr, pos, value)` is `spark_array_insert`: a negative `pos
 element), and past either end the array is padded with NULLs. Spark's `months_between(t1, t2[, roundOff])` is
 `spark_months_between`, as Spark answers it in UTC, and its `sequence(start, stop[, step])` of whole numbers is
 `spark_sequence`. Its `make_timestamp` family is `spark_make_timestamp`, `spark_try_make_timestamp`, and the `_ltz` and `_ntz`
-forms likewise.
+forms likewise. Its `to_csv(struct)`, `from_csv(text, 'a INT, b STRING')` and `schema_of_csv(text)` are `spark_to_csv`,
+`spark_from_csv` and `spark_schema_of_csv`, with Spark's CSV defaults (a quote in a quoted field written `\"`, an empty field
+read as NULL) and its options as a last map argument (`map('sep', ';')`); a `spark_schema_of_csv` of a literal is written as
+its schema before the query is planned, as `schema_of_xml`'s is.
 Spark's `raise_error(message)` and `assert_true(condition, message)` are `spark_raise_error` and `spark_assert_true`:
 NULL, or the query fails with the message (`assert_true` where its condition is false or NULL).
 Spark's `sentences(text[, language[, country]])` is `spark_sentences`: the text's sentences, each an array of its words.
+Spark's `reverse` is `spark_reverse` (a text's characters, or an array's elements, reversed), its `concat` joins arrays as
+well as text and bytes (NULL where any part is), its `decode(bytes, charset)` is `spark_decode` (an error for bytes that
+aren't the charset's) and `encode(text, charset)` `spark_encode` (an error for a character the charset has no bytes for),
+`validate_utf8` and `try_validate_utf8` are `spark_validate_utf8` and `spark_try_validate_utf8`, and
+`conv(n, from_base, to_base)` is `spark_conv`. Its `skewness` and `kurtosis` are the aggregates `spark_skewness` and
+`spark_kurtosis`, the population's, where DuckDB's are the sample's, and its `product` is `spark_product`.
+Spark's `xpath(xml, path)`, `xpath_string`, `xpath_boolean`, `xpath_double`, `xpath_number`, `xpath_float`,
+`xpath_int`, `xpath_long` and `xpath_short` are `spark_xpath`, …: an XPath 1.0 path evaluated on XML text, its nodes'
+values as an array, or its answer as text, a boolean or a number.
+Its `from_xml(xml, schema)`, `schema_of_xml(xml)` and `to_xml(struct)` are `spark_from_xml`, `spark_schema_of_xml` and
+`spark_to_xml`; a `spark_schema_of_xml` of a literal is written as its schema before the query is planned, so `from_xml`
+takes it, as Spark's does.
+
+Spark's functions that are Pondra's SQL around their arguments are written out where they are called, the same for
+`spark.sql` and pondra.spark's `F`: `spark_count_if(x)` is `count(CASE WHEN x THEN 1 END)`, and so are `spark_lcase`,
+`spark_ucase`, `spark_isnull`, `spark_isnotnull`, `spark_equal_null`, `spark_nullifzero`, `spark_positive`, `spark_sign`
+(a DOUBLE), `spark_e`, `spark_log1p`, `spark_try_mod`, `spark_get` (a 0-based index), `spark_map_contains_key`,
+`spark_locate` (and Spark's `position`), `spark_sort_array`, `spark_date_from_unix_date`, `spark_timestamp_millis`,
+`spark_timestamp_micros`, `spark_rlike` (and `regexp`), `spark_regexp_substr`, `spark_every`, `spark_some` (and `any`),
+`spark_std`, `spark_approx_count_distinct`, `spark_first` and `spark_last` (a second argument true passes over NULLs;
+Spark's `first_value`, `last_value` and `any_value` too), `spark_percentile` (of one percentage), `spark_listagg` (and
+`string_agg`), `spark_array_sort` (the NULLs last), `spark_left`, `spark_right` and `spark_overlay` (of text or bytes)
+and `spark_btrim`. Its higher-order functions take a lambda the same way:
+`spark_transform(a, (x, i) -> x + i)` and `spark_filter` (of an element, or of an element and its 0-based index),
+`spark_exists`, `spark_forall`, `spark_zip_with(a, b, (x, y) -> …)`, `spark_map_filter(m, (k, v) -> …)`,
+`spark_transform_keys`, `spark_transform_values` and `spark_map_zip_with(m1, m2, (k, v1, v2) -> …)`, each NULL where an
+array or a map is.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 
@@ -85,6 +115,10 @@ of the week counts Sunday as 1, not 0:
 SET language = 'spark';
 SELECT floor(2.5) AS f, substring('Spark SQL', -3) AS tail, extract(dow FROM DATE '2020-01-05') AS sunday;
 ```
+
+`spark_sql_text('…'[, zone])` gives the Pondra SQL that statements in Spark's grammar run as, Pondra's own statements
+as written. With a time zone, the text is read in it, as Spark reads a session's zone: `pondra.spark` runs `spark.sql`'s
+writes this way.
 
 ```text
 f  tail  sunday

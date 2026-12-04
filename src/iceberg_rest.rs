@@ -31,13 +31,14 @@ pub fn rest() -> axum::Router<crate::app::App> {
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
         "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit"];
+        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan"];
     axum::Router::new()
-        .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {}, "overrides": {}, "endpoints": endpoints})) }))
+        .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {"scan-planning-mode": "server"}, "overrides": {}, "endpoints": endpoints})) }))
         .route("/v1/namespaces", get(namespaces).post(create_namespace))
         .route("/v1/namespaces/{ns}", get(namespace).head(namespace).delete(drop_namespace))
         .route("/v1/namespaces/{ns}/tables", get(tables).post(create))
         .route("/v1/namespaces/{ns}/tables/{table}", get(load).head(load).post(update).delete(drop_table))
+        .route("/v1/namespaces/{ns}/tables/{table}/plan", post(plan))
         .route("/v1/tables/rename", post(rename))
         .route("/v1/transactions/commit", post(transaction))
 }
@@ -435,7 +436,7 @@ async fn replaced(app: &crate::app::App, who: &crate::auth::Principal, target: &
             }))
         })
     };
-    let replaced = crate::replace::replacing_with(&run, lake, &c, name, &job, false, &mut |_: &str| {}, &who.scope, fill).await;
+    let replaced = crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c), name, &job, false, &mut |_: &str| {}, &who.scope, fill).await;
     if let Err(e) = replaced {
         let filled = said.lock().unwrap().take();
         return Err(match filled {
@@ -619,14 +620,35 @@ async fn rename(axum::extract::State(app): axum::extract::State<crate::app::App>
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// A table: its current metadata file, and what it says.
+/// A table: its current metadata file, and what it says, its snapshots reaching back to those a writer that lost a race
+/// may have started from (`iceberg::served`).
 async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Reply {
     // (no such table, when its namespace isn't one either: an engine then reads `t.files` as the
     // metadata table `files` of `t`, as Spark does)
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(&crate::text::join(&schema, &table))).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Other))?; // (a user's: an engine reads the whole files; one it doesn't know of is no such table, `Scope::knows`)
-    Ok(axum::Json(loaded(&lake, &crate::text::join(&schema, &table)).await.map_err(|_| no_table())?))
+    may_read(&crate::text::join(&schema, &table))?;
+    Ok(axum::Json(crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms).await.map_err(|_| no_table())?))
+}
+
+/// May the caller read table `name` through this door? A user's right to all of it: an engine reads the whole files (one
+/// it doesn't know of is no such table, `Scope::knows`).
+fn may_read(name: &str) -> Result<(), Refusal> {
+    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Other))
+}
+
+/// `POST …/tables/{table}/plan`: a scan's files, from the catalog (`iceberg::plan`). /v1/config asks clients to plan on the
+/// server (`scan-planning-mode`), so one that can reads no manifest; a client's own setting turns it off.
+async fn plan(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+    let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
+    let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
+    let name = crate::text::join(&schema, &table);
+    may_read(&name)?;
+    let asked: Value = match body.is_empty() {
+        true => json!({}),
+        false => serde_json::from_slice(&body).map_err(|e| bad(format!("the scan: {e}")))?,
+    };
+    Ok(axum::Json(crate::iceberg::plan(&lake, &name, &asked).await.map_err(door)?))
 }
 
 /// `POST /v1/namespaces/{ns}/tables/{table}`: another engine's commit. Its files become the
@@ -659,16 +681,13 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::app::App>
     }
     instead(&name, &asked).map_err(door)?;
     if let Some(to) = rollback(&current["metadata"], &asked) {
-        let (id, ms) = to.map_err(door)?;
+        let (id, back) = to.map_err(door)?;
         requirements(&current["metadata"], &asked).map_err(door)?;
         if current["metadata"]["current-snapshot-id"].as_i64() == Some(id) {
             return Ok(axum::Json(current)); // (main is there already)
         }
         let target = sql_name(&app, &parts, &lake, &schema, &table);
-        // (to the end of that millisecond: a snapshot's time is when it was published, at or after its commit, which
-        // Pondra keeps to the microsecond)
-        let us = ms * 1000 + 999;
-        let restore = format!("RESTORE TABLE {target} TO TIMESTAMP AS OF to_timestamp_micros({us})");
+        let restore = format!("RESTORE TABLE {target} TO {back}");
         // (as the host reads it: RESTORE is a MERGE from the table AT (…), `past.rs`)
         let asking = crate::host::Asking::of(&lake, &who.scope);
         let merge = crate::front::expand(&asking, &restore, &std::collections::HashMap::new()).await.map_err(|e| bad(crate::ext::said(&e)))?;

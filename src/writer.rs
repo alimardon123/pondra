@@ -5,7 +5,9 @@
 //! COPY, Kafka, Flight's DoPut and HTTP's `/append` write through it, and each load leaves its line in the audit log
 //! ([`Load`]). So do SQL's writes of rows worked out on this node: an INSERT's (`write::run_listed`), and a keyed
 //! table's INSERT, UPDATE, DELETE and one-key upsert, whose rows are shaped by one and, outside a transaction, queued by
-//! it (`txn`). A transaction's COMMIT, an append table's changes and a bulk load's files follow (l3/step9-piece2-plan.md).
+//! it (`txn`). A bulk write's rows go the other way, as files the leader records ([`Writer::stage`]): an INSERT … SELECT
+//! and `/insert` into a table there is. A transaction's COMMIT and an append table's changes follow
+//! (l3/step9-piece2-plan.md).
 
 use crate::app::App;
 use crate::auth::Principal;
@@ -105,6 +107,9 @@ pub enum Ask {
     /// SQL's own write: its statement's actions (`rights::asks`), as `rights::may_run` asks them: it reads the rows it
     /// changes through its writer's filters on them (`change.rs`), so those filters don't refuse it.
     Sql(Vec<crate::rights::Action>),
+    /// A door that hands over a query whose rows are written as files (`/insert`, `Writer::stage`): INSERT, as a door asks
+    /// it (`Via::Door`), so a filter on the rows its caller may insert refuses it: its rows aren't held one by one.
+    Files,
 }
 
 impl Ask {
@@ -117,6 +122,7 @@ impl Ask {
             // at its door, as CREATE OR REPLACE TABLE, and its rows are asked for nothing more, as before the Writer)
             Ask::Sql(_) if crate::sys::staged_for(table).is_some() => Ok(()),
             Ask::Sql(actions) => actions.iter().try_for_each(|a| crate::rights::may_via(who, *a, crate::rights::Object::Table(table), crate::rights::Via::Sql)),
+            Ask::Files => crate::rights::may_via(who, crate::rights::Action::Insert, crate::rights::Object::Table(table), crate::rights::Via::Door),
         }
     }
 }
@@ -171,7 +177,7 @@ impl Writer {
         // (its DEFAULTs run as its caller, so an identity's or a default's `nextval` moves its sequence for whoever may move
         // it, `seq::may_move`: a door that holds its caller in hand, not in scope, as Postgres's COPY between its messages
         // does, has it here)
-        let node = crate::defaults::Node(&self.app.lake);
+        let node = crate::defaults::Node::new(&self.app.lake);
         let shape = crate::rules::shape(&self.rules, &self.table, rows, self.how, &node);
         let shaped = match &self.who {
             Some(who) => crate::auth::WHO.scope(who.clone(), shape).await,
@@ -203,5 +209,21 @@ impl Writer {
         let log = self.app.log().map_err(Refused::Log)?;
         let ack = log.queue_shaped(self.table.clone(), src.clone(), shaped.clone()).await.map_err(Refused::Log)?;
         Ok(Queued { ack: Box::pin(ack), src, rows: shaped })
+    }
+
+    /// A bulk write's end, beside `queue`: `query` runs here in `ctx`, each batch is shaped as a load's (`write::write_rows`,
+    /// `rules::shape`) and written as Parquet into the table's folder, for the leader to record with `job`
+    /// (`App::record_files`). None: `job` was recorded already. Out of memory, it runs once more, frugally
+    /// (`write::write_files`). `stamp`: the rows' commit number and time, as `write::stamp` reserves them. Its rights were
+    /// asked as it opened: a door's (`Ask::Files`) refuse a caller under a filter on the rows it may insert, and SQL's
+    /// statement comes here only when no such filter holds (`write::on_node_as`).
+    pub async fn stage(&self, ctx: &datafusion::prelude::SessionContext, query: &str, job: &str, stamp: Option<crate::log::Reserved>) -> Result<Option<crate::write::Files>, Refused> {
+        // (its DEFAULTs' `nextval` moves sequences as its caller, as `shape`'s do)
+        let write = crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp);
+        match &self.who {
+            Some(who) => crate::auth::WHO.scope(who.clone(), write).await,
+            None => write.await,
+        }
+        .map_err(Refused::Rows)
     }
 }
