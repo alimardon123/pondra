@@ -973,10 +973,14 @@ impl Backend {
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
         let (other, table) = crate::ddl::resolve(&self.app.lake, &placed).await.map_err(self.err())?;
         if other.is_some() {
-            // (another database's table: its rows go to its own leader a chunk at a time, `Writer::open`; a transaction here
-            // doesn't keep them yet, step 6 piece 6d-2 D)
+            // (another database's table: its rows go to its own leader a chunk at a time, `Writer::open`. A transaction here
+            // doesn't keep them yet: into an agent's own branch it runs at once with a notice, `txn::on_branch`, step 6 piece
+            // 6d-2 D; into any other database's, it is refused)
             if crate::txn::open() {
-                return Err(self.err()(crate::codes::coded("0A000", format!("COPY into another database's table ({placed}) runs outside a transaction for now: run it with autocommit on"))));
+                let Some(note) = crate::txn::on_branch("COPY", &placed, &self.who().scope).map_err(self.err())? else {
+                    return Err(self.err()(crate::codes::coded("0A000", format!("COPY into another database's table ({placed}) runs outside a transaction for now: run it with autocommit on"))));
+                };
+                let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
             }
             let writer = copy_writer(&self.app, None, &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
             let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };

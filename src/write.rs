@@ -2347,7 +2347,12 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
             return Ok(out);
         }
     }
-    if let Some(note) = Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
+    // (and an agent's write to its branch, another database's table: `txn::branch_at_once`, step 6 piece 6d-2 D)
+    let note = match Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
+        Some(note) => Some(note),
+        None => crate::txn::branch_at_once(&stmt, &by.scope)?,
+    };
+    if let Some(note) = note {
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
             crate::routines::heard(crate::answer::Notice::notice(note)); // (IF NOT EXISTS left the table as it was: nothing ran)

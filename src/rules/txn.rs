@@ -130,6 +130,12 @@ pub fn ran_at_once(word: &str) -> String {
     format!("{word} ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it")
 }
 
+/// The notice for an agent's write to its branch in a transaction (`txn::on_branch`, step 6 piece 6d-2 D): it ran as a commit
+/// of its own.
+pub fn branch_at_once(word: &str, table: &str) -> String {
+    format!("{word} into {table} ran at once: a transaction here doesn't keep its branch's rows yet, and ROLLBACK won't undo it")
+}
+
 /// The words Postgres names a write by in 25006: None for a statement that reads. (Its text, before the parse.)
 pub fn write_word(sql: &str) -> Option<String> {
     let words: Vec<String> = crate::text::first_word(sql).trim_end_matches(';').split_whitespace().take(2).map(|w| w.to_uppercase()).collect();

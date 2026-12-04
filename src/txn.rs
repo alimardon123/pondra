@@ -1720,6 +1720,29 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
     }))
 }
 
+/// An agent's write to its own branch in this session's open transaction (WRITES TO BRANCH, step 6 piece 6d-2 D) runs at once,
+/// a commit of its own (`on_branch`): an INSERT, UPDATE, DELETE or MERGE of a table the path placed there (`Scope::own`). Any
+/// other database's table is refused in a transaction as before (`statement`). None: not one, or no transaction is open.
+pub fn branch_at_once(stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    match stmt {
+        Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => on_branch(word_of(stmt), &stmt.table(), scope),
+        _ => Ok(None),
+    }
+}
+
+/// A write (`word`: "INSERT", "COPY") into `table` in this session's open transaction, when `table` is its agent's branch's
+/// (`Scope::own`): it runs at once, since its branch is another database whose rows a transaction here doesn't keep. The branch
+/// is the agent's sandbox already, its writes waiting there for someone to merge them, so the notice that it ran at once (what
+/// this returns) stands in for a ROLLBACK that won't undo it. READ ONLY and a failed transaction refuse it as any write
+/// (`writable`). None: not its branch's table, or no transaction is open, or it runs at once already (`at_once`).
+pub fn on_branch(word: &str, table: &str, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    if scope.own(table).is_none() || once() || snapshot().is_none() {
+        return Ok(None);
+    }
+    writable(word)?;
+    Ok(Some(crate::rules::txn::branch_at_once(word, table)))
+}
+
 /// Runs the DDL this session's transaction kept at once, each statement as it ran before step 10, for a statement that runs at
 /// once and may name or read its tables (DDL: `ddl_at_once`; a COPY FROM STDIN: `pg.rs`): nobody else would see them, it
 /// included. Its drops first (`Dropped`: a table made under a name it dropped comes after the drop), each of the table it read

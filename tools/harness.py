@@ -13803,24 +13803,29 @@ def agent_branch():
             finally:
                 if pc is not None:
                     pc.close()
-            tx8 = "accepted"
+            # (in a transaction, psycopg's default, a write to its branch runs at once with a notice: the branch is another
+            # database, whose rows a transaction here doesn't keep yet, step 6 piece 6d-2 D)
+            tx8, notes8 = "accepted", []
             try:
                 with pg("bot") as pt:
-                    pt.autocommit = False  # (psycopg's default: a transaction, which keeps no other database's rows yet)
+                    pt.autocommit = False
+                    pt.add_notice_handler(lambda d: notes8.append(d.message_primary or ""))
                     with pt.cursor().copy("COPY t FROM STDIN") as cp:
                         cp.write(b"60\n")
-                    pt.commit()
+                    pt.execute("INSERT INTO t VALUES (70)")
+                    pt.rollback()
             except psycopg.Error as e:
                 tx8 = f"{e.sqlstate} {e}"
             after = xs(bot)
-            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "copy_in_txn": tx8[:300], "branch": [before, after]}
-            checks["COPY t FROM STDIN as bot in a transaction is refused 0A000 for now (step 6 piece 6d-2 D), and writes nothing"] = tx8.startswith("0A000")
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
+            checks["as bot in a transaction, COPY t FROM STDIN and INSERT INTO t VALUES (70) each run at once, with a notice that ROLLBACK won't undo it"] = \
+                tx8 == "accepted" and sum("ran at once" in n and "ROLLBACK won't undo it" in n for n in notes8) == 2
             checks["POST /append/t as bot answers 200: its row goes to its branch"] = s8 == 200
             checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked: a topic is this database's table"] = k8 != "ok"
             checks["a Flight DoPut into t as bot answers ok: its row goes to its branch"] = d8 == "ok"
             checks["COPY t FROM STDIN as bot over Postgres (autocommit) is taken: its row goes to its branch"] = copy8 == "accepted"
-            checks["its branch's t gains 30 (/append), 40 (DoPut) and 50 (COPY), once each, and nothing from Kafka"] = \
-                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50])
+            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), once each, and nothing from Kafka"] = \
+                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70])
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
