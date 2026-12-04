@@ -1369,6 +1369,22 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
             info["a table made with a node of each: format, then"] = y.get("/stats", timeout=5)["format"]
             checks[f"a table this build made (a column renamed) while Pondra {old_v} still runs: that release's nodes read it"] = all(
                 until(lambda: z.q("SELECT a, c FROM mid") == [{"a": 1, "c": "x"}], 20) for z in olds) and y.get("/stats", timeout=5)["format"] < LISTS
+            # (a transaction's CREATE TABLE waits for its COMMIT, which goes to the leader by a route a leader of the release
+            # before doesn't know (`txn::Commit::kept`, 12-04 audit H1): with that release leading, the COMMIT is refused whole,
+            # never answered with the table left unmade; with this build leading, the table is made)
+            h = {"x-pondra-session": "upgrade_txn_ddl"}
+            y.call("POST", "/sql", "BEGIN", headers=h)
+            y.call("POST", "/sql", "CREATE TABLE txn_made (a INT)", headers=h)
+            try:
+                y.call("POST", "/sql", "COMMIT", headers=h)
+                said = "COMMIT"
+            except Failed as e:
+                said = str(e)[:300]
+            boss = until(lambda: next((z for z in live if role(z) == "leader"), None), 30)
+            made = bool(tried(lambda: y.q("SELECT count(*) AS n FROM txn_made")))
+            info["a transaction's CREATE TABLE through this build, the leader on"] = {"leader": "this build" if boss.bin == new_bin else old_v, "said": said, "made": made}
+            checks[f"a transaction's CREATE TABLE through this build: COMMIT answered only if the table is made, refused (an older release) while Pondra {old_v} leads"] = \
+                (said == "COMMIT") == made and (boss.bin == new_bin or "older release" in said)
             if since(old_v, "0.30.0"):  # (a dropped table's record, `dt/`, holds its entry: `pondra.dropped` reads it)
                 y.q("CREATE TABLE gone (a INT, b VARCHAR)")
                 y.q("ALTER TABLE gone RENAME COLUMN b TO c")
