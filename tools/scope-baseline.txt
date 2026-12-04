@@ -51,6 +51,7 @@ reads path.rs 1
 reads pg.rs 1
 reads python.rs 1  # (python::ask: a Python function's error, its lines cut, raised in DataFusion's batches, where only the task carries its caller)
 reads returning.rs 2
+reads rerun.rs 1  # (REFRESH MATERIALIZED VIEW: its run is asked with its caller's role, Define on the view, as EXECUTE TASK's tick is in runs.rs)
 reads routines.rs 4
 reads runs.rs 1
 reads seq.rs 1
