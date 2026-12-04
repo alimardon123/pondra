@@ -44,7 +44,8 @@ use std::time::Duration;
 /// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Finish::about`, `Schema::about`,
 /// `StoredView::own`, `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry
 /// again (`MEANING`, 12-01 audit M8).
-pub const FORMAT: u32 = 12;
+/// 13: an `EMIT FINAL` view's sliding window (`Once::hop`), which a node from before reads as a tumbling one (`WINDOWS`).
+pub const FORMAT: u32 = 13;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -81,6 +82,11 @@ pub const HISTORY: u32 = 11;
 /// (`LISTS`) keeps whole. A lake moves to it only by `require`, when an object's own meaning or a question is first
 /// written.
 pub const MEANING: u32 = 12;
+
+/// The format whose `EMIT FINAL` views may slide (`HOP(…)`, `Once::hop`): a node from before reads one as a tumbling window
+/// of its slide and writes wrong rows into its table, with no error (12-04 audit M1). A lake moves to it only by `require`,
+/// when such a view is first made.
+pub const WINDOWS: u32 = 13;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

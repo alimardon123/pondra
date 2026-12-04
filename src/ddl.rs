@@ -680,8 +680,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         }
         Ddl::CreateMaterialized { name, sql, mut options, text } => {
             let name = new_name(lake, &name).await?;
-            let facts = crate::facts::taken(&mut options)?; // (ALTER VIEW's facts in its list: `facts.rs`)
-            let said = crate::about::taken(&mut options)?; // (what its outputs say inline: `about.rs`, V5)
+            let (facts, said) = crate::about::said_apart(&mut options)?; // (ALTER VIEW's facts in its list, `facts.rs`; what its outputs say inline, V5)
             ensure!(lake.cat.get::<StoredView>(&query_key(&name)).await?.is_none(), "{name} is a (stored) view");
             let outside = crate::ext_names::names(&sql);
             if let [topic] = &outside[..] {
@@ -2459,7 +2458,7 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     }
     // (its options the same: made again from its own query with these, it is "asked again, the same"; and its key facts)
     let mut options = options.clone();
-    let facts = crate::facts::taken(&mut options)?;
+    let (facts, _) = crate::about::said_apart(&mut options)?;
     let kept: Vec<crate::constraints::Constraint> = m.described().constraints.into_iter().filter(|c| !c.enforced).collect();
     let o = crate::views::options(&options)?;
     let asked = v.rerun.as_ref().is_some_and(|r| r.asked); // (asked for by key or whole: without it, it is chosen again)

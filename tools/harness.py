@@ -6416,6 +6416,7 @@ def streams():
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)")
     q("""CREATE MATERIALIZED VIEW per5 AS
          SELECT window_start AS w, user, count(*) AS n FROM clicks GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL""")
+    hop_format = call(A.port, "GET", "/stats", timeout=5).get("format")  # (a sliding window needs the lake at format 13: `format::WINDOWS`)
     clicks = [("a" if i % 3 else "b", base + i * 13) for i in range(100)]  # (21 minutes)
     q("INSERT INTO clicks VALUES " + ", ".join(f"('{u}', TIMESTAMP '{iso(t)}')" for u, t in clicks))
     q(f"INSERT INTO clicks VALUES ('z', TIMESTAMP '{iso(base + 3600)}')")  # (the watermark an hour on: every window closes)
@@ -6433,7 +6434,8 @@ def streams():
     checks = {"stream join: each pair once, whichever side came first": pairs == sorted(want),
               "sliding windows: every window, every click it covers": windows == model,
               "a sliding window ends its size after it starts, and SHOW CREATE writes its HOP back":
-                  ends == [{"n": 0}] and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')" in json.dumps(shown) and "EMIT FINAL" in json.dumps(shown)}
+                  ends == [{"n": 0}] and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')" in json.dumps(shown) and "EMIT FINAL" in json.dumps(shown),
+              "a sliding window moves the lake to format 13, which a node from before refuses to open (12-04 audit M1)": (hop_format or 0) >= 13}
     out = {"passed": all(checks.values()), "checks": checks, "pairs": len(want), "windows": len(model)}
     print(json.dumps({"streams": out}))
     if not out["passed"]:
