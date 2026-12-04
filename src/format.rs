@@ -44,7 +44,9 @@ use std::time::Duration;
 /// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Finish::about`, `Schema::about`,
 /// `StoredView::own`, `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry
 /// again (`MEANING`, 12-01 audit M8).
-pub const FORMAT: u32 = 12;
+/// 13: a GROUP BY view's groups worked out again in a change's commit, its table's markers (`TableMeta::resets`, M18a),
+/// which a node from before would combine as rows (`RESETS`).
+pub const FORMAT: u32 = 13;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -81,6 +83,12 @@ pub const HISTORY: u32 = 11;
 /// (`LISTS`) keeps whole. A lake moves to it only by `require`, when an object's own meaning or a question is first
 /// written.
 pub const MEANING: u32 = 12;
+
+/// The format whose merge tables may carry markers (`TableMeta::resets`, `_reset`): a change a GROUP BY view can't take
+/// from its rows (a min or max, no count(*), an unsigned sum) works the groups it touched out again, and marks the rows
+/// they replace. A node from before reads a marker as a row. A lake moves to it only by `require`, at the first such
+/// change.
+pub const RESETS: u32 = 13;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

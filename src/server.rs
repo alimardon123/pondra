@@ -1195,7 +1195,12 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
         // Upsert table: the newest version of the key wins (no window over the whole table).
         true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
         // Merge table: combine that key's partial rows.
-        false => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        false if !meta.resets => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        // (one with markers, `_reset`: the key's rows, then combined as every read combines them)
+        false => {
+            ctx.register_table("__key", ctx.sql(&format!("SELECT * FROM __raw WHERE {where_}")).await?.into_view())?;
+            latest_sql(&meta, "__key", false, false)
+        }
     };
     let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
     let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<anyhow::Result<Vec<_>>>()?;
