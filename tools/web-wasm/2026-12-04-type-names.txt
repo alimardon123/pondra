@@ -1,0 +1,5 @@
++23_208
+
+One name for each type (#1161): DESCRIBE, SHOW COLUMNS and information_schema say the names CAST takes, from one
+table of type names. Measured on CI: the train's run of this pull request alone on main (75688e66) made the module
+62,844,075 wasm bytes, against main's 62,820,867.

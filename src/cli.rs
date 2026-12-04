@@ -160,10 +160,12 @@ pub(crate) enum Cmd {
     /// files: `SELECT * FROM 'x.parquet'`). Writes (CREATE TABLE, INSERT, UPDATE, DELETE) run
     /// here too; the leader records them — over HTTP, or through the bucket if this machine can't
     /// reach it — or this process does if nobody leads.
+    #[command(after_help = SQL_EXAMPLES)]
     Sql {
-        /// The lake: a folder, s3://bucket/prefix, or `:memory:` for one held in this process's memory for its statements.
-        #[arg(long, visible_alias = "lake")]
-        dir: String,
+        /// The lake: a folder, s3://bucket/prefix, or `:memory:` for one held in this process's memory for its statements
+        /// (with none, `:memory:`: files are read as they are, and what is written is gone at the end).
+        #[arg(long = "lake", visible_alias = "dir", value_name = "LAKE")]
+        dir: Option<String>,
         /// Other lakes to read as `name.table` (`name=dir`, repeatable).
         #[arg(long)]
         attach: Vec<String>,
@@ -696,6 +698,7 @@ async fn run() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&backup::restore(&from, &to, at, &node::native(false)).await?)?);
         }
         Cmd::Sql { dir, query, attach: attached, format } if write::checkpoint(&query) => {
+            let dir = dir.unwrap_or_else(|| MEMORY.to_string());
             // (the leader's work: a node that runs the lake is asked; with nobody leading, this process leads for the
             // moment, as a one-off write does, tiers the log, writes the catalog down, and ends, so a lake no node
             // serves can be kept tidy by a scheduled `pondra sql --dir … CHECKPOINT`)
@@ -708,7 +711,13 @@ async fn run() -> anyhow::Result<()> {
                 _ => sql_on_guest(&dir, &query, &attached, &format).await?,
             }
         }
-        Cmd::Sql { dir, query, attach: attached, format } => sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached, &format).await?, // (`:memory:`: in this process's memory, as `serve`'s)
+        Cmd::Sql { dir, query, attach: attached, format } => {
+            if dir.is_none() && !statement::reads_only(&query) {
+                eprintln!("{NO_LAKE}"); // (once, before its answer: what it wrote is gone when it ends)
+            }
+            let dir = dir.unwrap_or_else(|| MEMORY.to_string());
+            sql_on_guest(&crate::memory_lake::place(&dir), &query, &attached, &format).await? // (`:memory:`: in this process's memory, as `serve`'s)
+        }
         Cmd::Measures { dir, attach: attached, format, view, measures, by, filter, order, limit } => {
             let query = crate::measure_query::sql(&crate::measure_query::Ask { view, measures, by, filter, order, limit })?;
             eprintln!("{query}"); // (the query written, first: its answer follows on stdout, as `pondra sql` gives it)
@@ -740,6 +749,22 @@ async fn run() -> anyhow::Result<()> {
 /// anything else may write, and leads the lake for the moment if nobody does; a write to a lake whose leader is alive but
 /// doesn't answer from here goes through the bucket's inbox (`write::by_inbox`). The output is what the node gives: the
 /// notices its procedures printed, then the answer in `format` (`answer::format`; for any but `table`, the notices on stderr).
+/// `pondra sql` with no `--lake`: one held in this process's memory, as DuckDB's and Polars' one-shot runs are (pcli1202 C1).
+const MEMORY: &str = ":memory:";
+
+/// Said on stderr by a write of `pondra sql` with no `--lake`.
+const NO_LAKE: &str = "pondra sql: no --lake, so this ran in a lake held in memory, and what it wrote is gone now: --lake DIR keeps it";
+
+/// The end of `pondra sql --help`: runnable examples, and where to look further.
+const SQL_EXAMPLES: &str = "Examples:
+  pondra sql \"SELECT * FROM 'foods.csv' LIMIT 5\"   # a file, with no lake
+  pondra sql \"DESCRIBE 'foods.csv'\"                # its columns and types
+  pondra sql --lake ./lake \"CREATE TABLE foods AS SELECT * FROM 'foods.csv'\"   # a write, kept in ./lake
+  pondra sql --lake ./lake \"SELECT count(*) FROM foods\"
+
+Every function a query can call: pondra sql \"SELECT name, kind FROM pondra.functions WHERE name LIKE 'date%'\"
+For agents: https://alimardon123.github.io/pondra/reference/agent-guide/";
+
 async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str) -> anyhow::Result<()> {
     // `USE` sets a session's path, and this command has no session (`path.rs`).
     anyhow::ensure!(!path::is_use(query) && path::set_schema(query).is_none(), "{}", set::NO_SESSION);
@@ -819,13 +844,14 @@ mod tests {
         assert!(matches!(&ds[..], [crate::ddl::Ddl::BackupDatabase { database: None, to, retention_days: Some(3) }] if to == "it's/here"), "{sql}");
     }
 
-    /// `pondra --help`, `pondra serve --help` and their `-h`, as `tests/fixtures/help/` holds them: a change to them is
-    /// meant (copy the one it writes under target/help/ there), never a side effect of where a flag is defined.
+    /// `pondra --help`, `pondra serve --help` and their `-h`, and `pondra sql --help`, as `tests/fixtures/help/` holds
+    /// them: a change to them is meant (copy the one it writes under target/help/ there), never a side effect of where a
+    /// flag is defined.
     #[test]
     fn the_help_is_as_it_was() {
         let at = |p: &str| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p);
         let mut changed = Vec::new();
-        for (file, args) in [("pondra.txt", &["pondra", "--help"][..]), ("pondra-h.txt", &["pondra", "-h"]), ("serve.txt", &["pondra", "serve", "--help"]), ("serve-h.txt", &["pondra", "serve", "-h"])] {
+        for (file, args) in [("pondra.txt", &["pondra", "--help"][..]), ("pondra-h.txt", &["pondra", "-h"]), ("serve.txt", &["pondra", "serve", "--help"]), ("serve-h.txt", &["pondra", "serve", "-h"]), ("sql.txt", &["pondra", "sql", "--help"])] {
             let Err(e) = super::command().try_get_matches_from(args) else { panic!("{args:?} shows help") };
             assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelp, "{args:?}");
             let shown = e.render().to_string();

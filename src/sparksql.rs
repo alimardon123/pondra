@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 mod arrays;
+mod csv;
 mod dates;
 mod functions;
 mod generate;
@@ -39,6 +40,56 @@ pub use functions::{spark_functions, SPARK};
 /// names it too, as DataFusion's dialect setting does.
 pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, zoned: Some(statements_in), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
 
+/// `spark_sql_text(text[, zone])`: Spark SQL's statements as Pondra's SQL text, read as a Spark session reads them
+/// (`statement::in_language_at`: Pondra's own statements as written), in the session's time zone where one is given.
+/// pondra.spark's `spark.sql` runs a statement that isn't a query (INSERT, CREATE TABLE … AS, UPDATE, MERGE) as this text,
+/// so a write reads text, parts and fields in the zone as its queries do (12-04 audit H3).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkSqlText {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl SparkSqlText {
+    pub(crate) fn new() -> Self {
+        use datafusion::arrow::datatypes::DataType::Utf8;
+        use datafusion::logical_expr::{Signature, Volatility};
+        SparkSqlText { signature: Signature::one_of(vec![datafusion::logical_expr::TypeSignature::Exact(vec![Utf8]), datafusion::logical_expr::TypeSignature::Exact(vec![Utf8, Utf8])], Volatility::Immutable) }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for SparkSqlText {
+    fn name(&self) -> &str {
+        "spark_sql_text"
+    }
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[datafusion::arrow::datatypes::DataType]) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(datafusion::arrow::datatypes::DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{Array, AsArray, StringArray};
+        let n = args.number_rows;
+        let texts = args.args[0].to_array(n)?;
+        let zones = args.args.get(1).map(|z| z.to_array(n)).transpose()?;
+        let (texts, zones) = (texts.as_string::<i32>(), zones.as_ref().map(|z| z.as_string::<i32>()));
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            if texts.is_null(r) || zones.is_some_and(|z| z.is_null(r)) {
+                out.push(None);
+                continue;
+            }
+            let (text, zone) = (texts.value(r), zones.map(|z| z.value(r)));
+            if let Some(z) = zone {
+                zones::zone(z).map_err(|why| crate::codes::for_datafusion(crate::codes::coded("22023", format!("spark_sql_text: {why}"))))?;
+            }
+            let read = crate::statement::in_language_at(LANGUAGE.name, text, zone).map_err(crate::codes::for_datafusion)?;
+            out.push(Some(read.unwrap_or_else(|| text.to_string())));
+        }
+        Ok(datafusion::logical_expr::ColumnarValue::Array(std::sync::Arc::new(StringArray::from(out))))
+    }
+}
+
 /// The front's look of this module (`passes.rs`): `spark_sql` or `spark_expr` in the text means its tree pass may have a
 /// query or an expression to inline.
 pub(crate) fn pass() -> crate::passes::Pass {
@@ -50,13 +101,13 @@ pub(crate) fn pass() -> crate::passes::Pass {
 /// statement; on the tree, nothing before the front's own print rewrites the text (step 8).
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.inline", order: 5, looks: &["sparksql.calls"], run: tree } }
 
-/// The look for `spark_schema_of_xml(…)` in a text, which `schemas_tree_pass` writes as its schema.
+/// The look for `spark_schema_of_xml(…)` or `spark_schema_of_csv(…)` in a text, which `schemas_tree_pass` writes as its schema.
 pub(crate) fn schemas_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_xml")) }
+    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"], &["spark_schema_of_csv"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_")) }
 }
 
-/// The front's tree pass that writes `spark_schema_of_xml` of a literal as its answer (`xml::fold`), after Spark SQL is
-/// inlined (whose `schema_of_xml` is it) and before the query is planned: `from_xml`'s schema is then a literal, as Spark's.
+/// The front's tree pass that writes `spark_schema_of_xml` (or `_csv`) of a literal as its answer (`xml::fold`), after Spark
+/// SQL is inlined (whose `schema_of_xml` is it) and before the query is planned: `from_xml`'s schema is then a literal, as Spark's.
 pub(crate) fn schemas_tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.schemas", order: 6, looks: &["sparksql.schemas"], run: schemas_tree } }
 
 fn schemas_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
@@ -267,6 +318,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::Value(v) => {
             match &v.value {
                 ast::Value::DoubleQuotedString(s) => v.value = ast::Value::SingleQuotedString(s.clone()), // ("text" is a string in Spark)
+                ast::Value::Number(n, _) if n.contains(['e', 'E']) => return Ok(Some(expr(&format!("CAST({n} AS DOUBLE)"))?)), // (1e10 is a DOUBLE in Spark; Pondra's would be a DECIMAL)
                 // (Spark's strings take a \' that its X'…' reads too, and a quote in one would print past its end)
                 ast::Value::HexStringLiteral(s) if !s.chars().all(|c| c.is_ascii_hexdigit()) => {
                     bail!(crate::codes::coded("42601", format!("Spark SQL: X'{s}' is not hex: X'…' takes the digits 0-9 and a-f, as Spark's does")))
@@ -583,6 +635,7 @@ mod tests {
         // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
+        assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m FROM t"), "SELECT CAST(1e10 AS DOUBLE) AS d, -CAST(2.5E-3 AS DOUBLE) AS e, 2.5 AS m FROM t");
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
         // (an array's [i] from 0, ANSI's error past its end: spark_subscript; a name in quotes, a struct's field, as it is)
@@ -657,6 +710,15 @@ mod tests {
                      CAST(spark_wall(now(), {z}) AS DATE) AS c, spark_make_timestamp(2014, 12, 28, 6, 30, 45.887, {z}) AS m, spark_wall(spark_timestamp(s, {z}), 'Asia/Seoul') AS g FROM t"));
         // (a column Spark names by its text keeps that name)
         assert_eq!(q("SELECT hour(ts) FROM t"), format!("SELECT hour({w}) AS \"hour(ts)\" FROM t"));
+        // (text or a date compared with a TIMESTAMP is read in the zone as Spark reads it: each side that may be one, `spark_compared`)
+        assert_eq!(q("SELECT * FROM t WHERE ts >= '2024-03-01'"), format!("SELECT * FROM t WHERE ts >= spark_compared('2024-03-01', ts, {z})"));
+        assert_eq!(q("SELECT * FROM t WHERE ts BETWEEN '2024-03-01' AND DATE '2024-03-02'"),
+            format!("SELECT * FROM t WHERE ts BETWEEN spark_compared('2024-03-01', ts, {z}) AND spark_compared(DATE '2024-03-02', ts, {z})"));
+        assert_eq!(q("SELECT * FROM t WHERE ts IN ('2024-03-01 10:00:00')"), format!("SELECT * FROM t WHERE ts IN (spark_compared('2024-03-01 10:00:00', ts, {z}))"));
+        // (two columns, a number, and a literal beside a column: the literal is read against the column, `s` may be text)
+        assert_eq!(q("SELECT * FROM t WHERE a = b AND n > 5 AND s = 'x'"), format!("SELECT * FROM t WHERE a = b AND n > 5 AND s = spark_compared('x', s, {z})"));
+        // (a query on the other side: as it is)
+        assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)"), "SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)");
         assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
     }

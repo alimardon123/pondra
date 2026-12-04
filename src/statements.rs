@@ -221,7 +221,8 @@ impl Statements {
 /// Whether `sql` is one of the section's statements, by its words: Pondra's own, read so in every language
 /// (`statement::in_language`).
 pub(crate) fn claims(sql: &str) -> bool {
-    crate::registry::get().find::<Statements>().is_some_and(|s| s.of(sql).is_some())
+    let r = crate::registry::get();
+    r.find::<Statements>().is_some_and(|s| s.of(sql).is_some()) || crate::about::of_kind(r, sql).is_some()
 }
 
 /// `pondra.statements`' columns: a statement's words (`…` a name), the extension that adds it, what it does, the right
@@ -271,6 +272,9 @@ pub(crate) fn matched(sql: &str) -> Option<crate::write::Stmt> {
 
 fn matched_in(r: &Registry, sql: &str) -> Option<crate::write::Stmt> {
     use crate::write::Stmt;
+    if let Some(said) = crate::about::of_kind(r, sql) {
+        return Some(said); // (what any other kind of object means, and its tags: one rule over the kinds, V7)
+    }
     let section = r.find::<Statements>()?;
     let Some((s, mut said)) = section.of(sql) else {
         // (none takes it: refused by its words where the deciding entry is of an extension whose statements the section

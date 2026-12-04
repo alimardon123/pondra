@@ -296,6 +296,9 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.web == 'true' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # (main's module as CI last measured it: tools/web_wasm_line.py reads the runs' wasm-bytes)
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -316,7 +319,20 @@ jobs:
           v=$(grep -A1 '^name = "wasm-bindgen"$' web/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
           [ "$(wasm-bindgen --version 2>/dev/null | awk '{print $2}')" = "$v" ] || cargo install wasm-bindgen-cli --version "$v" --locked
       - run: bash tools/web_build.sh
-      - run: node tools/web_check.mjs --sizes
+      - name: main's module, as CI last measured it (the wasm line is it plus room, tools/web-wasm/README.md)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/web_wasm_line.py | tee main-wasm.json
+      - run: node tools/web_check.mjs --sizes --main-wasm main-wasm.json
+      - name: this commit's module size, for the runs after it once main is here (not a pull request's merge, never main's)
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        run: stat -c %s web/pkg/pondra_web_bg.wasm > wasm-bytes.txt
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        with:
+          name: wasm-bytes
+          path: wasm-bytes.txt
+          retention-days: 30
       - uses: actions/upload-artifact@v6 # (the forms check's page: not pondra-…, which release.yml takes)
         if: ${{ !cancelled() }} # (kept when its check fails too, to compare a module byte for byte; the forms check takes it only from a web job that passed)
         with:

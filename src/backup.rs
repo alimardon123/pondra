@@ -133,7 +133,7 @@ pub async fn tend(lake: &Lake) -> Result<()> {
 /// owner of that node decides the places on its own disk. `lock` is the leader's lock when this node
 /// leads: a run takes long, and only a pin and an attachment take the lock, for a moment. Without it,
 /// the pin and the attachment go to the leader as DDL.
-pub async fn statement(lake: &Lake, lock: Option<&tokio::sync::Mutex<()>>, d: Ddl, scope: &crate::rights::Scope) -> Result<Value> {
+pub async fn statement(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d: Ddl, scope: &crate::rights::Scope) -> Result<Value> {
     match d {
         Ddl::BackupDatabase { database, to, retention_days } => backup(lake, lock, database.as_deref(), &to, retention_days, scope).await,
         Ddl::RestoreDatabase { name, from, dir, at } => {
@@ -180,7 +180,7 @@ pub(crate) fn apart(lake: &Lake, to: &str) -> Result<()> {
 
 /// `BACKUP DATABASE [name] TO 'url'`: the database pinned (by its leader: this one, or an attached
 /// database's), the run asked of the backup's leader, the pin let go.
-async fn backup(lake: &Lake, lock: Option<&tokio::sync::Mutex<()>>, database: Option<&str>, to: &str, retention_days: Option<u64>, scope: &crate::rights::Scope) -> Result<Value> {
+async fn backup(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database: Option<&str>, to: &str, retention_days: Option<u64>, scope: &crate::rights::Scope) -> Result<Value> {
     let source = match database.map(crate::text::database) {
         None => lake.arc(),
         Some(n) if n == crate::ddl::lake_name(lake) => lake.arc(),

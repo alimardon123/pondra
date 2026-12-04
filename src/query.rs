@@ -1081,12 +1081,12 @@ impl TableProvider for Pruned {
                 self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope).await?
             }
         };
-        let Some((rows, bytes)) = self.share else { return Ok(plan) };
+        let Some((rows, _)) = self.share else { return Ok(plan) };
         // (with each column's distinct values and range, from the catalog: an aggregate over a
         // slice then knows it puts out a few groups, not a row per row — `guard.rs` weighs that)
         let stats = self.sized().0;
         let columns = Some(projection.unwrap_or(&all).iter().map(|&i| stats.column_statistics[i].clone()).collect());
-        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, bytes, self.range.as_ref().map(|r| r.column.clone()), columns)?))
+        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, self.range.as_ref().map(|r| r.column.clone()), columns)?))
     }
 }
 
@@ -2086,12 +2086,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(&ctx, view, &meta, false)?)?; // (another engine's names for its columns)
     }
     for name in crate::past_names::names(&text) {
-        let (table, t, attached) = match crate::past::view(lake, &name, scope).await? {
-            Some(v) => (v.name.clone(), view_at(lake, &ctx, &v, upto, named_sys, scope, &asked).await?, false), // (`v AT (…)`: V4)
-            None => crate::past::table(lake, &ctx, &name, upto, named_sys, scope, false).await?, // (`t AT (…)`: ADR-043)
-        };
-        let t = if attached { across(scope, &table, t, false, &None, &asked) } else { guarded(scope, &table, t, false, &asked) }; // (an attached lake's: the grants naming it)
-        if let Some(t) = t {
+        if let Some(t) = at_read(lake, &ctx, &name, upto, named_sys, scope, &asked, false).await? {
             ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
         }
     }
@@ -2376,15 +2371,37 @@ fn merging_a_sort(e: &anyhow::Error) -> bool {
     words.contains("SortPreservingMergeExec") || words.contains("ExternalSorterMerge")
 }
 
-/// A view read at a moment (`past::view`): its query planned over the tables in it as they were, each registered for
-/// that as a view's tables are, by the grants naming it or, where its reader holds none, for the view alone
-/// (`session_reading`'s `unlisted`), and taken out after.
+/// A table (`t AT (…)`: ADR-043), a view or a query (`v AT (…)`, `(SELECT …) AT (…)`: V4) as it was, by its name
+/// `"at:…"`, guarded as a plain read of it is: an attached lake's by the grants naming it; None when its reader may not
+/// see it at all. `inside`: one a view or a query read at a moment reads, which is there for it however its reader is
+/// granted, and refused when read (`session_reading`'s `unlisted`). A query's is guarded table by table (`view_at`).
+#[allow(clippy::too_many_arguments)]
+fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope, asked: &'a Arc<str>, inside: bool) -> futures::future::BoxFuture<'a, Result<Option<Arc<dyn TableProvider>>>> {
+    Box::pin(async move {
+        let (table, t, attached) = match crate::past::view(lake, name, scope, inside).await? {
+            Some(v) if v.query => return Ok(Some(view_at(lake, ctx, &v, upto, sys, scope, asked).await?)),
+            Some(v) => (v.name.clone(), view_at(lake, ctx, &v, upto, sys, scope, asked).await?, false),
+            None => crate::past::table(lake, ctx, name, upto, sys, scope, inside).await?,
+        };
+        let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
+        Ok(match (seen, inside) {
+            (Some(t), _) => Some(t),
+            (None, true) => Some(Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None })),
+            (None, false) => None,
+        })
+    })
+}
+
+/// A view or a query read at a moment (`past::view`): its query planned over the tables in it as they were, each
+/// registered for that as `at_read` reads it, and taken out after. Each is read before any is registered, so one read
+/// at a moment of its own in it, which registers its own for itself, takes out none of these.
 async fn view_at(lake: &Lake, ctx: &SessionContext, v: &crate::past::ViewAt, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope, asked: &Arc<str>) -> Result<Arc<dyn TableProvider>> {
     use datafusion::common::TableReference;
+    let mut read = vec![];
     for name in &v.inside {
-        let (table, t, attached) = crate::past::table(lake, ctx, name, upto, sys, scope, true).await?;
-        let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
-        let t = seen.unwrap_or_else(|| Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None }));
+        read.push(at_read(lake, ctx, name, upto, sys, scope, asked, true).await?.expect("one read inside is there"));
+    }
+    for (name, t) in v.inside.iter().zip(read) {
         ctx.register_table(TableReference::bare(name.clone()), t)?;
     }
     let planned = self::sql(ctx, &crate::sys::planned(&v.sql)?).await;
