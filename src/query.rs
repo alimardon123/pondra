@@ -358,19 +358,19 @@ async fn read_files(lake: &Lake, ctx: &SessionContext, files: Vec<&DataFile>, me
     if !lake.hot().on() {
         return files_once(lake, ctx, &files, meta, schema).await;
     }
-    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, Default::default())))?)
+    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, Default::default(), None)))?)
 }
 
-fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>) -> crate::hot::HotFiles {
+fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> crate::hot::HotFiles {
     let meta = { let mut t = TableMeta::with_list(meta.list().clone()); t.key = meta.key.clone(); t }; // (what reading a file takes of its table)
-    crate::hot::HotFiles { lake: lake.arc(), files, schema: schema.clone(), meta, known }
+    crate::hot::HotFiles { lake: lake.arc(), files, schema: schema.clone(), meta, known, cuts }
 }
 
 /// An append table that never changed, read through the hot columns, as a plan: its log tail and
 /// its files side by side, as `raw` reads them. Planned here, not as a query of its own: that
 /// query's optimizer passes are the ones the whole query runs over it again anyway, and they were
 /// a sixth of a dashboard query's time while rows streamed in.
-async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, known: Arc<std::collections::HashMap<String, crate::hot::Known>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
     use datafusion::datasource::memory::MemorySourceConfig;
     let schema = meta.read_schema()?;
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
@@ -380,7 +380,7 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
         parts.push(MemorySourceConfig::try_new_exec(&[tail], schema.clone(), projection.cloned())?);
     }
     if !files.is_empty() {
-        parts.push(hot_files(lake, files, meta, &schema, known).scan(state, projection, &[], None).await?);
+        parts.push(hot_files(lake, files, meta, &schema, known, cuts).scan(state, projection, &[], None).await?);
     }
     if parts.is_empty() {
         parts.push(MemorySourceConfig::try_new_exec(&[vec![]], schema, projection.cloned())?);
@@ -396,10 +396,21 @@ pub async fn files_once(lake: &Lake, ctx: &SessionContext, files: &[&DataFile], 
     // (a keyed table's positions are the older versions its newer files hold: what others read; its own reads take the newest anyway)
     let (deleted, own): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| !f.deletes.is_empty() && meta.key.is_empty());
     let mut parts = vec![];
-    // (planned from their entries, as `hot::HotFiles` plans them: no footer read to plan)
-    let (planned, footed): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| crate::scan::sized(f, schema));
+    // (planned from their entries, as `hot::HotFiles` plans them: no footer read to plan; and a spread query's share of a
+    // file by byte ranges, its session's, so whatever its sizes: only that scan reads a file by ranges, `query::Pruned`)
+    let cuts = ctx.state_ref().read().config().get_extension::<crate::scan::Ranges>();
+    let cut = |f: &DataFile| cuts.as_ref().is_some_and(|c| c.by.contains_key(&f.path));
+    let (planned, footed): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| cut(f) || crate::scan::sized(f, schema));
+    if let Some(c) = &cuts {
+        c.read.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if !planned.is_empty() {
-        parts.push(ctx.read_table(Arc::new(crate::scan::own(|p| lake.full(p), &planned, schema)?))?);
+        let files = crate::scan::own(|p| lake.full(p), &planned, schema)?;
+        let files = match &cuts {
+            Some(c) => crate::scan::cut(files, &planned, &c.by),
+            None => files,
+        };
+        parts.push(ctx.read_table(Arc::new(files))?);
     }
     if !footed.is_empty() {
         crate::metrics::add(&lake.node.metrics.footers_planned, footed.len() as u64);
@@ -738,6 +749,18 @@ pub(crate) fn lakes_own(p: &dyn TableProvider) -> bool {
 pub fn names_deleted(text: &str) -> bool { text.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "_deleted") }
 
 /// A table as its users see it: append tables as files + log; keyed tables their current rows.
+/// A table as a statement reads it (`table_view`); in a REPEATABLE READ transaction (`held`: its snapshot) one whose files
+/// took rows of a commit after the snapshot (a tier round or a file commit since: `rows_at`) or let go of rows it had then
+/// (a purge since) as it was at the snapshot (`past::in_snapshot`): its files read now, with the log to the snapshot, would
+/// show those commits' rows. READ COMMITTED reads the newest of them, which its statement may (ADR-067 §3).
+#[allow(clippy::too_many_arguments)]
+async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, held: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    match held.filter(|n| meta.rows_at > *n || meta.purged() > *n) {
+        Some(n) => crate::past::in_snapshot(lake, ctx, name, meta, n, sys, scope).await,
+        None => table_view(lake, ctx, name, meta, sys, upto, scope).await,
+    }
+}
+
 /// `sys`: with its system columns (`sys::with_sys`). `upto`: the log only that far (a distributed query reads every
 /// node's copy at one snapshot).
 pub async fn table_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
@@ -955,6 +978,16 @@ impl std::fmt::Debug for Pruned {
 }
 
 impl Pruned {
+    /// Its share of its files by byte ranges (`splits`), by each file's path, for the reader of its files: another engine's
+    /// (`scan::read`), or the lake's own (`hot::HotFiles`, `files_once`). None: its files whole.
+    fn cuts(&self) -> Option<Arc<crate::scan::Ranges>> {
+        let by = self.splits.iter().flatten().filter_map(|s| s.range.map(|r| (s.file.path.clone(), r))).fold(std::collections::HashMap::<String, Vec<(u64, u64)>>::new(), |mut by, (path, r)| {
+            by.entry(path).or_default().push(r);
+            by
+        });
+        (!by.is_empty()).then(|| Arc::new(crate::scan::Ranges { by, read: Default::default() }))
+    }
+
     /// The statistics a scan plans with, and `hot::known` of them: the whole table's (from `facts`) for a scan of all of it;
     /// a slice's own, its rows the whole table's (`share`), worked out once here (the join order asks for them per input it costs).
     fn sized(&self) -> (datafusion::common::Statistics, Arc<std::collections::HashMap<String, crate::hot::Known>>) {
@@ -972,12 +1005,8 @@ impl Pruned {
     async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
-        // (a share of its files by range: given to the reader of another engine's files, `scan::Ranges`)
-        let ranges = self.splits.iter().flatten().filter_map(|s| s.range.map(|r| (s.file.path.clone(), r))).fold(std::collections::HashMap::<String, Vec<(u64, u64)>>::new(), |mut by, (path, r)| {
-            by.entry(path).or_default().push(r);
-            by
-        });
-        let ranges = (!ranges.is_empty()).then(|| Arc::new(crate::scan::Ranges { by: ranges, read: Default::default() }));
+        // (a share of its files by range: given to the reader of its files, `scan::Ranges`)
+        let ranges = self.cuts();
         if let Some(r) = &ranges {
             ctx.state_ref().write().config_mut().set_extension(r.clone());
         }
@@ -1045,19 +1074,19 @@ impl TableProvider for Pruned {
         let plan = match plain {
             true => {
                 let known = self.sized().1;
-                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, known).await.map_err(e)?
+                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, known, self.cuts()).await.map_err(e)?
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry.changed = changed; entry };
                 self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope).await?
             }
         };
-        let Some((rows, bytes)) = self.share else { return Ok(plan) };
+        let Some((rows, _)) = self.share else { return Ok(plan) };
         // (with each column's distinct values and range, from the catalog: an aggregate over a
         // slice then knows it puts out a few groups, not a row per row — `guard.rs` weighs that)
         let stats = self.sized().0;
         let columns = Some(projection.unwrap_or(&all).iter().map(|&i| stats.column_statistics[i].clone()).collect());
-        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, bytes, self.range.as_ref().map(|r| r.column.clone()), columns)?))
+        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, self.range.as_ref().map(|r| r.column.clone()), columns)?))
     }
 }
 
@@ -1261,8 +1290,8 @@ where
         },
         Ok(answer) = &mut handed => {
             // Its answer goes in pieces as its plan makes them (`send_rest`): the rest of the statement (its transaction's
-            // state, its audit line) is polled on the queries' runtime while its client reads; the plan's partition tasks
-            // stay where the prefix spawned them. The node may still stop it for memory (`oom.rs`).
+            // state, its audit line) is polled on the queries' runtime while its client reads, as the plan's partition tasks
+            // are wherever the prefix spawned them (`spawns::off_node`). The node may still stop it for memory (`oom.rs`).
             let (said, late) = (ear.take(), ear.clone());
             let rest = crate::panics::work(node, true, go);
             node.tasks.aside(crate::auth::caller(), async move {
@@ -1333,11 +1362,20 @@ pub fn capped(plan: datafusion::logical_expr::LogicalPlan, cap: Option<u64>) -> 
     }
 }
 
-/// The size from which a query's answer goes to its door in pieces (`PONDRA_STREAM_MB`, 8 MB of Arrow), read
-/// once. 0 sends every answer in pieces (the tests compare the two ways).
+/// The size from which a query's answer goes to its door in pieces (`PONDRA_STREAM_MB`, 1 MB of Arrow: what `Results` keeps
+/// at most, so an answer too big to keep goes from its plan, not held whole first), read once. 0 sends every answer in
+/// pieces (the tests compare the two ways). Measured by `answer_bytes`.
 pub fn stream_bytes() -> usize {
     static MB: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::value("PONDRA_STREAM_MB"));
     *MB << 20
+}
+
+/// An answer's bytes as the query memory counts them (`collect_or_send`: each buffer once, where a page's batches share
+/// their strings' buffers): the one measure of whether it goes in pieces (`statement::big`) and whether the results cache
+/// keeps it (`Results::BIGGEST`), at every door (12-01 audit L9).
+pub fn answer_bytes(batches: &[RecordBatch]) -> usize {
+    let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new();
+    batches.iter().map(|b| counted.count_batch(b)).sum()
 }
 
 /// An answer's batches, collected from a plan's partitions. They are counted in the query memory
@@ -1461,7 +1499,8 @@ fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::
 /// as it is, and writes it itself.
 async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, mut maker: Maker) -> Result<Vec<RecordBatch>> {
     let schema = stream.schema();
-    let mut prefix: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(out.into_iter().map(|b| maker.lean(b))).into();
+    let out = out.into_iter().map(|b| maker.lean(b)).collect();
+    let mut prefix: std::collections::VecDeque<RecordBatch> = maker.pieces(out).into();
     let first = match prefix.pop_front() {
         Some(piece) => Some((maker.part(Some(&piece))?, piece.num_rows() as u64)),
         None => None,
@@ -1571,7 +1610,7 @@ async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<R
             }
         }
         held.try_grow(size).map_err(|_| too_big(pool))?;
-        for piece in crate::answer::pieces(ready) {
+        for piece in maker.pieces(ready) {
             rows += piece.num_rows() as u64;
             step_to(maker, tx, Some(&piece)).await?;
         }
@@ -1614,6 +1653,16 @@ impl Maker {
         match self {
             Maker::Encoded(enc, _) => enc.lean(b),
             Maker::Rows(_) => b,
+        }
+    }
+
+    /// `lean`ed batches as the pieces they go in: a format's put together up to a piece (`answer::pieces`: fewer, bigger
+    /// bodies to write), rows as they are. Postgres's door writes each row as its own DataRow, so one batch of them or four
+    /// make the same bytes, and putting them together would only copy every byte once more.
+    fn pieces(&self, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+        match self {
+            Maker::Encoded(..) => crate::answer::pieces(batches),
+            Maker::Rows(_) => batches,
         }
     }
 
@@ -1780,6 +1829,8 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
         let stmt = crate::engine::kept_query(&state, sql).map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?; // (the statement's own parse: `engine::kept_query`)
         crate::mentioned::Mentioned::of(sql, &stmt, normalize)
     };
+    // (the tables this session's transaction made: its own entries, `txn::made_in`; and the ones it dropped: none to it)
+    let (made, dropped) = crate::txn::own_tables_in(lake);
     'tries: for _ in 0..3 {
         let (mut named, mut asked) = (Named::default(), std::collections::BTreeSet::new());
         let mut pending: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
@@ -1807,6 +1858,14 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                 continue 'tries; // (a commit between the rounds changed what an earlier one read)
             }
             for (key, raw) in round.iter().zip(got) {
+                // (a table this session's transaction made is its own entry, read by `session_reading`)
+                if let Some(t) = key.strip_prefix("t/").filter(|t| made.iter().any(|m| m == t)) {
+                    named.tables.insert(crate::store::table_key(t), bytes::Bytes::new());
+                    continue;
+                }
+                if key.strip_prefix("t/").is_some_and(|t| dropped.iter().any(|d| d == t)) {
+                    continue;
+                }
                 let Some(raw) = raw else { continue };
                 match key.split_once('/') {
                     Some(("t", _)) => {
@@ -1878,6 +1937,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
+    let held = upto.is_none().then(crate::txn::repeatable).flatten(); // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`)
     let upto = upto.or_else(crate::txn::snapshot); // (in a transaction: as of its snapshot, its writes over it)
     use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
     // (a principal under `MAX_MEMORY`: its statements' memory through its own pool over the lake's, `users::capped_session`)
@@ -1952,9 +2012,15 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         default.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
     }
     let named_only = found.is_some(); // (each entry is a table it names)
+    let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
     let entries = match found {
         Some((tables, _)) => tables,
-        None => lake.cat.scan_raw("t/", "t0").await?,
+        None => {
+            let mut every = lake.cat.scan_raw("t/", "t0").await?;
+            every.retain(|k, _| !dropped.iter().chain(&made).any(|d| k[2..] == **d)); // (a table it made again under the name: its own, below)
+            every.extend(made.iter().map(|t| (table_key(t), bytes::Bytes::new())));
+            every
+        }
     };
     lake.cat.settle().await?; // (the log read as far as these entries: `Catalog::settle`)
     let upto = upto.or_else(|| Some(lake.visible())); // (one end for every table it reads, fixed once their entries are read: a table read twice, or two a transaction wrote, read one commit)
@@ -1968,11 +2034,17 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         };
         let target = target.as_ref().filter(|(t, ..)| t == name);
         if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
-            let meta = lake.cat.parsed(&key, &raw)?; // (only the tables it names: decoding every one was half of a small query's time)
+            let (meta, stored) = match made.iter().any(|m| m == name).then(|| crate::txn::made_in(lake, name)).flatten() {
+                // (a table this session's transaction made: nobody else's yet; or altered: its ALTERs over the table now; or renamed:
+                // the table now, its rows under its old name until COMMIT, `txn::stored_as`)
+                Some(m) => (crate::txn::read_in(lake, name, m).await?, crate::txn::stored_as(lake, name)),
+                None => (lake.cat.parsed(&key, &raw)?, None), // (only the tables it names: decoding every one was half of a small query's time)
+            };
+            let stored = stored.as_deref().unwrap_or(name);
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
-                let mut t = named(&ctx, table_view(lake, &ctx, name, &meta, true, upto, scope).await?, &meta, target_deleted)?;
+                let mut t = named(&ctx, table_read(lake, &ctx, stored, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -1986,7 +2058,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                     continue;
                 }
             }
-            let view = table_view(lake, &ctx, name, &meta, touched || named_sys, upto, scope).await?;
+            let view = table_read(lake, &ctx, stored, &meta, touched || named_sys, upto, held, scope).await?;
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
@@ -2014,11 +2086,12 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(&ctx, view, &meta, false)?)?; // (another engine's names for its columns)
     }
     for name in crate::past_names::names(&text) {
-        let (table, t, attached) = crate::past::table(lake, &ctx, &name, upto, named_sys, scope).await?; // (`t AT (…)`: ADR-043)
-        let t = if attached { across(scope, &table, t, false, &None, &asked) } else { guarded(scope, &table, t, false, &asked) }; // (an attached lake's: the grants naming it)
-        if let Some(t) = t {
+        if let Some(t) = at_read(lake, &ctx, &name, upto, named_sys, scope, &asked, false).await? {
             ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
         }
+    }
+    for name in crate::change_feed::names(&text) {
+        ctx.register_table(datafusion::common::TableReference::bare(name.clone()), crate::change_feed::table(lake, &name, upto, scope).await?)?; // (`changes(t)`, M4: its feed, read as the query runs)
     }
     let attached = lake.attached.read().unwrap().clone();
     for (ns, other) in attached {
@@ -2112,8 +2185,12 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
             system.register_table("history".into(), history)?;
         }
-        if text.to_lowercase().contains("pondra.flows") || text.to_lowercase().contains("pondra.expectations") {
-            // (a materialized view's flow and its expectations: `views::system`)
+        if text.to_lowercase().contains("pondra.expectations") {
+            // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
+            return Err(crate::codes::coded("42P01", "pondra.expectations is pondra.checks now: a row per check, with its object, rule, condition, on_violation and failed_rows"));
+        }
+        if text.to_lowercase().contains("pondra.flows") || text.to_lowercase().contains("pondra.checks") {
+            // (a materialized view's flow and its checks: `views::system`)
             let counts = match lake.cat.meta(&crate::store::table_key(crate::views::EXPECTED)).await? {
                 Some(meta) => ctx.read_table(table_view(lake, &ctx, crate::views::EXPECTED, &meta, false, upto, scope).await?)?.collect().await?,
                 None => vec![],
@@ -2292,6 +2369,47 @@ fn retried<T>(node: &crate::node_state::NodeState, stopped: bool, r: Result<T>) 
 fn merging_a_sort(e: &anyhow::Error) -> bool {
     let words = format!("{e:#}");
     words.contains("SortPreservingMergeExec") || words.contains("ExternalSorterMerge")
+}
+
+/// A table (`t AT (…)`: ADR-043), a view or a query (`v AT (…)`, `(SELECT …) AT (…)`: V4) as it was, by its name
+/// `"at:…"`, guarded as a plain read of it is: an attached lake's by the grants naming it; None when its reader may not
+/// see it at all. `inside`: one a view or a query read at a moment reads, which is there for it however its reader is
+/// granted, and refused when read (`session_reading`'s `unlisted`). A query's is guarded table by table (`view_at`).
+#[allow(clippy::too_many_arguments)]
+fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope, asked: &'a Arc<str>, inside: bool) -> futures::future::BoxFuture<'a, Result<Option<Arc<dyn TableProvider>>>> {
+    Box::pin(async move {
+        let (table, t, attached) = match crate::past::view(lake, name, scope, inside).await? {
+            Some(v) if v.query => return Ok(Some(view_at(lake, ctx, &v, upto, sys, scope, asked).await?)),
+            Some(v) => (v.name.clone(), view_at(lake, ctx, &v, upto, sys, scope, asked).await?, false),
+            None => crate::past::table(lake, ctx, name, upto, sys, scope, inside).await?,
+        };
+        let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
+        Ok(match (seen, inside) {
+            (Some(t), _) => Some(t),
+            (None, true) => Some(Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None })),
+            (None, false) => None,
+        })
+    })
+}
+
+/// A view or a query read at a moment (`past::view`): its query planned over the tables in it as they were, each
+/// registered for that as `at_read` reads it, and taken out after. Each is read before any is registered, so one read
+/// at a moment of its own in it, which registers its own for itself, takes out none of these.
+async fn view_at(lake: &Lake, ctx: &SessionContext, v: &crate::past::ViewAt, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope, asked: &Arc<str>) -> Result<Arc<dyn TableProvider>> {
+    use datafusion::common::TableReference;
+    let mut read = vec![];
+    for name in &v.inside {
+        read.push(at_read(lake, ctx, name, upto, sys, scope, asked, true).await?.expect("one read inside is there"));
+    }
+    for (name, t) in v.inside.iter().zip(read) {
+        ctx.register_table(TableReference::bare(name.clone()), t)?;
+    }
+    let planned = self::sql(ctx, &crate::sys::planned(&v.sql)?).await;
+    for name in &v.inside {
+        ctx.deregister_table(TableReference::bare(name.clone()))?;
+    }
+    let df = anyhow::Context::with_context(planned, || format!("{} AT (…)", v.name))?;
+    Ok(Arc::new(datafusion::catalog::view::ViewTable::new(df.into_unoptimized_plan(), Some(crate::ext_names::readable(&v.sql)))))
 }
 
 /// The stored views (`CREATE VIEW`) `sql` names, and the ones they name; every one for a listing.

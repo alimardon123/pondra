@@ -1,0 +1,6 @@
++4_900
+
+Spark's session time zone, a TIMESTAMP read and shown in the session's zone (spark_wall, spark_instant and
+spark_timestamp in src/sparksql/zones.rs; #1094), measured on the train's modules at brotli 11 as web_check.mjs runs it:
+brotli 9,791,809 with #1094 and #1099 (run 7b3d0227) against 9,786,957 with #1099 alone (357a2eef), 4,852 B over. The
+train's room after #1098 was 3.1 KB, so this keeps it, as L7 asked (12-02).

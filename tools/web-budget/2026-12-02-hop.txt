@@ -1,0 +1,2 @@
++7_000
+HOP(ts, slide, size) … EMIT FINAL: the panes query and window adding (once.rs), 3,952 B over the budget on its own CI run 46850456554, plus 3 KB of room.

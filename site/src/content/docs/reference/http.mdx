@@ -114,11 +114,18 @@ query) and `tables` are for clients that send frames and data along; the clients
 
 A query answers a JSON array of rows, one object each. A column that is null in a row is left out
 of its object. A statement that isn't a query answers a JSON object, such as `{"rows": 2}` or
-`{"table": "t", "publish": []}`. Several statements in one request run in order. An answer of 8 MB
+`{"table": "t", "publish": []}`. Several statements in one request run in order. An answer of 1 MB
 or more (`PONDRA_STREAM_MB`) comes in pieces as it is written (`Transfer-Encoding: chunked`), as
 JSON, CSV, TSV, NDJSON or Arrow; one bigger than the node's memory for queries is refused with
 SQLSTATE `53200` (`x-pondra-sqlstate`, HTTP `503`), and a query that waited too long for its turn
 with `53300` (HTTP `429`; [Environment](/pondra/reference/environment/#memory-and-disk)).
+
+An answer in pieces that fails after its first piece (a division by zero in a later row) cuts the
+connection, so a client never takes it for a whole one. Send `TE: trailers` to be told instead: the
+body then always ends, and its trailers say how the answer did. `x-pondra-sqlstate` is `00000` for a
+whole answer, with what was said after its first piece in `x-pondra-notices`. For one that failed,
+it is the error's code, with its words in `x-pondra-error` (a JSON string), after the rows sent
+before it.
 
 `format=typed` is what [the console](/pondra/start/console/) uses: `{"columns": [{"name", "type"}],
 "rows": [[…], …], "total": N, "pages": "…"}`. Each row is a list in the columns' order, so two
@@ -237,9 +244,10 @@ and `cluster_by` (lists), `partition_by`, `ttl` and `order_by` (strings). See
 [table options](/pondra/sql/table-options/#the-same-options-over-http). The answer is
 `{"table": name, "publish": […]}`.
 
-`POST /views/{name}?window=w&size_secs=60&lateness_secs=10` takes any of the options of
-[`CREATE MATERIALIZED VIEW`](/pondra/sql/table-options/#materialized-views) as query
-parameters. The answer is `{"view": name, "materialized": true}`.
+`POST /views/{name}?lateness=10%20seconds` takes the view's query as its body, and any of the
+options of [`CREATE MATERIALIZED VIEW`](/pondra/sql/table-options/#materialized-views) as query
+parameters. A query that ends `EMIT FINAL` keeps each window or session once, when it is over. The
+answer is `{"view": name, "materialized": true}`.
 
 `POST /tasks/{name}` takes JSON: `source` and `target` (table names), `sql` (the query over the
 source), `key` (the target's primary key, to make it an upsert table), `shards` (default 1) and
@@ -248,7 +256,7 @@ source), `key` (the target's primary key, to make it an upsert table), `shards` 
 ```bash
 curl -s -X POST http://localhost:8080/tables/points -d '{"columns": [["id", "Int64"], ["label", "Utf8"]], "key": ["id"]}'
 curl -s -X POST http://localhost:8080/tables/ticks -d '[["ts", "Timestamp(Microsecond, None)"], ["amount", "Float64"]]'
-curl -s -X POST 'http://localhost:8080/views/spend?window=w&size_secs=3600' -d "SELECT date_bin(INTERVAL '1 hour', ts) AS w, sum(amount) AS total FROM ticks GROUP BY 1"
+curl -s -X POST 'http://localhost:8080/views/spend?lateness=1%20minute' -d "SELECT date_bin(INTERVAL '1 hour', ts) AS hour, sum(amount) AS total FROM ticks GROUP BY 1 EMIT FINAL"
 curl -s -X POST http://localhost:8080/tasks/per_user -d '{"source": "events", "target": "per_user", "sql": "SELECT user, sum(amount) AS total FROM events GROUP BY user", "key": ["user"]}'
 ```
 

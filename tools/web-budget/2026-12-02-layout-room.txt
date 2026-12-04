@@ -1,0 +1,7 @@
++131_072
+
+Room for layout, now that this line is a ceiling on the page and the module's wasm bytes are the gate a change meets
+(tools/web-wasm/). Brotli at 11 moves by tens of KB with layout alone: #1126 alone on main bd9d4099 grew the module by
+27 KB of wasm and 63 KB of brotli, and the car of eight through 244f2c95 (run 46934532283) went 108 KB of brotli past the
+car of two through 964c518d (run 46934447942) for 297 KB of wasm, 6,960 B over the line its own raises had set. With
+3 KB of room, cars failed by luck and main stood still from 15:02 UTC 12-02. 128 KB is two such jumps.

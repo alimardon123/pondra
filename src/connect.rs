@@ -434,15 +434,29 @@ mod tests {
             assert_eq!(code(run(&lake, "ALTER CONNECTION drop_zone RESET (url)").await).0, "22023", "url is required");
             // (a comment follows a rename, and goes with a drop: `objects::follow`)
             crate::objects::apply(&lake, crate::objects::Op::Comment { kind: "connection".into(), name: "drop_zone".into(), text: Some("the partner's drop".into()), if_exists: false }, &crate::auth::Principal::node().scope, &|_| Box::pin(async { anyhow::bail!("a comment changes no column") })).await?;
+            // (what it means and its tags, by the one rule over every kind, an extension's among them: `about::of_kind`, V7)
+            run(&lake, "ALTER CONNECTION drop_zone SET (label = 'Partner drop', synonyms = ['landing zone'], instructions = 'files land by 06:00')").await.unwrap();
+            run(&lake, "ALTER CONNECTION drop_zone SET TAG pii, owner = 'ops'").await.unwrap();
+            run(&lake, "ALTER CONNECTION drop_zone RESET (instructions)").await.unwrap();
+            assert_eq!(code(run(&lake, "ALTER CONNECTION nope SET (label = 'x')").await), ("42704".into(), "no connection nope".into()));
+            assert_eq!(code(run(&lake, "ALTER CONNECTION drop_zone SET (unit = 'USD')").await).0, "42601", "a column's key");
             run(&lake, "ALTER CONNECTION drop_zone RENAME TO landing").await.unwrap();
             assert!(lake.cat.get::<Value>(&key("drop_zone")).await?.is_none());
             let o = crate::objects::list(&lake, &crate::auth::Principal::node().scope).await?.into_iter().find(|o| o.kind == "connection").expect("listed");
             assert_eq!((o.name.as_str(), o.comment.as_deref()), ("landing", Some("the partner's drop")));
+            let meant = j!({"label": "Partner drop", "synonyms": ["landing zone"], "tags": {"owner": "ops", "pii": null}});
+            assert_eq!(j!(o.about), meant, "what it means followed the rename");
+            let shown = crate::objects::script(&lake, &o, "landing", &crate::auth::Principal::node().scope).await?;
+            assert!(shown.ends_with("ALTER CONNECTION landing SET (label = 'Partner drop', synonyms = ['landing zone']);\nALTER CONNECTION landing SET TAG owner = 'ops', pii;"), "{shown}");
+            run(&lake, "ALTER CONNECTION landing UNSET TAG pii, owner").await.unwrap();
+            let o = crate::objects::list(&lake, &crate::auth::Principal::node().scope).await?.into_iter().find(|o| o.kind == "connection").expect("listed");
+            assert_eq!(j!(o.about), j!({"label": "Partner drop", "synonyms": ["landing zone"]}));
             assert_eq!(code(run(&lake, "ALTER CONNECTION drop_zone SET (url = 's3://x')").await).0, "42704");
             assert_eq!(run(&lake, "ALTER CONNECTION IF EXISTS drop_zone SET (url = 's3://x')").await.unwrap()[0]["exists"], false);
             run(&lake, "DROP CONNECTION landing").await.unwrap();
             assert!(crate::objects::list(&lake, &crate::auth::Principal::node().scope).await?.iter().all(|o| o.kind != "connection"));
             assert!(lake.cat.scan::<String>("cm/", "cm0").await?.is_empty(), "its comment went with it");
+            assert!(lake.cat.scan::<Value>("ab/", "ab0").await?.is_empty(), "and what it meant");
             assert_eq!(code(run(&lake, "DROP CONNECTION landing").await).0, "42704");
             assert_eq!(run(&lake, "DROP CONNECTION IF EXISTS landing").await.unwrap()[0]["dropped"], false);
             Ok(())

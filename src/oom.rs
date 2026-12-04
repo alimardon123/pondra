@@ -210,10 +210,15 @@ pub fn start() {
         return;
     }
     // DataFusion's spawned work runs as the request that spawned it, and charges it where there is a line, as the
-    // request's own polls do (`charge`: with no line, no request is charged). (A tracer a program embedding the library
-    // set first is kept: its error is ignored.)
-    let _ = datafusion::common::runtime::set_join_set_tracer(&TRACER);
+    // request's own polls do (`charge`: with no line, no request is charged), on the queries' runtime (`spawns::off_node`).
+    // (A tracer a program embedding the library set first is kept: its error is ignored.)
+    trace();
     WATCH.started.call_once(watch);
+}
+
+/// Sets DataFusion's tracer, once a process (`start`).
+pub(crate) fn trace() {
+    let _ = datafusion::common::runtime::set_join_set_tracer(&TRACER);
 }
 
 /// The watch's loop (`start`).
@@ -449,7 +454,8 @@ pub fn charge<F: Future>(used: Arc<AtomicI64>, f: F) -> impl Future<Output = F::
 }
 
 /// DataFusion's tracer (`datafusion::common::runtime`): a task or a blocking closure it spawns while a
-/// request runs is charged to that request, wherever it runs, and a task runs as its caller (`auth::carried`).
+/// request runs is charged to that request, wherever it runs, and a task runs as its caller (`auth::carried`), on the
+/// queries' runtime (`spawns::off_node`).
 struct Tracer;
 
 static TRACER: Tracer = Tracer;
@@ -463,10 +469,16 @@ impl datafusion::common::runtime::JoinSetTracer for Tracer {
         // (and its caller, as a task it spawns would lose it: a function that asks back mid-query, and an error's words, read
         // what the query's caller may, `rights::scope`; the node's own query stays the node's: `auth::carried`)
         let fut = crate::auth::carried(fut).boxed();
-        match REQUEST.try_with(Arc::clone) {
+        // (and the counter of its statement's bucket requests: a scan's reads in a task it spawns are the statement's, `requests.rs`)
+        let fut = match crate::requests::current() {
+            Some(r) => crate::requests::counting(r, fut).boxed(),
+            None => fut,
+        };
+        let fut = match REQUEST.try_with(Arc::clone) {
             Ok(used) => charge(used, fut).boxed(),
             Err(_) => fut,
-        }
+        };
+        crate::spawns::off_node(fut) // (on the queries' runtime, wherever its query runs: the node's own work never waits behind it)
     }
 
     fn trace_block(
@@ -598,6 +610,12 @@ mod tests {
         assert!(ran(crate::auth::WHO.scope(token, async { TRACER.trace_future(whole()) }).await).await, "traced: its caller's");
         assert!(ran(crate::auth::as_node(async { TRACER.trace_future(whole()) }).await).await, "the node's own");
         assert!(!ran(TRACER.trace_future(whole())).await, "no caller: none");
+        // (and its statement's bucket requests: a read in the task it spawns counts to it)
+        let mine = crate::requests::Requests::within_current();
+        let read = || async { crate::requests::add(None, crate::requests::Kind::Read, 1); Box::new(()) as Box<dyn std::any::Any + Send> }.boxed();
+        tokio::spawn(crate::requests::counting(mine.clone(), async { TRACER.trace_future(read()) }).await).await.unwrap();
+        tokio::spawn(crate::requests::counting(mine.clone(), async { read() }).await).await.unwrap();
+        assert_eq!(mine.counts().reads, 1, "traced: its statement's; spawned as is: none");
     }
 
     #[test]
@@ -716,5 +734,39 @@ mod tests {
         let freed = used.load(Relaxed) - after_kept;
         assert!(freed.abs() < MB as i64, "a 64 MB Vec allocated and freed is charged under 1 MB ({freed} bytes)");
         drop(kept);
+    }
+
+    /// A query's partition task (DataFusion's) runs on the queries' runtime wherever its query runs: a poll of it that
+    /// holds its thread 2 s (a big join's build on 2 vCPUs) holds back none of the node's work. On one worker, which such a
+    /// poll held for its whole length (a leader's heartbeats waited behind TPC-DS q23, 12-02). Its panic still comes back
+    /// to its query, and a query that goes stops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_querys_partition_tasks_never_hold_the_nodes_runtime() {
+        use datafusion::common::runtime::SpawnedTask;
+        use std::time::{Duration, Instant};
+        trace();
+        let t0 = Instant::now();
+        let busy = SpawnedTask::spawn(async {
+            std::thread::sleep(Duration::from_secs(2)); // (one poll that keeps its thread)
+            std::thread::current().name().map(String::from)
+        });
+        let node = tokio::spawn(tokio::time::sleep(Duration::from_millis(50))); // (the node's own work: a heartbeat's answer)
+        node.await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "the node's work waited {:?} behind a query's partition", t0.elapsed());
+        assert_eq!(busy.join().await.unwrap().as_deref(), Some("pondra-query"), "it ran on the queries' runtime");
+
+        let failed = SpawnedTask::spawn(async { panic!("a partition's own panic") }).join().await;
+        assert!(failed.unwrap_err().is_panic(), "its panic comes back to its query");
+
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r = ran.clone();
+        let stopped = SpawnedTask::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            r.fetch_add(1, Relaxed);
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stopped); // (its query went)
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(ran.load(Relaxed), 0, "a query that goes stops its partitions on the queries' runtime too");
     }
 }

@@ -173,13 +173,24 @@ pub struct Flush {
     /// never checked.
     #[serde(skip)]
     pub checked: bool,
+    /// Tables' entries to write in this commit (a transaction's CREATE TABLEs and ALTER TABLEs, made by the leader under the
+    /// lake's lock: `txn::write_changes`), whose rows its parts carry, packed for them (`pack_as`): the flush is then written
+    /// whole or not at all. Never sent.
+    #[serde(skip)]
+    pub defined: Vec<(String, Arc<TableMeta>)>,
+    /// Catalog records to put and to delete in this commit (a transaction's DROP TABLEs, and what goes with its ALTER TABLEs,
+    /// worked out by the leader under the lake's lock: `txn::write_changes`): the flush is then written whole or not at all, as with `defined`. Never sent.
+    #[serde(skip)]
+    pub puts: Vec<(String, Vec<u8>)>,
+    #[serde(skip)]
+    pub deletes: Vec<String>,
 }
 
 impl Flush {
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
-        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none()
+        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty()
     }
 }
 
@@ -594,12 +605,19 @@ pub fn moved(table: &str) -> String {
 }
 
 /// Encode the producers' batches and their views' output into one flush.
-pub async fn pack(lake: &Lake, pending: &[Append]) -> Result<Flush> { pack_with(lake, pending, BTreeMap::new(), BTreeMap::new()).await }
+pub async fn pack(lake: &Lake, pending: &[Append]) -> Result<Flush> { pack_as(lake, pending, &[]).await }
+
+/// `pack`, each table of `entries` packed for its entry there, not the lake's: a transaction's tables it makes or alters, whose
+/// entries its commit writes (`Flush::defined`, `txn::write_changes`).
+pub async fn pack_as(lake: &Lake, pending: &[Append], entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> { pack_seeded(lake, pending, BTreeMap::new(), BTreeMap::new(), entries).await }
 
 /// `pack`, the views deriving from `followed` too: rows a file commit puts into tables (and a
 /// change's old ones, under `{t}$deleted`), which the flush doesn't carry itself; `followed_by`, the
 /// producer whose commit put each table's there (`job:{job}`), as an append's is its `src.producer`.
-pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>) -> Result<Flush> {
+pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>) -> Result<Flush> { pack_seeded(lake, pending, followed, followed_by, &[]).await }
+
+/// `pack_with`, and `pack_as`'s `entries`.
+async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>, entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> {
     let (mut data, mut parts) = (vec![], vec![]);
     let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>| -> Result<()> {
         let off = data.len() as u64;
@@ -612,7 +630,7 @@ pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<Strin
     // (each batch's producer, in its place: a view names the run its dropped rows came with, its hook's `derive`)
     let mut by: BTreeMap<String, Vec<String>> = followed.iter().map(|(t, b)| (t.clone(), vec![followed_by.get(t).cloned().unwrap_or_default(); b.len()])).collect();
     let mut by_table = followed;
-    let mut metas: BTreeMap<String, Option<Arc<TableMeta>>> = BTreeMap::new(); // (the log keeps columns under their stored names: ADR-022)
+    let mut metas: BTreeMap<String, Option<Arc<TableMeta>>> = entries.iter().map(|(t, m)| (t.clone(), Some(m.clone()))).collect(); // (the log keeps columns under their stored names: ADR-022)
     for a in pending {
         if !metas.contains_key(&a.table) {
             metas.insert(a.table.clone(), lake.cat.meta(&table_key(&a.table)).await?);
@@ -666,7 +684,7 @@ pub struct Sequencer {
 /// commits pause, so writers slow to what tiering sustains instead of memory growing.
 pub struct Pace {
     pub rows: u64,
-    pub lock: Arc<tokio::sync::Mutex<()>>, // the lake's, which tiering takes (`App::tier_all`)
+    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
 }
 
 /// While kept, a tiering round holds the lake's lock (`Sequencer::tiering`).
@@ -1161,8 +1179,10 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         }
         // 1. Rows for a table whose entry is moving (a rename, a swap, a drop: `Sequencer::hold`)
         // go back to be sent again once it has moved, to whichever table has the name then.
+        // (a table this flush makes is a new one under the name, not the held one: a transaction that dropped and made it again)
         let written = |p: &&Part| p.src.is_some() && p.rows > 0;
-        if f.parts.iter().filter(written).any(|p| held.lock().unwrap().contains_key(&p.table)) {
+        let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
+        if f.parts.iter().filter(written).filter(|p| !made_here(p)).any(|p| held.lock().unwrap().contains_key(&p.table)) {
             replies.push((reply, Outcome::Retry(vec![])));
             continue;
         }
@@ -1172,8 +1192,14 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // only by the columns' order the table has (a node may not have seen a move: `Part::placed`).
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
+        // (a table this flush makes is its own entry: `defined`)
+        let entry = |t: &str| f.defined.iter().find(|(n, _)| n == t).map(|(_, m)| m.clone());
         for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| written(p)) {
-            match lake.cat.meta(&table_key(&p.table)).await? {
+            let meta = match entry(&p.table) {
+                Some(m) => Some(m),
+                None => lake.cat.meta(&table_key(&p.table)).await?,
+            };
+            match meta {
                 None => acks[i].gone = true,
                 Some(m) if !f.checked && crate::constraints::checked(&m) => acks[i].refused = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
@@ -1189,7 +1215,10 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         let refused = bad.clone();
         for (i, src) in f.parts.iter().enumerate().filter(|(i, _)| !refused.contains(i)).filter_map(|(i, p)| Some((i, p.src.as_ref().filter(|s| !s.producer.is_empty())?))) {
             let meta = match (src.door, metas.get(&i)) {
-                (true, None) => lake.cat.meta(&table_key(&f.parts[i].table)).await?, // (a batch of no rows: its seq alone)
+                (true, None) => match entry(&f.parts[i].table) {
+                    Some(m) => Some(m),
+                    None => lake.cat.meta(&table_key(&f.parts[i].table)).await?, // (a batch of no rows: its seq alone)
+                },
                 (_, m) => m.cloned(),
             };
             let name = meta.map_or(std::borrow::Cow::Borrowed(src.producer.as_str()), |m| mark_name(src, &m));
@@ -1204,8 +1233,8 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             }
             bad.push(i);
         }
-        if !bad.is_empty() && !f.filed.is_empty() {
-            replies.push((reply, Outcome::Acks(acks))); // (a file commit already in: its job's seq)
+        if !bad.is_empty() && (!f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
+            replies.push((reply, Outcome::Acks(acks))); // (a file commit already in: its job's seq; new tables and their rows, or drops: neither)
             continue;
         }
         if !bad.is_empty() && f.parts.iter().any(|p| p.src.is_none()) {
@@ -1214,6 +1243,13 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             continue;
         }
         seqs.extend(mine);
+        // (new tables' entries, in the commit that appends their first rows: `txn::write_changes`)
+        for (table, meta) in std::mem::take(&mut f.defined) {
+            puts.push((table_key(&table), json(&*meta)));
+        }
+        // (and its drops' records: `txn::write_changes`)
+        puts.append(&mut f.puts);
+        lost.append(&mut f.deletes);
         // 4. An object flush becomes the next segment, and so does a file commit; inline flushes
         // all go into one (below).
         let filings = std::mem::take(&mut f.filed);
@@ -1342,7 +1378,7 @@ fn stamp_file(d: &mut DataFile, seg: u64, ms: u64) {
 
 // ---------------------------------------------------------------- encoding
 
-/// Batches as one Arrow IPC stream, ZSTD-compressed unless they hold under 1 KB of values: a row or
+/// Batches as one Arrow IPC stream, ZSTD-compressed unless they hold under 1 KB of values (or a page writes them): a row or
 /// two doesn't compress (Arrow then writes its buffers as they are anyway), and each stream makes a
 /// ZSTD context of its own, which cost a one-row batch 28–45 µs against 3–5 µs written plain. A batch
 /// is cut into a row slice per `SLICE` bytes of values, up to the node's partitions, and the slices are encoded
@@ -1377,7 +1413,10 @@ fn slices_here() -> usize {
 /// dictionaries, which a reader takes as replacements of the first.
 pub(crate) fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
     let values: usize = batches.iter().map(values_of).fold(0, usize::saturating_add);
-    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024).then_some(CompressionType::ZSTD))?;
+    // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
+    // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
+    // as for a page's spill, `optimize.rs`)
+    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024 && usize::BITS == 64).then_some(CompressionType::ZSTD))?;
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};

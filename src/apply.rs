@@ -479,9 +479,11 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
         put(Kind::named("schema"), &s, format!("CREATE SCHEMA {}", ident(&s)), None, None);
     }
     let materialized: BTreeMap<String, crate::views::View> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), v)).collect();
+    // (a materialized view kept by another record, a topic's feed: its table is that view's, not a table of its own)
+    let kept = crate::objects::kept_views(lake).await?;
     for (k, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
         let name = &k[2..];
-        let made = |n: &str| materialized.contains_key(n) || n.strip_suffix("_final").is_some_and(|v| materialized.contains_key(v));
+        let made = |n: &str| materialized.contains_key(n) || kept.contains_key(n) || n.strip_suffix("_final").is_some_and(|v| materialized.contains_key(v));
         if crate::sys::hidden(name) || made(name) || meta.ext.is_some() || meta.outside.is_some() {
             continue;
         }
@@ -506,6 +508,11 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
     for (name, v) in &materialized {
         let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(name)).await?;
         put(Kind::named("materialized view"), name, materialized_sql(&quoted(name), v, meta.as_ref()), None, None);
+    }
+    for (name, k) in &kept {
+        if let Some((sql, _)) = k.written(&quoted(name)) {
+            put(Kind::named("materialized view"), name, sql, None, None);
+        }
     }
     for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
         let name = &k[2..];
@@ -725,7 +732,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     let done: Vec<String> = lake.cat.scan::<u64>(&format!("dm/{}/", p.name), &format!("dm/{}0", p.name)).await?.into_iter().map(|(k, _)| k[4 + p.name.len()..].to_string()).collect();
     let (mut steps, mut refused) = (vec![], vec![]);
     let pending: Vec<&(String, String)> = p.migrations.iter().filter(|(f, _)| !done.contains(f)).collect();
-    let new = new_database(&all, !now.keys().any(|k| p.holds(k)));
+    let new = new_database(&all, &p.name, !now.keys().any(|k| p.holds(k)));
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
     let mut rebuilt: Vec<String> = vec![];
     for d in &p.objects {
@@ -878,15 +885,17 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     Ok(Plan { id: crate::users::sha256(&shown)[..16].to_string(), after, steps, refused, tests: p.tests.len(), objects, new })
 }
 
-/// Whether an apply makes a brand-new database: nothing in the project's schemas (`Project::holds`)
-/// and nothing applied, or only its first applies, which failed (run again, it finishes them). Such a
+/// Whether an apply makes a brand-new database for `project`: nothing in its schemas (`Project::holds`)
+/// and nothing of it applied, or only its first applies, which failed (run again, it finishes them). Such a
 /// database is made as the files are now: its migrations changed what older files made, so they are
-/// recorded as run, never run, and the project's seeds/ load into it once. A clone carries its base's
-/// rows and migrations: never new.
-fn new_database(all: &[Record], empty: bool) -> bool {
-    match all.is_empty() {
-        true => empty,
-        false => all.iter().all(|r| r.new && r.status != "ok" && r.status != "tests_failed"),
+/// recorded as run, never run, and the project's seeds/ load into it once. Only the project's own applies
+/// count: a second team's first apply to a database another team applies to is new to it. A clone carries
+/// its base's rows and migrations: never new.
+fn new_database(all: &[Record], project: &str, empty: bool) -> bool {
+    let mut mine = all.iter().filter(|r| r.project == project).peekable();
+    match mine.peek() {
+        None => empty,
+        Some(_) => mine.all(|r| r.new && r.status != "ok" && r.status != "tests_failed"),
     }
 }
 
@@ -1424,13 +1433,19 @@ mod tests {
 
     #[test]
     fn a_new_database_is_one_nothing_made() {
-        let r = |status: &str, new: bool| Record { status: status.into(), new, ..Default::default() };
-        assert!(new_database(&[], true));
-        assert!(!new_database(&[], false)); // (objects made by hand: its migrations run)
-        assert!(new_database(&[r("failed", true)], false)); // (a first apply that failed, run again)
-        assert!(!new_database(&[r("failed", true), r("ok", true)], false));
-        assert!(!new_database(&[r("tests_failed", true)], false)); // (applied: only its tests failed)
-        assert!(!new_database(&[r("failed", false)], false));
+        let r = |status: &str, new: bool| Record { project: "sales".into(), status: status.into(), new, ..Default::default() };
+        let n = |all: &[Record], empty: bool| new_database(all, "sales", empty);
+        assert!(n(&[], true));
+        assert!(!n(&[], false)); // (objects made by hand: its migrations run)
+        assert!(n(&[r("failed", true)], false)); // (a first apply that failed, run again)
+        assert!(!n(&[r("failed", true), r("ok", true)], false));
+        assert!(!n(&[r("tests_failed", true)], false)); // (applied: only its tests failed)
+        assert!(!n(&[r("failed", false)], false));
+        // (another team's applies to the database: this project's first apply is still new to it)
+        let core = Record { project: "core".into(), ..r("ok", true) };
+        assert!(new_database(&[core.clone()], "sales", true));
+        assert!(!new_database(&[core.clone(), r("ok", true)], "sales", true));
+        assert!(!new_database(&[core], "core", false));
     }
 
     #[test]
@@ -1517,5 +1532,33 @@ mod tests {
         assert_eq!(renames("alter table public.t rename to u"), [r("t", "u")]);
         assert_eq!(renames("ALTER TABLE a.t RENAME TO b.u"), [r("a.t", "b.u")]);
         assert_eq!(renames("ALTER TABLE t ADD COLUMN c INT"), Vec::<(String, String)>::new());
+    }
+
+    /// A materialized view over a topic is one, as an apply sees the database: not a table of that name, and its
+    /// statement the one written, so a second apply has nothing to do (it made it again, and was refused, before).
+    #[tokio::test]
+    async fn a_topic_fed_view_is_a_materialized_view() {
+        crate::auth::as_node(topic_fed()).await
+    }
+
+    async fn topic_fed() {
+        let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let none = (HashMap::new(), BTreeMap::new());
+        // (the topic by its table's name, as the front names it before the catalog sees the statement)
+        let topic = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["kafka://127.0.0.1:9/clicks".into()], format: "kafka".into(), options: BTreeMap::new() });
+        for (name, sql) in [
+            ("clicks", "CREATE MATERIALIZED VIEW clicks AS SELECT key, value FROM 'kafka://127.0.0.1:9/clicks'"),
+            ("late", "CREATE MATERIALIZED VIEW late WITH (start = 'latest') AS SELECT upper(value) AS v FROM 'kafka://127.0.0.1:9/clicks' WHERE key IS NOT NULL"),
+        ] {
+            let named = sql.replace("'kafka://127.0.0.1:9/clicks'", &format!("\"{topic}\""));
+            let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&named) else { panic!("{sql}") };
+            for d in ds {
+                crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await.unwrap();
+            }
+            let now = current(&lake).await.unwrap();
+            assert!(!now.contains_key(&format!("table {name}")), "{:?}", now.keys().collect::<Vec<_>>());
+            let shown = &now[&format!("materialized view {name}")].sql;
+            assert_eq!(fingerprint(shown, &none.0, &none.1), fingerprint(sql, &none.0, &none.1), "{shown}");
+        }
     }
 }

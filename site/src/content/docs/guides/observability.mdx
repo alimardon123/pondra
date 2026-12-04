@@ -104,6 +104,19 @@ FROM pondra.history WHERE class = 'read' AND at > now() - INTERVAL '7 days'
 GROUP BY fingerprint ORDER BY cpu_ms DESC LIMIT 5;
 ```
 
+Every statement also says the requests it made of the lake's bucket on its node, the ones a bucket bills and
+rate-limits: `object_reads` (a HEAD too), `object_lists`, `object_writes` and `object_deletes`. A commit's write of
+the log is the node's own, since one write carries many statements' commits, so it isn't in them; the node's totals
+are on `GET /metrics` as `pondra_object_requests_total`. A read spread over several nodes leaves them NULL: each
+member's are its own. `EXPLAIN ANALYZE` says a query's in a `Bucket requests` row. The statements that asked the
+bucket most this week:
+
+```sql
+SELECT fingerprint, count(*) AS runs, sum(object_reads + object_lists + object_writes + object_deletes) AS requests
+FROM pondra.history WHERE at > now() - INTERVAL '7 days'
+GROUP BY fingerprint ORDER BY requests DESC NULLS LAST LIMIT 5;
+```
+
 ## Slow statements keep their plan
 
 A statement slower than `PONDRA_SLOW_MS` (1000 ms by default) keeps its plan in its row. The plan shows
@@ -239,6 +252,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
 | `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
+| `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
 | `pondra_visible_segment` | gauge | newest log segment readable here |
 | `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |
 {/* /metrics */}
