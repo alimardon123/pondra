@@ -1,0 +1,5 @@
++1_614
+
+Iceberg's REST scan planning from the catalog's record (step 14c-1/2, #1186): the plan endpoint, pruning a scan's filter
+with the file statistics, and the plan's JSON. Measured on CI's web job (run of 041e37e0): 62,822,481 B, 1,598 B over the
+line of 62,820,883 B, when main had 16 B of room; so this change adds 1,614 B.

@@ -303,7 +303,7 @@ fn most_held() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_HELD_ROWS").max(1
 
 /// One run of a matches view (leader only, `views::emit_all`): steps of about `most_rows()` new rows each, back to back
 /// for `STEPS_FOR` while a step has more to do.
-pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<tokio::sync::Mutex<()>>, view: &str, v: &View, m: &Matches) -> Result<()> {
+pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<()> {
     let started = crate::clock::Instant::now(); // (a page's clock too: std's Instant has none there)
     while step(lake, _log, seq, lock, view, v, m).await? && started.elapsed() < STEPS_FOR {}
     Ok(())
@@ -313,7 +313,7 @@ pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock
 /// touches, run with their held rows; the matches the matcher decides, and each key's markers; and the writes of every
 /// producer in one flush, under the lake's lock. A step that finds nothing new commits nothing. Returns whether a next step
 /// should follow at once: the time this one decided up to is short of the watermark.
-async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<tokio::sync::Mutex<()>>, view: &str, v: &View, m: &Matches) -> Result<bool> {
+async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<bool> {
     let producer = format!("match:{view}");
     let late_producer = format!("{producer}$late");
     let w0: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);

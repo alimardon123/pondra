@@ -31,7 +31,7 @@ node node/run.rs 4
 node once.rs 2
 node page.rs 1
 node replica.rs 1
-node rerun.rs 5
+node rerun.rs 4
 node rights.rs 2
 node runs.rs 7
 node server.rs 1
