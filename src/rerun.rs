@@ -1157,7 +1157,7 @@ pub(crate) async fn worked(lake: &Lake, view: &str, v: &View, done: Option<u64>,
 /// commit has changed its table since `seen`, and its columns are the same). Else the run fails, and
 /// is tried again at its next turn (only another run of its own moves those rows: a leader's before
 /// this one, after a failover).
-async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex<()>, view: &str, r: &Rerun, done: Option<u64>, now: u64, c: Changed, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
+async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, r: &Rerun, done: Option<u64>, now: u64, c: Changed, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
     let (seen, old, new) = c.parts()?;
     let _guard = waiting(waited, lock.lock()).await;
     if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
@@ -1199,7 +1199,7 @@ async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, meta: &Arc
 }
 
 /// A run here (`run`).
-async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex<()>, view: &str, v: &View, turn: &Turn) -> Result<()> {
+async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, turn: &Turn) -> Result<()> {
     let (due, waited) = (turn.due, &turn.waited);
     let r = v.rerun.as_ref().context("not run again")?;
     // (each step's time since the run began, to stderr: where a slow view's runs go)

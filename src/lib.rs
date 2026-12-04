@@ -240,6 +240,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod keep_parquet;
 #[cfg(feature = "lake")] mod lake_scan;
 #[cfg(feature = "doors")] mod live;
+#[cfg(feature = "lake")] mod lake_lock;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod serve;
 #[cfg(feature = "doors")] mod served;

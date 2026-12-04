@@ -17531,6 +17531,65 @@ def begin():
     view = until(lambda: q("SELECT s, n FROM total"), [{"s": 20005, "n": 20}], secs=20)
     checks["8 clients' transfers, retried on 40001: the total kept, every transfer's history there"] = total() == {"s": 20005, "n": 20} and h["s"] == 0 and h["n"] == 4 + 2 * done[0] and not errors
     checks["…and the view following accounts == its query, after every commit"] = view == [{"s": 20005, "n": 20}]
+    # Group commit (ADR-067 §6, amended 12-02): transactions writing other rows share a flush, and a commit checked after one
+    # in flight still sees it. 16 clients committing one-row transactions of their own keys at once: fewer bucket writes than
+    # commits, every row there. Two transactions changing the same 12,000 rows (over LOCK_MAX: no row locks) at once: one
+    # commits, the other is 40001, no update lost. 8 transactions giving one UNIQUE value under 8 keys at once: one commits.
+    q("CREATE TABLE gc_rows (id BIGINT PRIMARY KEY, n BIGINT)")
+    q("INSERT INTO gc_rows SELECT value AS id, 0 AS n FROM range(0, 12000)")
+    q("CREATE TABLE gc_unique (id BIGINT PRIMARY KEY, code VARCHAR UNIQUE)")
+    obj_writes = lambda: metrics_of(A.port).get('pondra_object_requests_total{op="write"}', float("nan"))
+    stop, commits, gc_errors = time.time() + 3, [0] * 16, []
+    def one_row(k):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
+            i = 0
+            while time.time() < stop:
+                try:
+                    with c.cursor() as cur:
+                        cur.execute(f"UPDATE gc_rows SET n = n + 1 WHERE id = {k * 100 + i % 100}")
+                    c.commit()
+                    commits[k] += 1
+                except Exception as e:
+                    c.rollback(); gc_errors.append(str(e)[:200])
+                i += 1
+    before = obj_writes()
+    ts = [threading.Thread(target=one_row, args=(k,)) for k in range(16)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    writes, n = obj_writes() - before, q("SELECT sum(n) AS s FROM gc_rows")[0]["s"]
+    checks["group commit: 16 clients' one-row transactions at once, every one there, in fewer bucket writes than commits"] = \
+        n == sum(commits) > 100 and writes < 0.75 * sum(commits) and not gc_errors
+    barrier, ends = threading.Barrier(2), []
+    def whole_table(k):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
+            try:
+                c.execute("UPDATE gc_rows SET n = n + 1000")
+                barrier.wait(timeout=60)
+                c.commit()
+                ends.append("ok")
+            except psycopg.errors.SerializationFailure:
+                c.rollback(); ends.append("40001")
+            except Exception as e:
+                c.rollback(); ends.append(str(e)[:200])
+    ts = [threading.Thread(target=whole_table, args=(k,)) for k in range(2)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    checks["group commit: two transactions changing the same 12,000 rows (no row locks) commit at once: one commits, the other is 40001, no update lost"] = \
+        sorted(ends) == ["40001", "ok"] and q("SELECT sum(n) AS s FROM gc_rows")[0]["s"] == n + 12000 * 1000
+    barrier, ends = threading.Barrier(8), []
+    def same_code(k):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
+            try:
+                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")
+                barrier.wait(timeout=60)
+                c.commit()
+                ends.append("ok")
+            except psycopg.errors.UniqueViolation:
+                c.rollback(); ends.append("23505")
+            except Exception as e:
+                c.rollback(); ends.append(str(e)[:200])
+    ts = [threading.Thread(target=same_code, args=(k,)) for k in range(8)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    checks["group commit: 8 transactions giving one UNIQUE value under 8 keys commit at once: one commits, 7 are 23505"] = \
+        sorted(ends) == ["23505"] * 7 + ["ok"] and q("SELECT count(*) AS n FROM gc_unique") == [{"n": 1}]
     # Python: with con.transaction().
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
     import pondra

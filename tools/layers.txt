@@ -68,6 +68,7 @@ keep_parquet catalog
 kv catalog
 lake_files catalog
 lake_scan catalog
+lake_lock catalog
 log catalog
 manifest catalog
 members catalog
