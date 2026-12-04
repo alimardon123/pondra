@@ -3732,6 +3732,11 @@ BYKEY_VIEWS = {
     "latest": ("SELECT region, customer, amount, ts FROM (SELECT *, row_number() OVER (PARTITION BY region, customer ORDER BY ts DESC, amount DESC) AS rn FROM orders) WHERE rn <= 1", "region, customer"),
     "top3": ("SELECT region, customer, amount, place, by_coupon FROM (SELECT region, customer, amount, row_number() OVER (PARTITION BY region ORDER BY amount DESC, ts) AS place, "
              "sum(amount) OVER (PARTITION BY region, coupon) AS by_coupon FROM orders WHERE coupon IS NOT NULL) WHERE place <= 3", "region, place"),
+    # each key's first rows by a rank, or the first of all: kept from the change while rows are only added (`top.rs`)
+    "ranks": ("SELECT region, amount, r FROM (SELECT region, amount, rank() OVER (PARTITION BY region ORDER BY amount DESC) AS r FROM orders) WHERE r <= 3", "region, r, amount"),
+    "dense": ("SELECT region, customer, amount, d FROM (SELECT region, customer, amount, dense_rank() OVER (PARTITION BY region ORDER BY amount DESC) AS d FROM orders) WHERE d <= 2",
+              "region, d, amount, customer"),
+    "biggest": ("SELECT region, amount FROM orders ORDER BY amount DESC, region LIMIT 4", "amount, region"),
     # windows over a join on their key: each key's rows come from its rows of both tables
     "led": ("SELECT region, customer, amount, manager FROM (SELECT o.region, o.customer, o.amount, m.manager, "
             "row_number() OVER (PARTITION BY o.region ORDER BY o.amount DESC, o.ts, m.manager) AS place FROM orders o JOIN managers m ON o.region = m.region) WHERE place <= 2",
@@ -4026,7 +4031,9 @@ def bykey():
     the same isn't written again; one that changed keeps its row's id; views of it follow; listed in
     `pondra.flows` with why; SHOW CREATE gives back what makes it; what can't be kept by key refused
     by name. Windows partitioned by columns the view selects (the latest row of each key, a top three
-    of each, two windows sharing a key, a top two over a join on the key) are kept by key too."""
+    of each, two windows sharing a key, a top two over a join on the key) are kept by key too. Each key's
+    first rows by a rank (row_number, rank, dense_rank) and the first rows of all (ORDER BY … LIMIT) are
+    kept from the change while rows are only added, and from the table after an UPDATE or a DELETE."""
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=1).start()
     q = lambda s: sql(A.port, s)
@@ -4122,7 +4129,9 @@ def bykey():
         "pondra.flows: refresh 'by key' and why": listed["medians"]["refresh"] == "by key" and "median()" in listed["medians"]["reason"]
             and listed["regulars"]["refresh"] == "by key" and "DISTINCT" in listed["regulars"]["reason"] and "asked" in listed["totals"]["reason"]
             and listed["busy"]["refresh"] == "incremental"
-            and all(listed[n]["refresh"] == "by key" and "window" in listed[n]["reason"] for n in ("latest", "top3", "led")) and listed["led"]["follows"] == "orders, managers",
+            and all(listed[n]["refresh"] == "by key" and "window" in listed[n]["reason"] for n in ("latest", "top3", "led")) and listed["led"]["follows"] == "orders, managers"
+            and all("kept from the change" in listed[n]["reason"] for n in ("latest", "ranks", "dense", "biggest")) and "kept from the change" not in listed["top3"]["reason"]
+            and listed["biggest"]["refresh"] == "full",
         "SHOW CREATE gives back what makes it (refresh = 'by key' when asked)": "refresh = 'by key'" in shown and again,
         "a restart: the same rows, and it goes on": restarted and all(after_restart.values()),
         "by key asked, refused by name: ORDER BY across groups, a join, now(), a keyed source, a key not selected (a window's too), a window over every row, a join not on the windows' key, a keyed table joined, incremental asked, EMIT FINAL; a max over one is kept by key":
@@ -4342,7 +4351,7 @@ def schemas():
     q("CREATE TABLE dbo.named (a INT, b VARCHAR) AS VALUES (1, 'x'), (2, NULL)")
     named = q("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'named' ORDER BY ordinal_position")
     checks["CREATE TABLE … AS: the query's rows and columns, or the ones it names"] = (n("dbo.big") == 120000 and [c["column_name"] for c in cols] == ["id", "k", "v"]
-        and [c["column_name"] for c in named] == ["a", "b"] and named[0]["data_type"] == "Int32" and q("SELECT a, b FROM dbo.named ORDER BY a") == [{"a": 1, "b": "x"}, {"a": 2}]
+        and [c["column_name"] for c in named] == ["a", "b"] and named[0]["data_type"] == "INT" and q("SELECT a, b FROM dbo.named ORDER BY a") == [{"a": 1, "b": "x"}, {"a": 2}]
         and err("CREATE TABLE dbo.wrong (a INT) AS VALUES (1, 2)") is not None)
     q("CREATE TABLE dbo.cols (a INT, b VARCHAR, c DOUBLE)")
     q("INSERT INTO dbo.cols (c, a) VALUES (1.5, 1), (2.5, 2)")
@@ -7966,6 +7975,80 @@ def writes():
         print(got, left, view, delta, {k: v[:300] for k, v in refused.items()})
         sys.exit(1)
     return f"writes: PyIceberg and Pondra append through the Iceberg REST catalog, once each, views following: all {len(checks)} checks pass"
+
+
+def planned():
+    """Scan planning from the catalog (redesign step 14): /v1/config asks clients to plan on the server, and PyIceberg does,
+    through the follower. Every snapshot of a table read by id gives the rows the client's own planning of the written
+    manifests gives, and a filter's count too (each file's residual); a date's partition named as a date; the current
+    snapshot planned from the catalog's record, so with its manifests gone the plan still answers and the client's own
+    can't; a client's own setting (scan-planning-mode client) plans as before."""
+    import glob as g, pyarrow as pa
+    from pyiceberg.catalog import load_catalog
+    from pyiceberg.expressions import GreaterThanOrEqual
+    lake = new_lake()
+    a = Node(lake, A.port, tier_secs=0.5).start()
+    b = Node(lake, A.port + 1, tier_secs=0.5).start()
+    q = lambda s, port=A.port: sql(port, s)
+    io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
+          "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}
+    server = load_catalog("planned", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **io)
+    own = load_catalog("own", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **{"scan-planning-mode": "client", **io})
+    checks = {"PyIceberg plans on the server, as /v1/config asks; its own setting plans as before": server.supports_server_side_planning() and not own.supports_server_side_planning()}
+    q("CREATE TABLE p (id BIGINT, day DATE, name VARCHAR) WITH (partition_by = 'day', publish = 'iceberg')")
+    q("CREATE TABLE h (id BIGINT, ts TIMESTAMP, tag VARCHAR) WITH (partition_by = 'tag, day(ts)', publish = 'iceberg')")
+    snapshots = lambda t: len(_try(lambda: own.load_table(f"default.{t}").metadata.snapshots) or [])
+    for lo in (0, 100):  # (two of Pondra's own versions)
+        q(f"INSERT INTO p SELECT value, DATE '2024-01-30' + CAST(value % 3 AS INT), 'n' || value FROM generate_series({lo}, {lo + 99})")
+        q(f"INSERT INTO h SELECT value, TIMESTAMP '2024-01-30 10:00:00' + value * INTERVAL '7 hours', CASE WHEN value % 2 = 0 THEN 'x' ELSE 'y' END FROM generate_series({lo}, {lo + 99})")
+        q("CHECKPOINT")
+        until(lambda: (snapshots("p") > lo // 100, snapshots("h") > lo // 100), (True, True), 30)
+    server.load_table("default.p").append(pa.table({"id": pa.array([500, 501], pa.int64()), "day": pa.array([__import__("datetime").date(2024, 2, 9)] * 2), "name": ["their", "their"]}))
+    server.load_table("default.p").delete("id < 10")  # (copy-on-write: files taken out, a rewrite added)
+    q("DELETE FROM h WHERE id % 5 = 0")
+    q("CHECKPOINT")
+    want = {"p": q("SELECT count(*) AS n FROM p")[0]["n"], "h": q("SELECT count(*) AS n FROM h")[0]["n"]}
+    by_id = lambda tbl: sorted(tbl.to_pylist(), key=lambda r: r["id"])
+    current = lambda t: _try(lambda: server.load_table(f"default.{t}").scan().to_arrow().num_rows)
+    until(lambda: (current("p"), current("h")), (want["p"], want["h"]), 30)  # (the last version published)
+    same, counted = {}, {}
+    for t in ("p", "h"):
+        ts, tc = server.load_table(f"default.{t}"), own.load_table(f"default.{t}")
+        ids = [s.snapshot_id for s in tc.metadata.snapshots]
+        same[t] = (len(ids), all(by_id(ts.scan(snapshot_id=i).to_arrow()) == by_id(tc.scan(snapshot_id=i).to_arrow()) for i in ids))
+        flt = GreaterThanOrEqual("id", 150)  # (the first INSERT's files pruned from the server's plan)
+        counted[t] = (ts.scan(row_filter=flt).count(), tc.scan(row_filter=flt).count(), q(f"SELECT count(*) AS n FROM {t} WHERE id >= 150")[0]["n"])
+    checks["every snapshot of each table, read by id: the server's plan gives the rows the client's own planning of the manifests gives"] = \
+        all(n >= 3 and ok for n, ok in same.values())
+    checks["a filter's count: the files it can't match pruned, each other's residual the filter, so the count is the rows', as the client's own and Pondra's"] = \
+        all(len(set(c)) == 1 and c[0] > 0 for c in counted.values())
+    plan = call(A.port + 1, "POST", "/v1/namespaces/default/tables/p/plan", b"{}")
+    parts = {tuple(t["data-file"]["partition"]) for t in plan["file-scan-tasks"]}
+    hours = {tuple(t["data-file"]["partition"]) for t in call(A.port + 1, "POST", "/v1/namespaces/default/tables/h/plan", b"{}")["file-scan-tasks"]}
+    import re as _re
+    planned_with = lambda t, f: call(A.port + 1, "POST", f"/v1/namespaces/default/tables/{t}/plan", json.dumps({"filter": f}).encode())["file-scan-tasks"]
+    high, one_day = planned_with("p", {"type": "gt-eq", "term": "id", "value": 150}), planned_with("p", {"type": "eq", "term": "day", "value": "2024-01-31"})
+    either = planned_with("p", {"type": "or", "left": {"type": "eq", "term": "day", "value": "2024-01-31"}, "right": {"type": "not-eq", "term": "id", "value": 1}})
+    checks["a filter prunes the plan by the files' ranges and partitions; one it can't decide for every row (!= in an OR) keeps every file"] = \
+        0 < len(high) < len(plan["file-scan-tasks"]) and 0 < len(one_day) < len(plan["file-scan-tasks"]) and all(t["data-file"]["partition"] == ["2024-01-31"] for t in one_day) \
+        and len(either) == len(plan["file-scan-tasks"])
+    checks["a date's partition is named as a date, a day of a time as a date, a tag as itself"] = plan["status"] == "completed" and parts >= {("2024-01-30",), ("2024-02-09",)} \
+        and all(len(h) == 2 and h[0] in ("x", "y") and _re.fullmatch(r"\d{4}-\d{2}-\d{2}", h[1]) for h in hours)
+    if not A.s3:  # (the manifests of a table on disk, taken away: only the plan from the catalog's record still reads it)
+        avro = g.glob(f"{lake}/data/p/metadata/*.avro")
+        for f in avro:
+            os.remove(f)
+        planned_rows = _try(lambda: server.load_table("default.p").scan().to_arrow().num_rows)
+        theirs = _raises_text(lambda: own.load_table("default.p").scan().to_arrow())
+        checks["the current snapshot is planned from the catalog's record: its manifests gone, the plan still answers, the client's own planning can't"] = \
+            bool(avro) and planned_rows == want["p"] and bool(theirs)
+    [x.kill() for x in (a, b)]
+    ok = all(checks.values())
+    print(json.dumps({"planned": checks, "ok": ok}, indent=1))
+    if not ok:
+        print(want, same, counted, sorted(parts)[:5], sorted(hours)[:5], len(plan["file-scan-tasks"]), len(high), len(one_day), len(either))
+        sys.exit(1)
+    return f"planned: PyIceberg plans its scans on the server, from the catalog: all {len(checks)} checks pass"
 
 
 def adopted():
@@ -17531,6 +17614,65 @@ def begin():
     view = until(lambda: q("SELECT s, n FROM total"), [{"s": 20005, "n": 20}], secs=20)
     checks["8 clients' transfers, retried on 40001: the total kept, every transfer's history there"] = total() == {"s": 20005, "n": 20} and h["s"] == 0 and h["n"] == 4 + 2 * done[0] and not errors
     checks["…and the view following accounts == its query, after every commit"] = view == [{"s": 20005, "n": 20}]
+    # Group commit (ADR-067 §6, amended 12-02): transactions writing other rows share a flush, and a commit checked after one
+    # in flight still sees it. 16 clients committing one-row transactions of their own keys at once: fewer bucket writes than
+    # commits, every row there. Two transactions changing the same 12,000 rows (over LOCK_MAX: no row locks) at once: one
+    # commits, the other is 40001, no update lost. 8 transactions giving one UNIQUE value under 8 keys at once: one commits.
+    q("CREATE TABLE gc_rows (id BIGINT PRIMARY KEY, n BIGINT)")
+    q("INSERT INTO gc_rows SELECT value AS id, 0 AS n FROM range(0, 12000)")
+    q("CREATE TABLE gc_unique (id BIGINT PRIMARY KEY, code VARCHAR UNIQUE)")
+    obj_writes = lambda: metrics_of(A.port).get('pondra_object_requests_total{op="write"}', float("nan"))
+    stop, commits, gc_errors = time.time() + 3, [0] * 16, []
+    def one_row(k):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
+            i = 0
+            while time.time() < stop:
+                try:
+                    with c.cursor() as cur:
+                        cur.execute(f"UPDATE gc_rows SET n = n + 1 WHERE id = {k * 100 + i % 100}")
+                    c.commit()
+                    commits[k] += 1
+                except Exception as e:
+                    c.rollback(); gc_errors.append(str(e)[:200])
+                i += 1
+    before = obj_writes()
+    ts = [threading.Thread(target=one_row, args=(k,)) for k in range(16)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    writes, n = obj_writes() - before, q("SELECT sum(n) AS s FROM gc_rows")[0]["s"]
+    checks["group commit: 16 clients' one-row transactions at once, every one there, in fewer bucket writes than commits"] = \
+        n == sum(commits) > 100 and writes < 0.75 * sum(commits) and not gc_errors
+    barrier, ends = threading.Barrier(2), []
+    def whole_table(k):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
+            try:
+                c.execute("UPDATE gc_rows SET n = n + 1000")
+                barrier.wait(timeout=60)
+                c.commit()
+                ends.append("ok")
+            except psycopg.errors.SerializationFailure:
+                c.rollback(); ends.append("40001")
+            except Exception as e:
+                c.rollback(); ends.append(str(e)[:200])
+    ts = [threading.Thread(target=whole_table, args=(k,)) for k in range(2)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    checks["group commit: two transactions changing the same 12,000 rows (no row locks) commit at once: one commits, the other is 40001, no update lost"] = \
+        sorted(ends) == ["40001", "ok"] and q("SELECT sum(n) AS s FROM gc_rows")[0]["s"] == n + 12000 * 1000
+    barrier, ends = threading.Barrier(8), []
+    def same_code(k):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
+            try:
+                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")
+                barrier.wait(timeout=60)
+                c.commit()
+                ends.append("ok")
+            except psycopg.errors.UniqueViolation:
+                c.rollback(); ends.append("23505")
+            except Exception as e:
+                c.rollback(); ends.append(str(e)[:200])
+    ts = [threading.Thread(target=same_code, args=(k,)) for k in range(8)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    checks["group commit: 8 transactions giving one UNIQUE value under 8 keys commit at once: one commits, 7 are 23505"] = \
+        sorted(ends) == ["23505"] * 7 + ["ok"] and q("SELECT count(*) AS n FROM gc_unique") == [{"n": 1}]
     # Python: with con.transaction().
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
     import pondra
@@ -21130,9 +21272,9 @@ def sqla():
     info["catalog_postgres"] = [a[:2] + (a[2] if a[0] == 200 else a[2][:120],) for a in asked] + [port_rel, port_typ]
     # (pg_catalog.pg_class means only Postgres's catalog, so every request reads it; information_schema is DataFusion's
     # unless the request speaks Postgres)
-    checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (DataFusion's types), each asked twice; catalog=x 22023"] = \
+    checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (SQL's type names), each asked twice; catalog=x 22023"] = \
         all(a[0] == 200 and [list(r.values()) for r in a[2]] == port_rel for a in asked[:3]) and port_rel == [["dv", "r"]] \
-        and asked[3][2] == asked[5][2] == [{"data_type": "Int32"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
+        and asked[3][2] == asked[5][2] == [{"data_type": "INT"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
         and asked[6][:2] == (400, "22023")
 
     # VARCHAR(n) in Postgres's catalog, as Postgres 16 shows it: format_type with the length (atttypmod n + 4),
@@ -28180,7 +28322,8 @@ def sparksql():
             "any_value(CASE WHEN col = 3 THEN col END, true) AS d, "
             "listagg(CAST(col AS STRING), '-') WITHIN GROUP (ORDER BY col DESC) AS e, every(col > -1) AS f, percentile(col, 0.5) AS g, std(col) AS h "
             "FROM VALUES (NULL), (0), (1), (2), (3) AS tab(col)").collect()],
-        "regexp_replace": [list(r) for r in spark.sql("SELECT regexp_replace('100-200', '(\\\\d+)', '<$1>') AS a, regexp_replace('abcabc', 'b', 'X', 3) AS b").collect()],
+        "regexp_replace": [list(r) for r in spark.sql("SELECT regexp_replace('100-200', '(\\\\d+)', '<$1>') AS a, regexp_replace('abcabc', 'b', 'X', 3) AS b, "
+                                                      "regexp_replace(CAST(NULL AS STRING), 'b', 'X', 1) AS c, regexp_replace('abc', CAST(NULL AS STRING), 'X', 1) AS d").collect()],
         "window": [list(r) for r in spark.sql("SELECT col, count_if(col > 0) OVER (ORDER BY col) AS n FROM VALUES (1), (0), (2) AS tab(col) ORDER BY col").collect()],
         "F": [list(r) for r in one.select(F.locate("bar", F.lit("foobarbar"), 5), F.sort_array(F.array(F.lit(2), F.lit(1), F.lit(None)), asc=False),
                                           F.hex(F.encode(F.lit("é"), "UTF-16"))).collect()],
@@ -28192,7 +28335,7 @@ def sparksql():
     checks["Spark's functions that are Pondra's SQL around their arguments (lcase, locate and position, get, sort_array, equal_null, regexp_substr, regexp_replace of every match, count_if, first and last passing over NULLs, any_value, listagg WITHIN GROUP, every, percentile, std…) answer as Spark's through spark.sql, F and a window, one rule each; Spark's strings take its backslash escapes, and encode its charsets; Pondra's SQL has spark_count_if…"] = \
         isinstance(sr, dict) and sr["spark.sql"] == [["sparksql", 7, 4, None, ["b", "a", None], True, "Steven", "FEFF00E9", "n-n", "it's", 1]] \
         and len(sr["aggregates"]) == 1 and sr["aggregates"][0][:7] == [2, 2, 1, 3, "3-2-1-0", True, 1.5] and abs(sr["aggregates"][0][7] - 1.2909944487358056) < 1e-12 \
-        and sr["regexp_replace"] == [["<100>-<200>", "abcaXc"]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
+        and sr["regexp_replace"] == [["<100>-<200>", "abcaXc", None, None]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
         and sr["F names"] == ["locate(bar, foobarbar, 5)", "sort_array(array(2, 1, NULL), false)"] \
         and sr["Pondra's SQL"] == [{"n": 1, "f": 2, "l": "ab"}] and "locate takes 2 or 3 arguments, not 1" in sr["refused"]
     # (a select's generators, one rule for both doors: the node writes `spark_generator(kind, names, src)` out as the
@@ -28229,6 +28372,10 @@ def sparksql():
                                                  "to_xml(named_struct('a', 1, '_id', 'x')) AS t").collect()],
         "bad option": _raises_text(lambda: xd.select(F.to_xml(F.struct("k"), {"indent": ""})).collect()),
         "Pondra's SQL": q("SELECT spark_schema_of_xml('<p><a>x</a></p>') AS s"),
+        # (a document or a schema nested deeper than the readers recurse safely is refused, and the node answers on: 12-04 audit H5)
+        "too deep": [_raises_text(lambda: spark.sql(f"SELECT schema_of_xml('{'<a>' * 100_000}{'</a>' * 100_000}') AS s").collect()),
+                     _raises_text(lambda: xd.select(F.from_xml("v", "a " + "ARRAY<" * 100_000 + "INT" + ">" * 100_000)).collect()),
+                     q("SELECT 1 AS up")],
     })
     xm = got["xml"]
     checks["Spark's schema_of_xml infers a literal's schema (attributes as _name, text beside them as _VALUE, a repeated element an ARRAY), from_xml reads text as a schema (a DDL string, or schema_of_xml of a literal; text that isn't XML gives NULL fields), to_xml writes a struct a field a line: F's and spark.sql's are Spark's; Pondra's SQL has spark_schema_of_xml"] = \
@@ -28238,6 +28385,9 @@ def sparksql():
         and xm["to"] == ["<row>\n    <k>1</k>\n    <v>&lt;p&gt;&lt;a&gt;1&lt;/a&gt;&lt;a&gt;2&lt;/a&gt;&lt;b x='y'&gt;t&lt;/b&gt;&lt;/p&gt;</v>\n</row>", "<row>\n    <k>2</k>\n    <v>&lt;p&gt;</v>\n</row>", "<row>\n    <k>3</k>\n</row>"] \
         and xm["spark.sql"] == [["STRUCT<n: DOUBLE>", 1.5, '<ROW id="x">\n    <a>1</a>\n</ROW>']] and "indent" in xm["bad option"] \
         and xm["Pondra's SQL"] == [{"s": "STRUCT<a: STRING>"}]
+    checks["an XML document nested more than 256 elements deep, or a schema more than 512 types deep, is refused (54001) and the node answers on (12-04 audit H5)"] = \
+        isinstance(xm, dict) and "nests more than 256 elements deep" in xm["too deep"][0] and "nests more than 512 types deep" in xm["too deep"][1] \
+        and xm["too deep"][2] == [{"up": 1}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
@@ -28256,6 +28406,11 @@ def sparksql():
             texts = spark.createDataFrame([("2015-07-22 10:00:00",), ("2021-03-14 02:30:00",), ("2021-11-07 01:30:00",)], ["s"])
             ts = texts.select(F.to_timestamp("s").alias("ts"))
             parts = spark.createDataFrame([(2014, 12, 28, 6, 30, 45.887, "CET")], ["y", "mo", "d", "h", "mi", "s", "tz"])
+            # (a write's TIMESTAMP text reads in the zone as its queries do, through spark.sql's non-query path)
+            spark.sql("DROP TABLE IF EXISTS zone_writes")
+            spark.sql("CREATE TABLE zone_writes (ts TIMESTAMP)")
+            spark.sql("INSERT INTO zone_writes VALUES (TIMESTAMP '2024-01-01 10:00:00')")
+            ts2 = spark.createDataFrame([("2024-02-29 23:30:00",), ("2024-03-01 00:30:00",)], ["s"]).select(F.to_timestamp("s").alias("ts"))
             return {
                 "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
                 "rows": [str(r[0]) for r in ts.collect()],
@@ -28277,9 +28432,16 @@ def sparksql():
                 "selectExpr": [r[0] for r in texts.selectExpr("unix_seconds(to_timestamp(s)) AS e", "s").orderBy("s").collect()],
                 "filter": texts.filter("unix_seconds(to_timestamp(s)) = 1437584400").count(),
                 "today": spark.sql("SELECT current_date() AS d").collect()[0][0] == spark.range(1).select(F.current_date()).collect()[0][0],
+                # (the write read back in the zone; text or a date compared with a TIMESTAMP read there, as Spark reads them)
+                "write then read": [spark.sql("SELECT count(*) AS n FROM zone_writes WHERE ts = TIMESTAMP '2024-01-01 10:00:00'").collect()[0][0],
+                                    str(spark.sql("SELECT ts FROM zone_writes").collect()[0][0])],
+                "compared": [ts2.filter("ts >= '2024-03-01'").count(), ts2.filter(F.col("ts") >= "2024-03-01").count(),
+                             ts2.filter(F.col("ts").between("2024-03-01", "2024-03-02")).count(), ts2.filter("ts >= DATE '2024-03-01'").count(),
+                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count()],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
             }
         finally:
+            spark.sql("DROP TABLE IF EXISTS zone_writes")
             spark.conf.unset("spark.sql.session.timeZone")
             SparkSession._active = was
     got["session zone"] = tried(zoned)
@@ -28300,6 +28462,8 @@ def sparksql():
                                "2014-12-27 21:30:45.887000", "2024-01-01", "5"] \
         and sz["F.expr"] == [10, 3, 1] and sz["selectExpr"] == [1437584400, 1615717800, 1636273800] and sz["filter"] == 1 \
         and sz["today"] is True and sz["F's cast"] == "5"
+    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4)"] = \
+        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -31770,7 +31934,7 @@ def friendly():
         sql(A.port, "CREATE TABLE spelled (id INT64, amount NUMBER(10,2), n NUMBER, f FLOAT64)")
         cols = {r["column_name"]: r["data_type"] for r in sql(A.port, "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'spelled'")}
         checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: BIGINT, DOUBLE, DECIMAL(10,2), DECIMAL(38,0), TINYINT"] = \
-            typed == plain and len(plain[1]) > 0 and cols == {"id": "Int64", "amount": "Decimal128(10, 2)", "n": "Decimal128(38, 0)", "f": "Float64"}
+            typed == plain and len(plain[1]) > 0 and cols == {"id": "BIGINT", "amount": "DECIMAL(10, 2)", "n": "DECIMAL(38, 0)", "f": "DOUBLE"}
         if typed != plain or len(cols) != 4:
             failed["spelled types"] = {"ours": [typed[0], typed[1][:3]], "plain": [plain[0], plain[1][:3]], "cols": cols}
     except Exception as e:
@@ -35576,25 +35740,35 @@ def memorylake():
             print(f"memorylake: {name_}: {'OK' if good else 'FAIL'}")
 
 
-# About how long each section of `all` takes, in seconds, on CI's runner: the mean of two green runs, 40287278434
-# and 40308046188 (2026-10-26; `all` prints each one's time as it goes), doors from the second alone (205 s in the
-# first, 40 in the second and since). `--shard K/N` deals the sections out by it, so CI runs the suite in parts side
-# by side that end together. A section not listed counts as 5 s. (Dealt by the first run's table, the second's five
-# parts took 271 to 469 s, the last of them the run's last job; by this one, 402 to 421 s.)
-SECS = {"memory": 240, "patterns": 170, "matches": 120, "serverless": 175, "scale": 120, "waits": 95, "sso": 90, "hot": 88,
-        "stopped": 82, "fills_big": 45, "guesses": 45, "doors": 40, "crash": 38, "functions": 37, "backpressure": 35, "served": 33,
-        "server": 30, "kafkas": 29, "finals": 28, "kafka": 28, "pace": 25, "found": 24, "tails": 20, "load": 20,
-        "objects": 18, "live": 17, "refreshed": 15, "clouds": 15, "answers_big": 14, "users": 14, "workspace": 14,
-        "sso_flow": 14, "reader": 14, "lateral": 13, "catalogs": 12, "sealed": 12, "procedures": 12, "history": 12,
-        "sessions": 11, "clients": 11, "guard": 10, "followers": 10, "guarded": 10, "flows": 10, "files": 10,
-        "begin": 10, "cursors": 10, "columns": 10, "temps": 9, "alter": 9, "schemas": 8, "find": 8, "fills": 8,
-        "outside": 8, "clusters": 7, "windows": 7, "tiering": 7, "safety": 7, "fence": 7, "bykey": 7, "sequences": 6,
-        "plans": 6, "unique_doors": 6, "pkey": 6, "loads": 6, "ids": 6, "friendly": 6, "dedup": 6, "memorylake": 6}
+# About how long each section of `all` takes, in seconds, on CI's runner: the median over the five parts of six green runs
+# of 2026-12-04 (`all` prints each one's time as it goes; a section not run there keeps its older figure). `--shard K/N`
+# deals the sections out by it, so CI runs the suite in parts side by side that end together. A section not listed
+# counts as 5 s. (Dealt by the table of 2026-10-26, the parts took 3.5 to 9.3 minutes of sections, the longest the run's
+# last job in 16 of 24 pull requests' runs; by this one, about 6.7 each.)
+SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
+        "waits": 72, "serverless": 70, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
+        "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
+        "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
+        "load": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
+        "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
+        "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
+        "extensions": 9, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
+        "safety": 7, "schemas": 7, "sequences": 7, "sso_flow": 7, "sso_pg": 7, "windows": 7, "bykey": 6, "clouds": 6,
+        "dedup": 6, "dialects": 6, "find": 6, "friendly": 6, "guard": 6, "unique_doors": 6, "attached": 5, "ddlgaps": 5,
+        "first": 5, "memorylake": 5, "plans": 5, "scripts": 5, "tiering": 5, "use_path": 5, "across": 4, "finishes": 4,
+        "ids": 4, "jsons": 4, "registry": 4, "upsert": 4, "upserts": 4, "bi": 3, "changes": 3, "insert": 3, "minmax": 3,
+        "reached": 3, "sums": 3, "writes": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
+        "filecols": 2, "jsonedits": 2, "kept": 2, "max_memory": 2, "returning": 2, "sealed": 2, "streams": 2,
+        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "enums": 1, "facts": 1,
+        "flight": 1, "inets": 1, "jsonfns": 1, "layouts": 1, "max_rows": 1, "names": 1, "otherviews": 1, "owned": 1,
+        "point_upserts": 1, "pooled": 1, "prepared": 1, "read_only": 1, "remembered": 1, "renames": 1, "rewrites": 1,
+        "row_filters": 1, "signed": 1, "synced": 1, "transactions": 1, "uuids": 1, "variables": 1, "versions": 1,
+        "withwrites": 1}
 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -35603,7 +35777,12 @@ def all_tests():
         if t is load:
             A.secs = min(A.secs, 20)
         t0 = time.time()
-        out[t.__name__] = t()
+        try:
+            out[t.__name__] = t()
+        except SystemExit as e:
+            # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
+            # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
+            out[t.__name__] = e.code in (None, 0) or False
         print(f"harness all: {t.__name__} took {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     print(json.dumps(out, indent=1))
     # (a section that answers False failed: it printed its checks and went on, so the rest still run)
@@ -35795,7 +35974,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -35808,7 +35987,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

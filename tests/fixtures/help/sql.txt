@@ -1,0 +1,21 @@
+Run SQL straight against the lake, no server needed. Queries read the bucket (and local files: `SELECT * FROM 'x.parquet'`). Writes (CREATE TABLE, INSERT, UPDATE, DELETE) run here too; the leader records them — over HTTP, or through the bucket if this machine can't reach it — or this process does if nobody leads
+
+Usage: pondra sql [OPTIONS] <QUERY>
+
+Arguments:
+  <QUERY>  
+
+Options:
+      --lake <LAKE>      The lake: a folder, s3://bucket/prefix, or `:memory:` for one held in this process's memory for its statements (with none, `:memory:`: files are read as they are, and what is written is gone at the end) [alias: --dir]
+      --attach <ATTACH>  Other lakes to read as `name.table` (`name=dir`, repeatable)
+      --format <FORMAT>  How the answer is printed: `table` for people; for a program `agent` (columns once, rows as arrays, within 32 KB), `json`, `csv` or another format of `POST /sql?format=`, alone on stdout (what the statement printed goes to stderr) [default: table] [possible values: json, table, typed, arrow, csv, tsv, ndjson, parquet, xlsx, agent]
+  -h, --help             Print help
+
+Examples:
+  pondra sql "SELECT * FROM 'foods.csv' LIMIT 5"   # a file, with no lake
+  pondra sql "DESCRIBE 'foods.csv'"                # its columns and types
+  pondra sql --lake ./lake "CREATE TABLE foods AS SELECT * FROM 'foods.csv'"   # a write, kept in ./lake
+  pondra sql --lake ./lake "SELECT count(*) FROM foods"
+
+Every function a query can call: pondra sql "SELECT name, kind FROM pondra.functions WHERE name LIKE 'date%'"
+For agents: https://alimardon123.github.io/pondra/reference/agent-guide/
