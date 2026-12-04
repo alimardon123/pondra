@@ -830,7 +830,7 @@ impl TableProvider for HotFiles {
         // last copy of those files goes, with the query's plan. Here the scan lets go of its own copy.
         let (go, gate) = tokio::sync::oneshot::channel::<()>();
         let gate: LoadGate = futures::FutureExt::shared(gate);
-        let holder = Arc::new(Gate(go));
+        let holder = Arc::new(Gate::new(go));
         if !planned.is_empty() {
             // (planned from their entries: no footer is read to plan, and the opener reads each one it decodes)
             let table = crate::scan::own(|p| self.lake.full(p), &planned, &self.schema).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
@@ -882,8 +882,29 @@ type LoadGate = futures::future::Shared<tokio::sync::oneshot::Receiver<()>>;
 
 /// The sender a scan's loads wait for. Each file of the scan's plan holds an `Arc` of it (`gated`), so it goes when the
 /// last of those files goes: with the query's plan, after its streams have ended, or when an EXPLAIN or a failed query
-/// drops the plan.
-struct Gate(#[allow(dead_code)] tokio::sync::oneshot::Sender<()>); // (held, never read: its drop is the signal)
+/// drops the plan. A plan kept past its query lets it go sooner (`open_gates`).
+struct Gate(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>); // (held, never sent on: its going is the signal)
+
+impl Gate {
+    fn new(go: tokio::sync::oneshot::Sender<()>) -> Gate { Gate(std::sync::Mutex::new(Some(go))) }
+
+    /// Let the loads go now, whoever still holds the plan.
+    fn open(&self) { drop(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()); }
+}
+
+/// Let the loads of every scan in `plan` go (`Gate::open`), the plan kept. A spread query's member keeps its job's plan
+/// for a while after its last step ran there, for a step run again or a stand-in (`spmd::Job`), and the share of its
+/// files its scans had started to load waited until the job was forgotten, 30 s to a minute later: a query run again
+/// within that read its share from its files on every member but the coordinator (GCP 12-02, TPC-H q19 on 3 nodes: two
+/// members read 22 row groups of lineitem from files on the fourth run, the coordinator none).
+pub(crate) fn open_gates(plan: &Arc<dyn ExecutionPlan>) {
+    let _ = plan.apply(|node| {
+        if let Some(config) = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>()) {
+            config.file_groups.iter().flat_map(|g| g.iter()).filter_map(|f| f.extension::<Arc<Gate>>()).for_each(|g| g.open());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+}
 
 /// A file a scan reads as Parquet: no lineage, and no deleted rows to drop (`deletes`: the table's rows are read
 /// without them, as a keyed table's are not).
@@ -1805,7 +1826,7 @@ mod tests {
         let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema))).with_file_groups(groups).build();
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
         let (go, mut wait) = tokio::sync::oneshot::channel::<()>();
-        let gate = Arc::new(Gate(go));
+        let gate = Arc::new(Gate::new(go));
         let tagged = gated(plan.clone(), &gate).unwrap();
         drop(gate);
 
@@ -1822,5 +1843,17 @@ mod tests {
         assert!(matches!(wait.try_recv(), Err(TryRecvError::Empty)));
         drop(tagged);
         assert!(matches!(wait.try_recv(), Err(TryRecvError::Closed)));
+
+        // A plan kept past its query (a spread member's job) lets its loads go when told, though still held.
+        let groups = vec![FileGroup::new(vec![datafusion::datasource::listing::PartitionedFile::new("a.parquet", 10)])];
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)]))))).with_file_groups(groups).build();
+        let (go, mut wait) = tokio::sync::oneshot::channel::<()>();
+        let gate = Arc::new(Gate::new(go));
+        let kept = gated(DataSourceExec::from_data_source(config), &gate).unwrap();
+        drop(gate);
+        assert!(matches!(wait.try_recv(), Err(TryRecvError::Empty)));
+        open_gates(&kept);
+        assert!(matches!(wait.try_recv(), Err(TryRecvError::Closed)), "let go with the plan still held");
+        drop(kept);
     }
 }

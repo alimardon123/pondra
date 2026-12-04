@@ -1081,12 +1081,12 @@ impl TableProvider for Pruned {
                 self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope).await?
             }
         };
-        let Some((rows, bytes)) = self.share else { return Ok(plan) };
+        let Some((rows, _)) = self.share else { return Ok(plan) };
         // (with each column's distinct values and range, from the catalog: an aggregate over a
         // slice then knows it puts out a few groups, not a row per row — `guard.rs` weighs that)
         let stats = self.sized().0;
         let columns = Some(projection.unwrap_or(&all).iter().map(|&i| stats.column_statistics[i].clone()).collect());
-        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, bytes, self.range.as_ref().map(|r| r.column.clone()), columns)?))
+        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, self.range.as_ref().map(|r| r.column.clone()), columns)?))
     }
 }
 

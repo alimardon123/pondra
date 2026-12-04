@@ -469,6 +469,11 @@ impl datafusion::common::runtime::JoinSetTracer for Tracer {
         // (and its caller, as a task it spawns would lose it: a function that asks back mid-query, and an error's words, read
         // what the query's caller may, `rights::scope`; the node's own query stays the node's: `auth::carried`)
         let fut = crate::auth::carried(fut).boxed();
+        // (and the counter of its statement's bucket requests: a scan's reads in a task it spawns are the statement's, `requests.rs`)
+        let fut = match crate::requests::current() {
+            Some(r) => crate::requests::counting(r, fut).boxed(),
+            None => fut,
+        };
         let fut = match REQUEST.try_with(Arc::clone) {
             Ok(used) => charge(used, fut).boxed(),
             Err(_) => fut,
@@ -605,6 +610,12 @@ mod tests {
         assert!(ran(crate::auth::WHO.scope(token, async { TRACER.trace_future(whole()) }).await).await, "traced: its caller's");
         assert!(ran(crate::auth::as_node(async { TRACER.trace_future(whole()) }).await).await, "the node's own");
         assert!(!ran(TRACER.trace_future(whole())).await, "no caller: none");
+        // (and its statement's bucket requests: a read in the task it spawns counts to it)
+        let mine = crate::requests::Requests::within_current();
+        let read = || async { crate::requests::add(None, crate::requests::Kind::Read, 1); Box::new(()) as Box<dyn std::any::Any + Send> }.boxed();
+        tokio::spawn(crate::requests::counting(mine.clone(), async { TRACER.trace_future(read()) }).await).await.unwrap();
+        tokio::spawn(crate::requests::counting(mine.clone(), async { read() }).await).await.unwrap();
+        assert_eq!(mine.counts().reads, 1, "traced: its statement's; spawned as is: none");
     }
 
     #[test]

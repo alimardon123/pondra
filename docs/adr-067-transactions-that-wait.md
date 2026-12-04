@@ -206,7 +206,21 @@ round, DDL in a transaction was refused by name).
      a key one rename deletes and another puts is put, so `a → b, b → a` swaps them; each share changed once). DDL that
      runs at once runs the transaction's drops, then its renames (a swap through a name of its own), tables and ALTERs at
      once first. A view's rename runs at once.
-   - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
+   - **Amended 12-02 (step 10, T8: l3/step10-t8-ctas-plan.md):** CREATE TABLE … AS in a READ COMMITTED transaction is the
+     transaction's too (`txn::made_as`), but for a table that publishes (`write::stageable`; an identity column too, until T10), which
+     runs at once as below. Its rows go to files as the statement runs, as a CREATE TABLE … AS's do outside one (so no memory
+     limit, unlike a kept INSERT's or COPY's rows), into a table of a hidden name (`sys::staged`, a folder of its own) that
+     nobody else reads, which the transaction keeps as a rename of it to the name (`Renamed::made`): T3c's reads, renames on,
+     write first and COMMIT all apply. Its COMMIT is 42P07 if another session made the name meanwhile. Its end drops it,
+     unless the COMMIT named it, after the answer (`txn::Staged`); a node that stops first leaves it to the stale sweep
+     (`PONDRA_STAGED_SECS`). A DROP of it in the transaction forgets it.
+   - **Amended 12-02 (step 10, T10: l3/step10-t9-t10-plan.md):** a CREATE TABLE without a query that T1 can't keep (a key,
+     an identity, a constraint, partitions, a file format other than Parquet) is staged as T8's, empty; and so is a CREATE
+     TABLE … AS with an identity column. An identity's sequence is made with it under the name the table's would have
+     (`table_def_as` names it for the table it is staged for), visible to other sessions before COMMIT (unlike Postgres's),
+     and dropped with it at the transaction's end unless COMMIT named it (`seq::drop_owned`). Only a table that publishes
+     still runs at once.
+   - A `CREATE TABLE … AS SELECT` that runs at once (T8's exceptions above) runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
    - `CREATE TEMP TABLE` runs at once as it always did (the session's own, in memory); it gets the

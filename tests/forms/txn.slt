@@ -213,6 +213,75 @@ SELECT id, v FROM a ORDER BY id
 1 x
 3 kept
 
+# A CREATE TABLE … AS in a transaction is its own until COMMIT: its rows go to files at once, under a name nobody else
+# reads; ROLLBACK leaves no table, and COMMIT names it, with its rows.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c8 AS SELECT id, v FROM a
+
+query IT
+SELECT id, v FROM c8 ORDER BY id
+----
+1 x
+3 kept
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM c8
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c8 AS SELECT id, v FROM a WHERE id = 3
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM c8
+----
+3 kept
+
+# A CREATE TABLE with a key or an identity in a transaction is its own too: ROLLBACK leaves no table, COMMIT makes it, its
+# identity numbering from 1.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k10 (id serial PRIMARY KEY, v TEXT)
+
+query IT
+SELECT id, v FROM k10
+----
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM k10
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k10 (id serial PRIMARY KEY, v TEXT)
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO k10 (v) VALUES ('one')
+
+query IT
+SELECT id, v FROM k10
+----
+1 one
+
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.
 statement ok
@@ -244,3 +313,55 @@ SELECT id, v FROM a ORDER BY id
 ----
 1 x
 3 kept
+
+# The same swap by three renames in a transaction (alter.slt), the first's rows sent to files (a rename there and back
+# at once) and the second's after them still in the log: at COMMIT each name reads the rows of the table that has it now,
+# not those the other wrote under it before.
+statement ok
+CREATE TABLE pc (n INT)
+
+statement ok
+CREATE TABLE qc (n INT)
+
+statement ok
+INSERT INTO pc VALUES (1)
+
+statement ok
+ALTER TABLE pc RENAME TO pc0
+
+statement ok
+ALTER TABLE pc0 RENAME TO pc
+
+statement ok
+INSERT INTO qc VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE pc RENAME TO pc_tmp
+
+statement ok
+ALTER TABLE qc RENAME TO pc
+
+statement ok
+ALTER TABLE pc_tmp RENAME TO qc
+
+statement ok
+COMMIT
+
+query I
+SELECT n FROM qc
+----
+1
+
+query I
+SELECT n FROM pc
+----
+2
+
+statement ok
+DROP TABLE pc
+
+statement ok
+DROP TABLE qc
