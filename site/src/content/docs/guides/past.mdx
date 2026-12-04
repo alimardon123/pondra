@@ -124,6 +124,22 @@ node of that lake. With [`PONDRA_KEYED_PAST`](/pondra/reference/environment/) se
 keeps its past.
 </Aside>
 
+A client can read a whole query as of one moment, so every table it reads is read at that commit. In
+Python, `db.at(version=5)` (or `timestamp=…`, or `offset=-30`) gives a handle with `sql()` and `table()`; in
+JavaScript, `db.at({ version: 5 })`; in the CLI, `--at` (`--at -30` for 30 seconds back). A statement (an `INSERT`, a `SHOW`) is refused.
+
+```python
+print(db.at(version=v).sql("SELECT item, price FROM prices ORDER BY item").rows())
+```
+
+```js
+console.log(await db.at({ version: v }).sql("SELECT item, price FROM prices ORDER BY item"));
+```
+
+```sh
+pondra sql --lake lake --at 5 "SELECT item, price FROM prices ORDER BY item"
+```
+
 ## Put back what a change did
 
 `RESTORE TABLE t TO VERSION AS OF n` (or `TO TIMESTAMP AS OF '…'`) makes a table's rows what they were

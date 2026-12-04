@@ -2865,6 +2865,16 @@ def clients():
         and rows_x[0] == ("n", "s", "even", "half") and len(rows_x) == 12346 and rows_x[1] == (1, "r1", False, 0.5) and rows_x[-1] == (12345, "r12345", False, 6172.5)
     if not checks["downloads: CSV, TSV, JSON lines, Parquet and Excel, every row (12,345, past the console's 10,000), read back"]:
         print("downloads:", csv_lines[:2], len(csv_lines), tsv_lines[:2], len(nd), nd[-1:], pt.num_rows, rows_x[:2], len(rows_x), rows_x[-1:])
+    # db.at(version=n): a query and a table read at the first commit, and a statement refused (AT reads a query)
+    admin.sql("CREATE TABLE at_t (id BIGINT)")
+    writer.sql("INSERT INTO at_t VALUES (1), (2), (3)")
+    first = admin.sql("SELECT max(_version) AS v FROM at_t").rows()[0]["v"]
+    writer.sql("INSERT INTO at_t VALUES (4), (5)")
+    past = admin.at(version=first)
+    checks["db.at(version=n).sql: a query reads its table at that commit (the first commit's top 3 ids, descending)"] = \
+        past.sql("SELECT id FROM at_t ORDER BY id DESC LIMIT 3").rows() == [{"id": 3}, {"id": 2}, {"id": 1}]
+    checks["db.at(version=n).table: the table as that commit (3 rows, not the 5 it has now)"] = len(past.table("at_t").rows()) == 3
+    checks["db.at(version=n).sql refuses a statement: AT reads a query"] = "AT reads a query" in _raises_text(lambda: past.sql("INSERT INTO at_t VALUES (99)"))
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"clients": checks, "inbox_s": round(inbox_s, 2), "ok": ok}, indent=1))

@@ -173,6 +173,9 @@ pub(crate) enum Cmd {
         /// `json`, `csv` or another format of `POST /sql?format=`, alone on stdout (what the statement printed goes to stderr).
         #[arg(long, default_value = "table", value_parser = clap::builder::PossibleValuesParser::new(crate::answer::format_names()))]
         format: String,
+        /// Read the query as of a moment: a version (5), a time ('2026-12-01 10:00:00') or seconds back (-30).
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
         query: String,
     },
     /// Work out a view's measures by name: `pondra measures --lake lake sales revenue --by region`. Prints the query it
@@ -705,7 +708,8 @@ async fn run() -> anyhow::Result<()> {
             let at = at.as_deref().map(backup::instant).transpose()?;
             println!("{}", serde_json::to_string_pretty(&backup::restore(&from, &to, at, &node::native(false)).await?)?);
         }
-        Cmd::Sql { dir, query, attach: attached, format } if write::checkpoint(&query) => {
+        Cmd::Sql { dir, query, attach: attached, format, at } if write::checkpoint(&query) => {
+            let query = match &at { Some(at) => crate::past_names::at_query(&query, at)?, None => query };
             let dir = dir.unwrap_or_else(|| MEMORY.to_string());
             // (the leader's work: a node that runs the lake is asked; with nobody leading, this process leads for the
             // moment, as a one-off write does, tiers the log, writes the catalog down, and ends, so a lake no node
@@ -719,7 +723,8 @@ async fn run() -> anyhow::Result<()> {
                 _ => sql_on_guest(&dir, &query, &attached, &format).await?,
             }
         }
-        Cmd::Sql { dir, query, attach: attached, format } => {
+        Cmd::Sql { dir, query, attach: attached, format, at } => {
+            let query = match &at { Some(at) => crate::past_names::at_query(&query, at)?, None => query };
             if dir.is_none() && !statement::reads_only(&query) {
                 eprintln!("{NO_LAKE}"); // (once, before its answer: what it wrote is gone when it ends)
             }

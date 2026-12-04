@@ -204,6 +204,26 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
 
 const SHAPE: &str = "t AT (VERSION => n), AT (TIMESTAMP => t) or AT (OFFSET => -seconds)";
 
+/// A query read as of a moment, for `pondra sql --at` (and the clients' `at(…)`): `SELECT * FROM (sql) AT (…) AS q`. `at`
+/// is a version (`5`), seconds back (`-30`) or a time (`2026-12-01 10:00:00`). Only a query is read so: a statement, or
+/// several, is refused (0A000). Trailing whitespace and `;` are dropped first.
+pub fn at_query(sql: &str, at: &str) -> Result<String> {
+    static STRINGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?s)'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|/\*.*?\*/"#).unwrap());
+    static QUERY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\(*\s*(select|with|values|from|table)\b").unwrap());
+    let text = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+    let code = STRINGS.replace_all(text, " ");
+    if code.contains(';') || !QUERY.is_match(code.trim_start()) {
+        return Err(crate::codes::coded("0A000", "AT reads a query (SELECT, WITH, VALUES, FROM or TABLE) as of a moment, not this statement"));
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let moment = match at.strip_prefix('-') {
+        Some(n) if digits(n) => format!("OFFSET => -{n}"),
+        _ if digits(at) => format!("VERSION => {at}"),
+        _ => format!("TIMESTAMP => '{}'", at.replace('\'', "''")),
+    };
+    Ok(format!("SELECT * FROM ({text}\n) AT ({moment}) AS q")) // (on its own line: a query ending in a -- comment)
+}
+
 /// A `pondra_at(…)` in a FROM: its first argument, and its moment's kind and expression as written. None: not one.
 fn at_args(t: &ast::TableFactor) -> Result<Option<(&ast::Expr, String, String)>> {
     let ast::TableFactor::Table { name, args: Some(args), .. } = t else { return Ok(None) };
@@ -593,5 +613,22 @@ mod tests {
         assert!(!text.contains(&format!("\"{own}\"")), "its own AT by a name of its own, within the view: {text}");
         assert!(text.contains("AS a ") && text.contains("AS b)") && text.contains("(SELECT 1 AS id, 2 AS n) x "), "{text}");
         assert!(text.contains("JOIN w ON"), "a CTE's name as written: {text}");
+    }
+
+    /// `pondra sql --at`: a version, a time (its quotes doubled) or seconds back wrap a query; a statement, or several, is
+    /// refused (0A000).
+    #[test]
+    fn a_door_writes_at_around_a_query() {
+        assert_eq!(at_query("SELECT 1 ;  ", "5").unwrap(), "SELECT * FROM (SELECT 1\n) AT (VERSION => 5) AS q");
+        assert_eq!(at_query("SELECT 1", "2026-12-01 10:00:00").unwrap(), "SELECT * FROM (SELECT 1\n) AT (TIMESTAMP => '2026-12-01 10:00:00') AS q");
+        assert_eq!(at_query("SELECT 'it''s;x' AS a", "it's").unwrap(), "SELECT * FROM (SELECT 'it''s;x' AS a\n) AT (TIMESTAMP => 'it''s') AS q");
+        assert_eq!(at_query("select 1", "-30").unwrap(), "SELECT * FROM (select 1\n) AT (OFFSET => -30) AS q");
+        assert_eq!(at_query("(SELECT 1)", "1").unwrap(), "SELECT * FROM ((SELECT 1)\n) AT (VERSION => 1) AS q");
+        assert_eq!(at_query("SELECT 1 -- the first", "5").unwrap(), "SELECT * FROM (SELECT 1 -- the first\n) AT (VERSION => 5) AS q", "a comment at the end ends its line");
+        for sql in ["INSERT INTO t VALUES (1)", "SHOW TABLES", "SELECT 1; SELECT 2", "DESCRIBE t"] {
+            let e = at_query(sql, "5").unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+            assert!(e.to_string().contains("AT reads a query"), "{e}");
+        }
     }
 }
