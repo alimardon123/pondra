@@ -629,8 +629,13 @@ node with no tokens and no users. A user who signs in, a database's superuser to
 `value`, labelled `withheld=process`: under `pondra serve <folder>` the other databases' buckets and work are not theirs
 to see. `GET /metrics` leaves the same metrics out for that reader.
 
+On a cluster, `pondra.metrics` answers for every live member, each row's member in `node`: the node asked reads its
+own, and asks each other member for its own at once. `WHERE node = 'node-2:7000'` (or `node IN (…)`) asks only the
+members it names. A member that doesn't answer within two seconds gives no rows, and the statement's trace names it.
+
 | Column | Meaning |
 |---|---|
+| `node` | the member the row is of, as the cluster names it (`node-2:7000`); empty on a node alone, in a program's process or in a page |
 | `name` | the metric's name without `pondra_`: `object_requests_total` |
 | `kind` | `counter` (only grows from the node's start) or `gauge` (a level now) |
 | `labels` | a sample's labels as `name=value`, joined with `, ` (`op=write`; `bucket=…, lake=…`); null for none |
@@ -638,7 +643,7 @@ to see. `GET /metrics` leaves the same metrics out for that reader.
 | `help` | what it counts |
 
 ```sql
-SELECT labels, value FROM pondra.metrics WHERE name = 'object_requests_total' ORDER BY labels;
+SELECT node, labels, value FROM pondra.metrics WHERE name = 'object_requests_total' ORDER BY node, labels;
 ```
 
 <Aside type="caution">
