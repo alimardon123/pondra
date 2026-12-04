@@ -127,6 +127,20 @@ Where a transaction's 3 ms in the node go (`PONDRA_TRACE_PG=1`): `BEGIN` 0.05 ms
    every lease/3 (at most every 30 s, `upkeep`), so an idle session keeps them; a lapsed lease's
    locks are swept when a lock is taken and when `/stats` reads `row_locks`.
 
+   Group commit (amended 12-02): a `COMMIT` that writes rows alone (no table made, dropped, renamed or altered) takes a
+   turn of the lake's lock (`lake_lock::LakeLock::turn`), not the whole lock. Turns check one at a time, as the whole lock did:
+   the gate, the conflict check, the key and UNIQUE checks, and the flush queued in the log. Then the next turn's checks
+   start, and this one waits for its flush outside them, so the commits of transactions writing other rows share a flush
+   and a bucket write. A commit in flight is listed with the rows it writes (`Flown`: per table, the keys `conflicts`
+   checks); a later turn waits for one that writes a row of its own before it checks (`Turn::wait_rows`), and for any that
+   writes its table when its checks read more than its own rows (a UNIQUE's values, an ON CONFLICT's targets, a keyed
+   `COPY`'s rows: `Turn::wait_table`). So a check still sees every commit that could refuse it, as when each commit held
+   the lock through its flush. Its row locks and its gate are let go once its flush has landed, as before. Everything
+   else takes the whole lock (`LakeLock::lock`), which waits for the commits in flight to land, and no turn starts while it
+   waits: DDL, a change outside a transaction, a view's fill, tiering and a commit that defines a table see what they saw.
+   The sequencer's backpressure still pauses only while the lock is free or tiering's: a turn in flight holds it (shared),
+   so commits go on.
+
 7. **Outside a transaction, an `UPDATE` or `DELETE` of a keyed table is a transaction of its own.**
    It runs as `txn::autocommit`: one statement, READ COMMITTED, under an owner of its own (`auto-…`).
    It is no session's transaction: it has no entry in the book, takes no session and no lake lock.
@@ -206,7 +220,21 @@ round, DDL in a transaction was refused by name).
      a key one rename deletes and another puts is put, so `a → b, b → a` swaps them; each share changed once). DDL that
      runs at once runs the transaction's drops, then its renames (a swap through a name of its own), tables and ALTERs at
      once first. A view's rename runs at once.
-   - `CREATE TABLE … AS SELECT` runs both its steps at once, so dbt's incremental model
+   - **Amended 12-02 (step 10, T8: l3/step10-t8-ctas-plan.md):** CREATE TABLE … AS in a READ COMMITTED transaction is the
+     transaction's too (`txn::made_as`), but for a table that publishes (`write::stageable`; an identity column too, until T10), which
+     runs at once as below. Its rows go to files as the statement runs, as a CREATE TABLE … AS's do outside one (so no memory
+     limit, unlike a kept INSERT's or COPY's rows), into a table of a hidden name (`sys::staged`, a folder of its own) that
+     nobody else reads, which the transaction keeps as a rename of it to the name (`Renamed::made`): T3c's reads, renames on,
+     write first and COMMIT all apply. Its COMMIT is 42P07 if another session made the name meanwhile. Its end drops it,
+     unless the COMMIT named it, after the answer (`txn::Staged`); a node that stops first leaves it to the stale sweep
+     (`PONDRA_STAGED_SECS`). A DROP of it in the transaction forgets it.
+   - **Amended 12-02 (step 10, T10: l3/step10-t9-t10-plan.md):** a CREATE TABLE without a query that T1 can't keep (a key,
+     an identity, a constraint, partitions, a file format other than Parquet) is staged as T8's, empty; and so is a CREATE
+     TABLE … AS with an identity column. An identity's sequence is made with it under the name the table's would have
+     (`table_def_as` names it for the table it is staged for), visible to other sessions before COMMIT (unlike Postgres's),
+     and dropped with it at the transaction's end unless COMMIT named it (`seq::drop_owned`). Only a table that publishes
+     still runs at once.
+   - A `CREATE TABLE … AS SELECT` that runs at once (T8's exceptions above) runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
    - `CREATE TEMP TABLE` runs at once as it always did (the session's own, in memory); it gets the

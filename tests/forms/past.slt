@@ -45,3 +45,18 @@ CREATE VIEW pf AS SELECT v FROM 'pv.csv'
 
 statement error 0A000 keep no past
 SELECT * FROM pf AT (VERSION => 1)
+
+# A subquery and a CTE read AT (…) read each table and view in them at that one moment too, and one reading files is
+# refused by name.
+query II
+SELECT n, top FROM (SELECT count(*) AS n, max(v) AS top FROM pv) AT (VERSION => 1) AS q
+----
+1 1
+
+query II
+WITH c AS (SELECT v FROM p), m AS (SELECT count(*) AS n, max(v) AS top FROM c) SELECT n, top FROM m AT (VERSION => 1)
+----
+1 1
+
+statement error 0A000 keep no past
+SELECT * FROM (SELECT v FROM 'pv.csv') AT (VERSION => 1) AS q

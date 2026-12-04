@@ -89,8 +89,9 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           table with another company)), xlsx.rs (a download as an Excel workbook); round 32 fresh.rs (a view's plan kept from one write to
           the next); round 33 format.rs (the lake's format, ADR-039), drain.rs (stopping without
           dropping work), service.rs (`pondra service`: systemd, launchd, a Windows service;
-          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, its tables' at one moment: invariant 482), past_names.rs (its syntax, in every build) and history.rs (every
-          statement a row of `pondra.history`, slow ones with plans and traces, ADR-048); round 34
+          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, a subquery's and a CTE's, their tables' at one moment: invariant 482), past_names.rs (its syntax, in every build) and history.rs (every
+          statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
+          invariant 484); round 34
           friendly.rs (DuckDB's spellings, rewritten where SQL comes in: invariant 225), objects.rs
           (one registry of every kind of object: ADR-049, invariant 227), find.rs (`pondra.parts` and
           `pondra.find`: every part of every object, and one search of objects, parts and concepts;
@@ -3313,6 +3314,35 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
    one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
    `cargo test --lib few_groups::`
+482. **A view read AT (…) reads every table, materialized view and view in it at one moment** (`past::view`,
+   `past_names::at_moment`, `query::view_at`; V4 of the views design, his yes 12-02). `v AT (…)` is v's query as it is
+   now, its moment worked out once (a version as given, a time or an offset to the microsecond: `to_timestamp_micros`),
+   each table and materialized view it reads named `"at:…"` with that moment and `within` the view, each view in it
+   inlined and read the same way (8 deep); a table's own AT in it keeps its moment, under a name within the view too.
+   A name within a view is the view's alone: a reader's query that writes one is told there is no such table
+   (`past::table`), and the session registers each for the view's plan and takes it out after, guarded as a plain read
+   of the view guards its tables (a user granted the view alone is refused at its base table, as a plain read is). A
+   view that reads files or a topic, a temporary or system table, or another database's table by this lake's version
+   is refused, naming it (0A000). A subquery read AT (…) in a FROM (`(SELECT …) AT (…) AS q`) and a CTE read AT (…)
+   are read the same way: the text pass writes `pondra_at((SELECT …), …)`; a CTE's `pondra_at(c, …)` becomes that with
+   c and each CTE it reads as the query has them where it reads c (`past_names::ctes`, before the expander; a CTE's own
+   query sees the CTEs before it, a WITH RECURSIVE's all, and one reading itself AT (…) is refused); and the front's
+   last tree pass names it `"at:…"` with its query as every pass left it (`Spec::query`, `past_names::queries`). Each
+   table in it is guarded as a plain read of it is; a table's, view's or subquery's own AT in it keeps its moment
+   (`query::at_read`, which reads each name inside before registering any). `cargo test --lib past_names::
+   a_view_is_read_at_a_moment`; tests/forms/past.slt; `harness.py schemas`, `users` (W50)
+
+484. **A statement says the bucket requests it made** (`requests.rs`, the catalog's measure, his 12-02 pick). The lake's
+   store (`store::Counted`) counts each read (a HEAD too), list, write and delete into its node's metrics and into the
+   counter of the statement whose task makes it: `history::noted` sets a door's statement's (`pondra.history`'s
+   `object_reads`, `object_lists`, `object_writes`, `object_deletes`), and `App::run_query` a query's within it
+   (`EXPLAIN ANALYZE`'s `Bucket requests` row, one node's). Each counter adds to the one it runs within. It rides with
+   its task and the tasks DataFusion spawns (`oom`'s tracer); a multipart upload and a delete stream count to the
+   statement that began them, wherever they are polled. Work the node does on its own is the node's alone: a commit's
+   log flush (the sequencer's, one write for many statements' commits), the disk tier's fetches, the catalog store's
+   flushes and compactions, a follower's poll. A read spread over the nodes says none (NULL, no row): each member's are
+   its own. `cargo test --lib requests:: store::tests::a_request explain::tests::explain_analyze node::tests::explain_analyze`
+
 485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
    l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the
    whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
@@ -3324,18 +3354,6 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
-
-482. **A view read AT (…) reads every table, materialized view and view in it at one moment** (`past::view`,
-   `past_names::at_moment`, `query::view_at`; V4 of the views design, his yes 12-02). `v AT (…)` is v's query as it is
-   now, its moment worked out once (a version as given, a time or an offset to the microsecond: `to_timestamp_micros`),
-   each table and materialized view it reads named `"at:…"` with that moment and `within` the view, each view in it
-   inlined and read the same way (8 deep); a table's own AT in it keeps its moment, under a name within the view too.
-   A name within a view is the view's alone: a reader's query that writes one is told there is no such table
-   (`past::table`), and the session registers each for the view's plan and takes it out after, guarded as a plain read
-   of the view guards its tables (a user granted the view alone is refused at its base table, as a plain read is). A
-   view that reads files or a topic, a temporary or system table, or another database's table by this lake's version
-   is refused, naming it (0A000). `cargo test --lib past_names:: a_view_is_read_at_a_moment`; tests/forms/past.slt;
-   `harness.py schemas`, `users` (W50)
 
 ```bash
 cargo build --release

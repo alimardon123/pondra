@@ -24,6 +24,11 @@ use futures::TryStreamExt;
 
 const HISTORY: usize = 100; // snapshots (and metadata files) kept
 
+/// A snapshot's summary key for the version of ours its publish read (`delta::publish_named`'s `at`): the table as Pondra held
+/// it then, which the snapshot showed up to a tier round behind. A rollback to the snapshot restores that version
+/// (`rollback`; redesign step 14a). Kept with the snapshot, so it goes when the snapshot does.
+pub(crate) const OURS: &str = "pondra.version";
+
 /// The Iceberg metadata's records in the catalog (`records`).
 /// Iceberg's metadata a table publishes: open-format files Pondra writes but never reads (`store::Published`).
 pub fn metadata_file(path: &str) -> bool { path.contains("/metadata/") }
@@ -342,7 +347,7 @@ fn record_of(parts: &[Part], part: &str) -> Result<Vec<u8>> {
 
 /// The table's next Iceberg version, if its files changed (or `named`: another engine's commit
 /// is in them, and its version carries that engine's snapshot id); returns the new state to record.
-pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>) -> Result<Option<(String, Vec<u8>)>> {
+pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>, at: u64) -> Result<Option<(String, Vec<u8>)>> {
     let Some(fields) = fields(meta) else { return Ok(None) }; // a type Iceberg can't carry
     let Some(parts) = crate::delta::publishable(lake, meta).await? else { return Ok(None) };
     let cols = columns(meta);
@@ -363,7 +368,7 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
     }
     if st.uuid.is_empty() {
         // (a table another engine's staged create made keeps the uuid it was given: the job that made it, `iceberg_rest::made`)
-        st.uuid = meta.made_by.as_deref().and_then(|j| j.strip_prefix(MADE)).map_or_else(|| uuid::Uuid::new_v4().to_string(), String::from);
+        st.uuid = meta.made_by.as_deref().and_then(|j| j.strip_prefix(MADE)).map_or_else(|| crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg"), String::from);
     }
     let (dir, now, mut v) = (metadata_dir(meta.folder(table)), crate::log::now_ms(), st.version + 1);
     // (a version already there was written by an attempt that crashed before recording it: it's
@@ -461,7 +466,8 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
         _ => "overwrite",
     };
     let mut summary = named.map(|n| n.summary.clone()).unwrap_or_default(); // (the writer's own keys, `pondra.job` say)
-    for (k, val) in [("operation", op.to_string()), ("added-data-files", added.to_string()), ("total-data-files", files.to_string()), ("total-records", rows.to_string())] {
+    // (and the version of ours it stands for, `OURS`: what a rollback to it restores)
+    for (k, val) in [("operation", op.to_string()), ("added-data-files", added.to_string()), ("total-data-files", files.to_string()), ("total-records", rows.to_string()), (OURS, at.to_string())] {
         summary.insert(k.into(), val.into());
     }
     let mut snapshot = json!({"snapshot-id": id, "sequence-number": v, "timestamp-ms": now, "manifest-list": lake.full(&list), "schema-id": 0, "summary": summary});
@@ -1352,17 +1358,22 @@ pub(crate) fn bad(message: String) -> Refusal { refused(400, "BadRequestExceptio
 pub(crate) fn conflict(message: String) -> Refusal { refused(409, "CommitFailedException", message) }
 
 /// A rollback, main set to an older snapshot alone (Spark's `rollback_to_snapshot`, `set_current_snapshot`,
-/// `rollback_to_timestamp`; PyIceberg's `manage_snapshots`), as the snapshot and its time: the door takes it as Pondra's
-/// `RESTORE TABLE … TO TIMESTAMP AS OF` that time, the table as it was then (the Iceberg review's I6). None: the commit
-/// asks something else.
-pub(crate) fn rollback(meta: &Value, asked: &Value) -> Option<Result<(i64, i64), Refusal>> {
+/// `rollback_to_timestamp`; PyIceberg's `manage_snapshots`), as the snapshot and what the door restores for it, Pondra's
+/// `RESTORE TABLE … TO` that (the Iceberg review's I6): the version of ours the snapshot was published at (`OURS`, redesign
+/// step 14a), the table as Pondra held it then, which the snapshot showed up to a tier round behind; or, for a snapshot
+/// published before that was kept, its time. None: the commit asks something else.
+pub(crate) fn rollback(meta: &Value, asked: &Value) -> Option<Result<(i64, String), Refusal>> {
     let [u] = asked["updates"].as_array()?.as_slice() else { return None };
     if u["action"] != "set-snapshot-ref" || u["ref-name"] != "main" {
         return None;
     }
     let to = u["snapshot-id"].as_i64()?;
-    let at = meta["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"].as_i64() == Some(to)).and_then(|s| s["timestamp-ms"].as_i64());
-    Some(at.map(|ms| (to, ms)).ok_or_else(|| bad(format!("a rollback to snapshot {to}: not one the table lists (it lists those whose files are still there)"))))
+    let snapshot = meta["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"].as_i64() == Some(to));
+    let ours = snapshot.and_then(|s| s["summary"][OURS].as_str()?.parse::<u64>().ok()).map(|v| format!("VERSION AS OF {v}"));
+    // (to the end of that millisecond: a snapshot's time is when it was published, at or after its commit, which Pondra keeps
+    // to the microsecond)
+    let then = || snapshot.and_then(|s| s["timestamp-ms"].as_i64()).map(|ms| format!("TIMESTAMP AS OF to_timestamp_micros({})", ms * 1000 + 999));
+    Some(ours.or_else(then).map(|back| (to, back)).ok_or_else(|| bad(format!("a rollback to snapshot {to}: not one the table lists (it lists those whose files are still there)"))))
 }
 
 /// A commit that asks what Pondra's SQL does another way, refused naming that way (the Iceberg review's I6): a replace
@@ -1524,7 +1535,7 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
         }
     }
     if let (true, Some(to)) = (snapshots.is_empty(), main) {
-        return Err(bad(format!("a rollback to snapshot {to} in a transaction: Pondra takes a rollback on its own, as RESTORE TABLE {table} TO TIMESTAMP AS OF that snapshot's time (`rollback`), not with other changes")));
+        return Err(bad(format!("a rollback to snapshot {to} in a transaction: Pondra takes a rollback on its own, as RESTORE TABLE {table} TO the version that snapshot was published at (`rollback`), not with other changes")));
     }
     let s = snapshots.last().cloned().ok_or_else(|| bad("a commit with no snapshot: other engines append to Pondra's tables and change their rows".into()))?;
     let id = s["snapshot-id"].as_i64().ok_or_else(|| bad("a snapshot without its snapshot-id".into()))?;
@@ -1944,7 +1955,7 @@ mod tests {
             ..Default::default()
         };
         meta.files = vec![file("a", "2024-01-31", Some("d")), file("b", "2024-01-31", None), file("c", "2024-02-01", Some("d2"))];
-        let (_, state) = publish(&lake, "t", &meta, None).await.unwrap().unwrap();
+        let (_, state) = publish(&lake, "t", &meta, None, 1).await.unwrap().unwrap();
         let st: Published = serde_json::from_slice(&state).unwrap();
         let layout = Layout::of(&meta);
         let parts = in_step(&lake, "t", &meta, &st).await.unwrap().expect("the record is the version's");
@@ -2021,5 +2032,20 @@ mod tests {
         assert_eq!(last["file-scan-tasks"][0]["data-file"]["file-path"], "f4");
         assert!(last.get("status").is_none() && last.get("plan-tasks").is_none(), "a fetched page: its tasks alone");
         assert_eq!(paged(&tasks, 5, &scan, 0, 10, true).get("plan-tasks"), None, "one page: no tokens");
+    }
+
+    /// A rollback restores the version of ours its snapshot was published at; a snapshot published before that was kept, its
+    /// time; one the metadata doesn't list is refused; any other commit isn't a rollback (redesign step 14a).
+    #[test]
+    fn a_rollback_restores_the_version_its_snapshot_stands_for() {
+        let meta = json!({"snapshots": [
+            {"snapshot-id": 1, "timestamp-ms": 1_000, "summary": {"operation": "append"}},
+            {"snapshot-id": 2, "timestamp-ms": 2_000, "summary": {"operation": "append", OURS: "41"}}]});
+        let to = |id: i64| json!({"updates": [{"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": id}]});
+        let back = |id: i64| rollback(&meta, &to(id)).map(|r| r.map_err(|e| format!("{e:?}")));
+        assert_eq!(back(2), Some(Ok((2, "VERSION AS OF 41".to_string()))));
+        assert_eq!(back(1), Some(Ok((1, "TIMESTAMP AS OF to_timestamp_micros(1000999)".to_string()))), "published before: its time");
+        assert!(back(3).is_some_and(|r| r.is_err()), "not listed");
+        assert!(rollback(&meta, &json!({"updates": [{"action": "add-snapshot"}]})).is_none());
     }
 }

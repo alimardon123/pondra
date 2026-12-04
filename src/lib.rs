@@ -139,6 +139,7 @@ mod pg_casts;
 mod pg_trace;
 pub mod pg_bytea;
 mod lifted;
+mod type_names;
 mod one_row;
 mod set_all;
 mod optimize;
@@ -182,6 +183,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod branch;
 #[cfg(feature = "lake")] mod bridge;
 #[cfg(feature = "lake")] mod rerun;
+#[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
 #[cfg(feature = "lake")] mod auth;
@@ -239,6 +241,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod keep_parquet;
 #[cfg(feature = "lake")] mod lake_scan;
 #[cfg(feature = "doors")] mod live;
+#[cfg(feature = "lake")] mod lake_lock;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod serve;
 #[cfg(feature = "doors")] mod served;
@@ -265,6 +268,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
+#[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "doors")] pub mod library;
 #[cfg(feature = "lake")] mod pages;
@@ -391,8 +395,6 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &extension::EXT_HOST,
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
-        #[cfg(feature = "doors")]
-        &flight::FLIGHT,
     ];
     BUILT_IN
 }
