@@ -2402,15 +2402,29 @@ const KEYS_WAITED: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether streamed probe step `step` waits for its join's merged build keys before it reads (`join_filters::OfferExec`):
 /// when its build step runs at once with it (`segments`: the coordinator tells it once that step is in, `built`), and
-/// the plan expects the build side to fit a Bloom filter that drops much (2 M rows or fewer) and the probe side to be
-/// four times its size or more. The build then answers before long, and a probe filtered by it sends few of its rows.
+/// its plans say the wait pays (`worth_waiting`).
 fn waits(job: &Job, step: usize) -> bool {
     let Some(f) = job.filters.iter().find(|f| f.probe == step) else { return false };
-    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     let together = segments(&job.joins, job.exchanges.len()).iter().any(|r| r.contains(&f.build) && r.contains(&f.probe));
+    together && worth_waiting(&job.exchanges[f.build].plan, &job.exchanges[f.probe].plan)
+}
+
+/// Whether a probe step `probe` gains by waiting for the keys of build step `build`: the plans expect the build to fit
+/// a Bloom filter that drops much (2 M rows or fewer), the probe to be four times its size or more, and the build to
+/// keep at most half the rows of the tables it reads (`tables_rows`). The build then answers before long, and a probe joined
+/// on those tables' keys, as a fact table on a dimension's, drops half its rows or more. A build of a whole table
+/// passes every such probe row, and the probe would only have waited: TPC-H q13's all 1.5 M customers against its
+/// orders, 1.90 s at once without the wait and 2.60 s with it (3 nodes, SF10, 12-04).
+fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     // (computed down the plan: DataFusion 55's `partition_statistics` of a plan's top says nothing of its inputs)
-    let rows = |k: usize| StatisticsContext::new().compute(job.exchanges[k].plan.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied());
-    together && matches!((rows(f.build), rows(f.probe)), (Some(build), Some(probe)) if build <= 2_000_000 && probe >= build.saturating_mul(4))
+    let rows = |p: &Arc<dyn ExecutionPlan>| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied());
+    matches!((rows(build), rows(probe)), (Some(b), Some(p)) if b <= 2_000_000 && p >= b.saturating_mul(4) && b.saturating_mul(2) as u64 <= tables_rows(build))
+}
+
+/// The rows of the tables `plan` reads (its shares' and whole tables', before their filters: `ShareExec`).
+fn tables_rows(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+    plan.downcast_ref::<ShareExec>().map_or_else(|| plan.children().into_iter().map(tables_rows).sum(), |s| s.rows)
 }
 
 /// A shuffled job's session's switch for joins' filters (`enable_join_dynamic_filter_pushdown`), which its planning turns
@@ -2863,6 +2877,7 @@ pub struct ShareExec {
     input: Arc<dyn ExecutionPlan>,
     table: String,
     stats: Arc<datafusion::common::Statistics>,
+    rows: u64, // (the table's, before any filter: what a step's build keeps of what it reads, `worth_waiting`)
     whole: bool,
     range: Option<String>, // sliced by this column's ranges (`ranges.rs`)
     props: Arc<datafusion::physical_plan::PlanProperties>,
@@ -2893,7 +2908,7 @@ impl ShareExec {
     fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, whole: bool) -> ShareExec {
         let mut stats = datafusion::common::Statistics::new_unknown(&input.schema());
         stats.num_rows = datafusion::common::stats::Precision::Inexact(rows as usize);
-        ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), whole, range: None }
+        ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), rows, whole, range: None }
     }
 
     /// The input's properties, but no orders or constant columns: what a node's files happen to
@@ -2952,7 +2967,7 @@ impl ExecutionPlan for ShareExec {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(ShareExec { props: ShareExec::props(&children[0]), input: children[0].clone(), table: self.table.clone(), stats: self.stats.clone(), whole: self.whole, range: self.range.clone() }))
+        Ok(Arc::new(ShareExec { props: ShareExec::props(&children[0]), input: children[0].clone(), table: self.table.clone(), stats: self.stats.clone(), rows: self.rows, whole: self.whole, range: self.range.clone() }))
     }
     fn execute(&self, partition: usize, ctx: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> { self.input.execute(partition, ctx) }
     fn statistics_from_inputs(&self, _: &[Arc<datafusion::common::Statistics>], args: &datafusion::physical_plan::statistics::StatisticsArgs) -> datafusion::error::Result<Arc<datafusion::common::Statistics>> {
@@ -2977,7 +2992,7 @@ impl ExecutionPlan for ShareExec {
             false => Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(datafusion::physical_expr::utils::conjunction(left), self.input.clone())?) as Arc<dyn ExecutionPlan>,
         };
         let stats = self.filtered(datafusion::physical_expr::utils::conjunction(filters.clone()))?;
-        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), whole: self.whole, range: self.range.clone() };
+        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), rows: self.rows, whole: self.whole, range: self.range.clone() };
         Ok(FilterPushdownPropagation { filters: vec![PushedDown::Yes; filters.len()], updated_node: Some(Arc::new(share) as Arc<dyn ExecutionPlan>) })
     }
 }
@@ -3460,6 +3475,31 @@ mod tests {
             let over_keyed = datafusion::physical_plan::execution_plan::replace_children_if_necessary(counts.clone(), vec![keyed(counts.children()[0], l)?, keyed(counts.children()[1], r)?])?;
             assert_eq!(spread(&over_keyed, &mut vec![]), (partitions > 1).then_some(Spread::Keyed), "over {partitions} partitions");
         }
+        Ok(())
+    }
+
+    /// A probe step waits for its join's build keys only when the build keeps at most half the rows of the tables it reads
+    /// (`worth_waiting`): filtered customers against every order do (TPC-H q22), the whole customer table doesn't (q13: its
+    /// keys pass every order, and the orders' step only waited, 1.90 s at once without the wait and 2.60 s with it).
+    #[test]
+    fn a_probe_waits_for_a_filtered_builds_keys_but_not_for_a_whole_tables() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{col, lit, BinaryExpr};
+        use datafusion::physical_optimizer::{filter_pushdown::FilterPushdown, PhysicalOptimizerRule};
+        use datafusion::physical_plan::filter::FilterExec;
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false), Field::new("balance", DataType::Int64, false)]));
+        let share = |table: &str, rows| -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(ShareExec::new(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone()).with_partitions(2)), table, rows, None, None)?))
+        };
+        let orders = share("orders", 15_000_000)?;
+        let customers = share("customer", 1_500_000)?;
+        let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(Arc::new(BinaryExpr::new(col("balance", &schema)?, Operator::Gt, lit(0i64))), customers.clone())?);
+        let filtered = FilterPushdown::new().optimize(query, &Default::default())?;
+        assert_eq!(filtered.name(), "ShareExec", "the query's filter went into the share, as in a spread step");
+        assert!(worth_waiting(&filtered, &orders), "filtered customers (the filter's estimate, a fifth of them): the orders wait");
+        assert!(!worth_waiting(&customers, &orders), "every customer: the orders don't wait");
+        assert!(!worth_waiting(&filtered, &share("lineitem", 1_000_000)?), "a probe under four times the build doesn't");
         Ok(())
     }
 
