@@ -18457,16 +18457,16 @@ def begin():
             seen()
             c.execute(end)
         r = {}
-        n = names(f"{door}_{tag}")
+        n = names(f"t11_{door}_{tag}")  # (a suffix of its own: the blocks above end their names with the door and tag too)
         with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
             def inside():
-                r["own_inside"] = sorted(x[0] for x in c.execute(f"SELECT indexname FROM pg_indexes WHERE tablename LIKE '%{door}_{tag}'").fetchall())
-                r["other_before"] = listed(o, f"{door}_{tag}")
+                r["own_inside"] = sorted(x[0] for x in c.execute(f"SELECT indexname FROM pg_indexes WHERE tablename LIKE '%t11_{door}_{tag}'").fetchall())
+                r["other_before"] = listed(o, f"t11_{door}_{tag}")
             migrate(c, n, inside, "COMMIT")
-            r["other_after"] = listed(o, f"{door}_{tag}")
+            r["other_after"] = listed(o, f"t11_{door}_{tag}")
             r["rows"] = (sorted(x[0] for x in o.execute(f"SELECT email FROM {n['m']}").fetchall()), sorted(x[0] for x in o.execute(f"SELECT a FROM {n['p']}").fetchall()))
         # (ROLLBACK: nothing is left, and the lake's table count goes back once the hidden table of a CREATE TABLE … AS's kind is let go)
-        rb = f"{door}_{tag}_rb"
+        rb = f"t11_{door}_{tag}_rb"
         base = metrics_of(hp).get("pondra_tables")
         with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
             migrate(c, names(rb), lambda: None, "ROLLBACK")
@@ -18477,7 +18477,7 @@ def begin():
             time.sleep(0.1)
         r["rolled_count"] = metrics_of(hp).get("pondra_tables") == base
         # (an index another session takes meanwhile: its COMMIT refused with 42P07, nothing written)
-        e = names(f"{door}_{tag}_clash")
+        e = names(f"t11_{door}_{tag}_clash")
         q(f"CREATE TABLE {e['e']} (a INT)", hp)
         q(f"INSERT INTO {e['e']} VALUES (1)", hp)
         with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
@@ -18502,7 +18502,7 @@ def begin():
             c.execute("COMMIT")
         r["if_not_exists"] = (sum("already exists" in x for x in notes), sorted(x[0] for x in pgq(f"SELECT indexname FROM pg_indexes WHERE tablename = '{e['e']}'")))
         # (an index kept on a table the transaction drops: no index is left)
-        d = names(f"{door}_{tag}_drop")
+        d = names(f"t11_{door}_{tag}_drop")
         q(f"CREATE TABLE {d['d']} (a INT)", hp)
         with psycopg.connect(cs, autocommit=True) as c:
             c.execute("BEGIN")
