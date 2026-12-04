@@ -974,6 +974,10 @@ impl Backend {
         if other.is_some() {
             return refuse("COPY into an attached lake: INSERT INTO it instead");
         }
+        // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
+        if let Some(note) = Box::pin(crate::txn::renamed_first(&self.app, &table)).await.map_err(self.err())? {
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await;
+        }
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
             // (into a table this transaction made, which nobody else sees: made at once first, as before, `txn::made_at_once`)

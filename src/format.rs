@@ -41,10 +41,12 @@ use std::time::Duration;
 /// Parquet (`FORMATS`).
 /// 11: a keyed table's history files (`DataFile::until`, `TableMeta::versions`, step 5 I2), which a node from before takes
 /// for the table's own files, its old versions and deletes back in its rows (`HISTORY`, 11-30 audit H1).
-/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Schema::about`, `StoredView::own`,
-/// `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry again (`MEANING`, 12-01
-/// audit M8).
-pub const FORMAT: u32 = 12;
+/// 12: what a table, a view or a schema means, and a view's columns (`TableMeta::about`, `Finish::about`, `Schema::about`,
+/// `StoredView::own`, `StoredView::about`: semantic layer S1), which a node from before drops when it writes the entry
+/// again (`MEANING`, 12-01 audit M8).
+/// 13: a materialized view that moves at a schedule's ticks or after tasks (`Rerun::moves`, M17), which a node from before
+/// runs as its tables change and drops when it writes the view's entry again (`MOVES`).
+pub const FORMAT: u32 = 13;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -81,6 +83,11 @@ pub const HISTORY: u32 = 11;
 /// (`LISTS`) keeps whole. A lake moves to it only by `require`, when an object's own meaning or a question is first
 /// written.
 pub const MEANING: u32 = 12;
+
+/// The format whose materialized views may move at a schedule's ticks or after tasks (`SCHEDULE`, `AFTER`: `Rerun::moves`),
+/// which a node from before runs as its tables change and drops when it writes the view's entry again. A lake moves to it
+/// only by `require`, when such a view is first made.
+pub const MOVES: u32 = 13;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
