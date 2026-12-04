@@ -1534,11 +1534,13 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
 /// source is a GROUP BY view's table, whose old rows are its groups as they were) and with `new`, cut to those groups as
 /// a run by key cuts them (`semi`), in the table's columns as the view's query reads it. A key that doesn't trace to the
 /// table cuts nothing, so the view's rows of these may hold more groups: the caller keeps the touched ones.
-pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], at: u64) -> Result<Vec<RecordBatch>> {
-    let node = crate::auth::Principal::node().scope;
-    let ctx = session_for(lake, &v.sql, "", Some(at), &node).await?;
+pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
+    // its markers, is the source's own, read below as of `at`)
+    let planned = crate::sys::planned(&v.sql)?;
+    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
     kept_as_written(&ctx);
-    let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
+    let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
     let k = keyed(peeled(&plan)).context("a GROUP BY view's groups")?;
     let table = scan_of(&k.low).context("a GROUP BY view of one table")?;
     let LogicalPlan::TableScan(t) = table else { bail!("a GROUP BY view of one table") };
@@ -1570,7 +1572,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
     }
     let touched = scan(touched)?;
     // (the source as of `at`, with its system columns, but the old rows; then the new ones)
-    let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&v.source)), "", Some(at), &node).await?;
+    let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&v.source)), "", Some(at), scope).await?;
     let then = sys.table(table_ref(&v.source)).await?.alias("__then")?;
     let by: Vec<String> = match src.merge.is_empty() {
         true => vec![ROW_ID.to_string()],
@@ -1580,7 +1582,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
     let kept = match gone.is_empty() {
         true => then,
         false => {
-            let ids = sys.read_batches(gone)?.select(by.iter().map(|c| ident(c)).collect())?.alias("__old")?;
+            let ids = sys.read_batches(gone)?.select(by.iter().map(|c| ident(c)).collect::<Vec<_>>())?.alias("__old")?;
             let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some("__old"), c)))).collect();
             then.join_on(ids, JoinType::LeftAnti, on)?
         }

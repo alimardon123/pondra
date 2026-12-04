@@ -96,10 +96,12 @@ UPDATE/DELETE` on an append table:
   alone: `View::ids`, decided when it is made) carries each source row's `_row_id` and
   `_created_at` through its query (`carry`: a column appended to every projection of its plan),
   and drops its rows of old versions into `{view}$deleted` — so it is changed exactly as its
-  source is. Everything else can't take a row back: a view that emits windows or sessions once, one
-  that keeps a min or max, one that reads another table (it would find that table as it is now,
-  not as it was), and streaming tasks. While one of them follows a table, a change of the table
-  is refused, with the reason (`views::can_follow`).
+  source is. A GROUP BY view that can't subtract (a min or max, no count, an unsigned sum) has
+  the groups the change touches worked out again from the source as of the change, in the same
+  commit, behind markers in its table (M18a, `views::rework`, format 13). What can't follow at
+  all: a view that emits windows or sessions once, one that reads another table (it would find
+  that table as it is now, not as it was), and streaming tasks. While one of them follows a
+  table, a change of the table is refused, with the reason (`views::can_follow`).
 - **The change feed** (`change::feed`) is Delta's change data feed: each row with its system
   columns and `_change_type` — `insert`, `update_preimage`, `update_postimage`, `delete` (a keyed
   table: `upsert`, `delete`) — commit by commit, old versions first. `GET /watch/{t}?changes=true`

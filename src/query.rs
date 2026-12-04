@@ -1145,7 +1145,8 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         // Markers (`_reset`, `views::rework`): a key's newest leaves out its rows up to that commit, and itself; a fold or a
         // merge that keeps markers (`keep_deleted`) keeps it beside the row of what is past it, to leave out what older
         // files hold.
-        let on = meta.key.iter().map(|k| format!("r.{} IS NOT DISTINCT FROM z.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
+        // (each in brackets: the parser reads all that follows `IS NOT DISTINCT FROM` as its right side, ANDs too)
+        let on = meta.key.iter().map(|k| format!("(r.{} IS NOT DISTINCT FROM z.{})", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
         let newest = format!("SELECT {key}, max({r}) AS \"__reset\" FROM \"{raw_table}\" WHERE {r} IS NOT NULL GROUP BY {key}", r = q(RESET));
         let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR CAST(r.\"_ord\" / {} AS BIGINT) > z.\"__reset\")", 1u64 << crate::log::ORD_BITS, r = q(RESET));
         let rows = format!("SELECT r.* FROM \"{raw_table}\" r LEFT JOIN ({newest}) z ON {on} WHERE {}", match keep_deleted {

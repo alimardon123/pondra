@@ -5618,7 +5618,7 @@ def changes():
     at once lose none; a retried job applies once. A row-by-row view and an adding-up one follow
     every change; the change feed (MCP `changes`, `/watch?changes=true`) replays to the same rows,
     each old version as it was; a spread query over the changed tables == one node. Keyed tables
-    keep a row's id through an UPDATE and a MERGE. What can't follow a change is refused."""
+    keep a row's id through an UPDATE and a MERGE. A view keeping a max or min works the groups a change touches out again; what can't follow is refused."""
     import deltalake
     lake, rnd = new_lake(), random.Random(19)
     env = {"PONDRA_PURGE_ROWS": "1"}
@@ -5794,13 +5794,26 @@ def changes():
     n_big = q("SELECT count(*) AS n, sum(v) AS s FROM big")[0]
     expect_n = sum(1 for i in range(1, 120001) if not (i % 20000 % 50 >= 45 or i % 20000 % 50 == 20))
     checks["spread over three nodes == one node, over the changed tables"] = all(a == b and ran for a, b, ran in spread) and n_big["n"] == expect_n
-    # views: what can't follow is refused; a view's table isn't changed by hand
-    q("CREATE MATERIALIZED VIEW top AS SELECT owner, max(bal) AS m FROM acct GROUP BY owner")
-    refused = [err("UPDATE acct SET bal = 0 WHERE id = 1"), err("UPDATE rich SET bal = 0"), err("UPDATE acct SET _row_id = 1"),
+    # views: a change under a view keeping a max goes through, and the view works the owners it touched out again
+    # (M18a), on any node, while tiering folds its table; a view's table isn't changed by hand
+    q("CREATE MATERIALIZED VIEW top AS SELECT owner, max(bal) AS m, min(bal) AS l, count(*) AS n FROM acct GROUP BY owner")
+    def tops():
+        out = {}
+        for o, b in model.values():
+            t = out.setdefault(o, [b, b, 0])
+            t[0], t[1], t[2] = max(t[0], b), min(t[1], b), t[2] + 1
+        return [{"owner": o, "m": t[0], "l": t[1], "n": t[2]} for o, t in sorted(out.items())]
+    under = []
+    for step in range(12):
+        rnd.choice([insert, update, reown, delete, merge])(rnd.randrange(3))
+        if step % 4 == 3:
+            under.append(until(lambda: q("SELECT owner, m, l, n FROM top ORDER BY owner", rnd.randrange(3)), tops(), 10) == tops())
+    refused = [err("UPDATE rich SET bal = 0"), err("UPDATE acct SET _row_id = 1"),
                err("MERGE INTO acct t USING (VALUES (1, 'x', 1.0), (1, 'y', 2.0)) AS s(id, owner, bal) ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal")]
     q("DROP MATERIALIZED VIEW top")
-    checks["refused: a change under a view keeping a max; a view's table; a system column; a MERGE matching a row twice"] = \
-        "view top (keeps a min or max)" in (refused[0] or "") and "view's" in (refused[1] or "") and all(refused[2:]) and until(table, want(), 10) == want()
+    checks["a change under a view keeping a max and a min goes through: the view == its query on every node, while tiering (M18a)"] = all(under)
+    checks["refused: a view's table; a system column; a MERGE matching a row twice"] = \
+        "view's" in (refused[0] or "") and all(refused[1:]) and until(table, want(), 10) == want()
     # keyed tables: an UPDATE keeps the row's id; MERGE updates, inserts and deletes
     q("CREATE TABLE kv (k BIGINT, v BIGINT, _deleted BOOLEAN, PRIMARY KEY (k))")
     q("INSERT INTO kv (k, v, _deleted) VALUES (1, 10, false), (2, 20, false)")

@@ -1808,7 +1808,7 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
     let producer = format!("emit:{view}");
     let from: Option<i64> = lake.cat.get(&open_key(view)).await?;
     let (t, by, at) = (quoted(&s.time), s.keys.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", "), |us: i64| format!("to_timestamp_micros({us})"));
-    let on = s.keys.iter().map(|k| format!("e.{0} IS NOT DISTINCT FROM l.{0}", quoted(k))).collect::<Vec<_>>().join(" AND ");
+    let on = s.keys.iter().map(|k| format!("(e.{0} IS NOT DISTINCT FROM l.{0})", quoted(k))).collect::<Vec<_>>().join(" AND ");
     let gap = format!("INTERVAL '{} seconds'", s.gap_secs);
     let (recent, since) = from.map_or_else(Default::default, |f| (format!(" WHERE session_end > {}", at(f)), format!(" AND e.{t} >= {}", at(f))));
     let sql = format!(
@@ -1858,6 +1858,7 @@ pub async fn can_follow(lake: &Lake, table: &str, append: bool) -> Result<()> {
 /// What follows `table` and can't take its rows' changes, and why: its views, what follows them
 /// (a flow: a row-by-row view's rows change as its source's do; a GROUP BY view's partial rows
 /// taken back arrive as new ones), and its tasks.
+#[cfg(test)]
 pub(crate) async fn cannot_follow(lake: &Lake, table: &str, append: bool) -> Result<Vec<String>> { Ok(follows(lake, table, append).await?.0) }
 
 /// `cannot_follow`'s list, and the GROUP BY views a change of `table`'s rows works groups of out again (`rework`), with
@@ -1948,10 +1949,14 @@ pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMet
     Ok(out)
 }
 
-/// The view's query as planned: what it reads is its definition's, whoever asks (the node's own scope).
+/// The view's query as planned, its source read as a plain table (how the source keeps its rows, a GROUP BY view's
+/// combining read with its markers, is the source's own): what it reads is its definition's, whoever asks (the node's
+/// own scope).
 async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
     let planned = crate::sys::planned(&v.sql)?;
-    Ok(crate::engine::sql(&session_for(lake, &planned, "", None, &crate::auth::Principal::node().scope).await?, &planned).await?.into_unoptimized_plan())
+    let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
+    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, &crate::auth::Principal::node().scope).await?;
+    Ok(crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan())
 }
 
 /// Does a view read its source alone, row by row: projections and filters over one table, no
@@ -2058,7 +2063,7 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     use datafusion::arrow::array::{new_null_array, Int64Array};
     use datafusion::arrow::compute::{concat_batches, filter_record_batch, not};
     ensure!(meta.resets, "{target} doesn't take markers yet (`views::can_follow` marks it before the change)");
-    let at = lake.visible();
+    let (at, node) = (lake.visible(), crate::auth::Principal::node().scope); // (the view's own work)
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
     // (the groups, as the view's table keys them: its rows of the old rows and of the new)
     let mut touched = vec![];
@@ -2069,7 +2074,7 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     let touched = concat_batches(&schema, &touched)?;
     let keys = touched.project(&meta.key.iter().map(|k| schema.index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
     let among = |b: &RecordBatch| -> Result<RecordBatch> { Ok(filter_record_batch(b, &not(&crate::constraints::absent(b, &keys, &meta.key)?)?)?) };
-    let now = view_rows(lake, v, meta, &crate::rerun::after_change(lake, v, &src, old, new, at).await?, false).await?;
+    let now = view_rows(lake, v, meta, &crate::rerun::after_change(lake, v, &src, old, new, at, &node).await?, false).await?;
     let now = among(&now)?;
     // (each group once: a group the old and the new rows both touch is one marker)
     let marks = {
@@ -2088,16 +2093,16 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     })).collect::<Result<Vec<_>>>()?;
     let marks = RecordBatch::try_new(marked, columns)?;
     let was = match followed {
-        true => Some(among(&cast_rows(lake, target, meta, at).await?)?),
+        true => Some(among(&cast_rows(lake, target, meta, at, &node).await?)?),
         false => None,
     };
     Ok((marks, now, was))
 }
 
 /// A view's rows as of commit `at`, in its table's columns.
-async fn cast_rows(lake: &Lake, view: &str, meta: &TableMeta, at: u64) -> Result<RecordBatch> {
+async fn cast_rows(lake: &Lake, view: &str, meta: &TableMeta, at: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
     let sql = format!("SELECT * FROM {}", crate::write::sql_name(view));
-    let ctx = session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope).await?;
+    let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
     let rows = ctx.sql(&sql).await?.collect().await?;
     let schema = meta.schema()?;
     let rows = rows.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?;
@@ -2797,8 +2802,8 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
     if now <= done {
         return Ok(());
     }
-    let (a, b) = (&j.tables[0], &j.tables[1]);
-    let rows = session_for(lake, &format!("SELECT {VERSION} FROM {a}, {b}"), "", Some(now), &crate::auth::Principal::node().scope).await?; // (with their system columns)
+    let (a, b, node) = (&j.tables[0], &j.tables[1], crate::auth::Principal::node().scope); // (the view's own work)
+    let rows = session_for(lake, &format!("SELECT {VERSION} FROM {a}, {b}"), "", Some(now), &node).await?; // (with their system columns)
     let (new_a, new_b) = (versions(&rows, a, Some(done), now).await?.collect().await?, versions(&rows, b, Some(done), now).await?.collect().await?);
     if new_a.iter().chain(&new_b).all(|b| b.num_rows() == 0) {
         return Ok(()); // (nothing new on either side: no run, no commit)
@@ -2828,7 +2833,7 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
         }
         // The view's SQL over the fresh rows of one table and the other's rows, each with its own
         // columns only (the system columns stay out of the view's `*`).
-        let ctx = session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await?;
+        let ctx = session_for(lake, &v.sql, "", Some(now), &node).await?;
         for (i, df) in [(fresh, rows.read_batches(fresh_rows.clone())?), (other_i, other.clone())] {
             let t = &j.tables[i];
             let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;

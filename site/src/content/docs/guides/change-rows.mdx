@@ -396,24 +396,32 @@ UPDATE orders SET qty = 9 WHERE id = 1;
 
 `tea_orders` now holds order 1 with `qty` 9. Change an order's `item` and it leaves the view or joins it.
 
-Some views can't take a row back: one that keeps a `min` or `max`, one that emits windows or sessions,
-one that joins another table, and streaming tasks. While one of them reads a table, a change that takes
-rows back is refused, with the reason. Drop the view, or make it one that adds up. A change that matches
-no row isn't refused: an `UPDATE` or `DELETE` that matches nothing answers `0`, and a `MERGE` that only
-inserts is followed as an `INSERT`.
+A view that keeps a `min` or `max` (or adds up without a `count(*)`) can't take a row back, so the
+change works the groups it touches out again from the table, in the change's own commit:
 
-```python
-db.sql("CREATE MATERIALIZED VIEW biggest AS SELECT item, max(qty) AS most FROM orders GROUP BY item")
-try:
-    db.sql("UPDATE orders SET qty = 1 WHERE id = 3")
-except Exception as e:
-    print(e)
-db.sql("DROP VIEW biggest")
+```sql
+CREATE MATERIALIZED VIEW biggest AS SELECT item, max(qty) AS most FROM orders GROUP BY item;
+UPDATE orders SET qty = 1 WHERE id = 1;
+SELECT * FROM biggest ORDER BY item;
 ```
 
 ```text
-409: orders's rows can't change while these follow it: view biggest (keeps a min or max). Drop them first, or change a copy of the table
++------+------+
+| item | most |
++------+------+
+| tea  | 2    |
++------+------+
 ```
+
+Order 1 held the biggest `tea`, so `tea` is worked out again from the orders it has now. An `INSERT`
+costs no more than before: only a change that takes rows back works its groups out again.
+
+Some views can't follow a change: one that emits windows, sessions or matches once, one that pairs two
+streams' rows as they arrive, a `GROUP BY` view that joins another table (it would find that table as it
+is now, not as it was), and streaming tasks. While one of them reads a table, a change that takes rows
+back is refused with SQLSTATE `2BP01`, naming the view and why. Drop the view, or change a copy of the
+table. A change that matches no row isn't refused: an `UPDATE` or `DELETE` that matches nothing answers
+`0`, and a `MERGE` that only inserts is followed as an `INSERT`.
 
 A merge table takes `INSERT`s only. Its rows add up as they are read: that covers a table with `MERGE`
 columns, and a `GROUP BY` view's table. `UPDATE` and `DELETE` on one are refused with SQLSTATE `0A000`, so
