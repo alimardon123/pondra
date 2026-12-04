@@ -435,7 +435,7 @@ async fn replaced(app: &crate::app::App, who: &crate::auth::Principal, target: &
             }))
         })
     };
-    let replaced = crate::replace::replacing_with(&run, lake, &c, name, &job, false, &mut |_: &str| {}, &who.scope, fill).await;
+    let replaced = crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c), name, &job, false, &mut |_: &str| {}, &who.scope, fill).await;
     if let Err(e) = replaced {
         let filled = said.lock().unwrap().take();
         return Err(match filled {
@@ -619,14 +619,15 @@ async fn rename(axum::extract::State(app): axum::extract::State<crate::app::App>
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// A table: its current metadata file, and what it says.
+/// A table: its current metadata file, and what it says, its snapshots reaching back to those a writer that lost a race
+/// may have started from (`iceberg::served`).
 async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Reply {
     // (no such table, when its namespace isn't one either: an engine then reads `t.files` as the
     // metadata table `files` of `t`, as Spark does)
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(&crate::text::join(&schema, &table))).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Other))?; // (a user's: an engine reads the whole files; one it doesn't know of is no such table, `Scope::knows`)
-    Ok(axum::Json(loaded(&lake, &crate::text::join(&schema, &table)).await.map_err(|_| no_table())?))
+    Ok(axum::Json(crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms).await.map_err(|_| no_table())?))
 }
 
 /// `POST /v1/namespaces/{ns}/tables/{table}`: another engine's commit. Its files become the
@@ -659,16 +660,13 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::app::App>
     }
     instead(&name, &asked).map_err(door)?;
     if let Some(to) = rollback(&current["metadata"], &asked) {
-        let (id, ms) = to.map_err(door)?;
+        let (id, back) = to.map_err(door)?;
         requirements(&current["metadata"], &asked).map_err(door)?;
         if current["metadata"]["current-snapshot-id"].as_i64() == Some(id) {
             return Ok(axum::Json(current)); // (main is there already)
         }
         let target = sql_name(&app, &parts, &lake, &schema, &table);
-        // (to the end of that millisecond: a snapshot's time is when it was published, at or after its commit, which
-        // Pondra keeps to the microsecond)
-        let us = ms * 1000 + 999;
-        let restore = format!("RESTORE TABLE {target} TO TIMESTAMP AS OF to_timestamp_micros({us})");
+        let restore = format!("RESTORE TABLE {target} TO {back}");
         // (as the host reads it: RESTORE is a MERGE from the table AT (…), `past.rs`)
         let asking = crate::host::Asking::of(&lake, &who.scope);
         let merge = crate::front::expand(&asking, &restore, &std::collections::HashMap::new()).await.map_err(|e| bad(crate::ext::said(&e)))?;

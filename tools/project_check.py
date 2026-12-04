@@ -8,7 +8,8 @@
   records the migration instead of running it, and loads the seed;
 - a materialized view changed is made again with what follows it;
 - a failed test fails the apply; a plan shown before someone else applied is refused;
-- another project can't change this one's objects; a pipeline in YAML or Python under objects/ is refused by name (1.1);
+- another project can't change this one's objects; a second project's first apply loads its seeds, and its view over a
+  topic applied again has nothing to change; a pipeline in YAML or Python under objects/ is refused by name (1.1);
 - `pondra export` of prod, applied into an empty database, exports the same;
 - `pondra login` with no URL: the project's server;
 - `pondra apply test`: a clone made once and kept; `--fresh` makes it again; a name nobody declared is a branch of prod;
@@ -58,6 +59,11 @@ if sys.argv[1:3] == ["repo", "view"]:
     print("acme/sales")
 elif sys.argv[1:] == ["api", "user", "-q", ".id"]:
     print(42)
+elif len(sys.argv) == 5 and sys.argv[1] == "api" and sys.argv[2].endswith("/deployment-branch-policies"):
+    # (the policies POSTed to this environment before: ci init names main once)
+    told = [json.loads(line) for line in open(os.environ["FAKE_GH_LOG"])]
+    if any(c["args"][:4] == ["api", "-X", "POST", sys.argv[2]] for c in told):
+        print(json.loads(next(c["stdin"] for c in told if c["args"][:4] == ["api", "-X", "POST", sys.argv[2]]))["name"])
 """
 
 
@@ -300,6 +306,22 @@ def project_check(bin, work, port, checks):
     other = {"pondra.toml": '[project]\nname = "crm"\n', "objects/o.sql": "CREATE VIEW sales.big AS SELECT 1 AS x;\n"}
     p = call("POST", "/db/prod/plan", {"files": other})
     checks["another project declaring this one's view: refused, naming its owner"] = any("project sales's" in r for r in p["plan"]["refused"])
+
+    # A second project in the database: its first apply is new to it, so its seed loads (another project's applies
+    # made it look old before), and a materialized view over a topic is one there (it was a table to the plan, and
+    # made again, refused, at every apply), so applied again it has nothing to change.
+    events = {"pondra.toml": '[project]\nname = "events"\n', "seeds/001-kinds.sql": "INSERT INTO events.kinds VALUES ('click'), ('view');\n",
+              "objects/events.sql": "CREATE SCHEMA events;\nCREATE TABLE events.kinds (k VARCHAR);\n"
+              "CREATE MATERIALIZED VIEW events.clicks AS SELECT key, value FROM 'kafka://127.0.0.1:9/clicks';\n"}
+    try:
+        made, again = [call("POST", "/db/prod/apply", {"files": events, "env": "prod"}) for _ in range(2)]
+    except RuntimeError as e:
+        made, again = {"error": str(e)}, {}
+    second = made.get("ok") is True and rows("prod", "SELECT count(*) FROM events.kinds") == [(2,)] and again.get("ok") is True \
+        and again.get("steps") == [] and rows("prod", "SELECT kind FROM pondra.objects WHERE name = 'clicks'") == [("materialized view",)]
+    checks["a second project's first apply: its seed loaded; a view over a topic applied again: nothing to change"] = second
+    if not second:
+        checks["(second project)"] = [made, again]
 
     # A pipeline or a dashboard in YAML, and a pipeline in Python, come in 1.1: a plan of the folder refuses each by its
     # name, rather than skipping it and then reading it differently in 1.1.
@@ -561,15 +583,16 @@ def project_check(bin, work, port, checks):
         except urllib.error.HTTPError as e:
             return e.code
 
-    # [env.test] on the branches' server: its CI user is dev's, so PONDRA_TEST_TOKEN is the same token.
+    # [env.test] on the branches' server. Its CI user is ci_test, not dev's ci: ci's token is in every pull request's
+    # job, and the user that makes test owns it.
     ci_toml = open(os.path.join(proj, "pondra.toml")).read()
-    write("pondra.toml", ci_toml + '\n[env.test]\nclone = "prod"\n')
+    write("pondra.toml", ci_toml + '\n[env.test]\nclone = "prod"\nvalues = { big = 100 }\n')
     pondra("ci", "init")
     ours = open(wf_path).read()
     jobs = yaml.safe_load(ours)["jobs"]  # (PyYAML reads the key `on` as True: the jobs are read under `jobs`)
     checks["pondra ci init: the workflow written, with a test job (pondra.toml has [env.test]) and prod after it"] = \
         set(jobs) == {"pull-request", "closed", "test", "prod"} and jobs["test"]["env"]["PONDRA_TOKEN"] == "${{ secrets.PONDRA_TEST_TOKEN }}" \
-        and jobs["prod"].get("needs") == "test" and jobs["prod"]["environment"] == "prod"
+        and jobs["test"].get("environment") == "test" and jobs["prod"].get("needs") == "test" and jobs["prod"]["environment"] == "prod"
     pr_runs, closed_runs = runs(jobs["pull-request"]), runs(jobs["closed"])
     checks["pondra ci init: a pull request applies pr-N --fresh and diffs it; closed drops only pr-N's database (no BRANCH env, no branch -d of the head ref)"] = \
         "pondra apply pr-${{ github.event.number }} --fresh" in pr_runs and "pondra diff pr-${{ github.event.number }} >> \"$GITHUB_STEP_SUMMARY\"" in pr_runs \
@@ -580,20 +603,39 @@ def project_check(bin, work, port, checks):
     checks["pondra ci init: prod is protected in pondra.toml, under [env.prod]"] = \
         tomllib.loads(open(os.path.join(proj, "pondra.toml")).read()).get("env", {}).get("prod", {}).get("protected") is True
     granted = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
-    checks["pondra ci init: ci and ci_prod made on prod, with CLONE and APPLY on prod (pondra.grants)"] = \
-        ("ci", "CLONE", "database", "prod") in granted and ("ci_prod", "APPLY", "database", "prod") in granted
-    dev_tok, test_tok = given("secret", "set", "PONDRA_DEV_TOKEN"), given("secret", "set", "PONDRA_TEST_TOKEN")
+    checks["pondra ci init: ci, ci_test and ci_prod made on prod, with CLONE, CLONE and APPLY on prod (pondra.grants)"] = \
+        ("ci", "CLONE", "database", "prod") in granted and ("ci_test", "CLONE", "database", "prod") in granted \
+        and ("ci_prod", "APPLY", "database", "prod") in granted
+    dev_tok = given("secret", "set", "PONDRA_DEV_TOKEN")
+    # (where a pull request could read it, a repository secret, before 12-03: the checks below run with it then, to fail)
+    test_tok = given("secret", "set", "PONDRA_TEST_TOKEN", "--env", "test") or given("secret", "set", "PONDRA_TEST_TOKEN")
     prod_tok = given("secret", "set", "PONDRA_PROD_TOKEN", "--env", "prod")
-    checks["pondra ci init: GitHub's secrets PONDRA_DEV_TOKEN, PONDRA_TEST_TOKEN (dev's token) and PONDRA_PROD_TOKEN (in prod) set through gh, each a pt_ token on standard input"] = \
-        all(t and t.startswith("pt_") for t in (dev_tok, prod_tok)) and test_tok == dev_tok
+    checks["pondra ci init: the repository's one secret is PONDRA_DEV_TOKEN; PONDRA_TEST_TOKEN is test's environment's and PONDRA_PROD_TOKEN prod's, each a pt_ token of its own on standard input"] = \
+        all(t and t.startswith("pt_") for t in (dev_tok, test_tok, prod_tok)) and len({dev_tok, test_tok, prod_tok}) == 3 \
+        and given("secret", "set", "PONDRA_TEST_TOKEN") is None and given("secret", "set", "PONDRA_TEST_TOKEN", "--env", "test") == test_tok
     checks["pondra ci init: no token in gh's arguments (they go on standard input, where ps can't see them)"] = \
         not any("pt_" in a for c in gh_calls() for a in c["args"])
-    env_put = [c for c in gh_calls() if c["args"][:3] == ["api", "-X", "PUT"]]
-    checks["pondra ci init: the prod environment set through gh, reviewed by gh's user (id 42), the body on standard input"] = \
-        len(env_put) == 1 and env_put[0]["args"][3] == "repos/acme/sales/environments/prod" \
-        and json.loads(env_put[0]["stdin"]) == {"reviewers": [{"type": "User", "id": 42}]}
-    checks["pondra ci init: the tokens work: PONDRA_DEV_TOKEN is ci on prod, PONDRA_PROD_TOKEN is ci_prod"] = \
-        whoami(dev_tok) == "ci" and whoami(prod_tok) == "ci_prod"
+    env_put = {c["args"][3]: json.loads(c["stdin"]) for c in gh_calls() if c["args"][:3] == ["api", "-X", "PUT"]}
+    main_only = {"protected_branches": False, "custom_branch_policies": True}
+    checks["pondra ci init: the test and prod environments set through gh for jobs of main alone, prod reviewed by gh's user (id 42), the bodies on standard input"] = \
+        env_put == {"repos/acme/sales/environments/test": {"deployment_branch_policy": main_only},
+                    "repos/acme/sales/environments/prod": {"deployment_branch_policy": main_only, "reviewers": [{"type": "User", "id": 42}]}} \
+        and all(json.loads(given("api", "-X", "POST", f"repos/acme/sales/environments/{e}/deployment-branch-policies", "--input", "-") or "{}")
+                == {"name": "main", "type": "branch"} for e in ("test", "prod"))
+    checks["pondra ci init: the tokens work: PONDRA_DEV_TOKEN is ci on prod, PONDRA_TEST_TOKEN ci_test, PONDRA_PROD_TOKEN ci_prod"] = \
+        whoami(dev_tok) == "ci" and whoami(test_tok) == "ci_test" and whoami(prod_tok) == "ci_prod"
+
+    # What a merge's job does: test made from prod with test's token. A pull request's job holds ci's token alone, and
+    # with it test can't be made again, dropped or written: test is ci_test's.
+    q("prod", "DROP DATABASE test PURGE")   # (root made it above: from here CI makes it)
+    as_ci = lambda tok, *args: subprocess.run([bin, *args], cwd=proj, env={**env, "PONDRA_TOKEN": tok}, capture_output=True, text=True, timeout=300)
+    merged = as_ci(test_tok, "apply", "test")
+    owner = rows("prod", "SELECT owner FROM pondra.databases WHERE name = 'test'")
+    by_pr = as_ci(dev_tok, "apply", "test", "--fresh")
+    checks["pondra ci init: test is made by test's token and owned by ci_test; a pull request's token (ci) can't make it again"] = \
+        merged.returncode == 0 and owner == [("ci_test",)] and by_pr.returncode != 0 and "test" in db_names()
+    if not checks["pondra ci init: test is made by test's token and owned by ci_test; a pull request's token (ci) can't make it again"]:
+        print(f"test by CI: {merged.returncode} {merged.stdout}{merged.stderr} owner {owner}; by a pull request: {by_pr.returncode} {by_pr.stdout}{by_pr.stderr}", file=sys.stderr)
 
     # Again: the workflow is kept as it was, and the tokens are rotated, so the ones from before are refused.
     again = pondra("ci", "init")
@@ -623,8 +665,9 @@ def project_check(bin, work, port, checks):
         env["PATH"] = with_gh
     printed = dict(re.findall(r"(PONDRA_\w+_TOKEN)=(pt_\S+)", no_gh))
     checks["pondra ci init without gh: the secrets printed once, the environment step in words, and the printed tokens work"] = \
-        no_gh.count("PONDRA_DEV_TOKEN=") == 1 and "• add these to GitHub (shown once):" in no_gh and "Settings → Environments → prod" in no_gh \
-        and len(gh_calls()) == calls_before and whoami(printed.get("PONDRA_DEV_TOKEN", "")) == "ci" and whoami(printed.get("PONDRA_PROD_TOKEN", "")) == "ci_prod"
+        no_gh.count("PONDRA_DEV_TOKEN=") == 1 and "• add these to GitHub (shown once):" in no_gh and "Settings → Environments → test, → prod" in no_gh \
+        and "limited to the main branch" in no_gh and len(gh_calls()) == calls_before and whoami(printed.get("PONDRA_DEV_TOKEN", "")) == "ci" \
+        and whoami(printed.get("PONDRA_TEST_TOKEN", "")) == "ci_test" and whoami(printed.get("PONDRA_PROD_TOKEN", "")) == "ci_prod"
 
     # Signed in with no URL: the project's server, which answers at its database prod (its root has two databases).
     login_out = pondra("login", "--token", root_token)

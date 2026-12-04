@@ -134,9 +134,9 @@ pub trait Host: Sync {
     /// The session a CHECK is planned in (a node's `defaults::BASE`).
     fn base(&self) -> &SessionContext;
 
-    /// `n` values of a DEFAULT, `expr` as SQL writes it, each row its own (`uuid()`, `nextval('t_id_seq')`): the rules
-    /// cast them to the column's type.
-    fn values(&self, expr: &str, n: usize) -> impl Future<Output = Result<ArrayRef>> + Send;
+    /// `n` values of a DEFAULT, `expr` as SQL writes it, each row its own (`uuid()`, `nextval('t_id_seq')`), as type `t`, the
+    /// column's: cast as `fit::strict` casts a write's values, refusing what won't go.
+    fn values(&self, expr: &str, n: usize, t: &datafusion::arrow::datatypes::DataType) -> impl Future<Output = Result<ArrayRef>> + Send;
 }
 
 /// `rows` with each column's DEFAULT in the rows a write left the column out of: `left_out(column)` says which (None: none).
@@ -151,7 +151,7 @@ pub async fn fill<H: Host>(t: &Table, rows: RecordBatch, left_out: impl Fn(&str)
         let Some(default) = t.column(f.name()).and_then(|c| c.default.as_deref()) else { continue };
         let Some(mask) = left_out(f.name()).filter(|m| m.true_count() > 0 && m.len() == n) else { continue };
         let ty = t.schema.field_with_name(f.name())?.data_type();
-        let values = fit::strict(&host.values(default, n).await?, ty)?;
+        let values = host.values(default, n, ty).await?;
         columns[i] = match mask.true_count() == n {
             true => values, // (every row left it out: a load without the column)
             false => datafusion::arrow::compute::kernels::zip::zip(&mask, &values, &columns[i])?,
@@ -159,6 +159,10 @@ pub async fn fill<H: Host>(t: &Table, rows: RecordBatch, left_out: impl Fn(&str)
     }
     Ok(RecordBatch::try_new(rows.schema(), columns)?)
 }
+
+/// A mask of `n` rows, every one set: a column every row left out (a bit each, not a `bool`: a bulk INSERT's 8,192-row
+/// batches built one for each column with a DEFAULT, 15 instructions a row).
+fn every(n: usize) -> BooleanArray { BooleanArray::new(datafusion::arrow::buffer::BooleanBuffer::new_set(n), None) }
 
 /// The rules a write's rows meet once their shape is right, over the table as it is, in the order Postgres meets them: an
 /// enum's labels and a held type's values (`typed::check`), then each NOT NULL column (23502), then each CHECK (`fit::breaking`,
@@ -248,17 +252,29 @@ pub async fn shape<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, ho
                 true => batch,
                 false => {
                     let n = batch.num_rows();
-                    fill(t, batch, |c| padded.iter().any(|p| p == c).then(|| BooleanArray::from(vec![true; n])), host).await?
+                    fill(t, batch, |c| padded.iter().any(|p| p == c).then(|| every(n)), host).await?
                 }
             }
         }
         Rows::Named(batch, left_out) => {
-            let batch = fit::conform(&batch, &t.schema)?;
             let n = batch.num_rows();
             match left_out {
-                LeftOut::None => batch,
-                LeftOut::Columns(columns) => fill(t, batch, |c| columns.iter().any(|x| x == c).then(|| BooleanArray::from(vec![true; n])), host).await?,
-                LeftOut::PerRow(masks) => fill(t, batch, |c| masks.get(c).cloned(), host).await?,
+                LeftOut::None => fit::conform(&batch, &t.schema)?,
+                LeftOut::Columns(columns) => {
+                    // (a column every row left out and the batch doesn't hold is made of its DEFAULT's values, not of NULLs
+                    // `fill` then replaces: a bulk INSERT's left-out columns were made twice, 13 instructions a row)
+                    let mut made = HashMap::new();
+                    for c in t.columns.iter().filter(|c| n > 0 && columns.contains(&c.name) && batch.column_by_name(&c.name).is_none()) {
+                        if let Some(default) = c.default.as_deref() {
+                            made.insert(c.name.as_str(), host.values(default, n, t.schema.field_with_name(&c.name)?.data_type()).await?);
+                        }
+                    }
+                    let given = |c: &str| batch.column_by_name(c).is_some();
+                    let left = |c: &str| columns.iter().any(|x| x == c) && given(c); // (one the batch holds anyway: filled)
+                    let conformed = fit::conform_with(&batch, &t.schema, |c| made.remove(c))?;
+                    fill(t, conformed, |c| left(c).then(|| every(n)), host).await?
+                }
+                LeftOut::PerRow(masks) => fill(t, fit::conform(&batch, &t.schema)?, |c| masks.get(c).cloned(), host).await?,
             }
         }
         Rows::Whole(batch) => batch,
@@ -345,13 +361,13 @@ mod tests {
         table(&["id"], vec![(id, DataType::Int64), (e, DataType::Utf8), (u, DataType::Utf8), (s, DataType::Utf8)], &[])
     }
 
-    /// A host whose DEFAULTs are their text: `values(expr, n)` is `n` copies of `expr`, which `fill` casts to the column's type.
+    /// A host whose DEFAULTs are their text: `values(expr, n, t)` is `n` copies of `expr`, cast to the column's type.
     struct Text(SessionContext);
 
     impl Host for Text {
         fn base(&self) -> &SessionContext { &self.0 }
 
-        async fn values(&self, expr: &str, n: usize) -> Result<ArrayRef> { Ok(Arc::new(StringArray::from(vec![expr; n]))) }
+        async fn values(&self, expr: &str, n: usize, t: &DataType) -> Result<ArrayRef> { fit::strict(&(Arc::new(StringArray::from(vec![expr; n])) as ArrayRef), t) }
     }
 
     fn host() -> Text { Text(SessionContext::new()) }

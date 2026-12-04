@@ -355,7 +355,7 @@ fn mysql_format(f: &str) -> Result<(String, bool)> {
 /// Spark's date pattern (Java's letters) as chrono's, which `to_char` reads: `yyyy-MM-dd HH:mm:ss.SSS` is
 /// `%Y-%m-%d %H:%M:%S.%3f`. A run of one letter is one field; `'text'` is literal text and `''` one quote. Another
 /// letter or count is refused by name.
-fn java_format(f: &str) -> Result<String> {
+pub(crate) fn java_format(f: &str) -> Result<String> {
     let (mut out, mut quoted, mut chars) = (String::new(), false, f.chars().peekable());
     while let Some(c) = chars.next() {
         if c == '\'' {

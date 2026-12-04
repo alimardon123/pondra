@@ -9,6 +9,12 @@
 //! its own on its entry (`TableMeta::about`); a view's in its entry (`ddl::StoredView::about` by column, `own` its
 //! own), which `CREATE OR REPLACE VIEW` keeps for the columns still there; a schema's in its entry (`ddl::Schema`).
 //! `SHOW CREATE` writes it back (`objects::about_sql`).
+//!
+//! Every other kind of object, an extension's among them, says what it means and takes tags by one rule over the
+//! registry's kinds (`of_kind`, views design V7): `ALTER <kind> name SET (label = …, synonyms = […], instructions = …) |
+//! RESET (…) | SET TAG … | UNSET TAG …`, kept apart as its comment is (`ab/{family}/{name}`), following a rename and
+//! going with a drop (`objects::follow`). What needs rows (a column's format and unit, a hierarchy) stays the tables' and
+//! views'.
 
 use crate::registry::Section;
 use crate::store::{table_key, About, Lake, TableMeta, TAGS};
@@ -49,6 +55,8 @@ pub enum Part {
     Table,
     View,
     Schema,
+    /// Any other kind of object: a task, a function, a connection (`of_kind`).
+    Object,
 }
 
 impl Part {
@@ -58,19 +66,26 @@ impl Part {
             Part::Table => "table",
             Part::View => "view",
             Part::Schema => "schema",
+            Part::Object => "object",
         }
     }
 }
 
 /// Every part: `label`, `synonyms` and `instructions` may be said of any.
-pub const EVERY: &[Part] = &[Part::Column, Part::Table, Part::View, Part::Schema];
+pub const EVERY: &[Part] = &[Part::Column, Part::Table, Part::View, Part::Schema, Part::Object];
 
 /// The key a change of tags writes beside its object's entry, the time it was made: it moves the catalog's rights version
 /// (`RIGHTS`), so a principal's masks, which step 6's rules draw from tags, are made again.
 pub const TAGGED: &str = "tg/at";
 
 /// The records this file writes beside the objects' entries (`records`).
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "tg/", owner: "about", holds: "when tags last changed (tg/at): a change moves the rights version" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[
+    crate::records::Prefix { prefix: "tg/", owner: "about", holds: "when tags last changed (tg/at): a change moves the rights version" },
+    crate::records::Prefix { prefix: "ab/", owner: "about", holds: "what an object of another kind than a table, a view or a schema means, and its tags (ab/family/name)" },
+];
+
+/// The record that keeps what an object of another kind means (`of_kind`), by its comment's key (`family/name`).
+pub(crate) fn meant_key(noted: &str) -> String { format!("ab/{noted}") }
 
 /// Its prefixes whose records say who may do what (`records::Rights`): a tag can name the columns a rule masks.
 pub const RIGHTS: &[&str] = &["tg/"];
@@ -107,7 +122,7 @@ pub(crate) const COLUMNS: &[(&str, crate::lists::Cell)] = {
 pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
     keys.sort_by_key(|k| k.name);
-    let on = |k: &Key| and_listed(&k.on.iter().map(|p| format!("{}s", p.word())).collect::<Vec<_>>());
+    let on = |k: &Key| and_listed(&k.on.iter().map(|p| match p { Part::Object => "every other kind".into(), p => format!("{}s", p.word()) }).collect::<Vec<_>>());
     keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text", Holds::Texts => "a list of text", Holds::Levels => "columns, coarsest first: 'a > b; c > d'" }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
 
@@ -120,6 +135,8 @@ pub enum On {
     View,
     MaterializedView,
     Schema,
+    /// Another kind, named in `Change::kind` (`of_kind`).
+    Other,
 }
 
 impl On {
@@ -129,6 +146,7 @@ impl On {
             On::View => "VIEW",
             On::MaterializedView => "MATERIALIZED VIEW",
             On::Schema => "SCHEMA",
+            On::Other => "OBJECT",
         }
     }
 
@@ -138,6 +156,7 @@ impl On {
             On::Table | On::MaterializedView => Part::Table,
             On::View => Part::View,
             On::Schema => Part::Schema,
+            On::Other => Part::Object,
         }
     }
 }
@@ -159,6 +178,13 @@ pub struct Change {
     pub tag: Vec<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untag: Vec<String>,
+    /// How a materialized view is kept, not what it means (`views::KEPT`: lateness, idle): set (a value) or taken off
+    /// (none). `read` makes them `Ddl::KeepView`, which `views::keep` carries out (M5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<(String, Option<String>)>,
+    /// The kind, for `On::Other` (as the registry names it: `task`, `connection`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl Change {
@@ -176,7 +202,11 @@ impl Change {
     /// `ALTER VIEW v ALTER COLUMN c`, `ALTER SCHEMA s`: the statement's object as written.
     fn named(&self) -> String {
         let column = self.column.as_ref().map(|c| format!(" ALTER COLUMN {}", crate::objects::ident(c))).unwrap_or_default();
-        format!("ALTER {} {}{column}", self.on.sql(), self.name)
+        let kind = match (&self.on, &self.kind) {
+            (On::Other, Some(k)) => k.to_uppercase(),
+            _ => self.on.sql().to_string(),
+        };
+        format!("ALTER {kind} {}{column}", self.name)
     }
 }
 
@@ -189,10 +219,76 @@ pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
         true => e,
         false => crate::codes::coded("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)
     })?;
+    if !c.kept.is_empty() {
+        let v = &c.name;
+        if let Some(m) = c.set.iter().map(|(k, _)| k).chain(&c.reset).next() {
+            let o = &c.kept[0].0;
+            return Err(crate::codes::coded("0A000", format!("{m} is what {v} means and {o} how it is kept: change them in two statements, ALTER MATERIALIZED VIEW {v} SET ({m} = …) and ALTER MATERIALIZED VIEW {v} SET ({o} = …)")));
+        }
+        let set = c.kept.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))).collect();
+        let reset = c.kept.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
+        return Ok(Stmt::Ddl(vec![crate::ddl::Ddl::KeepView { name: c.name, set, reset }]));
+    }
     if c.on == On::Table && c.column.is_none() && !c.reset.is_empty() && c.reset.iter().all(|k| option(k)) {
         return Ok(Stmt::SetOptions(c.name, c.reset.into_iter().map(|k| (k, String::new())).collect())); // (`ALTER TABLE t RESET (ttl)`: `SET (ttl = '')`, `write::alter_spec`)
     }
     Ok(Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]))
+}
+
+/// `ALTER <kind> name SET (…) | RESET (…) | SET TAG … | UNSET TAG …` for every kind of object but those this file reads by
+/// their own entries (`objects::MEANT_ON_ENTRY`): one rule over the registry's kinds (`objects::Kinds`), so an extension's kind takes it
+/// with no edit (views design V7, his yes 12-02). The kind is the longest of the kinds' words that follow ALTER, as COMMENT
+/// ON reads it. A kind's own `SET (…)` and `RESET (…)` stay its own (`ALTER DATABASE b SET (protected = …)`, a
+/// connection's options): the rule takes a list only when every key in it is one of what things mean (`meant`). None:
+/// not one of these (the statement goes on to its kind's reader).
+pub(crate) fn of_kind(r: &crate::registry::Registry, sql: &str) -> Option<Stmt> {
+    if !crate::text::head(sql).eq_ignore_ascii_case("alter") {
+        return None;
+    }
+    let mut w = Words::of(sql)?;
+    w.next(); // (ALTER)
+    let mut kinds: Vec<&'static str> = r.find::<crate::objects::Kinds>()?.0.iter().map(|k| k.name).filter(|k| !crate::objects::MEANT_ON_ENTRY.contains(k)).collect();
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let kind = kinds.into_iter().find(|k| w.begins(&k.split(' ').collect::<Vec<_>>()))?;
+    kind.split(' ').for_each(|_| _ = w.next());
+    let name = w.name().ok()?;
+    let keys = r.find::<Keys>().map(|k| k.all()).unwrap_or_default();
+    if !meaning(&w, keys) {
+        return None;
+    }
+    let c = Change { on: On::Other, kind: Some(kind.to_string()), name, ..Default::default() };
+    Some(match body(&mut w, keys, c) {
+        Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]),
+        Err(e) if e.chain().any(|c| c.is::<crate::codes::Coded>()) => Stmt::of_error(&e, format!("{e:#}")),
+        Err(e) => Stmt::Refused("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)
+    })
+}
+
+/// Is what follows an object's name a change of what it means: `SET TAG`, `UNSET TAG`, or a `SET (…)` or `RESET (…)` each
+/// of whose keys is one of what things mean (`meant`)?
+fn meaning(w: &Words, keys: &[&Key]) -> bool {
+    if ["SET TAG", "SET TAGS", "UNSET TAG", "UNSET TAGS"].iter().any(|p| w.begins(&p.split(' ').collect::<Vec<_>>())) {
+        return true;
+    }
+    let mut look = w.clone();
+    let named: Vec<String> = match () {
+        _ if look.is("set") => match options(look.rest()) {
+            Ok(o) => o.into_iter().map(|(k, _)| k).collect(),
+            Err(_) => return false,
+        },
+        _ if look.is("reset") && look.sym('(') => {
+            let mut named = vec![];
+            while let Ok(k) = look.part() {
+                named.push(k);
+                if !look.sym(',') {
+                    break;
+                }
+            }
+            named
+        }
+        _ => return false,
+    };
+    !named.is_empty() && named.iter().all(|k| meant(keys, k))
 }
 
 fn keys() -> &'static [&'static Key] { crate::registry::get().find::<Keys>().map(|k| k.all()).unwrap_or_default() }
@@ -219,12 +315,21 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
         }
         false => None,
     };
-    let mut c = Change { on, name, column, ..Default::default() };
+    body(w, keys, Change { on, name, column, ..Default::default() })
+}
+
+/// What follows the object (and its column) in `read_in`'s and `of_kind`'s statements: `SET (…)`, `RESET (…)`, `SET TAG …`
+/// or `UNSET TAG …`.
+fn body(w: &mut Words, keys: &[&Key], mut c: Change) -> Result<Change> {
     let form = format!("{} SET (key = value, …) | RESET (key, …)", c.named());
     if ["UNSET", "SET TAG", "SET TAGS"].iter().any(|p| w.begins(&p.split(' ').collect::<Vec<_>>())) {
         tagged(w, &mut c)?;
     } else if w.is("set") {
         for (key, value) in options(w.rest()).map_err(|e| anyhow::anyhow!("{e} ({form})"))? {
+            if how_kept(&c, &key) {
+                c.kept.push((key.clone(), Some(time_text(&key, &value)?)));
+                continue;
+            }
             let k = key_named(keys, &key, &c)?;
             c.set.push((key, valued(k, value)?));
         }
@@ -236,6 +341,13 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
             let mut key = w.part()?;
             while table && w.sym('.') {
                 key = format!("{key}.{}", w.part()?); // (another engine's property: write.delete.mode)
+            }
+            if how_kept(&c, &key) {
+                c.kept.push((key, None));
+                if !w.sym(',') {
+                    break;
+                }
+                continue;
             }
             match table && option(&key) {
                 true => {} // (one of its options: `read` sends the list as SET's, each '')
@@ -263,8 +375,24 @@ fn read_in(w: &mut Words, keys: &[&Key]) -> Result<Change> {
     Ok(c)
 }
 
+/// How a materialized view is kept (`views::KEPT`), said of the view itself: `ALTER MATERIALIZED VIEW v SET (lateness = …)`.
+fn how_kept(c: &Change, key: &str) -> bool { c.on == On::MaterializedView && c.column.is_none() && crate::views::KEPT.contains(&key) }
+
+/// A time a view is kept by, as written: a quoted span (`'30 seconds'`) or a number of seconds.
+fn time_text(key: &str, value: &ast::Expr) -> Result<String> {
+    match value {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) => return Ok(s.clone()),
+            ast::Value::Number(n, _) => return Ok(n.clone()),
+            _ => {}
+        },
+        _ => {}
+    }
+    Err(crate::codes::coded("22023", format!("{key} takes a time, such as {key} = '30 seconds', not {value}")))
+}
+
 /// One of a table's own options (`ALTER TABLE t SET (…)`), or another engine's property (`write.delete.mode`).
-fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') }
+fn option(k: &str) -> bool { TABLE_OPTIONS.contains(&k) || k.contains('.') || crate::rules::create::is_storage_parameter(k) } // (Postgres's own, `fillfactor`, as SET takes them: 12-02 audit L9)
 
 /// `SET TAG name [= 'value'], …` and `UNSET TAG name, …`, after the object: each name as an identifier is (a bare one
 /// in lower case), each value a quoted string. Databricks' `SET TAGS ('name' = 'value', 'name')` and `UNSET TAGS
@@ -320,7 +448,7 @@ fn tagged(w: &mut Words, c: &mut Change) -> Result<()> {
 
 /// A key given twice in one statement is refused.
 fn twice(c: &Change) -> Result<()> {
-    let mut seen: Vec<&str> = c.set.iter().map(|(k, _)| k.as_str()).chain(c.reset.iter().map(String::as_str)).collect();
+    let mut seen: Vec<&str> = c.set.iter().map(|(k, _)| k.as_str()).chain(c.reset.iter().map(String::as_str)).chain(c.kept.iter().map(|(k, _)| k.as_str())).collect();
     seen.sort_unstable();
     match seen.windows(2).find(|p| p[0] == p[1]) {
         Some(p) => bail!("{} is given twice", p[0]),
@@ -397,6 +525,11 @@ const COMMENT: Key = Key { name: "comment", holds: Holds::Text, about: "what COM
 /// said of this part, or an unknown one, names the keys that are.
 fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     let part = c.part();
+    let whose = match (c.on, &c.kind) {
+        (On::Other, Some(k)) => k.as_str(),
+        _ => part.word(),
+    };
+    let whose = format!("{} {whose}'s", if whose.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" });
     if name == COMMENT.name {
         return Ok(&COMMENT);
     }
@@ -405,13 +538,13 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     }
     let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect();
     match keys.iter().find(|k| k.name == name) {
-        Some(k) if k.later.is_none() && !k.on.contains(&part) => Err(crate::codes::coded("42601", format!("{name}: a {}'s meaning takes {}", part.word(), and_listed(&now)))),
+        Some(k) if k.later.is_none() && !k.on.contains(&part) => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
         Some(k) => match k.later {
             Some(when) => Err(crate::codes::coded("0A000", format!("{name}: {when}"))),
             None => Ok(k),
         },
-        None if keys.is_empty() => Err(crate::codes::coded("42601", format!("{name}: a {}'s meaning (label, synonyms, …) comes with the semantic extension, which this node doesn't have", part.word()))),
-        None => Err(crate::codes::coded("42601", format!("{name}: a {}'s meaning takes {}", part.word(), and_listed(&now)))),
+        None if keys.is_empty() => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning (label, synonyms, …) comes with the semantic extension, which this node doesn't have"))),
+        None => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
     }
 }
 
@@ -540,6 +673,9 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     if c.on == On::Schema {
         return schema(lake, c, comment).await;
     }
+    if c.on == On::Other {
+        return other(lake, c, comment).await;
+    }
     let (other, name) = crate::ddl::resolve(lake, &c.name).await?;
     ensure!(other.is_none(), "{name} is an attached lake's: describe it from a node of that lake");
     let materialized = lake.cat.get::<Value>(&crate::views::view_key(&name)).await?.is_some();
@@ -590,18 +726,20 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     }
     let (about, noted) = match &c.column {
         Some(col) => {
-            let Some(stored) = m.stored(col).map(str::to_string) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
-            let about = changed(m.col(&stored).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default(), &c);
-            m.set_about(&stored, about.clone());
+            // (a column as SQL reads it: a finished view's answers, a renamed key or a sum answered as `total` its own)
+            let Some(was) = m.output_about(col) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
+            let about = changed(was, &c);
+            m.set_output_about(col, about.clone());
+            let stored = m.stored(col).unwrap_or(col).to_string();
             (about, crate::objects::comment_key("column", &format!("{name}/{stored}"))) // (a table's columns by their stored names)
         }
         None => {
-            levels_there(&c, &name, &|col| m.stored(col).is_some())?;
+            levels_there(&c, &name, &|col| m.output_about(col).is_some())?;
             m.about = changed(std::mem::take(&mut m.about), &c);
             (m.about.clone(), crate::objects::comment_key("relation", &name))
         }
     };
-    kept_on_entry(lake, !m.about.is_empty()).await?; // (its columns' is on their records: format 6 keeps it whole)
+    kept_on_entry(lake, !m.about.is_empty() || m.finish.as_ref().is_some_and(|f| !f.about.is_empty())).await?; // (its columns' is on their records: format 6 keeps it whole)
     commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
 }
@@ -662,10 +800,39 @@ async fn schema(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Resu
     Ok(answer(&c, &name, &s.about, &comment))
 }
 
+/// What an object of another kind means (`of_kind`), on its own record (`meant_key`) beside its comment, under the key
+/// COMMENT ON keeps that by (`objects::noted_as`), in one commit; a meaning all taken off takes the record away.
+async fn other(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Result<Value> {
+    let kind = c.kind.clone().context("the kind of object")?;
+    let Some(noted) = crate::objects::noted_as(lake, &kind, &c.name).await? else {
+        return Err(crate::codes::coded("42704", format!("no {kind} {}", c.name)));
+    };
+    let key = meant_key(&noted);
+    let about = changed(lake.cat.get::<About>(&key).await?.unwrap_or_default(), &c);
+    kept_on_entry(lake, !about.is_empty()).await?;
+    let (mut puts, mut gone) = (vec![], vec![]);
+    match about.is_empty() {
+        true => gone.push(key),
+        false => puts.push((key, crate::store::json(&about))),
+    }
+    if c.tags() {
+        puts.push((TAGGED.into(), crate::store::json(&crate::log::now_ms())));
+    }
+    let (family, name) = noted.split_once('/').context("an object's key")?;
+    match &comment {
+        Some(Some(text)) => puts.push((crate::objects::comment_key(family, name), crate::store::json(text))),
+        Some(None) => gone.push(crate::objects::comment_key(family, name)),
+        None => {}
+    }
+    lake.cat.commit(puts, &gone).await?;
+    Ok(answer(&c, &c.name, &about, &comment))
+}
+
 /// The answer: the object, the column if one, what it means now, and its comment if the change said one.
 fn answer(c: &Change, name: &str, about: &About, comment: &Option<Option<String>>) -> Value {
-    let mut a = match c.on {
-        On::Schema => j!({"schema": name}),
+    let mut a = match (c.on, &c.kind) {
+        (On::Schema, _) => j!({"schema": name}),
+        (On::Other, Some(kind)) => j!({kind: name}),
         _ => j!({"table": name}),
     };
     if let Some(col) = &c.column {
@@ -691,12 +858,13 @@ pub async fn before_replace(lake: &Lake, name: &str) -> Result<Option<(About, Ve
 /// Leader, once the new one is made: `before_replace`'s meaning put on it, for its columns still there by name.
 pub async fn carry(lake: &Lake, name: &str, (own, columns): (About, Vec<(String, About)>)) -> Result<()> {
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(()) };
-    for (column, about) in columns {
-        if let Some(stored) = m.stored(&column).map(str::to_string) {
-            m.set_about(&stored, about);
-        }
+    if !columns.is_empty() {
+        m.listed_now(); // (its columns' meaning is held in the list alone: `TableMeta::listed_now`)
     }
-    let own = kept(own, &|c| m.stored(c).is_some());
+    for (column, about) in columns {
+        m.set_output_about(&column, about); // (a column no longer there: dropped with it)
+    }
+    let own = kept(own, &|c| m.output_about(c).is_some());
     m.about = own;
     lake.cat.commit(vec![(table_key(name), crate::store::json(&m))], &[]).await?;
     Ok(())
@@ -820,10 +988,34 @@ fn inline_in(keys: &[&Key], view: &str, q: &mut ast::Query) -> Result<Vec<Change
     Ok(out)
 }
 
-const ELSEWHERE: &str = "WITH (…) after an output's name says what the output means in a view's definition only: CREATE VIEW v AS SELECT x AS name WITH (label = '…'), … FROM …";
+const ELSEWHERE: &str = "WITH (…) after an output's name says what the output means in a view's or a materialized view's definition only: CREATE VIEW v AS SELECT x AS name WITH (label = '…'), … FROM …";
 
-/// Refuses `WITH (…)` after an output anywhere but where `inline` takes it, a view's own SELECT. A materialized view's
-/// and a temporary view's aren't taken, nor a view's that names its columns in a list after its name.
+/// What a materialized view's outputs say inline (V5), as `inline` takes a view's: each a change of its column's meaning,
+/// carried to the leader in the view's options (`OPTION`, as its key facts are) and put on its columns once it is made.
+pub(crate) fn inline_materialized(view: &str, q: &mut ast::Query) -> Result<Vec<Change>> {
+    Ok(inline(view, q)?.into_iter().map(|c| Change { on: On::MaterializedView, ..c }).collect())
+}
+
+/// The option a materialized view's inline meaning rides in, from the statement to the leader (`taken` takes it out).
+pub(crate) const OPTION: &str = "about";
+
+/// The inline meaning a materialized view's options carry, taken out of them so its own options never see it.
+pub(crate) fn taken(options: &mut std::collections::BTreeMap<String, String>) -> Result<Vec<Change>> {
+    let Some(text) = options.remove(OPTION) else { return Ok(vec![]) };
+    serde_json::from_str(&text).context("what a view's outputs say")
+}
+
+/// Leader, once materialized view `name` is made (and what it meant carried over, for OR REPLACE): what its outputs
+/// said inline, put on its columns as `ALTER MATERIALIZED VIEW … ALTER COLUMN c SET (…)` puts it.
+pub(crate) async fn said_on(lake: &Lake, name: &str, said: Vec<Change>) -> Result<()> {
+    for c in said {
+        apply(lake, Change { name: name.to_string(), ..c }).await?;
+    }
+    Ok(())
+}
+
+/// Refuses `WITH (…)` after an output anywhere but where `inline` takes it, a view's or a materialized view's own SELECT.
+/// A temporary view's isn't taken, nor a view's that names its columns in a list after its name.
 pub(crate) fn placed(stmts: &[ast::Statement]) -> Result<()> {
     for s in stmts {
         let text = s.to_string();
@@ -831,9 +1023,6 @@ pub(crate) fn placed(stmts: &[ast::Statement]) -> Result<()> {
             continue;
         }
         let ast::Statement::CreateView(v) = s else { return Err(crate::codes::coded("42601", ELSEWHERE)) };
-        if v.materialized {
-            return Err(crate::codes::coded("0A000", "WITH (…) after a materialized view's output isn't taken yet: ALTER MATERIALIZED VIEW m ALTER COLUMN c SET (…) once it is made"));
-        }
         if v.temporary {
             return Err(crate::codes::coded("0A000", "a temporary view's outputs can't say what they mean: nothing keeps what a session's view says, so make it a view (CREATE VIEW) to say it"));
         }
@@ -927,7 +1116,17 @@ mod tests {
         for sql in ["SELECT x AS a WITH (label = 'x') FROM t", "SELECT sum(x) AS MEASURE m WITH (label = 'x') FROM t", "CREATE VIEW v AS SELECT * FROM (SELECT x AS a WITH (label = 'x') FROM t) s"] {
             assert_eq!(refused(sql), ("42601", ELSEWHERE.to_string()), "{sql}");
         }
-        assert_eq!(refused("CREATE MATERIALIZED VIEW m AS SELECT x AS a WITH (label = 'x') FROM t").0, "0A000");
+        // (a materialized view's outputs say it too, V5: taken out as a view's are, each change of the view's column)
+        let mut mv = parsed("CREATE MATERIALIZED VIEW m AS SELECT x AS a WITH (label = 'Amount', unit = 'EUR'), y FROM t");
+        placed(&mv).unwrap();
+        let ast::Statement::CreateView(v) = &mut mv[0] else { panic!("a view") };
+        let said: Vec<Change> = inline_in(KEYS, "m", &mut v.query).unwrap().into_iter().map(|c| Change { on: On::MaterializedView, ..c }).collect();
+        assert_eq!(v.query.to_string(), "SELECT x AS a, y FROM t");
+        assert_eq!((said.len(), said[0].on, said[0].column.as_deref()), (1, On::MaterializedView, Some("a")));
+        assert_eq!(said[0].set, vec![("label".to_string(), Value::from("Amount")), ("unit".to_string(), Value::from("EUR"))]);
+        let mut options = std::collections::BTreeMap::from([(OPTION.to_string(), serde_json::to_string(&said).unwrap()), ("lateness".to_string(), "1 minute".to_string())]);
+        assert_eq!(super::taken(&mut options).unwrap().len(), 1);
+        assert_eq!(options.keys().collect::<Vec<_>>(), ["lateness"], "the view's own options never see it");
         assert_eq!(refused("CREATE TEMP VIEW v AS SELECT x AS a WITH (label = 'x') FROM t").0, "0A000");
         assert!(refused("CREATE VIEW v (b) AS SELECT x AS a WITH (label = 'x') FROM t").1.starts_with("a view that names its columns in a list"));
         assert!(placed(&parsed("CREATE VIEW v AS WITH w AS (SELECT 1 AS a) SELECT a FROM w")).is_ok(), "a WITH of its own is no meaning");
@@ -935,6 +1134,21 @@ mod tests {
 
     fn read(sql: &str) -> Result<Change> { read_in(&mut Words::of(sql).unwrap(), KEYS) }
     fn said(sql: &str) -> String { read(sql).map(|_| String::new()).unwrap_or_else(|e| format!("{e:#}")) }
+
+    /// How a materialized view is kept (M5): `SET (lateness = …, idle = …)` and `RESET (…)` of the view itself are its,
+    /// not what it means; with a key of its meaning in the same list, refused, naming the two statements.
+    #[test]
+    fn a_views_lateness_and_idle_are_how_it_is_kept() {
+        let c = read("ALTER MATERIALIZED VIEW ops.per_minute SET (lateness = '30 seconds', idle = 60)").unwrap();
+        assert_eq!((c.kept.clone(), c.set.is_empty()), (vec![("lateness".to_string(), Some("30 seconds".to_string())), ("idle".to_string(), Some("60".to_string()))], true));
+        let c = read("ALTER MATERIALIZED VIEW m RESET (idle, lateness)").unwrap();
+        assert_eq!((c.kept, c.reset.is_empty()), (vec![("idle".to_string(), None), ("lateness".to_string(), None)], true));
+        assert!(said("ALTER MATERIALIZED VIEW m SET (lateness = '1 minute', lateness = '2 minutes')").contains("lateness is given twice"));
+        assert!(said("ALTER MATERIALIZED VIEW m SET (lateness = soon)").contains("lateness takes a time, such as lateness = '30 seconds', not soon"));
+        assert!(!said("ALTER VIEW v SET (lateness = '1 minute')").is_empty(), "a plain view keeps nothing");
+        let stmt = |sql: &str| super::read(&mut Words::of(sql).unwrap()).map_err(|e| format!("{e:#}"));
+        assert!(matches!(stmt("ALTER MATERIALIZED VIEW m SET (lateness = '30 seconds')"), Ok(crate::write::Stmt::Ddl(d)) if matches!(&d[0], crate::ddl::Ddl::KeepView { name, set, reset } if name == "m" && set.len() == 1 && reset.is_empty())));
+    }
 
     /// The forms, the keys and their values, and what is refused, by name.
     #[test]

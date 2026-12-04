@@ -14,7 +14,7 @@
 //   for await (const row of db.watch("events")) { … }   // new rows as they commit
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
-import { Frame, literal, quote, scan } from "./frame.js";
+import { Frame, cellCondition, literal, quote, scan } from "./frame.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
@@ -319,6 +319,19 @@ export class Pondra {
     return this.sql(`SELECT * FROM pondra.measures(${args.join(", ")})`);
   }
 
+  /** The rows one number of a measure is made of, each with its table, _row_id and _version, as Python's
+   * `db.rows_behind` gives them: `await db.rowsBehind("sales.revenue", { region: "north" })`. The cell's columns
+   * are the WHERE (null is IS NULL); `where` adds a condition and `limit` the rows, as SQL's
+   * `pondra.rows_behind(sales.revenue) WHERE … LIMIT …` does. `measure` is "view.measure" (the measure last, after the view's name as FROM writes it), or "view.*" for every measure. */
+  async rowsBehind(measure, cell = {}, { where, limit } = {}) {
+    const conditions = Object.entries(cell ?? {}).map(([k, v]) => cellCondition(k, v));
+    if (where !== undefined) conditions.push(`(${where})`);
+    let sql = `SELECT * FROM pondra.rows_behind(${literal(String(measure))})`;
+    if (conditions.length) sql += ` WHERE ${conditions.join(" AND ")}`;
+    if (limit !== undefined) sql += ` LIMIT ${Math.trunc(Number(limit))}`;
+    return this.sql(sql);
+  }
+
   /** A stored procedure (`CREATE PROCEDURE`), called, as Python's `con.call`: `await db.call("load_day", "2026-09-27")`. */
   async call(name, ...args) {
     return this.sql(`CALL ${name}(${args.map((_, i) => `$p${i}`).join(", ")})`, Object.fromEntries(args.map((a, i) => [`p${i}`, a])));
@@ -397,15 +410,16 @@ export class Pondra {
   /** A view others read by name, as SQL's `CREATE VIEW` and Python's `db.view` make one: `query` (SQL, or a
    * frame) runs over the tables as they are when the view is read. `{ materialized: true }`: kept up to
    * date instead (`CREATE MATERIALIZED VIEW`), filled from the rows already there, then with each batch of
-   * new rows (with GROUP BY, kept per key); its other options make it emit what is final: `{ window: "w",
-   * size_secs: 60, lateness_secs: 10 }` (and `slide_secs`: sliding), `{ session: "ts", gap_secs: 1800 }`, or
-   * `{ join: "streams", time: "ts", within_secs: 600 }`. `{ temporary: true }`: this connection's only.
+   * new rows (with GROUP BY, kept per key; a query ending EMIT FINAL keeps each window or session once, when
+   * it's over); its other options as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `{ lateness: "10 seconds" }`,
+   * `{ refresh: "full", lag: "5 minutes" }`, or `{ join: "streams", time: "ts", within_secs: 600 }`.
+   * `{ temporary: true }`: this connection's only.
    * Resolves to the node's answer for the CREATE (`{ view: name }`), and a refusal rejects here, naming what
    * the node refused (a table the query names that isn't there, say). Read the view with `db.table(name)`. */
   async view(name, query, { materialized, temporary = false, replace, ...options } = {}) {
     const opts = Object.entries(options);
     if (materialized === undefined && opts.length) { // (up to 0.22, view() made every view a materialized one)
-      console.warn("view(…) with window/session/join options: pass { materialized: true } (a view is a stored query unless asked)");
+      console.warn("view(…) with a materialized view's options: pass { materialized: true } (a view is a stored query unless asked)");
       materialized = true;
     }
     if (!materialized && opts.length) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);

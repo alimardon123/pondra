@@ -157,8 +157,8 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "TABLE", "*", "RESET", "("], crate::about::read, "takes keys of what a table means, or its options, off (its SET (label = …) is read with its options)"),
     entry(&["ALTER", "VIEW", "*", "SET", "("], crate::about::read, "what a view means: its label, synonyms, instructions and hierarchy (semantic layer)"),
     entry(&["ALTER", "VIEW", "*", "RESET", "("], crate::about::read, "takes keys of what a view means off"),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SET", "("], crate::about::read, "what a materialized view means: its label, synonyms, instructions and hierarchy (semantic layer)"),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view means off"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SET", "("], crate::about::read, "what a materialized view means (its label, synonyms, instructions and hierarchy: semantic layer), or how it is kept (lateness, idle)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESET", "("], crate::about::read, "takes keys of what a materialized view means off, or its lateness or idle"),
     entry(&["ALTER", "SCHEMA", "*", "SET", "("], crate::about::read, "what a schema means: its label, synonyms and instructions (semantic layer)"),
     entry(&["ALTER", "SCHEMA", "*", "RESET", "("], crate::about::read, "takes keys of what a schema means off"),
     // (verified questions, semantic layer S1-6)

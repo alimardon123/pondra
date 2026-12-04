@@ -166,33 +166,53 @@ impl Columns for Parquet {
             _ => f.clone(),
         });
         let hint = Arc::new(Schema::new_with_metadata(views.collect::<Vec<_>>(), file.metadata().clone()));
-        Ok(Box::new(Open(bytes.clone(), ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new().with_schema(hint))?)))
+        Ok(Box::new(Open(bytes.clone(), ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new().with_schema(hint))?, None)))
     }
 }
 
-/// A file's bytes and their footer.
-struct Open(bytes::Bytes, ArrowReaderMetadata);
+/// A file's bytes and their footer, and the row groups read of it (None: all).
+struct Open(bytes::Bytes, ArrowReaderMetadata, Option<Vec<usize>>);
 
 impl OpenFile for Open {
     fn schema(&self) -> SchemaRef { self.1.schema().clone() }
 
-    fn estimate(&self, columns: &[usize]) -> usize { estimate(self.1.metadata(), &ProjectionMask::roots(self.1.parquet_schema(), columns.iter().copied())) }
+    fn estimate(&self, columns: &[usize]) -> usize { estimate(self.1.metadata(), &ProjectionMask::roots(self.1.parquet_schema(), columns.iter().copied()), self.2.as_deref()) }
 
     fn read(&self, columns: &[usize], batch: usize) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>> {
         let b = ParquetRecordBatchReaderBuilder::new_with_metadata(self.0.clone(), self.1.clone());
         let mask = ProjectionMask::roots(b.parquet_schema(), columns.iter().copied());
+        let b = match &self.2 {
+            Some(groups) => b.with_row_groups(groups.clone()),
+            None => b,
+        };
         Ok(Box::new(b.with_projection(mask).with_batch_size(batch).build()?.map(|b| b.map_err(anyhow::Error::from))))
     }
+
+    fn within(&mut self, ranges: &[(u64, u64)]) -> Result<()> {
+        self.2 = Some(groups_within(self.1.metadata(), ranges));
+        Ok(())
+    }
+}
+
+/// The row groups a scan of `ranges` of a file reads: those whose first page (its first column's dictionary page, or
+/// else its first data page) starts in one of them, as DataFusion's Parquet reader picks them for a file's byte range
+/// (`prune_by_range`), so a split read from memory (`hot.rs`) holds the rows its read from the file would.
+pub(crate) fn groups_within(meta: &ParquetMetaData, ranges: &[(u64, u64)]) -> Vec<usize> {
+    let starts = |g: &datafusion::parquet::file::metadata::RowGroupMetaData| {
+        let c = g.column(0);
+        c.dictionary_page_offset().unwrap_or_else(|| c.data_page_offset()).max(0) as u64
+    };
+    meta.row_groups().iter().enumerate().filter(|(_, g)| ranges.iter().any(|&(from, to)| (from..to).contains(&starts(g)))).map(|(i, _)| i).collect()
 }
 
 /// About the bytes the columns `mask` takes decode to, from the file's footer: each column chunk's uncompressed bytes,
 /// and at least its rows times what a value takes once decoded (a dictionary's indices decode to whole values; a string
-/// to a 16-byte view beside its bytes).
-fn estimate(meta: &ParquetMetaData, mask: &ProjectionMask) -> usize {
+/// to a 16-byte view beside its bytes). `groups`: of those row groups only.
+fn estimate(meta: &ParquetMetaData, mask: &ProjectionMask, groups: Option<&[usize]>) -> usize {
     use datafusion::parquet::basic::Type;
     let columns = meta.file_metadata().schema_descr().columns();
     let mut bytes = 0usize;
-    for g in meta.row_groups() {
+    for (_, g) in meta.row_groups().iter().enumerate().filter(|(i, _)| groups.is_none_or(|gs| gs.contains(i))) {
         let rows = g.num_rows().max(0) as usize;
         for (i, c) in columns.iter().enumerate().filter(|(i, _)| mask.leaf_included(*i)) {
             let raw = g.column(i).uncompressed_size().max(0) as usize;

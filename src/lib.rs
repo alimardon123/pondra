@@ -78,6 +78,7 @@ pub mod lake_files;
 pub mod sketch;
 mod asof;
 mod explain;
+#[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod divide;
 mod sparksql;
@@ -88,6 +89,7 @@ mod languages;
 mod dialect;
 mod passes;
 mod past_names;
+mod change_feed;
 mod diff;
 mod redirect;
 mod diff_steps;
@@ -110,6 +112,10 @@ mod lateral_join;
 mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod measures;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
+mod behind;
+#[cfg(feature = "lake")] mod publish; // (a schema as a diagram or a model file: SHOW CREATE's publishers)
+#[cfg(feature = "lake")] mod ossie; // (Apache Ossie's semantic model, written by the publisher `ossie`)
 mod about;
 mod questions;
 // Postgres's JSON and text functions: every session has them (the `postgres` extension: `pg_functions::POSTGRES`), a page's too.
@@ -137,6 +143,8 @@ mod one_row;
 mod set_all;
 mod optimize;
 mod or_ranges;
+mod in_turn;
+mod few_groups;
 mod zeros_in;
 mod held;
 mod keys_below;
@@ -257,6 +265,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
+#[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "doors")] pub mod library;
 #[cfg(feature = "lake")] mod pages;
@@ -271,6 +280,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
 #[cfg(feature = "lake")] mod past;
+#[cfg(feature = "lake")] mod view_check;
 #[cfg(feature = "lake")] mod path;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;
@@ -382,8 +392,6 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &extension::EXT_HOST,
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
-        #[cfg(feature = "doors")]
-        &flight::FLIGHT,
     ];
     BUILT_IN
 }

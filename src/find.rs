@@ -4,7 +4,7 @@
 //! added there is found as soon as its lister yields it.
 
 use crate::text::{join, PUBLIC};
-use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, sql_type, Object, PARTS, PATTERNS, all_kinds};
+use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, sql_type, Object, PARTS, PATTERNS, all_kinds, publishers};
 use crate::store::{table_key, Lake};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::prelude::SessionContext;
@@ -39,22 +39,27 @@ tokio::task_local! {
 
 /// The parts of `objects`, and only of these: the caller's rights decided which objects were
 /// listed, so no other object is read. A view that won't plan has no column rows (no error).
-pub async fn parts(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+pub async fn parts(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope) -> Result<Vec<PartRow>> { looked(lake, objects, scope, true).await }
+
+/// `parts`, with each view planned for its columns when `plan`; else a view's columns are those its entry says what they
+/// mean of (`about.rs`), untyped: all `pondra.tags` reads, without planning every view (about 3 ms each) for it (12-02
+/// audit M4).
+async fn looked(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope, plan: bool) -> Result<Vec<PartRow>> {
     let depth = LISTING.try_with(|d| *d).unwrap_or(0);
     ensure!(depth < 4, "pondra.parts: views that search the catalog they are in (asked {depth} deep)");
-    LISTING.scope(depth + 1, parts_of(lake, objects, scope)).await
+    LISTING.scope(depth + 1, parts_of(lake, objects, scope, plan)).await
 }
 
 /// Each object's parts, read from its own lake (`lakes`: this one and those attached that the
 /// caller may use). Each lake's routines are listed once.
-async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope, plan: bool) -> Result<Vec<PartRow>> {
     let lakes: HashMap<String, Arc<Lake>> = lakes(lake, scope).await.into_iter().collect();
     let here = crate::ddl::lake_name(lake);
     let mut routines = HashMap::new();
     let mut out = vec![];
     // Every view's columns are planned in one session: a session a view took 3 ms each (200 views, 0.6 s).
     let views: Vec<String> = objects.iter().filter(|o| matches!(o.kind, "view" | "external table")).map(|o| reached_as(o, &here)).collect();
-    let session = match views.is_empty() {
+    let session = match views.is_empty() || !plan {
         true => None,
         false => session_for(lake, &views, scope).await,
     };
@@ -66,7 +71,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope)
         };
         let more = match o.kind {
             "table" | "materialized view" => stored_parts(l, o, partial.as_ref(), scope).await?,
-            "view" | "external table" => view_parts(session.as_ref(), l, o, &here, partial.as_ref(), scope).await?,
+            "view" | "external table" => view_parts(session.as_ref(), plan, l, o, &here, partial.as_ref(), scope).await?,
             "function" | "macro" | "table function" | "procedure" => {
                 if !routines.contains_key(&o.lake) {
                     routines.insert(o.lake.clone(), crate::routines::listed(l).await?);
@@ -138,7 +143,7 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, s
     }
     out.extend(d.checks.iter().map(|(n, cond)| part(o, "check", n.clone(), None, None, Some(format!("CHECK ({cond})")))));
     if o.kind == "materialized view" {
-        out.extend(expectations(l, &local).await?.iter().map(|e| part(o, "expectation", e.name.clone(), None, None, Some(expect_sql(e)))));
+        out.extend(expectations(l, &local).await?.iter().map(|e| part(o, "check", e.name.clone(), None, None, Some(expect_sql(e)))));
     }
     Ok(out)
 }
@@ -161,14 +166,15 @@ async fn column_comments(l: &Lake, local: &str) -> Result<HashMap<String, String
 
 /// A stored view's or external table's columns, as its query names and types them now, with their
 /// comments, planned in `session` (every view's, made once) under the name it is reached by there.
-async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn view_parts(session: Option<&SessionContext>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
-    let columns = match session {
-        Some(ctx) => columns_in(ctx, &reached_as(o, here)).await.unwrap_or_default(), // (a view that won't plan has no columns to list)
-        None => vec![],
+    let stored = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await?;
+    let columns: Vec<(String, Option<String>)> = match (session, plan) {
+        (Some(ctx), _) => columns_in(ctx, &reached_as(o, here)).await.unwrap_or_default().into_iter().map(|(c, t)| (c, Some(t))).collect(), // (a view that won't plan has no columns to list)
+        (None, true) => vec![],
+        (None, false) => stored.iter().flat_map(|v| v.about.keys()).map(|c| (c.clone(), None)).collect(), // (unplanned: those that say what they mean)
     };
     let comments = column_comments(l, &local).await?;
-    let stored = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await?;
     let measures: HashMap<String, String> = match &stored {
         Some(v) => crate::measures::listed(&v.sql).into_iter().collect(), // (a view's measures are parts of their own, with their expressions)
         None => HashMap::new(),
@@ -178,8 +184,8 @@ async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here
         let comment = comments.get(&name).cloned();
         let about = stored.as_ref().and_then(|v| v.about.get(&name).cloned()); // (what it means: `about.rs`)
         let p = match measures.get(&name) {
-            Some(e) => part(o, "measure", name, Some(ty), comment, crate::views::code_for_caller(scope, || e.clone())),
-            None => part(o, "column", name, Some(ty), comment, None),
+            Some(e) => part(o, "measure", name, ty, comment, crate::views::code_for_caller(scope, || e.clone())),
+            None => part(o, "column", name, ty, comment, None),
         };
         PartRow { about, ..p }
     }).collect();
@@ -201,6 +207,49 @@ async fn view_parts(session: Option<&SessionContext>, l: &Lake, o: &Object, here
 /// definition for a caller who may see code (`views::code_for_caller`).
 fn question_parts(o: &Object, questions: &[crate::questions::Question], scope: &crate::rights::Scope) -> Vec<PartRow> {
     questions.iter().map(|q| part(o, "question", q.name.clone(), None, Some(q.text.clone()), crate::views::code_for_caller(scope, || q.sql.clone()))).collect()
+}
+
+/// The verified questions (`questions.rs`) the questions tool gives, as `pondra.parts` lists them (`kind = 'question'`),
+/// read straight from their schemas' and views' entries: no view is planned (12-02 audit M4). `object`, when given, names
+/// the one object whose questions it gives, as SQL names it (`meant`, `crm.sales`, `lake.crm.sales`: 12-02 audit L13).
+/// Its columns: schema, object, name, question (its words), sql (its query, to a caller who may see code).
+pub async fn questions(lake: &Lake, scope: &crate::rights::Scope, object: Option<&str>) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    let here = crate::ddl::lake_name(lake);
+    let wanted = object.map(crate::text::parts);
+    let named = |o: &Object| {
+        let schema = || o.schema.as_deref().unwrap_or(PUBLIC);
+        match wanted.as_deref() {
+            None => true,
+            Some([n]) => &o.name == n,
+            Some([s, n]) => &o.name == n && (schema() == s || (o.schema.is_none() && &o.lake == s)),
+            Some([l, s, n]) => &o.lake == l && schema() == s && &o.name == n,
+            Some(_) => false,
+        }
+    };
+    let lakes: HashMap<String, Arc<Lake>> = lakes(lake, scope).await.into_iter().collect();
+    let mut rows = vec![];
+    for o in list(lake, scope).await?.iter().filter(|o| matches!(o.kind, "schema" | "view") && named(o)) {
+        let Some(l) = lakes.get(&o.lake) else { continue };
+        match o.kind {
+            "schema" => if let Some(s) = l.cat.get::<crate::ddl::Schema>(&crate::ddl::schema_key(&o.name)).await? {
+                rows.extend(question_parts(o, &s.questions, scope));
+            },
+            _ if partial_columns(scope, o, &here).is_none() => if let Some(v) = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&o.local())).await? {
+                rows.extend(question_parts(o, &v.questions, scope)); // (a caller granted some columns: none, as `view_parts`)
+            },
+            _ => {}
+        }
+    }
+    rows.sort_by(|a, b| (a.schema.is_none(), &a.schema, &a.object, &a.name).cmp(&(b.schema.is_none(), &b.schema, &b.object, &b.name)));
+    let column = |f: &dyn Fn(&PartRow) -> Option<String>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    Ok(RecordBatch::try_from_iter([
+        ("schema", column(&|p| p.schema.clone())),
+        ("object", column(&|p| Some(p.object.clone()))),
+        ("name", column(&|p| Some(p.name.clone()))),
+        ("question", column(&|p| p.comment.clone())),
+        ("sql", column(&|p| p.definition.clone())),
+    ])?)
 }
 
 /// The name an object is reached by from this lake: its own name here, `lake.schema.name` in another.
@@ -288,11 +337,12 @@ fn fields(list: &[(&'static str, Option<&str>)]) -> Vec<(&'static str, String)> 
     list.iter().filter_map(|&(label, text)| text.map(|t| (label, t.to_lowercase()))).collect()
 }
 
-/// Every kind, part and pattern, each as a concept of its own: found by its name, its `also` and its line.
+/// Every kind, part, pattern and format, each as a concept of its own: found by its name, its `also` and its line.
 fn concepts() -> Vec<Candidate> {
     let entries = all_kinds().map(|k| ("object", k.name, k.also, k.about))
         .chain(PARTS.iter().map(|p| ("part", p.name, p.also, p.about)))
-        .chain(PATTERNS.iter().map(|p| ("pattern", p.name, p.also, p.about)));
+        .chain(PATTERNS.iter().map(|p| ("pattern", p.name, p.also, p.about)))
+        .chain(publishers().iter().map(|p| ("format", p.format, p.also, p.about)));
     entries.map(|(is, name, also, about)| {
         let also = also.join(", ");
         let found = Found { rank: 0, is, kind: name.into(), lake: None, schema: None, object: None, name: name.into(), about: Some(about.into()), matched: "" };
@@ -361,28 +411,59 @@ pub(crate) fn keeps_calls(sql: &str) -> bool {
 /// `pondra.find(` that doesn't read as `pondra.find('words' [, kind => 'k'])` is refused, and so is a
 /// call with no words, or with a kind that is none of the registry's.
 fn calls(sql: &str) -> Result<Vec<(Range<usize>, String, Option<String>)>> {
-    static OPEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.find\s*\(").expect("a regex"));
-    static WHOLE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^pondra\.find\s*\(\s*'((?:[^']|'')*)'\s*(?:,\s*kind\s*=>\s*'((?:[^']|'')*)'\s*)?\)").expect("a regex"));
+    use datafusion::sql::sqlparser::tokenizer::Token;
     let mut out = vec![];
-    for open in OPEN.find_iter(sql) {
-        // (anchored at the call's start: a call that doesn't read whole is refused, not skipped)
-        let Some(c) = WHOLE.captures(&sql[open.start()..]) else {
-            bail!("pondra.find('words' [, kind => 'column']): the words to look for, in quotes");
+    for (at, args) in calls_of(sql, "find") {
+        // (a call that doesn't read whole is refused, not skipped)
+        let (text, named) = match &args[..] {
+            [Token::SingleQuotedString(t)] => (t.clone(), None),
+            [Token::SingleQuotedString(t), Token::Comma, Token::Word(w), Token::RArrow, Token::SingleQuotedString(k)] if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("kind") => (t.clone(), Some(k.clone())),
+            _ => bail!("pondra.find('words' [, kind => 'column']): the words to look for, in quotes"),
         };
-        let text = c[1].replace("''", "'");
-        let named = c.get(2).map(|k| k.as_str().replace("''", "'"));
         ensure!(!text.trim().is_empty(), "pondra.find: give the words to look for");
         if let Some(k) = &named {
             ensure!(known_kind(k), "pondra.find: no kind {k} (pondra.kinds lists them)");
         }
-        out.push((open.start()..open.start() + c[0].len(), text, named));
+        out.push((at, text, named));
     }
     Ok(out)
 }
 
-/// Is `name` a kind, a part or a pattern: what `pondra.find`'s kind may name?
+/// The calls of `pondra.<function>(…)` in `sql`'s code, each where it is (from `pondra` to its closing parenthesis) and
+/// its arguments' tokens, without whitespace and comments. Read from the text's tokens, so a string, a quoted name or a
+/// comment that holds the words is no call (12-02 audit M3), and the rest of the text is left as written. No calls in a
+/// text the tokenizer refuses (an unclosed string), which the parser then answers for, nor a call never closed.
+pub(crate) fn calls_of(sql: &str, function: &str) -> Vec<(Range<usize>, Vec<datafusion::sql::sqlparser::tokenizer::Token>)> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let Some(t) = crate::text::tokens(sql) else { return vec![] };
+    let solid = t.solid();
+    let word = |i: usize, w: &str| matches!(solid.get(i).map(|s| s.token), Some(Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let mut out = vec![];
+    let mut i = 0;
+    while i < solid.len() {
+        if !(word(i, "pondra") && matches!(solid.get(i + 1).map(|s| s.token), Some(Token::Period)) && word(i + 2, function) && matches!(solid.get(i + 3).map(|s| s.token), Some(Token::LParen))) {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let close = (i + 3..solid.len()).find(|&j| {
+            match solid[j].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let Some(close) = close else { break };
+        out.push((solid[i].start..solid[close].end, solid[i + 4..close].iter().map(|s| s.token.clone()).collect()));
+        i = close + 1;
+    }
+    out
+}
+
+/// Is `name` a kind, a part, a pattern or a format: what `pondra.find`'s kind may name?
 fn known_kind(name: &str) -> bool {
-    kind(name).is_some() || PARTS.iter().any(|p| p.name == name) || PATTERNS.iter().any(|p| p.name == name)
+    kind(name).is_some() || PARTS.iter().any(|p| p.name == name) || PATTERNS.iter().any(|p| p.name == name) || publishers().iter().any(|p| p.format == name)
 }
 
 /// Found rows as a subquery of VALUES (one batch). With no rows, one row of NULLs that `WHERE false`
@@ -399,23 +480,24 @@ fn found_rows(all: &[Found]) -> String {
     format!("(SELECT * FROM (VALUES {values}) AS find(\"rank\", \"is\", kind, lake, schema, object, name, about, matched){only})")
 }
 
-/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values`, `describe` and `measures` now.
+/// The catalog's tools for agents (MCP), each a query: `find`, `questions`, `values`, `describe`, `measures` and
+/// `rows_behind` now.
 pub fn mcp_tools() -> Vec<Value> {
     vec![j!({"name": "find", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "words to look for"},
             "kind": {"type": "string", "description": "only this kind: table, view, column, key, link, …"}}, "required": ["text"]},
         "description": "Find tables, views, columns, keys, links, routines and every other object or part by its name, comment or definition, \
             and the concepts Pondra has under other products' names (\"field\" finds column, \"relationship\" finds link). \
-            Each row: rank, is (object, part or pattern), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
+            Each row: rank, is (object, part, pattern or format), kind, lake, schema, object, name, about (its comment), matched (the field that matched)."}),
         j!({"name": "questions", "annotations": {"readOnlyHint": true},
-        "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema"}}, "required": []},
+        "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "only the questions on this view or schema, as SQL names it (sales, crm.sales)"}}, "required": []},
         "description": "The questions the data's owners checked, each with the query that answers it: start from one of these before writing your own. \
             Each row: schema, object, name, question (in words), sql (the query that answers it; run it with query)."}),
         j!({"name": "values", "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "properties": {"object": {"type": "string", "description": "the table or view, as SQL names it, e.g. sales or crm.sales"},
             "column": {"type": "string", "description": "the column to read"},
             "text": {"type": "string", "description": "words in the value, any case"},
-            "limit": {"type": "integer", "description": "at most this many values, 20 by default, 200 at most"}}, "required": ["object", "column", "text"]},
+            "limit": {"type": "integer", "description": "at most this many values (the first found, in order), 20 by default, 200 at most"}}, "required": ["object", "column", "text"]},
         "description": "The distinct values of a column that contain the text (any case), to find how a value is written before filtering on it ('acme' finds 'ACME Corp.'). \
             Each row: value. It runs SELECT DISTINCT column … ILIKE '%text%' as your query does, so it shows only what you may read."}),
         j!({"name": "describe", "annotations": {"readOnlyHint": true},
@@ -432,20 +514,31 @@ pub fn mcp_tools() -> Vec<Value> {
             "limit": {"type": "integer", "description": "at most this many rows"}}, "required": ["view", "measures"]},
         "description": "A view's measures, broken down by its columns: the numbers as their owners defined them, never written out again. \
             Answers sql, the query it ran (SELECT region, MEASURE(revenue) AS revenue FROM sales WHERE … GROUP BY region ORDER BY … LIMIT n), and its rows. \
-            In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."})]
+            In SQL: SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region'])."}),
+        j!({"name": "rows_behind", "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "properties": {"view": {"type": "string", "description": "the view with measures, as SQL names it (sales, crm.sales)"},
+            "measure": {"type": "string", "description": "the measure whose number is asked about, by its name (revenue); with query, one of its columns; none: each measure (each column that holds an aggregate)"},
+            "query": {"type": "string", "description": "instead of a view: a query that selects, filters, joins and groups (SELECT region, sum(amount) AS revenue FROM orders GROUP BY region)"},
+            "cell": {"type": "object", "description": "the number's place: each of the columns it is broken down by, with its value ({\"region\": \"north\"}); none for the total"},
+            "where": {"type": "string", "description": "the condition the number was asked with, on the view's columns, as SQL"},
+            "limit": {"type": "integer", "description": "at most this many rows, 100 by default"}}, "required": []},
+        "description": "The rows a number of a measure (or of a query's aggregate) is made of, to check it before quoting it: the measure's table's rows in that cell, as the view joins and filters them. \
+            Each row: _measure (the measures it is behind; a ratio gives its numerator's rows and its denominator's), the view's columns, the columns the measure reads, \
+            _table, _row_id and _version (the commit that wrote it: read it again as it was with FROM t AT (VERSION => v)). \
+            Answers sql, the query it ran: SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' LIMIT 100."})]
 }
 
 /// Is `name` one of the catalog's tools?
-pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe" | "measures") }
+pub fn is_tool(name: &str) -> bool { matches!(name, "find" | "questions" | "values" | "describe" | "measures" | "rows_behind") }
 
 /// The SQL a catalog tool runs, from its arguments.
 pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
     match name {
         "find" => find_call(args),
-        "questions" => questions_call(args),
         "values" => values_call(args),
         "describe" => describe_call(args),
         "measures" => crate::measure_query::Ask::of_json(args).and_then(|a| crate::measure_query::sql(&a)),
+        "rows_behind" => crate::measure_query::Behind::of_json(args).map(|a| crate::measure_query::Behind { limit: a.limit.or(Some(100)), ..a }.call()),
         other => bail!("no catalog tool {other}"),
     }
 }
@@ -456,13 +549,6 @@ fn find_call(args: &Value) -> Result<String> {
     let text = args["text"].as_str().context("find takes text: the words to look for")?;
     let kind = args["kind"].as_str().map(|k| format!(", kind => {}", quote(k))).unwrap_or_default();
     Ok(format!("SELECT * FROM pondra.find({}{kind})", quote(text)))
-}
-
-/// `questions`' arguments as its call: the verified questions (`pondra.parts`, `kind = 'question'`), one object's when named.
-fn questions_call(args: &Value) -> Result<String> {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let object = args["object"].as_str().map(|o| format!(" AND object = {}", quote(o))).unwrap_or_default();
-    Ok(format!("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question'{object} ORDER BY schema, object, name"))
 }
 
 /// `values`' arguments as its call: the distinct values of a column that contain the text. The object's and the
@@ -479,7 +565,10 @@ fn values_call(args: &Value) -> Result<String> {
     let object = object.split('.').map(quote_ident).collect::<Vec<_>>().join(".");
     let column = quote_ident(column);
     let escaped = text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    Ok(format!("SELECT DISTINCT {column} AS value FROM {object} WHERE CAST({column} AS VARCHAR) ILIKE {} ESCAPE '\\' ORDER BY 1 LIMIT {limit}", quote(&format!("%{escaped}%"))))
+    // (the first `limit` values found, then put in order: a DISTINCT with a LIMIT and no ORDER BY stops reading once it has
+    // them, where one ordered reads the whole column every call, 12-02 audit L11. A text index, when there is one, will
+    // stop sooner still.)
+    Ok(format!("SELECT value FROM (SELECT DISTINCT {column} AS value FROM {object} WHERE CAST({column} AS VARCHAR) ILIKE {} ESCAPE '\\' LIMIT {limit}) AS found ORDER BY 1", quote(&format!("%{escaped}%"))))
 }
 
 /// `describe`'s argument as its call: `pondra.describe('name')`, the name a literal with `'` doubled.
@@ -495,7 +584,8 @@ fn quote_ident(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 pub async fn batches(lake: &Lake, all: &[Object], (parts, tags): (bool, bool), scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
     let mut out = vec![("objects", objects_batch(all)?)];
     if parts || tags {
-        let rows = self::parts(lake, all, scope).await?; // (a column's tags are shown where the column is: `partial_columns`)
+        // (a column's tags are shown where the column is, `partial_columns`; its views planned only for `pondra.parts`)
+        let rows = looked(lake, all, scope, parts).await?;
         if parts {
             out.push(("parts", parts_batch(&rows)?));
         }
@@ -536,7 +626,7 @@ fn objects_batch(all: &[Object]) -> Result<datafusion::arrow::array::RecordBatch
     use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
     let o = |f: &dyn Fn(&Object) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let mut keys = meant_keys(Part::Table);
-    keys.extend(meant_keys(Part::View).into_iter().chain(meant_keys(Part::Schema)).filter(|k| !keys.contains(k)).collect::<Vec<_>>());
+    keys.extend(meant_keys(Part::View).into_iter().chain(meant_keys(Part::Schema)).chain(meant_keys(Part::Object)).filter(|k| !keys.contains(k)).collect::<Vec<_>>());
     Ok(RecordBatch::try_from_iter(vec![
         ("kind", o(&|o| Some(o.kind.to_string()))),
         ("lake", o(&|o| Some(o.lake.clone()))),
@@ -656,6 +746,11 @@ mod tests {
         assert!(calls("pondra.find('  ')").unwrap_err().to_string().contains("give the words"));
         assert!(calls("pondra.find('x', kind => 'nope')").unwrap_err().to_string().contains("no kind nope"));
         assert!(calls("SELECT 1").unwrap().is_empty());
+        // (in a string or a comment the words are no call, 12-02 audit M3)
+        assert!(calls("INSERT INTO notes VALUES ('pondra.find(x)') -- pondra.find(").unwrap().is_empty());
+        let sql = "SELECT * FROM pondra.find( 'a', KIND => 'column' ) /* pondra.find('b') */";
+        let one = calls(sql).unwrap();
+        assert_eq!((one.len(), &sql[one[0].0.clone()], one[0].2.as_deref()), (1, "pondra.find( 'a', KIND => 'column' )", Some("column")));
     }
 
     #[test]
@@ -667,22 +762,14 @@ mod tests {
     }
 
     #[test]
-    fn the_questions_tool_reads_the_parts() {
-        let sql = |args: Value| mcp_sql("questions", &args).map_err(|e| e.to_string());
-        assert_eq!(sql(j!({})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' ORDER BY schema, object, name".to_string()));
-        assert_eq!(sql(j!({"object": "o'k"})), Ok("SELECT schema, object, name, comment AS question, definition AS sql FROM pondra.parts WHERE kind = 'question' AND object = 'o''k' ORDER BY schema, object, name".to_string()));
-        assert!(is_tool("questions"));
-    }
-
-    #[test]
     fn the_values_tool_quotes_what_it_is_given() {
         let sql = |args: Value| mcp_sql("values", &args).map_err(|e| e.to_string());
         assert_eq!(sql(j!({"object": "crm.sales", "column": "region", "text": "ac"})),
-                   Ok("SELECT DISTINCT \"region\" AS value FROM \"crm\".\"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%ac%' ESCAPE '\\' ORDER BY 1 LIMIT 20".to_string()));
+                   Ok("SELECT value FROM (SELECT DISTINCT \"region\" AS value FROM \"crm\".\"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%ac%' ESCAPE '\\' LIMIT 20) AS found ORDER BY 1".to_string()));
         assert_eq!(sql(j!({"object": "o\"k", "column": "c\"ol", "text": "it's", "limit": 500})),
-                   Ok("SELECT DISTINCT \"c\"\"ol\" AS value FROM \"o\"\"k\" WHERE CAST(\"c\"\"ol\" AS VARCHAR) ILIKE '%it''s%' ESCAPE '\\' ORDER BY 1 LIMIT 200".to_string()));
+                   Ok("SELECT value FROM (SELECT DISTINCT \"c\"\"ol\" AS value FROM \"o\"\"k\" WHERE CAST(\"c\"\"ol\" AS VARCHAR) ILIKE '%it''s%' ESCAPE '\\' LIMIT 200) AS found ORDER BY 1".to_string()));
         assert_eq!(sql(j!({"object": "sales", "column": "region", "text": "50%_off\\"})),
-                   Ok("SELECT DISTINCT \"region\" AS value FROM \"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%50\\%\\_off\\\\%' ESCAPE '\\' ORDER BY 1 LIMIT 20".to_string()));
+                   Ok("SELECT value FROM (SELECT DISTINCT \"region\" AS value FROM \"sales\" WHERE CAST(\"region\" AS VARCHAR) ILIKE '%50\\%\\_off\\\\%' ESCAPE '\\' LIMIT 20) AS found ORDER BY 1".to_string()));
         assert!(sql(j!({"object": "sales", "text": "x"})).unwrap_err().contains("column"));
         assert!(sql(j!({"object": "sales", "column": "region", "text": "x", "limit": 0})).is_err());
         assert!(is_tool("values"));
