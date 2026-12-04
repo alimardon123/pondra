@@ -337,10 +337,17 @@ applies `main` to test; and prod is applied once someone approves the `prod` env
 - run: pondra diff pr-${{ github.event.number }} >> "$GITHUB_STEP_SUMMARY"
 ```
 
-It also protects prod in pondra.toml, makes the users CI signs in as (`ci`, which may clone prod, and
-`ci_prod`, which may only apply to prod) with fresh tokens, and stores them in GitHub through `gh`, with
-the `prod` environment reviewed by you. Without `gh` it prints them once. Running it again rotates the
-tokens.
+It also protects prod in pondra.toml, makes the users CI signs in as with fresh tokens, and stores
+them in GitHub through `gh`. Without `gh` it prints them once. Running it again rotates the tokens.
+
+- `ci` may clone prod, for the pull requests' databases. Its token is the repository's one secret.
+- `ci_test` may clone prod, and makes test, which it then owns.
+- `ci_prod` may only apply to prod.
+
+A pull request's job runs the workflow file from the pull request's own branch, with the repository's
+secrets. So test's and prod's tokens are secrets of GitHub environments named `test` and `prod`, which
+take jobs from `main` only. Prod's environment also waits for your approval. A pull request can then
+reach only `ci`'s token, and with it neither test nor prod.
 
 ```bash norun
 pondra ci init

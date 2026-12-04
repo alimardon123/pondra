@@ -701,6 +701,22 @@ def cars_at_most_two(path):
 
 
 @case
+def a_rider_taken_off_the_train_leaves_its_car_at_once(path):
+    """A lane takes train off its riding PR: the car is cut again without it now, not after its run fails and halves."""
+    with Scenario(path) as sc:
+        for n in (1, 2, 3):
+            sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"})
+        sc.step()
+        sc.add_run(9, sc.tip(), status="in_progress", conclusion=None)
+        sc.gh.unlabel(1, "train")   # (its lane found it breaks the suite: riding stays, as a lane's unlabel leaves it)
+        out = sc.step()
+        expect("#1 left the train: cutting it again without it" in out, out)
+        expect(sc.train_heads() == [2, 3] and sc.gh.cancels == [9], f"train {sc.train_heads()}, cancels {sc.gh.cancels}")
+        expect(sc.labels(1) == [] and sc.labels(2) == ["riding", "train"] and sc.labels(3) == ["riding", "train"],
+               f"labels {sc.labels(1)} {sc.labels(2)} {sc.labels(3)}")
+
+
+@case
 def red_attempt_2_halves(path):
     """Red run, attempt 2, three riding: a new train of the first two; the third keeps train without riding."""
     with Scenario(path) as sc:
