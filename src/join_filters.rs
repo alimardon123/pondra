@@ -129,7 +129,8 @@ impl ExecutionPlan for OfferExec {
 /// A member's `Keys` as its step's reply carries them to the coordinator, and the coordinator's merge to the members:
 /// each key column's least and greatest value (none: no key of it hashed), and the listed keys, every value in
 /// `crate::bounds`' encoding (base64), as the catalog's file bounds are; or, where there are too many to list, their
-/// Bloom filter's bits (base64 of its words, little-endian).
+/// Bloom filter's bits (base64 of its words, little-endian), and how many keys they hold (`count`), so that a merge of
+/// them is sized for all of them.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Sent {
     pub bounds: Vec<Option<(String, String)>>,
@@ -137,6 +138,12 @@ pub struct Sent {
     pub list: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bloom: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub count: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn put(v: &ScalarValue) -> Option<String> {
@@ -201,7 +208,8 @@ impl Keys {
     }
 
     /// Another member's, for the same join: the bounds of both, both lists while together they stay under the cap, and
-    /// both Bloom filters, one made of a list's keys where a member listed them all and sent none.
+    /// both Bloom filters, one made of a list's keys where a member listed them all and sent none, or of both lists' keys
+    /// where each was under the cap and together they are past it.
     pub(crate) fn merge(&mut self, other: Keys) -> Result<()> {
         for ((min, max), (mut omin, mut omax)) in self.bounds.iter_mut().zip(other.bounds) {
             min.merge_batch(&[omin.evaluate()?.to_array()?])?;
@@ -222,6 +230,12 @@ impl Keys {
             (Some(mut list), Some(more)) if self.bytes <= self.cap => {
                 list.extend(more);
                 Some(list)
+            }
+            (Some(list), Some(more)) if self.bloom.is_none() => {
+                let mut bloom = Bloom::new(Bloom::MOST); // (folded to its keys' size when sent, `sent`)
+                list.iter().chain(&more).try_for_each(|k| bloom.insert(std::slice::from_ref(k)).map(|_| ()))?;
+                self.bloom = Some(bloom);
+                None
             }
             _ => None,
         };
@@ -311,7 +325,7 @@ impl Keys {
             }
             _ => None,
         };
-        Ok(Some(Sent { bounds, list, bloom }))
+        Ok(Some(Sent { bounds, list, bloom, count: self.count }))
     }
 
     /// What the wire carried, for key columns of `types`, listing up to `cap` bytes. None where a value doesn't read as
@@ -342,6 +356,7 @@ impl Keys {
             _ => None,
         };
         keys.bloom = sent.bloom.as_deref().and_then(Bloom::got);
+        keys.count = sent.count.max(keys.list.as_ref().map_or(0, |list| list.iter().map(|a| a.len()).sum()));
         Ok(Some(keys))
     }
 
@@ -652,5 +667,37 @@ mod tests {
         let again = back.filter(&key, &schema, 150).unwrap();
         assert_eq!(passes(&again, &odds), passes(&filter, &odds), "the same rows pass after the wire");
         assert!(passes(&again, &evens).into_iter().all(|p| p));
+    }
+
+    #[test]
+    fn members_that_each_listed_their_keys_but_together_are_past_the_cap_send_a_bloom_filter() {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+        let key = [col("k", &schema).unwrap()];
+        // Three members' build sides of 7,000 even keys each: each lists its own (56 KB, under the 128 KB cap), and
+        // together they are past it, as TPC-H q22's customers over three nodes are. The coordinator merges what the wire
+        // carried, as `spmd::merged_keys` does, and tells the members its merge.
+        let cap = datafusion::common::config::ConfigOptions::new().optimizer.hash_join_inlist_pushdown_max_size;
+        let mut merged: Option<Keys> = None;
+        for m in 0..3i64 {
+            let mut keys = Keys::new(&[DataType::Int64], cap).unwrap().with_members(3);
+            keys.add(&[ints(&(0..7_000).map(|i| Some((m * 7_000 + i) * 2)).collect::<Vec<_>>())]).unwrap();
+            let sent = keys.sent().unwrap().unwrap();
+            assert!(sent.list.is_some() && sent.bloom.is_none(), "each member lists its keys");
+            let sent: Sent = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+            let one = Keys::from_sent(&sent, &[DataType::Int64], cap).unwrap().unwrap();
+            match merged.as_mut() {
+                Some(all) => all.merge(one).unwrap(),
+                None => merged = Some(one),
+            }
+        }
+        let told = merged.unwrap().sent().unwrap().unwrap();
+        assert!(told.list.is_none() && told.bloom.is_some(), "too many to list together: a Bloom filter goes");
+        let told: Sent = serde_json::from_str(&serde_json::to_string(&told).unwrap()).unwrap();
+        let filter = Keys::from_sent(&told, &[DataType::Int64], cap).unwrap().unwrap().filter(&key, &schema, 150).unwrap();
+        let evens: Vec<i64> = (0..21_000).map(|i| i * 2).collect();
+        assert!(passes(&filter, &evens).into_iter().all(|p| p), "every key built passes");
+        let odds: Vec<i64> = (0..21_000).map(|i| i * 2 + 1).collect();
+        let passed = passes(&filter, &odds).into_iter().filter(|p| *p).count();
+        assert!(passed < 400, "{passed} of 21 K rows matching no key passed");
     }
 }

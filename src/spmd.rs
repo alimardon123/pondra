@@ -2406,8 +2406,10 @@ const KEYS_WAITED: std::time::Duration = std::time::Duration::from_secs(10);
 /// four times its size or more. The build then answers before long, and a probe filtered by it sends few of its rows.
 fn waits(job: &Job, step: usize) -> bool {
     let Some(f) = job.filters.iter().find(|f| f.probe == step) else { return false };
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     let together = segments(&job.joins, job.exchanges.len()).iter().any(|r| r.contains(&f.build) && r.contains(&f.probe));
-    let rows = |k: usize| job.exchanges[k].plan.partition_statistics(None).ok().and_then(|s| s.num_rows.get_value().copied());
+    // (computed down the plan: DataFusion 55's `partition_statistics` of a plan's top says nothing of its inputs)
+    let rows = |k: usize| StatisticsContext::new().compute(job.exchanges[k].plan.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied());
     together && matches!((rows(f.build), rows(f.probe)), (Some(build), Some(probe)) if build <= 2_000_000 && probe >= build.saturating_mul(4))
 }
 
