@@ -2004,12 +2004,13 @@ fn plain(c: &ast::CreateTable) -> bool {
     d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
 }
 
-/// Can a transaction keep `c`, a CREATE TABLE … AS, until COMMIT (step 10, T8: `txn::made_as`)? Not a table that publishes
-/// (its copies go out once it is made, a replace's step that a rename doesn't take) or numbers its rows (its sequences are
-/// named for it as it is made): those run at once, as before.
+/// Can a transaction keep `c`, a CREATE TABLE … AS or one `table_def` can't defer, until COMMIT, made under a hidden name
+/// (step 10, T8 and T10: `txn::made_as`)? Not a table that publishes (its copies go out once it is made, a replace's step
+/// that a rename doesn't take): it runs at once, as before. An identity's sequence is named for the table's name
+/// (`table_def_as`), made with it and dropped with it (`seq::drop_owned`).
 pub(crate) fn stageable(c: &ast::CreateTable) -> bool {
     let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined, at once)
-    d.identity.is_empty() && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
+    d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
 }
 
 /// What a leader alone did of a CREATE TABLE … AS (`in_one_commit`).
