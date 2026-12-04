@@ -7891,19 +7891,20 @@ def writes():
     refused["an expiry of snapshots"] = _raises_text(lambda: t.maintenance.expire_snapshots().by_id(first).commit())
     refused["a change of partitioning"] = _raises_text(lambda: t.update_spec().add_identity("name").commit())
     said = {"files outside the table's folder": "data folder", "an expiry of snapshots": "--retain-secs", "a change of partitioning": "PARTITION BY"}
-    # (a rollback is taken: Pondra's RESTORE to that snapshot's time, I6. Every row here comes through the catalog, each
-    # append published as it commits, so the table then is that snapshot's rows exactly)
+    # (a rollback is taken: Pondra's RESTORE to the version of ours that snapshot was published at, I6 and step 14a. Every row
+    # here comes through the catalog, each append published as it commits, so the table then is that snapshot's rows exactly)
     q("CREATE TABLE back (id BIGINT) WITH (publish = 'iceberg')")
     until(lambda: _try(lambda: cat.load_table("default.back")) is not None, True, 30)
     tb, ids = cat.load_table("default.back"), lambda lo, hi: pa.table({"id": pa.array(range(lo, hi), pa.int64())})
     tb.append(ids(0, 10))
     kept = tb.current_snapshot().snapshot_id
     tb.append(ids(10, 30))
+    ours, uuid_before = _try(lambda: tb.snapshot_by_id(kept).summary["pondra.version"]), str(tb.metadata.table_uuid)
     tb.manage_snapshots().rollback_to_snapshot(kept).commit()
     back = q("SELECT count(*) AS n, max(id) AS top FROM back")
     seen = until(lambda: _try(lambda: cat.load_table("default.back").scan().to_arrow().num_rows), 10, 30)
-    checks["a rollback through the catalog is Pondra's RESTORE to that snapshot's time: the table, and the engine's next read, as they were then"] = \
-        back == [{"n": 10, "top": 9}] and seen == 10
+    checks["a rollback through the catalog is Pondra's RESTORE to the version its snapshot was published at (the snapshot's summary says it, pondra.version): the table, and the engine's next read, as they were then, its uuid kept"] = \
+        back == [{"n": 10, "top": 9}] and seen == 10 and str(ours).isdigit() and str(cat.load_table("default.back").metadata.table_uuid) == uuid_before
     # (a table made with its first commit, Spark's CREATE TABLE … AS SELECT: Pondra's CREATE TABLE, then the engine's files
     # taken as an append's are)
     txn = cat.create_table_transaction("default.made", pa.schema([("id", pa.int64()), ("tag", pa.string())]))
