@@ -33999,6 +33999,15 @@ def publishing():
         checks["…the others never: no Iceberg or Delta of them"] = not any(iceberg(t) for t in ("spans", "avgs", "hist")) and (A.s3 or not any(
             os.path.exists(os.path.join(lake, "data", t, d)) for t in ("spans", "avgs", "hist") for d in ("_delta_log", "metadata")))
         checks["…and read as before"] = q("SELECT g, a FROM avgs ORDER BY g") == [{"g": "a", "a": 3.0}, {"g": "b", "a": 6.0}] and q("SELECT count(*) AS n FROM spans") == [{"n": 1}]
+        # A transaction's CREATE TABLE reaches a leader that publishes the tables it makes (where its node didn't) as a table to
+        # make at COMMIT, which this leader makes at once. A COMMIT that then fails (here: rows for a table there is none of)
+        # leaves no table behind, and the next makes it (12-04 audit M3: an empty table was left, and the retry got 42P07).
+        made = [["m3_made", json.dumps({"columns": [["a", "Int64"]]})]]
+        failed = _raises_text(lambda: call(A.port, "POST", "/cluster/txn", json.dumps({"id": "m3-one", "tables": [["m3_none", "", ""]], "made": made}).encode(), headers={"content-type": "application/json"}))
+        left = q("SELECT name FROM pondra.objects WHERE name = 'm3_made'")
+        again = _try(lambda: call(A.port, "POST", "/cluster/txn", json.dumps({"id": "m3-two", "tables": [], "made": made}).encode(), headers={"content-type": "application/json"}))
+        checks["a transaction's table this leader made at once is dropped when its COMMIT fails, and the next COMMIT makes it"] = \
+            "m3_none" in failed and left == [] and again is not None and q("SELECT count(*) AS n FROM m3_made") == [{"n": 0}]
         # A list column (an embedding) reads with its values in every reader: its elements carry a field id in the files, the
         # Iceberg schema's element-id (`tier::field_ids`), which DuckDB's iceberg_scan matches them by (NULLs before).
         import open_check
