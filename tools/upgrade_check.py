@@ -670,12 +670,12 @@ def until(what, secs, step=0.5):
 
 LISTS = 6  # every table's columns kept as one list (`format::LISTS`): an older lake moves there by itself
 BOUNDS = 8  # files' ranges kept typed (`format::BOUNDS`): a new lake starts there, an older one moves there by itself
-FORMAT = 13  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`)
+FORMAT = 14  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: a suspended view, only when one is, `format::SUSPENDED`)
 
 
 def format_check(new_bin, work, port, old=None):
-    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=14:
-    this build's format, 13, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
+    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=15:
+    this build's format, 14, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
     against `old`, the release before (version, binary), this build posing as one that knows only format 5
     (so the lake doesn't move on to its column lists by itself)."""
     checks, info = {}, {}

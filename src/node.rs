@@ -1470,6 +1470,13 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::MOVES);
             run(SCHEDULED).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MOVES, "every node knows the format: the schedule is kept");
+            // (and one held still, format 14: a node from before would run it on)
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED - 1);
+            let (code, msg) = run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_err();
+            assert!(code == "0A000" && msg.contains("format 14"), "{code} {msg}");
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED);
+            run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            run("ALTER MATERIALIZED VIEW hourly RESUME").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
         })
         .await
     }

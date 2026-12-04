@@ -1024,6 +1024,9 @@ pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_j
     let Some(r) = v.rerun.as_mut() else {
         return Err(coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit (holding such a view still comes in a later release); refresh = 'full' makes one that runs its query again, which SUSPEND holds")));
     };
+    if suspended {
+        crate::format::require(lake, crate::format::SUSPENDED, "a suspended view").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    }
     r.suspended = suspended;
     lake.cat.commit(vec![(key, json(&v))], &[]).await?;
     Ok(serde_json::json!({"view": name, "suspended": suspended}))

@@ -46,7 +46,8 @@ use std::time::Duration;
 /// again (`MEANING`, 12-01 audit M8).
 /// 13: a materialized view that moves at a schedule's ticks or after tasks (`Rerun::moves`, M17), which a node from before
 /// runs as its tables change and drops when it writes the view's entry again (`MOVES`).
-pub const FORMAT: u32 = 13;
+/// 14: a suspended materialized view (`Rerun::suspended`, M17), which a node from before keeps running (`SUSPENDED`).
+pub const FORMAT: u32 = 14;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -88,6 +89,11 @@ pub const MEANING: u32 = 12;
 /// which a node from before runs as its tables change and drops when it writes the view's entry again. A lake moves to it
 /// only by `require`, when such a view is first made.
 pub const MOVES: u32 = 13;
+
+/// The format whose materialized views may be held still (`ALTER MATERIALIZED VIEW … SUSPEND`: `Rerun::suspended`), which a
+/// node from before runs on and drops when it writes the view's entry again. A lake moves to it only by `require`, when a
+/// view is first suspended.
+pub const SUSPENDED: u32 = 14;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
