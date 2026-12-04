@@ -1,0 +1,6 @@
++262_144
+
+Room again, as the README keeps it: 256 KB above main's module. Main 75688e66's module is 62,820,867 wasm bytes (the
+train's web job, run 47418090658) against a line of 62,820,883: 16 bytes of room, so every pull request that adds a
+byte fails the gate until it carries a file. The pull requests merged since the base was measured (12-03) used the
+256 KB up without files of their own, as the README lets a small one. This puts the line at 63,083,027.

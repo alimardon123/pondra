@@ -7,7 +7,8 @@
 //! Under READ COMMITTED a write locks its rows on the leader (`locks.rs`, §3) until the transaction ends; a write over
 //! `LOCK_MAX` rows locks none. An enforced-UNIQUE table locks nothing: its COMMIT's check refuses a row changed since it was
 //! read (40001). A MERGE and an INSERT … ON CONFLICT lock their rows as an UPDATE does. `COMMIT` sends the writes to the leader
-//! in one request (`commit_here`), which checks them under the lake's lock and writes them as one flush (§6). Outside a
+//! in one request (`commit_here`), which checks them under the lake's lock and writes them as one flush (§6): rows alone in a turn
+//! of the lock, their flush waited for outside it, so commits of other rows share a flush (group commit, `lake_lock::LakeLock`). Outside a
 //! transaction, a keyed table's UPDATE or DELETE, a plain INSERT into a table whose key is checked, and a one-row upsert of
 //! one key (`change::Merge::point_upsert`) is a transaction of its own (`autocommit`, §7), appended through the log under the
 //! job's producer.
@@ -2766,6 +2767,12 @@ pub struct Commit {
     pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
 }
 
+impl Commit {
+    /// It writes rows alone, no table's definition (none made, dropped, altered or renamed): committed in a turn of the lake's
+    /// lock, not the whole lock (`commit_here`).
+    fn rows_alone(&self) -> bool { self.made.is_empty() && self.dropped.is_empty() && self.altered.is_empty() && self.renamed.is_empty() }
+}
+
 /// The batches that have rows, in one schema: what a commit's rows are, sent as IPC or handed over (`commit`).
 fn unified(b: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
     let b: Vec<RecordBatch> = b.iter().filter(|b| b.num_rows() > 0).cloned().collect();
@@ -2968,22 +2975,34 @@ where
 
 /// Leader: checks the transaction against what committed since the points it read at, and writes it as one flush (a
 /// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer.
-pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio::sync::Mutex<()>, c: Commit) -> Result<Value> {
+pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, c: Commit) -> Result<Value> {
     let id = c.id.clone();
     let tables: Vec<String> = c.tables.iter().map(|(name, _, _)| name.clone()).collect();
-    let out = {
-        let _guard = lock.lock().await;
-        // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
-        match crate::locks::close(lake, &tables).await {
-            Ok(_gate) => write_changes(lake, seq, c).await,
-            Err(e) => Err(e),
+    // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
+    let out = match c.rows_alone() {
+        // (rows alone, as most commits are: checked and queued in a turn of the lake's lock, and waited for outside it, so the
+        // commits of transactions that write other rows share a flush: group commit, `lake_lock::LakeLock`)
+        true => {
+            let mut turn = lock.turn().await;
+            match crate::locks::close(lake, &tables).await {
+                Ok(_gate) => write_changes(lake, seq, c, Some(&mut turn)).await,
+                Err(e) => Err(e),
+            }
+        }
+        false => {
+            let _guard = lock.lock().await;
+            match crate::locks::close(lake, &tables).await {
+                Ok(_gate) => write_changes(lake, seq, c, None).await,
+                Err(e) => Err(e),
+            }
         }
     };
     crate::locks::release(lake, &id); // (the transaction is over here, and its locks with it: ADR-067 §4)
     out
 }
 
-async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> Result<Value> {
+/// `turn`: the commit's turn of the lake's lock (rows alone: `Commit::rows_alone`); None, it holds the whole lock.
+async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
     // The tables it dropped (step 10, T2), first: each still the table its DROP read (40001 otherwise), worked out as a DROP TABLE
     // outside a transaction is (its checks again, its rows into files and held there), and written in the commit below, so its
     // drops, new tables and rows land together or not at all. (A transaction a job names runs no DDL, `as_one`: a commit sent
@@ -3090,7 +3109,7 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
             None => altered.push((a.name.clone(), Arc::new(m))),
         }
     }
-    let mut pending = vec![];
+    let (mut pending, mut flown) = (vec![], crate::lake_lock::Flown::new());
     for (i, (name, new, old)) in c.tables.iter().enumerate() {
         // (a commit from this node's own transaction carries its rows; one sent over HTTP carries them as IPC)
         let (new, old) = match c.rows.get(i) {
@@ -3123,6 +3142,13 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
             (None, None) => (vec![], vec![]),
         };
         let loading = !free.is_empty() || !lone.is_empty();
+        if let Some(turn) = turn.as_deref() {
+            // (its checks read more of the table than its own rows' keys, which the commits in flight may write: a UNIQUE's
+            // values, an ON CONFLICT's targets, a keyed COPY's rows)
+            if loading || crate::constraints::checked(&stored) || c.reads.get(name).is_some_and(|r| r.keys.keys().any(|k| is_on(k))) {
+                turn.wait_table(name).await;
+            }
+        }
         let old_rows = old.len(); // (the transaction's own old rows: those deleted here come after them)
         let mut old = old;
         if !append && !defined.iter().any(|(n, _)| n == name) {
@@ -3143,7 +3169,13 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
         if meta.key.is_empty() {
             mine.extend(reads.keys.keys().filter(|k| is_on(k.as_slice())).cloned());
         }
+        if let Some(turn) = turn.as_deref() {
+            turn.wait_rows(name, &mine).await; // (a row a commit in flight writes: checked once it has landed)
+        }
         conflicts(lake, name, &meta, &reads, &mine).await?;
+        if turn.is_some() {
+            flown.insert(name.clone(), mine);
+        }
         let producer = format!("txn:{}:{name}", c.job.as_ref().unwrap_or(&c.id));
         // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them,
         // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows are checked again)
@@ -3173,7 +3205,21 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
     let puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
-    let outcome = crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?;
+    let outcome = match turn {
+        // (its flush queued in its turn, the next transaction's checks start, and its own flush is waited for outside them, in
+        // flight meanwhile: what a turn checks after this reads it once it lands, `Turn::wait_rows`. Rows alone: no entries,
+        // puts or deletes, `Commit::rows_alone`)
+        Some(turn) => {
+            let queued = crate::change::queue_defining(lake, seq, &pending, &entries, &puts, &deletes).await?;
+            let _flight = turn.fly(flown);
+            turn.checked();
+            match queued.await? {
+                crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?, // (views changed: packed again)
+                o => o,
+            }
+        }
+        None => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?,
+    };
     if !entries.is_empty() || !drops.is_empty() || !c.renamed.is_empty() {
         // (a flush that makes tables is written whole or not at all: `log::commit`. Not written, nothing was)
         match &outcome {

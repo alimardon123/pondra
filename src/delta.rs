@@ -55,6 +55,10 @@ struct Published {
     /// knows the versions before for another table's (`sharing::log_of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<(u64, u64)>,
+    /// Each kept Delta version (as many as `HISTORY`) and the version of ours its publish read (`publish_named`'s `at`): the
+    /// table as Pondra held it then, which the version showed up to a tier round behind (redesign step 14a).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ours: BTreeMap<u64, u64>,
 }
 
 /// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
@@ -116,6 +120,10 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
     };
     // (a staged table of a CREATE OR REPLACE TABLE is published once it has taken the old table's place: `replace::replace`)
     let tables: Vec<_> = tables.into_iter().filter(|(key, _)| crate::sys::staged_for(&key[2..]).is_none()).collect();
+    // (the version of ours each table's new version stands for, the newest commit this node's reads include: read after
+    // their entries, so every file they name was committed at or before it, and a version restored to it never loses a row
+    // the copy showed, L1 12-02)
+    let at = lake.visible();
     let changed: Vec<_> = tables.iter().filter(|(key, meta)| named.iter().any(|n| key[2..] == *n.table) || kept.seen.lock().unwrap().get(key) != Some(&print(meta))).collect();
     // Each table's formats publish at once (Delta's PUTs must not add to Iceberg's freshness every
     // round: `freshness.py --s3`), and the table's puts extend together only if all its formats
@@ -128,8 +136,8 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
         // (not as Iceberg while its struct columns' files wait to be checked for their fields' ids: `tier::unchecked`)
         let formats = futures::future::join_all(meta.publish.iter().filter(|f| refused(meta, f).is_none() && !(*f == "iceberg" && crate::tier::unchecked(meta))).map(|format| async move {
             match format.as_str() {
-                "delta" => publish(lake, table, meta).await,
-                _ => crate::iceberg::publish(lake, table, meta, named.iter().find(|n| n.table == table)).await,
+                "delta" => publish(lake, table, meta, at).await,
+                _ => crate::iceberg::publish(lake, table, meta, named.iter().find(|n| n.table == table), at).await,
             }
         }))
         .await;
@@ -299,8 +307,9 @@ pub fn decimal(t: &str) -> Option<(u8, i8)> {
     Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
 }
 
-/// The table's next Delta commit, if its files changed; returns the new publish state to record.
-async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(String, Vec<u8>)>> {
+/// The table's next Delta commit, if its files changed; returns the new publish state to record. `at`: the version of ours it
+/// stands for (`Published::ours`).
+async fn publish(lake: &Lake, table: &str, meta: &TableMeta, at: u64) -> Result<Option<(String, Vec<u8>)>> {
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
     let (dir, key) = (format!("data/{}/", meta.folder(table)), state_key(table, "delta"));
     let mut state: Published = lake.cat.get(&key).await?.unwrap_or_default();
@@ -340,7 +349,7 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
     }
     let (mut version, ms) = (state.version.map_or(0, |v| v + 1), crate::log::now_ms());
     if state.id.is_empty() || anew {
-        state.id = uuid::Uuid::new_v4().to_string();
+        state.id = crate::table_formats::outside_id(&lake.url, table, meta.made, "delta");
     }
     state.made = meta.made;
     let vectors = state.vectors || !dvs.is_empty();
@@ -381,6 +390,10 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
     state.vectors = vectors;
     state.rows = rows_now;
     state.version = Some(version);
+    state.ours.insert(version, at);
+    while state.ours.len() as u64 > HISTORY {
+        state.ours.pop_first();
+    }
     state.schema = schema;
     state.manifests = now;
     state.inline = parts.inline.iter().map(|f| (name(&dir, f), (f.bytes, ms))).collect();
