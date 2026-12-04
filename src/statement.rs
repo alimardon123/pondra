@@ -203,6 +203,12 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
 /// every language (`pondra_s_own`). None: Pondra's SQL throughout, or the cluster's own call (`auth::operator`), which is.
 /// Not a routine's or a task's body, kept as Pondra's SQL: those run as they are (`routines::one`).
 pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
+    in_language_at(name, sql, None)
+}
+
+/// `in_language`, in the time zone `zone` where one is given (a language that reads one: Spark's session zone, as
+/// `spark_sql_text('…', zone)` asks for it; 12-04 audit H3).
+pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Result<Option<String>> {
     let languages = crate::languages::get();
     let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
     let mut language = other(name);
@@ -222,7 +228,7 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
             }
             // (what it carries, in the session's language: DECLARE's query, PREPARE's statement, COPY's query, a
             // variable's value, so a cursor's or a prepared query's answer is the one the query sent alone gives, 11-13 audit H1)
-            let carried = language.zip(carried(one)).map(|(l, (from, to, value))| read_carried(l, &one[from..to], value).map(|c| (from, to, c)));
+            let carried = language.zip(carried(one)).map(|(l, (from, to, value))| read_carried(l, &one[from..to], value, zone).map(|c| (from, to, c)));
             match carried.transpose()? {
                 Some((from, to, c)) if c != one[from..to] => {
                     read = true;
@@ -237,7 +243,7 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
             continue;
         };
         read = true;
-        out.push(match (l.parse)(one) {
+        out.push(match parse(l, one, zone) {
             Ok(stmts) => crate::text::text_kept(stmts),
             Err(e) if e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>().is_some() => return Err(crate::codes::coded("42601", format!("{e:#}"))),
             Err(e) => return Err(e),
@@ -271,16 +277,24 @@ fn carried(one: &str) -> Option<(usize, usize, bool)> {
 
 /// What one of Pondra's own statements carries (`carried`), read with `l`'s parse and printed as Pondra's SQL: a
 /// statement as it is, a value as the one item of `SELECT value`.
-fn read_carried(l: &crate::languages::Language, text: &str, value: bool) -> Result<String> {
+/// Text in language `l` as Pondra's statements: in `zone` where one is given and `l` reads one.
+fn parse(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
+    match zone.zip(l.zoned) {
+        Some((z, zoned)) => zoned(text, z),
+        None => (l.parse)(text),
+    }
+}
+
+fn read_carried(l: &crate::languages::Language, text: &str, value: bool, zone: Option<&str>) -> Result<String> {
     use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr, Statement};
     let refused = |e: anyhow::Error| match e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>() {
         Some(_) => crate::codes::coded("42601", format!("{e:#}")),
         None => e,
     };
     if !value {
-        return (l.parse)(text).map(|stmts| stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")).map_err(refused);
+        return parse(l, text, zone).map(|stmts| stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")).map_err(refused);
     }
-    let stmts = (l.parse)(&format!("SELECT {text}")).map_err(refused)?;
+    let stmts = parse(l, &format!("SELECT {text}"), zone).map_err(refused)?;
     let item = match &stmts[..] {
         [Statement::Query(q)] => match q.body.as_ref() {
             SetExpr::Select(s) if s.projection.len() == 1 => match &s.projection[0] {

@@ -98,7 +98,10 @@ own within the view, registered for the view's plan alone and guarded as a plain
 guards it, so a user granted the view alone is refused at its base table, as a plain read is. A
 table's own `AT` inside the view keeps its moment. A view of files or a topic, which keep no past, a
 temporary or system table in it, and another database's table by this database's version are
-refused by name: read it `AT (TIMESTAMP => …)`, which that database's tables take.
+refused by name: read it `AT (TIMESTAMP => …)`, which that database's tables take. A subquery in a
+FROM (`(SELECT …) AT (…) AS q`) and a CTE (`c AT (…)`) are read the same way: a CTE as its query with
+each CTE it reads, as the query has them where it reads it, and either named by its query as the
+front's every pass left it, so each table in it is guarded as a plain read of it is.
 
 **4. `RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF`, Delta's words) is one MERGE**
 from `t AT (…)` (`past::restore`, where SQL comes in, so every door has it): matched by `_row_id`, a
