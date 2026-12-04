@@ -1399,15 +1399,20 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
     let marks = p.marks;
     let node = app.lake.node.clone(); // (its door closing ends the watch: `Drain::endless`)
     let lake = app.lake.clone();
-    let rows = crate::follow::rows(app.lake.clone(), name.clone(), after, kind).then(move |step| {
+    let rows = crate::follow::steps(app.lake.clone(), name.clone(), after, kind).then(move |step| {
         let (lake, name) = (lake.clone(), name.clone());
         async move {
-            let (rows, now) = step?;
-            let mut b = ndjson(&sql_ordered(&lake, &name, rows).await?)?; // (a table that moved a column: SQL's order)
-            if marks && !b.is_empty() {
-                b.extend(format!("{{\"_after\":{now}}}\n").into_bytes());
-            }
-            Ok::<_, anyhow::Error>(b)
+            let crate::follow::Step { rows, from, to } = step?;
+            // (written once for every watch at this step: `follow::Shared`; a table that moved a column in SQL's order)
+            let write = {
+                let (lake, name) = (lake.clone(), name.clone());
+                move || async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(ndjson(&sql_ordered(&lake, &name, rows).await?)?)) }
+            };
+            let lines = WATCHED.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
+            Ok::<_, anyhow::Error>(match marks && !lines.is_empty() {
+                true => bytes::Bytes::from([lines.as_ref(), format!("{{\"_after\":{to}}}\n").as_bytes()].concat()),
+                false => lines,
+            })
         }
     });
     let rows = futures::TryStreamExt::map_err(rows, |e| std::io::Error::other(e.to_string())).filter(|c| std::future::ready(!matches!(c, Ok(b) if b.is_empty())));
@@ -1422,6 +1427,9 @@ async fn sql_ordered(lake: &crate::store::Lake, table: &str, batches: Vec<Record
 }
 
 fn ndjson(batches: &[RecordBatch]) -> anyhow::Result<Vec<u8>> { crate::answer::json_lines(batches) }
+
+/// Each step's NDJSON, written once for every `/watch` at its position (`follow::Shared`).
+static WATCHED: std::sync::LazyLock<crate::follow::Shared<bytes::Bytes>> = std::sync::LazyLock::new(Default::default);
 
 async fn tier_now(State(app): State<App>) -> Result<Json<Value>, E> {
     Ok(Json(j!({"rows_tiered": app.tier_all(0).await?})))
