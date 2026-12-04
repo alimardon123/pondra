@@ -35740,20 +35740,30 @@ def memorylake():
             print(f"memorylake: {name_}: {'OK' if good else 'FAIL'}")
 
 
-# About how long each section of `all` takes, in seconds, on CI's runner: the mean of two green runs, 40287278434
-# and 40308046188 (2026-10-26; `all` prints each one's time as it goes), doors from the second alone (205 s in the
-# first, 40 in the second and since). `--shard K/N` deals the sections out by it, so CI runs the suite in parts side
-# by side that end together. A section not listed counts as 5 s. (Dealt by the first run's table, the second's five
-# parts took 271 to 469 s, the last of them the run's last job; by this one, 402 to 421 s.)
-SECS = {"memory": 240, "patterns": 170, "matches": 120, "serverless": 175, "scale": 120, "waits": 95, "sso": 90, "hot": 88,
-        "stopped": 82, "fills_big": 45, "guesses": 45, "doors": 40, "crash": 38, "functions": 37, "backpressure": 35, "served": 33,
-        "server": 30, "kafkas": 29, "finals": 28, "kafka": 28, "pace": 25, "found": 24, "tails": 20, "load": 20,
-        "objects": 18, "live": 17, "refreshed": 15, "clouds": 15, "answers_big": 14, "users": 14, "workspace": 14,
-        "sso_flow": 14, "reader": 14, "lateral": 13, "catalogs": 12, "sealed": 12, "procedures": 12, "history": 12,
-        "sessions": 11, "clients": 11, "guard": 10, "followers": 10, "guarded": 10, "flows": 10, "files": 10,
-        "begin": 10, "cursors": 10, "columns": 10, "temps": 9, "alter": 9, "schemas": 8, "find": 8, "fills": 8,
-        "outside": 8, "clusters": 7, "windows": 7, "tiering": 7, "safety": 7, "fence": 7, "bykey": 7, "sequences": 6,
-        "plans": 6, "unique_doors": 6, "pkey": 6, "loads": 6, "ids": 6, "friendly": 6, "dedup": 6, "memorylake": 6}
+# About how long each section of `all` takes, in seconds, on CI's runner: the median over the five parts of six green runs
+# of 2026-12-04 (`all` prints each one's time as it goes; a section not run there keeps its older figure). `--shard K/N`
+# deals the sections out by it, so CI runs the suite in parts side by side that end together. A section not listed
+# counts as 5 s. (Dealt by the table of 2026-10-26, the parts took 3.5 to 9.3 minutes of sections, the longest the run's
+# last job in 16 of 24 pull requests' runs; by this one, about 6.7 each.)
+SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
+        "waits": 72, "serverless": 70, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
+        "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
+        "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
+        "load": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
+        "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
+        "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
+        "extensions": 9, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
+        "safety": 7, "schemas": 7, "sequences": 7, "sso_flow": 7, "sso_pg": 7, "windows": 7, "bykey": 6, "clouds": 6,
+        "dedup": 6, "dialects": 6, "find": 6, "friendly": 6, "guard": 6, "unique_doors": 6, "attached": 5, "ddlgaps": 5,
+        "first": 5, "memorylake": 5, "plans": 5, "scripts": 5, "tiering": 5, "use_path": 5, "across": 4, "finishes": 4,
+        "ids": 4, "jsons": 4, "registry": 4, "upsert": 4, "upserts": 4, "bi": 3, "changes": 3, "insert": 3, "minmax": 3,
+        "reached": 3, "sums": 3, "writes": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
+        "filecols": 2, "jsonedits": 2, "kept": 2, "max_memory": 2, "returning": 2, "sealed": 2, "streams": 2,
+        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "enums": 1, "facts": 1,
+        "flight": 1, "inets": 1, "jsonfns": 1, "layouts": 1, "max_rows": 1, "names": 1, "otherviews": 1, "owned": 1,
+        "point_upserts": 1, "pooled": 1, "prepared": 1, "read_only": 1, "remembered": 1, "renames": 1, "rewrites": 1,
+        "row_filters": 1, "signed": 1, "synced": 1, "transactions": 1, "uuids": 1, "variables": 1, "versions": 1,
+        "withwrites": 1}
 
 
 def all_tests():
@@ -35767,7 +35777,12 @@ def all_tests():
         if t is load:
             A.secs = min(A.secs, 20)
         t0 = time.time()
-        out[t.__name__] = t()
+        try:
+            out[t.__name__] = t()
+        except SystemExit as e:
+            # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
+            # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
+            out[t.__name__] = e.code in (None, 0) or False
         print(f"harness all: {t.__name__} took {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     print(json.dumps(out, indent=1))
     # (a section that answers False failed: it printed its checks and went on, so the rest still run)
