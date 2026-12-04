@@ -28322,7 +28322,8 @@ def sparksql():
             "any_value(CASE WHEN col = 3 THEN col END, true) AS d, "
             "listagg(CAST(col AS STRING), '-') WITHIN GROUP (ORDER BY col DESC) AS e, every(col > -1) AS f, percentile(col, 0.5) AS g, std(col) AS h "
             "FROM VALUES (NULL), (0), (1), (2), (3) AS tab(col)").collect()],
-        "regexp_replace": [list(r) for r in spark.sql("SELECT regexp_replace('100-200', '(\\\\d+)', '<$1>') AS a, regexp_replace('abcabc', 'b', 'X', 3) AS b").collect()],
+        "regexp_replace": [list(r) for r in spark.sql("SELECT regexp_replace('100-200', '(\\\\d+)', '<$1>') AS a, regexp_replace('abcabc', 'b', 'X', 3) AS b, "
+                                                      "regexp_replace(CAST(NULL AS STRING), 'b', 'X', 1) AS c, regexp_replace('abc', CAST(NULL AS STRING), 'X', 1) AS d").collect()],
         "window": [list(r) for r in spark.sql("SELECT col, count_if(col > 0) OVER (ORDER BY col) AS n FROM VALUES (1), (0), (2) AS tab(col) ORDER BY col").collect()],
         "F": [list(r) for r in one.select(F.locate("bar", F.lit("foobarbar"), 5), F.sort_array(F.array(F.lit(2), F.lit(1), F.lit(None)), asc=False),
                                           F.hex(F.encode(F.lit("é"), "UTF-16"))).collect()],
@@ -28334,7 +28335,7 @@ def sparksql():
     checks["Spark's functions that are Pondra's SQL around their arguments (lcase, locate and position, get, sort_array, equal_null, regexp_substr, regexp_replace of every match, count_if, first and last passing over NULLs, any_value, listagg WITHIN GROUP, every, percentile, std…) answer as Spark's through spark.sql, F and a window, one rule each; Spark's strings take its backslash escapes, and encode its charsets; Pondra's SQL has spark_count_if…"] = \
         isinstance(sr, dict) and sr["spark.sql"] == [["sparksql", 7, 4, None, ["b", "a", None], True, "Steven", "FEFF00E9", "n-n", "it's", 1]] \
         and len(sr["aggregates"]) == 1 and sr["aggregates"][0][:7] == [2, 2, 1, 3, "3-2-1-0", True, 1.5] and abs(sr["aggregates"][0][7] - 1.2909944487358056) < 1e-12 \
-        and sr["regexp_replace"] == [["<100>-<200>", "abcaXc"]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
+        and sr["regexp_replace"] == [["<100>-<200>", "abcaXc", None, None]] and sr["window"] == [[0, 0], [1, 1], [2, 2]] and sr["F"] == [[7, [2, 1, None], "FEFF00E9"]] \
         and sr["F names"] == ["locate(bar, foobarbar, 5)", "sort_array(array(2, 1, NULL), false)"] \
         and sr["Pondra's SQL"] == [{"n": 1, "f": 2, "l": "ab"}] and "locate takes 2 or 3 arguments, not 1" in sr["refused"]
     # (a select's generators, one rule for both doors: the node writes `spark_generator(kind, names, src)` out as the
@@ -28371,6 +28372,10 @@ def sparksql():
                                                  "to_xml(named_struct('a', 1, '_id', 'x')) AS t").collect()],
         "bad option": _raises_text(lambda: xd.select(F.to_xml(F.struct("k"), {"indent": ""})).collect()),
         "Pondra's SQL": q("SELECT spark_schema_of_xml('<p><a>x</a></p>') AS s"),
+        # (a document or a schema nested deeper than the readers recurse safely is refused, and the node answers on: 12-04 audit H5)
+        "too deep": [_raises_text(lambda: spark.sql(f"SELECT schema_of_xml('{'<a>' * 100_000}{'</a>' * 100_000}') AS s").collect()),
+                     _raises_text(lambda: xd.select(F.from_xml("v", "a " + "ARRAY<" * 100_000 + "INT" + ">" * 100_000)).collect()),
+                     q("SELECT 1 AS up")],
     })
     xm = got["xml"]
     checks["Spark's schema_of_xml infers a literal's schema (attributes as _name, text beside them as _VALUE, a repeated element an ARRAY), from_xml reads text as a schema (a DDL string, or schema_of_xml of a literal; text that isn't XML gives NULL fields), to_xml writes a struct a field a line: F's and spark.sql's are Spark's; Pondra's SQL has spark_schema_of_xml"] = \
@@ -28380,6 +28385,9 @@ def sparksql():
         and xm["to"] == ["<row>\n    <k>1</k>\n    <v>&lt;p&gt;&lt;a&gt;1&lt;/a&gt;&lt;a&gt;2&lt;/a&gt;&lt;b x='y'&gt;t&lt;/b&gt;&lt;/p&gt;</v>\n</row>", "<row>\n    <k>2</k>\n    <v>&lt;p&gt;</v>\n</row>", "<row>\n    <k>3</k>\n</row>"] \
         and xm["spark.sql"] == [["STRUCT<n: DOUBLE>", 1.5, '<ROW id="x">\n    <a>1</a>\n</ROW>']] and "indent" in xm["bad option"] \
         and xm["Pondra's SQL"] == [{"s": "STRUCT<a: STRING>"}]
+    checks["an XML document nested more than 256 elements deep, or a schema more than 512 types deep, is refused (54001) and the node answers on (12-04 audit H5)"] = \
+        isinstance(xm, dict) and "nests more than 256 elements deep" in xm["too deep"][0] and "nests more than 512 types deep" in xm["too deep"][1] \
+        and xm["too deep"][2] == [{"up": 1}]
     checks["a sort holds through a select or drop that leaves out its column, to collect, limit, offset, first, take and tail, as PySpark keeps it"] = \
         got["order kept"] == {"select": ["bob", "cy", "ann", "dee"], "renamed": ["bob", "cy", "ann", "dee"], "drop": ["dee", "ann", "cy", "bob"],
                               "limit": ["bob", "cy"], "offset, limit": ["cy", "ann"], "limit, offset": ["cy", "ann"], "first": 4, "take": [2, 3, 1],
@@ -28398,6 +28406,11 @@ def sparksql():
             texts = spark.createDataFrame([("2015-07-22 10:00:00",), ("2021-03-14 02:30:00",), ("2021-11-07 01:30:00",)], ["s"])
             ts = texts.select(F.to_timestamp("s").alias("ts"))
             parts = spark.createDataFrame([(2014, 12, 28, 6, 30, 45.887, "CET")], ["y", "mo", "d", "h", "mi", "s", "tz"])
+            # (a write's TIMESTAMP text reads in the zone as its queries do, through spark.sql's non-query path)
+            spark.sql("DROP TABLE IF EXISTS zone_writes")
+            spark.sql("CREATE TABLE zone_writes (ts TIMESTAMP)")
+            spark.sql("INSERT INTO zone_writes VALUES (TIMESTAMP '2024-01-01 10:00:00')")
+            ts2 = spark.createDataFrame([("2024-02-29 23:30:00",), ("2024-03-01 00:30:00",)], ["s"]).select(F.to_timestamp("s").alias("ts"))
             return {
                 "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
                 "rows": [str(r[0]) for r in ts.collect()],
@@ -28419,9 +28432,16 @@ def sparksql():
                 "selectExpr": [r[0] for r in texts.selectExpr("unix_seconds(to_timestamp(s)) AS e", "s").orderBy("s").collect()],
                 "filter": texts.filter("unix_seconds(to_timestamp(s)) = 1437584400").count(),
                 "today": spark.sql("SELECT current_date() AS d").collect()[0][0] == spark.range(1).select(F.current_date()).collect()[0][0],
+                # (the write read back in the zone; text or a date compared with a TIMESTAMP read there, as Spark reads them)
+                "write then read": [spark.sql("SELECT count(*) AS n FROM zone_writes WHERE ts = TIMESTAMP '2024-01-01 10:00:00'").collect()[0][0],
+                                    str(spark.sql("SELECT ts FROM zone_writes").collect()[0][0])],
+                "compared": [ts2.filter("ts >= '2024-03-01'").count(), ts2.filter(F.col("ts") >= "2024-03-01").count(),
+                             ts2.filter(F.col("ts").between("2024-03-01", "2024-03-02")).count(), ts2.filter("ts >= DATE '2024-03-01'").count(),
+                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count()],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
             }
         finally:
+            spark.sql("DROP TABLE IF EXISTS zone_writes")
             spark.conf.unset("spark.sql.session.timeZone")
             SparkSession._active = was
     got["session zone"] = tried(zoned)
@@ -28442,6 +28462,8 @@ def sparksql():
                                "2014-12-27 21:30:45.887000", "2024-01-01", "5"] \
         and sz["F.expr"] == [10, 3, 1] and sz["selectExpr"] == [1437584400, 1615717800, 1636273800] and sz["filter"] == 1 \
         and sz["today"] is True and sz["F's cast"] == "5"
+    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4)"] = \
+        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
