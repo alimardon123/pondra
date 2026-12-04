@@ -53,6 +53,9 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkToCsv::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkFromCsv::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkSchemaOfCsv::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
@@ -103,7 +106,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
     names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
-    names.extend(["array_insert", "sequence", "months_between"].into_iter().chain(super::dates::MAKE_TIMESTAMPS.map(|(n, ..)| n)).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`, `SparkMakeTimestamp`)
+    names.extend(["array_insert", "sequence", "months_between", "to_csv", "from_csv", "schema_of_csv"].into_iter().chain(super::dates::MAKE_TIMESTAMPS.map(|(n, ..)| n)).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`, `SparkMakeTimestamp`, `csv::SparkToCsv`, `SparkFromCsv`, `SparkSchemaOfCsv`)
     names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
     names.extend(["bround", "mode"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`)
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)

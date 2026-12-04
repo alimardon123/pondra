@@ -17,7 +17,8 @@ of its own (a PR that changes a workflow) means the train can't land: it is cut 
 changes a workflow can't ride (the workflow's token may not push one), but one that branched before main changed a
 workflow does: its merge's first parent is main, with main's workflows. Should GitHub refuse that push, the train is
 made again without the PRs whose workflows aren't main's, and they are told to merge main. `riding` marks the PRs
-in the train now; only this script adds or removes it.
+in the train now; only this script adds or removes it. A lane that takes `train` off a riding PR takes it out: the train
+is cut again at once without it (its `riding` goes too), not after a run it may fail, rerun and halve.
 
 A release branch's PR (`release/0.80`) labelled train rides no train: it lands on its own, as a merge, once its own
 `ci` (or `full-ci`) run is green on the branch's head, and the branch's run is dispatched then. One without that label
@@ -442,6 +443,15 @@ class Train:
         main = git("rev-parse", "origin/main")
         if main in shas:   # a car landed: the rest rides on, from main
             merges, base = merges[shas.index(main) + 1:], main
+        left = [p for p in riding if "train" not in p.labels]
+        if left:
+            # Its lane took it off the train (it breaks something, or more is coming): the others are cut again without
+            # it now, rather than riding a run it may fail, rerun and halve, an hour for every PR behind it.
+            for p in left:
+                self.unlabel(p, "riding")
+            say(f"{' '.join(f'#{p.number}' for p in left)} left the train: cutting it again without "
+                f"{'it' if len(left) == 1 else 'them'}")
+            return self.cut(sorted((p for p in riding if p not in left), key=lambda p: p.number)[:6] or self.queue())
         by_number = {p.number: p for p in riding}
         if base is None or not merges or {n for n, _, _ in merges} != set(by_number):
             return self.cut(self.queue())   # a broken state: start over
