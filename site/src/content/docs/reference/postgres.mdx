@@ -117,12 +117,12 @@ psql "postgresql://admin@localhost:5432/lake" -c "SHOW TABLES" -c "DESCRIBE orde
  lake          | information_schema | parameters  | VIEW
 (8 rows)
 
- column_name | data_type     | is_nullable 
--------------+---------------+-------------
- id          | Int64         | YES
- item        | Utf8View      | YES
- amount      | Float64       | YES
- ts          | Timestamp(µs) | YES
+ column_name | data_type | is_nullable 
+-------------+-----------+-------------
+ id          | BIGINT    | YES
+ item        | VARCHAR   | YES
+ amount      | DOUBLE    | YES
+ ts          | TIMESTAMP | YES
 (4 rows)
 ```
 
@@ -204,6 +204,11 @@ text or CSV into a table, one batch at a time, through the log. `psql`'s `\copy`
 | source or target | a table, columns of it, or `(query)` | a table, with a column list if you like |
 | `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv` |
 | options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `DELIMITER`, `NULL` |
+
+A `COPY … FROM STDIN` commits each 32 MB of its data as it arrives. One of up to 32 MB is written
+whole or not at all, as in Postgres. A longer one that is refused partway (a value that doesn't
+fit, a row your grant doesn't let you write) keeps the rows before that chunk, and the error's
+detail says how many.
 
 The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you attached is refused:
 `INSERT INTO` it instead. A column you leave out is null. `COPY … TO 'url'` (with a quoted URL, not

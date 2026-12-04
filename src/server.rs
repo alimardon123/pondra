@@ -116,7 +116,7 @@ pub fn router(app: App) -> Router {
         .route("/cluster/replica", get(replica))
         .route("/cluster/leader", get(|State(app): State<App>| async move { crate::cluster::of(&app).map(|c| Json(c.leader_status())).ok_or(StatusCode::NOT_FOUND) }))
         .route("/cluster/visible", get(|State(app): State<App>| async move { Json(app.lake.visible()) })) // (a follower's read-your-writes: `write::seen_here`)
-        .route("/cluster/committed", get(|State(app): State<App>| async move { Json(app.lake.cat.committed()) })) // (the leader's last commit: `write::seen_here`, `cluster::catch_up`)
+        .route("/cluster/committed", get(committed))
         .route("/cluster/kafka", get(|State(app): State<App>| async move { Json(crate::kafka::me(&app.lake)) }))
         .merge(crate::iceberg_rest::rest())
         .merge(crate::sharing::routes()) // (recipients sign in there with their own tokens: `sharing.rs`)
@@ -271,6 +271,19 @@ async fn said_no(app: &App, path: &str, headers: &axum::http::HeaderMap, r: crat
     match r.kind {
         crate::signin::Kind::Locked(wait) => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", wait.to_string())], r.words).into_response(),
         crate::signin::Kind::Password | crate::signin::Kind::Token | crate::signin::Kind::Malformed | crate::signin::Kind::Plain => challenge(app, path, headers, (StatusCode::UNAUTHORIZED, r.words).into_response()).await,
+    }
+}
+
+/// The leader's last commit (`write::seen_here`, `cluster::catch_up`). Asked for a term's (`?term=`), by a node catching up
+/// with that term's leader, a node that doesn't lead it yet answers 503, and the asker waits: the node that claimed the
+/// term may still be answering as the follower it was, while its requests finish, from a catalog without the commits its
+/// followers held that the bucket didn't have yet, which it takes up only as it leads. A follower restarted into the term
+/// caught up with that and answered from it: its reads went back 96 batches (L2's CI run 46757248474, `cutoff`).
+async fn committed(State(app): State<App>, Query(q): Query<HashMap<String, u64>>) -> axum::response::Response {
+    let leads = |n: u64| app.seq.is_some() && app.members.leader().n == n;
+    match q.get("term") {
+        Some(&n) if !leads(n) => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], format!("this node doesn't lead term {n} (yet)")).into_response(),
+        _ => Json(app.lake.cat.committed()).into_response(),
     }
 }
 
@@ -648,10 +661,14 @@ struct FilterParams {
     step: usize,
 }
 
-/// A share of the leader's data work (tiering, merging, compaction): the files written.
-async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(job): Json<crate::tier::Job>) -> Result<Json<Vec<DataFile>>, E> {
+/// A share of the leader's data work: a tiering job's (tiering, merging, compaction) files written, or a view's run
+/// (`views::taken`) and what it appended.
+async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(job): Json<crate::tier::Job>) -> Result<Json<crate::tier::Done>, E> {
     let who = signed_of(who);
-    Ok(Json(crate::tier::run_job(&app.lake, job, &who.scope).await?))
+    Ok(Json(match job.into_view() {
+        Ok(run) => crate::tier::Done::Ran(crate::views::taken(&app, run).await?), // (a view's run the leader hands here)
+        Err(job) => crate::tier::Done::Files(crate::tier::run_job(&app.lake, job, &who.scope).await?),
+    }))
 }
 
 /// The commit stream (see `Frame`): who leads, then the recent frames, then every new one. A follower's are the leader's
@@ -659,7 +676,7 @@ async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Pr
 /// stream from its own node, and the leader serves one stream per follower, not per page. A caller that isn't one of
 /// the nodes (`nodes_own`) gets each change's readable keys only (`for_caller`). Its sign-in revoked or expired, the
 /// stream ends with the commit that does it (`rights::follow_until`).
-async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap) -> Response {
+async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
     let operator = nodes_own(&app).await; // (read now: the stream is polled after this request's scope has ended)
     let header = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
     let need = crate::auth::Auth::needed("/cluster/log", "GET"); // (a superuser's own sign-in, as `guard` lets it follow the stream)
@@ -672,7 +689,19 @@ async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::P
     let start = Frame::Start { term: app.members.leader().n, replicated: cat.replicas > 1 };
     let (recent, rx) = cat.subscribe();
     let live = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.ok().map(|f| (f, rx)) }); // a lagging follower reconnects
-    let frames = futures::stream::iter([start].into_iter().chain(recent)).chain(live).map(move |f| {
+    // (a follower that asks hears the newest manifest too, now and as it changes, after `start`: `Frame::Published`)
+    let asked = query.as_deref().is_some_and(|q| q.split('&').any(|p| p == "published"));
+    let published = asked.then(|| cat.published()).flatten().map(|rx| {
+        futures::stream::unfold((rx, true), |(mut rx, first)| async move {
+            if !first {
+                rx.changed().await.ok()?;
+            }
+            let at = *rx.borrow_and_update();
+            Some((Frame::Published(at), (rx, false)))
+        })
+    });
+    let rest = futures::stream::select(futures::stream::iter(recent).chain(live), futures::stream::iter(published).flatten());
+    let frames = futures::stream::once(async move { start }).chain(rest).map(move |f| {
         let _ = (&streamed, &page);
         Ok::<_, std::io::Error>(for_caller(f, operator).encode())
     });
@@ -913,24 +942,36 @@ async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Quer
 
 async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, scope: &crate::rights::Scope) -> Result<Json<Value>, E> {
     ensure!(!app.members.reader(), "read-only node");
-    if app.lake.table_meta_if(name).await?.is_none() {
-        let define = crate::rights::may_here(crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
-        if define.is_err() && !scope.whole() {
-            // (a user with grants who may not make it is told there is no such table, as of one it holds nothing on, so the code
-            // never tells a missing table from a hidden one: 11-08 audit M5)
-            return Err(crate::codes::coded("42P01", format!("no table {name}")).into());
+    // A table there is: its writer, whose rights are a door's that takes rows whole (`writer::Ask::Files`: INSERT, refused
+    // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
+    // it has no entry and so no rules.
+    let writer = match app.lake.table_meta_if(name).await? {
+        Some(_) => Some(crate::writer::Writer::open(app, None, name, crate::rules::How::Load, crate::writer::Ask::Files).await?), // (the rights before the rules)
+        None => {
+            let define = crate::rights::may_here(crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
+            if define.is_err() && !scope.whole() {
+                // (a user with grants who may not make it is told there is no such table, as of one it holds nothing on, so the
+                // code never tells a missing table from a hidden one: 11-08 audit M5)
+                return Err(crate::codes::coded("42P01", format!("no table {name}")).into());
+            }
+            define?;
+            crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
+            None
         }
-        define?;
-    }
-    crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(&name))?; // (its INSERT grant, as SQL's)
+    };
     let query = crate::routines::expand(&app.lake, &query, scope).await?;
     // (a table that moved a column: the query's columns fill SQL's first ones, as an INSERT's do: `write::in_sql_order`)
-    let query = match app.lake.table_meta_if(name).await? {
-        Some(m) if m.moved() => crate::write::whole_rows_of(&app.lake, name, &m, &crate::write::filled(&app.lake, &m, name, &query, scope).await?, &query, scope).await?,
+    let query = match writer.as_ref().map(|w| w.meta()) {
+        Some(m) if m.moved() => crate::write::whole_rows_of(&app.lake, name, m, &crate::write::filled(&app.lake, m, name, &query, scope).await?, &query, scope).await?,
         _ => query,
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-    match crate::write::write_files(&app.lake, &ctx, &name, &query, &p.job, crate::write::stamp(&app.lake, &name, Some(&app.to())).await?).await? {
+    let stamp = crate::write::stamp(&app.lake, name, Some(&app.to())).await?;
+    let files = match &writer {
+        Some(w) => w.stage(&ctx, &query, &p.job, stamp).await?,
+        None => crate::write::write_files(&app.lake, &ctx, name, &query, &p.job, stamp).await?,
+    };
+    match files {
         Some(f) => Ok(Json(app.record_files(f).await?)),
         None => Ok(Json(j!({"duplicate": true}))),
     }
@@ -1044,10 +1085,18 @@ async fn create_task(State(app): State<App>, Path(name): Path<String>, who: Opti
 }
 
 /// `POST /views/{name}` with the view's SQL, e.g. `SELECT user, sum(amount) AS total, count(*) AS n
-/// FROM events GROUP BY user`; `?window=w&size_secs=60&lateness_secs=10` also emits each
-/// window of column `w` once, final, to `{name}_final`; `?session=ts&gap_secs=30&lateness_secs=5`
-/// makes it a session view (`views.rs`): `CREATE MATERIALIZED VIEW … WITH (…)` in SQL.
-async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
+/// FROM events GROUP BY user`: `CREATE MATERIALIZED VIEW … WITH (…)` in SQL, its options in the query
+/// string (`?refresh=full&lag=1%20minute`). A query that ends EMIT FINAL writes each group once, when
+/// it's over (`?lateness=10%20seconds`); the older window and session options are refused as SQL's are.
+async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(mut options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
+    crate::views::retired(&options)?; // (M16: each names the form that took its place)
+    let sql = match crate::once::final_query(&sql) {
+        Some(q) => {
+            options.insert("emit".into(), "final".into());
+            q
+        }
+        None => sql,
+    };
     let by = signed_of(who);
     let (text, sql) = (Some(sql.clone()), crate::routines::expand(&app.lake, &sql, &by.scope).await?); // (as they are now: ADR-023; as written, if it reads so: `authored.rs`)
     let d = crate::ddl::Ddl::CreateMaterialized { name, sql, options, text };
@@ -1158,12 +1207,13 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 /// was sent may be answered from `Results`.
 async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
+    let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
     let sessions = crate::temp::sessions(&app.lake); // (the node's: whether the session holds anything here, `held_session`)
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let mut r = match said.reply {
         Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
-        Ok(r) => respond(r, format.as_deref(), &node),
+        Ok(r) => respond(r, format.as_deref(), &node, trailers),
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, said.session.as_deref(), sessions.as_deref());
@@ -1218,15 +1268,62 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
 
 /// An answer as the HTTP door sends it, in `format`'s content type: its bytes, or its pieces (`pieces`), or no body for
 /// `Sent` (its answer went to the door in pieces as its plan made them, `query::collect_or_send`, and the door has it).
-fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState) -> Response {
+fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState, trailers: bool) -> Response {
     use crate::answer::Settled;
     let body = match r {
         Settled::Whole(bytes) => Body::from(bytes),
+        Settled::Pieces(h) if trailers => {
+            return ([("content-type", crate::answer::content_type(format)), ("trailer", TRAILERS)], pieces_with_trailers(h, node)).into_response();
+        }
         Settled::Pieces(h) => pieces(h, node),
         Settled::Said(v) => return Json(v).into_response(),
         Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
     };
     ([("content-type", crate::answer::content_type(format))], body).into_response()
+}
+
+/// The trailers an answer in pieces ends with, for a client that takes them (`pieces_with_trailers`).
+const TRAILERS: &str = "x-pondra-sqlstate, x-pondra-error, x-pondra-notices";
+
+/// Does the request take trailers (`TE: trailers`)? HTTP/1.1 sends them only then.
+fn takes_trailers(headers: &HeaderMap) -> bool {
+    headers.get_all("te").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case("trailers"))
+}
+
+/// `pieces`, for a client that takes trailers (`TE: trailers`): the body ends whole either way, and its trailers say how
+/// the answer did, as Postgres's door and Flight's tell it. `x-pondra-sqlstate` is `00000` for a whole answer, with what its
+/// statement said after its first piece in `x-pondra-notices`; or an error's code, with its words in `x-pondra-error` (JSON),
+/// for one that stopped after its first piece, whose rows before it were sent (12-01 audit L8). A client that doesn't take
+/// trailers has its body fail instead (`pieces`), so it never takes a cut answer for a whole one.
+fn pieces_with_trailers(answer: crate::answer::Answer, node: &crate::node_state::NodeState) -> Body {
+    use http_body::Frame;
+    let busy = node.drain.carried(); // (as `pieces`)
+    let ended = crate::answer::Ended::default();
+    let header = |v: String| axum::http::HeaderValue::from_str(&v).ok();
+    let frames = futures::stream::unfold(Some((answer.encoded_then(ended.clone()), busy, ended)), move |state| async move {
+        let (mut bytes, busy, ended) = state?;
+        let mut trailers = HeaderMap::new();
+        match bytes.next().await {
+            Some(Ok(piece)) => return Some((Ok::<_, std::io::Error>(Frame::data(piece)), Some((bytes, busy, ended)))),
+            Some(Err(e)) => {
+                let (_, code, words) = crate::codes::answer(&e, false);
+                trailers.insert("x-pondra-sqlstate", axum::http::HeaderValue::from_static(code));
+                if let Some(v) = header(crate::statement::ascii_json(&serde_json::to_string(&words).unwrap_or_default())) {
+                    trailers.insert("x-pondra-error", v);
+                }
+            }
+            None => {
+                trailers.insert("x-pondra-sqlstate", axum::http::HeaderValue::from_static("00000"));
+                let said = ended.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.notices).unwrap_or_default();
+                if let Some(v) = crate::statement::notices(&said).and_then(header) {
+                    trailers.insert("x-pondra-notices", v);
+                }
+            }
+        }
+        drop(busy); // (the count goes with the last frame)
+        Some((Ok(Frame::trailers(trailers)), None))
+    });
+    Body::new(http_body_util::StreamBody::new(frames))
 }
 
 /// The body of an answer in pieces (`query::Pieces`): its bytes as they are written (`Answer::encoded`). One that stops

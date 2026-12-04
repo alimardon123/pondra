@@ -54,9 +54,11 @@ pub fn ossie(m: &Model) -> Result<String> {
     if !relationships.is_empty() {
         put(&mut doc, "relationships", Y::Sequence(relationships));
     }
-    let mut out = format!("# Apache Ossie {VERSION}: schema {} of database {}, written by Pondra\n", m.schema, m.lake);
+    // (a comment line each: a name or a note with a line break in it is said on one line, so nothing writes past the `#`)
+    let line = |s: &str| s.replace(['\r', '\n'], " ");
+    let mut out = format!("# Apache Ossie {VERSION}: schema {} of database {}, written by Pondra\n", line(&m.schema), line(&m.lake));
     for s in &said {
-        out.push_str(&format!("# left out: {s}\n"));
+        out.push_str(&format!("# left out: {}\n", line(s)));
     }
     out.push_str(&serde_yaml::to_string(&Y::Mapping(doc))?);
     Ok(out)
@@ -598,12 +600,62 @@ fn measure_sql(x: &str, fields: &[(String, String)]) -> std::result::Result<Stri
     }
 }
 
-/// The source as a view's FROM: a table's name, or a query in parentheses, named `source`.
-fn from_source(source: &str) -> String {
-    let t = source.trim_start().to_lowercase();
-    match t.starts_with("select") || t.starts_with("with") || t.starts_with('(') {
-        true => format!("({source}) AS source"),
-        false => format!("{source} AS source"),
+/// The source as a view's FROM, written back from its parse: a table's name, or one query that writes nothing, in
+/// parentheses; named `source`. Anything else (a second statement, a write, words after the name) is no source, and
+/// its dataset is dropped: a document from elsewhere puts no statement of its own under a row that says "kept" (12-02
+/// audit H1).
+fn from_source(source: &str) -> std::result::Result<String, String> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let no = || "its source is neither a table's name nor one query that only reads".to_string();
+    if let Ok(mut p) = Parser::new(&GenericDialect {}).try_with_sql(source) {
+        if let (Ok(name), Token::EOF) = (p.parse_object_name(false), p.peek_token().token) {
+            return Ok(format!("{name} AS source"));
+        }
+    }
+    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, source) else { return Err(no()) };
+    let [ast::Statement::Query(q)] = &stmts[..] else { return Err(no()) };
+    struct Writes;
+    impl ast::Visitor for Writes {
+        type Break = ();
+        fn pre_visit_statement(&mut self, _: &ast::Statement) -> ControlFlow<()> { ControlFlow::Break(()) } // (a statement inside a query: a write in its WITH)
+    }
+    match crate::walk::visit(q.as_ref(), &mut Writes) {
+        ControlFlow::Break(()) => Err(no()),
+        ControlFlow::Continue(()) => Ok(format!("({q}) AS source")),
+    }
+}
+
+/// A PONDRA extension's `sql` for dataset `full` (as SQL names it), if each of its statements is one `SHOW CREATE` writes
+/// for that dataset: its CREATE TABLE, VIEW or MATERIALIZED VIEW, a COMMENT ON it or its columns, and an ALTER of it
+/// that says what it or a column means (SET (…), SET TAG, ADD QUESTION). Else why not: a document from elsewhere may say
+/// it is ours (12-02 audit H1).
+fn our_statements(sql: &str, full: &str) -> std::result::Result<String, String> {
+    use std::sync::LazyLock;
+    const NAME: &str = r#"((?:"(?:[^"]|"")*"|\w+)(?:\s*\.\s*(?:"(?:[^"]|"")*"|\w+))*)"#;
+    const KIND: &str = r"(?:TABLE|VIEW|MATERIALIZED\s+VIEW)";
+    static OURS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| [
+        format!(r"(?is)^CREATE\s+(?:OR\s+REPLACE\s+)?{KIND}\s+(?:IF\s+NOT\s+EXISTS\s+)?{NAME}[\s(]"),
+        format!(r"(?is)^COMMENT\s+ON\s+{KIND}\s+{NAME}\s+IS\s"),
+        format!(r#"(?is)^COMMENT\s+ON\s+COLUMN\s+{NAME}\s*\.\s*(?:"(?:[^"]|"")*"|\w+)\s+IS\s"#),
+        format!(r#"(?is)^ALTER\s+{KIND}\s+{NAME}\s+(?:ALTER\s+(?:COLUMN\s+)?(?:"(?:[^"]|"")*"|\w+)\s+)?(?:SET\s*\(|SET\s+TAG\s|ADD\s+QUESTION\s)"#),
+    ].map(|r| regex::Regex::new(&r).expect("a regex")));
+    let want = crate::text::object_of(full);
+    let mut kept = vec![];
+    for one in crate::routines::split(sql) {
+        let text = crate::text::first_word(&one).trim_end().trim_end_matches(';').trim_end();
+        if text.is_empty() {
+            continue;
+        }
+        let named = OURS.iter().find_map(|r| r.captures(text)).map(|c| crate::text::object_of(&c[1]));
+        if named.as_deref() != Some(want.as_str()) {
+            let head: String = text.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
+            return Err(format!("its PONDRA statements hold one that isn't one SHOW CREATE writes for {full} ({head} …)"));
+        }
+        kept.push(text.to_string());
+    }
+    match kept.is_empty() {
+        true => Err("its PONDRA statements are empty".into()),
+        false => Ok(kept.join(";\n")),
     }
 }
 
@@ -618,12 +670,24 @@ fn dataset_rows(d: &Y, schema: &str, ours: bool, moved: &[(String, &Y, String)],
     let full = format!("{}.{}", crate::measure_query::ident(schema), crate::measure_query::ident(name));
     let pondra = seq(d, "nonportable_extensions").iter().chain(seq(d, "custom_extensions")).find(|x| str_of(x, "vendor_name") == Some(VENDOR));
     if let (true, Some(sql)) = (ours, pondra.and_then(|x| x.get("data")).and_then(|data| str_of(data, "sql"))) {
-        out.push(row("dataset", &item, "kept", "the statements Pondra wrote it from (nonportable_extensions, PONDRA)", Some(sql.trim_end_matches(';').to_string())));
-        return Some(name.to_string());
+        match our_statements(sql, &full) {
+            Ok(sql) => {
+                out.push(row("dataset", &item, "kept", "the statements Pondra wrote it from (nonportable_extensions, PONDRA)", Some(sql)));
+                return Some(name.to_string());
+            }
+            Err(why) => out.push(row("dataset", &item, "dropped", format!("{why}: read from its portable parts instead"), None)),
+        }
     }
     let Some(source) = str_of(d, "source") else {
         out.push(row("dataset", &item, "dropped", "it has no source", None));
         return None;
+    };
+    let source = match from_source(source) {
+        Ok(s) => s,
+        Err(why) => {
+            out.push(row("dataset", &item, "dropped", why, None));
+            return None;
+        }
     };
     let mut select = vec![];
     let mut fields: Vec<(String, String)> = vec![];
@@ -705,7 +769,7 @@ fn dataset_rows(d: &Y, schema: &str, ours: bool, moved: &[(String, &Y, String)],
         false => ("kept", "a view over its source", select.join(", ")),
     };
     let facts = if keys.is_empty() { String::new() } else { format!(" ({})", keys.join(", ")) };
-    out.push(row("dataset", &item, outcome, reason, Some(format!("CREATE VIEW {full}{facts} AS SELECT {columns} FROM {}", from_source(source)))));
+    out.push(row("dataset", &item, outcome, reason, Some(format!("CREATE VIEW {full}{facts} AS SELECT {columns} FROM {source}"))));
     comment_rows("dataset", &item, &format!("COMMENT ON VIEW {full}"), d, out);
     about_rows("dataset", &item, &format!("ALTER VIEW {full}"), d.get("ai_context"), None, out);
     extension_rows("dataset", &item, d, out);
@@ -897,6 +961,35 @@ mod tests {
         let rows = read(&ossie(&shop()).unwrap(), None).unwrap();
         assert_eq!(rows.iter().find(|r| r.kind == "dataset" && r.item == "shop.customers").and_then(|r| r.statement.as_deref()), Some("CREATE TABLE shop.customers (…)"));
         assert!(statements(&rows).iter().any(|s| s.starts_with("CREATE VIEW shop.orders")), "orders carries no statements of its own here");
+    }
+
+    /// 12-02 audit H1: a source is written back from its parse, so a statement after it drops its dataset; PONDRA's
+    /// statements are taken only when each is one SHOW CREATE writes for its own dataset, else read from its portable parts.
+    #[test]
+    fn a_document_carries_no_statement_of_its_own() {
+        let doc = |source: &str, ours: &str| format!(
+            "version: \"0.1.1\"\nsemantic_model:\n  - name: shop\n    datasets:\n      - name: orders\n        source: {}\n        fields:\n          - {{name: id, expression: id}}\n        nonportable_extensions:\n          - vendor_name: PONDRA\n            data: {{sql: {}}}\n",
+            serde_json::to_string(source).unwrap(), serde_json::to_string(ours).unwrap());
+        let statements = |rows: &[Row]| rows.iter().filter_map(|r| r.statement.clone()).filter(|s| !s.starts_with("CREATE SCHEMA")).collect::<Vec<_>>();
+        let mine = "CREATE VIEW shop.orders AS SELECT id FROM t;\nCOMMENT ON VIEW shop.orders IS 'a; b';\nALTER VIEW shop.orders ALTER COLUMN id SET (label = 'Id');";
+        let rows = read(&doc("t", mine), None).unwrap();
+        assert_eq!(statements(&rows), ["CREATE VIEW shop.orders AS SELECT id FROM t;\nCOMMENT ON VIEW shop.orders IS 'a; b';\nALTER VIEW shop.orders ALTER COLUMN id SET (label = 'Id')"], "{rows:#?}");
+        for smuggled in [format!("{mine}\nDROP TABLE customers;"), "CREATE VIEW shop.other AS SELECT 1".into(), "GRANT ALL ON shop.orders TO bob".into(), "ALTER TABLE shop.orders DROP COLUMN id".into()] {
+            let rows = read(&doc("t", &smuggled), None).unwrap();
+            assert_eq!(statements(&rows), ["CREATE VIEW shop.orders AS SELECT id FROM t AS source"], "{smuggled}: {rows:#?}");
+            assert!(outcome(&rows, "dataset", "shop.orders")[0].1.starts_with("its PONDRA statements hold one that isn't one SHOW CREATE writes for shop.orders"), "{rows:#?}");
+        }
+        for (source, from) in [("sales.public.orders", "sales.public.orders AS source"), ("SELECT id FROM t WHERE x > 1", "(SELECT id FROM t WHERE x > 1) AS source"), ("\"Odd Name\"", "\"Odd Name\" AS source")] {
+            assert_eq!(statements(&read(&doc(source, "GRANT x"), None).unwrap()), [format!("CREATE VIEW shop.orders AS SELECT id FROM {from}")], "{source}");
+        }
+        for source in ["orders AS source; DROP TABLE customers; --", "SELECT 1; DROP TABLE customers", "orders WHERE true", "WITH gone AS (DELETE FROM customers RETURNING *) SELECT * FROM gone"] {
+            let rows = read(&doc(source, "GRANT x"), None).unwrap();
+            assert!(statements(&rows).iter().all(|s| !s.contains("customers") && !s.contains("CREATE VIEW")), "{source}: {rows:#?}");
+            assert!(outcome(&rows, "dataset", "shop.orders").iter().any(|o| o.0 == "dropped" && o.1.starts_with("its source is neither")), "{source}: {rows:#?}");
+        }
+        let mut odd = shop();
+        odd.schema = "shop\nversion: 9".into();
+        assert!(ossie(&odd).unwrap().lines().next().unwrap().contains("schema shop version: 9 of"), "a name's line break stays in its comment (12-02 audit L12)");
     }
 
     #[test]

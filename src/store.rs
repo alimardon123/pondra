@@ -1063,6 +1063,11 @@ impl TableMeta {
     /// a reader's copy. The rest is set on it as on any entry.
     pub(crate) fn with_list(list: Stored) -> TableMeta { TableMeta { record: Record::new(list, false), ..Default::default() } }
 
+    /// Written as its list from now on (format 6's shape), whatever shape it was read in: an entry changed in what only the
+    /// list holds (a column's meaning: `about.rs`, `replace::replace`), once the lake is format 6. Read in format 5's (written
+    /// before the lake rose), it would be written so again, and that would leave it out.
+    pub(crate) fn listed_now(&mut self) { self.record.listed = true; }
+
     /// The entry written as its list (format 6's shape), as an entry read as one is: a test's.
     #[cfg(test)]
     pub(crate) fn as_list(mut self) -> TableMeta {
@@ -1139,6 +1144,10 @@ impl TableMeta {
     /// the first columns, so they aren't (11-07 audit L3).
     pub fn places(&self, placed: u64) -> bool { self.placings().any(|p| p == placed) }
 
+    /// `placed` of the whole order (`placings`' last): another when a column is added, dropped or moved, the same when one is
+    /// renamed or retyped. A transaction's ALTER notes it of the table it read (`txn::Read`).
+    pub fn order_placed(&self) -> u64 { self.placings().last().unwrap_or(PLACED_NONE) }
+
     /// `placed` of the order's first column, of its first two, and on to all of them (FNV-1a over the stored names, each
     /// ended by a 0).
     fn placings(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1175,6 +1184,36 @@ impl TableMeta {
 
     /// The column SQL calls `name`: its stored name.
     pub fn stored(&self, name: &str) -> Option<&str> { self.live().find(|(_, n, _)| *n == name).map(|(s, _, _)| s) }
+
+    /// What column `name` of the table as SQL reads it means (`described`'s: a finished view's answers, else its
+    /// columns): its stored column's, or a finished view's own for an answer that isn't one (`Finish::about`). None: no
+    /// such column.
+    pub fn output_about(&self, name: &str) -> Option<About> {
+        if self.finish.as_ref().is_some_and(|f| !f.columns.iter().any(|(c, _)| c == name)) {
+            return None;
+        }
+        match self.stored(name) {
+            Some(s) => Some(self.col(s).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default()),
+            None => self.finish.as_ref().map(|f| f.about.get(name).cloned().unwrap_or_default()),
+        }
+    }
+
+    /// Column `name`'s meaning set where `output_about` reads it (none: taken off). False: no such column.
+    pub fn set_output_about(&mut self, name: &str, about: About) -> bool {
+        if self.output_about(name).is_none() {
+            return false;
+        }
+        if let Some(s) = self.stored(name).map(str::to_string) {
+            self.listed_now(); // (an entry written before the lake rose to format 6 is read in format 5's shape, which has no place for it)
+            self.set_about(&s, about);
+        } else if let Some(f) = self.finish.as_mut() {
+            match about.is_empty() {
+                true => f.about.remove(name),
+                false => f.about.insert(name.to_string(), about),
+            };
+        }
+        true
+    }
 
     /// The table as SQL sees it: columns (and key, clustering, merges, partition, TTL) under their
     /// SQL names, dropped ones gone. Everything that works on SQL names uses this; storage keeps
@@ -1249,6 +1288,14 @@ impl TableMeta {
     /// SQL's order of the live columns, by stored name: kept only when it isn't the stored order (or its start), so a
     /// table whose columns are back in stored order keeps nothing and pays nothing (`moved`).
     pub fn set_order(&mut self, stored: Vec<String>) { self.edit(|f| f.set_order(stored)) }
+
+    /// This table as it is (its files, its log, its marks), with `other`'s columns (`Stored`: their names, types, order,
+    /// DEFAULTs and NOT NULLs): a transaction's ALTER of the table, laid over its entry now (`txn::read_in`).
+    pub fn with_columns_of(&self, other: &TableMeta) -> TableMeta {
+        let mut m = self.clone();
+        m.edit(|f| *f = other.record.list.clone());
+        m
+    }
 
     /// SET or DROP DEFAULT.
     pub fn set_default(&mut self, stored: &str, expr: Option<String>) { self.edit(|f| f.set_default(stored, expr)) }
@@ -1341,7 +1388,10 @@ impl TableMeta {
         match &self.finish {
             Some(f) => {
                 let mut t = self.logical();
-                let list = t.described_as(&f.columns);
+                let mut list = t.described_as(&f.columns);
+                for c in list.columns.iter_mut().filter(|c| f.about.contains_key(&c.name)) {
+                    c.about = f.about.get(&c.name).cloned().map(Box::new); // (an answer that isn't a stored column: its own)
+                }
                 t.set_list(list, t.record.listed);
                 t.merge = BTreeMap::new();
                 t
@@ -1622,6 +1672,7 @@ const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
 const MANY_UNFLUSHED: u64 = 32; // commits waiting that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(60); // a leader's catalog's snapshot, a minute after the last at most (`Catalog::snapshot_due`)
 
 const RECENT: Duration = Duration::from_secs(30); // replayed to (re)connecting followers…
 const RECENT_BYTES: usize = 64 << 20; // …within this much memory (past it, a reconnecting
@@ -2272,8 +2323,9 @@ pub fn bucket_url(url: &str) -> Option<String> {
 }
 
 /// A lake's store, counting the requests that cost the most and meet a bucket's rate limits (S3: 3,500 writes a second
-/// per prefix) into its node's metrics (`GET /metrics`): writes, lists, deletes and reads. It wraps an open of a lake
-/// (`Lake::open_with`), not a store: a lake in memory's store is one value that every open of its URL shares.
+/// per prefix) into its node's metrics (`GET /metrics`): writes, lists, deletes and reads; and into the statement that
+/// makes them, when one does (`requests.rs`). It wraps an open of a lake (`Lake::open_with`), not a store: a lake in
+/// memory's store is one value that every open of its URL shares.
 #[derive(Debug)]
 pub(crate) struct Counted(Store, Arc<crate::metrics::Metrics>);
 
@@ -2282,6 +2334,16 @@ pub(crate) fn counted(store: Store, metrics: &Arc<crate::metrics::Metrics>) -> S
     let open: Store = Arc::new(Counted(store.clone(), metrics.clone()));
     crate::memory_lake::counts(&open, &store); // (a lake in memory's, it is still that lake's store: `held_in_memory`)
     open
+}
+
+impl Counted {
+    /// One request of `kind`: the node's, and this task's statement's (`requests::add`).
+    fn one(&self, kind: crate::requests::Kind) {
+        use crate::requests::Kind;
+        let m = &self.1;
+        crate::metrics::add(match kind { Kind::Read => &m.object_reads, Kind::List => &m.object_lists, Kind::Write => &m.object_writes, Kind::Delete => &m.object_deletes }, 1);
+        crate::requests::add(None, kind, 1);
+    }
 }
 
 impl std::fmt::Display for Counted {
@@ -2293,54 +2355,69 @@ impl ObjectStore for Counted {
     async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
         let r = self.0.put_opts(at, body, opts).await;
         if !matches!(r, Err(object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented { .. })) {
-            crate::metrics::add(&self.1.object_writes, 1); // (a local disk refuses SlateDB's tagged PUT before writing; it tries again untagged)
+            self.one(crate::requests::Kind::Write); // (a local disk refuses SlateDB's tagged PUT before writing; it tries again untagged)
         }
         r
     }
     async fn put_multipart_opts(&self, at: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        crate::metrics::add(&self.1.object_writes, 1);
-        Ok(Box::new(CountedParts(self.0.put_multipart_opts(at, opts).await?, self.1.clone())))
+        self.one(crate::requests::Kind::Write);
+        Ok(Box::new(CountedParts(self.0.put_multipart_opts(at, opts).await?, self.1.clone(), crate::requests::current())))
     }
     async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
-        crate::metrics::add(&self.1.object_reads, 1); // (a HEAD too: billed as a GET)
+        self.one(crate::requests::Kind::Read); // (a HEAD too: billed as a GET)
         self.0.get_opts(at, opts).await
     }
     fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<Path>>) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
         use futures::StreamExt;
-        let metrics = self.1.clone();
-        self.0.delete_stream(at.inspect(move |_| crate::metrics::add(&metrics.object_deletes, 1)).boxed())
+        let (metrics, mine) = (self.1.clone(), crate::requests::current()); // (the stream may be polled elsewhere: its statement's, as it was asked)
+        self.0.delete_stream(at.inspect(move |_| {
+            crate::metrics::add(&metrics.object_deletes, 1);
+            if let Some(r) = &mine {
+                crate::requests::add(Some(r), crate::requests::Kind::Delete, 1);
+            }
+        }).boxed())
     }
     fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        crate::metrics::add(&self.1.object_lists, 1);
+        self.one(crate::requests::Kind::List);
         self.0.list(prefix)
     }
     // (forwarded: the store's own offset, not the trait's default that lists everything)
     fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        crate::metrics::add(&self.1.object_lists, 1);
+        self.one(crate::requests::Kind::List);
         self.0.list_with_offset(prefix, offset)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
-        crate::metrics::add(&self.1.object_lists, 1);
+        self.one(crate::requests::Kind::List);
         self.0.list_with_delimiter(prefix).await
     }
     async fn copy_opts(&self, from: &Path, to: &Path, opts: object_store::CopyOptions) -> object_store::Result<()> {
-        crate::metrics::add(&self.1.object_writes, 1);
+        self.one(crate::requests::Kind::Write);
         self.0.copy_opts(from, to, opts).await
     }
 }
 
-/// A multipart upload's parts and its completion, each a request the bucket bills as a write.
+/// A multipart upload's parts and its completion, each a request the bucket bills as a write: the node's, and the
+/// statement's that began it.
 #[derive(Debug)]
-struct CountedParts(Box<dyn object_store::MultipartUpload>, Arc<crate::metrics::Metrics>);
+struct CountedParts(Box<dyn object_store::MultipartUpload>, Arc<crate::metrics::Metrics>, Option<Arc<crate::requests::Requests>>);
+
+impl CountedParts {
+    fn one(&self) {
+        crate::metrics::add(&self.1.object_writes, 1);
+        if let Some(r) = &self.2 {
+            crate::requests::add(Some(r), crate::requests::Kind::Write, 1);
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl object_store::MultipartUpload for CountedParts {
     fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
-        crate::metrics::add(&self.1.object_writes, 1);
+        self.one();
         self.0.put_part(data)
     }
     async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
-        crate::metrics::add(&self.1.object_writes, 1);
+        self.one();
         self.0.complete().await
     }
     async fn abort(&mut self) -> object_store::Result<()> { self.0.abort().await }
@@ -3243,6 +3320,12 @@ impl Overlay {
     }
 }
 
+tokio::task_local! {
+    /// A statement that makes nothing (`EXPLAIN CREATE MATERIALIZED VIEW`, M11): the catalog writes it would make, kept
+    /// here in place of being made (`Catalog::write`), for it to say what they would have been (`explain_view`).
+    pub static DRY: Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+}
+
 /// The catalog is a key-value store inside the lake (`kv`: SlateDB on a node).
 /// One process holds the writer (the store fences out any other); any number can read.
 pub struct Catalog {
@@ -3250,6 +3333,7 @@ pub struct Catalog {
     order: tokio::sync::Mutex<u64>, // leader: next commit id; held while writing, so ids follow write order
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
+    snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
     writes: Option<mpsc::UnboundedSender<Write>>, // leader: writes waiting to commit, in order
     unstarted: Mutex<Option<mpsc::UnboundedReceiver<Write>>>, // (until `Lake::open` starts `commits`)
     committed: AtomicU64,           // leader: the last committed write (what reads see)
@@ -3387,6 +3471,10 @@ pub enum Frame {
     Committed(u64),
     /// … and is in the bucket: a follower no longer needs its copy.
     Durable(u64),
+    /// The newest form of the catalog's store in the bucket (SlateDB's manifest: `Kv::published`), only to a follower that
+    /// asks for it (`/cluster/log?published`; an older one doesn't know the frame): its reader then asks the bucket for
+    /// nothing newer (`Kv::heard`).
+    Published(u64),
 }
 
 impl Frame {
@@ -3419,6 +3507,7 @@ impl Frame {
             }
             Frame::Committed(id) => (b.push(2), b.extend(id.to_le_bytes())).1,
             Frame::Durable(id) => (b.push(3), b.extend(id.to_le_bytes())).1,
+            Frame::Published(id) => (b.push(4), b.extend(id.to_le_bytes())).1,
         }
         let n = (b.len() - 4) as u32;
         b[..4].copy_from_slice(&n.to_le_bytes());
@@ -3443,6 +3532,7 @@ impl Frame {
             }
             2 => Frame::Committed(u64_(&mut f)?),
             3 => Frame::Durable(u64_(&mut f)?),
+            4 => Frame::Published(u64_(&mut f)?),
             k => bail!("unknown frame kind {k}"),
         }))
     }
@@ -3564,7 +3654,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -3577,6 +3667,16 @@ impl Catalog {
 
     /// The recent frames plus a receiver for every frame from now on: the leader's own stream, or a follower's, which
     /// holds the leader's frames as it relayed them (`relay`). Either serves `GET /cluster/log` the same way.
+    /// Leader: the newest form of its catalog's store in the bucket, as it changes (`Kv::published`; None: nothing to tell).
+    pub(crate) fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.kv.published()
+    }
+
+    /// Follower: what the leader's stream says of the store's newest form (`Kv::heard`; None: the stream is down).
+    pub(crate) fn heard(&self, at: Option<u64>) {
+        self.kv.heard(at)
+    }
+
     pub fn subscribe(&self) -> (Vec<Frame>, broadcast::Receiver<Frame>) {
         let rx = self.feed.subscribe();
         (self.recent.lock().unwrap().0.iter().map(|(_, f)| f.clone()).collect(), rx)
@@ -3631,7 +3731,7 @@ impl Catalog {
     /// waits for no follower's copies (`replica::recover`): a leader that ran beside one follower, then went, was waited
     /// for 20 s by the next (12-01, CI's upgrade check).
     pub fn counted(&self, live: Vec<String>) -> Vec<String> {
-        match self.auto && live.len() < 2 {
+        match self.auto && !crate::replica::Ack::auto_replicates(live.len() + 1) {
             true => vec![],
             false => live,
         }
@@ -3642,7 +3742,7 @@ impl Catalog {
     /// follower leaving mid-commit only makes that commit wait for it.)
     fn need(&self) -> usize {
         let need = self.replicas.saturating_sub(1);
-        match self.auto && self.acks.lock().unwrap().1.len() < 2 {
+        match self.auto && !crate::replica::Ack::auto_replicates(self.acks.lock().unwrap().1.len() + 1) {
             true => 0,
             false => need,
         }
@@ -4271,6 +4371,42 @@ impl Catalog {
         }
     }
 
+    /// Leader: the catalog as it stands, written to the bucket as one object (`kv::snapshot`) that a reader of one view (a
+    /// `pondra sql` SELECT, with no node) opens the lake from in a few requests, while nothing newer is there. Only with
+    /// nothing in flight, every write made committed and in the bucket (else the next try), and only when it changed since
+    /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
+    /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
+    pub async fn snapshot(&self, term: u64) -> Result<bool> {
+        if !self.kv.is_writer() {
+            return Ok(false);
+        }
+        let (write, c) = {
+            let id = self.order.lock().await;
+            let c = *id - 1;
+            let quiet = self.committed.load(Relaxed) >= c && *self.durable.borrow() >= c;
+            if !quiet || self.snapshotted.lock().unwrap().0 == Some((c, term)) {
+                return Ok(false);
+            }
+            self.snapshotted.lock().unwrap().1 = Instant::now(); // (tried: a minute to the next, whatever comes of it)
+            match self.kv.snapshot(c, term).await.map_err(|e| self.fenced(e))? {
+                Some(write) => (write, c),
+                None => return Ok(false),
+            }
+        };
+        write.await?;
+        self.snapshotted.lock().unwrap().0 = Some((c, term));
+        Ok(true)
+    }
+
+    /// Leader: `snapshot` when it is due, a minute after the last try (or the catalog's open) at most: once after a leader
+    /// starts (its open shut the last one out), then as the catalog changes. An idle catalog writes none.
+    pub async fn snapshot_due(&self, term: u64) -> Result<()> {
+        if self.snapshotted.lock().unwrap().1.elapsed() >= SNAPSHOT_EVERY {
+            self.snapshot(term).await?;
+        }
+        Ok(())
+    }
+
     /// Leader: the commits the catalog holds that no flush has persisted (0 for a reader).
     fn unflushed(&self) -> u64 {
         match self.is_writer() {
@@ -4280,7 +4416,7 @@ impl Catalog {
     }
 
     /// Leader: the catalog's level-0 files waiting for compaction.
-    pub fn waiting(&self) -> usize { self.kv.waiting() }
+    pub fn crowded(&self) -> bool { self.kv.crowded() }
 
     /// A leader that lives for one statement (`pondra sql`): runs the compactor until fewer than `below` level-0 files
     /// wait (`cap` at most), so a flush doesn't wait on it. Each one-off writer's stop leaves one level-0 file, and none
@@ -4334,6 +4470,11 @@ impl Catalog {
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
     pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
+        if DRY.try_with(|kept| kept.lock().unwrap().extend(puts.iter().cloned())).is_ok() {
+            let (done, said) = oneshot::channel();
+            let _ = done.send(()); // (made nothing, on any node: `DRY`)
+            return Ok(said);
+        }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
         crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64); // (records put or deleted)
         if self.frozen.load(Relaxed) && !crate::frozen::may_write(puts.iter().map(|(k, _)| k).chain(deletes)) {
@@ -5454,6 +5595,54 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A leader's snapshot of its catalog (`Catalog::snapshot`, `kv::snapshot`) holds what a read of the whole store finds
+    /// at its commit, byte for byte: entries flushed, in the WAL, changed and deleted, inline data too. A reader trusts it
+    /// while its term is the latest and nothing was written after it, and not once a commit or a newer term is there. One
+    /// is written only when the catalog changed, and the newest two are kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_holds_the_whole_catalog_and_is_trusted_only_while_nothing_is_newer() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-snapshot-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let commit = |puts: Vec<(&str, &str)>, deletes: &[&str]| {
+            let puts = puts.into_iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+            let deletes: Vec<String> = deletes.iter().map(|k| k.to_string()).collect();
+            let writer = writer.clone();
+            async move {
+                writer.cat.commit(puts, &deletes).await?;
+                writer.cat.wait_durable(writer.cat.committed()).await; // (in the bucket: nothing in flight)
+                anyhow::Ok(())
+            }
+        };
+        let many: Vec<(String, String)> = (0..400).map(|i| (format!("t/s{i:04}"), format!("{{\"i\":{i}}}"))).collect();
+        commit(many.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(), &[]).await?;
+        writer.cat.checkpoint().await?; // (some flushed, the rest in the WAL)
+        commit(vec![("t/s0001", "{\"i\":-1}"), ("d/00000000000000000009", "\u{1}inline")], &["t/s0002"]).await?;
+        assert!(writer.cat.snapshot(7).await?, "the leader's first");
+        assert!(!writer.cat.snapshot(7).await?, "nothing changed since");
+        let store = writer.store.clone();
+        let opened = |term: u64| crate::kv::snapshot::opened(&store, Box::pin(async move { Some(term) }), |mark| crate::kv::slate::written_after(store.clone(), mark));
+        let all = || b"".to_vec()..vec![0xff];
+        let whole = writer.cat.kv.scan_whole(all()).await?;
+        assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));
+        let read = opened(7).await.expect("trusted: nothing newer");
+        assert_eq!(read.scan(all(), false).await?, whole, "what a whole read finds, byte for byte");
+        assert_eq!(read.get("t/s0001", false).await?.as_deref(), Some(&b"{\"i\":-1}"[..]));
+        assert!(opened(8).await.is_none(), "a newer term");
+        commit(vec![("t/later", "{}")], &[]).await?;
+        assert!(opened(7).await.is_none(), "a commit after it");
+        for round in 0..2 {
+            commit(vec![("t/round", if round == 0 { "0" } else { "1" })], &[]).await?;
+            assert!(writer.cat.snapshot(7).await?, "round {round}: changed");
+        }
+        let kept: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
+        assert_eq!(kept.len(), 2, "the newest two: {kept:?}");
+        let read = opened(7).await.expect("the newest");
+        assert_eq!(read.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "as it stands now");
+        writer.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     /// A read of the whole catalog (`Kv::scan_whole`: a node's catalog in memory as it starts) reads in large pieces,
     /// several at a time, and finds what a plain scan finds: over several flushed files, with entries changed and
     /// deleted in later ones, on the writer and on a follower that seeds from it.
@@ -5925,7 +6114,7 @@ pub(crate) mod tests {
             }
             let mut v = t.clone();
             let answers: Vec<(String, String)> = t.sql_columns().into_iter().rev().chain([("x".into(), "Utf8".into())]).collect();
-            v.finish = Some(Finish { sql: String::new(), columns: answers.clone() });
+            v.finish = Some(Finish { sql: String::new(), columns: answers.clone(), ..Default::default() });
             let d = v.described();
             assert_eq!(d.list(), &was(&v, answers, true), "{:?}", t.list());
             assert!(d.merge.is_empty());
@@ -6075,8 +6264,19 @@ pub(crate) mod tests {
         assert_eq!([("b", true), ("c", true), ("a", false)].map(|(s, has)| back.col(s).unwrap().about.as_deref() == has.then_some(&about)), [true; 3], "through a rename and a drop");
         assert_eq!(t.logical().col("revenue").and_then(|c| c.about.as_deref()), Some(&about), "SQL's copy");
         let mut v = t.clone();
-        v.finish = Some(Finish { sql: String::new(), columns: vec![("revenue".into(), "Float64".into())] });
+        v.finish = Some(Finish { sql: String::new(), columns: vec![("revenue".into(), "Float64".into())], ..Default::default() });
         assert_eq!(v.described().col("revenue").and_then(|c| c.about.as_deref()), Some(&about), "a description");
+        // (a finished view's answer that isn't a stored column says its own: a sum answered as `total`)
+        let mut f = t.clone();
+        f.finish = Some(Finish { sql: String::new(), columns: vec![("total".into(), "Float64".into()), ("a".into(), "Int64".into())], ..Default::default() });
+        assert!(f.set_output_about("total", about.clone()) && f.set_output_about("a", about.clone()), "an answer, and a stored column it answers");
+        assert!(!f.set_output_about("revenue", about.clone()) && f.output_about("revenue").is_none(), "a stored column it doesn't answer");
+        let back: TableMeta = serde_json::from_slice(&json(&f)).unwrap();
+        let d = back.described();
+        assert_eq!(["total", "a"].map(|c| d.col(c).and_then(|c| c.about.as_deref()) == Some(&about)), [true; 2], "{:?}", back.finish);
+        assert!(f.set_output_about("total", About::new()) && f.finish.as_ref().is_some_and(|f| f.about.is_empty()), "taken off");
+        let older: Finish = serde_json::from_str(r#"{"sql": "SELECT 1", "columns": [["total", "Float64"]]}"#).unwrap();
+        assert!(older.about.is_empty() && !serde_json::to_string(&older).unwrap().contains("about"), "a record from before reads with none, and writes the same");
         let mut five = t.clone();
         five.record.listed = false;
         assert!(!String::from_utf8(json(&five)).unwrap().contains("synonyms"), "format 5's fields leave it out");
@@ -6460,5 +6660,36 @@ pub(crate) mod tests {
         assert!(crate::memory_lake::held_in_memory(&a) && crate::memory_lake::held_in_memory(&b), "each still the lake in memory's store (no lock file for its terms)");
         crate::memory_lake::forget_memory(&url);
         assert!(!crate::memory_lake::held_in_memory(&a), "nor once the lake is let go");
+    }
+
+    /// A request counts to its node and to the statement that makes it (`requests.rs`), each kind as the node counts it: a
+    /// multipart upload's parts and a delete stream's paths too, wherever they are polled; the node's own work, to the
+    /// node alone.
+    #[tokio::test]
+    async fn a_request_counts_to_its_node_and_its_statement() {
+        use crate::requests::{counting, Counts, Requests};
+        use futures::{StreamExt, TryStreamExt};
+        let node = NodeState::unhosted();
+        let store = counted(Arc::new(object_store::memory::InMemory::new()), &node.metrics);
+        let mine = Requests::within_current();
+        let (deletes, mut upload) = counting(mine.clone(), async {
+            store.put(&Path::from("a"), Bytes::from_static(b"1").into()).await.unwrap();
+            store.head(&Path::from("a")).await.unwrap();
+            store.get(&Path::from("a")).await.unwrap().bytes().await.unwrap();
+            store.list(None).try_collect::<Vec<_>>().await.unwrap();
+            store.list_with_delimiter(None).await.unwrap();
+            store.copy(&Path::from("a"), &Path::from("b")).await.unwrap();
+            let upload = store.put_multipart(&Path::from("c")).await.unwrap();
+            (store.delete_stream(futures::stream::iter([Ok(Path::from("a")), Ok(Path::from("b"))]).boxed()), upload)
+        })
+        .await;
+        assert_eq!(deletes.try_collect::<Vec<_>>().await.unwrap().len(), 2, "polled outside its statement");
+        upload.put_part(Bytes::from_static(b"2").into()).await.unwrap();
+        upload.complete().await.unwrap();
+        store.get(&Path::from("c")).await.unwrap(); // (the node's own)
+        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2 });
+        let m = &node.metrics;
+        let all = [&m.object_reads, &m.object_lists, &m.object_writes, &m.object_deletes].map(|c| c.load(Relaxed));
+        assert_eq!(all, [3, 2, 5, 2], "the node's: the statement's and its own");
     }
 }

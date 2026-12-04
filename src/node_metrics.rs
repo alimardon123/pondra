@@ -104,6 +104,10 @@ static CORE: &[Metric] = &[
     counter("query_seconds_total", "time spent in SQL queries", |l| one(get(&l.node.metrics.query_us) / 1e6)),
     counter("spread_queries_total", "queries run across the cluster from here", |l| one(get(&l.node.metrics.spread))),
     counter("shuffled_queries_total", "queries run across the cluster from here with a shuffle", |l| one(get(&l.node.metrics.shuffled))),
+    counter("view_runs_away_total", "views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader", |l| {
+        let m = &l.node.metrics;
+        by("side", [("sent", get(&m.view_runs_sent)), ("taken", get(&m.view_runs_taken))])
+    }),
     counter("ranged_queries_total", "queries run across the cluster from here with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
     counter("spread_fewer_total", "statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead", |l| {
         let m = &l.node.metrics;

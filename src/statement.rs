@@ -36,13 +36,32 @@ impl How<'_> {
 pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let sent = req.sql.clone();
     let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
-    let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope(run_in(app, req, how, who, takes))).await.map_err(|e| crate::parsed::located(&sent, e))?;
-    if crate::set::durable() && !crate::txn::open() && is_write(&sent) {
-        // (a session that asked for durable acks: its write is answered once it is in the bucket, not once the nodes
-        // the node's `--ack` counts hold it; one in a transaction at its COMMIT)
+    // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
+    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`)
+    let answer = crate::spmd::SPREAD.scope(spread, Box::pin(crate::context::scope(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
+    acked(app, &sent).await?;
+    Ok(answer)
+}
+
+/// A statement a door answers, answered once its writes are in the bucket when its session asked for durable acks (`SET
+/// ack = 'durable'`), not once the nodes the node's `--ack` counts hold them: a write, a prepared one at its EXECUTE, one
+/// in a transaction at its COMMIT (`durably`). Every door calls it where it answers a statement: `run` (HTTP, MCP,
+/// Flight's statements) and the Postgres door's every statement; its COPY and Flight's EndTransaction call `durably`.
+/// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
+pub(crate) async fn acked(app: &App, sql: &str) -> Result<()> {
+    if crate::set::durable() && (is_write(sql) || crate::set::executed(sql).is_some_and(|run| is_write(&run))) {
+        durably(app).await?;
+    }
+    Ok(())
+}
+
+/// A write just answered, once every write acknowledged so far is in the bucket, when its session asked for durable acks
+/// (`set::durable`); in a transaction, nothing until its COMMIT.
+pub(crate) async fn durably(app: &App) -> Result<()> {
+    if crate::set::durable() && !crate::txn::open() {
         app.durable().await.map_err(|e| e.context("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable')"))?;
     }
-    Ok(answer)
+    Ok(())
 }
 
 async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
@@ -82,15 +101,19 @@ enum Ran {
     Script(crate::answer::Whole),
 }
 
-/// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
-/// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
-/// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
+/// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then a key lookup ahead of everything
+/// (`point_first`), one plain statement through the plain path (the front, its class, the gate, the point lookup of a
+/// text the front made one, the remembered answer, the run, its record), or anything else as a script whose statements
+/// each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
 /// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
 /// (`codes::placed`), E1.
 async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
+    }
+    if let Some(answer) = point_first(app, &req, &who, takes).await? {
+        return Ok(Ran::Plain(Some(answer)));
     }
     if req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
         if let Some((sent, one)) = plain_of(app, &req.sql, &who.scope).await? {
@@ -180,6 +203,12 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
 /// every language (`pondra_s_own`). None: Pondra's SQL throughout, or the cluster's own call (`auth::operator`), which is.
 /// Not a routine's or a task's body, kept as Pondra's SQL: those run as they are (`routines::one`).
 pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
+    in_language_at(name, sql, None)
+}
+
+/// `in_language`, in the time zone `zone` where one is given (a language that reads one: Spark's session zone, as
+/// `spark_sql_text('…', zone)` asks for it; 12-04 audit H3).
+pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Result<Option<String>> {
     let languages = crate::languages::get();
     let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
     let mut language = other(name);
@@ -199,7 +228,7 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
             }
             // (what it carries, in the session's language: DECLARE's query, PREPARE's statement, COPY's query, a
             // variable's value, so a cursor's or a prepared query's answer is the one the query sent alone gives, 11-13 audit H1)
-            let carried = language.zip(carried(one)).map(|(l, (from, to, value))| read_carried(l, &one[from..to], value).map(|c| (from, to, c)));
+            let carried = language.zip(carried(one)).map(|(l, (from, to, value))| read_carried(l, &one[from..to], value, zone).map(|c| (from, to, c)));
             match carried.transpose()? {
                 Some((from, to, c)) if c != one[from..to] => {
                     read = true;
@@ -214,7 +243,7 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
             continue;
         };
         read = true;
-        out.push(match (l.parse)(one) {
+        out.push(match parse(l, one, zone) {
             Ok(stmts) => crate::text::text_kept(stmts),
             Err(e) if e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>().is_some() => return Err(crate::codes::coded("42601", format!("{e:#}"))),
             Err(e) => return Err(e),
@@ -248,16 +277,24 @@ fn carried(one: &str) -> Option<(usize, usize, bool)> {
 
 /// What one of Pondra's own statements carries (`carried`), read with `l`'s parse and printed as Pondra's SQL: a
 /// statement as it is, a value as the one item of `SELECT value`.
-fn read_carried(l: &crate::languages::Language, text: &str, value: bool) -> Result<String> {
+/// Text in language `l` as Pondra's statements: in `zone` where one is given and `l` reads one.
+fn parse(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
+    match zone.zip(l.zoned) {
+        Some((z, zoned)) => zoned(text, z),
+        None => (l.parse)(text),
+    }
+}
+
+fn read_carried(l: &crate::languages::Language, text: &str, value: bool, zone: Option<&str>) -> Result<String> {
     use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr, Statement};
     let refused = |e: anyhow::Error| match e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>() {
         Some(_) => crate::codes::coded("42601", format!("{e:#}")),
         None => e,
     };
     if !value {
-        return (l.parse)(text).map(|stmts| stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")).map_err(refused);
+        return parse(l, text, zone).map(|stmts| stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")).map_err(refused);
     }
-    let stmts = (l.parse)(&format!("SELECT {text}")).map_err(refused)?;
+    let stmts = parse(l, &format!("SELECT {text}"), zone).map_err(refused)?;
     let item = match &stmts[..] {
         [Statement::Query(q)] => match q.body.as_ref() {
             SetExpr::Select(s) if s.projection.len() == 1 => match &s.projection[0] {
@@ -282,7 +319,7 @@ pub(crate) fn as_pondra(sql: &str) -> Result<Cow<'_, str>> {
 /// CHECKPOINT, and the statements section's (`statements::claims`: COPY, ATTACH, CREATE SEQUENCE, …).
 pub(crate) fn pondra_s_own(one: &str) -> bool {
     crate::set::is(one) || crate::text::head(one).eq_ignore_ascii_case("show") || crate::text::control(one).is_some() || crate::vars::change(one).is_some()
-        || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
+        || crate::rerun::refresh_of(one).is_some() || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
 }
 
 /// The text as sent, when it is one statement that is no variable's change and no script: the first half of the test
@@ -304,6 +341,28 @@ pub(crate) fn plain_statement(one: &str) -> bool {
 /// else may write. The sim's guest asks the same (`sim::cluster::Cluster::guest`).
 pub(crate) fn reads_only(sql: &str) -> bool {
     single_statement(sql).is_some_and(|one| plain_statement(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+}
+
+/// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
+/// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
+/// Only where nothing the front writes in could change what it reads, and its door takes JSON: no search path of the
+/// session's (`path.rs`), no temporary table, no client's tables or frames, no transaction (`txn::point_read` answers
+/// there). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
+/// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
+/// the front's (3.4 ms where `/lookup` took 2.9).
+async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
+    if !takes.takes_point_json() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || crate::path::current(&app.lake).is_some() {
+        return Ok(None);
+    }
+    let sent = req.sql.trim().trim_end_matches(';');
+    if temp::mentioned(sent) {
+        return Ok(None);
+    }
+    let Some(p) = crate::serve::point(&app.lake, sent, &who.scope).await? else { return Ok(None) };
+    let Some(key) = p.key_by(&req.params) else { return Ok(None) };
+    crate::query::mark("a key lookup");
+    let row = audit::statement(app, who.by.as_ref(), sent, p.row(&app.lake, &key)).await?;
+    Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into())))
 }
 
 /// A plain query's text as sent, and the statement it runs as (its `$name`s and macros expanded, `vars::bound` and
@@ -497,9 +556,12 @@ pub fn notices(heard: &[crate::answer::Notice]) -> Option<String> {
         }
         kept.push(n);
     }
-    let text = serde_json::to_string(&kept).ok()?;
-    let ascii: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect();
-    Some(ascii)
+    Some(ascii_json(&serde_json::to_string(&kept).ok()?))
+}
+
+/// JSON text in ASCII alone, as a header's value holds it: each other character, and each control one, as `\uXXXX`.
+pub fn ascii_json(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect()
 }
 
 /// What one `/sql` request answers, by any door that reads one (the HTTP door, a page): its reply, the notices its
@@ -583,8 +645,7 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
 fn big(batches: &[RecordBatch]) -> bool {
-    let mut counted = datafusion::common::utils::memory::RecordBatchMemoryCounter::new(); // (as `query::collect` counts it)
-    batches.iter().map(|b| counted.count_batch(b)).sum::<usize>() > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
+    crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
 }
 
 #[cfg(test)]

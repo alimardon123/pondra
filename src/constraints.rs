@@ -176,6 +176,12 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
     Ok(datafusion::arrow::compute::not(&absent(&keys, &found, on)?)?)
 }
 
+/// The session a check reads `sql` in, as of commit `at`: every row, granted or not, the node's own scope (a key's or a
+/// constraint's check, the leader's and an ADD's, and `replace::add_key`'s rows), which no caller's grant may narrow.
+pub(crate) async fn every_row(lake: &Lake, sql: &str, at: u64) -> Result<datafusion::prelude::SessionContext> {
+    crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope).await
+}
+
 /// The rows of `table` as of `upto` that hold one of `keys` (columns as SQL names them, one row per key), in one query, the
 /// keys as a table of their own, so the files' key ranges prune; `limit` ends it. The leader's check: every row, granted or not.
 async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, limit: &str) -> Result<Vec<RecordBatch>> {
@@ -184,7 +190,7 @@ async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, limit:
     let cols = names.iter().map(|c| format!("t.{}", q(c))).collect::<Vec<_>>().join(", ");
     let on = names.iter().map(|c| format!("t.{0} = n.{0}", q(c))).collect::<Vec<_>>().join(" AND ");
     let sql = format!("SELECT {cols} FROM {} AS t JOIN __pondra_keys AS n ON {on}{limit}", crate::write::sql_name(table));
-    let ctx = crate::query::session_for(lake, &sql, "", Some(upto), &crate::auth::Principal::node().scope).await?;
+    let ctx = every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
     Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
 }
@@ -209,7 +215,7 @@ async fn kept(lake: &Lake, table: &str, meta: &TableMeta, columns: &[String], ol
         sql += &format!(" AND NOT EXISTS (SELECT 1 FROM __pondra_new AS w WHERE {same})"); // (a key's new version replaces its row)
     }
     sql += " LIMIT 1";
-    let ctx = crate::query::session_for(lake, &sql, "", Some(lake.visible()), &crate::auth::Principal::node().scope).await?; // (the leader's check: every row, granted or not)
+    let ctx = every_row(lake, &sql, lake.visible()).await?; // (the leader's check: every row, granted or not)
     ctx.register_batch("__pondra_new", new.clone())?;
     if let Some(o) = old.filter(|o| o.num_rows() > 0) {
         let ids = o.column_by_name(crate::text::ROW_ID).cloned().ok_or_else(|| anyhow::anyhow!("the replaced rows carry no {}", crate::text::ROW_ID))?;
@@ -230,19 +236,16 @@ pub enum Change {
 }
 
 /// `ALTER TABLE t ADD [CONSTRAINT n] UNIQUE (…) | CHECK (…) | … NOT ENFORCED`, `ALTER TABLE t DROP
-/// CONSTRAINT [IF EXISTS] n` as a change; None for any other ALTER TABLE.
+/// CONSTRAINT [IF EXISTS] n` as a change; None for any other ALTER TABLE (an enforced PRIMARY KEY is `write::Stmt::AddKey`).
 pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Change>> {
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
         ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => {
             Ok(Change::AddCheck(k.name.as_ref().map(crate::text::ident).unwrap_or_else(|| format!("{table}_check")), k.expr.to_string()))
         }
-        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. } if !informational(&p.characteristics) => {
-            Err(anyhow::anyhow!("ADD PRIMARY KEY: a table's key is made with it (CREATE TABLE … PRIMARY KEY), since its rows are kept by key; PRIMARY KEY (…) NOT ENFORCED adds it as a fact"))
-        }
         ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table) {
             Ok(Some(c)) => Ok(Change::Add(c, false)),
-            Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take UNIQUE, CHECK, and PRIMARY KEY or FOREIGN KEY said NOT ENFORCED")),
+            Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take PRIMARY KEY, UNIQUE, CHECK, and FOREIGN KEY said NOT ENFORCED")),
             Err(e) => Err(e),
         },
         ast::AlterTableOperation::DropConstraint { if_exists, name, .. } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists }),
@@ -280,7 +283,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 let given = c.columns.iter().map(|c| format!("{} IS NOT NULL", q(c))).collect::<Vec<_>>().join(" AND ");
                 let sql = format!("SELECT {cols} FROM {} WHERE {given} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(table));
                 // (every row, granted or not: the node's own scope, as the leader's checks of a write are, `held`)
-                let found = async { crate::engine::sql(&crate::query::session_for(lake, &sql, "", Some(lake.visible()), &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await.map_err(anyhow::Error::from) }.await;
+                let found = async { crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await.map_err(anyhow::Error::from) }.await;
                 let twice = match &found {
                     Ok(found) => found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)),
                     Err(_) => None,
@@ -297,7 +300,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         Change::AddCheck(name, cond) => {
             ensure!(!taken(&m, &name), "constraint \"{name}\" for relation \"{table}\" already exists");
             let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
-            let found = crate::engine::sql(&crate::query::session_for(lake, &sql, "", Some(lake.visible()), &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
+            let found = crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
             let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
             if n > 0 {
                 return Err(anyhow::Error::new(crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514")));
@@ -358,7 +361,7 @@ pub fn without_column(m: &mut TableMeta, stored: &str) { m.constraints.retain(|c
 /// of the lake, so a checked append takes it too. `server::router` lends it (`share_lock`). The lake keeps its own
 /// lock, so two lakes in one process never share one.
 #[derive(Default)]
-pub struct ChangeLock(std::sync::Mutex<Option<Arc<tokio::sync::Mutex<()>>>>);
+pub struct ChangeLock(std::sync::Mutex<Option<Arc<crate::lake_lock::LakeLock>>>);
 
 impl crate::lake_state::LakeState for ChangeLock {
     const NAME: &'static str = "change_lock";
@@ -371,14 +374,14 @@ impl crate::lake_state::LakeState for ChangeLock {
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Lend `lake` its node's lock (`server::router` does, with its app's lock of that same lake).
-pub fn share_lock(lake: &Arc<Lake>, lock: Arc<tokio::sync::Mutex<()>>) {
+pub fn share_lock(lake: &Arc<Lake>, lock: Arc<crate::lake_lock::LakeLock>) {
     if let Ok(c) = lake.state::<ChangeLock>() {
         *c.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock);
     }
 }
 
 /// The lock lent for this lake, if its node's router has been made.
-fn lock_of(lake: &Arc<Lake>) -> Option<Arc<tokio::sync::Mutex<()>>> {
+fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
     let c = lake.state::<ChangeLock>().ok()?;
     let found = c.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
     found
@@ -438,7 +441,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)
     let mut pending = match batch.num_rows() {
         0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None }],
-        _ => crate::change::appends(lake, seq, table, &meta, vec![], vec![batch], "", false, false).await?.0, // (a loader's rows: upserts)
+        _ => crate::change::appends(lake, seq, table, &meta, vec![], vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
     };
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
     table_append.src = src;

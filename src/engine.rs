@@ -218,13 +218,13 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "vortex")]
         r.section_mut::<crate::file_formats::FileFormats>().add(&crate::file_formats::vortex::VORTEX); // (and Vortex's, in a build with its feature)
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
-        r.section_mut::<crate::answer::Agent>().set(crate::objects::sql_type, crate::set::agent_budget); // (`?format=agent`: a column's SQL type, the session's byte budget)
+        r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::text::types_pass(), crate::grouping::pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::text::types_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
-        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms)
-        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass()] {
+        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a subquery AT (…))
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -335,9 +335,14 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
     };
     let mut ctx = SessionContext::new();
     let mut set: BTreeMap<(String, &'static str), (&'static str, usize)> = now(&ctx).into_iter().map(|(k, p)| (k, ("datafusion", p))).collect();
+    // Each set's functions, kept till the end. A set that builds its session again (`pg_json::planned`) lets go of the
+    // ones before, and a function it then makes could take a freed one's place in memory, reading as unchanged: which
+    // set got `to_timestamp` (the engine's `Zoned`, wrapped in Postgres's `Templated`) changed from run to run.
+    let mut kept = vec![ctx.state()];
     for s in &r.section::<Functions>().0 {
         let Tier::Process(add) = s.tier else { continue }; // (a lake's are its sessions' only)
         ctx = add(ctx);
+        kept.push(ctx.state());
         let has = now(&ctx);
         set.retain(|k, _| has.contains_key(k)); // (a set may take a name away)
         for (k, p) in has {
@@ -880,9 +885,12 @@ mod tests {
         let rows = crate::lists::rows(list);
         let set = |name: &str, kind: &str| rows.iter().find(|r| r["name"] == name && r["kind"] == kind).map(|r| r["source"].as_str().unwrap_or_default().to_string());
         assert_eq!(
-            [set("abs", "scalar"), set("pmod", "scalar"), set("pondra_json_text", "scalar"), set("quote_ident", "scalar"), set("ai_embed", "scalar"), set("pondra_match", "window"), set("sum", "aggregate"), set("generate_series", "table")],
-            [Some("datafusion"), Some("spark"), Some("engine"), Some("postgres"), Some("ai"), Some("match_recognize"), Some("engine"), Some("postgres")].map(|s| s.map(String::from))
+            [set("abs", "scalar"), set("pmod", "scalar"), set("pondra_json_text", "scalar"), set("quote_ident", "scalar"), set("ai_embed", "scalar"), set("pondra_match", "window"), set("sum", "aggregate"), set("generate_series", "table"), set("to_timestamp", "scalar")],
+            [Some("datafusion"), Some("spark"), Some("engine"), Some("postgres"), Some("ai"), Some("match_recognize"), Some("engine"), Some("postgres"), Some("postgres")].map(|s| s.map(String::from))
         );
+        for _ in 0..4 {
+            assert_eq!(crate::lists::rows(list), rows, "the same list every time (`to_timestamp`'s set changed from run to run)");
+        }
         let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         let state = ctx.state();
         assert_eq!(rows.iter().filter(|r| r["kind"] == "scalar").count(), state.scalar_functions().len(), "every scalar function a session has, once");

@@ -39,7 +39,9 @@ impl Charged for Groups {
 }
 
 impl Groups {
-    pub fn new(max: usize) -> Self { Groups { rows: Mutex::new(ByteLru::new(max)), found: Mutex::new(ByteLru::new(max / 4)), indexes: Default::default() } }
+    /// At most `max` bytes in all: a quarter of it in rows found, the rest in blocks (each its own LRU: given `max`, the
+    /// blocks held their whole budget beside the rows' quarter, 1.25 times it, 12-01 audit L15).
+    pub fn new(max: usize) -> Self { Groups { rows: Mutex::new(ByteLru::new(max - max / 4)), found: Mutex::new(ByteLru::new(max / 4)), indexes: Default::default() } }
 }
 
 /// A lake's row groups for lookups, made as it opens (`lake_state::Registered::add_at_open`): its caches give memory back
@@ -61,14 +63,22 @@ impl Lake {
 /// The newest row of `key` (comma-separated values, in key order) in upsert table `meta`, if it
 /// exists, isn't deleted and isn't past the table's TTL. Table metadata first, then the log: one consistent snapshot.
 pub async fn lookup(lake: &Lake, table: &str, meta: &TableMeta, key: &str) -> Result<Option<RecordBatch>> {
+    let parts: Vec<String> = key.split(',').map(str::to_string).collect();
+    anyhow::ensure!(parts.len() == meta.key.len(), "the key of {table} has {} parts", meta.key.len());
+    lookup_typed(lake, table, meta, &typed(meta, &parts)?).await
+}
+
+/// Each part of a key (in key order, each as its value is written, a comma and all) as its column's type.
+fn typed<'a>(meta: &'a TableMeta, parts: &[String]) -> Result<Vec<(&'a str, ScalarValue)>> {
     let types: HashMap<&str, &str> = meta.columns().collect();
-    let keys: Vec<(&str, ScalarValue)> = meta.key.iter().zip(key.split(',')).map(|(c, v)| {
-        Ok((c.as_str(), ScalarValue::try_from_string(v.to_string(), &types[c.as_str()].parse()?)?))
-    }).collect::<Result<_>>()?;
-    anyhow::ensure!(keys.len() == meta.key.len(), "the key of {table} has {} parts", meta.key.len());
-    let row = match newest_in_log(lake, table, meta, &keys).await? {
+    meta.key.iter().zip(parts).map(|(c, v)| Ok((c.as_str(), ScalarValue::try_from_string(v.clone(), &types[c.as_str()].parse()?)?))).collect()
+}
+
+/// `lookup` of a key already typed (`typed`).
+async fn lookup_typed(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<RecordBatch>> {
+    let row = match newest_in_log(lake, table, meta, keys).await? {
         Some((row, _, _)) => Some(row),
-        None => newest_in_files(lake, meta, &keys).await?,
+        None => newest_in_files(lake, meta, keys).await?,
     };
     // (a live row's `_deleted` is NULL, whose value bit is whatever the decoder left: check it's valid)
     let deleted = |r: &RecordBatch| r.column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<BooleanArray>().map(|b| b.is_valid(0) && b.value(0)));
@@ -86,7 +96,7 @@ pub struct Point {
     pub names: Vec<String>,      // the columns it returns
     pub shown: Vec<String>,      // what its answer calls them (`SELECT name AS n`: n)
     pub key: Vec<Option<String>>, // each key column's value, in key order (None: a parameter)
-    params: HashMap<String, usize>, // a key column a parameter stands for -> its number ($n)
+    params: HashMap<String, String>, // a key column a parameter stands for -> its name (`$1`: "1", `$id`: "id")
 }
 
 impl Point {
@@ -104,7 +114,7 @@ impl Point {
         let text = |s: &String| 24 + s.len();
         std::mem::size_of::<Point>() + self.table.len() + self.names.iter().chain(&self.shown).map(text).sum::<usize>()
             + self.key.iter().map(|k| 24 + k.as_ref().map_or(0, |k| k.len())).sum::<usize>()
-            + self.params.keys().map(|k| text(k) + 8).sum::<usize>()
+            + self.params.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
     }
 
     /// Which types its columns are (`pg_types`: a uuid, json or jsonb): its table's own, by name.
@@ -117,7 +127,7 @@ impl Point {
         let mut out = vec![datafusion::arrow::datatypes::DataType::Utf8; n];
         for (k, v) in self.meta.key.iter().zip(&self.key) {
             if v.is_none() {
-                if let Some(i) = self.params.get(k).copied().filter(|i| (1..=n).contains(i)) {
+                if let Some(i) = self.params.get(k).and_then(|p| p.parse::<usize>().ok()).filter(|i| (1..=n).contains(i)) {
                     out[i - 1] = crate::answer::dtype(types[k.as_str()]).unwrap_or(datafusion::arrow::datatypes::DataType::Utf8);
                 }
             }
@@ -125,18 +135,41 @@ impl Point {
         out
     }
 
-    /// The row, or none: as its columns (no planning).
+    /// The row, or none: as its columns (no planning). None: a parameter in its key (`rows_by`).
     pub async fn rows(&self, lake: &Lake) -> Result<Option<RecordBatch>> {
         let Some(key) = self.key.iter().cloned().collect::<Option<Vec<String>>>() else { return Ok(None) };
+        self.row(lake, &typed(&self.meta, &key)?).await.map(Some)
+    }
+
+    /// Its key's values in key order, as its columns' types, each parameter's taken from `params` (a request's, by name: a
+    /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a parameter with no value there (a session's
+    /// variable, say), one SQL reads otherwise than the same text written in its place (NULL, an expression, a list, a
+    /// number for a text key: `key_of`), or a value its column's type can't hold.
+    pub fn key_by(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<(&str, ScalarValue)>> {
+        use serde_json::Value;
+        let text = |c: &str| self.meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
+        let parts = self.meta.key.iter().zip(&self.key).map(|(k, v)| match v {
+            Some(v) => Some(v.clone()),
+            None => match params.get(self.params.get(k)?)? {
+                Value::String(s) => Some(spelled(&self.meta, k, s.clone())),
+                Value::Number(n) if !text(k) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            },
+        });
+        typed(&self.meta, &parts.collect::<Option<Vec<String>>>()?).ok()
+    }
+
+    /// The row of `key` (`key_by`), or no rows: as its columns.
+    pub async fn row(&self, lake: &Lake, key: &[(&str, ScalarValue)]) -> Result<RecordBatch> {
         let schema = self.schema()?;
-        let row = lookup(lake, &self.table, &self.meta, &key.join(",")).await?;
-        Ok(Some(match row {
+        Ok(match lookup_typed(lake, &self.table, &self.meta, key).await? {
             Some(r) => {
                 let read = crate::query::conform(&r, &self.typed(&self.names)?)?; // (by name: a row from before an ADD COLUMN lacks it)
                 RecordBatch::try_new(schema, read.columns().to_vec())?
             }
             None => RecordBatch::new_empty(schema),
-        }))
+        })
     }
 }
 
@@ -172,6 +205,12 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
 /// newest 4096, each charged its statement and plan to the lake's line, which takes them back when it needs the memory
 /// (`cache_bytes{cache="point_plans"}`).
 pub struct PointPlans(Arc<Mutex<ByteLru<String, (u64, Option<Arc<Point>>)>>>);
+
+#[cfg(test)]
+impl PointPlans {
+    /// Was `sql` worked out as a point query (`point`), exactly as written?
+    pub fn holds(&self, sql: &str) -> bool { self.0.lock().unwrap().get(sql).is_some_and(|(_, p)| p.is_some()) }
+}
 
 impl crate::lake_state::LakeState for PointPlans {
     const NAME: &'static str = "point_plans";
@@ -267,8 +306,8 @@ fn pointable(meta: &TableMeta) -> bool {
 }
 
 /// The key `filter` names: `<key> = <value> [AND …]`, each of `meta`'s key columns once and no other column. Its values in
-/// key order (None: a parameter, whose number the map gives). None: any other condition.
-fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<(Vec<Option<String>>, HashMap<String, usize>)> {
+/// key order (None: a parameter, whose name the map gives). None: any other condition.
+fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<(Vec<Option<String>>, HashMap<String, String>)> {
     use datafusion::sql::sqlparser::ast::{BinaryOperator, DollarQuotedString, Expr, Value};
     let text = |c: &str| meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
     let (mut eqs, mut params) = (vec![], HashMap::new());
@@ -279,7 +318,7 @@ fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> O
             Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
                 (Expr::Identifier(c), Expr::Value(v)) => match &v.value {
                     Value::Placeholder(p) => {
-                        params.insert(c.value.clone(), p.trim_start_matches('$').parse::<usize>().unwrap_or(0));
+                        params.insert(c.value.clone(), p.trim_start_matches('$').to_string());
                         eqs.push((c.value.clone(), None));
                     }
                     // (a string's value, not the text it was typed as: `'O''Brien'`, `E'O\'Brien'`, `$$O'Brien$$` and
@@ -303,8 +342,16 @@ fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> O
         return None;
     }
     // (a uuid key written another way Postgres takes, `'A0EE…'`, is looked up as the column holds it)
-    let key = meta.key.iter().map(|k| eqs.iter().find(|(c, _)| c == k).and_then(|(_, v)| v.clone()).map(|v| if meta.uuid(k) { crate::pg_casts::uuid_spelled(&v).unwrap_or(v) } else { v })).collect();
+    let key = meta.key.iter().map(|k| eqs.iter().find(|(c, _)| c == k).and_then(|(_, v)| v.clone()).map(|v| spelled(meta, k, v))).collect();
     Some((key, params))
+}
+
+/// A key column's value as the column holds it: a uuid written another way Postgres takes (`'A0EE…'`), as its own.
+fn spelled(meta: &TableMeta, column: &str, v: String) -> String {
+    match meta.uuid(column) {
+        true => crate::pg_casts::uuid_spelled(&v).unwrap_or(v),
+        false => v,
+    }
 }
 
 /// The key a write's `WHERE` names on `meta`'s table, as a key lookup's (`point`) would: from the condition alone, with no
@@ -459,9 +506,8 @@ async fn newest_in_log(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str
 pub async fn lookup_versioned(lake: &Lake, table: &str, meta: &TableMeta, key: &[String]) -> Result<Option<(RecordBatch, u64, Option<i64>)>> {
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
-    let types: HashMap<&str, &str> = meta.columns().collect();
-    let keys: Vec<(&str, ScalarValue)> = meta.key.iter().zip(key).map(|(c, v)| Ok((c.as_str(), ScalarValue::try_from_string(v.to_string(), &types[c.as_str()].parse()?)?))).collect::<Result<_>>()?;
-    anyhow::ensure!(keys.len() == meta.key.len(), "the key of {table} has {} parts", meta.key.len());
+    anyhow::ensure!(key.len() == meta.key.len(), "the key of {table} has {} parts", meta.key.len());
+    let keys = typed(meta, key)?;
     let created = |r: &RecordBatch| -> Result<Option<i64>> {
         let Some(c) = r.column_by_name(crate::text::CREATED).filter(|c| c.is_valid(0)) else { return Ok(None) };
         Ok(Some(cast(c, &DataType::Timestamp(TimeUnit::Microsecond, None))?.as_primitive::<TimestampMicrosecondType>().value(0)))

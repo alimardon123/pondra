@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "description": "Azure's storage emulator, which tools/harness.py clouds runs on CI (build.yml). Pinned, and with one override: on 12-02 OpenTelemetry's 3.1.2 packages (sdk-metrics, sdk-logs, through azurite's applicationinsights) named @opentelemetry/resources 3.1.2, which npm didn't have, so `npm install -g azurite` failed and every harness shard 5 with it. Drop the override once npm has it.",
+  "dependencies": {
+    "azurite": "3.38.0"
+  },
+  "overrides": {
+    "@opentelemetry/resources@3.1.2": "3.1.1"
+  }
+}

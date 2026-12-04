@@ -17,7 +17,8 @@ of its own (a PR that changes a workflow) means the train can't land: it is cut 
 changes a workflow can't ride (the workflow's token may not push one), but one that branched before main changed a
 workflow does: its merge's first parent is main, with main's workflows. Should GitHub refuse that push, the train is
 made again without the PRs whose workflows aren't main's, and they are told to merge main. `riding` marks the PRs
-in the train now; only this script adds or removes it.
+in the train now; only this script adds or removes it. A lane that takes `train` off a riding PR takes it out: the train
+is cut again at once without it (its `riding` goes too), not after a run it may fail, rerun and halve.
 
 A release branch's PR (`release/0.80`) labelled train rides no train: it lands on its own, as a merge, once its own
 `ci` (or `full-ci`) run is green on the branch's head, and the branch's run is dispatched then. One without that label
@@ -58,6 +59,8 @@ CHANGES_WORKFLOW_NOTE = ("This pull request changes a workflow, which the workfl
                          "to land it on its own.")
 WORKFLOW_NOTE = ("This pull request's workflows aren't main's (main changed one since it branched), and GitHub "
                  "refused the train's push of its merge: merge main into it and label it train again.")
+UNFETCHED_NOTE = ("The train couldn't fetch this pull request: GitHub has no refs/pull/{n}/head for it, nor its head "
+                  "commit {sha}. Push to its branch (or open it again) and label it train again.")
 REFUSED = "refusing to allow"   # (GitHub's words when a push or a ref's move would change a workflow)
 ESCAPES = "--allow-escape-sequences"   # (the flag gh asks for before it prints a log's terminal colors)
 RED = ("failure", "timed_out", "startup_failure")  # job conclusions that count against the train
@@ -440,6 +443,15 @@ class Train:
         main = git("rev-parse", "origin/main")
         if main in shas:   # a car landed: the rest rides on, from main
             merges, base = merges[shas.index(main) + 1:], main
+        left = [p for p in riding if "train" not in p.labels]
+        if left:
+            # Its lane took it off the train (it breaks something, or more is coming): the others are cut again without
+            # it now, rather than riding a run it may fail, rerun and halve, an hour for every PR behind it.
+            for p in left:
+                self.unlabel(p, "riding")
+            say(f"{' '.join(f'#{p.number}' for p in left)} left the train: cutting it again without "
+                f"{'it' if len(left) == 1 else 'them'}")
+            return self.cut(sorted((p for p in riding if p not in left), key=lambda p: p.number)[:6] or self.queue())
         by_number = {p.number: p for p in riding}
         if base is None or not merges or {n for n, _, _ in merges} != set(by_number):
             return self.cut(self.queue())   # a broken state: start over
@@ -619,7 +631,12 @@ class Train:
     def merge(self, p, base, merged):
         """Merges a PR onto the train (its number goes to `merged`), or takes it out of the train: a conflict, or
         nothing that main doesn't already have."""
-        git("fetch", "origin", f"pull/{p.number}/head")
+        # (GitHub can leave an open pull request without its pull ref, #1095: its head commit is fetched instead, and
+        # one neither fetches leaves the train with a note, rather than failing every step of it)
+        if not git_ok("fetch", "origin", f"pull/{p.number}/head") and not (p.head and git_ok("fetch", "origin", p.head)):
+            self.unlabel(p, "train")
+            self.comment(p.number, UNFETCHED_NOTE.format(n=p.number, sha=(p.head or "?")[:7]))
+            return say(f"dropped #{p.number}: no ref to fetch it by")
         sha = git("rev-parse", "FETCH_HEAD")
         if not git_ok("diff", "--quiet", base, "FETCH_HEAD", "--", ".github/workflows/"):   # its workflows aren't main's
             fork = subprocess.run(["git", "merge-base", base, "FETCH_HEAD"], capture_output=True, text=True).stdout
