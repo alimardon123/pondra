@@ -18427,6 +18427,63 @@ def begin():
         all({k: t8[d][k] for k in ("made", "rolled", "dbt", "big")} == {k: want8[k] for k in ("made", "rolled", "dbt", "big")} for d in ("leader", "follower"))
     checks["… another session's CREATE of its name meanwhile refuses the COMMIT (42P07); IF NOT EXISTS of a name taken does nothing; a write to it names it at once first, with a notice; a DROP of it forgets it; one under a name the transaction dropped replaces that table at COMMIT"] = \
         all({k: t8[d][k] for k in ("taken", "exists", "written", "dropped", "made again")} == {k: want8[k] for k in ("taken", "exists", "written", "dropped", "made again")} for d in ("leader", "follower"))
+    # (step 10, T10) A CREATE TABLE in a transaction that `table_def` can't keep (a key, an identity, a CHECK, partitions) is made
+    # empty at once under a hidden name, as T8's CREATE TABLE … AS is, and named at COMMIT: a migration's
+    # `CREATE TABLE … (id bigserial PRIMARY KEY, …)` is the transaction's, ROLLBACK leaves neither the table nor its identity's
+    # sequence (dropped after the answer), and no notice. Another session's CREATE of the name meanwhile refuses the COMMIT
+    # (42P07); a write to it names it at once first, with a notice (until T9).
+    t10 = {}
+    for port, door in ((pga, "leader"), (pgb, "follower")):
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}10_{door}_{tag}"
+        r = {}
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            n0 = tables_now()
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('u')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
+            inside = (rows(c, t("u")), rows(o, t("u")), tables_now() - n0)
+            c.execute("COMMIT")
+            seen = rows(o, t("u"))
+            o.execute(f"INSERT INTO {t('u')} (name) VALUES ('a')")
+            r["made"] = (inside, seen, rows(o, t("u")), notes == [])
+            n0 = tables_now()
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('k')} (id INT PRIMARY KEY, v INT CHECK (v > 0))")
+            c.execute(f"CREATE TABLE {t('s')} (id serial, v INT)")
+            c.execute("ROLLBACK")
+            settled_now = settled(n0)
+            for _ in range(50):  # (its sequence goes right after its table, in the same drop)
+                if err(o, f"SELECT nextval('{t('s')}_id_seq')") == "42P01":
+                    break
+                time.sleep(0.1)
+            r["rolled"] = (rows(o, t("k")), rows(o, t("s")), settled_now, err(o, f"SELECT nextval('{t('s')}_id_seq')"))
+            o.execute(f"CREATE TABLE {t('s')} (id serial, v INT)")  # (its sequence's name free again: the dropped one's)
+            o.execute(f"INSERT INTO {t('s')} (v) VALUES (5)")
+            r["again"] = (rows(o, t("s")), err(o, f"SELECT nextval('{t('s')}_id_seq')"))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('pt')} (id INT, k INT) WITH (partition_by = 'k')")
+            mid = rows(o, t("pt"))
+            c.execute("COMMIT")
+            o.execute(f"INSERT INTO {t('pt')} VALUES (1, 2)")
+            r["partitioned"] = (mid, rows(o, t("pt")))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('tk')} (id INT PRIMARY KEY)")
+            o.execute(f"CREATE TABLE {t('tk')} (id INT)")
+            r["taken"] = (err(c, "COMMIT"), rows(o, t("tk")))
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('w')} (id INT PRIMARY KEY)")
+            c.execute(f"INSERT INTO {t('w')} VALUES (1)")
+            noted = any("before this write" in m for m in notes)
+            c.execute("ROLLBACK")
+            r["written"] = (noted, rows(o, t("w")))
+        t10[door] = r
+    info["t10"] = t10
+    want10 = {"made": (([], "42P01", 1), [], [(1, "a")], True), "rolled": ("42P01", "42P01", True, "42P01"), "again": ([(1, 5)], None),
+              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (True, [])}
+    checks["A CREATE TABLE with a key, an identity, a CHECK or partitions in a transaction is its own until COMMIT (T10, leader and follower): others read no table until COMMIT, then the table, its identity numbering from 1; ROLLBACK leaves neither the table nor its sequence; no notice; another session's CREATE of its name meanwhile refuses the COMMIT (42P07)"] = \
+        all(t10[d] == want10 for d in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
