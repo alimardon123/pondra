@@ -113,8 +113,12 @@ clone = "prod"
 - It writes the workflow: each pull request gets `pr-N`, made fresh, applied, tested and diffed; a
   merge applies to test; an approval applies to prod.
 - It protects prod in pondra.toml.
-- It makes the users CI signs in as, `ci` (CLONE) and `ci_prod` (APPLY on prod), with tokens, and
-  stores them with `gh` as secrets and a `prod` environment that the person running it reviews.
+- It makes the users CI signs in as, `ci` (CLONE), `ci_test` (CLONE, and test's maker) and `ci_prod`
+  (APPLY on prod), with tokens, and stores them with `gh`. Ci's token is the repository's one secret.
+  Test's and prod's are secrets of the `test` and `prod` environments, which take jobs of `main` only;
+  prod's is also reviewed by the person running it. (12-03: a pull request runs its own head's workflow
+  with the repository's secrets, so test's token there, ci's own until then, let it remake test, and
+  naming `environment: prod` put prod one approval away.)
 
 Running it again rotates the tokens. In layout B it prints the three statements that attach prod on
 the other servers, since only the person setting it up holds a read-only key of prod's bucket.
