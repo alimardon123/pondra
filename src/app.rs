@@ -30,7 +30,7 @@ pub struct App {
     pub members: Arc<dyn crate::members::Members>,
     pub log: Option<Arc<Log>>,       // this node's batcher; None on read-only nodes
     pub seq: Option<Arc<Sequencer>>, // the leader's sequencer
-    pub lock: Arc<Mutex<()>>,        // serialises everything that rewrites table metadata
+    pub lock: Arc<crate::lake_lock::LakeLock>, // serialises everything that rewrites table metadata (`lake_lock::LakeLock`)
     pub retain_ms: u64,
     pub results: Arc<Results>,       // recent query results (see `Results`)
     pub replica: Option<Arc<crate::replica::ReplicaLog>>, // what this follower holds for the leader

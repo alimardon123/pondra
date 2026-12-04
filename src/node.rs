@@ -373,7 +373,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         None => {}
     }
     lake.node.trace("followers' changes recovered");
-    let lock: Arc<tokio::sync::Mutex<()>> = Default::default(); // (the lake's: everything that rewrites table metadata)
+    let lock: Arc<crate::lake_lock::LakeLock> = Default::default(); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
     if leader && lives {
         lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
@@ -980,6 +980,41 @@ mod tests {
         (app, marks)
     }
 
+    /// One name for each type (pcli1202 C2, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS` and `information_schema.columns`
+    /// name a table's column types by their SQL names, as an answer's header does, and each is a name `CAST` takes: cast
+    /// to the names `DESCRIBE` said, the columns are described by the same names again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_type_is_described_by_a_name_cast_takes() {
+        use datafusion::arrow::array::AsArray;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node);
+            // (`VECTOR(3)` is the SQL door's word for `REAL[3]`, `friendly::spell`, which a statement here doesn't pass through)
+            let types = ["INT", "BIGINT", "SMALLINT", "TINYINT", "VARCHAR", "DOUBLE", "REAL", "DECIMAL(10, 2)", "DATE", "TIME", "TIMESTAMP",
+                "TIMESTAMP WITH TIME ZONE", "BOOLEAN", "BYTEA", "INTERVAL", "INT[]", "VARCHAR[]", "REAL[3]", "STRUCT<a INT, \"B\" VARCHAR>"];
+            let shown = |t: &str| if t == "REAL[3]" { "VECTOR(3)".to_string() } else { t.to_string() };
+            let named = |i: usize| format!("c{i}");
+            let columns = types.iter().enumerate().map(|(i, t)| format!("{} {t}", named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE TABLE every ({columns})")).await.unwrap_or_else(|e| panic!("{columns}: {e:#}"));
+            let expected: Vec<(String, String)> = types.iter().enumerate().map(|(i, t)| (named(i), shown(t))).collect();
+            let pairs = |b: Vec<datafusion::arrow::array::RecordBatch>, n: usize, t: usize| -> Vec<(String, String)> {
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(n).as_string::<i32>().value(i).to_string(), b.column(t).as_string::<i32>().value(i).to_string()))).collect()
+            };
+            let ask = |sql: &'static str| app.query(sql, Some("0"), &node.scope);
+            assert_eq!(pairs(ask("DESCRIBE every").await.unwrap(), 0, 1), expected, "DESCRIBE");
+            assert_eq!(pairs(ask("SHOW COLUMNS FROM every").await.unwrap(), 3, 4), expected, "SHOW COLUMNS");
+            let listed = ask("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'every' ORDER BY ordinal_position").await.unwrap();
+            assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
+            let casts = types.iter().enumerate().map(|(i, t)| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE VIEW cast_back AS SELECT {casts} FROM every")).await.unwrap_or_else(|e| panic!("{casts}: {e:#}"));
+            // (a query's bare TIMESTAMP is DataFusion's, nanoseconds: named so, as `TIMESTAMP(9)`, which casts back to itself)
+            let nanos: Vec<(String, String)> = expected.iter().map(|(c, t)| (c.clone(), t.replacen("TIMESTAMP", "TIMESTAMP(9)", 1))).collect();
+            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), nanos, "each name cast back");
+        })
+        .await;
+    }
+
     /// V4 of the views design (his yes 12-02): a view read AT (…) is its query as it is now, each table and view in it read
     /// at the one moment, worked out once: as of each commit and as of its time, the rows its query gives written with
     /// each table AT (…), through a view over a view, a join, an update, a delete and a tiering. A table's own AT in a
@@ -1045,6 +1080,31 @@ mod tests {
             let twice = format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN top AT (VERSION => {first}) AS x ON t.id = x.id ORDER BY t.id");
             let then = format!("({})", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
             assert_eq!(rows(twice).await, rows(format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN {then} AS x ON t.id = x.id ORDER BY t.id")).await);
+            // (V4 piece 2: a subquery and a CTE read AT (…) as their tables were then, a view in one too)
+            let joined = "SELECT a.id, a.v + b.w AS s FROM a JOIN b ON a.id = b.id WHERE a.v > 0";
+            for (v, ms) in &seen {
+                let want = rows(written(&format!("VERSION => {v}"))).await;
+                assert_eq!(rows(format!("SELECT id, s FROM ({joined}) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a subquery as of version {v}");
+                let then = format!("({})", written(&format!("VERSION => {v}")).replace(" ORDER BY id", ""));
+                let now = |q: &str| format!("SELECT q.id, q.s, b.w FROM b JOIN {q} AS q ON b.id = q.id ORDER BY q.id");
+                assert_eq!(rows(now(&format!("({joined}) AT (TIMESTAMP => to_timestamp_millis({ms}))"))).await, rows(now(&then)).await, "joined to a table as it is, by the time after version {v}");
+                let cte = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id), q AS (SELECT id, v + w AS s FROM j WHERE v > 0) SELECT id, s FROM q AT (VERSION => {v}) ORDER BY id");
+                assert_eq!(rows(cte).await, want, "a CTE, and the CTE it reads, as of version {v}");
+                let around = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id) SELECT id, s FROM (SELECT id, v + w AS s FROM j WHERE v > 0) AT (VERSION => {v}) AS q ORDER BY id");
+                assert_eq!(rows(around).await, want, "a subquery reading the query's CTE, as of version {v}");
+                assert_eq!(rows(format!("SELECT id, s FROM (SELECT * FROM top) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a view in a subquery as of version {v}");
+            }
+            // (a table's own AT in one wins, and a view's own AT; a CTE named as a table reads the table in its own query)
+            let own = format!("SELECT * FROM (SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id) AT (VERSION => {last}) AS q ORDER BY id");
+            assert_eq!(rows(own).await, rows(held(&format!("VERSION => {last}"))).await);
+            let views = format!("SELECT * FROM (SELECT * FROM held AT (VERSION => {})) AT (VERSION => {last}) AS q ORDER BY id", seen[2].0);
+            assert_eq!(rows(views).await, rows(held(&format!("VERSION => {}", seen[2].0))).await, "the view's own moment");
+            let shadow = format!("WITH a AS (SELECT * FROM a AT (VERSION => {first})) SELECT id, v FROM a AT (VERSION => {last}) ORDER BY id");
+            assert_eq!(rows(shadow).await, rows(format!("SELECT id, v FROM a AT (VERSION => {first}) ORDER BY id")).await);
+            // (the subquery and one of its tables read by the query too, in one query: each by a name of its own)
+            let both = format!("SELECT q.id, q.s, a.v FROM ({joined}) AT (VERSION => {first}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id");
+            let inline = format!("SELECT q.id, q.s, a.v FROM ({}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(both).await, rows(inline).await);
             // (one its reader holds nothing on: none, as a plain read says)
             let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
             assert!(e.contains("no table nothing_here"), "{e}");
