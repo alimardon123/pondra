@@ -10,13 +10,17 @@ extensions, compiled into the binary, are not held to it: they use the registry'
 Kept by every 1.x and checked by `docs/surface.json` (`tools/surface.py`): once the file is promised, a pull request that
 removes or changes one of these fails.
 
-- **The world** `pondra:extension@1.0.0` (`wit/extension.wit`): `describe`, `call`, and in `extension-with-tables`
-  `open`, `next` and `close`. A later world adds exports and keeps these.
+- **The world** `pondra:extension@1.0.0` (`wit/extension.wit`): `describe`, `call`, in `extension-with-tables` `open`,
+  `next` and `close`, and in `extension-with-statements` `statement`. A later world adds exports and keeps these.
 - **Each import at `@1`:** `pondra:log/log@1.0.0` and `pondra:clock/clock@1.0.0` today; `request`, `http`, `secret`,
   `files` and `settings` as step 15 adds them (`wit/deps/`).
-- **`describe()`'s JSON:** `name`, `version`, and each function's `name`, `arguments`, `returns`, `volatile` and
-  `columns` (each `name` and `type`), a type written as Arrow's `DataType` displays it. The JSON only grows, and a host
-  passes over fields it doesn't know, so an extension may say more than the host it runs on reads.
+- **`describe()`'s JSON:** `name`, `version`, each function's `name`, `arguments`, `returns`, `volatile` and `columns`
+  (each `name` and `type`), a type written as Arrow's `DataType` displays it; each kind's `name`, `about` and `schema`
+  (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); and each
+  statement's `words` and `about`. The JSON only grows, and a host passes over fields it doesn't know, so an extension
+  may say more than the host it runs on reads.
+- **What `statement` answers:** `{"sql": […]}`, run in order as the caller; `{"put": {"kind", "name", "definition"}}`; or
+  `{"drop": {"kind", "name"}}`. Later answers are additions.
 - **SQL and the request API**, as ADR-068 keeps them: what an extension says to Pondra through `request@1` is what a
   client may say through a door.
 

@@ -143,7 +143,7 @@ const CORE_WORDS: &[&[&str]] = &[
 
 /// `words` without a CREATE's `OR REPLACE`, `TEMP` or `TEMPORARY` after its first word. (`OR ALTER` stays: the core's
 /// `CREATE OR ALTER *` reads each, so an extension's `CREATE OR ALTER x` begins as it does.)
-fn plain_words(words: &[&'static str]) -> Vec<&'static str> {
+fn plain_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
     let Some((&"CREATE", mut rest)) = words.split_first() else { return words.to_vec() };
     if let ["OR", "REPLACE", more @ ..] = rest {
         rest = more;
@@ -152,6 +152,27 @@ fn plain_words(words: &[&'static str]) -> Vec<&'static str> {
         rest = more;
     }
     std::iter::once("CREATE").chain(rest.iter().copied()).collect()
+}
+
+/// Who has a statement whose words `words` begin as, or that begins as they do (`*` any one word): the core (`CORE`, its
+/// statements read outside the section too: `CORE_WORDS`), or the built-in extension whose entry it is; None when they
+/// are free. An installed extension's statement is refused at INSTALL when they aren't, since the core's are read first
+/// (`extension::clash`); `Statements::add` checks a built-in entry the same way.
+pub(crate) fn taken_by(words: &[&str]) -> Option<&'static str> {
+    let plain = plain_words(words);
+    let overlap = |other: &[&str]| {
+        let other = plain_words(other);
+        begins_with(&plain, &other) || begins_with(&other, &plain)
+    };
+    if CORE_WORDS.iter().any(|c| overlap(c)) {
+        return Some(CORE);
+    }
+    let r = crate::registry::get();
+    if let Some(s) = r.find::<Statements>().and_then(|s| s.all.iter().find(|o| overlap(o.words))) {
+        return Some(s.extension);
+    }
+    // (and words the core reads as a kind's or refuses by name: `CREATE PIPELINE`, which comes in 1.1)
+    matched_in(r, &format!("{} x", words.join(" "))).map(|_| CORE)
 }
 
 /// Whether a name in `words` takes a word that an entry beside it spells there: the word is then that entry's, as a
@@ -294,12 +315,59 @@ fn matched_in(r: &Registry, sql: &str) -> Option<crate::write::Stmt> {
     Some(read.unwrap_or_else(|e| Stmt::of_error(&e, format!("{e:#}"))))
 }
 
+/// What carries out the statements a lake's installed extensions add (step 15-5), which the frozen registry can't hold: a
+/// lake's extensions are its own records (`xt/`), and one process serves several lakes. The extension host gives it
+/// (`extension::EXT_HOST`); a build without one has none, and such a statement fails as unknown, as before.
+#[derive(Default)]
+pub struct Installs(Option<(Ask, Keep)>);
+
+/// On the node the statement reached, when no core or built-in entry takes it (the core's are read first, so a later
+/// release's words win): its answer, or None when no installed extension's words begin it either.
+pub type Ask = for<'a> fn(&'a crate::app::App, &'a str, &'a crate::routines::Who, Option<String>) -> BoxFuture<'a, Result<Option<crate::answer::Answer>>>;
+
+/// On the leader: an object of an installed extension's kind kept or dropped, as `Ask` sent it (`Ddl::Entry` whose words
+/// are `INSTALLED`).
+pub type Keep = for<'a> fn(&'a Lake, Value) -> BoxFuture<'a, Result<Value>>;
+
+impl Section for Installs {
+    const NAME: &'static str = "installed statements";
+}
+
+impl Installs {
+    /// The host's two: one host of installed extensions in a build.
+    pub fn set(&mut self, ask: Ask, keep: Keep) {
+        assert!(self.0.is_none(), "two hosts of installed extensions");
+        self.0 = Some((ask, keep));
+    }
+}
+
+/// `Ddl::Entry`'s words for an object of an installed extension's kind, which `carry_out` hands to `Installs::keep`.
+pub const INSTALLED: &str = "INSTALLED";
+
+/// `sql` carried out by the lake's installed extensions, if one adds the statement it is (`Installs::ask`). Asked by
+/// `routines::one` only after `write::parse` takes nothing, and never for a statement whose first word is the core's alone
+/// (`SELECT`, `INSERT`, …: the core reads every statement that begins so).
+pub(crate) async fn installed(app: &crate::app::App, sql: &str, who: &crate::routines::Who, job: Option<String>) -> Result<Option<crate::answer::Answer>> {
+    let first = crate::text::head(sql).to_ascii_uppercase();
+    if CORE_WORDS.iter().any(|c| c.len() == 1 && c[0] == first) {
+        return Ok(None);
+    }
+    match crate::registry::get().find::<Installs>().and_then(|i| i.0) {
+        Some((ask, _)) => ask(app, sql, who, job).await,
+        None => Ok(None),
+    }
+}
+
 /// Leader: carry out an extension's statement, as `write::parse` read it.
 pub(crate) async fn carry_out(lake: &Lake, words: &str, tree: Value) -> Result<Value> {
     carry_out_in(crate::registry::get(), lake, words, tree).await
 }
 
 async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value) -> Result<Value> {
+    if words == INSTALLED {
+        let (_, keep) = r.find::<Installs>().and_then(|i| i.0).context("this node's build has no host of installed extensions")?;
+        return keep(lake, tree).await;
+    }
     // (a node of another build sent it: its extensions aren't all this one's)
     let s = r.find::<Statements>().and_then(|s| s.named(words)).with_context(|| format!("{words}: this node's build has no extension that adds it"))?;
     // (the leader's lake's node: a statement that needs a port is refused where the node that would serve it is)
@@ -318,6 +386,19 @@ mod tests {
     use crate::registry::BuiltIn;
     use crate::write::Stmt;
     use serde_json::json;
+
+    /// An installed extension's words are free only where no statement of the core's or a built-in extension's begins so,
+    /// either way round, nor one the core reads as a kind's or refuses by name (`extension::clash` refuses the rest).
+    #[test]
+    fn an_installed_extensions_words_are_free_only_where_nothing_built_in_begins_so() {
+        assert_eq!(taken_by(&["CREATE", "WIDGET"]), None);
+        assert_eq!(taken_by(&["LOG", "WIDGET"]), None);
+        assert_eq!(taken_by(&["CREATE", "TABLE"]), Some(CORE));
+        assert_eq!(taken_by(&["CREATE"]), Some(CORE), "CREATE TABLE begins so");
+        assert_eq!(taken_by(&["SELECT", "WIDGET"]), Some(CORE));
+        assert_eq!(taken_by(&["CREATE", "OR", "REPLACE", "TABLE"]), Some(CORE));
+        assert!(taken_by(&["CREATE", "CONNECTION"]).is_some(), "a built-in extension's");
+    }
 
     fn parse_thing(sql: &str) -> Result<Parsed> {
         let words = crate::text::first_words(sql, 8);

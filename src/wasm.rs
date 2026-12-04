@@ -25,6 +25,14 @@ mod tables {
     } });
 }
 
+/// The world of an extension with statements too (`statement`): asked for only when `describe()` names one (step 15-5).
+mod with_statements {
+    wasmtime::component::bindgen!({ path: "wit", world: "extension-with-statements", with: {
+        "pondra:log/log": super::pondra::log::log,
+        "pondra:clock/clock": super::pondra::clock::clock,
+    } });
+}
+
 /// The capabilities this Pondra offers an extension's part, each a package versioned on its own (`wit/deps`). A part that
 /// imports any other is refused by its name (`load`); an import's `@2`, if one comes, is offered beside its `@1`.
 pub const OFFERED: [&str; 2] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0"];
@@ -54,13 +62,17 @@ impl Function {
     pub fn schema(&self) -> Arc<Schema> { Arc::new(Schema::new(self.columns.iter().map(|(n, t)| Field::new(n, t.clone(), true)).collect::<Vec<_>>())) }
 }
 
-/// An extension's WebAssembly part, compiled and ready to call: its name and version, and its functions.
+/// An extension's WebAssembly part, compiled and ready to call: its name and version, its functions, and the kinds of object
+/// and statements it adds (`describe()`'s `kinds` and `statements`, kept in its record: `extension::Installed`).
 pub struct Loaded {
     pub name: String,
     pub version: String,
     pub functions: Vec<Function>,
+    pub kinds: Vec<crate::extension::KindAdded>,
+    pub statements: Vec<crate::extension::StatementAdded>,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
+    said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
 }
 
 impl std::fmt::Debug for Loaded {
@@ -273,22 +285,38 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
         Ok(said) => said,
         Err(e) => return Err(stopped(&store, limits, "the extension", "describe()", e)),
     };
-    let (name, version, mut functions) = described(&said)?;
+    let Said { name, version, mut functions, kinds, statements } = described(&said)?;
     if imports.iter().any(|i| i == CLOCK) {
         functions.iter_mut().for_each(|f| f.volatile = true);
     }
     let tables = match functions.iter().filter(|f| f.is_table()).map(|f| f.name.as_str()).collect::<Vec<_>>() {
         none if none.is_empty() => None,
-        named => Some(tables::ExtensionWithTablesPre::new(instance_pre).map_err(|e| {
+        named => Some(tables::ExtensionWithTablesPre::new(instance_pre.clone()).map_err(|e| {
             coded("22023", format!("{name}'s describe() names table functions ({}), but it doesn't export open, next and close: {e:#}", named.join(", ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, pre, tables })
+    let said = match statements.first() {
+        None => None,
+        Some(s) => Some(with_statements::ExtensionWithStatementsPre::new(instance_pre).map_err(|e| {
+            coded("22023", format!("{name}'s describe() names statements ({} …), but it doesn't export statement: {e:#}", s.words.join(" ")))
+        })?),
+    };
+    Ok(Loaded { name, version, functions, kinds, statements, pre, tables, said })
 }
 
-/// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`). Fields a host
-/// doesn't know are passed over, as the world says.
-fn described(json: &str) -> Result<(String, String, Vec<Function>)> {
+/// What `describe()` says.
+struct Said {
+    name: String,
+    version: String,
+    functions: Vec<Function>,
+    kinds: Vec<crate::extension::KindAdded>,
+    statements: Vec<crate::extension::StatementAdded>,
+}
+
+/// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
+/// object and statements it adds (none before 15-5). Fields a host doesn't know are passed over, as the world says.
+/// tools/surface.py reads the fields from this function's `v[…]`, `f[…]`, `c[…]`, `k[…]` and `s[…]`: keep those names.
+fn described(json: &str) -> Result<Said> {
     let v: serde_json::Value = serde_json::from_str(json).context("describe() isn't JSON")?;
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().map(str::to_string).with_context(|| format!("describe() has no \"{k}\""));
     let ty = |t: &serde_json::Value| -> Result<DataType> {
@@ -305,7 +333,26 @@ fn described(json: &str) -> Result<(String, String, Vec<Function>)> {
         let returns = if columns.is_empty() { ty(&f["returns"])? } else { DataType::Null };
         functions.push(Function { name: text(f, "name")?, arguments, returns, volatile: f["volatile"].as_bool().unwrap_or(false), columns });
     }
-    Ok((text(&v, "name")?, text(&v, "version")?, functions))
+    let mut kinds = vec![];
+    for k in v["kinds"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let name = text(k, "name")?;
+        if !crate::extension::kind_name_ok(&name) {
+            return Err(coded("22023", format!("describe() names a kind {name:?}: a kind's name is lower-case words of letters, digits and _")));
+        }
+        if k["schema"]["type"] != "object" {
+            return Err(coded("22023", format!("describe()'s kind {name} has no schema of an object (\"schema\": {{\"type\": \"object\", …}}): its objects' definitions are checked against it")));
+        }
+        kinds.push(crate::extension::KindAdded { name, about: k["about"].as_str().unwrap_or_default().to_string(), schema: k["schema"].clone() });
+    }
+    let mut statements = vec![];
+    for s in v["statements"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let words: Vec<String> = s["words"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|w| w.as_str().map(str::to_string)).collect();
+        if !crate::extension::words_ok(&words) {
+            return Err(coded("22023", format!("describe() names a statement {words:?}: its words are one to four upper-case words of letters, digits and _")));
+        }
+        statements.push(crate::extension::StatementAdded { words, about: s["about"].as_str().unwrap_or_default().to_string() });
+    }
+    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements })
 }
 
 impl Loaded {
@@ -333,6 +380,20 @@ impl Loaded {
 }
 
 impl Loaded {
+    /// Carries out one of the statements `describe()` names, by its leading words (`CREATE WIDGET`), given the whole
+    /// statement's text: what the extension answers, as JSON (`extension::carry_out` reads it), within `limits`. Its own
+    /// error is the statement's refusal in its words (38000); a trap or a runaway fails as a function's call does.
+    pub fn statement(&self, words: &str, text: &str, limits: Limits) -> Result<serde_json::Value> {
+        let pre = self.said.as_ref().filter(|_| self.statements.iter().any(|s| s.words.join(" ") == words)).with_context(|| format!("{} has no statement {words}", self.name))?;
+        let mut store = store(limits, &self.name);
+        let out = match pre.instantiate(&mut store).and_then(|i| i.call_statement(&mut store, words, text)) {
+            Ok(out) => out,
+            Err(e) => return Err(stopped(&store, limits, &self.name, words, e)),
+        };
+        let out = out.map_err(|said| coded("38000", format!("{}'s {words}: {said}", self.name)))?;
+        serde_json::from_str(&out).with_context(|| format!("{}'s {words} answered what isn't JSON", self.name))
+    }
+
     /// Starts a call of the table function `function` with its arguments, one value each, cast to the types `describe()`
     /// gave: its rows, read a batch at a time (`Rows::next`). The call keeps its store until it is dropped, within `limits`:
     /// its memory for the whole call, its time for each batch.
@@ -579,6 +640,39 @@ mod tests {
             squares += b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>().iter().flatten().sum::<i64>();
         }
         assert_eq!((batches, squares), (3, 2500 * 2501 * 5001 / 6));
+    }
+
+    /// `tests/extensions/widgets`, built by tools/extension_fixture.sh: a kind of object and its statements (step 15-5).
+    const WIDGETS: &[u8] = include_bytes!("../tests/fixtures/extensions/widgets-0.1.wasm");
+
+    /// A part's `describe()` may add kinds of object and statements: the host reads them, and asks the part what each of its
+    /// statements means, the answer JSON; the part's own refusal is 38000 in its words. A part from before adds neither.
+    #[test]
+    fn a_part_adds_kinds_and_statements() {
+        let w = load(WIDGETS, "widgets-test").unwrap();
+        assert_eq!(w.kinds.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["widget"]);
+        assert_eq!(w.kinds[0].schema["required"], serde_json::json!(["size"]));
+        assert_eq!(w.statements.iter().map(|s| s.words.join(" ")).collect::<Vec<_>>(), ["CREATE WIDGET", "DROP WIDGET", "LOG WIDGET"]);
+        let put = w.statement("CREATE WIDGET", "create widget W1 size 3 color 'red'", Limits::now()).unwrap();
+        assert_eq!(put, serde_json::json!({"put": {"kind": "widget", "name": "w1", "definition": {"size": 3, "color": "red"}}}));
+        let sql = w.statement("LOG WIDGET", "LOG WIDGET w1", Limits::now()).unwrap();
+        assert_eq!(sql["sql"][1], "INSERT INTO widget_log VALUES ('w1')");
+        let e = w.statement("CREATE WIDGET", "CREATE WIDGET", Limits::now()).unwrap_err();
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("38000", "widgets's CREATE WIDGET: CREATE WIDGET name: a widget's name is missing"));
+        assert!(w.statement("MAKE WIDGET", "MAKE WIDGET x", Limits::now()).unwrap_err().to_string().contains("widgets has no statement MAKE WIDGET"));
+        let old = words();
+        assert!(old.kinds.is_empty() && old.statements.is_empty(), "a part from before 15-5 adds neither");
+    }
+
+    /// A `describe()` whose kinds or statements aren't well formed is refused, saying which.
+    #[test]
+    fn a_kind_or_a_statement_not_well_formed_is_refused() {
+        let said = |extra: &str| described(&format!(r#"{{"name": "x", "version": "1", "functions": [], {extra}}}"#)).err().map(|e| e.to_string());
+        assert!(said(r#""kinds": [{"name": "Widget", "schema": {"type": "object"}}]"#).unwrap().contains("lower-case words"));
+        assert!(said(r#""kinds": [{"name": "widget", "schema": {"type": "array"}}]"#).unwrap().contains("no schema of an object"));
+        assert!(said(r#""statements": [{"words": ["create", "widget"]}]"#).unwrap().contains("upper-case words"));
+        assert!(said(r#""statements": [{"words": []}]"#).unwrap().contains("one to four"));
+        assert_eq!(said(r#""kinds": [{"name": "big widget", "schema": {"type": "object"}}], "statements": [{"words": ["MAKE", "BIG", "WIDGET"]}]"#), None);
     }
 
     /// Each part in tests/fixtures/extensions/released/ was built for an earlier Pondra and stays as it was
