@@ -3189,7 +3189,9 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
             // name this commit drops, which would be written over the table it drops before the drop)
             None if freed(name) => return Err(crate::codes::coded("0A000", format!("this server's leader publishes the tables it makes (--publish), so {name} is made at once, before its DROP TABLE could be: run the DROP TABLE {name} in a transaction of its own first"))),
             None => {
-                drop(Box::pin(crate::write::create_table(lake, name, spec)).await?);
+                // (under this commit's mark, as its node sent it: a COMMIT that fails drops only it, `write_changes`, and one sent
+                // again adopts it, above)
+                drop(Box::pin(crate::write::create_table(lake, name, &crate::write::made_by_job(spec.clone(), &mark)?)).await?);
                 done.made.push(name.clone()); // (made at once here: this leader publishes the tables it makes)
             }
         }
