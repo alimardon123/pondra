@@ -93,6 +93,9 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
         }
         None => {}
     }
+    if !view.looks_up.is_empty() {
+        rows.push(("changes".into(), format!("a write to {}: the groups it touches are worked out again in its own commit", view.looks_up.join(", "))));
+    }
     if taken {
         rows.push(("note".into(), format!("{name} exists: CREATE makes nothing when it is this view, else is refused; CREATE OR REPLACE makes it again")));
     }

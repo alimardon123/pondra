@@ -2975,7 +2975,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &tokio:
         let _guard = lock.lock().await;
         // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
         match crate::locks::close(lake, &tables).await {
-            Ok(_gate) => write_changes(lake, seq, c).await,
+            Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c)).await, // (its views' reworks: `views::derive`)
             Err(e) => Err(e),
         }
     };
@@ -3130,8 +3130,12 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit) -> R
                 old.extend(held_rows(lake, name, &meta, b, lake.visible()).await?);
             }
         }
-        if old.iter().any(|b| b.num_rows() > 0) {
-            crate::views::can_follow(lake, name, append).await?;
+        let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)
+        if old.iter().any(|b| b.num_rows() > 0) || joined {
+            match old.iter().any(|b| b.num_rows() > 0) {
+                true => crate::views::can_follow(lake, name, append).await?,
+                false => crate::views::can_follow_joined(lake, name).await?,
+            }
             if let Some(v) = crate::views::filling(lake, name).await? {
                 return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows")));
             }

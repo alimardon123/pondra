@@ -1101,6 +1101,82 @@ mod tests {
         .await
     }
 
+    /// A GROUP BY view of tables it joins (M18b): an INSERT, UPDATE or DELETE of a table it joins (an append one, a keyed
+    /// one), as a change of its source, works the groups it touches out again in its commit. Views of sums and counts, of a
+    /// max and min, of two joined tables, and of a LEFT JOIN (worked out whole) each hold their query after every write and
+    /// tiering round; a rollup of the max view too. Dropped, they leave the joined tables' INSERTs plain appends again.
+    #[tokio::test]
+    async fn a_view_of_a_join_follows_writes_to_the_tables_it_joins() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, v BIGINT)".into()).await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)".into()).await;
+            run("CREATE TABLE r (who VARCHAR PRIMARY KEY, w BIGINT)".into()).await;
+            run("INSERT INTO m VALUES ('east', 'p'), ('west', 'q')".into()).await;
+            let views = [
+                ("n", "c, n, s", "SELECT o.c, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c", "c"),
+                ("hi", "who, hi, lo", "SELECT m.who, max(o.v) AS hi, min(o.v) AS lo FROM o JOIN m ON o.g = m.g GROUP BY m.who", "who"),
+                ("three", "w, n, s", "SELECT r.w, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g JOIN r ON m.who = r.who GROUP BY r.w", "w"),
+                ("lj", "c, n", "SELECT o.c, count(m.who) AS n FROM o LEFT JOIN m ON o.g = m.g GROUP BY o.c", "c"),
+            ];
+            for (name, _, sql, _) in views {
+                run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+            }
+            for (name, ..) in views {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.inline() && !v.looks_up.is_empty(), "{name}: kept from each write, following the tables it joins");
+            }
+            run("CREATE MATERIALIZED VIEW top AS SELECT who, max(hi) AS hi, min(lo) AS lo FROM hi GROUP BY who".into()).await;
+            for sql in ["INSERT INTO o VALUES (1, 'east', 'a', 5), (2, 'west', 'b', 9), (3, 'north', 'a', 4), (4, 'east', 'b', 7)",
+                "INSERT INTO m VALUES ('north', 'r')", "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)", "UPDATE m SET who = 'q' WHERE g = 'east'", "tier",
+                "DELETE FROM m WHERE g = 'west'", "INSERT INTO o VALUES (5, 'west', 'c', 3)", "INSERT INTO m VALUES ('west', 'p'), ('west', 'r')",
+                "UPDATE r SET w = 3 WHERE who = 'p'", "DELETE FROM o WHERE id = 1", "UPDATE o SET v = 100 WHERE id = 4", "tier", "DELETE FROM r WHERE who = 'r'",
+                "DELETE FROM m", "INSERT INTO m VALUES ('east', 'p')", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                for (name, columns, query, by) in views {
+                    assert_eq!(rows(format!("SELECT {columns} FROM {name} ORDER BY {by}")).await, rows(format!("SELECT * FROM ({query}) ORDER BY {by}")).await, "{name}, after {sql}");
+                }
+                assert_eq!(rows("SELECT who, hi, lo FROM top ORDER BY who".into()).await, rows(format!("SELECT * FROM ({}) ORDER BY who", views[1].2)).await, "the rollup, after {sql}");
+            }
+            let looked_up = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap().looked_up }
+            };
+            assert!(looked_up("m").await && looked_up("r").await && !looked_up("o").await);
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("three")).await.unwrap().unwrap();
+            assert_eq!(v.looks_up, ["m", "r"]);
+            run("DROP MATERIALIZED VIEW three".into()).await;
+            assert!(looked_up("m").await && !looked_up("r").await, "r: no view joins it now");
+            for name in ["top", "hi", "n", "lj"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            assert!(!looked_up("m").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// `ALTER TABLE … ADD PRIMARY KEY` (step 10, T5): a key two rows give is refused (23505) and so is a NULL one (23502), the
     /// table as it was; then the table is made again as a keyed one with its rows, its ALWAYS identity numbering on by its own
     /// sequence, and from then on a plain INSERT of a key it holds is refused. A second key is refused (42P16), and so is a column

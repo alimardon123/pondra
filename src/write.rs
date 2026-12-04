@@ -2814,7 +2814,10 @@ pub(crate) async fn changes(lake: &Lake, stmt: &Stmt, scope: &crate::rights::Sco
 async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Option<String>> {
     let (Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) | Stmt::Insert(..)) = stmt else { return Ok(None) };
     let meta = lake.cat.meta(&table_key(table)).await?;
-    if let (Stmt::Merge(m), true, Some(stored)) = (stmt, here, &meta) {
+    // (a write to a table a GROUP BY view joins is carried out as a change, under the lake's lock, so the view works out the
+    // groups it touches again in its commit: a keyed table's UPDATE, DELETE and one-key MERGE too, M18b)
+    let joined = meta.as_ref().is_some_and(|m| m.looked_up);
+    if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined) {
         if m.point_upsert(table, stored, scope).is_some() {
             return Ok(None);
         }
@@ -2822,12 +2825,12 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     // (a table with an enforced UNIQUE: every write is checked on the leader, `constraints.rs`; a
     // keyed table's plain INSERT too, since its key must be new)
     let checked = meta.as_ref().is_some_and(|m| crate::constraints::checked(m));
-    let append = meta.is_some_and(|m| m.key.is_empty());
+    let append = meta.as_ref().is_some_and(|m| m.key.is_empty());
     Ok(match stmt {
         // (a plain INSERT into a keyed table is no change here: `on_node_listed` sends it to `txn::autocommit`, under its locks)
-        Stmt::Insert(..) if !checked => None,
+        Stmt::Insert(..) if !checked && !joined => None,
         Stmt::Insert(..) => stmt.change_sql(),
-        _ if append || checked || matches!(stmt, Stmt::Merge(_)) => stmt.change_sql(),
+        _ if append || checked || joined || matches!(stmt, Stmt::Merge(_)) => stmt.change_sql(),
         _ => None,
     })
 }

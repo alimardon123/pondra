@@ -11,21 +11,14 @@ No write runs while views are compared, so the query's answer then is its answer
 on a view that stays different from its query, a view whose run fails, a node that stopped, or a known difference
 (`KNOWN`) past its date; a write Pondra refuses is listed (`kind: refused`) and fails nothing.
 """
-import argparse, datetime, json, random, re, sys, time
+import argparse, datetime, json, random, sys, time
 
 import harness
 from random_sql import bag, pondra
 
 # Known differences from the oracle, each with its evidence and a date: a hit is counted under its id, never skipped
 # silently, and once an entry is past `expires` the run fails (by then it is fixed and gone from here, or dated again).
-KNOWN = {
-    "lookup-join": {"evidence": "A view kept from each write's rows looks its joins up as each write arrives (ADR-059 §2), so "
-                                "a later write to the joined table doesn't reach rows already kept: `SELECT o.c, count(*) FROM o JOIN m "
-                                "ON o.g = m.g GROUP BY o.c` after `INSERT INTO m`. Counted only in a round that wrote `m`, and each such view is "
-                                "made again after that round, so a round of writes to `o` alone holds it to its query (11-20 audit L5). "
-                                "F2 (li1113, L1, step 11) makes it follow both sides.",
-                    "expires": "2026-12-31"},
-}
+KNOWN = {}  # (the lookup join, li1113/F2: a view of a join follows writes to the table it joins since M18b)
 
 GROUPS, CODES = ["east", "west", "north", "south"], ["a", "b", "c", "d", "e"]
 TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP)",
@@ -111,8 +104,7 @@ def main():
                 way, sql, opts = g.view()
                 q(f"CREATE MATERIALIZED VIEW v{i}{opts} AS {sql}")
                 views[f"v{i}"] = sql
-            flows = pondra(A.port, "SELECT name, refresh, reads FROM pondra.flows")
-            kept, joins = {r[0]: r[1] for r in flows}, {r[0] for r in flows if r[1] == "incremental" and r[2]}
+            kept = {r[0]: r[1] for r in pondra(A.port, "SELECT name, refresh FROM pondra.flows")}
             for w in kept.values():
                 stats["ways"][w] = stats["ways"].get(w, 0) + 1
             stats["views"] += len(views)
@@ -120,31 +112,22 @@ def main():
                 if over():
                     break
                 stats["rounds"] += 1
-                wrote_m = False  # (the joined table: what a lookup join doesn't follow, KNOWN)
                 for _ in range(rnd.randint(1, 3)):
                     s = g.write()
                     made.append(s)
                     try:
                         q(s)
                         stats["writes"] += 1
-                        wrote_m |= bool(re.match(r"(INSERT INTO|DELETE FROM|UPDATE) m\b", s))
                     except Exception as e:
                         if not node.alive():
                             raise
                         stats["refused_writes"] += 1
                         found.append({"kind": "refused", "write": s, "pondra": str(e)[:300], "views": {n: kept.get(n) for n in views}})
                 for name, sql in views.items():
-                    lookup = name in joins and wrote_m  # (ADR-059 §2's lookup misses this round's write to `m`: KNOWN)
-                    ok, mine, whole = same(name, sql, 5 if lookup else A.wait)
+                    ok, mine, whole = same(name, sql, A.wait)
                     stats["checked"] += 1
-                    if not ok and lookup:
-                        known["lookup-join"] += 1
-                    elif not ok:
+                    if not ok:
                         found.append({"kind": "wrong", "view": name, "way": kept.get(name), "sql": sql, "view_rows": str(mine[:5])[:400], "query_rows": str(whole[:5])[:400], "writes": made[-30:]})
-                if wrote_m:
-                    for name in joins:  # (made again from the rows as they are: a later round's difference is a wrong answer)
-                        q(f"DROP MATERIALIZED VIEW {name}")
-                        q(f"CREATE MATERIALIZED VIEW {name} AS {views[name]}")
                 failing = pondra(A.port, "SELECT name, error FROM pondra.flows WHERE error IS NOT NULL")
                 found += [{"kind": "failing", "view": n, "way": kept.get(n), "error": str(e)[:300]} for n, e in failing]
                 if any(f["kind"] in ("wrong", "failing") for f in found):

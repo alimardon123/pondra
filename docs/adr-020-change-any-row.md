@@ -91,16 +91,22 @@ UPDATE/DELETE` on an append table:
 ### 3. Streaming follows every change
 
 - **Views take the old rows back** (`views::derive`, in the same flush as the change). A view
-  that adds up (sum and count, grouped) subtracts the old rows' aggregates; a group whose count
-  reaches 0 is gone (`query::live`). A row-by-row view (filters and projections over its source
+  that adds up (sum and count, grouped) subtracts the old rows' aggregates; a group whose
+  `count(*)` reaches 0 is gone (`query::live`). (A `count(x)` adds up as a sum: its 0 says only
+  that x is NULL in the group's rows, so it never hid a group from M18b on.) A row-by-row view (filters and projections over its source
   alone: `View::ids`, decided when it is made) carries each source row's `_row_id` and
   `_created_at` through its query (`carry`: a column appended to every projection of its plan),
   and drops its rows of old versions into `{view}$deleted` — so it is changed exactly as its
   source is. A GROUP BY view that can't subtract (a min or max, no count, an unsigned sum) has
   the groups the change touches worked out again from the source as of the change, in the same
-  commit, behind markers in its table (M18a, `views::rework`, format 13). What can't follow at
-  all: a view that emits windows or sessions once, one that reads another table (it would find
-  that table as it is now, not as it was), and streaming tasks. While one of them follows a
+  commit, behind markers in its table (M18a, `views::rework`, format 13). A GROUP BY view of a
+  join (made since M18b: `View::looks_up`) works its groups out again the same way when a table
+  it joins is written, the touched groups from the written rows, old and new, joined with the
+  other tables as of the write; an INSERT into such a table runs as a change, under the lake's
+  lock, so no commit falls between the read and the write. What can't follow at all: a view that
+  emits windows or sessions once, one without GROUP BY that reads another table, or a GROUP BY
+  view of a file or another lake's table (it would find that table as it is now, not as it was),
+  and streaming tasks. While one of them follows a
   table, a change of the table is refused, with the reason (`views::can_follow`).
 - **The change feed** (`change::feed`) is Delta's change data feed: each row with its system
   columns and `_change_type` — `insert`, `update_preimage`, `update_postimage`, `delete` (a keyed

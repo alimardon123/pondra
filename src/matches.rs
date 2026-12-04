@@ -138,6 +138,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         }),
         from: o.from.clone(),
         authored: None,
+        looks_up: vec![],
     };
     let mut puts = vec![
         (table_key(name), json(&view_meta)),

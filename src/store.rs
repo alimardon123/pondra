@@ -912,6 +912,10 @@ pub struct TableMeta {
     /// columns: added as its rows are read (`reading`). A node from before would combine markers as rows (format 13).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resets: bool,
+    /// A GROUP BY view joins this table (`View::looks_up`, M18b): an INSERT into it is carried out as a change, under the
+    /// lake's lock, so the view works out the groups it touches again in its commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looked_up: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub purges: Vec<(u64, u64)>, // changed tables: (commit, when): the old rows of every change up to it are out of the files (`tier::purge`)
     /// Where its files, manifests and Delta and Iceberg copies are: `data/{folder}/`. None: its

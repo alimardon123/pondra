@@ -646,6 +646,10 @@ fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
 /// Leader: carry out an UPDATE or DELETE of an append table, or a MERGE into any table (`sql`),
 /// under the lake's lock. A retried `job` changes nothing twice.
 pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+    crate::views::LOCKED.scope(true, run_locked(lake, seq, sql, job, scope)).await // (its views' reworks: `views::derive`)
+}
+
+async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
     let stmt = crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?;
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
@@ -698,6 +702,11 @@ pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &cra
     }
     if takes_back {
         crate::views::can_follow(lake, &table, append).await?;
+    } else if meta.looked_up {
+        crate::views::can_follow_joined(lake, &table).await?;
+    }
+    // (an INSERT into a table a GROUP BY view joins too: its groups are worked out again from the rows the view has, M18b)
+    if takes_back || meta.looked_up {
         if let Some(v) = crate::views::filling(lake, &table).await? {
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: change them once it is (in a moment)"))); // (it reads them as they were; 40001 as the others say it: try again)
         }

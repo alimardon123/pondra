@@ -29,6 +29,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+tokio::task_local! {
+    /// Set while a write holds the lake's lock (`change::run`, `txn::commit_here`): only then is no commit between the one
+    /// its rows are read as of and its own, so only then does a write to a table a GROUP BY view joins work the groups it
+    /// touches out again (`derive`, M18b). One that doesn't (an append door's) leaves those groups as they were.
+    pub static LOCKED: bool;
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct View {
     pub source: String, // the first table in FROM: the stream the view follows
@@ -62,6 +69,12 @@ pub struct View {
     /// A MATCH_RECOGNIZE with EMIT FINAL (`matches.rs`): each match written once, when it is decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches: Option<crate::matches::Matches>,
+    /// The tables a GROUP BY view joins besides its source (`joined`, M18b): a write to one, and a change under its source,
+    /// works the groups it touches out again in its commit (`rework`), as a change it can't take from its rows does
+    /// (M18a). Each is `TableMeta::looked_up`, so its INSERTs are carried out as changes. (A view made before M18b has none:
+    /// it looks them up as each write of its source arrives.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub looks_up: Vec<String>,
     /// The plain views (`CREATE VIEW`) written into its query when it was made (`written_in`): while it reads them, they
     /// can't be replaced or dropped (`made_from`), or it would go on with their old query.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -219,7 +232,7 @@ impl View {
     /// Does this view follow `table`'s rows (its source, either side of a stream join, or a table
     /// its windows join when kept by key)?
     pub fn follows(&self, table: &str) -> bool {
-        self.source == table || self.join.as_ref().is_some_and(|j| j.tables.iter().any(|t| t == table)) || self.rerun.as_ref().is_some_and(|r| r.joins.iter().any(|t| t == table))
+        self.source == table || self.join.as_ref().is_some_and(|j| j.tables.iter().any(|t| t == table)) || self.rerun.as_ref().is_some_and(|r| r.joins.iter().any(|t| t == table)) || self.looks_up.iter().any(|t| t == table)
     }
     /// Are its rows derived as flushes are packed (`derive`)? Sessions are cut as they close,
     /// stream joins and views kept by key run once rows commit.
@@ -983,7 +996,20 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     if !expect.is_empty() {
         expectations(lake, name, &source, &planned, &meta, &expect, scope).await?;
     }
+    // (the tables a GROUP BY view joins: a write to one works the groups it touches out again, M18b)
+    let looks_up = joined(lake, name, written, &source, &meta, plain && !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids)).await?;
+    if !looks_up.is_empty() {
+        crate::format::require(lake, crate::format::RESETS, "a GROUP BY view that joins tables").await?;
+        meta.resets = true;
+    }
     let mut puts = vec![(table_key(name), json(&meta))];
+    for t in &looks_up {
+        let mut m: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
+        if !m.looked_up {
+            m.looked_up = true; // (its INSERTs carried out as changes, under the lake's lock)
+            puts.push((table_key(t), json(&m)));
+        }
+    }
     if !expect.is_empty() && lake.cat.get::<TableMeta>(&table_key(EXPECTED)).await?.is_none() {
         puts.push((table_key(EXPECTED), json(&expected_table(lake))));
     }
@@ -1024,8 +1050,51 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         Some(w) if keep.is_none() => Some(w),
         _ => finish.is_some().then(|| written.to_string()),
     };
-    puts.push((view_key(name), json(&View { source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None })));
+    puts.push((view_key(name), json(&View { source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None, looks_up })));
     lake.cat.commit(puts, &[]).await
+}
+
+/// The tables GROUP BY view `name` (its table `meta`, its query `sql`) joins besides its source, which it then follows too
+/// (`View::looks_up`, M18b): each of this lake, not a view's, read whole (no partial rows, history or last step) and with
+/// row ids or a key, by which a write's old rows are matched. Else none, and the view looks them up as each write of its
+/// source arrives (ADR-059 §2): not a GROUP BY (`plain`: without windows, EMIT FINAL or history, over a source of whole
+/// rows), or one that reads anything else (a file, another lake's table).
+async fn joined(lake: &Lake, name: &str, sql: &str, source: &str, meta: &TableMeta, plain: bool) -> Result<Vec<String>> {
+    if meta.merge.is_empty() || !plain {
+        return Ok(vec![]);
+    }
+    let (read, elsewhere) = crate::rerun::reads(lake, sql, source).await?;
+    let mut joined: Vec<String> = read.into_iter().filter(|t| t != source && t != name).collect();
+    joined.sort();
+    joined.dedup();
+    if elsewhere {
+        return Ok(vec![]);
+    }
+    for t in &joined {
+        let Some(m) = lake.cat.get::<TableMeta>(&table_key(t)).await? else { return Ok(vec![]) };
+        let whole = m.merge.is_empty() && m.finish.is_none() && m.history.is_none() && (m.ids || !m.key.is_empty());
+        if !whole || lake.cat.get::<View>(&view_key(t)).await?.is_some() {
+            return Ok(vec![]);
+        }
+    }
+    Ok(joined)
+}
+
+/// The entries of the tables view `name` joined (`View::looks_up`) that no other view joins, once it is dropped or detached:
+/// their INSERTs are plain appends again.
+pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(String, Vec<u8>)>> {
+    if v.looks_up.is_empty() {
+        return Ok(vec![]);
+    }
+    let views = lake.cat.scan::<View>("v/", "v0").await?;
+    let mut puts = vec![];
+    for t in v.looks_up.iter().filter(|t| !views.iter().any(|(k, o)| k[2..] != *name && o.looks_up.contains(t))) {
+        if let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(t)).await? {
+            m.looked_up = false;
+            puts.push((table_key(t), json(&m)));
+        }
+    }
+    Ok(puts)
 }
 
 /// A GROUP BY query whose answers need a last step, split (`finish.rs`): the query its table keeps,
@@ -1182,7 +1251,7 @@ async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src
     let mut sql_types = crate::write::query_types(lake, &with, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(out.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry };
-    let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None };
+    let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![] };
     lake.cat.commit(vec![(view_key(name), json(&view)), (table_key(name), json(&meta))], &[]).await
 }
 
@@ -1843,15 +1912,29 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
 /// Can what follows `table` take its rows' changes (UPDATE, DELETE, MERGE)? A view over the table
 /// alone takes the old rows back: one that adds up (sum and count, with a count to drop the groups
 /// a change empties) subtracts them; one that is row by row (`View::ids`) drops their rows. Views
-/// that emit windows or sessions once, keep a min or max, or read other tables too (which a change
-/// would find as they are now, not as they were), and streaming tasks can't, so a change is
+/// that emit windows or sessions once, or read other tables too without following them (which a
+/// change would find as they are now, not as they were), and streaming tasks can't, so a change is
 /// refused while they follow the table. (`append`: an append table's; a keyed table's changes are
 /// upserts, which its followers already see as new rows.)
-/// The GROUP BY views among them that can't subtract what the change takes back (`subtracts`) have the groups it touches
-/// worked out again in its commit (`rework`): they are marked to take markers first (`marked`).
+/// The GROUP BY views among them that can't subtract what the change takes back (`subtracts`), and those that join the
+/// table (`View::looks_up`), have the groups it touches worked out again in its commit (`rework`): they are marked to take
+/// markers first (`marked`).
 pub async fn can_follow(lake: &Lake, table: &str, append: bool) -> Result<()> {
     let (not, reworked) = follows(lake, table, append).await?;
     ensure!(not.is_empty(), "{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "));
+    marked(lake, &reworked).await
+}
+
+/// An INSERT into `table`, which GROUP BY views join (`TableMeta::looked_up`, M18b): they work the groups it touches out
+/// again, so what follows them takes a change of their rows, as `can_follow` asks of a change (and marks those that rework).
+pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
+    let (mut not, mut reworked) = (vec![], vec![]);
+    for (k, _) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.looks_up.iter().any(|t| t == table)) {
+        let (n, r) = follows(lake, &k[2..], true).await?;
+        not.extend(n);
+        reworked.extend(r);
+    }
+    ensure!(not.is_empty(), "{table}'s rows change the groups of the views that join it, and these follow those views: {}. Drop them first, or write a copy of the table", not.join("; "));
     marked(lake, &reworked).await
 }
 
@@ -1871,7 +1954,7 @@ async fn follows(lake: &Lake, table: &str, append: bool) -> Result<(Vec<String>,
         match unfollowable(lake, &v, &meta, append).await? {
             Some(w) => not.push(format!("view {} ({w})", v.shown(name))),
             None => {
-                let rework = append && v.inline() && !meta.merge.is_empty() && !subtracts(&meta);
+                let rework = v.inline() && !meta.merge.is_empty() && (v.looks_up.iter().any(|t| t == table) || (append && !subtracts(&meta)));
                 if rework {
                     reworked.push(name.to_string());
                 }
@@ -1928,6 +2011,7 @@ pub(crate) async fn unfollowable(lake: &Lake, v: &View, meta: &TableMeta, append
         _ if v.join.is_some() => Some("pairs two streams' rows as they arrive"),
         _ if v.rerun.is_some() => None, // (it works the groups a change touches out again)
         _ if !append => None,
+        _ if !v.looks_up.is_empty() => None, // (a GROUP BY view of the tables it joins: the groups a change touches are worked out again, M18b)
         _ if meta.merge.is_empty() && !v.ids => Some("isn't row by row over the table alone (a join, DISTINCT, …), or was made before Pondra 0.19"),
         _ if meta.merge.is_empty() => None,
         _ if !alone(&plan(lake, v).await?, true) => Some("reads other tables too"),
@@ -1995,10 +2079,26 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         let gone_from = crate::sys::deleted(&v.source);
         let rows: Vec<Vec<(RecordBatch, String)>> = [fed(&v.source), made.get(&v.source).cloned()].into_iter().flatten().collect();
         let gone: Vec<Vec<RecordBatch>> = [fed(&gone_from), made.get(&gone_from).cloned()].into_iter().flatten().map(|r| r.into_iter().map(|(b, _)| b).collect()).collect();
-        if rows.is_empty() && gone.is_empty() {
+        // (a GROUP BY view's writes to the tables it joins, each's old rows and new: M18b)
+        let looked: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)> = v.looks_up.iter().filter_map(|t| {
+            let some = |b: Option<Vec<(RecordBatch, String)>>| b.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect::<Vec<_>>();
+            let (old, new) = (some(fed(&crate::sys::deleted(t))), some(fed(t)));
+            (!old.is_empty() || !new.is_empty()).then(|| (t.clone(), old, new))
+        }).collect();
+        if rows.is_empty() && gone.is_empty() && looked.is_empty() {
             continue;
         }
         let meta: TableMeta = lake.cat.get(&table_key(&target)).await?.context("view without table")?;
+        // (worked out again only by a write under the lake's lock, no commit between the one it reads as of and its own; else
+        // as before, the groups left as they were: the view is owed a part of the flush all the same, `Inline::by_source`)
+        let joined = match LOCKED.try_with(|l| *l).unwrap_or(false) && meta.resets {
+            true => looked,
+            false => vec![],
+        };
+        if rows.is_empty() && gone.is_empty() && joined.is_empty() {
+            out.push((target.clone(), RecordBatch::new_empty(meta.schema()?)));
+            continue;
+        }
         // (a view made before `pondra$rejects` was keeps them once the table is there: `rejects::made`)
         let takes = match v.expect.iter().any(|e| e.on != OnViolation::Keep) {
             true => crate::rejects::takes(lake).await?,
@@ -2006,12 +2106,12 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         };
         let keeps = takes.is_some();
         let old: Vec<RecordBatch> = gone.iter().flatten().filter(|b| b.num_rows() > 0).cloned().collect();
-        if !meta.merge.is_empty() && !old.is_empty() && !subtracts(&meta) {
-            // A change it can't take from its rows: the groups it touches worked out again (M18a). The views that follow
-            // it take those groups' rows as they were and as they are now: a change of its rows.
+        if !meta.merge.is_empty() && (!joined.is_empty() || (!old.is_empty() && !subtracts(&meta))) {
+            // A change it can't take from its rows, or a write to a table it joins: the groups it touches worked out again
+            // (M18a, M18b). The views that follow it take those groups' rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
-            let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, followed.contains(&target)).await?;
+            let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target)).await?;
             let (kept, failed, rejected) = expected(&target, &v, now, false, &run)?;
             out.push((target.clone(), datafusion::arrow::compute::concat_batches(&marks.schema(), &[marks.clone(), crate::query::conform(&kept, &marks.schema())?])?));
             out.extend(failed.map(|f| (EXPECTED.to_string(), f)));
@@ -2055,26 +2155,50 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
 
 /// A change a GROUP BY view can't take from its rows alone (`subtracts`), worked out again in the change's commit (M18a):
 /// the groups its source's old and new rows touch, from the source as of now without the old rows and with the new
-/// (`rerun::after_change`). Returns its table's markers, one a group (`_reset`, that commit: the group's rows up to it
+/// (`rerun::after_change`). A view of the tables it joins (`View::looks_up`, M18b) takes the writes to them (`joined`:
+/// each's old rows and new) and its source's alike (`rerun::after_writes`). Returns its table's markers, one a group (`_reset`, that commit: the group's rows up to it
 /// are gone, `query::latest_sql`; rows that land past it stay, being past it), with the table's other columns NULL; the
 /// groups' rows now, one a group that still has rows; and, when a view follows it (`followed`), the groups' rows as they
 /// were.
-async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], followed: bool) -> Result<(RecordBatch, RecordBatch, Option<RecordBatch>)> {
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], joined: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>, followed: bool) -> Result<(RecordBatch, RecordBatch, Option<RecordBatch>)> {
     use datafusion::arrow::array::{new_null_array, Int64Array};
     use datafusion::arrow::compute::{concat_batches, filter_record_batch, not};
     ensure!(meta.resets, "{target} doesn't take markers yet (`views::can_follow` marks it before the change)");
     let (at, node) = (lake.visible(), crate::auth::Principal::node().scope); // (the view's own work)
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
-    // (the groups, as the view's table keys them: its rows of the old rows and of the new)
-    let mut touched = vec![];
-    for rows in [old, new].into_iter().filter(|r| r.iter().any(|b| b.num_rows() > 0)) {
-        touched.push(view_rows(lake, v, meta, rows, false).await?);
-    }
     let schema = meta.schema()?;
-    let touched = concat_batches(&schema, &touched)?;
-    let keys = touched.project(&meta.key.iter().map(|k| schema.index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
+    let key_at = meta.key.iter().map(|k| schema.index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?;
+    let (keys, now) = match v.looks_up.is_empty() {
+        true => {
+            // (the groups, as the view's table keys them: its rows of the old rows and of the new)
+            let mut touched = vec![];
+            for rows in [old, new].into_iter().filter(|r| r.iter().any(|b| b.num_rows() > 0)) {
+                touched.push(view_rows(lake, v, meta, rows, false).await?);
+            }
+            let keys = concat_batches(&schema, &touched)?.project(&key_at)?;
+            (keys, view_rows(lake, v, meta, &crate::rerun::after_change(lake, v, &src, old, new, at, &node).await?, false).await?)
+        }
+        false => {
+            let mut writes = vec![];
+            if old.iter().chain(new).any(|b| b.num_rows() > 0) {
+                writes.push(crate::rerun::Written { table: v.source.clone(), meta: src, old: old.to_vec(), new: new.to_vec() });
+            }
+            for (table, old, new) in joined {
+                let meta = lake.cat.get(&table_key(&table)).await?.with_context(|| format!("no table {table}"))?;
+                writes.push(crate::rerun::Written { table, meta, old, new });
+            }
+            let (touched, rows) = crate::rerun::after_writes(lake, target, v, &meta.key, &writes, at, &node).await?;
+            let key_schema: datafusion::arrow::datatypes::SchemaRef = Arc::new(schema.project(&key_at)?);
+            let keys = touched.iter().map(|b| {
+                let at = meta.key.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?;
+                crate::query::cast_as(&b.project(&at)?, &key_schema)
+            }).collect::<Result<Vec<_>>>()?;
+            let rows = rows.iter().map(|b| crate::query::cast_as(b, &schema)).collect::<Result<Vec<_>>>()?;
+            (concat_batches(&key_schema, &keys)?, concat_batches(&schema, &rows)?)
+        }
+    };
     let among = |b: &RecordBatch| -> Result<RecordBatch> { Ok(filter_record_batch(b, &not(&crate::constraints::absent(b, &keys, &meta.key)?)?)?) };
-    let now = view_rows(lake, v, meta, &crate::rerun::after_change(lake, v, &src, old, new, at, &node).await?, false).await?;
     let now = among(&now)?;
     // (each group once: a group the old and the new rows both touch is one marker)
     let marks = {
@@ -2148,7 +2272,7 @@ fn in_order(views: Vec<(String, View)>) -> Vec<(String, View)> {
 /// memory; `forget` after a view is made or dropped.
 #[derive(Default)]
 pub struct Inline {
-    pub by_source: std::collections::HashMap<String, Vec<String>>, // table -> its views
+    pub by_source: std::collections::HashMap<String, Vec<String>>, // table -> its views (and the GROUP BY views that join it)
     pub tables: std::collections::HashSet<String>,                  // the views' tables (and `$deleted`s)
     pub unbounded: Vec<(String, View)>,                             // views whose filling doesn't end yet
 }
@@ -2171,7 +2295,9 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
             continue;
         }
         let t = key[2..].to_string();
-        i.by_source.entry(v.source.clone()).or_default().push(t.clone());
+        for read in std::iter::once(&v.source).chain(&v.looks_up) {
+            i.by_source.entry(read.clone()).or_default().push(t.clone()); // (a GROUP BY view is owed the rows of the tables it joins too: M18b)
+        }
         i.tables.extend([crate::sys::deleted(&t), t.clone()]);
         if !v.expect.is_empty() || v.once.is_some() {
             i.tables.insert(EXPECTED.into()); // (their counts, and late rows')
@@ -2241,7 +2367,7 @@ impl crate::log::Owes for Inline {
 /// A view still filling from its source's rows, if one follows `table` (changes of it wait).
 pub async fn filling(lake: &Lake, table: &str) -> Result<Option<String>> {
     for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
-        if v.source == table && v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", &key[2..]))).await?.is_none() {
+        if (v.source == table || v.looks_up.iter().any(|t| t == table)) && v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", &key[2..]))).await?.is_none() {
             return Ok(Some(key[2..].to_string()));
         }
     }
@@ -2677,8 +2803,15 @@ fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Result<(Vec<Str
         }
         let Expr::AggregateFunction(a) = agg.aggr_expr[i - agg.group_expr.len()].clone().unalias() else { bail!("unexpected aggregate") };
         ensure!(!a.params.distinct, "DISTINCT aggregates can't be combined from partial results");
+        // (count(*), as DataFusion plans it: count(1). Not count(x) or a FILTER's, whose 0 says nothing of the group's rows)
+        let rows = a.params.filter.is_none() && match &a.params.args[..] {
+            [] => true,
+            [Expr::Literal(v, _)] => !v.is_null(),
+            _ => false,
+        };
         let mut m = match a.func.name() {
-            "count" => "count", // (added up like a sum; a group whose count is 0 is gone: a change emptied it)
+            "count" if rows => "count", // (added up like a sum; a group whose count is 0 is gone: a change emptied it)
+            "count" => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
             "sum" => "sum",
             "min" => "min",
             "max" => "max",
@@ -2765,7 +2898,7 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
     let mut sql_types = crate::write::query_types(lake, sql, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(planned.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = now; entry };
-    let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None };
+    let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![] };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (view_key(name), json(&view)), (producer_key(&format!("join:{name}")), json(&now))], &[]).await
 }
 
@@ -3051,7 +3184,7 @@ mod tests {
     fn a_dropped_row_is_kept_naming_its_first_rule_and_its_run() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         let e = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on };
-        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None,
+        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![],
             expect: vec![e("positive", "amount > 0", OnViolation::Drop), e("small", "amount < 10", OnViolation::Drop), e("seen", "amount <> 5", OnViolation::Keep)] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50, 2])) as ArrayRef)])?;
         let (kept, counts, rejected) = expected("v", &v, rows.clone(), false, "load-1")?;

@@ -631,7 +631,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let (columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
     let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, joins };
-    let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None };
+    let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![] };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
 
@@ -663,7 +663,7 @@ pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str) -> 
 /// The tables of this lake a view's query reads (through stored views too), and whether it reads
 /// anything else (another lake's table, a file, a system table). From the statement's names, not
 /// its plan, where a keyed table is a query of its own.
-async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> {
+pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> {
     let Some(walked) = read_through(lake, sql).await? else { return Ok((vec![source.to_string()], true)) };
     let (mut here, mut elsewhere) = (vec![], walked.unread);
     for (other, local) in walked.objects {
@@ -1593,6 +1593,175 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         None => after,
     };
     Ok(ctx.execute_logical_plan(semi(&after, &k.by, &touched)?).await?.collect().await?)
+}
+
+/// A table a write changed, as a GROUP BY view that reads it works its groups out again (M18b, `views::rework`): its
+/// entry, the rows the write took back (old versions, deleted ones) and those it added.
+pub(crate) struct Written {
+    pub table: String,
+    pub meta: TableMeta,
+    pub old: Vec<RecordBatch>,
+    pub new: Vec<RecordBatch>,
+}
+
+/// A write to tables a GROUP BY view reads besides its source alone (the tables it joins: M18b): the groups it touches
+/// and those groups' rows after it, as of commit `at`. The groups: the view's `keys` over its query with each written
+/// table read as its written rows (old and new) and every other table as of `at` (another written one with its new rows
+/// too). Right when each output row a write changes holds a written row: inner joins only, no subquery (`plain`); else
+/// `whole`: every group the view (`target`) holds as of `at` and every group it would. Their rows: the query
+/// over the tables after the write (each written one as of `at` without its old rows, plus its new ones), cut to those
+/// groups.
+pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[String], writes: &[Written], at: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    use datafusion::datasource::{MemTable, ViewTable};
+    let sql = crate::sys::planned(&v.sql)?;
+    let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
+    let columns = |m: &TableMeta| crate::answer::schema(&m.sql_columns());
+    // (rows as a table's columns, by name: what it lacks is NULL)
+    let shaped = |p: LogicalPlan, schema: &Schema| -> Result<LogicalPlan> {
+        let cols = schema.fields().iter().map(|f| Ok(match p.schema().has_column_with_unqualified_name(f.name()) {
+            true => cast(ident(f.name()), f.data_type().clone()).alias(f.name()),
+            false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
+        })).collect::<Result<Vec<_>>>()?;
+        Ok(LogicalPlanBuilder::from(p).project(cols)?.build()?)
+    };
+    let union = |a: LogicalPlan, b: Option<LogicalPlan>| -> Result<LogicalPlan> {
+        Ok(match b {
+            Some(b) => LogicalPlanBuilder::from(a).union(b)?.build()?,
+            None => a,
+        })
+    };
+    let mut after = vec![]; // (each written table after the write; as of `at` with its new rows; its old rows and new)
+    for w in writes {
+        let schema = columns(&w.meta)?;
+        // (the table as of `at`, with its system columns: the ids its old rows are matched by)
+        let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&w.table)), "", Some(at), scope).await?;
+        let then = sys.table(table_ref(&w.table)).await?.alias("__then")?;
+        let on = |by: &[String], other: &str| -> Vec<Expr> { by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some(other), c)))).collect() };
+        // (batches' columns `by`, by name: a write's batches may differ in their other columns)
+        let cols = |bs: &[RecordBatch], by: &[String]| -> Result<Vec<RecordBatch>> {
+            bs.iter().map(|b| Ok(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect()
+        };
+        // (an append table's old rows are its write's, matched by id; a keyed table's write is its upserts, rows of its keys
+        // with `_deleted` set on a key it deleted: its old rows are its rows of those keys as of `at`, matched by key)
+        let (by, old, new) = match w.meta.key.is_empty() {
+            true => (vec![ROW_ID.to_string()], some(&w.old), some(&w.new)),
+            false => {
+                let by: Vec<String> = w.meta.key.iter().map(|c| w.meta.name_of(c).to_string()).collect(); // (SQL's names, as the rows have them)
+                let written = some(&w.new).into_iter().chain(some(&w.old)).collect::<Vec<_>>();
+                let old = match written.is_empty() {
+                    true => vec![],
+                    false => {
+                        let keys = sys.read_batches(cols(&written, &by)?)?.alias("__keys")?;
+                        then.clone().join_on(keys, JoinType::LeftSemi, on(&by, "__keys"))?.collect().await?
+                    }
+                };
+                (by, some(&old), some(&w.new).iter().map(live).collect::<Result<Vec<_>>>()?)
+            }
+        };
+        let new_plan = match new.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()? {
+            n if n.is_empty() => None,
+            n => Some(shaped(sys.read_batches(n)?.into_unoptimized_plan(), &schema)?),
+        };
+        // (the rows it replaces or deletes: an append table's old rows, a keyed table's written keys)
+        let gone: Vec<RecordBatch> = match w.meta.key.is_empty() {
+            true => old.clone(),
+            false => some(&w.new).into_iter().chain(some(&w.old)).collect(),
+        };
+        let kept = match gone.is_empty() {
+            true => then.clone(),
+            false => {
+                let ids = sys.read_batches(cols(&gone, &by)?)?.alias("__old")?;
+                then.clone().join_on(ids, JoinType::LeftAnti, on(&by, "__old"))?
+            }
+        };
+        let both = union(shaped(then.into_unoptimized_plan(), &schema)?, new_plan.clone())?;
+        let kept = union(shaped(kept.into_unoptimized_plan(), &schema)?, new_plan)?;
+        after.push((w, schema, kept, both, old, new));
+    }
+    // (a session for the view's query with tables read as `read` gives them)
+    let with = |read: Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)>| {
+        let sql = sql.clone();
+        async move {
+            let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
+            kept_as_written(&ctx);
+            for (t, provider) in read {
+                let _ = ctx.deregister_table(table_ref(&t));
+                ctx.register_table(table_ref(&t), provider)?;
+            }
+            anyhow::Ok(crate::engine::sql(&ctx, &sql).await?)
+        }
+    };
+    let view = |p: &LogicalPlan| -> Arc<dyn datafusion::catalog::TableProvider> { Arc::new(ViewTable::new(p.clone(), None)) };
+    let now = with(after.iter().map(|(w, _, a, ..)| (w.table.clone(), view(a))).collect()).await?;
+    let plain = plain_joins(now.logical_plan());
+    let mut touched: Vec<RecordBatch> = vec![];
+    if plain {
+        for (w, schema, _, _, old, new) in &after {
+            let rows: Vec<RecordBatch> = old.iter().chain(new).map(|b| crate::query::conform(b, schema)).collect::<Result<_>>()?;
+            let mut read: Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> = vec![(w.table.clone(), Arc::new(MemTable::try_new(schema.clone(), vec![rows])?))];
+            read.extend(after.iter().filter(|(o, ..)| o.table != w.table).map(|(o, _, _, both, ..)| (o.table.clone(), view(both))));
+            let df = with(read).await?;
+            touched.extend(df.select(keys.iter().map(|k| ident(k)).collect::<Vec<_>>())?.distinct()?.collect().await?);
+        }
+    } else {
+        // (every group: the ones it holds, and the ones its query gives now)
+        let named = keys.iter().map(|k| format!("\"{}\"", k.replace('"', "\"\""))).collect::<Vec<_>>().join(", ");
+        let held = format!("SELECT {named} FROM {}", crate::write::sql_name(target));
+        let held = session_for(lake, &held, "", Some(at), scope).await?.sql(&held).await?.collect().await?;
+        for b in held.iter().chain(&now.clone().collect().await?) {
+            let idx = keys.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?;
+            touched.push(b.project(&idx)?);
+        }
+    }
+    let touched = some(&touched);
+    if touched.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let rows = match plain {
+        false => now.collect().await?,
+        true => {
+            let t = MemTable::try_new(touched[0].schema(), vec![touched.clone()])?;
+            let groups = LogicalPlanBuilder::scan("__touched", datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?;
+            let on: Vec<Expr> = keys.iter().map(|k| same(Expr::Column(Column::new(Some("__now"), k)), Expr::Column(Column::new(Some("__touched"), k)))).collect();
+            let plan = LogicalPlanBuilder::from(now.into_unoptimized_plan()).alias("__now")?.join_on(groups, JoinType::LeftSemi, on)?.build()?;
+            let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
+            ctx.execute_logical_plan(plan).await?.collect().await?
+        }
+    };
+    Ok((touched, rows))
+}
+
+/// A keyed table's upserts without the keys they delete (`_deleted` set: `change::upserts`).
+fn live(b: &RecordBatch) -> Result<RecordBatch> {
+    use datafusion::arrow::array::{Array, AsArray, BooleanArray};
+    let Ok(i) = b.schema().index_of("_deleted") else { return Ok(b.clone()) };
+    let gone = b.column(i).as_boolean();
+    let keep = BooleanArray::from((0..b.num_rows()).map(|r| Some(!(gone.is_valid(r) && gone.value(r)))).collect::<Vec<_>>());
+    Ok(datafusion::arrow::compute::filter_record_batch(b, &keep)?)
+}
+
+/// Is a view's plan one GROUP BY (under projections alone: no HAVING) over inner joins, filters and projections of its
+/// tables, with no subquery: then each output row a write changes holds a written row (`after_writes`).
+fn plain_joins(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
+    let mut top = plan;
+    while matches!(top, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)) {
+        if top.expressions().iter().any(subquery) {
+            return false;
+        }
+        top = top.inputs()[0];
+    }
+    let LogicalPlan::Aggregate(a) = top else { return false };
+    let below = a.input.exists(|p| {
+        let node = match p {
+            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
+            LogicalPlan::Join(j) => j.join_type == JoinType::Inner,
+            _ => false,
+        };
+        Ok(!node || p.expressions().iter().any(subquery))
+    });
+    !top.expressions().iter().any(subquery) && matches!(below, Ok(false))
 }
 
 /// The table scan a stack of single-input nodes reads.
