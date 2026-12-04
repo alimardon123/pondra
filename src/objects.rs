@@ -307,6 +307,15 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     } else {
         all.retain(|o| o.kind != "secret");
     }
+    // (nor what an agent's branch holds: a superuser reads it from here to review it, `users::across`, but it is the node's,
+    // made again at the agent's next sign-in, as `databases` leaves the branch itself out)
+    let (attached, mut agents): (Vec<(String, Arc<Lake>)>, Vec<String>) = (lake.attached.read().unwrap().clone(), vec![]);
+    for (name, _) in attached {
+        if agent_branch(bases_of(lake, &name).await.as_ref()) {
+            agents.push(name);
+        }
+    }
+    all.retain(|o| !agents.contains(&o.lake));
     let mut notes = HashMap::new();
     for (name, l) in lakes(lake, scope).await {
         let cm: BTreeMap<String, String> = l.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
@@ -332,7 +341,7 @@ pub(crate) async fn lakes(lake: &Lake, scope: &Scope) -> Vec<(String, Arc<Lake>)
     let mut all = vec![(crate::naming::lake_name(lake), lake.arc())];
     let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
     for (name, l) in attached {
-        if crate::users::across(&l, &name, scope).await.is_ok() {
+        if crate::users::across(lake, &l, &name, scope).await.is_ok() {
             all.push((name, l));
         }
     }
@@ -553,7 +562,7 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
         let mut all = vec![];
         for (k, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await? {
             let bases = bases_of(lake, &k[2..]).await;
-            if bases.as_ref().is_some_and(|b| b.agent.is_some()) {
+            if agent_branch(bases.as_ref()) {
                 continue; // (an agent's branch is the node's, made at its sign-in, `agent::ready`: replayed, its CLONE is refused, 42710)
             }
             let made = bases.and_then(|b| branched(lake, &k[2..], &a.dir, b)).unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..])));
@@ -591,6 +600,9 @@ fn attached_db(lake: &Lake, name: &str) -> Option<std::sync::Arc<Lake>> { lake.a
 async fn bases_of(lake: &Lake, name: &str) -> Option<crate::branch::Bases> {
     attached_db(lake, name)?.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()?
 }
+
+/// Is the branch whose record this is an agent's (`agent::ready` made it at a sign-in, under WRITES TO BRANCH)?
+fn agent_branch(bases: Option<&crate::branch::Bases>) -> bool { bases.is_some_and(|b| b.agent.is_some()) }
 
 /// A branch is made by the clone that made it (ADR-047), never by its `ATTACH`: `DROP DATABASE`
 /// deletes a branch, so there would be nothing left to attach.

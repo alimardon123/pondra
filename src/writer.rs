@@ -165,7 +165,7 @@ impl Writer {
         };
         let scope = caller(who.as_ref()).map_or_else(crate::rights::Scope::nothing, |p| p.scope.clone());
         let ns = table.split('.').next().unwrap_or_default();
-        crate::users::across(&other, ns, &scope).await.map_err(Refused::Rights)?;
+        crate::users::across(&app.lake, &other, ns, &scope).await.map_err(Refused::Rights)?;
         use crate::rights::Privilege::{Delete, Insert, Update};
         if [Insert, Update, Delete].iter().any(|p| scope.rows_named(p, &name).is_some()) {
             return Err(Refused::Rights(crate::write::filtered_there(table)));

@@ -456,7 +456,7 @@ pub async fn may(lake: &Lake, d: &Ddl, scope: &crate::rights::Scope) -> Result<(
     };
     let other = lake.attached.read().unwrap().iter().find(|(n, _)| *n == name).map(|(_, l)| l.clone());
     match other {
-        Some(o) if name != crate::ddl::lake_name(lake) => crate::users::across(&o, &name, scope).await,
+        Some(o) if name != crate::ddl::lake_name(lake) => crate::users::across(lake, &o, &name, scope).await,
         _ => Ok(()),
     }
 }

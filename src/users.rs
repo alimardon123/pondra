@@ -1618,8 +1618,8 @@ pub(crate) fn fresh(lake: &Lake, now: Stamp, then: Stamp, at: crate::clock::Inst
 /// tokens) and the request isn't from whoever runs the nodes (`scope.operator()`): a user signed in
 /// here is nobody there, and a database nothing locks opens nothing of another (the lake server's
 /// databases attach each other). A user granted some tables needs a grant naming the other lake's
-/// table besides (`Access::named`).
-pub async fn across(other: &Lake, ns: &str, scope: &crate::rights::Scope) -> Result<()> {
+/// table besides (`Access::named`). `here`: the lake the request is served on.
+pub async fn across(here: &Lake, other: &Lake, ns: &str, scope: &crate::rights::Scope) -> Result<()> {
     if let Some(r) = other.node.reaches.of(&other.url).filter(|r| r.read_only) {
         return read_only(&r, ns, scope);
     }
@@ -1631,6 +1631,11 @@ pub async fn across(other: &Lake, ns: &str, scope: &crate::rights::Scope) -> Res
         if crate::agent::mine(other, scope.asker().unwrap_or_default(), &home.base).await? {
             return Ok(());
         }
+    }
+    // (an agent's branch of this database, made by the node with this database's users: its superusers are superusers there,
+    // and review the agent's work from here, step 6 piece 6d-2 E)
+    if scope.superuser() && crate::agent::whose(other, &here.url).await?.is_some() {
+        return Ok(());
     }
     bail!("permission denied: {ns} signs in on its own: its tables are read and written through it (the database {ns}), or with one of the nodes' tokens")
 }
@@ -1651,8 +1656,8 @@ fn read_only(r: &crate::reaches::Reach, ns: &str, scope: &crate::rights::Scope) 
 
 /// The same for a write to `table` of that lake (its name there), and, for a `scope` granted some
 /// tables (the writer's), a grant naming it for each privilege the write needs.
-pub async fn across_write(other: &Lake, ns: &str, table: &str, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
-    across(other, ns, scope).await?;
+pub async fn across_write(here: &Lake, other: &Lake, ns: &str, table: &str, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
+    across(here, other, ns, scope).await?;
     let (table, privileges) = (format!("{ns}.{table}"), crate::rights::asks(stmt).1.into_iter().filter_map(crate::rights::Action::privilege).collect::<Vec<_>>());
     match privileges.iter().find(|p| scope.named(p, &table).is_none()) {
         Some(p) => bail!("permission denied: {} on {table}, another database's table: GRANT {} ON {table} TO … (ON ALL TABLES and ON SCHEMA are this database's)", p, p),

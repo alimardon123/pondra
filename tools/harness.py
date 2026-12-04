@@ -13747,11 +13747,16 @@ def agent_branch():
             info["branch_writes"] = writes
             checks["over HTTP as bot, the inserts, updates, deletes and MERGE into t and kt all answer 200 on its branch"] = not any(isinstance(w, str) for w in writes)
             checks["as bot, its branch reads t as {1, 3, 20} and kt as (2, 'B')"] = xs(bot) == [1, 3, 20] and as_(bot, "SELECT k, v FROM kt ORDER BY k") == [{"k": 2, "v": "B"}]
-            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot and to the nodes'
-            # tokens, `users::across`; a superuser's review of it from main is step 6 piece 6d-2's)
-            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k")]
+            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot, to the nodes'
+            # tokens, and to this database's superusers, who review its work from main, `users::across`, step 6 piece 6d-2 E)
+            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k"), as_(boss, "SELECT x FROM bot_agent.public.t ORDER BY x")]
             info["main_and_branch"] = seen
-            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen == [[1], [{"k": 1, "v": "a"}]]
+            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen[:2] == [[1], [{"k": 1, "v": "a"}]]
+            checks["as boss, a superuser here, SELECT x FROM bot_agent.public.t reads the branch's t, {1, 3, 20}, to review it"] = \
+                seen[2] == [{"x": 1}, {"x": 3}, {"x": 20}]
+            eve_reads = as_(basic("eve"), "SELECT x FROM bot_agent.public.t")
+            info["eve_reads_branch"] = str(eve_reads)[:300]
+            checks["as eve, no superuser, SELECT FROM bot_agent.public.t is refused"] = isinstance(eve_reads, str) and "permission denied" in eve_reads
         except Exception as e:
             info["exceptions"].append(f"HTTP writes: {e}"[:300])
 
