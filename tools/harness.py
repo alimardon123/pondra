@@ -18391,6 +18391,46 @@ def begin():
         all({k: t3c[d][k] for k in ("swap", "quiet", "rolled")} == {k: want3c[k] for k in ("swap", "quiet", "rolled")} for d in ("leader", "follower"))
     checks["… a write to a renamed table takes the rename at once first, with a notice, and is then the transaction's; another session's UPDATE and INSERT meanwhile land and are renamed with it (a key lookup by the new name reads them); another session's RENAME of it meanwhile refuses the COMMIT (40001); three renames that swap two names are one commit, and so are they with DDL that runs at once after them"] = \
         all({k: t3c[d][k] for k in ("written", "meanwhile", "raced", "swapped", "swapped, then at once")} == {k: want3c[k] for k in ("written", "meanwhile", "raced", "swapped", "swapped, then at once")} for d in ("leader", "follower"))
+    # (a transaction's COMMIT takes a table's comments and indexes along with its DROP TABLE, RENAME TO and DROP COLUMN, as at once
+    # does: `ddl::followers`. A ROLLBACK leaves them as they were; then the same statements commit: the index on the dropped table
+    # and the one on the dropped column go, the index and comment of the renamed table are on the new name, and a table made again
+    # under the old name has none)
+    txf = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        dsn, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}_txf_{door}_{tag}"
+        for n, made in (("t", "(a INT)"), ("r", "(a INT)"), ("d", "(a INT, b INT)")):
+            q(f"CREATE TABLE {t(n)} {made}", hp)
+        q(f"CREATE INDEX {t('ti')} ON {t('t')} (a)", hp)
+        q(f"CREATE INDEX {t('ri')} ON {t('r')} (a)", hp)
+        q(f"CREATE INDEX {t('di')} ON {t('d')} (b)", hp)
+        q(f"COMMENT ON TABLE {t('t')} IS 'old t'", hp)
+        q(f"COMMENT ON TABLE {t('r')} IS 'r'", hp)
+        def snap(conn):  # (the indexes on these tables, and the comments on t, r and d)
+            return (sorted(tuple(x) for x in conn.execute(f"SELECT indexname, tablename FROM pg_indexes WHERE tablename LIKE '%_txf_{door}_{tag}'").fetchall()),
+                    [conn.execute(f"SELECT obj_description('{t(n)}'::regclass)").fetchone()[0] for n in ("t", "r", "d")])
+        r = {}
+        with psycopg.connect(dsn, autocommit=True) as c, psycopg.connect(dsn, autocommit=True) as o:
+            before = snap(o)
+            c.execute("BEGIN")
+            c.execute(f"DROP TABLE {t('t')}")
+            c.execute(f"ALTER TABLE {t('r')} RENAME TO {t('r2')}")
+            c.execute(f"ALTER TABLE {t('d')} DROP COLUMN b")
+            c.execute("ROLLBACK")
+            r["rolled"] = snap(o) == before
+            c.execute("BEGIN")
+            c.execute(f"DROP TABLE {t('t')}")
+            c.execute(f"ALTER TABLE {t('r')} RENAME TO {t('r2')}")
+            c.execute(f"ALTER TABLE {t('d')} DROP COLUMN b")
+            c.execute("COMMIT")
+            c.execute(f"CREATE TABLE {t('t')} (a INT)")
+            c.execute(f"CREATE TABLE {t('r')} (a INT)")
+            indexes, comments = snap(o)
+            r["committed"] = (indexes, comments, o.execute(f"SELECT obj_description('{t('r2')}'::regclass)").fetchone()[0])
+            r["wanted"] = ([(t("ri"), t("r2"))], [None, None, None], "r")
+        txf[door] = r
+    info["txf"] = txf
+    checks["a transaction's DROP TABLE, RENAME TO and DROP COLUMN take the table's comments and indexes along in its commit, as at once: gone with a dropped table or column, on the new name after a rename, none on a table made again under the old name; ROLLBACK leaves them (leader and follower)"] = \
+        all(txf[d]["rolled"] and txf[d]["committed"] == txf[d]["wanted"] for d in ("leader", "follower"))
     # (step 10, T8) CREATE TABLE … AS in a transaction is its own until COMMIT: its rows go to files at once, under a hidden name
     # nobody else reads, and its COMMIT names the table with the rest, in one commit. So a dbt run's `__dbt_tmp` is never seen,
     # and ROLLBACK, a failed statement or ROLLBACK TO leave no table, nor the hidden one (dropped after the answer: the lake's
