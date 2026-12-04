@@ -1,0 +1,13 @@
++62_820_883
+
+The line's start, when the gate moved from the module's brotli to its wasm bytes (tools/web_check.mjs). Measured again
+on the train's web job at 23:52 UTC 12-02: main 9373cf0d with this change alone, 62,558,739 B (run 46996629696), plus
+262,144 B of room (the README's 256 KB). 32 KB was too little: on 12-03 the train's cars of six grew the module by 56
+to 112 KB (runs 47014988323, 47017406995) and one of twelve by 220 KB, none with a file of its own, so every car failed
+this gate and nothing landed for three hours. Main's brotli had 44 KB of room under the old rule (10,031,782 B against
+10,076,000 B, run 46992188933), about 270 KB of wasm at the module's 6.2 wasm bytes to a brotli byte: 256 KB keeps it. The pull requests merged since the first measure below grew it by 123 KB under the old brotli rule.
+
+First measured on the train's web job as web_check.mjs runs it: main bd9d4099 with the eight pull requests riding at 17:46 UTC 12-02 (car
+through 244f2c95: #1126, #1147, #1149 and five more) 62,435,691 B (run 46934532283), plus 32,768 B of room, the README's
+32 KB. The same car's brotli was 10,066,660 B: 6,960 B over its old line and 63 KB more than the car of two before it
+(9,958,254 B for 62,138,888 B of wasm, run 46934447942), for 297 KB of wasm.
