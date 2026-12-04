@@ -39,7 +39,6 @@ fn refused(name: &str, user: &str, here: &str) -> anyhow::Error {
 /// runs it as the node), and checked to be its (`mine`). `expiring`: EXPIRING's seconds, its expiry counted from now.
 /// Returns its name. Never called under the lake's lock (`ddl_here` takes it). On a guest whose leader is reached only
 /// through the bucket, `ddl_now` can't post it, and it is refused (said by the caller).
-#[allow(dead_code)] // (until sign-in calls it: the next piece)
 pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> Result<String> {
     let name = branch_name(user);
     let here = crate::ddl::lake_name(&app.lake);

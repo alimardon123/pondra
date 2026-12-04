@@ -62,7 +62,7 @@ pub struct User {
 /// many rows, cut and said so: `App::run_query`), and `max_memory` (`MAX_MEMORY '2 GB'`, in bytes: what its running
 /// statements on a node hold together, at most; past it a spilling operator spills and anything else is refused naming
 /// it: `memory`), and `to_branch` (`WRITES TO BRANCH [EXPIRING '1 day']`: its writes go to a branch of its own, which
-/// lasts `branch_expiring` seconds; built in a later piece). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_STATEMENT_TIMEOUT`
+/// lasts `branch_expiring` seconds, made at sign-in: `agent.rs`). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_STATEMENT_TIMEOUT`
 /// (as `statement_timeout` is written).
 /// A principal is held to the tightest of its own, its roles' and public's (`tightest`); a superuser to none. None is
 /// unset, so a user with none sees no change.
