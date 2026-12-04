@@ -741,7 +741,13 @@ struct Pace {
     upto: u64,
     early: bool,
     ended: u64,
+    /// Those waiting in `REFRESH MATERIALIZED VIEW` (`refresh_here`): its next run starts at once, past its pace,
+    /// and tells each how it went.
+    asked: Vec<Asked>,
 }
+
+/// How an asked run went, for its `REFRESH`.
+type Asked = tokio::sync::oneshot::Sender<std::result::Result<(), String>>;
 
 const STILL: Duration = Duration::from_secs(1);
 
@@ -773,6 +779,7 @@ struct Turn {
     waited: std::sync::atomic::AtomicU64, // µs: the run's waits (`waiting`), left out of what it took
     upto: std::sync::atomic::AtomicU64, // the commit the run is as of
     took: Duration, // what its last run took (`views::run_bound`)
+    asked: Mutex<Vec<Asked>>, // (the REFRESHes it answers: told when it ends; dropped, by a panic too, they hear it stopped)
 }
 
 impl Drop for Turn {
@@ -802,6 +809,9 @@ impl Turn {
         if r.is_ok() {
             p.upto = p.upto.max(self.upto.load(std::sync::atomic::Ordering::Relaxed));
         }
+        for asked in std::mem::take(&mut *self.asked.lock().unwrap()) {
+            let _ = asked.send(r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+        }
     }
 }
 
@@ -814,7 +824,7 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>) -> Opti
         if p.running {
             return None; // (the old view's run is still going: the new one waits for it to end)
         }
-        *p = Pace { of: r.id.clone(), ..Default::default() };
+        *p = Pace { of: r.id.clone(), asked: std::mem::take(&mut p.asked), ..Default::default() };
     }
     let least = Duration::from_secs(r.lag_secs.unwrap_or(0)).max(p.failed.backoff());
     let spaced = if r.full.is_some() { p.took * 10 } else { p.took * 2 }; // (from its start; a full run reads everything)
@@ -822,19 +832,22 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>) -> Opti
     let paced = since.is_none_or(|s| s >= spaced.max(least));
     let overtaken = |ms: u64| !p.early || ms <= p.ended; // (after an early run, a change made while it ran)
     let still = changed.is_some_and(|(n, ms)| n > p.upto && crate::log::now_ms().saturating_sub(ms) >= STILL.as_millis() as u64 && overtaken(ms));
-    if p.running || !(paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least))) {
+    p.asked.retain(|a| !a.is_closed()); // (a REFRESH that stopped waiting asks nothing)
+    let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag and its pace)
+    if p.running || !(asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least))) {
         return None;
     }
     p.early = !paced;
     let every = r.lag_secs.map_or(TIMED, Duration::from_secs);
-    let due = r.full.as_ref().is_some_and(|f| f.timed) && p.timed.is_none_or(|t| t.elapsed() >= every);
+    let due = r.full.as_ref().is_some_and(|f| f.timed) && (asked || p.timed.is_none_or(|t| t.elapsed() >= every));
     (p.running, p.started) = (true, Some(Instant::now()));
     if due {
         p.timed = p.started;
     }
     let took = p.took;
+    let asked = Mutex::new(std::mem::take(&mut p.asked));
     drop(pace);
-    Some(Turn { kept, view: view.to_string(), due, waited: Default::default(), upto: Default::default(), took })
+    Some(Turn { kept, view: view.to_string(), due, waited: Default::default(), upto: Default::default(), took, asked })
 }
 
 /// Why a view's runs keep failing on this node (two in a row), if they do: making it says so
@@ -872,6 +885,73 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         });
     }
     Ok(())
+}
+
+/// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name`: the name, or why the words are wrong (M17).
+pub fn refresh_of(sql: &str) -> Option<Result<String>> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
+    if crate::text::head(sql) != "refresh" {
+        return None;
+    }
+    let named = || -> Result<String> {
+        let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+        let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
+        ensure!(word(&mut p, "refresh") && word(&mut p, "materialized") && word(&mut p, "view"), "REFRESH MATERIALIZED VIEW name");
+        let _ = word(&mut p, "concurrently"); // (Postgres's: readers never wait here either)
+        let name = crate::text::object(&p.parse_object_name(false)?);
+        while p.consume_token(&Token::SemiColon) {}
+        ensure!(p.peek_token().token == Token::EOF, "REFRESH MATERIALIZED VIEW name: nothing after the name");
+        Ok(name)
+    };
+    Some(named().map_err(|e| coded("42601", format!("{e:#}"))))
+}
+
+/// `REFRESH MATERIALIZED VIEW name` (M17). A view kept in each write's commit is current: it answers at once. One that
+/// runs its query again runs now, past its lag and its pace, and the statement waits for that run and says how it went.
+/// Asking a run is defining's (DEFINE), as Postgres asks the view's owner.
+pub async fn refresh(app: &crate::app::App, name: &str, who: crate::routines::Who) -> Result<crate::answer::Answer> {
+    let lake = &app.lake;
+    let (other, local) = crate::ddl::resolve(lake, name).await?;
+    let l = other.as_deref().unwrap_or(lake);
+    let (schema, view) = crate::text::split(&local);
+    let here = crate::ddl::lake_name(l);
+    let kind = crate::ddl::listed_for(l, &who.scope).await?.into_iter().find(|t| t.lake == here && t.schema == schema && t.name == view).map(|t| t.kind);
+    match kind.as_deref() {
+        Some("materialized view") => {}
+        Some(other) => return Err(coded("42809", format!("REFRESH MATERIALIZED VIEW {name}: {name} is a {other}, not a materialized view"))),
+        None => return Err(coded("42P01", format!("REFRESH MATERIALIZED VIEW {name}: there is no materialized view of that name"))),
+    }
+    let done = || Ok(crate::answer::Answer::done(serde_json::json!({"command": "REFRESH MATERIALIZED VIEW"})));
+    if l.cat.get::<View>(&crate::views::view_key(&local)).await?.is_none_or(|v| v.rerun.is_none()) {
+        return done(); // (kept in each write's commit: current)
+    }
+    if other.is_some() {
+        return Err(coded("0A000", format!("REFRESH MATERIALIZED VIEW {name}: another database's view runs where that database is led: refresh it there")));
+    }
+    if crate::backup::frozen(lake) {
+        return Err(coded("0A000", format!("REFRESH MATERIALIZED VIEW {name}: a backup's views follow nothing (RESTORE DATABASE makes a lake where they run)")));
+    }
+    let ask = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::RefreshView { name: local }]);
+    crate::rights::may_run(who.role, &ask)?;
+    app.keeping(crate::write::on_node_as(app, ask, None, who.files, &who.asker())).await?;
+    done()
+}
+
+/// Leader: `REFRESH MATERIALIZED VIEW name`'s ask (`Ddl::RefreshView`). The view's next run starts at once, and this waits
+/// for it, outside the lake's lock (a run takes it). A view kept in each write's commit is current: nothing to wait for.
+pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> {
+    let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
+    let v = lake.cat.get::<View>(&crate::views::view_key(&name)).await?.with_context(|| format!("no materialized view {name}"))?;
+    if v.rerun.is_none() {
+        return Ok(serde_json::json!({"view": name}));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    lake.state::<Kept>()?.pace.lock().unwrap().entry(name.clone()).or_default().asked.push(tx);
+    match rx.await {
+        Ok(Ok(())) => Ok(serde_json::json!({"view": name})),
+        Ok(Err(why)) => bail!("REFRESH MATERIALIZED VIEW {name}: its run failed: {why}"),
+        Err(_) => bail!("REFRESH MATERIALIZED VIEW {name}: its run stopped (the view was dropped or made again, or another node leads the lake now): try again"),
+    }
 }
 
 /// Brings `lake`'s tables' newest changes up to date (`Kept::changed`).
@@ -1459,6 +1539,18 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::datatypes::{Int64Type, TimeUnit, TimestampMicrosecondType};
+
+    #[test]
+    fn refresh_names_its_view_and_nothing_more() {
+        let named = |sql: &str| refresh_of(sql).map(|r| r.map_err(|e| crate::codes::of(&e).to_string()));
+        assert_eq!(named("REFRESH MATERIALIZED VIEW sales.daily"), Some(Ok("sales.daily".into())));
+        assert_eq!(named("refresh materialized view concurrently daily ;"), Some(Ok("daily".into())));
+        for wrong in ["REFRESH daily", "REFRESH MATERIALIZED VIEW daily WITH NO DATA", "REFRESH MATERIALIZED VIEW"] {
+            assert_eq!(named(wrong), Some(Err("42601".into())), "{wrong}");
+        }
+        assert_eq!(named("ALTER DATABASE b REFRESH"), None); // (a branch's REFRESH: `core_statements.rs`)
+        assert_eq!(named("SELECT 1"), None);
+    }
 
     /// The batch's column names.
     fn names(b: &RecordBatch) -> Vec<String> {

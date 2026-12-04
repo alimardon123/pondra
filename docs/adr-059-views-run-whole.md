@@ -59,5 +59,5 @@ incrementally by running the query whole on a schedule (a target lag, or a refre
 - Views without a `GROUP BY` that used `ORDER BY`, `LIMIT`, `DISTINCT`, windows or a subquery over
   their source were wrong before; made again, they are right. Existing ones keep their old way
   until made again (`CREATE OR REPLACE MATERIALIZED VIEW`).
-- Next: `REFRESH MATERIALIZED VIEW v` running one now and waiting for it (today it is accepted and
-  does nothing, as every view is current), and joins kept by key on their join key.
+- Next: joins kept by key on their join key. (`REFRESH MATERIALIZED VIEW v` runs one now and waits
+  for it since M17's first piece, 12-02.)

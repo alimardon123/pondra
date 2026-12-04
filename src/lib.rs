@@ -265,6 +265,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
+#[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "doors")] pub mod library;
 #[cfg(feature = "lake")] mod pages;
@@ -392,8 +393,6 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &extension::EXT_HOST,
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
-        #[cfg(feature = "doors")]
-        &flight::FLIGHT,
     ];
     BUILT_IN
 }
