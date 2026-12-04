@@ -1444,8 +1444,9 @@ mod tests {
         .await
     }
 
-    /// A view that moves on a schedule or after tasks (M17) waits for every node to know format 13 (`format::MOVES`): a node
-    /// from before runs it as its tables change, and drops its schedule when it writes the view's entry again.
+    /// A view that moves at a cron schedule's ticks or after tasks (M17) waits for every node to know format 13
+    /// (`format::MOVES`): a node from before runs it as its tables change, and drops its schedule when it writes the view's
+    /// entry again. A pace (`SCHEDULE '1 hour'`) is a lag, which a node from before keeps.
     #[tokio::test]
     async fn a_scheduled_view_waits_for_every_node_to_know_its_format() {
         crate::auth::as_node(async {
@@ -1460,11 +1461,13 @@ mod tests {
                 async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
             };
             run("CREATE TABLE t (id BIGINT)").await.unwrap();
-            const SCHEDULED: &str = "CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t";
+            const SCHEDULED: &str = "CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE 'cron 0 * * * * UTC' AS SELECT count(*) AS n FROM t";
             crate::format::as_if_a_node_knew(&lake, crate::format::MOVES - 1);
             let (code, msg) = run(SCHEDULED).await.unwrap_err();
             assert_eq!(code, "0A000", "{msg}");
             assert!(msg.contains("format 13"), "{msg}");
+            // (one at a pace, a lag a node from before reads, and one that moves as its tables change don't wait)
+            run("CREATE MATERIALIZED VIEW paced WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("a pace: {e:?}"));
             run("CREATE MATERIALIZED VIEW whole WITH (refresh = 'full') AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("one that moves as its tables change: {e:?}"));
             assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::MOVES, "and the lake stays where that node reads it");
             crate::format::as_if_a_node_knew(&lake, crate::format::MOVES);
