@@ -25,6 +25,7 @@ reaches base
 buckets base
 memo base
 metrics base
+requests base
 parsed base
 context base
 mentioned base
@@ -118,6 +119,7 @@ eager engine
 engine engine
 expander engine
 explain engine
+explain_view engine
 ext engine
 ext_names engine
 table_formats engine

@@ -677,7 +677,7 @@ pub(crate) async fn replaced(lake: &Lake, table: &str) -> Result<Option<String>>
 /// that text. A recursive CTE stays as written (a view can't follow one), and so does a query that isn't one SELECT; a
 /// write in a WITH (`WITH m AS (DELETE … RETURNING *)`), which runs once, is refused (0A000). A query with a
 /// MATCH_RECOGNIZE stays as written too: `pattern.rs` reads its input as written (a CTE, or a subquery it refuses by name).
-#[cfg(test)] // (the tests' way in: `create` takes `writing_in`'s plain views too)
+// (`create` takes `writing_in`'s plain views too; EXPLAIN ANALYZE and the tests take the text)
 pub(crate) async fn written_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<String> { Ok(writing_in(lake, sql, scope).await?.0) }
 
 /// `written_in`, with the plain views written in, by their names in the catalog (each once, in order).
@@ -977,7 +977,9 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             return Err(coded("0A000", format!("{again}: its rows are replaced as it works them out, so a view of it takes rows back: row by row, or a GROUP BY of sums and counts (with count(*)), or one that runs its query again itself (WITH (refresh = 'full'))")));
         }
     }
-    ensure!(expect.is_empty() || merge.is_empty(), "{name} is a GROUP BY view: its table keeps partial rows, so checks can't test its totals. Put them on the rows before it (a view of {source} without GROUP BY, which {name} then follows)");
+    if !expect.is_empty() && !merge.is_empty() {
+        return Err(crate::codes::coded("0A000", format!("{name} is a GROUP BY view: its table keeps partial rows, so checks can't test its totals. Put them on the rows before it (a view of {source} without GROUP BY, which {name} then follows)")));
+    }
     if let Some(h) = &history {
         ensure!(merge.is_empty(), "a history view keeps every version of each key as it comes: no GROUP BY");
         let has = |c: &str| columns.iter().any(|(n, _)| n == c);
@@ -1078,7 +1080,7 @@ async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &
         sql = split.finish(decimal, &casts);
     }
     let columns = want.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
-    Ok(Some((split.partial.clone(), partial, crate::finish::Finish { sql, columns }, split.ordered)))
+    Ok(Some((split.partial.clone(), partial, crate::finish::Finish { sql, columns, ..Default::default() }, split.ordered)))
 }
 
 /// `pondra$expectations`: what each view's expectations failed, and its late rows (`once::late`).
@@ -1101,7 +1103,10 @@ async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta
             let sql = format!("SELECT count(*) AS n FROM ({planned}) AS _v WHERE NOT ({})", e.check);
             let rows = crate::engine::sql(&session_for(lake, &sql, "", None, scope).await?, &sql).await?.collect().await?;
             let n = rows.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>()).map_or(0, |c| c.value(0));
-            ensure!(n == 0, "{n} of the rows {source} has now would break check {} of {name}, CHECK ({}): fix them first, or make it ON VIOLATION DROP ROW", e.name, e.check);
+            if n != 0 {
+                // (Postgres's check_violation, as a row a write adds that breaks it is refused)
+                return Err(crate::codes::coded("23514", format!("{n} of the rows {source} has now would break check {} of {name}, CHECK ({}): fix them first, or make it ON VIOLATION DROP ROW", e.name, e.check)));
+            }
         }
     }
     Ok(())
@@ -1879,20 +1884,7 @@ pub(crate) async fn cannot_follow(lake: &Lake, table: &str, append: bool) -> Res
     for (k, v) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.follows(table)) {
         let name = &k[2..];
         let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
-        let why = match () {
-            _ if v.emit.is_some() || v.sessions.is_some() || v.once.is_some() || v.matches.is_some() => Some("emits windows, sessions or matches once"),
-            _ if v.join.is_some() => Some("pairs two streams' rows as they arrive"),
-            _ if v.rerun.is_some() => None, // (it works the groups a change touches out again)
-            _ if !append => None,
-            _ if meta.merge.is_empty() && !v.ids => Some("isn't row by row over the table alone (a join, DISTINCT, …), or was made before Pondra 0.19"),
-            _ if meta.merge.is_empty() => None,
-            _ if !alone(&plan(lake, &v).await?, true) => Some("reads other tables too"),
-            _ if meta.merge.values().any(|f| !["sum", "count"].contains(&f.as_str()) && !crate::finish::parts(f)) => Some("keeps a min or max"),
-            _ if !meta.merge.values().any(|f| f == "count") => Some("has no count(*) to drop the groups a change empties: make it again with count(*) among its columns, or WITH (refresh = 'by key')"),
-            _ if meta.columns().any(|(c, t)| meta.merge.contains_key(c) && t.starts_with("UInt")) => Some("adds up an unsigned column (it can't subtract)"),
-            _ => None,
-        };
-        match why {
+        match unfollowable(lake, &v, &meta, append).await? {
             Some(w) => not.push(format!("view {} ({w})", v.shown(name))),
             None => not.extend(Box::pin(cannot_follow(lake, name, meta.merge.is_empty())).await?),
         }
@@ -1903,6 +1895,24 @@ pub(crate) async fn cannot_follow(lake: &Lake, table: &str, append: bool) -> Res
         }
     }
     Ok(not)
+}
+
+/// Why view `v` (its table `meta`) can't take a change of the rows of the table it follows, which keeps partial rows unless
+/// `append`; None when it can (or what follows it might not: `cannot_follow`). `EXPLAIN CREATE` says it before (M11).
+pub(crate) async fn unfollowable(lake: &Lake, v: &View, meta: &TableMeta, append: bool) -> Result<Option<&'static str>> {
+    Ok(match () {
+        _ if v.emit.is_some() || v.sessions.is_some() || v.once.is_some() || v.matches.is_some() => Some("emits windows, sessions or matches once"),
+        _ if v.join.is_some() => Some("pairs two streams' rows as they arrive"),
+        _ if v.rerun.is_some() => None, // (it works the groups a change touches out again)
+        _ if !append => None,
+        _ if meta.merge.is_empty() && !v.ids => Some("isn't row by row over the table alone (a join, DISTINCT, …), or was made before Pondra 0.19"),
+        _ if meta.merge.is_empty() => None,
+        _ if !alone(&plan(lake, v).await?, true) => Some("reads other tables too"),
+        _ if meta.merge.values().any(|f| !["sum", "count"].contains(&f.as_str()) && !crate::finish::parts(f)) => Some("keeps a min or max"),
+        _ if !meta.merge.values().any(|f| f == "count") => Some("has no count(*) to drop the groups a change empties: make it again with count(*) among its columns, or WITH (refresh = 'by key')"),
+        _ if meta.columns().any(|(c, t)| meta.merge.contains_key(c) && t.starts_with("UInt")) => Some("adds up an unsigned column (it can't subtract)"),
+        _ => None,
+    })
 }
 
 /// The row-by-row views of `table` (`View::ids`), and theirs, with their tables: a change of its

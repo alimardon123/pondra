@@ -273,7 +273,10 @@ class Column:
         return Column._case(self._cases, value)
 
     def getItem(self, key):
-        return Column(f"{self.sql}[{_literal(key if not isinstance(key, int) else key + 1)}]", f"{self._name}[{key}]")
+        # (an array's item from 0, an error past its end as in ANSI mode: the node's spark_subscript, as spark.sql's a[i])
+        if isinstance(key, int):
+            return Column(f"spark_subscript({self.sql}, {key})", f"{self._name}[{key}]")
+        return Column(f"{self.sql}[{_literal(key)}]", f"{self._name}[{key}]")
 
 
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
@@ -403,8 +406,8 @@ def _struct_star(c):
 
 
 def _named(c):
-    """A column in a SELECT, named as PySpark names it."""
-    if c.sql == "*" or c.sql.endswith(".*"):
+    """A column in a SELECT, named as PySpark names it (a generator's, by the node: `DataFrame._generated`)."""
+    if c.sql == "*" or c.sql.endswith(".*") or c.sql.startswith("spark_generator("):
         return c.sql
     return c.sql if c.sql == _name_sql(c._name) else f"{c.sql} AS {_quote(c._name)}"
 
@@ -789,8 +792,8 @@ def _schema(schema):
     return list(schema), []
 
 
-_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "false", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
-_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"false"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
+_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "true", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
+_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"true"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
 
 
 class _Conf:
@@ -1216,20 +1219,14 @@ class DataFrame:
         return self._step(f"{sql} AS x")._f.schema.field(0).type  # (a step of this frame's: its joins' and aliases' names)
 
     def _generated(self, c):
-        """A generator's columns, each a field of the one `unnest` of `spark_generate(src, kind)` (Spark's rule, in
-        `sparksql/generate.rs`), named by its type: an array's element as it is, a map's `key` and `value`, an array of
-        structs' fields (inline); posexplode's position is the column beside it."""
+        """A generator's columns: the node's marker, `spark_generator(kind, names, src)`, which it writes out as the columns
+        the generator makes, named by the source's type (`sparksql/generate.rs`, the rule Spark SQL's select calls too): an
+        array's element, a map's `key` and `value`, an array of structs' fields (inline), posexplode's `pos` first, stack's
+        `col0`…; the names `.alias` gave them, in order."""
         src, kind = c._gen
-        gen = f"spark_generate({src}, {_literal(kind)})"
-        rows = self._typed(gen).value_type
-        names = [rows.field(i).name for i in range(rows.num_fields)][1 if kind.startswith("pos") else 0:]
-        given = getattr(c, "_gen_names", None)
-        if names == ["col"] and not given:
-            return [c]  # (an array's element: the column as it is)
-        if given and len(given) != len(names):
-            raise errors.AnalysisException(f"[UDTF_ALIAS_NUMBER_MISMATCH] {kind} gives {len(names)} columns ({', '.join(names)}), "
-                                           f"and the alias names {len(given)}", "42802")
-        return [Column(f"get_field(unnest({gen}), {_literal(n)})", g) for n, g in zip(names, given or names)]
+        names = ", ".join(_literal(n) for n in getattr(c, "_gen_names", None) or ())
+        sql = f"spark_generator({_literal(kind)}, make_array({names}), {src})"
+        return [Column(sql, sql)]
 
     def _fields(self, c):
         """`s.*`: the struct's fields, each a column named as the struct names it."""
@@ -1246,7 +1243,7 @@ class DataFrame:
     # columns
     def select(self, *cols):
         cs = self._expand(self._bound(_cols(cols)))
-        _distinct(cs, self._names())
+        _distinct(cs, self._names(), lambda c: [f.name for f in self._step(c.sql)._f.schema])
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
 
@@ -1728,14 +1725,17 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
-def _distinct(cs, columns):
+def _distinct(cs, columns, generated=None):
     """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
-    for `*`). Whether two names are the same is found in the text; a `t.*` whose names aren't known isn't checked."""
+    for `*`). Whether two names are the same is found in the text, and a generator's names from the node (`generated`, beside
+    other columns); a `t.*` whose names aren't known isn't checked."""
     out = []
     for c in cs:
         if c.sql == "*":
             out += columns
-        elif c.sql.endswith(".*"):
+        elif c.sql.startswith("spark_generator(") and generated and len(cs) > 1:
+            out += generated(c)
+        elif c.sql.endswith(".*") or c.sql.startswith("spark_generator("):  # (names the node gives)
             return
         else:
             out.append(c._name)

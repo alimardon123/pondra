@@ -120,6 +120,12 @@ pub fn ddl_pending(name: &str) -> anyhow::Error {
 }
 
 /// The notice DDL in a transaction sends once it has run (ADR-067 §8): it ran as a commit of its own.
+/// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,
+/// "the RENAME of a to b, …").
+pub fn ran_before_write(table: &str, ran: &str) -> String {
+    format!("{ran} ran at once before this write to {table}, which this transaction made or renamed: ROLLBACK won't undo it")
+}
+
 pub fn ran_at_once(word: &str) -> String {
     format!("{word} ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it")
 }

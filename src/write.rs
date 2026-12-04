@@ -259,13 +259,15 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
             // names), so the published copies stay where other engines read them)
-            let live = match owner != name.as_str() {
+            // (a transaction's staged table (`sys::staged_in_txn`) takes a folder of its own: the name's table may be one it
+            // dropped or renamed, and lives on, UNDROP's or under its new name)
+            let live = match owner != name.as_str() && !crate::sys::staged_in_txn(name, made_by.as_deref()) {
                 true => lake.cat.get::<TableMeta>(&table_key(owner)).await?,
                 false => None,
             };
             let folder = match live {
                 Some(old) => Some(old.folder(owner).to_string()),
-                None => crate::ddl::free_folder(lake, owner).await?.or_else(|| (owner != name.as_str()).then(|| owner.to_string())),
+                None => new_folder(lake, name).await?,
             };
             let mut identity = identity;
             for (c, i) in identity.iter_mut() {
@@ -327,23 +329,12 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
                 // (a keyed table's SEQUENCE BY says which of a key's rows is current: changed, rows written before would change)
                 return Err(crate::codes::coded("0A000", format!("{name} has rows, and its SEQUENCE BY says which of a key's rows is current: changing it would change rows already written. CREATE OR REPLACE TABLE {name} … with the new one, or a copy (CREATE TABLE … SEQUENCE BY … AS SELECT * FROM {name})")));
             }
+            let mut companion = vec![];
             if new > old {
                 if let Some(c) = columns[old..].iter().map(|(c, _)| c).find(|c| not_null.contains(c) && !key.contains(c) || defaults.contains_key(*c) || identity.contains_key(*c)) {
                     bail!("{name}.{c}: a column added to a table can't be NOT NULL, an identity or have a DEFAULT, since the rows already there have no value for it (add it, then UPDATE {name} SET {c} = …)");
                 }
-                // A new column is stored under its name, or, if an older column (renamed or
-                // dropped) is stored under that, `name~2`, `name~3`…: files are never rewritten.
-                for (c, t) in &columns[old..] {
-                    m.add_column(c, t, sql_types.get(c).cloned(), enums.get(c).cloned());
-                }
-                if m.changed {
-                    // (its replaced rows' table takes the column too, before its `_old_version`)
-                    let del = crate::sys::deleted(name);
-                    if let Some(mut d) = lake.cat.get::<TableMeta>(&table_key(&del)).await? {
-                        d.follow_columns(&m);
-                        lake.cat.commit(vec![(table_key(&del), json(&d))], &[]).await?;
-                    }
-                }
+                companion = added_columns(lake, name, &mut m, &columns[old..], &sql_types, &enums).await?; // (its `$deleted` entry: in the same commit)
             }
             let added: Vec<String> = columns[old.min(new)..].iter().map(|(c, _)| c.clone()).collect();
             if shown.is_some() || !added.is_empty() {
@@ -353,6 +344,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
                 m.set_order(shown);
                 kept = (puts, readers);
             }
+            kept.0.append(&mut companion);
             let stored = |c: &String| m.stored(c).unwrap_or(c).to_string();
             let cluster = cluster.map(|c| c.iter().map(stored).collect());
             let ttl = ttl.map(|(c, s)| (stored(&c), s));
@@ -397,10 +389,8 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     // (a format the table can't be published in: refused when asked for, or when a column added
     // to a published table has no type there; left out of the node's --publish with a notice)
     let notice = if defaulted { crate::delta::left_out(name, &meta) } else { None };
-    if let Some((f, why)) = meta.publish.iter().find_map(|f| crate::delta::refused(&meta, f).map(|why| (f, why))) {
-        if !defaulted {
-            return Err(crate::codes::coded("0A000", format!("{name} can't be published as {f}: {why}"))); // (not yet: a feature, not a fault)
-        }
+    if !defaulted {
+        publishable(name, &meta)?;
     }
     meta.publish = meta.publish.iter().filter(|f| crate::delta::refused(&meta, f).is_none()).cloned().collect();
     let mut out = j!({"table": name, "publish": meta.publish});
@@ -413,13 +403,29 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
-    if !meta.publish.is_empty() || !readers.is_empty() {
-        crate::delta::publish_all(lake).await?; // (an empty table is there for other engines at once: they may append to it, ADR-028)
-    }
+    published(lake, &meta, &readers).await?; // (an empty table is there for other engines at once: they may append to it, ADR-028)
     if !readers.is_empty() {
         out["readers"] = j!(readers);
     }
     Ok(Def::Made(out))
+}
+
+/// A table's entry `meta` can be published in each format it asks for: refused (0A000) when one can't hold a column of it, as
+/// a column added to a published table with no type there (not yet: a feature, not a fault).
+fn publishable(name: &str, meta: &TableMeta) -> Result<()> {
+    match meta.publish.iter().find_map(|f| crate::delta::refused(meta, f).map(|why| (f, why))) {
+        Some((f, why)) => Err(crate::codes::coded("0A000", format!("{name} can't be published as {f}: {why}"))),
+        None => Ok(()),
+    }
+}
+
+/// Once a table's entry `meta` is written: other engines read it anew if it is published, or if what reads its columns by
+/// position changed with it (`readers`). At once (`table_def_as`) and at a transaction's COMMIT (`txn::write_changes`).
+pub(crate) async fn published(lake: &Lake, meta: &TableMeta, readers: &[String]) -> Result<()> {
+    if !meta.publish.is_empty() || !readers.is_empty() {
+        crate::delta::publish_all(lake).await?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- statements
@@ -913,8 +919,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             ast::ObjectType::Database => Some(Ddl::DropDatabase { name: name.to_lowercase(), if_exists, purge }),
             _ => None,
         }).collect::<Option<Vec<_>>>()?),
-        Statement::CreateView(v) if v.materialized => {
-            let options = match &v.options {
+        Statement::CreateView(mut v) if v.materialized => {
+            let mut options: std::collections::BTreeMap<String, String> = match &v.options {
                 ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) => o.iter().filter_map(|o| match o {
                     ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
                     _ => None,
@@ -923,6 +929,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             };
             if let Err(e) = crate::views::retired(&options) {
                 return Some(Stmt::of_error(&e, format!("{e:#}"))); // (an older option, with the form that took its place: M16)
+            }
+            match crate::about::inline_materialized(&object(&v.name), &mut v.query) { // (what its outputs say inline, V5)
+                Ok(said) if said.is_empty() => {}
+                Ok(said) => _ = options.insert(crate::about::OPTION.into(), serde_json::to_string(&said).unwrap_or_default()),
+                Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
             }
             let sql = view_sql(&v);
             let text = crate::authored::candidate(&object(&v.name), true, &sql); // (its query as written: `authored.rs`)
@@ -1098,6 +1109,25 @@ pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool) -> Result<
     }
 }
 
+/// DDL carried out at once, as `drop_now` carries out a DROP TABLE: a transaction's ALTER that must land before a statement
+/// that runs at once (`txn::made_at_once`).
+pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> {
+    match &app.seq {
+        None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d)).await,
+        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d)).await, // (as the leader takes a follower's)
+    }
+}
+
+/// `ALTER TABLE name ADD COLUMN …` carried out at once, as outside a transaction (`alter_spec`, then `define`): a transaction's
+/// that must land before a statement that runs at once (`txn::made_at_once`).
+pub async fn add_column_now(app: &crate::app::App, name: &str, column: &str, sql_type: &str, place: Option<crate::ddl::Place>) -> Result<Value> {
+    let stmt = Stmt::AddColumn(name.into(), column.into(), sql_type.into(), false, place);
+    match alter_spec(&app.lake, name, &stmt).await? {
+        Some(spec) => define(app, name, &spec).await,
+        None => Ok(j!({"table": name, "unchanged": true})),
+    }
+}
+
 pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Value> {
     let out: Value = match app.seq {
         None => post(&app.lake.node, &app.members.leader().addr, &Request::Table(name.into(), spec.into())).await?, // (the leader's refusal, by name)
@@ -1158,7 +1188,6 @@ pub(crate) fn placed(sql: &str) -> Option<Stmt> {
 /// like a CREATE TABLE (the leader adds it; old rows read it as null). None: IF NOT EXISTS, and it does.
 /// `table` is the statement's table as `lake` names it (an attached lake's table by its name there, not `l.s.t`).
 async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<String>> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let table = table.to_string();
     let m: TableMeta = (*lake.table_meta(&table).await?).clone().logical(); // (as SQL names it)
     let ttl = m.ttl.as_ref().map(|(c, s)| format!("{c}:{s}"));
@@ -1177,24 +1206,8 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
                 let order: Vec<String> = m.sql_names();
                 spec["shown"] = j!(place.put(&order, column).map_err(|e| crate::codes::coded("42P10", e))?);
             }
-            let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
-            let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
-            let enumerated = match &declared {
-                Ok(t) => crate::types::of(lake, t).await?,
-                Err(_) => None,
-            };
-            let held = match &declared {
-                Ok(t) => crate::rules::create::sql_type(t)?,
-                Err(_) => None,
-            };
-            let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
-            let sql_type = if enumerated.is_some() || held.is_some() { "VARCHAR" } else { sql_type }; // (an enum, a uuid or a VARCHAR(n) column holds text)
-            ctx.sql(&format!("CREATE TABLE t ({column} {sql_type})")).await?;
+            let (planned, held, enumerated) = column_type(lake, column, sql_type).await.map_err(definition)?; // (a type that plans no column: 42P16, as at COMMIT, `column_added`)
             let mut columns = m.to_columns();
-            let planned = match held.as_deref().and_then(crate::column_types::stored) {
-                Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
-                None => crate::answer::fixed_name(ctx.table("t").await?.schema().field(0).data_type(), fixed),
-            };
             columns.push((column.to_string(), planned));
             spec["columns"] = j!(columns);
             if let Some(e) = enumerated {
@@ -1233,6 +1246,83 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
         _ => bail!("not an ALTER TABLE"),
     }
     Ok(Some(spec.to_string()))
+}
+
+/// An added column's type (`ADD COLUMN c sql_type`) as its table's entry holds it: the type its rows are stored in, and how
+/// they are held (a uuid, a VARCHAR(n), an INET: `rules::create::sql_type`), or the enum it takes its labels from.
+async fn column_type(lake: &Lake, column: &str, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
+    let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
+    let enumerated = match &declared {
+        Ok(t) => crate::types::of(lake, t).await?,
+        Err(_) => None,
+    };
+    let held = match &declared {
+        Ok(t) => crate::rules::create::sql_type(t)?,
+        Err(_) => None,
+    };
+    let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
+    let sql_type = if enumerated.is_some() || held.is_some() { "VARCHAR" } else { sql_type }; // (an enum, a uuid or a VARCHAR(n) column holds text)
+    ctx.sql(&format!("CREATE TABLE t ({column} {sql_type})")).await?;
+    let planned = match held.as_deref().and_then(crate::column_types::stored) {
+        Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
+        None => crate::answer::fixed_name(ctx.table("t").await?.schema().field(0).data_type(), fixed),
+    };
+    Ok((planned, held, enumerated))
+}
+
+/// Columns added at the end of table `name`'s entry `m` (ADR-022: a new column is stored under its name, or, if an older
+/// column, renamed or dropped, is stored under that, `name~2`, `name~3`…: files are never rewritten). The put its replaced
+/// rows' table (`{name}$deleted`) needs, which takes the columns too, before its `_old_version`.
+async fn added_columns(lake: &Lake, name: &str, m: &mut TableMeta, columns: &[(String, String)], held: &BTreeMap<String, String>, enums: &BTreeMap<String, crate::types::Enum>) -> Result<Vec<(String, Vec<u8>)>> {
+    for (c, t) in columns {
+        m.add_column(c, t, held.get(c).cloned(), enums.get(c).cloned());
+    }
+    let del = crate::sys::deleted(name);
+    Ok(match m.changed {
+        true => match lake.cat.get::<TableMeta>(&table_key(&del)).await? {
+            Some(mut d) => {
+                d.follow_columns(m);
+                vec![(table_key(&del), json(&d))]
+            }
+            None => vec![],
+        },
+        false => vec![],
+    })
+}
+
+/// `ALTER TABLE name ADD COLUMN column sql_type [FIRST | AFTER b]` made to table `name`'s entry `m`, as `alter_spec` and
+/// `table_def_as` make it at once, but not written: the puts that go with it (`added_columns`', and those of what reads the
+/// table's columns by position, `shown_as_stored`), and those readers. A transaction keeps it until COMMIT (step 10, T3:
+/// `txn::kept_ddl`), and the leader makes it again there on the entry it holds (`txn::write_changes`). Refused as at once:
+/// a column there already (the caller takes IF NOT EXISTS), a place by a column it hasn't, a type a format it is published
+/// in can't hold.
+pub(crate) async fn column_added(lake: &Lake, name: &str, m: &mut TableMeta, column: &str, sql_type: &str, place: Option<&crate::ddl::Place>) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    ensure!(m.stored(column).is_none(), crate::rules::alter::has_column(name, column));
+    // (what `table_def_as` asks of the definition with the column, which a table that is there met but for it)
+    let refused = |why: String| definition(anyhow::anyhow!(why));
+    ensure!(!crate::text::NAMES.contains(&column) && column != "_old_version", refused(format!("{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", crate::text::NAMES.join(", "))));
+    ensure!(m.merge.is_empty(), refused(format!("a merge table combines every column but its key: {column} needs a merge function too ({column} … MERGE sum|count|min|max)")));
+    let shown = match place {
+        Some(place) => {
+            if let crate::ddl::Place::After(b) = place {
+                ensure!(m.stored(b).is_some() && b != "_deleted", crate::rules::alter::no_column(name, b));
+            }
+            Some(place.put(&m.sql_names(), column).map_err(|e| crate::codes::coded("42P10", e))?)
+        }
+        None => None,
+    };
+    let (planned, held, enumerated) = column_type(lake, column, sql_type).await.map_err(definition)?;
+    let held: BTreeMap<String, String> = held.into_iter().map(|h| (column.to_string(), h)).collect();
+    let enums: BTreeMap<String, crate::types::Enum> = enumerated.into_iter().map(|e| (column.to_string(), e)).collect();
+    let mut puts = added_columns(lake, name, m, &[(column.to_string(), planned)], &held, &enums).await?;
+    let sql = shown.unwrap_or_else(|| m.sql_names());
+    let (order, more, readers) = shown_as_stored(lake, name, m, &sql, &[column.to_string()]).await?;
+    m.set_order(order);
+    puts.extend(more);
+    publishable(name, m)?;
+    Ok((puts, readers))
 }
 
 /// Whether a table holds a row now, as the node reads it.
@@ -1754,7 +1844,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
             }
             ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), "{} is a view", f.table);
             crate::ddl::unclaimed(lake, &f.table).await?;
-            if crate::ddl::free_folder(lake, &f.table).await? != made.folder {
+            if new_folder(lake, &f.table).await? != made.folder {
                 return Err(crate::codes::coded("40001", format!("could not serialize the CREATE TABLE {} … AS: its folder was taken while its rows were written. Run it again", f.table)));
             }
             *made
@@ -1842,6 +1932,13 @@ async fn existing(app: &crate::app::App, c: &ast::CreateTable) -> Result<Option<
     })
 }
 
+/// The folder a new table `name` takes, when no live table's is its (`table_def`): its name's, or a free one beside it
+/// (`ddl::free_folder`); a staged table's (`sys::staged`) its table's name's. None: its own name's.
+async fn new_folder(lake: &Lake, name: &str) -> Result<Option<String>> {
+    let owner = crate::sys::staged_for(name).unwrap_or(name);
+    Ok(crate::ddl::free_folder(lake, owner).await?.or_else(|| (owner != name).then(|| owner.to_string())))
+}
+
 /// A name a CREATE TABLE is made under: `ddl::new_name`'s, and a staged name's (`sys::staged`, which only a replace makes),
 /// checked by the table it is for.
 async fn new_table(lake: &Lake, name: &str) -> Result<String> {
@@ -1921,6 +2018,15 @@ fn writes_alone(app: &crate::app::App, query: &str) -> bool {
 fn plain(c: &ast::CreateTable) -> bool {
     let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined)
     d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
+}
+
+/// Can a transaction keep `c`, a CREATE TABLE … AS or one `table_def` can't defer, until COMMIT, made under a hidden name
+/// (step 10, T8 and T10: `txn::made_as`)? Not a table that publishes (its copies go out once it is made, a replace's step
+/// that a rename doesn't take): it runs at once, as before. An identity's sequence is named for the table's name
+/// (`table_def_as`), made with it and dropped with it (`seq::drop_owned`).
+pub(crate) fn stageable(c: &ast::CreateTable) -> bool {
+    let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined, at once)
+    d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
 }
 
 /// What a leader alone did of a CREATE TABLE … AS (`in_one_commit`).
@@ -2011,6 +2117,27 @@ async fn create_on_node(app: &crate::app::App, c: &ast::CreateTable, job: &str, 
     let out = create_as(run, &app.lake, c, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
     undo.0 = None; // (answered, or refused: whatever it made is dropped by now, or is the statement's answer)
     out
+}
+
+/// A CREATE TABLE … AS in a transaction (step 10, T8: `txn::made_as`): `create_on_node`'s steps, with the table made under
+/// `staged` (`sys::staged`, hidden: nobody else reads it), which the transaction's COMMIT names. A request stopped before its
+/// steps answer drops it (`Undo`), as `create_on_node`'s does.
+pub(crate) async fn create_staged(app: &crate::app::App, c: &ast::CreateTable, staged: &str, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
+    let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
+        let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
+        Box::pin(async move { on_node_as(&app, s, Some(job), files, &by).await })
+    };
+    let mut undo = Undo(None);
+    let out = ctas(&run, &app.lake, c, staged, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
+    undo.0 = None;
+    out
+}
+
+/// Drops the table `job` made under `name`, if it is there (`made_drop`: never another's), as `by`: a transaction's staged
+/// table that its COMMIT didn't name (`txn::Staged`).
+pub(crate) async fn drop_made(app: &crate::app::App, name: &str, job: &str, by: &crate::auth::Principal) -> Result<Value> {
+    Box::pin(on_node_as(app, made_drop(name, job), None, false, by)).await
 }
 
 /// `replace::add_key` on a node: each of its statements runs here, as the caller (`on_node_as`), and its rows are written from
@@ -2416,7 +2543,19 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
                 None => {
                     match everywhere(app, &table, query, &job, stamped, &to, files || meta.is_none(), &by.scope).await? {
                         Some(f) => f,
-                        None => write_files(lake, &open(session_for(lake, query, "", None, &by.scope).await?), &table, query, &job, stamped).await?,
+                        None => {
+                            let ctx = open(session_for(lake, query, "", None, &by.scope).await?);
+                            match &stored {
+                                // (its writer's other end: the statement's rights, asked as its writer opens, `Ask::Sql`)
+                                Some(m) => {
+                                    let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
+                                    let writer = crate::writer::Writer::with(app, Some(by.clone()), &table, m.clone(), m.rules()?, crate::rules::How::Load, ask)?;
+                                    writer.stage(&ctx, query, &job, stamped).await?
+                                }
+                                // (a table the INSERT makes has no entry yet, so no rules: its rows go as the query gives them)
+                                None => write_files(lake, &ctx, &table, query, &job, stamped).await?,
+                            }
+                        }
                     }
                 }
             };
@@ -3183,7 +3322,7 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
 
 /// Was this writer fenced out of the catalog by a newer one? (`pondra sql`'s guest asks it of an answer's words too.)
 pub(crate) fn fenced(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<crate::kv::Error>().is_some_and(|e| e.closed()) || format!("{e:#}").contains("newer DB client")
+    e.downcast_ref::<crate::kv::Error>().is_some_and(|e| e.closed()) || crate::kv::says_fenced(&format!("{e:#}"))
 }
 
 /// How many times this command has already started over (it runs itself again, keeping its job).

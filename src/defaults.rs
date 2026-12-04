@@ -122,8 +122,26 @@ pub use crate::rules::alter::is_null; // (`DEFAULT NULL` is no default: the core
 pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Result<Value> {
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.with_context(|| format!("no table {table}"))?;
+    if let Change::NotNull(true) = change {
+        let stored = column_of(table, &m, column)?;
+        return set_not_null(lake, table, column, &stored, m).await;
+    }
+    changed(lake, table, &mut m, column, change).await?;
+    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
+    Ok(json!({"table": table, "column": column}))
+}
+
+/// The stored name of table `table`'s `column` (entry `m`), whose DEFAULT or NOT NULL changes: not an identity column's.
+fn column_of(table: &str, m: &TableMeta, column: &str) -> Result<String> {
     let stored = m.stored(column).map(str::to_string).with_context(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
     ensure!(!m.col(&stored).is_some_and(|c| c.identity.is_some()), "{column} is an identity column: its values come from its sequence, not a DEFAULT or NULL");
+    Ok(stored)
+}
+
+/// `alter`'s SET DEFAULT, DROP DEFAULT or DROP NOT NULL, made to table `table`'s entry `m` and written by the caller: `alter`
+/// at once, or a transaction's commit (step 10, T3: `txn::kept_ddl` keeps it, the leader makes it again in `write_changes`).
+pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, change: Change) -> Result<()> {
+    let stored = column_of(table, m, column)?;
     match change {
         Change::Default(None) => {
             m.set_default(&stored, None); // (none there is no error)
@@ -138,11 +156,9 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
             ensure!(!m.key.contains(&stored), "{column} is {table}'s key: a key is never NULL");
             m.set_not_null(&stored, false);
         }
-        Change::NotNull(true) => return set_not_null(lake, table, column, &stored, m).await,
-        _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs)"),
+        _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs), and SET NOT NULL to `alter`"),
     }
-    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
-    Ok(json!({"table": table, "column": column}))
+    Ok(())
 }
 
 /// SET NOT NULL, as `constraints.rs` adds an enforced UNIQUE: the column is NOT NULL from now on,
