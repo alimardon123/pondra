@@ -8,6 +8,8 @@ __pycache__/
 *.stderr
 /site/node_modules
 /tools/node_modules
+/tools/azurite/node_modules
+/tools/azurite/package-lock.json
 /tools/package-lock.json
 /tools/package.json
 /site/dist

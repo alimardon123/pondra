@@ -922,9 +922,17 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     if let Some(what) = crate::rerun::across(&plan, &source) {
         ensure!(plain && refresh.is_none(), "{what}: a view kept from each write's rows can't answer it, and one that runs its query again (refresh = 'full') can't have windows, EMIT FINAL, history or checks");
         // (windows within keys it selects: only the keys a change touches; `fits` holds only for them here)
+        // (first rows, each key's or of all: kept from the change while rows are only added, `top.rs`)
+        let top = crate::top::Top::of(&plan).filter(|_| crate::rerun::unfollow(&src).is_none());
         return match crate::rerun::keys(&plan) {
-            Ok(keys) if fits => rerun(crate::rerun::How::ByKey, Some(format!("{what}, each {}'s apart: the ones a change touches are worked out again", keys.join(", ")))).await,
-            _ => whole(what).await,
+            Ok(keys) if fits => rerun(crate::rerun::How::ByKey, Some(match top.filter(|t| t.by == keys) {
+                Some(t) => format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; while rows are only added, {}", keys.join(", "), t.said()),
+                None => format!("{what}, each {}'s apart: the ones a change touches are worked out again", keys.join(", ")),
+            })).await,
+            _ => match top.filter(|t| t.by.is_empty()) {
+                Some(t) => rerun(crate::rerun::How::Full, Some(format!("{what}: the whole query is run again after a delete or an update; while rows are only added, {}", t.said()))).await,
+                None => whole(what).await,
+            },
         };
     }
     ensure!(lag_secs.is_none(), "lag spaces out the runs of a view that runs its query again: {name} is kept from each write's rows, in its commit (refresh = 'full' runs it again instead)");
@@ -1057,7 +1065,7 @@ async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &
         sql = split.finish(decimal, &casts);
     }
     let columns = want.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
-    Ok(Some((split.partial.clone(), partial, crate::finish::Finish { sql, columns }, split.ordered)))
+    Ok(Some((split.partial.clone(), partial, crate::finish::Finish { sql, columns, ..Default::default() }, split.ordered)))
 }
 
 /// `pondra$expectations`: what each view's expectations failed, and its late rows (`once::late`).

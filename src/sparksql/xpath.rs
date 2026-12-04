@@ -83,9 +83,16 @@ pub(super) fn too_big(cap: usize) -> String {
     )
 }
 
-/// Whether `Doc::read`'s error is `too_big`'s, which no caller reads as text that isn't XML.
-pub(super) fn is_too_big(e: &str) -> bool {
-    e.starts_with("out of memory: an XML document")
+/// What a document nested deeper than `DEEPEST` elements answers: reading it, inferring its schema and reading it as one
+/// recurse once a level, and an overflowed stack aborts the node, not the query (12-04 audit H5).
+fn too_deep_doc() -> String {
+    format!("an XML document nests more than {DEEPEST} elements deep")
+}
+
+/// Whether `Doc::read`'s error is one of its limits (`too_big`'s or `too_deep_doc`'s), which no caller reads as text
+/// that isn't XML: the query stops, never a row of NULLs.
+pub(super) fn is_limit(e: &str) -> bool {
+    e.starts_with("out of memory: an XML document") || e.starts_with("an XML document nests more than")
 }
 
 /// The namespaces declared on each open element, innermost last.
@@ -118,6 +125,7 @@ impl Doc {
                 Event::CData(t) if inside => text.push_str(&t.xml10_content().map_err(|e| e.to_string())?),
                 Event::GeneralRef(r) if inside => text.push_str(&entity(&r)?),
                 Event::CData(_) | Event::GeneralRef(_) => return Err("Content is not allowed outside the root element.".into()),
+                Event::Start(_) | Event::Empty(_) if open.len() > DEEPEST => return Err(too_deep_doc()),
                 Event::Start(e) => open.push(doc.element(top, &e, &mut scopes, &mut text, &mut roots)?),
                 Event::Empty(e) => {
                     let id = doc.element(top, &e, &mut scopes, &mut text, &mut roots)?;
@@ -505,10 +513,11 @@ struct Parser {
     depth: usize,
 }
 
-/// How deep a path may nest. The parser, `eval` and an `Expr`'s drop each recurse once a level, and an overflowed
-/// stack aborts the node, not the query; so a path nested deeper is refused (as `((…1…))` with 10,000 brackets, or
-/// `1 + 1 + …` with 10,000 terms).
-const DEEPEST: usize = 256;
+/// How deep a path, or a document's elements, may nest. The parser, `eval` and an `Expr`'s drop each recurse once a
+/// level, and an overflowed stack aborts the node, not the query; so a path nested deeper is refused (as `((…1…))` with
+/// 10,000 brackets, or `1 + 1 + …` with 10,000 terms), and so is a document (`Doc::read`; `xml.rs` recurses once an
+/// element, and finding a namespace's prefix looks through every open element).
+pub(super) const DEEPEST: usize = 256;
 
 fn too_deep() -> String {
     format!("the path nests more than {DEEPEST} deep")
@@ -1117,7 +1126,7 @@ enum Got {
 }
 
 fn got(xml: &str, path: &Expr, answer: Answer, cap: usize) -> Fallible<Got> {
-    let doc = Doc::read(xml, cap).map_err(|e| if is_too_big(&e) { e } else { format!("Invalid XML document: {e}\n{xml}") })?;
+    let doc = Doc::read(xml, cap).map_err(|e| if is_limit(&e) { e } else { format!("Invalid XML document: {e}\n{xml}") })?;
     let v = doc.answer(path)?;
     Ok(match (answer, v) {
         (Answer::Nodes, Value::Nodes(n)) => Got::Nodes(n.iter().map(|&n| doc.node_value(n)).collect()),
@@ -1328,8 +1337,9 @@ mod tests {
             |k| format!("{}a{}", "a[".repeat(k), "]".repeat(k)),
             |k| format!("{}1{}", "floor(".repeat(k), ")".repeat(k)),
         ];
-        // (on a thread with 1 MiB of stack, an eighth of a worker's: a path as deep as allowed answers there)
-        let run = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+        // (on a thread with 4 MiB of stack, half of a query worker's (`spawns.rs`): a path as deep as allowed answers there
+        // with room for a build's bigger frames, as a local incremental build's; 1 MiB was too few there, 12-02)
+        let run = std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
             for shape in shapes {
                 for k in [DEEPEST, 10_000, 100_000] {
                     assert_eq!(compile(&shape(k)), Err(too_deep()), "{}", &shape(k)[..20]);
@@ -1343,12 +1353,33 @@ mod tests {
 
     #[test]
     fn a_step_keeps_each_node_once_in_document_order() {
-        let deep = format!("{}{}", "<a>".repeat(2_000), "</a>".repeat(2_000));
-        assert_eq!(text(&deep, "count(//*//*)"), "1999");
-        assert_eq!(text(&deep, "count(//a/descendant::a[1])"), "1999");
+        let deep = format!("{}{}", "<a>".repeat(DEEPEST), "</a>".repeat(DEEPEST));
+        assert_eq!(text(&deep, "count(//*//*)"), (DEEPEST - 1).to_string());
+        assert_eq!(text(&deep, "count(//a/descendant::a[1])"), (DEEPEST - 1).to_string());
         // (an attribute is no descendant of its element, so a step from it isn't skipped as one already gone under)
         assert_eq!(values("<r><a x='1'><b/></a><c/></r>", "(//a | //a/@x)/descendant-or-self::node()"), [None, Some("1".to_string()), None]);
         assert_eq!(values("<r><b>1</b><a><b>2</b></a><b>3</b></r>", "//b/text() | //a//b/text()"), ["1", "2", "3"].map(|v| Some(v.to_string())));
+    }
+
+    #[test]
+    fn a_document_nested_too_deep_is_refused_not_overflowed() {
+        // (on a thread with 4 MiB of stack, half of a query worker's, as `a_path_nested_too_deep_is_refused_not_overflowed`)
+        let run = std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
+            let nested = |k: usize| format!("{}{}", "<a>".repeat(k), "</a>".repeat(k));
+            for k in [DEEPEST + 1, 100_000] {
+                let e = Doc::read(&nested(k), usize::MAX).err().unwrap_or_default();
+                assert!(is_limit(&e) && e == too_deep_doc(), "{k}: {e}");
+            }
+            // (the empty element is one level more than the open `<a>`s)
+            let xml = format!("{}<b/>{}", "<a>".repeat(DEEPEST), "</a>".repeat(DEEPEST));
+            let e = Doc::read(&xml, usize::MAX).err().unwrap_or_default();
+            assert!(is_limit(&e) && e == too_deep_doc(), "{e}");
+            assert!(Doc::read(&nested(DEEPEST), usize::MAX).is_ok());
+            assert_eq!(crate::codes::of(&anyhow::anyhow!(too_deep_doc())), "54001");
+            let said = got(&nested(100_000), &compile("count(//a)").unwrap(), Answer::Double, usize::MAX).err().unwrap_or_default();
+            assert!(said.starts_with("an XML document nests"), "{said}");
+        });
+        run.unwrap().join().unwrap();
     }
 
     #[test]
@@ -1357,7 +1388,7 @@ mod tests {
         let xml = format!("<a>{}</a>", "<b/>".repeat(1000));
         assert!(Doc::read(&xml, 1 << 20).is_ok());
         let e = Doc::read(&xml, 10_000).err().unwrap_or_default();
-        assert!(is_too_big(&e) && e.contains("out of memory: an XML document's nodes pass 0 MB"), "{e}");
+        assert!(is_limit(&e) && e.contains("out of memory: an XML document's nodes pass 0 MB"), "{e}");
         assert_eq!(crate::codes::of(&anyhow::anyhow!(e.clone())), "53200");
         let path = compile("count(//b)").unwrap();
         let said = got(&xml, &path, Answer::Double, 10_000).err().unwrap_or_default();

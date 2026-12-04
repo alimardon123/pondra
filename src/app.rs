@@ -30,7 +30,7 @@ pub struct App {
     pub members: Arc<dyn crate::members::Members>,
     pub log: Option<Arc<Log>>,       // this node's batcher; None on read-only nodes
     pub seq: Option<Arc<Sequencer>>, // the leader's sequencer
-    pub lock: Arc<Mutex<()>>,        // serialises everything that rewrites table metadata
+    pub lock: Arc<crate::lake_lock::LakeLock>, // serialises everything that rewrites table metadata (`lake_lock::LakeLock`)
     pub retain_ms: u64,
     pub results: Arc<Results>,       // recent query results (see `Results`)
     pub replica: Option<Arc<crate::replica::ReplicaLog>>, // what this follower holds for the leader
@@ -336,6 +336,8 @@ impl App {
             }
             Ok((out, false))
         };
+        let requests = crate::requests::Requests::within_current(); // (its bucket requests, its statement's too: EXPLAIN ANALYZE says them)
+        let run = crate::requests::counting(requests.clone(), run);
         let (out, planned) = crate::learned::planning(&self.lake, query, run).await; // (planned with what runs learned, as its runs so far say)
         add(&m.queries, 1);
         add(&m.query_us, start.elapsed().as_micros() as u64);
@@ -348,6 +350,8 @@ impl App {
                 add(&m.spread, spread as u64);
                 crate::history::rows(handed.unwrap_or_else(|| batches.iter().map(|b| b.num_rows() as u64).sum()));
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
+                // (a spread one's members made theirs, which aren't known here: none said, not a part)
+                let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts())? } else { batches };
                 // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
                 // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
                 debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
@@ -629,8 +633,14 @@ impl App {
     /// filled from the rows already there, and a view kept by key works its groups out, before its CREATE answers. (Its
     /// CREATE waited ten minutes, and the view lacked those rows until a node led the lake.)
     pub(crate) async fn settle(&self, d: &crate::ddl::Ddl) -> anyhow::Result<()> {
+        self.keeping(crate::ddl::settle(&self.lake, d)).await
+    }
+
+    /// `wait`, while a guest that leads its lake for a moment takes the views' turns itself (`settle`): what a
+    /// `REFRESH MATERIALIZED VIEW` waits for is such a turn.
+    pub(crate) async fn keeping<T>(&self, wait: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
         if !(self.lake.node.life.one_off() && self.seq.is_some()) {
-            return crate::ddl::settle(&self.lake, d).await;
+            return wait.await;
         }
         let tasks = async {
             // (a failing turn backs off as a node's view runs do, 1 s doubling to 30 s, and its error is logged once)
@@ -641,8 +651,8 @@ impl App {
             }
         };
         tokio::select! {
-            done = crate::ddl::settle(&self.lake, d) => done,
-            _ = tasks => Ok(()), // (never: the loop runs until the wait ends)
+            done = wait => done,
+            _ = tasks => unreachable!("the loop runs until the wait ends"),
         }
     }
 }

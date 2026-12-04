@@ -139,7 +139,8 @@ class Column:
     def _op(self, op, other, right=False, label=None):
         o = other if isinstance(other, Column) else _lit(other)
         a, b = (o, self) if right else (self, o)
-        return Column(f"({a.sql} {op} {b.sql})", f"({a._name} {label or op} {b._name})")
+        sa, sb = (_compared(a, b), _compared(b, a)) if op in _COMPARES else (a.sql, b.sql)
+        return Column(f"({sa} {op} {sb})", f"({a._name} {label or op} {b._name})")
 
     __add__ = lambda s, o: s._op("+", o)
     __radd__ = lambda s, o: s._op("+", o, True)
@@ -215,10 +216,10 @@ class Column:
 
     def isin(self, *values):
         vs = values[0] if len(values) == 1 and isinstance(values[0], (list, tuple, set)) else values
-        return Column(f"({self.sql} IN ({', '.join(_literal(v) for v in vs)}))", f"({self._name} IN ({', '.join(map(str, vs))}))")
+        return Column(f"({self.sql} IN ({', '.join(_compared(_lit(v), self) for v in vs)}))", f"({self._name} IN ({', '.join(map(str, vs))}))")
 
     def between(self, lo, hi):
-        return Column(f"({self.sql} BETWEEN {_lit(lo).sql} AND {_lit(hi).sql})", f"(({self._name} >= {lo}) AND ({self._name} <= {hi}))")
+        return Column(f"({self.sql} BETWEEN {_compared(_lit(lo), self)} AND {_compared(_lit(hi), self)})", f"(({self._name} >= {lo}) AND ({self._name} <= {hi}))")
 
     def like(self, pattern):
         return Column(f"({self.sql} LIKE {_literal(pattern)})", f"{self._name} LIKE {pattern}")
@@ -374,7 +375,31 @@ def _label(name):
 
 
 def _lit(v):
-    return v if isinstance(v, Column) else Column(_literal(v), _value_name(v))
+    if isinstance(v, Column):
+        return v
+    c = Column(_literal(v), _value_name(v))
+    c._literal_of = v  # (what it is a literal of: `_compared` reads whether it may be text or a date)
+    return c
+
+
+# A comparison's operators, whose sides `_compared` reads as Spark compares them.
+_COMPARES = {"=", "<>", "<", "<=", ">", ">="}
+_NO_VALUE = object()  # (a Column that is no literal's)
+
+
+def _compared(x, other):
+    """`x`'s SQL as Spark compares it with `other` in the session's time zone: the node's spark_compared, which reads text
+    or a date compared with a TIMESTAMP as its instant in the zone, as Spark SQL's comparisons and `spark.sql` read it
+    (src/sparksql/zones.rs). As it is where no zone is set, where `x` can't be text or a date (a number, a boolean, None,
+    a datetime), where `other` is a literal (no TIMESTAMP column to compare with), or where both are columns."""
+    from . import functions as F
+    import datetime
+    z = F._session_zone()
+    value = getattr(x, "_literal_of", _NO_VALUE)
+    maybe = value is _NO_VALUE or isinstance(value, (str, datetime.date)) and not isinstance(value, datetime.datetime)
+    if z is None or not maybe or hasattr(other, "_literal_of") or getattr(x, "_named", False) and getattr(other, "_named", False):
+        return x.sql
+    return f"spark_compared({x.sql}, {other.sql}, {_literal(z)})"
 
 
 def _value_name(v):
@@ -406,8 +431,8 @@ def _struct_star(c):
 
 
 def _named(c):
-    """A column in a SELECT, named as PySpark names it."""
-    if c.sql == "*" or c.sql.endswith(".*"):
+    """A column in a SELECT, named as PySpark names it (a generator's, by the node: `DataFrame._generated`)."""
+    if c.sql == "*" or c.sql.endswith(".*") or c.sql.startswith("spark_generator("):
         return c.sql
     return c.sql if c.sql == _name_sql(c._name) else f"{c.sql} AS {_quote(c._name)}"
 
@@ -548,16 +573,22 @@ class SparkSession:
         """A DataFrame for a query, read as Spark SQL: `"text"` a string, `LATERAL VIEW explode`,
         `DIV`, `<=>`, and Spark's answers where Spark and Pondra share a function's name (`floor`,
         `substring`…), through the node's `spark_sql('…')`; DataFrames by keyword as `{name}`,
-        `args` as `:name` or `$name` parameters. Other statements run now, as PySpark's do, in
-        Pondra's SQL."""
+        `args` as `:name` or `$name` parameters. Other statements run now, as PySpark's do, read
+        as a Spark session reads them (`spark_sql_text`: Pondra's own statements as written)."""
         names = {k: (v._f if isinstance(v, DataFrame) else v) for k, v in kwargs.items()}
         params = dict(args or {})
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
         order = None
+        from . import functions as F
         if _client._is_query(query):
-            from . import functions as F
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
             query = f"SELECT * FROM spark_sql({F._zoned(query)})"  # (the node runs it as the query itself, its sort included; in the session's zone)
+        else:
+            # (a write, DDL or several statements: read as a Spark session reads them, in the session's zone, so an INSERT
+            # reads TIMESTAMP '…' as its queries do; Pondra's own statements as written)
+            frames = {k for k, v in names.items() if _client._data(v) or isinstance(v, Frame)}
+            text = re.sub(r"\{(\w+)\}", lambda m: m.group(1) if m.group(1) in frames else m.group(0), query)  # (as `con.sql` reads them)
+            query = self.con.sql(f"SELECT spark_sql_text({F._zoned(text)}) AS t").rows()[0]["t"]
         caller = sys._getframe(1)
         while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
             caller = caller.f_back
@@ -1219,20 +1250,14 @@ class DataFrame:
         return self._step(f"{sql} AS x")._f.schema.field(0).type  # (a step of this frame's: its joins' and aliases' names)
 
     def _generated(self, c):
-        """A generator's columns, each a field of the one `unnest` of `spark_generate(src, kind)` (Spark's rule, in
-        `sparksql/generate.rs`), named by its type: an array's element as it is, a map's `key` and `value`, an array of
-        structs' fields (inline); posexplode's position is the column beside it."""
+        """A generator's columns: the node's marker, `spark_generator(kind, names, src)`, which it writes out as the columns
+        the generator makes, named by the source's type (`sparksql/generate.rs`, the rule Spark SQL's select calls too): an
+        array's element, a map's `key` and `value`, an array of structs' fields (inline), posexplode's `pos` first, stack's
+        `col0`…; the names `.alias` gave them, in order."""
         src, kind = c._gen
-        gen = f"spark_generate({src}, {_literal(kind)})"
-        rows = self._typed(gen).value_type
-        names = [rows.field(i).name for i in range(rows.num_fields)][1 if kind.startswith("pos") else 0:]
-        given = getattr(c, "_gen_names", None)
-        if names == ["col"] and not given:
-            return [c]  # (an array's element: the column as it is)
-        if given and len(given) != len(names):
-            raise errors.AnalysisException(f"[UDTF_ALIAS_NUMBER_MISMATCH] {kind} gives {len(names)} columns ({', '.join(names)}), "
-                                           f"and the alias names {len(given)}", "42802")
-        return [Column(f"get_field(unnest({gen}), {_literal(n)})", g) for n, g in zip(names, given or names)]
+        names = ", ".join(_literal(n) for n in getattr(c, "_gen_names", None) or ())
+        sql = f"spark_generator({_literal(kind)}, make_array({names}), {src})"
+        return [Column(sql, sql)]
 
     def _fields(self, c):
         """`s.*`: the struct's fields, each a column named as the struct names it."""
@@ -1249,7 +1274,7 @@ class DataFrame:
     # columns
     def select(self, *cols):
         cs = self._expand(self._bound(_cols(cols)))
-        _distinct(cs, self._names())
+        _distinct(cs, self._names(), lambda c: [f.name for f in self._step(c.sql)._f.schema])
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
 
@@ -1731,14 +1756,17 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
-def _distinct(cs, columns):
+def _distinct(cs, columns, generated=None):
     """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
-    for `*`). Whether two names are the same is found in the text; a `t.*` whose names aren't known isn't checked."""
+    for `*`). Whether two names are the same is found in the text, and a generator's names from the node (`generated`, beside
+    other columns); a `t.*` whose names aren't known isn't checked."""
     out = []
     for c in cs:
         if c.sql == "*":
             out += columns
-        elif c.sql.endswith(".*"):
+        elif c.sql.startswith("spark_generator(") and generated and len(cs) > 1:
+            out += generated(c)
+        elif c.sql.endswith(".*") or c.sql.startswith("spark_generator("):  # (names the node gives)
             return
         else:
             out.append(c._name)
