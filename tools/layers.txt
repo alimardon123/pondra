@@ -25,6 +25,7 @@ reaches base
 buckets base
 memo base
 metrics base
+requests base
 parsed base
 context base
 mentioned base
@@ -67,6 +68,7 @@ keep_parquet catalog
 kv catalog
 lake_files catalog
 lake_scan catalog
+lake_lock catalog
 log catalog
 manifest catalog
 members catalog
@@ -155,6 +157,7 @@ late_rows engine
 layout engine
 learned engine
 lifted engine
+type_names engine
 literals engine
 locks engine
 median engine
@@ -206,6 +209,7 @@ signin engine
 tasks engine
 temp engine
 tier engine
+top engine
 txn engine
 types engine
 undrop engine

@@ -664,7 +664,7 @@ impl Backend {
             let whole = async { crate::routines::one(&self.app, &sql, who, None).await?.whole().await };
             return match whole.await.map_err(self.err())? {
                 w if w.is_rows() => Ok(Response::Query(rows(&w.schema, w.rows, format)?)),
-                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
+                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else if crate::rerun::refresh_of(&sql).is_some() { "REFRESH MATERIALIZED VIEW" } else { "CALL" }), None))),
             };
         }
         if let Some(w) = crate::with_writes::of(&sql) {
@@ -2336,7 +2336,7 @@ impl Backend {
             }
         }
         let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten().and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))); // (a key lookup's columns, unplanned, first)
-        if point.is_none() && (session_command(sql).is_some() || crate::set::is(sql) || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
+        if point.is_none() && (session_command(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
             return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
         }
         let marks = match point {

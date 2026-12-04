@@ -1416,7 +1416,11 @@
    "learned Utf8View",
    "cpu_ms Int64",
    "bytes_read Int64",
-   "peak_memory Int64"
+   "peak_memory Int64",
+   "object_reads Int64",
+   "object_lists Int64",
+   "object_writes Int64",
+   "object_deletes Int64"
   ],
   "pondra.kinds": [
    "kind Utf8",
