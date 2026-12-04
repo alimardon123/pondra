@@ -6,7 +6,7 @@ use crate::store::Lake;
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::{Stream, StreamExt};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// What a follow reads of each commit: the rows it added (`query::tail`), or its changes (`change::feed`: an UPDATE's and
 /// a DELETE's too, each row with its system columns and what it is).
@@ -40,14 +40,14 @@ pub struct Step {
 const KEPT_BYTES: usize = 4 << 20;
 
 /// What followers at one position ask for at once, made once (single-flight, as `cache`'s `in_flight` fetches a file's
-/// ranges once): each step's rows (`READS`), and a door's wire form of them (`/watch`'s NDJSON), by the lake, the table,
+/// ranges once): each step's rows (`Reads`), and a door's wire form of them (`Watched`), kept by the lake, by the table,
 /// the step's ends and what is read. Each follower read and encoded every commit's rows itself: with 1,000 followers of a
 /// table, a one-row commit cost the node 30 ms of CPU, 28 µs a follower, where it cost 2 ms with none (12-04, step 13's
 /// gate, `tools/follow_bench.py`). A step is kept until the lake's position passes its end, when no follower asks for it
 /// again, and one past `KEPT_BYTES` only while it is made; a step that fails is tried again by the next follower, as
 /// each tried its own before.
 pub struct Shared<V> {
-    steps: Mutex<HashMap<(String, String, u64, u64, Kind), Arc<tokio::sync::OnceCell<V>>>>,
+    steps: Mutex<HashMap<(String, u64, u64, Kind), Arc<tokio::sync::OnceCell<V>>>>,
 }
 
 impl<V: Clone> Default for Shared<V> {
@@ -60,11 +60,11 @@ impl<V: Clone> Shared<V> {
     /// The step of `table` after `from` up to `to`, as `make` makes it: made once for every follower asking at once.
     /// `bytes` is what a made one holds.
     pub async fn once<F: std::future::Future<Output = anyhow::Result<V>>>(&self, lake: &Lake, table: &str, (from, to, kind): (u64, u64, Kind), bytes: impl Fn(&V) -> usize, make: impl FnOnce() -> F) -> anyhow::Result<V> {
-        let key = (lake.url.clone(), table.to_string(), from, to, kind);
+        let key = (table.to_string(), from, to, kind);
         let step = {
             let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
             let now = lake.visible();
-            steps.retain(|k, _| k.0 != lake.url || k.3 >= now); // (steps the lake has passed: no follower asks for them)
+            steps.retain(|k, _| k.2 >= now); // (steps the lake has passed: no follower asks for them)
             steps.entry(key.clone()).or_default().clone()
         };
         let got = step.get_or_try_init(make).await.cloned();
@@ -78,13 +78,30 @@ impl<V: Clone> Shared<V> {
     }
 }
 
-/// Each step's rows, read once for the followers at its position (`Shared`).
-static READS: LazyLock<Shared<Arc<Vec<RecordBatch>>>> = LazyLock::new(Shared::default);
+/// A lake's steps' rows, each read once for the followers at its position (`Shared`).
+#[derive(Default)]
+pub struct Reads(Shared<Arc<Vec<RecordBatch>>>);
+
+impl crate::lake_state::LakeState for Reads {
+    const NAME: &'static str = "follow_reads";
+    const ABOUT: &'static str = "each step its followers are taking, its rows read once for all of them, until the lake passes it";
+    fn make() -> Self { Reads::default() }
+}
+
+/// A lake's steps as `/watch` writes them (NDJSON), each written once for the followers at its position (`Shared`).
+#[derive(Default)]
+pub struct Watched(pub Shared<bytes::Bytes>);
+
+impl crate::lake_state::LakeState for Watched {
+    const NAME: &'static str = "follow_watched";
+    const ABOUT: &'static str = "each step /watch's followers are taking, its NDJSON written once for all of them, until the lake passes it";
+    fn make() -> Self { Watched::default() }
+}
 
 /// `read`, once for every follower asking for the same step at once (`Shared`).
 async fn shared_read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     let size = |rows: &Arc<Vec<RecordBatch>>| rows.iter().map(RecordBatch::get_array_memory_size).sum();
-    let rows = READS.once(lake, table, (after, upto, kind), size, || async { read(lake, table, after, upto, kind).await.map(Arc::new) }).await?;
+    let rows = lake.state::<Reads>()?.0.once(lake, table, (after, upto, kind), size, || async { read(lake, table, after, upto, kind).await.map(Arc::new) }).await?;
     Ok(rows.as_ref().clone()) // (each batch's columns are shared, not copied)
 }
 

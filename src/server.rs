@@ -1408,7 +1408,7 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
                 let (lake, name) = (lake.clone(), name.clone());
                 move || async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(ndjson(&sql_ordered(&lake, &name, rows).await?)?)) }
             };
-            let lines = WATCHED.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
+            let lines = lake.state::<crate::follow::Watched>()?.0.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
             Ok::<_, anyhow::Error>(match marks && !lines.is_empty() {
                 true => bytes::Bytes::from([lines.as_ref(), format!("{{\"_after\":{to}}}\n").as_bytes()].concat()),
                 false => lines,
@@ -1428,8 +1428,6 @@ async fn sql_ordered(lake: &crate::store::Lake, table: &str, batches: Vec<Record
 
 fn ndjson(batches: &[RecordBatch]) -> anyhow::Result<Vec<u8>> { crate::answer::json_lines(batches) }
 
-/// Each step's NDJSON, written once for every `/watch` at its position (`follow::Shared`).
-static WATCHED: std::sync::LazyLock<crate::follow::Shared<bytes::Bytes>> = std::sync::LazyLock::new(Default::default);
 
 async fn tier_now(State(app): State<App>) -> Result<Json<Value>, E> {
     Ok(Json(j!({"rows_tiered": app.tier_all(0).await?})))
