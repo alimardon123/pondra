@@ -13728,6 +13728,10 @@ def agent_branch():
             info["bot_db"] = d
             checks["over HTTP as bot, current_database() is bot_agent: its sessions start on its branch"] = d == [{"d": "bot_agent"}]
             checks["pondra.databases, as boss, lists bot_agent once bot has signed in"] = "bot_agent" in branches()
+            objs = as_(boss, "SELECT name FROM pondra.objects WHERE kind = 'database'")
+            info["objects"] = objs
+            # (an agent's branch is the node's: replayed, its CREATE DATABASE … CLONE would be refused, 42710, step 6 piece 6d-2)
+            checks["pondra.objects, as boss, leaves bot_agent out: the node makes it at bot's sign-in"] = isinstance(objs, list) and "bot_agent" not in [r["name"] for r in objs]
         except Exception as e:
             info["exceptions"].append(f"option and branch: {e}"[:300])
 

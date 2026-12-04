@@ -552,7 +552,11 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (k, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await? {
-            let made = branched(lake, &k[2..], &a.dir).await.unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..])));
+            let bases = bases_of(lake, &k[2..]).await;
+            if bases.as_ref().is_some_and(|b| b.agent.is_some()) {
+                continue; // (an agent's branch is the node's, made at its sign-in, `agent::ready`: replayed, its CLONE is refused, 42710)
+            }
+            let made = bases.and_then(|b| branched(lake, &k[2..], &a.dir, b)).unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..])));
             let made = match attached_protected(lake, &k[2..]).await {
                 true => format!("{made};\nALTER DATABASE {} SET (protected = true)", ident(&k[2..])), // (its protection is its own: `protect.rs`)
                 false => made,
@@ -574,18 +578,24 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
 
 /// Whether an attached database is protected, read from its own catalog (`protect.rs`).
 async fn attached_protected(lake: &Lake, name: &str) -> bool {
-    let db = lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
-    match db {
+    match attached_db(lake, name) {
         Some(db) => crate::protect::protected(&db).await.unwrap_or(false),
         None => false,
     }
 }
 
+/// The database attached here as `name`.
+fn attached_db(lake: &Lake, name: &str) -> Option<std::sync::Arc<Lake>> { lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()) }
+
+/// The record of the branch attached as `name` (None: not a branch, or not attached).
+async fn bases_of(lake: &Lake, name: &str) -> Option<crate::branch::Bases> {
+    attached_db(lake, name)?.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()?
+}
+
 /// A branch is made by the clone that made it (ADR-047), never by its `ATTACH`: `DROP DATABASE`
 /// deletes a branch, so there would be nothing left to attach.
-async fn branched(lake: &Lake, name: &str, dir: &str) -> Option<String> {
+fn branched(lake: &Lake, name: &str, dir: &str, branch: crate::branch::Bases) -> Option<String> {
     let lakes = lake.attached.read().unwrap().clone();
-    let branch = lakes.iter().find(|(n, _)| n == name)?.1.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()??;
     let base = match branch.base == lake.url {
         true => crate::naming::lake_name(lake),
         false => lakes.iter().find(|(_, l)| l.url == branch.base)?.0.clone(), // (a base not attached here can't be named)
