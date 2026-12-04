@@ -536,18 +536,11 @@ lists the keys:
 |---|---|---|---|
 | `format` | text | columns | how a value is shown (currency, percent, accounting) |
 | `hierarchy` | columns, coarsest first: 'a > b; c > d' | tables and views | its drill levels, coarsest first, which dashboards and agents break a number down along |
-<<<<<<< HEAD
-| `instructions` | text | columns, tables, views and schemas | guidance for agents (only paid orders count; the fiscal year starts in April) |
-| `label` | text | columns, tables, views and schemas | the name people see (Net revenue) |
-| `over_time` | one of 'last', 'first' or 'avg' | measures | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
-| `private` | true or false | measures | a measure only the view's other measures read: queries, SELECT * and the listings (find, describe, MCP, the published metrics) don't show it |
-| `synonyms` | a list of text | columns, tables, views and schemas | other words people use for it, which find matches |
-=======
 | `instructions` | text | columns, tables, views, schemas and every other kind | guidance for agents (only paid orders count; the fiscal year starts in April) |
 | `label` | text | columns, tables, views, schemas and every other kind | the name people see (Net revenue) |
-| `over_time` | one of 'last', 'first' or 'avg' | columns | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
+| `over_time` | one of 'last', 'first' or 'avg' | measures | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
+| `private` | true or false | measures | a measure only the view's other measures read: queries, SELECT * and the listings (find, describe, MCP, the published metrics) don't show it |
 | `synonyms` | a list of text | columns, tables, views, schemas and every other kind | other words people use for it, which find matches |
->>>>>>> claude/l6-s3-across
 | `time` | a column | views | its time column, a dimension of the view: running and rolling totals (AT (WHERE day &lt;= CURRENT day)) take their periods from its calendar, so a period with no rows is still one |
 | `unit` | text | columns | what a number counts (USD, ms, orders) |
 {/* /about:options */}
