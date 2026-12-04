@@ -13600,7 +13600,7 @@ def idle_cost():
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     N = min(10_000, hard - 1_000)
-    CONN_MAX = 64 * 1024  # bytes per idle Postgres connection: first numbers, to be tightened once measured
+    CONN_MAX = 32 * 1024  # bytes per idle Postgres connection (12-04: 20,630 measured)
     SESSION_MAX = 16 * 1024  # bytes per idle session: first numbers, to be tightened once measured
     lake = new_lake()
     a = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 10}").start()
@@ -13633,6 +13633,32 @@ def idle_cost():
         idle_made = boss_q(f"CREATE USER idle PASSWORD '{PW}'")
         info["setup"] = [boss_made, idle_made]
 
+        # Sessions first (a node whose connections closed gives back memory as it goes, which would hide what they cost):
+        # N over one keep-alive HTTP connection, each named and made by one SET
+        boss_q("SET application_name = 'warm'")  # (one-time setup, not counted)
+        before_s = settled()
+        hc = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
+        made, refused = 0, []
+        try:
+            for i in range(N):
+                try:
+                    hc.request("POST", "/sql", f"SET application_name = 's{i}'".encode(), {"Authorization": boss, "x-pondra-session": f"idlecost{i:06d}"})
+                    r = hc.getresponse()
+                    r.read()
+                    if r.status == 200:
+                        made += 1
+                    else:
+                        refused.append(r.status)
+                except Exception as e:
+                    refused.append(str(e)[:200])
+                    break
+        finally:
+            hc.close()
+        after_s = settled()
+        per_session = (after_s - before_s) // N
+        info.update({"sessions made": made, "sessions refused": len(refused), "refusals": refused[:5],
+                     "before sessions MB": mb(before_s), "after sessions MB": mb(after_s), "bytes per idle session": per_session})
+
         pg_open().close()  # one-time setup, not counted
         before = settled()
         conns, err = [], None
@@ -13657,34 +13683,10 @@ def idle_cost():
         closed = settled()
         info.update({"before MB": mb(before), "after MB": mb(after), "closed MB": mb(closed), "bytes per idle connection": per_conn})
 
-        # Sessions: N over one keep-alive HTTP connection, each named and made by one SET
-        before_s = settled()
-        hc = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
-        made, refused = 0, []
-        try:
-            for i in range(N):
-                try:
-                    hc.request("POST", "/sql", f"SET application_name = 's{i}'".encode(), {"Authorization": boss, "x-pondra-session": f"idlecost{i:06d}"})
-                    r = hc.getresponse()
-                    r.read()
-                    if r.status == 200:
-                        made += 1
-                    else:
-                        refused.append(r.status)
-                except Exception as e:
-                    refused.append(str(e)[:200])
-                    break
-        finally:
-            hc.close()
-        after_s = settled()
-        per_session = (after_s - before_s) // N
-        info.update({"sessions made": made, "sessions refused": len(refused), "refusals": refused[:5],
-                     "before sessions MB": mb(before_s), "after sessions MB": mb(after_s), "bytes per idle session": per_session})
-
         checks = {
             f"{N} idle Postgres connections open and are held at once": opened == N,
             "the node answers a query while they are all open": answer_open == [{"x": 1}],
-            "an idle Postgres connection costs under 64 KiB of the node's memory": per_conn < CONN_MAX,
+            "an idle Postgres connection costs under 32 KiB of the node's memory": per_conn < CONN_MAX,
             f"{N} idle sessions are made over HTTP, each by one SET": made == N,
             "an idle session costs under 16 KiB of the node's memory": per_session < SESSION_MAX,
         }
