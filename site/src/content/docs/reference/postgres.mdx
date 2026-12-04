@@ -117,12 +117,12 @@ psql "postgresql://admin@localhost:5432/lake" -c "SHOW TABLES" -c "DESCRIBE orde
  lake          | information_schema | parameters  | VIEW
 (8 rows)
 
- column_name | data_type     | is_nullable 
--------------+---------------+-------------
- id          | Int64         | YES
- item        | Utf8View      | YES
- amount      | Float64       | YES
- ts          | Timestamp(µs) | YES
+ column_name | data_type | is_nullable 
+-------------+-----------+-------------
+ id          | BIGINT    | YES
+ item        | VARCHAR   | YES
+ amount      | DOUBLE    | YES
+ ts          | TIMESTAMP | YES
 (4 rows)
 ```
 
