@@ -29,10 +29,8 @@ pub fn router(app: App) -> Router {
         .route("/tier", post(tier_now))
         .route("/cluster/ddl", post(ddl))
         .route("/cluster/change", post(change))
-        .route("/cluster/txn", post(|State(app): State<App>, Json(c): Json<crate::txn::Commit>| async move {
-            let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
-            Ok::<_, E>(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, c).await?))
-        }))
+        .route("/cluster/txn", post(txn))
+        .route("/cluster/txn/kept", post(txn)) // (one that makes, drops, alters or renames tables, or holds a keyed COPY's rows: `txn::Commit::kept`)
         .route("/cluster/checked", post(|State(app): State<App>, body: Bytes| async move {
             let seq = app.seq.clone().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
             let (table, src, batch) = crate::constraints::decode(body)?;
@@ -1109,6 +1107,12 @@ async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(mut
 }
 
 /// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job]`.
+/// Leader: a transaction's writes from a follower, one commit (ADR-036 §5).
+async fn txn(State(app): State<App>, Json(c): Json<crate::txn::Commit>) -> Result<Json<Value>, E> {
+    let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
+    Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, c).await?))
+}
+
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((sql, job, sent)): Json<(String, String, crate::change::Sent)>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;

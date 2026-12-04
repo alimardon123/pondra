@@ -2766,6 +2766,16 @@ pub struct Commit {
     pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
 }
 
+impl Commit {
+    /// Does it carry what a leader before step 10 drops unread (serde skips fields it doesn't know): tables made, dropped,
+    /// altered or renamed, or a keyed COPY's rows? Such a commit goes by a route and an inbox kind of its own
+    /// (`write::Request::http`), which an older leader refuses, rather than committing the rest and answering that it
+    /// committed all (ADR-039: a rolling upgrade moves the leader last).
+    pub fn kept(&self) -> bool {
+        !(self.made.is_empty() && self.dropped.is_empty() && self.altered.is_empty() && self.renamed.is_empty() && self.loads.is_empty())
+    }
+}
+
 /// The batches that have rows, in one schema: what a commit's rows are, sent as IPC or handed over (`commit`).
 fn unified(b: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
     let b: Vec<RecordBatch> = b.iter().filter(|b| b.num_rows() > 0).cloned().collect();
@@ -3448,6 +3458,22 @@ pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A commit that makes, drops, alters or renames tables, or holds a keyed COPY's rows, goes by a route and an inbox kind of
+    /// its own, which a leader before step 10 doesn't know and refuses (12-04 audit H1); one of rows alone goes as before.
+    #[test]
+    fn a_commit_an_older_leader_would_drop_part_of_goes_where_it_is_refused() -> Result<()> {
+        let plain: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]]}"#)?;
+        let kept: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "made": [["t", "{}"]]}"#)?;
+        assert!(!plain.kept() && kept.kept());
+        let (plain, kept) = (crate::write::Request::Txn(plain), crate::write::Request::Txn(kept));
+        assert_eq!((plain.http()?.0, plain.inbox()?.0), ("/cluster/txn".to_string(), "txn".to_string()), "as a leader of any release takes it");
+        assert_eq!((kept.http()?.0, kept.inbox()?.0), ("/cluster/txn/kept".to_string(), "txn-kept".to_string()));
+        let (kind, body) = kept.inbox()?;
+        let crate::write::Request::Txn(back) = crate::write::Request::from_inbox(&kind, body.into())? else { panic!("a commit") };
+        assert_eq!(back.made, vec![("t".to_string(), "{}".to_string())], "this release's leader reads it whole");
+        Ok(())
+    }
 
     #[test]
     fn a_drop_is_of_the_table_it_read_whatever_its_rows_or_columns_became() {

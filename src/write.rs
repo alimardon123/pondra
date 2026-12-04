@@ -2855,7 +2855,7 @@ impl Request {
             Request::Ddl(d) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
             Request::Change(sql, job, sent) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
-            Request::Txn(c) => ("/cluster/txn".into(), serde_json::to_vec(c)?),
+            Request::Txn(c) => (if c.kept() { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(c)?),
         })
     }
 
@@ -2867,7 +2867,7 @@ impl Request {
             Request::Ddl(_) => ("ddl".into(), self.http()?.1),
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
-            Request::Txn(_) => ("txn".into(), self.http()?.1),
+            Request::Txn(c) => (if c.kept() { "txn-kept" } else { "txn" }.into(), self.http()?.1),
         })
     }
 
@@ -2877,7 +2877,7 @@ impl Request {
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
             "ddl" => Request::Ddl(serde_json::from_slice(&body)?),
-            "txn" => Request::Txn(serde_json::from_slice(&body)?),
+            "txn" | "txn-kept" => Request::Txn(serde_json::from_slice(&body)?),
             "change" => {
                 let (sql, job, sent): (String, String, crate::change::Sent) = serde_json::from_slice(&body)?;
                 Request::Change(sql, job, sent)
@@ -3258,7 +3258,7 @@ pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { 
 /// (`auth::AS_USER`). Never to another lake's: it has users of its own.
 async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>) -> Result<Value> {
     let (path, body) = r.http()?;
-    let mut call = crate::dial::Call::post(path, body).as_json();
+    let mut call = crate::dial::Call::post(path.clone(), body).as_json();
     if let Ok(k) = BEARER.try_with(|k| k.clone()) {
         call = call.bearer(k); // (a branch's key, sent as this request's own Authorization)
     }
@@ -3268,6 +3268,11 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     let res = crate::dial::call(node, addr, call).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
+    }
+    if res.status == 404 && res.sqlstate.is_none() {
+        // (no route: an older release, as in a rolling upgrade, which moves the leader last (ADR-039); it refuses a request it
+        // can't carry out whole rather than dropping what it doesn't know: `txn::Commit::kept`)
+        bail!("the leader at {addr} runs an older release, which doesn't take {path}: nothing was written; try again once it runs this one");
     }
     if !res.ok() {
         // (the leader's refusal keeps its SQLSTATE: a follower's client tells it apart as the leader's would)

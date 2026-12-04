@@ -19040,13 +19040,16 @@ def waits():
     # REPEATABLE READ's reads hold after tier rounds move later commits' rows into files (12-02: they were read once moved,
     # round7's N3 under load): a key another session updated, a scan of its table, and an append table's new row, read again
     # after 2 s of 0.5 s rounds. On the leader with the snapshot's rows in files already and with them still in the log
-    # (tiered with the update: the old version in the table's past), and through the follower. Its COMMIT is taken.
+    # (tiered with the update: the old version in the table's past), and through the follower. A write's read holds too
+    # (12-04 audit H2): an INSERT … SELECT copies the snapshot's rows, and an UPDATE of a key nobody else changed is taken
+    # (not 40001). Its COMMIT is taken.
     held = {}
     for door, port, settle in (("leader", pga, True), ("leader, rows in the log", pga, False), ("follower", pgb, False)):
         tag = door.split(",")[0] + ("_log" if not settle else "")
-        kt, apt, c0 = f"rr_k_{tag}", f"rr_a_{tag}", pg()
+        kt, apt, ct, c0 = f"rr_k_{tag}", f"rr_a_{tag}", f"rr_c_{tag}", pg()
         c0.execute(f"CREATE TABLE {kt} (id BIGINT PRIMARY KEY, v BIGINT)"); c0.execute(f"INSERT INTO {kt} VALUES (1, 0), (2, 0)")
         c0.execute(f"CREATE TABLE {apt} (id BIGINT, v BIGINT)"); c0.execute(f"INSERT INTO {apt} VALUES (1, 0), (2, 0)")
+        c0.execute(f"CREATE TABLE {ct} (id BIGINT, v BIGINT)")
         if settle:
             time.sleep(1.5)
         cr = pg(port)
@@ -19059,10 +19062,18 @@ def waits():
         before = read()
         c0.execute(f"UPDATE {kt} SET v = 5 WHERE id = 2"); c0.execute(f"INSERT INTO {apt} VALUES (3, 7)")
         time.sleep(2)
-        held[door] = {"before": before, "after": read(), "commit": code(cr, "COMMIT")}
+        after = read()
+        wrote = {"insert select": code(cr, f"INSERT INTO {ct} SELECT id, v FROM {apt}"), "update": code(cr, f"UPDATE {kt} SET v = 1 WHERE id = 1")}
+        try:
+            copied = tuple(cr.execute(f"SELECT count(*), sum(v) FROM {ct}").fetchone())
+        except psycopg.Error as e:
+            copied = (getattr(e, "sqlstate", None), str(e)[:120])
+        held[door] = {"before": before, "after": after, "wrote": wrote, "copied": copied, "commit": code(cr, "COMMIT")}
     info["rr_tiered"] = held
     checks["REPEATABLE READ: a key another session updated, its table's sum and an append table's new row read as at the snapshot after tier rounds moved them into files (leader, rows in files or the log; follower)"] = \
         all(h["before"] == h["after"] == (0, 0, (2, 0)) and h["commit"] == "ok" for h in held.values())
+    checks["REPEATABLE READ: a write's read holds the snapshot too: INSERT … SELECT copies the snapshot's 2 rows, not the newer one, and an UPDATE of a key nobody else changed is taken"] = \
+        all(h["wrote"] == {"insert select": "ok", "update": "ok"} and h["copied"] == (2, 0) for h in held.values())
 
     # Each waiting for the other's row: the loop is refused at once; the other goes on when it ends.
     c1.execute("BEGIN"); c1.execute("UPDATE accounts SET balance = balance + 1 WHERE id = 10")
