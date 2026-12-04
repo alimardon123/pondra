@@ -373,7 +373,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         None => {}
     }
     lake.node.trace("followers' changes recovered");
-    let lock: Arc<tokio::sync::Mutex<()>> = Default::default(); // (the lake's: everything that rewrites table metadata)
+    let lock: Arc<crate::lake_lock::LakeLock> = Default::default(); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
     if leader && lives {
         lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
@@ -975,6 +975,41 @@ mod tests {
         let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
         let app = super::start_app(lake, alone, None, &super::Start::default()).await.unwrap();
         (app, marks)
+    }
+
+    /// One name for each type (pcli1202 C2, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS` and `information_schema.columns`
+    /// name a table's column types by their SQL names, as an answer's header does, and each is a name `CAST` takes: cast
+    /// to the names `DESCRIBE` said, the columns are described by the same names again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_type_is_described_by_a_name_cast_takes() {
+        use datafusion::arrow::array::AsArray;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node);
+            // (`VECTOR(3)` is the SQL door's word for `REAL[3]`, `friendly::spell`, which a statement here doesn't pass through)
+            let types = ["INT", "BIGINT", "SMALLINT", "TINYINT", "VARCHAR", "DOUBLE", "REAL", "DECIMAL(10, 2)", "DATE", "TIME", "TIMESTAMP",
+                "TIMESTAMP WITH TIME ZONE", "BOOLEAN", "BYTEA", "INTERVAL", "INT[]", "VARCHAR[]", "REAL[3]", "STRUCT<a INT, \"B\" VARCHAR>"];
+            let shown = |t: &str| if t == "REAL[3]" { "VECTOR(3)".to_string() } else { t.to_string() };
+            let named = |i: usize| format!("c{i}");
+            let columns = types.iter().enumerate().map(|(i, t)| format!("{} {t}", named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE TABLE every ({columns})")).await.unwrap_or_else(|e| panic!("{columns}: {e:#}"));
+            let expected: Vec<(String, String)> = types.iter().enumerate().map(|(i, t)| (named(i), shown(t))).collect();
+            let pairs = |b: Vec<datafusion::arrow::array::RecordBatch>, n: usize, t: usize| -> Vec<(String, String)> {
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(n).as_string::<i32>().value(i).to_string(), b.column(t).as_string::<i32>().value(i).to_string()))).collect()
+            };
+            let ask = |sql: &'static str| app.query(sql, Some("0"), &node.scope);
+            assert_eq!(pairs(ask("DESCRIBE every").await.unwrap(), 0, 1), expected, "DESCRIBE");
+            assert_eq!(pairs(ask("SHOW COLUMNS FROM every").await.unwrap(), 3, 4), expected, "SHOW COLUMNS");
+            let listed = ask("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'every' ORDER BY ordinal_position").await.unwrap();
+            assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
+            let casts = types.iter().enumerate().map(|(i, t)| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE VIEW cast_back AS SELECT {casts} FROM every")).await.unwrap_or_else(|e| panic!("{casts}: {e:#}"));
+            // (a query's bare TIMESTAMP is DataFusion's, nanoseconds: named so, as `TIMESTAMP(9)`, which casts back to itself)
+            let nanos: Vec<(String, String)> = expected.iter().map(|(c, t)| (c.clone(), t.replacen("TIMESTAMP", "TIMESTAMP(9)", 1))).collect();
+            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), nanos, "each name cast back");
+        })
+        .await;
     }
 
     /// V4 of the views design (his yes 12-02): a view read AT (…) is its query as it is now, each table and view in it read

@@ -684,7 +684,7 @@ pub struct Sequencer {
 /// commits pause, so writers slow to what tiering sustains instead of memory growing.
 pub struct Pace {
     pub rows: u64,
-    pub lock: Arc<tokio::sync::Mutex<()>>, // the lake's, which tiering takes (`App::tier_all`)
+    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
 }
 
 /// While kept, a tiering round holds the lake's lock (`Sequencer::tiering`).
@@ -1378,7 +1378,7 @@ fn stamp_file(d: &mut DataFile, seg: u64, ms: u64) {
 
 // ---------------------------------------------------------------- encoding
 
-/// Batches as one Arrow IPC stream, ZSTD-compressed unless they hold under 1 KB of values: a row or
+/// Batches as one Arrow IPC stream, ZSTD-compressed unless they hold under 1 KB of values (or a page writes them): a row or
 /// two doesn't compress (Arrow then writes its buffers as they are anyway), and each stream makes a
 /// ZSTD context of its own, which cost a one-row batch 28–45 µs against 3–5 µs written plain. A batch
 /// is cut into a row slice per `SLICE` bytes of values, up to the node's partitions, and the slices are encoded
@@ -1413,7 +1413,10 @@ fn slices_here() -> usize {
 /// dictionaries, which a reader takes as replacements of the first.
 pub(crate) fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
     let values: usize = batches.iter().map(values_of).fold(0, usize::saturating_add);
-    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024).then_some(CompressionType::ZSTD))?;
+    // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
+    // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
+    // as for a page's spill, `optimize.rs`)
+    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024 && usize::BITS == 64).then_some(CompressionType::ZSTD))?;
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};

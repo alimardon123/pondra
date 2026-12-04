@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use crate::text::{first_word, head, ident, object};
 use crate::file_formats::{TableFileFormat, TableWriter};
 pub(crate) use crate::rules::fit::{by_position, implicit};
@@ -2893,7 +2892,7 @@ impl Request {
 
 /// Leader: record one request (from the inbox, or a `pondra sql` leading for a moment). What it plans is the node's own
 /// (`Principal::node()`): a guest's request through the inbox, which its own node planned for its asker, or the program's.
-pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &Mutex<()>, req: Request) -> Result<Value> {
+pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, req: Request) -> Result<Value> {
     let by = &crate::auth::Principal::node();
     if crate::backup::frozen(lake) && !crate::backup::allowed(&req) {
         return Err(crate::backup::refused(Some(&lake.url))); // (a backup takes its runs and its clones' pins: ADR-070)
@@ -3202,7 +3201,7 @@ pub async fn reserve(lake: &Lake) -> Option<crate::log::Reserved> {
 /// Send a request to the leader over HTTP.
 /// A DDL statement on the leader, under the lake's lock; REFRESH takes it itself, once it has read
 /// its base (`branch::refresh`), and REFRESH MATERIALIZED VIEW waits without it for the view's run.
-pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &Mutex<()>, d: crate::ddl::Ddl, by: &crate::auth::Principal) -> Result<Value> {
+pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal) -> Result<Value> {
     match d {
         crate::ddl::Ddl::Refresh { database, tables } => crate::branch::refresh(lake, seq, lock, database, tables, by).await,
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
@@ -3344,7 +3343,7 @@ async fn led(dir: &str, term: u64, req: &mut Option<Request>, node: &Arc<NodeSta
         let _ = lake.cat.close().await; // (refused, it leads nothing: no writer of ours stays for the next leader to fence)
         return Err(e);
     }
-    let (seq, lock) = (Sequencer::start(lake.clone(), None).await?, Mutex::new(()));
+    let (seq, lock) = (Sequencer::start(lake.clone(), None).await?, crate::lake_lock::LakeLock::default());
     let out = match req.take() {
         Some(r) => {
             let flush = matches!(r, Request::Flush(_));
