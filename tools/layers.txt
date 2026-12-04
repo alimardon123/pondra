@@ -156,6 +156,7 @@ late_rows engine
 layout engine
 learned engine
 lifted engine
+type_names engine
 literals engine
 locks engine
 median engine

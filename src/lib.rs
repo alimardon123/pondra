@@ -139,6 +139,7 @@ mod pg_casts;
 mod pg_trace;
 pub mod pg_bytea;
 mod lifted;
+mod type_names;
 mod one_row;
 mod set_all;
 mod optimize;
