@@ -8172,8 +8172,8 @@ def rewrites():
     ids, rows it rewrote get new ones (Iceberg v2's rule: a delete and an insert); an overwrite
     with a filter (a delete's snapshot and an append's, in one commit); the files taken out gone
     after --retain-secs; the stale rule: a row still in the log when the writer read the table
-    gets it 409, and its DELETE, done again, takes that row too; refused by name: a change a view
-    of the table can't take back (`followers`: those it can). Schema changes (PyIceberg's update_schema): a column added, renamed, widened and
+    gets it 409, and its DELETE, done again, takes that row too; a change a view of the table
+    can't take back by itself (no count) goes through, the view working its groups out again. Schema changes (PyIceberg's update_schema): a column added, renamed, widened and
     dropped, each an ALTER TABLE; a required column added refused."""
     import deltalake, pyarrow as pa
     from pyiceberg.catalog import load_catalog
@@ -8219,8 +8219,9 @@ def rewrites():
     q("CHECKPOINT")
     until(lambda: _try(lambda: cat.load_table("default.s").scan().to_arrow().num_rows), 2, 20)
     followed = _raises_text(lambda: cat.load_table("default.s").delete("region = 'eu'"))
-    checks["refused by name: a change to a table a view follows that can't take it back (no count to drop the groups it empties)"] = "count(*)" in followed \
-        and q("SELECT count(*) AS n FROM s") == [{"n": 2}]
+    checks["a change to a table a view follows that can't take it back by itself (no count to drop the groups it empties): the view works its groups out again"] = \
+        followed == "" and q("SELECT count(*) AS n FROM s") == [{"n": 1}] \
+        and until(lambda: q("SELECT region, total FROM per_region ORDER BY region"), [{"region": "us", "total": 2.0}], 20) == [{"region": "us", "total": 2.0}]
     q("CREATE TABLE u (id INT, name VARCHAR) WITH (publish = 'iceberg')")
     q("INSERT INTO u VALUES (1, 'a')")
     q("CHECKPOINT")
