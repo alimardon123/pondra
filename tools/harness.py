@@ -18397,7 +18397,7 @@ def begin():
     # under the old name has none)
     txf = {}
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
-        dsn, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}_txf_{door}_{tag}"
+        at, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}_txf_{door}_{tag}"
         for n, made in (("t", "(a INT)"), ("r", "(a INT)"), ("d", "(a INT, b INT)")):
             q(f"CREATE TABLE {t(n)} {made}", hp)
         q(f"CREATE INDEX {t('ti')} ON {t('t')} (a)", hp)
@@ -18409,7 +18409,7 @@ def begin():
             return (sorted(tuple(x) for x in conn.execute(f"SELECT indexname, tablename FROM pg_indexes WHERE tablename LIKE '%_txf_{door}_{tag}'").fetchall()),
                     [conn.execute(f"SELECT obj_description('{t(n)}'::regclass)").fetchone()[0] for n in ("t", "r", "d")])
         r = {}
-        with psycopg.connect(dsn, autocommit=True) as c, psycopg.connect(dsn, autocommit=True) as o:
+        with psycopg.connect(at, autocommit=True) as c, psycopg.connect(at, autocommit=True) as o:
             before = snap(o)
             c.execute("BEGIN")
             c.execute(f"DROP TABLE {t('t')}")
