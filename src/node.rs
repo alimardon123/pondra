@@ -1077,6 +1077,31 @@ mod tests {
             let twice = format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN top AT (VERSION => {first}) AS x ON t.id = x.id ORDER BY t.id");
             let then = format!("({})", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
             assert_eq!(rows(twice).await, rows(format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN {then} AS x ON t.id = x.id ORDER BY t.id")).await);
+            // (V4 piece 2: a subquery and a CTE read AT (…) as their tables were then, a view in one too)
+            let joined = "SELECT a.id, a.v + b.w AS s FROM a JOIN b ON a.id = b.id WHERE a.v > 0";
+            for (v, ms) in &seen {
+                let want = rows(written(&format!("VERSION => {v}"))).await;
+                assert_eq!(rows(format!("SELECT id, s FROM ({joined}) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a subquery as of version {v}");
+                let then = format!("({})", written(&format!("VERSION => {v}")).replace(" ORDER BY id", ""));
+                let now = |q: &str| format!("SELECT q.id, q.s, b.w FROM b JOIN {q} AS q ON b.id = q.id ORDER BY q.id");
+                assert_eq!(rows(now(&format!("({joined}) AT (TIMESTAMP => to_timestamp_millis({ms}))"))).await, rows(now(&then)).await, "joined to a table as it is, by the time after version {v}");
+                let cte = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id), q AS (SELECT id, v + w AS s FROM j WHERE v > 0) SELECT id, s FROM q AT (VERSION => {v}) ORDER BY id");
+                assert_eq!(rows(cte).await, want, "a CTE, and the CTE it reads, as of version {v}");
+                let around = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id) SELECT id, s FROM (SELECT id, v + w AS s FROM j WHERE v > 0) AT (VERSION => {v}) AS q ORDER BY id");
+                assert_eq!(rows(around).await, want, "a subquery reading the query's CTE, as of version {v}");
+                assert_eq!(rows(format!("SELECT id, s FROM (SELECT * FROM top) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a view in a subquery as of version {v}");
+            }
+            // (a table's own AT in one wins, and a view's own AT; a CTE named as a table reads the table in its own query)
+            let own = format!("SELECT * FROM (SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id) AT (VERSION => {last}) AS q ORDER BY id");
+            assert_eq!(rows(own).await, rows(held(&format!("VERSION => {last}"))).await);
+            let views = format!("SELECT * FROM (SELECT * FROM held AT (VERSION => {})) AT (VERSION => {last}) AS q ORDER BY id", seen[2].0);
+            assert_eq!(rows(views).await, rows(held(&format!("VERSION => {}", seen[2].0))).await, "the view's own moment");
+            let shadow = format!("WITH a AS (SELECT * FROM a AT (VERSION => {first})) SELECT id, v FROM a AT (VERSION => {last}) ORDER BY id");
+            assert_eq!(rows(shadow).await, rows(format!("SELECT id, v FROM a AT (VERSION => {first}) ORDER BY id")).await);
+            // (the subquery and one of its tables read by the query too, in one query: each by a name of its own)
+            let both = format!("SELECT q.id, q.s, a.v FROM ({joined}) AT (VERSION => {first}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id");
+            let inline = format!("SELECT q.id, q.s, a.v FROM ({}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(both).await, rows(inline).await);
             // (one its reader holds nothing on: none, as a plain read says)
             let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
             assert!(e.contains("no table nothing_here"), "{e}");
