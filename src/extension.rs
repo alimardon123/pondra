@@ -876,7 +876,7 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         lists.add(crate::lists::More { list: "statements", rows: statement_rows });
         r.section_mut::<crate::records::Prefixes>().add(PREFIXES);
         #[cfg(not(target_arch = "wasm32"))]
-        r.section_mut::<crate::statements::Installs>().set(ask, keep_object);
+        r.section_mut::<crate::statements::Installs>().set(asked::ask, keep_object, asked::claims);
     },
 };
 
@@ -884,34 +884,50 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
 #[cfg(feature = "lake")]
 const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "xo/", owner: "extension", holds: "an installed extension's objects: xo/<extension>/<kind>/<name>, each a definition its kind's schema checked" }];
 
-/// The statement `sql` is, if a lake's installed extension adds it (`statements::Installs::ask`): the entry whose words
-/// begin it, the longest where two do. Run on its own, by an admin (until 15-3's grants): the extension's part is asked
-/// what it means (`Loaded::statement`), and its answer carried out as the caller (`answered`).
+/// The lake's installed statements, asked of on the node (`statements::Installs`), off the page: a page runs no
+/// extension's part.
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-fn ask<'a>(app: &'a crate::app::App, sql: &'a str, who: &'a crate::routines::Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Option<crate::answer::Answer>>> {
-    Box::pin(async move {
-        let installed = listed(&app.lake).await?;
+mod asked {
+    use super::*;
+
+    /// The installed statement `sql` is: its extension, its record and its entry, the one with the most words where two begin
+    /// it.
+    pub(super) fn found<'i>(installed: &'i [(String, Installed)], sql: &str) -> Option<(&'i String, &'i Installed, &'i StatementAdded)> {
         if installed.iter().all(|(_, r)| r.statements.is_empty()) {
-            return Ok(None);
+            return None;
         }
-        let Some(said) = crate::words::Words::of(sql) else { return Ok(None) };
-        let found = installed.iter().flat_map(|(n, r)| r.statements.iter().map(move |s| (n, r, s))).filter(|(_, _, s)| said.begins(&s.words.iter().map(String::as_str).collect::<Vec<_>>())).max_by_key(|(_, _, s)| s.words.len());
-        let Some((name, r, s)) = found else { return Ok(None) };
-        let words = s.words.join(" ");
-        if crate::txn::open() {
-            return Err(coded("0A000", format!("{words} is the extension {name}'s, and runs on its own: not inside BEGIN … COMMIT")));
-        }
-        if who.role < crate::auth::Role::Admin {
-            return Err(coded("42501", format!("{words} is the extension {name}'s: an admin runs it")));
-        }
-        if who.depth >= 16 {
-            return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
-        }
-        let part = part(&app.lake, name, r).await?;
-        let (text, w) = (sql.to_string(), words.clone());
-        let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
-        answered(app, name, r, &words, sql, answer, who, job).await.map(Some)
-    })
+        let said = crate::words::Words::of(sql)?;
+        installed.iter().flat_map(|(n, r)| r.statements.iter().map(move |s| (n, r, s))).filter(|(_, _, s)| said.begins(&s.words.iter().map(String::as_str).collect::<Vec<_>>())).max_by_key(|(_, _, s)| s.words.len())
+    }
+
+    /// `statements::Installs`' claims: whether `sql` is one of the lake's installed statements.
+    pub(super) fn claims<'a>(lake: &'a Lake, sql: &'a str) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move { Ok(found(&listed(lake).await?, sql).is_some()) })
+    }
+
+    /// The statement `sql` is, if a lake's installed extension adds it (`statements::Installs::ask`): the entry whose words
+    /// begin it, the longest where two do. Run on its own, by an admin (until 15-3's grants): the extension's part is asked
+    /// what it means (`Loaded::statement`), and its answer carried out as the caller (`answered`).
+    pub(super) fn ask<'a>(app: &'a crate::app::App, sql: &'a str, who: &'a crate::routines::Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Option<crate::answer::Answer>>> {
+        Box::pin(async move {
+            let installed = listed(&app.lake).await?;
+            let Some((name, r, s)) = found(&installed, sql) else { return Ok(None) };
+            let words = s.words.join(" ");
+            if crate::txn::open() {
+                return Err(coded("0A000", format!("{words} is the extension {name}'s, and runs on its own: not inside BEGIN … COMMIT")));
+            }
+            if who.role < crate::auth::Role::Admin {
+                return Err(coded("42501", format!("{words} is the extension {name}'s: an admin runs it")));
+            }
+            if who.depth >= 16 {
+                return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
+            }
+            let part = part(&app.lake, name, r).await?;
+            let (text, w) = (sql.to_string(), words.clone());
+            let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
+            answered(app, name, r, &words, sql, answer, who, job).await.map(Some)
+        })
+    }
 }
 
 /// What an extension's statement answered, carried out as its caller: `{"sql": […]}` run in order through

@@ -22425,7 +22425,7 @@ def extensions():
         q(f"INSTALL widgets FROM '{fixtures}/widgets-0.1.wasm'")
         kinds = lambda: q("SELECT kind, statements FROM pondra.kinds WHERE kind = 'widget'", 1)
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
-            until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET"}]
+            until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
         checks["its statements are in pondra.statements, each an admin's"] = \
             [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "admin"), ("DROP WIDGET", "admin"), ("LOG WIDGET", "admin")]

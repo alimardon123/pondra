@@ -319,7 +319,7 @@ fn matched_in(r: &Registry, sql: &str) -> Option<crate::write::Stmt> {
 /// lake's extensions are its own records (`xt/`), and one process serves several lakes. The extension host gives it
 /// (`extension::EXT_HOST`); a build without one has none, and such a statement fails as unknown, as before.
 #[derive(Default)]
-pub struct Installs(Option<(Ask, Keep)>);
+pub struct Installs(Option<(Ask, Keep, Claims)>);
 
 /// On the node the statement reached, when no core or built-in entry takes it (the core's are read first, so a later
 /// release's words win): its answer, or None when no installed extension's words begin it either.
@@ -329,15 +329,38 @@ pub type Ask = for<'a> fn(&'a crate::app::App, &'a str, &'a crate::routines::Who
 /// are `INSTALLED`).
 pub type Keep = for<'a> fn(&'a Lake, Value) -> BoxFuture<'a, Result<Value>>;
 
+/// Whether an installed extension of the lake adds a statement that begins the text: a door then runs it as a statement
+/// (`routines::one`, `Ask`), never as a query it would plan (`statement::plain_of`).
+pub type Claims = for<'a> fn(&'a Lake, &'a str) -> BoxFuture<'a, Result<bool>>;
+
 impl Section for Installs {
     const NAME: &'static str = "installed statements";
 }
 
 impl Installs {
-    /// The host's two: one host of installed extensions in a build.
-    pub fn set(&mut self, ask: Ask, keep: Keep) {
+    /// The host's three: one host of installed extensions in a build.
+    pub fn set(&mut self, ask: Ask, keep: Keep, claims: Claims) {
         assert!(self.0.is_none(), "two hosts of installed extensions");
-        self.0 = Some((ask, keep));
+        self.0 = Some((ask, keep, claims));
+    }
+}
+
+/// Whether the statement a word begins may be an installed extension's: not one whose first word is the core's alone
+/// (`SELECT`, `INSERT`, …: the core reads every statement that begins so), and a build with a host of them.
+fn may_be_installed(r: &Registry, sql: &str) -> Option<(Ask, Keep, Claims)> {
+    let first = crate::text::head(sql).to_ascii_uppercase();
+    if CORE_WORDS.iter().any(|c| c.len() == 1 && c[0] == first) {
+        return None;
+    }
+    r.find::<Installs>().and_then(|i| i.0)
+}
+
+/// Whether `sql` is a statement an installed extension of the lake adds (`Installs`' claims), so a door doesn't plan it
+/// as a query. A query (its first word the core's alone) is never asked about.
+pub(crate) async fn claimed(lake: &Lake, sql: &str) -> Result<bool> {
+    match may_be_installed(crate::registry::get(), sql) {
+        Some((_, _, claims)) => claims(lake, sql).await,
+        None => Ok(false),
     }
 }
 
@@ -348,12 +371,8 @@ pub const INSTALLED: &str = "INSTALLED";
 /// `routines::one` only after `write::parse` takes nothing, and never for a statement whose first word is the core's alone
 /// (`SELECT`, `INSERT`, …: the core reads every statement that begins so).
 pub(crate) async fn installed(app: &crate::app::App, sql: &str, who: &crate::routines::Who, job: Option<String>) -> Result<Option<crate::answer::Answer>> {
-    let first = crate::text::head(sql).to_ascii_uppercase();
-    if CORE_WORDS.iter().any(|c| c.len() == 1 && c[0] == first) {
-        return Ok(None);
-    }
-    match crate::registry::get().find::<Installs>().and_then(|i| i.0) {
-        Some((ask, _)) => ask(app, sql, who, job).await,
+    match may_be_installed(crate::registry::get(), sql) {
+        Some((ask, ..)) => ask(app, sql, who, job).await,
         None => Ok(None),
     }
 }
@@ -365,7 +384,7 @@ pub(crate) async fn carry_out(lake: &Lake, words: &str, tree: Value) -> Result<V
 
 async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value) -> Result<Value> {
     if words == INSTALLED {
-        let (_, keep) = r.find::<Installs>().and_then(|i| i.0).context("this node's build has no host of installed extensions")?;
+        let (_, keep, _) = r.find::<Installs>().and_then(|i| i.0).context("this node's build has no host of installed extensions")?;
         return keep(lake, tree).await;
     }
     // (a node of another build sent it: its extensions aren't all this one's)
