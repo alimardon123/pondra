@@ -1791,7 +1791,7 @@ mod tests {
             ..Default::default()
         };
         meta.files = vec![file("a", "2024-01-31", Some("d")), file("b", "2024-01-31", None), file("c", "2024-02-01", Some("d2"))];
-        let (_, state) = publish(&lake, "t", &meta, None).await.unwrap().unwrap();
+        let (_, state) = publish(&lake, "t", &meta, None, 1).await.unwrap().unwrap();
         let st: Published = serde_json::from_slice(&state).unwrap();
         let layout = Layout::of(&meta);
         let parts = in_step(&lake, "t", &meta, &st).await.unwrap().expect("the record is the version's");
