@@ -60,7 +60,10 @@ Spark's `array_insert(arr, pos, value)` is `spark_array_insert`: a negative `pos
 element), and past either end the array is padded with NULLs. Spark's `months_between(t1, t2[, roundOff])` is
 `spark_months_between`, as Spark answers it in UTC, and its `sequence(start, stop[, step])` of whole numbers is
 `spark_sequence`. Its `make_timestamp` family is `spark_make_timestamp`, `spark_try_make_timestamp`, and the `_ltz` and `_ntz`
-forms likewise.
+forms likewise. Its `to_csv(struct)`, `from_csv(text, 'a INT, b STRING')` and `schema_of_csv(text)` are `spark_to_csv`,
+`spark_from_csv` and `spark_schema_of_csv`, with Spark's CSV defaults (a quote in a quoted field written `\"`, an empty field
+read as NULL) and its options as a last map argument (`map('sep', ';')`); a `spark_schema_of_csv` of a literal is written as
+its schema before the query is planned, as `schema_of_xml`'s is.
 Spark's `raise_error(message)` and `assert_true(condition, message)` are `spark_raise_error` and `spark_assert_true`:
 NULL, or the query fails with the message (`assert_true` where its condition is false or NULL).
 Spark's `sentences(text[, language[, country]])` is `spark_sentences`: the text's sentences, each an array of its words.
