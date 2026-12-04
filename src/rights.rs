@@ -840,7 +840,7 @@ mod tests {
                 Grant { privilege: Privilege::Insert, on: On::Table("t".into()), columns: vec![], rows: None },
             ]);
             a.limits = crate::users::Limits { to_branch: Some(true), read_only: read_only.then_some(true), ..Default::default() };
-            a.branch = a.limits.writes_to_branch().then(|| crate::users::Home { name: crate::agent::branch_name("Bot"), base: "/lake".into() }); // (as `users::principal_with` sets it)
+            a.branch = a.limits.writes_to_branch().then(|| crate::users::Home { name: crate::agent::branch_name("Bot"), base: "/lake".into(), lake: std::sync::Weak::new() }); // (as `users::principal_with` sets it)
             Principal { name: "Bot".into(), scope: Scope::granted(Arc::new(a)), ..Principal::of(Role::Write) }.asking()
         };
         let bot = agent(false);

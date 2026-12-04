@@ -13911,6 +13911,172 @@ def agent_branch():
     return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it, READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
+def agent_borrow():
+    """A role option `BORROW SECRETS` (step 6 piece 6e): a user under `WRITES TO BRANCH` writes to its own branch, `bot_agent`, a clone
+    of main made when it signs in, and its table names resolve there. The clone copies connections but never secrets, so on the agent's
+    branch a connection is always its base's definition and secret, never the branch's copy: its secret signs only under BORROW SECRETS,
+    the agent's READ ON CONNECTION is checked at each use, and the store is read only. NO BORROW SECRETS takes the option back."""
+    import base64, io, socket, boto3, pyarrow as pa, pyarrow.parquet as pq
+    PW = "long enough pw"
+    basic = lambda u: "Basic " + base64.b64encode(f"{u}:{PW}".encode()).decode()
+    boss, bot = basic("boss"), basic("bot")
+    COUNT = "SELECT count(*) AS n FROM ext_t"
+    s3p = A.port + 50
+    with socket.socket() as s:  # (a server left from a run that died would answer with that run's files)
+        if s.connect_ex(("127.0.0.1", s3p)) == 0:
+            raise RuntimeError(f"port {s3p} is already in use")
+    said = tempfile.TemporaryFile()  # (its errors, if it stops: a pipe nobody reads would fill and stop it)
+    sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(s3p), "--zero"], stdout=subprocess.DEVNULL, stderr=said)
+    atexit.register(sim.kill)
+    s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3p}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+    for _ in range(600):  # (a first import of moto on a fresh machine takes a while)
+        if sim.poll() is not None:
+            said.seek(0)
+            raise RuntimeError(f"the S3 simulator (sim_r2.py) stopped: {said.read().decode(errors='replace')[-2000:]} (pip install -r tools/requirements.txt: moto[server])")
+        try:
+            s3.create_bucket(Bucket="drop")
+            break
+        except Exception:
+            time.sleep(0.1)
+    parquet = lambda t: (lambda b: (pq.write_table(t, b), b.getvalue())[1])(io.BytesIO())
+    s3.put_object(Bucket="drop", Key="data/a.parquet", Body=parquet(pa.table({"x": pa.array([1, 2, 3], pa.int64())})))
+    s3.put_object(Bucket="drop", Key="other/b.parquet", Body=parquet(pa.table({"x": pa.array([7, 8, 9, 10], pa.int64())})))
+    lake = new_lake()
+    a = Node(lake, A.port, env={"PONDRA_SECRET_KEY": "one key for the cluster", "AWS_ALLOW_HTTP": "true"}).start()
+    checks, info = {}, {"exceptions": []}
+
+    def as_(auth, q, path="/sql"):
+        """the answer as JSON, or "ERROR <what it raised>" (as agent_branch's `as_`)."""
+        try:
+            return call(A.port, "POST", path, q.encode() if isinstance(q, str) else q, headers={"Authorization": auth} if auth else {})
+        except Exception as e:
+            return f"ERROR {e}"
+
+    def raw(auth, q, path="/sql"):
+        """(status, text) of a request as `auth`: a refusal's status and text too (as agent_branch's `raw`). A failed call answers (None, '')."""
+        c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
+        try:
+            c.request("POST", path, q.encode() if isinstance(q, str) else q, {"Authorization": auth} if auth else {})
+            r = c.getresponse()
+            return r.status, r.read().decode(errors="replace")
+        except Exception as e:
+            info["exceptions"].append(f"{path} {str(q)[:60]}: {e}"[:300])
+            return None, ""
+        finally:
+            c.close()
+
+    def refused_until(auth, q, words):
+        """(status, text) of q as auth once it is refused with `words` in its text (polled up to 10 s: a sign-in's rights are cached)."""
+        out = {}
+
+        def once():
+            out["r"] = raw(auth, q)
+            return words in out["r"][1]
+        until(once, True, 10)
+        return out.get("r", (None, ""))
+
+    try:
+        # Setup as the admin, as agent_branch does: boss is a superuser; the S3 store is read through a connection named drop
+        try:
+            as_(None, f"CREATE USER boss PASSWORD '{PW}' SUPERUSER")
+            until(lambda: as_(boss, "SELECT 1 AS x"), [{"x": 1}], 10)
+            setup = [as_(boss, q) for q in [
+                f"CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT 'http://127.0.0.1:{s3p}', REGION 'us-east-1')",
+                "CREATE CONNECTION drop TYPE s3 WITH (url = 's3://drop/data', secret = 's')",
+                "CREATE EXTERNAL TABLE ext_t STORED AS PARQUET LOCATION '@drop/'",
+                "CREATE ROLE agent WRITES TO BRANCH", f"CREATE USER bot PASSWORD '{PW}'", "GRANT agent TO bot",
+                "GRANT SELECT ON ext_t TO agent", "GRANT READ ON CONNECTION drop TO agent"]]
+            info["setup"] = setup
+            main_count = as_(boss, COUNT)
+            info["main_count"] = main_count
+            checks["as boss, main reads ext_t through its own connection drop: count(*) is 3, the rows of data/a.parquet"] = \
+                all("ERROR" not in str(r) for r in setup) and main_count == [{"n": 3}]
+        except Exception as e:
+            info["exceptions"].append(f"setup: {e}"[:300])
+
+        # 1: bot's branch reads ext_t through the connection, which signs only under BORROW SECRETS; bot_agent is made at its sign-in
+        try:
+            s1, b1 = raw(bot, COUNT)
+            info["bot_refused"] = [s1, b1[:300]]
+            checks["as bot, SELECT count(*) FROM ext_t (its branch's ext_t) is refused with text naming BORROW SECRETS, since the base's secret signs only under that option"] = \
+                s1 not in (None, 200) and "BORROW SECRETS" in b1
+            names = as_(boss, "SELECT name FROM pondra.databases")
+            info["databases"] = names
+            checks["as boss, pondra.databases lists bot_agent: the node made the branch when bot signed in"] = \
+                isinstance(names, list) and "bot_agent" in [r["name"] for r in names]
+        except Exception as e:
+            info["exceptions"].append(f"step 1: {e}"[:300])
+
+        # 2: under BORROW SECRETS the agent's branch signs with its base's secret and reads the base's store
+        try:
+            as_(boss, "ALTER ROLE agent BORROW SECRETS")
+            flag = as_(boss, "SELECT borrow_secrets FROM pondra.users WHERE name = 'agent'")
+            info["borrow_flag"] = flag
+            checks["as boss, pondra.users shows borrow_secrets true for agent once ALTER ROLE agent BORROW SECRETS is given"] = \
+                flag == [{"borrow_secrets": True}]
+            seen = until(lambda: as_(bot, COUNT), [{"n": 3}], 10)
+            info["bot_after_borrow"] = seen
+            checks["as bot, under BORROW SECRETS, count(*) FROM ext_t is 3: the base's connection signs with its secret on the branch (polled up to 10 s, as the sign-in's rights are cached)"] = \
+                seen == [{"n": 3}]
+        except Exception as e:
+            info["exceptions"].append(f"step 2: {e}"[:300])
+
+        # 3: the agent's READ ON CONNECTION is checked at each use, so a REVOKE ends the read at once and a GRANT restores it
+        try:
+            as_(boss, "REVOKE READ ON CONNECTION drop FROM agent")
+            s3r, b3r = refused_until(bot, COUNT, "READ on connection drop")
+            info["revoked"] = [s3r, b3r[:300]]
+            checks["after REVOKE READ ON CONNECTION drop FROM agent, as bot, count(*) FROM ext_t is refused with text naming READ on connection drop"] = \
+                s3r not in (None, 200) and "READ on connection drop" in b3r
+            as_(boss, "GRANT READ ON CONNECTION drop TO agent")
+            regranted = until(lambda: as_(bot, COUNT), [{"n": 3}], 10)
+            info["regranted"] = regranted
+            checks["after GRANT READ ON CONNECTION drop TO agent again, as bot, count(*) FROM ext_t is 3 once more"] = regranted == [{"n": 3}]
+        except Exception as e:
+            info["exceptions"].append(f"step 3: {e}"[:300])
+
+        # 4: the store is read only: an INSERT into the external table is refused, and main's count stays 3
+        try:
+            s4, b4 = raw(bot, "INSERT INTO ext_t VALUES (4)")
+            info["insert"] = [s4, b4[:300]]
+            checks["as bot, INSERT INTO ext_t VALUES (4) is refused: the external table's store is read only"] = s4 not in (None, 200)
+            main4 = as_(boss, COUNT)
+            info["main_after_insert"] = main4
+            checks["as boss, main's ext_t still counts 3 after the refused insert, so nothing was written to the store"] = main4 == [{"n": 3}]
+        except Exception as e:
+            info["exceptions"].append(f"step 4: {e}"[:300])
+
+        # 5: the branch's copy of drop still names data/, but the base's definition is the one used on the branch
+        try:
+            as_(boss, "ALTER CONNECTION drop SET (url = 's3://drop/other')")
+            main5 = as_(boss, COUNT)
+            info["main_after_alter"] = main5
+            checks["as boss, after ALTER CONNECTION drop SET (url = 's3://drop/other'), main's count(*) FROM ext_t is 4"] = main5 == [{"n": 4}]
+            bot5 = until(lambda: as_(bot, COUNT), [{"n": 4}], 10)
+            info["bot_after_alter"] = bot5
+            checks["as bot, count(*) FROM ext_t is 4 too: the branch's copy of drop names s3://drop/data, but the base's definition is the one used"] = bot5 == [{"n": 4}]
+        except Exception as e:
+            info["exceptions"].append(f"step 5: {e}"[:300])
+
+        # 6: NO BORROW SECRETS takes the option back: the base's secret no longer signs for the branch
+        try:
+            as_(boss, "ALTER ROLE agent NO BORROW SECRETS")
+            s6, b6 = refused_until(bot, COUNT, "BORROW SECRETS")
+            info["no_borrow"] = [s6, b6[:300]]
+            checks["after ALTER ROLE agent NO BORROW SECRETS, as bot, count(*) FROM ext_t is refused again with text naming BORROW SECRETS"] = \
+                s6 not in (None, 200) and "BORROW SECRETS" in b6
+        except Exception as e:
+            info["exceptions"].append(f"step 6: {e}"[:300])
+    finally:
+        a.stop()
+
+    ok = all(v is True for v in checks.values()) and not info["exceptions"]
+    print(json.dumps({"agent_borrow": checks, "ok": ok, "info": info}, indent=1, default=str))
+    if not ok:
+        sys.exit(1)
+    return f"agent_borrow: BORROW SECRETS lets a branch sign with its base's secret, READ ON CONNECTION is checked at each use, the store is read only, all {len(checks)} checks pass"
+
+
 def secrets():
     """Secrets (ADR-035 §3): each sealed with a data key of its own, which the master key wraps
     (the values never in the clear in the catalog); a user uses one only with USAGE on it; a
@@ -36115,7 +36281,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "agent_branch", "agent_borrow", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -36128,7 +36294,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "agent_branch": agent_branch, "agent_borrow": agent_borrow, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

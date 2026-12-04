@@ -567,7 +567,7 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
         return register_blob(lake, url).await; // (before any secret is listed or covers it)
     }
     if crate::connections::named_in(url).is_some() {
-        return connected(lake, url).await;
+        return connected(lake, url, scope).await;
     }
     let Some(root) = root(url).filter(|_| scheme(url).is_some_and(|s| s != "file" && s != "kafka")) else { return Ok(()) }; // (this machine's: DataFusion's own; a topic: a Kafka client's)
     let lake_root = self::root(&lake.url);
@@ -618,21 +618,41 @@ impl Stores {
 /// The store a connection's files are read and written through, `cn://drop`, made from its definition: its type's store for
 /// its url, signed with the secret it names, whose settings never leave the node (the caller needs no USAGE on it: the
 /// connection lends it, after READ or WRITE, `through`). Made again when the definition or the secret changes.
-async fn connected(lake: &Lake, url: &str) -> Result<()> {
+///
+/// On the branch of the asker's WRITES TO BRANCH (step 6 piece 6e), the connection is its base's, definition and secret
+/// together (`base_of`): never the branch's copy, whose url or options could reach what a grant on the base's never did.
+/// Its secret signs only under BORROW SECRETS, the asker's READ on it checked here at each use (a REVOKE ends it at the
+/// next statement), and the store is read only: an agent's branch writes nothing outside it.
+async fn connected(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Result<()> {
     use crate::connections::{find, key, Definition};
     let name = crate::connections::named_in(url).unwrap_or_default();
+    let base = base_of(lake, scope).await?;
+    if base.is_some() {
+        through(url, "READ", scope)?; // (before the store made last time is taken: a REVOKE is seen at once)
+    }
+    let from = base.as_deref().unwrap_or(lake);
     let made = || format!("CREATE CONNECTION {name} TYPE s3 WITH (url = 's3://bucket/folder')");
-    let d: Definition = lake.cat.get(&key(name)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no connection {name}: '@{name}/…' reads a connection's files ({})", made())))?;
+    let d: Definition = from.cat.get(&key(name)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no connection {name}: '@{name}/…' reads a connection's files ({})", made())))?;
     let t = find(&d.ty).ok_or_else(|| crate::codes::coded("0A000", format!("connection {name} is of TYPE {}, which this node's build doesn't have", d.ty)))?;
     let opener = t.open.ok_or_else(|| crate::codes::coded("0A000", match t.holds {
         crate::connections::Holds::Files => format!("'@{name}/…': files are read through a TYPE {} connection in a later step", t.name),
         holds => format!("connection {name} holds {}, not files: '@{name}/…' reads files", holds.word()),
     }))?;
     let secret = match d.options.get("secret").and_then(|s| s.as_str()) {
-        Some(s) => Some(list(lake).await?.into_iter().find(|(n, _)| n == s).ok_or_else(|| crate::codes::coded("42704", format!("connection {name} signs in with secret {s}, which isn't there (CREATE SECRET {s} (…))")))?),
+        Some(s) if base.is_some() && !scope.limits().is_some_and(|l| l.borrows()) => {
+            return Err(crate::codes::coded("42501", format!("permission denied: connection {name} signs in with its base's secret {s}, which an agent's branch reads with only under BORROW SECRETS (ALTER ROLE … BORROW SECRETS)")));
+        }
+        // (by its name, a key lent to read a base never among them, `usable`; the base's own, not the session's temporaries)
+        Some(s) => match &base {
+            Some(b) => b.cat.get::<Secret>(&secret_key(s)).await?.filter(|x| !x.lent).map(|x| (s.to_string(), x)),
+            None => list(lake).await?.into_iter().find(|(n, x)| n == s && !x.lent),
+        }
+        .map(Some)
+        .ok_or_else(|| crate::codes::coded("42704", format!("connection {name} signs in with secret {s}, which isn't there (CREATE SECRET {s} (…))")))?,
         None => None,
     };
-    let made_with = format!("{}:{}", serde_json::to_string(&d)?, secret.as_ref().map_or("", |(_, s)| s.sealed.as_str()));
+    let borrowed = if base.is_some() { "borrowed:" } else { "" }; // (the base's, read only: never the same store as the branch's own)
+    let made_with = format!("{borrowed}{}:{}", serde_json::to_string(&d)?, secret.as_ref().map_or("", |(_, s)| s.sealed.as_str()));
     let root = format!("{}://{name}", crate::connections::SCHEME);
     let stores = lake.state::<Stores>()?;
     if stores.with(&root).as_ref() == Some(&made_with) {
@@ -640,10 +660,23 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
     }
     let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
     let at = d.options.get("url").and_then(|u| u.as_str()).with_context(|| format!("connection {name} has no url ({})", made()))?;
-    let store = opener(at, params.as_ref())?;
+    let mut store = opener(at, params.as_ref())?;
+    if base.is_some() {
+        store = Arc::new(crate::store::ReadOnly(store, format!("connection {name} is its base's, which an agent's branch reads through and never writes (WRITES TO BRANCH)")));
+    }
     lake.rt.register_object_store(&url::Url::parse(&root)?, Arc::new(crate::cache::CachedStore::files(store)));
     stores.made(root, made_with);
     Ok(())
+}
+
+/// The base whose connections `lake` reads through (`connected`): when `lake` is the branch of the asker's WRITES TO BRANCH
+/// (`agent::mine`), the base its sign-in was made on (`users::Home`). None for any other lake or asker.
+async fn base_of(lake: &Lake, scope: &crate::rights::Scope) -> Result<Option<Arc<Lake>>> {
+    let Some(home) = scope.home() else { return Ok(None) };
+    if !crate::agent::mine(lake, scope.asker().unwrap_or_default(), &home.base).await? {
+        return Ok(None);
+    }
+    Ok(Some(home.lake.upgrade().filter(|b| b.url == home.base).with_context(|| format!("{}'s base {} isn't open here", home.name, home.base))?))
 }
 
 /// A blob URL's store, registered under `blob://` bare, which every blob's stand-in (`ext_names::stand_in`) is read through.

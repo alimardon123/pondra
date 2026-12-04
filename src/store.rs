@@ -2225,7 +2225,8 @@ pub fn open_store(url: &str, reaches: Option<&crate::reaches::Reaches>) -> Resul
     let Some(open) = crate::buckets::get().open else { anyhow::bail!("{url}: this form opens no lake in a {scheme}:// bucket") };
     let mut whole: Store = open(&crate::buckets::At { scheme, bucket, root: &root }, params)?; // (the platform's: `hosted::bucket`)
     if reach.as_ref().is_some_and(|r| r.read_only) {
-        whole = Arc::new(ReadOnly(whole, url.trim_end_matches('/').to_string())); // (before the prefix: the lake's store and the bucket's refuse alike)
+        let why = format!("{} is read with a read-only key here: nothing on this server writes it (ADR-058)", url.trim_end_matches('/'));
+        whole = Arc::new(ReadOnly(whole, why)); // (before the prefix: the lake's store and the bucket's refuse alike)
     }
     let store: Store = if prefix.is_empty() { whole.clone() } else { Arc::new(PrefixStore::new(whole.clone(), prefix)) };
     // (the bucket's client, which scans and the SSD tier's misses go through, is counted apart:
@@ -2477,14 +2478,15 @@ impl ObjectStore for Local {
 /// another node; `Lake::caught_up`).
 pub const CATCHING_UP: &str = "this node just started and is still catching up with its leader: try again in a moment, or ask another node";
 
-/// A lake read with a read-only key (ADR-058): nothing in this process writes or deletes there,
-/// whatever the key allows (the bucket would refuse too; this says why first).
+/// A store nothing in this process writes or deletes through, whatever its key allows, and why (what a write gets back):
+/// a lake read with a read-only key (ADR-058: the bucket would refuse too, this says why first), and a connection an
+/// agent's branch reads through with its base's secret (`ext::connected`, BORROW SECRETS).
 #[derive(Debug)]
-struct ReadOnly(Store, String);
+pub(crate) struct ReadOnly(pub(crate) Store, pub(crate) String);
 
-/// What a write to a lake read with a read-only key gets back.
-fn refused(lake: &str, path: &str) -> object_store::Error {
-    object_store::Error::PermissionDenied { path: path.to_string(), source: format!("{lake} is read with a read-only key here: nothing on this server writes it (ADR-058)").into() }
+/// What a write through a read-only store gets back: its reason.
+fn refused(why: &str, path: &str) -> object_store::Error {
+    object_store::Error::PermissionDenied { path: path.to_string(), source: why.to_string().into() }
 }
 
 impl std::fmt::Display for ReadOnly {

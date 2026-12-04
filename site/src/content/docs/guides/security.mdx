@@ -536,11 +536,14 @@ too: `/append`, Flight's DoPut, and `COPY … FROM STDIN`. A Kafka topic is this
 produce is refused. In a transaction, a write to its branch runs at once, as a commit of its own, and a
 notice says that `ROLLBACK` won't undo it: the branch is the member's sandbox already. Its branch is read
 like any database, `ann_agent.public.notes`, by the member and by this database's superusers, who review
-its work from here. **`EXPIRING '1 day'`** drops the branch with its files once that long has passed since
-it was made (the leader checks hourly), and the next sign-in makes a fresh one. **`NO WRITES TO BRANCH`**
-takes the option back. **`READ ONLY`** beside it wins: such a member writes nowhere and gets no branch. A
-superuser takes no role options. No one else may make, attach or restore a database by a member's branch
-name (SQLSTATE 42710).
+its work from here. On its branch a connection is always this database's, never the branch's copy: its
+files are read, never written, and one that signs in with a secret reads only under **`BORROW SECRETS`**,
+with the member's `READ` on the connection checked at each use. The secret itself is never copied to the
+branch. **`EXPIRING '1 day'`** drops the branch with its files once that long has passed since it was made
+(the leader checks hourly), and the next sign-in makes a fresh one. **`NO WRITES TO BRANCH`** and
+**`NO BORROW SECRETS`** take the options back. **`READ ONLY`** beside it wins: such a member writes nowhere and
+gets no branch. A superuser takes no role options. No one else may make, attach or restore a database by a
+member's branch name (SQLSTATE 42710).
 
 ```python
 admin.sql("ALTER ROLE agent MAX_MEMORY '0' WRITES TO BRANCH")
