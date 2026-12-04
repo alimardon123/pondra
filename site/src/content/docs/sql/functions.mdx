@@ -116,6 +116,10 @@ SET language = 'spark';
 SELECT floor(2.5) AS f, substring('Spark SQL', -3) AS tail, extract(dow FROM DATE '2020-01-05') AS sunday;
 ```
 
+`spark_sql_text('…'[, zone])` gives the Pondra SQL that statements in Spark's grammar run as, Pondra's own statements
+as written. With a time zone, the text is read in it, as Spark reads a session's zone: `pondra.spark` runs `spark.sql`'s
+writes this way.
+
 ```text
 f  tail  sunday
 2  SQL   1

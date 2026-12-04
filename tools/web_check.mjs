@@ -44,13 +44,21 @@ const sizes = args.includes('--sizes');
 // own, never edits another's: two in the train then never touch the same line (11-09: #708, #709, #712 and #713 each
 // raised one constant, and each knocked the next off the train).
 // - The gate is the module's own wasm bytes (tools/web-wasm/): they grow only by what a change adds, so the changes in one
-//   train add up, and a raise names what its bytes buy, measured on CI, with at least 256 KB of room above main.
+//   train add up. With `--main-wasm` (tools/web_wasm_line.py: main's module as CI last measured it, and the folder's sum
+//   there), the line is that module plus `ROOM` plus the folder's files added since: each change is measured by what it
+//   adds over main, and the room follows main as it grows (12-04: the 256 KB above a fixed line lasted a day and a half
+//   of small PRs, then every car failed by 16 bytes). Without it, the line is the folder's sum. A change past it adds a
+//   file naming what its bytes buy, measured on CI.
 // - Its brotli (at 11, as a server sends it: tools/web-budget/) is a ceiling on the page, not the line a change measures
 //   itself by: a change of layout alone moves it by tens of KB (62 KB 11-09; 12-02, 63 KB for 27 KB of wasm, and 108 KB
 //   for six PRs' 297 KB), against the 3 KB of room it had, so trains failed by luck and main stood still for three hours.
 //   It keeps 128 KB of room for that (tools/web-budget/2026-12-02-layout-room.txt); a raise is a decision about the page.
 // Either line moves down only with cuts measured in the module's own wasm bytes.
-const WASM_BUDGET = budgetOf(resolve(dirname(fileURLToPath(import.meta.url)), 'web-wasm'));
+const WASM_LEDGER = budgetOf(resolve(dirname(fileURLToPath(import.meta.url)), 'web-wasm'));
+// The room a change (a pull request, or a train car of up to six: 50 to 110 KB on 12-03) has over main's module.
+const ROOM = 256 * 1024;
+const MAIN_WASM = args.includes('--main-wasm') ? JSON.parse(readFileSync(args[args.indexOf('--main-wasm') + 1], 'utf8') || '{}') : {};
+const WASM_BUDGET = MAIN_WASM.wasm_bytes ? MAIN_WASM.wasm_bytes + ROOM + WASM_LEDGER - MAIN_WASM.ledger : WASM_LEDGER;
 const BROTLI_BUDGET = budgetOf(resolve(dirname(fileURLToPath(import.meta.url)), 'web-budget'));
 // The pondra binary the node's checks start (without it they are left out): its `serve`, on a folder and port of the run's.
 const NODE_BIN = args.includes('--node-bin') ? resolve(args[args.indexOf('--node-bin') + 1]) : null;
@@ -2392,10 +2400,13 @@ if (sizes) {
     params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: wasm.length },
   }).length;
   result.wasm_budget = WASM_BUDGET;
+  result.wasm_main = MAIN_WASM.wasm_bytes ? MAIN_WASM : 'not found: the line is tools/web-wasm/\'s sum';
   result.brotli_budget = BROTLI_BUDGET;
   if (wasm.length > WASM_BUDGET) {
     result.ok = false;
-    result.failed.push(`the module is ${wasm.length} wasm bytes, over its line of ${WASM_BUDGET} (tools/web-wasm/)`);
+    result.failed.push(MAIN_WASM.wasm_bytes
+      ? `the module is ${wasm.length} wasm bytes, ${wasm.length - MAIN_WASM.wasm_bytes} over main's ${MAIN_WASM.wasm_bytes} (${MAIN_WASM.sha.slice(0, 8)}): past its line of ${WASM_BUDGET}, ${ROOM} of room and tools/web-wasm/'s files added since; add one naming what the bytes buy`
+      : `the module is ${wasm.length} wasm bytes, over its line of ${WASM_BUDGET} (tools/web-wasm/)`);
   }
   if (result.brotli_bytes > BROTLI_BUDGET) {
     result.ok = false;

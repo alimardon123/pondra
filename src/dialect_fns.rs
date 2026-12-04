@@ -40,7 +40,50 @@ pub(crate) static OURS: &[RefusedName] = &[
     ours("timestamp_add", "{} is BigQuery's: write ts + INTERVAL 1 HOUR"),
     ours("percentile_approx", "{} is Spark's: write approx_percentile_cont(x, p)"),
     ours("months_between", "{} is Spark's: write date_diff('month', a, b) (whole month boundaries; Spark's is fractional)"),
+    ours("datalength", "{} is SQL Server's: write octet_length(s)"),
+    ours("stuff", "{} is SQL Server's: write overlay(s PLACING x FROM start FOR n)"),
+    ours("patindex", "{} is SQL Server's: write regexp_instr(s, re), a regular expression in place of LIKE's % and _"),
+    ours("datename", "{} is SQL Server's: write to_char(d, '%B') for a month's name, or dayname(d) for a weekday's"),
+    ours("regexp_substr", "{} is Snowflake's: write regexp_extract(s, re)"),
 ];
+
+/// A planning error that names a function the session hasn't, with Pondra's hint in place of DataFusion's (pcli1202 C3):
+/// the one of `names` `text::nearest` takes it for, or none, where DataFusion's bare edit distance said `ln` for `len`
+/// and `now` for `nope`. Other databases' names come first, before planning: translated or refused by name (`call`,
+/// `OURS`). Where the call stood stays, and any other error is as it was.
+pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterator<Item = &'a str>) -> datafusion::error::DataFusionError {
+    use datafusion::{common::{Column, Diagnostic, SchemaError}, error::DataFusionError};
+    // (a column named alone that isn't there: the ones that are, and the one it may have meant, named as a query writes
+    // them, `category` and not `s.category`, where no other has that name)
+    if let DataFusionError::SchemaError(s, _) = e.find_root() {
+        let SchemaError::FieldNotFound { field, valid_fields } = s.as_ref() else { return e };
+        // (a file's columns keep its name, which says what was read: `rights::said` writes it as SQL does)
+        let file = |c: &Column| c.relation.as_ref().is_some_and(|r| r.table().starts_with("ext:") || r.table().contains(['/', '.']));
+        let alone = |c: &Column| !file(c) && valid_fields.iter().filter(|o| o.name == c.name).count() == 1;
+        if field.relation.is_some() || !valid_fields.iter().any(|c| c.relation.is_some() && alone(c)) {
+            return e;
+        }
+        let valid_fields = valid_fields.iter().map(|c| if alone(c) { Column::new_unqualified(&c.name) } else { c.clone() }).collect();
+        let plain = DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: field.clone(), valid_fields }), Box::new(None));
+        return match e.diagnostic().cloned() {
+            Some(d) => plain.with_diagnostic(d),
+            None => plain,
+        };
+    }
+    let DataFusionError::Plan(said) = e.find_root() else { return e };
+    let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
+    let name = name.to_string();
+    let near = crate::text::nearest(&name, names.into_iter().filter(|n| !n.starts_with("__")));
+    let mut diagnostic = Diagnostic::new_error(format!("Invalid function '{name}'"), e.diagnostic().and_then(|d| d.span));
+    let text = match near {
+        Some(n) => {
+            diagnostic.add_note(format!("Possible function '{n}'"), None);
+            format!("Invalid function '{name}'.\nDid you mean '{n}'?")
+        }
+        None => format!("Invalid function '{name}'."),
+    };
+    DataFusionError::Plan(text).with_diagnostic(diagnostic)
+}
 
 /// One of `OURS`: a name a call spells, refused with 42883 as Postgres refuses a function it hasn't.
 const fn ours(name: &'static str, says: &'static str) -> RefusedName {
@@ -61,6 +104,24 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     let sunday = |x: &Expr| format!("date_trunc('day', {x}) - CAST(date_part('dow', {x}) AS BIGINT) * INTERVAL '1 day'");
     Ok(Some(match (name, a.len()) {
         ("iff" | "iif", 3) => format!("CASE WHEN {} THEN {} ELSE {} END", a[0], a[1], a[2]),
+        // (other databases' names for what Pondra's functions do, word for word: pcli1202 C3)
+        // (`len` is a function of its own, a list's values or a string's characters, as DuckDB has it: `duck::len`)
+        ("lcase", 1) => format!("lower({})", a[0]),
+        ("ucase", 1) => format!("upper({})", a[0]),
+        ("mid", 2 | 3) => format!("substr({})", list(a)),
+        ("locate", 2) => format!("strpos({}, {})", a[1], a[0]),
+        ("replicate", 2) => format!("repeat({}, {})", a[0], a[1]),
+        ("square", 1) => format!("power({}, 2)", a[0]),
+        ("truncate", 2) => format!("trunc({}, {})", a[0], a[1]),
+        ("newid" | "generate_uuid" | "uuid_string", 0) => "uuid()".into(),
+        ("startswith", 2) => format!("starts_with({}, {})", a[0], a[1]),
+        ("endswith", 2) => format!("ends_with({}, {})", a[0], a[1]),
+        ("rlike", 2) => format!("regexp_like({}, {})", a[0], a[1]),
+        ("editdistance", 2) => format!("levenshtein({}, {})", a[0], a[1]),
+        ("to_varchar", 1) => format!("CAST({} AS VARCHAR)", a[0]),
+        ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE {0} / {1} END", a[0], a[1]),
+        ("dayname", 1) => format!("to_char({}, '%A')", a[0]),
+        ("n_unique", 1) => format!("count(DISTINCT {})", a[0]),
         ("zeroifnull", 1) => format!("coalesce({}, 0)", a[0]),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
         ("decode", n) if n >= 3 => {
@@ -892,6 +953,31 @@ mod divide {
 mod tests {
     use super::*;
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+
+    /// An unknown function's hint is `text::nearest`'s among the session's names, or none, and where it stood stays; a
+    /// column named alone is hinted as a query writes it.
+    #[test]
+    fn an_unknown_name_is_hinted_as_meant_or_not_at_all() {
+        use datafusion::common::{Column, Diagnostic, SchemaError, Span, Location};
+        use datafusion::error::DataFusionError;
+        let names = ["ln", "length", "now", "count", "cot"];
+        let span = Some(Span::new(Location { line: 1, column: 8 }, Location { line: 1, column: 11 }));
+        let unknown = |n: &str| DataFusionError::Plan(format!("Invalid function '{n}'.\nDid you mean 'x'?")).with_diagnostic(Diagnostic::new_error(format!("Invalid function '{n}'"), span));
+        let said = |n: &str| hinted(unknown(n), names).to_string();
+        assert!(said("len").ends_with("Invalid function 'len'.\nDid you mean 'length'?"), "{}", said("len"));
+        assert!(said("nope").ends_with("Invalid function 'nope'."), "{}", said("nope"));
+        assert_eq!(hinted(unknown("len"), names).diagnostic().and_then(|d| d.span), span, "where it stood");
+        let field = |r: Option<&str>, n: &str| match r { Some(r) => Column::new(Some(datafusion::common::TableReference::bare(r)), n), None => Column::new_unqualified(n) };
+        let missing = |r: &str, f: Column| DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: Box::new(f), valid_fields: vec![field(Some(r), "id"), field(Some(r), "category")] }), Box::new(None));
+        let plain = hinted(missing("s", field(None, "categry")), names).to_string();
+        assert!(plain.contains("Did you mean 'category'?") && plain.contains("Valid fields are id, category."), "{plain}");
+        let qualified = hinted(missing("s", field(Some("s"), "categry")), names).to_string();
+        assert!(qualified.contains("s.category"), "named qualified, hinted so: {qualified}");
+        for file in ["'foods.csv'", "ext:9f2c"] {
+            let named = hinted(missing(file, field(None, "categry")), names).to_string();
+            assert!(named.contains(file) && !named.contains("are id, category"), "a file's columns keep its name: {named}");
+        }
+    }
 
     fn said(sql: &str) -> Option<String> { try_said(sql).unwrap() }
 
