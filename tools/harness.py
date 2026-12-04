@@ -22443,6 +22443,30 @@ def extensions():
         q("UNINSTALL widgets")
         gone = lambda: [r["statement"] for r in q("SELECT statement FROM pondra.statements WHERE extension = 'widgets'", 1)]
         checks["DROP WIDGET drops it, and UNINSTALL then takes its statements away on every node"] = until(gone, [], 15) == [] and refused("LOG WIDGET w1", 1) != ""
+        # Step 15-5c, its gate: an extension's aggregate (tests/extensions/folds: geo_mean, its state the sum of the logs and
+        # how many) answers as exp(avg(ln(x))) does: by group, alone, over a window's frame, and spread over three nodes, each
+        # node's partial states merged on another. One call of the extension a batch, never one a row or a group.
+        q(f"INSTALL folds FROM '{fixtures}/folds-0.1.wasm'")
+        q("CREATE TABLE xs (k BIGINT, g BIGINT, x DOUBLE)")
+        for c in range(4):
+            q(f"INSERT INTO xs SELECT k, k % 100 AS g, 1 + (k * 7919 % 1000) / 10.0 AS x FROM generate_series({c * 2_500}, {c * 2_500 + 2_499}) AS t(k)")
+            call(A.port, "POST", "/tier", headers=signed, timeout=600)
+        checks["every node has an installed extension's aggregate at once"] = all(until(lambda i=i: refused("SELECT geo_mean(2.0) AS m", i), "", 15) == "" for i in range(3))
+        off = lambda a, b: f"count(*) FILTER (WHERE coalesce(abs({a} - {b}) > 1e-9 * {b}, {a} IS NOT NULL OR {b} IS NOT NULL)) AS off, count(*) AS n"
+        by_group = f"SELECT {off('a', 'b')} FROM (SELECT g, geo_mean(x) AS a, exp(avg(ln(x))) AS b FROM xs GROUP BY g)"
+        checks["geo_mean by group == exp(avg(ln(x))): 10,000 rows in 100 groups"] = q(by_group) == [{"off": 0, "n": 100}]
+        checks["geo_mean of all the rows, no GROUP BY, == exp(avg(ln(x)))"] = q(f"SELECT {off('a', 'b')} FROM (SELECT geo_mean(x) AS a, exp(avg(ln(x))) AS b FROM xs)") == [{"off": 0, "n": 1}]
+        framed = lambda frame: f"SELECT {off('a', 'b')} FROM (SELECT geo_mean(x) OVER w AS a, exp(avg(ln(x)) OVER w) AS b FROM xs WHERE g < 3 WINDOW w AS (PARTITION BY g ORDER BY k {frame}))"
+        checks["geo_mean over a window's running frame, and a sliding one, == exp(avg(ln(x)))"] = \
+            q(framed("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")) == [{"off": 0, "n": 300}] and q(framed("ROWS BETWEEN 3 PRECEDING AND CURRENT ROW")) == [{"off": 0, "n": 300}]
+        before = metrics_of(A.port + 1, signed)["pondra_spread_queries_total"]
+        grouped = "SELECT g, round(geo_mean(x), 9) AS m FROM xs GROUP BY g ORDER BY g"
+        one, three = q(grouped, 1, spread=0, headers=reader), q(grouped, 1, spread=1, headers=reader)
+        checks["geo_mean spread over three nodes, each one's partial states merged, == one node's"] = \
+            len(one) == 100 and one == three and metrics_of(A.port + 1, signed)["pondra_spread_queries_total"] > before
+        checks["an aggregate's own error fails the query with its words (38000)"] = "38000" in (e := refused("SELECT g, geo_mean(x - 50) FROM xs GROUP BY g")) and "geo_mean takes positive numbers" in e
+        q("UNINSTALL folds")
+        checks["UNINSTALL takes the aggregate away from the next query, on every node"] = all(until(lambda i=i: "geo_mean" in refused("SELECT geo_mean(2.0) AS m", i), True, 15) for i in range(3))
         q(f"INSTALL clocked FROM '{fixtures}/clocked-0.1.wasm'")
         until(lambda: refused("SELECT now_us(1) AS t", 1), "", 15)  # (node 1 has it once the record reaches it)
         stamped = q("SELECT now_us(1) AS t", 1)[0].get("t")
