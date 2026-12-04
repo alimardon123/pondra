@@ -434,19 +434,50 @@ fn calls(sql: &str) -> Result<Vec<(Range<usize>, String, Option<String>)>> {
 /// comment that holds the words is no call (12-02 audit M3), and the rest of the text is left as written. No calls in a
 /// text the tokenizer refuses (an unclosed string), which the parser then answers for, nor a call never closed.
 pub(crate) fn calls_of(sql: &str, function: &str) -> Vec<(Range<usize>, Vec<datafusion::sql::sqlparser::tokenizer::Token>)> {
+    calls_where(sql, function, false)
+}
+
+/// `calls_of`, and also the bare `function(…)` (no `pondra.` before it, `view_check('v')`), unless the word is after a `.`
+/// (`x.view_check(` is no call). A bare call's range starts at the function word.
+pub(crate) fn calls_of_either(sql: &str, function: &str) -> Vec<(Range<usize>, Vec<datafusion::sql::sqlparser::tokenizer::Token>)> {
+    calls_where(sql, function, true)
+}
+
+/// Does the text's code hold the unquoted words `schema` `.` `name` (`pondra.expectations`, in any case)? A string, a
+/// comment or a quoted name that holds them is no.
+pub(crate) fn names(sql: &str, schema: &str, name: &str) -> bool {
+    let Some(t) = crate::text::tokens(sql) else { return false };
+    let solid = t.solid();
+    (0..solid.len()).any(|i| is_word(&solid, i, schema) && matches!(solid.get(i + 1).map(|s| s.token), Some(datafusion::sql::sqlparser::tokenizer::Token::Period)) && is_word(&solid, i + 2, name))
+}
+
+/// Is token `i` of `solid` the unquoted word `w` (in any case)?
+fn is_word(solid: &[crate::text::Solid<'_>], i: usize, w: &str) -> bool {
+    matches!(solid.get(i).map(|s| s.token), Some(datafusion::sql::sqlparser::tokenizer::Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w))
+}
+
+fn calls_where(sql: &str, function: &str, bare: bool) -> Vec<(Range<usize>, Vec<datafusion::sql::sqlparser::tokenizer::Token>)> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     let Some(t) = crate::text::tokens(sql) else { return vec![] };
     let solid = t.solid();
-    let word = |i: usize, w: &str| matches!(solid.get(i).map(|s| s.token), Some(Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let lparen = |i: usize| matches!(solid.get(i).map(|s| s.token), Some(Token::LParen));
     let mut out = vec![];
     let mut i = 0;
     while i < solid.len() {
-        if !(word(i, "pondra") && matches!(solid.get(i + 1).map(|s| s.token), Some(Token::Period)) && word(i + 2, function) && matches!(solid.get(i + 3).map(|s| s.token), Some(Token::LParen))) {
+        // (the `(` that opens the call: after `pondra.function`, or after a bare `function`)
+        let open = if is_word(&solid, i, "pondra") && matches!(solid.get(i + 1).map(|s| s.token), Some(Token::Period)) && is_word(&solid, i + 2, function) && lparen(i + 3) {
+            Some(i + 3)
+        } else if bare && is_word(&solid, i, function) && lparen(i + 1) && !(i > 0 && matches!(solid[i - 1].token, Token::Period)) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        let Some(open) = open else {
             i += 1;
             continue;
-        }
+        };
         let mut depth = 0usize;
-        let close = (i + 3..solid.len()).find(|&j| {
+        let close = (open..solid.len()).find(|&j| {
             match solid[j].token {
                 Token::LParen => depth += 1,
                 Token::RParen => depth -= 1,
@@ -455,7 +486,7 @@ pub(crate) fn calls_of(sql: &str, function: &str) -> Vec<(Range<usize>, Vec<data
             depth == 0
         });
         let Some(close) = close else { break };
-        out.push((solid[i].start..solid[close].end, solid[i + 4..close].iter().map(|s| s.token.clone()).collect()));
+        out.push((solid[i].start..solid[close].end, solid[open + 1..close].iter().map(|s| s.token.clone()).collect()));
         i = close + 1;
     }
     out
@@ -773,5 +804,28 @@ mod tests {
         assert!(sql(j!({"object": "sales", "text": "x"})).unwrap_err().contains("column"));
         assert!(sql(j!({"object": "sales", "column": "region", "text": "x", "limit": 0})).is_err());
         assert!(is_tool("values"));
+    }
+
+    /// `calls_of_either`: the call `view_check(…)` in code, bare or after `pondra.`, its quotes read; not one in a string,
+    /// a comment, a quoted name, or after a `.`.
+    #[test]
+    fn calls_of_either_reads_only_code() {
+        use datafusion::sql::sqlparser::tokenizer::Token;
+        let texts = |sql: &str| calls_of_either(sql, "view_check").into_iter().map(|(r, _)| sql[r].to_string()).collect::<Vec<_>>();
+        assert_eq!(texts("SELECT * FROM view_check('a') UNION ALL SELECT * FROM pondra.view_check('b')"), ["view_check('a')", "pondra.view_check('b')"]);
+        for sql in ["SELECT 'view_check(''a'')'", "SELECT 1 -- view_check('a')", "SELECT 1 /* view_check('a') */", "SELECT * FROM \"view_check\"('a')", "SELECT * FROM x.view_check('a')"] {
+            assert!(texts(sql).is_empty(), "{sql}");
+        }
+        let (_, args) = calls_of_either("view_check('it''s')", "view_check").remove(0);
+        assert_eq!(args, [Token::SingleQuotedString("it's".into())]);
+    }
+
+    /// `names`: the unquoted words `pondra` `.` `expectations` in code, in any case; not in a string or a comment.
+    #[test]
+    fn names_reads_only_code() {
+        assert!(names("SELECT * FROM pondra.expectations", "pondra", "expectations"));
+        assert!(names("SELECT * FROM PONDRA . Expectations", "pondra", "expectations"));
+        assert!(!names("SELECT 'pondra.expectations'", "pondra", "expectations"));
+        assert!(!names("SELECT 1 -- pondra.expectations", "pondra", "expectations"));
     }
 }
