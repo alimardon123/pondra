@@ -173,6 +173,7 @@ mod table_record;
 #[cfg(feature = "doors")] pub mod cli;
 #[cfg(feature = "doors")] mod os; // (the native machine: the program's and a library's process install it)
 #[cfg(feature = "lake")] mod adopt;
+#[cfg(feature = "lake")] mod agent;
 #[cfg(feature = "lake")] mod app;
 #[cfg(feature = "lake")] mod audit;
 #[cfg(feature = "lake")] mod authored;
