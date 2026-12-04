@@ -478,11 +478,14 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
-        let (l, c) = (app.lake.clone(), app.members.clone());
+        let (a, c) = (app.clone(), app.members.clone());
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            // (a branch's pins in bases on other servers, renewed while it is used here: `branch::lapse`)
+            // (a branch's pins in bases on other servers, renewed while it is used here: `branch::lapse`; the agent branches that expired go: `agent::expire`)
             while c.is_leader() {
-                branch::renew(&l).await;
+                branch::renew(&a.lake).await;
+                if let Err(e) = crate::agent::expire(&a).await {
+                    eprintln!("agent branches not expired: {e:#}");
+                }
                 tokio::time::sleep(branch::renew_every()).await;
             }
         });
