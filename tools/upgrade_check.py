@@ -29,7 +29,7 @@ Prints the checks as JSON and exits 1 if one fails (a failing release's lakes an
 kept in --work). Needs the Python packages in tools/requirements.txt for other engines' reads
 (deltalake, pyiceberg); without them those checks are skipped, and say so.
 """
-import argparse, atexit, base64, collections, hashlib, hmac, http.client, io, json, os, platform, random, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
+import argparse, atexit, base64, collections, hashlib, hmac, http.client, io, json, os, platform, random, re, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "alimardon123/pondra"
@@ -45,6 +45,16 @@ def version(v):
 
 def since(v, first):
     return version(v) >= version(first)
+
+
+_RELEASES = {}
+
+
+def release_of(bin):
+    """The release a binary says it is (`pondra --version`): what `build` may write with it."""
+    if bin not in _RELEASES:
+        _RELEASES[bin] = subprocess.run([bin, "--version"], capture_output=True, text=True, timeout=60).stdout.split()[-1]
+    return _RELEASES[bin]
 
 
 # ---------------------------------------------------------------- releases
@@ -253,9 +263,14 @@ def build(n, v, work):
     q("CREATE VIEW sv AS SELECT who, sum(amount) AS total FROM ev GROUP BY who")
     q("CREATE MATERIALIZED VIEW by_who AS SELECT who, count(*) AS n, sum(amount) AS total FROM ev GROUP BY who")
     q("CREATE MATERIALIZED VIEW big AS SELECT id, who, amount FROM ev WHERE amount > 50")
-    q("CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60, lateness_secs = 0) AS "
-      "SELECT date_bin(INTERVAL '60 seconds', ts) AS w, page, count(*) AS n FROM clicks GROUP BY 1, 2")
-    n.post("/views/visits?session=ts&gap_secs=30&lateness_secs=0", "SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id")
+    minute = "SELECT date_bin(INTERVAL '60 seconds', ts) AS w, page, count(*) AS n FROM clicks GROUP BY 1, 2"
+    if since(release_of(n.bin), "0.34.0"):  # (the older options are retired, M16: the forms that took their place, the same rows)
+        q(f"CREATE MATERIALIZED VIEW per_min AS {minute}")
+        q(f"CREATE MATERIALIZED VIEW per_min_final WITH (lateness = '0 seconds') AS {minute} EMIT FINAL")
+        q("CREATE MATERIALIZED VIEW visits WITH (lateness = '0 seconds') AS SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id, SESSION(ts, INTERVAL '30 seconds') EMIT FINAL")
+    else:  # (a window view keeps per_min_final beside it)
+        q(f"CREATE MATERIALIZED VIEW per_min WITH (window = 'w', size_secs = 60, lateness_secs = 0) AS {minute}")
+        n.post("/views/visits?session=ts&gap_secs=30&lateness_secs=0", "SELECT user_id, count(*) AS n FROM clicks GROUP BY user_id")
     q("CREATE MATERIALIZED VIEW tq WITH (join = 'streams') AS SELECT t.sym, t.px, q.bid FROM trades t JOIN quotes q ON t.sym = q.sym")
     n.post("/tasks/copier", {"source": "clicks", "target": "clicks_copy", "sql": "SELECT user_id, page FROM clicks"})
     q("CREATE MACRO plus1(x) AS x + 1")
@@ -331,7 +346,10 @@ def build(n, v, work):
         q("CREATE MATERIALIZED VIEW silver (CONSTRAINT positive CHECK (amount > 60) ON VIOLATION DROP ROW) AS SELECT id, who, amount FROM big")
         q("CREATE MATERIALIZED VIEW gold AS SELECT who, count(*) AS n FROM silver GROUP BY who")
         q("CREATE TABLE changes_in (id BIGINT, name VARCHAR, op VARCHAR, at BIGINT)")
-        q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        if since(release_of(n.bin), "0.34.0"):  # (history = … is retired, M10: the key and scd = 2 in its place, the same rows)
+            q("CREATE MATERIALIZED VIEW people (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        else:
+            q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
         q("INSERT INTO changes_in VALUES (1, 'Ann', 'U', 1), (1, 'Anna', 'U', 2), (2, 'Bob', 'U', 1), (2, 'Bob', 'D', 3)")
         n.call("PUT", "/files/notes/readme.md", b"# notes, saved again\n", headers={"if-match": etag(n, "/files/notes/readme.md")})
 
@@ -428,6 +446,40 @@ def questions(v):
     return qs
 
 
+ARROW_SQL = {"Int8": "TINYINT", "Int16": "SMALLINT", "Int32": "INT", "Int64": "BIGINT", "UInt8": "TINYINT UNSIGNED", "UInt16": "SMALLINT UNSIGNED",
+             "UInt32": "INT UNSIGNED", "UInt64": "BIGINT UNSIGNED", "Float16": "REAL", "Float32": "REAL", "Float64": "DOUBLE", "Utf8": "VARCHAR",
+             "LargeUtf8": "VARCHAR", "Utf8View": "VARCHAR", "Boolean": "BOOLEAN", "Date32": "DATE", "Date64": "DATE", "Binary": "BYTEA",
+             "LargeBinary": "BYTEA", "BinaryView": "BYTEA", "Time32": "TIME", "Time64": "TIME", "Interval": "INTERVAL", "Duration": "INTERVAL"}
+
+
+def sql_named(t):
+    """A column's type by its SQL name, as `answer::sql_name` names it: a release before #1161 (12-02) said Arrow's in
+    information_schema (`Int64`, `Timestamp(Microsecond, None)`), this build `BIGINT`, `TIMESTAMP`. Both are read so here,
+    so a type that changed tells, and its new name doesn't. A name it doesn't know stays as it is."""
+    t = t.strip()
+    if t in ARROW_SQL.values() or not t:
+        return t
+    head = re.match(r"\w+", t)
+    head = head.group(0) if head else t
+    if head == "Timestamp":
+        unit = re.match(r"Timestamp\(([^,)]+)", t)
+        unit = {"Second": "(0)", "s": "(0)", "Millisecond": "(3)", "ms": "(3)", "Nanosecond": "(9)", "ns": "(9)"}.get(unit.group(1).strip() if unit else "", "")
+        return f"TIMESTAMP{unit}" + (" WITH TIME ZONE" if "," in t and "None)" not in t else "")
+    if head.startswith("Decimal"):
+        ps = re.search(r"\((\d+),\s*(-?\d+)\)", t)
+        return f"DECIMAL({ps.group(1)}, {ps.group(2)})" if ps else t
+    fixed = re.match(r"FixedSizeList\((\d+) x (?:nullable |non-null )?(.+)\)$", t)
+    if fixed:
+        return f"VECTOR({fixed.group(1)})" if fixed.group(2) == "Float32" else f"{sql_named(fixed.group(2))}[{fixed.group(1)}]"
+    if head in ("List", "LargeList", "ListView", "LargeListView"):
+        inner = re.search(r"data_type: (\w+(?:\([^)]*\))?)", t) or re.match(r"\w+\((?:nullable |non-null )?(.+)\)$", t)
+        return f"{sql_named(inner.group(1))}[]" if inner else t
+    if head == "Dictionary":
+        value = re.match(r"Dictionary\([^,]+,\s*(.+)\)$", t)
+        return sql_named(value.group(1)) if value else t
+    return ARROW_SQL.get(head, t)
+
+
 def canonical(rows):
     # (a system column named in a select beside `*` comes back as `_row_id_1`: invariant 175)
     plain = lambda c: c.rsplit("_", 1)[0] if c.rsplit("_", 1)[0] in SYSTEM and c.rsplit("_", 1)[-1].isdigit() else c
@@ -448,7 +500,20 @@ def ask(n, v, ids=None):
                     continue
                 except Failed:
                     ids[r] = False
-        out[name] = canonical(n.q(sql))
+        # (pondra.checks since 12-02, M19, and pondra.flows' count of them `checks`: asked under the old names an older node
+        # answers to)
+        now = {"expectations": "SELECT object AS view, rule AS expectation, condition, on_violation, failed_rows FROM pondra.checks",
+               "flows": "SELECT * EXCLUDE (checks), checks AS expectations FROM pondra.flows"}.get(name)
+        if now:
+            try:
+                out[name] = canonical(n.q(now))
+                continue
+            except Failed:
+                pass
+        got = n.q(sql)
+        if name == "columns":  # (each type by its SQL name, whichever its node said: `sql_named`)
+            got = [dict(r, data_type=sql_named(r["data_type"])) if isinstance(r, dict) and "data_type" in r else r for r in got]
+        out[name] = canonical(got)
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])
     names = [c["name"] for c in feed.get("columns", [])]  # (a row as an object, as older nodes answer it; arrays by the columns)
@@ -520,6 +585,10 @@ def without_system(answers):
         if k in ("rows of pondra.runs", "the change feed"):
             continue
         drop = SYSTEM + (["created"] if k == "users" else [])
+        if k == "flows" and rows and rows[0].startswith("{"):
+            # (a window view made with the retired options is one flow, per_min_final its table; this build makes two
+            # views, M16: their rows are asked, `rows of per_min` and `rows of per_min_final`, not how they're kept)
+            rows = [r for r in rows if json.loads(r).get("name") not in ("per_min", "per_min_final")]
         out[k] = sorted(json.dumps({c: x for c, x in json.loads(r).items() if c not in drop}, sort_keys=True) for r in rows) if rows and rows[0].startswith("{") else rows
     return out
 

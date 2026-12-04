@@ -743,6 +743,26 @@ pub struct Job {
 
 impl Job {
     fn new(table: &str, meta: &TableMeta, kind: Kind) -> Job { Job { table: table.into(), meta: meta.clone(), kind } }
+
+    /// A view's run, for another node to take (`hand`): it names its view, and no table's entry.
+    fn view(run: crate::views::Away) -> Job { Job { table: run.view.clone(), meta: TableMeta::default(), kind: Kind::View(run) } }
+
+    /// The view's run it is (`view`), or the tiering job.
+    pub fn into_view(self) -> std::result::Result<crate::views::Away, Job> {
+        match self.kind {
+            Kind::View(run) => Ok(run),
+            kind => Err(Job { kind, ..self }),
+        }
+    }
+}
+
+/// What `POST /cluster/job` did: a tiering job's files, a list as every release answers it (`run_job`), or what a view's
+/// run appended (`views::taken`).
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Done {
+    Files(Vec<DataFile>),
+    Ran(crate::views::Ran),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -754,6 +774,7 @@ enum Kind {
     Squash { files: Vec<DataFile> },           // keyed: a run of newer files -> one (delete markers kept)
     Positions { files: Vec<DataFile>, gone: Vec<DataFile>, after: u64, upto: u64 }, // the places in these files (one partition's) of the old rows `gone` (`{t}$deleted`'s) holds for changes in (after, upto], as a delete file: the files' records with it
     History { files: Vec<DataFile>, from: u64 }, // a keyed table's history files (I2) -> one, the versions whose next came before `from` (ms) left out
+    View(crate::views::Away), // a view's run the leader hands another node (`views::taken`, never `run_job`): it appends its rows itself
 }
 
 /// Run jobs round-robin on the live nodes (each round starts where the last one stopped, so
@@ -766,21 +787,16 @@ async fn deal(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> Result
     // (a `Positions` job hands its files back with a delete file more: never theirs to delete)
     let given: std::collections::HashSet<String> = jobs.iter().flat_map(|j| match &j.kind {
         Kind::Merge { files } | Kind::Squash { files } | Kind::Positions { files, .. } | Kind::History { files, .. } => files.iter().flat_map(paths).collect(),
-        Kind::Fold { .. } | Kind::Compact { .. } => vec![],
+        Kind::Fold { .. } | Kind::Compact { .. } | Kind::View(_) => vec![],
     }).collect();
     let runs = jobs.into_iter().map(|job| {
         let node = &nodes[rounds.next.fetch_add(1, Relaxed) % nodes.len()];
         async move {
+            // (a member counted live that is gone since: its job runs here, as nothing it wrote there was handed back; what it
+            // did write, the orphan sweep takes)
             if node != me {
-                match crate::dial::call(&lake.node, node, crate::dial::Call::json("/cluster/job", &job)?).await {
-                    // (a member counted live that is gone since, killed or no longer answering, until its lease runs out: its
-                    // job runs here, as nothing it wrote there was handed back; what it did write, the orphan sweep takes)
-                    Err(e) if lake.node.dial.unreached(&e) => {}
-                    r => {
-                        let r = r?;
-                        anyhow::ensure!(r.ok(), "job on {node}: {}", r.text().await?);
-                        return Ok(r.json().await?);
-                    }
+                if let Some(files) = on(lake, node, &job, &[]).await? {
+                    return Ok(files);
                 }
             }
             run_job(lake, job, &crate::auth::Principal::node().scope).await // (the node's own work: a tiering round's)
@@ -795,6 +811,27 @@ async fn deal(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> Result
     }
     Ok(written)
 }
+
+/// `job` done on `node` (`POST /cluster/job`), its answer read as `T`. None when the node isn't reached (a member counted
+/// live that is gone since, killed or no longer answering, until its lease runs out) or answers one of the statuses
+/// `passed` (it didn't take the job): the caller does it elsewhere.
+async fn on<T: serde::de::DeserializeOwned>(lake: &Lake, node: &str, job: &Job, passed: &[u16]) -> Result<Option<T>> {
+    match crate::dial::call(&lake.node, node, crate::dial::Call::json("/cluster/job", job)?).await {
+        Err(e) if lake.node.dial.unreached(&e) => Ok(None),
+        r => {
+            let r = r?;
+            if passed.contains(&r.status) {
+                return Ok(None);
+            }
+            anyhow::ensure!(r.ok(), "job on {node}: {}", r.text().await?);
+            Ok(Some(r.json().await?))
+        }
+    }
+}
+
+/// A view's run handed to `node` (`views::placed`): what it did, or None when it didn't take it: not reached, busy or
+/// behind (53300: 429), stopping or catching up (503).
+pub async fn hand(lake: &Lake, node: &str, run: crate::views::Away) -> Result<Option<crate::views::Ran>> { on(lake, node, &Job::view(run), &[429, 503]).await }
 
 /// Do one job here; returns the Parquet files written.
 pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
@@ -814,6 +851,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
         Kind::Merge { files } | Kind::Squash { files } | Kind::Positions { files, .. } | Kind::History { files, .. } => mb(files),
         Kind::Compact { .. } => mb(&meta.files),
         Kind::Fold { .. } => 32,
+        Kind::View(run) => anyhow::bail!("{}'s run is a view's: POST /cluster/job runs it (views::taken)", run.view),
     };
     let _node = slots[0].0.acquire_many(takes.clamp(1, slots[0].1) as u32).await?;
     let _process = slots[1].0.acquire_many(takes.clamp(1, slots[1].1) as u32).await?;
@@ -878,6 +916,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
         }
         // A keyed table's history files merged (I2), each version as it was, but those past the table's retention: sorted
         // by key and `_ord`, as `AT` reads them.
+        Kind::View(_) => anyhow::bail!("a view's run is never a tiering job's"), // (refused before its slots: `takes`)
         Kind::History { files, from } => {
             let session = lake.session();
             let df = crate::query::files_once(lake, &session, &files.iter().collect::<Vec<_>>(), &meta, &history_schema(&meta)?).await?;

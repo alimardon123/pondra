@@ -24,7 +24,7 @@ lake = ["dep:http", "dep:slatedb", "dep:slatedb-common", "dep:reqwest", "tokio/f
 # What listens and how a node is run: the HTTP, Postgres, Kafka and Flight doors, the cluster's own calls, the command
 # line and the service. A module is `lake` unless it is one of these; what reaches outside to answer a statement (Python,
 # Git, another Kafka cluster, a function's Flight server) is lake, and on a page it is the platform's or refused by name.
-doors = ["lake", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tower", "dep:http-body-util", "dep:log"]
+doors = ["lake", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log"]
 # jemalloc's heap profiling and statistics built in (Linux), for a soak whose nodes dump their
 # heaps: soak.yml's `binary: heap`, read by tools/heap_report.py. Off unless asked: a node built
 # with it profiles nothing until `_RJEM_MALLOC_CONF` says `prof:true`.
@@ -56,6 +56,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 axum = { version = "0.8", optional = true }
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true } # (a library's request handed to the router: `library.rs`; already built for axum)
 http-body-util = { version = "0.1", optional = true } # (a body capped at a size: Flight's calls before their caller signs in; already built for axum)
+http-body = { version = "1", optional = true } # (an answer in pieces ends with trailers, `server::pieces`; already built for axum)
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] } # (raw_value: Delta's decimal statistics read as written, read_delta.rs; a node has it through axum, a page only through this)
 jiter = "0.17" # (a JSON walk that reads only the bytes it needs: `pg_json.rs`; already in Cargo.lock through datafusion-functions-json)
@@ -77,6 +78,7 @@ http = { version = "1", optional = true } # (an AWS catalog's requests signed by
 datafusion-functions-json = "0.55" # json_get(…), ->, ->> over JSON strings (Kafka raw values, semi-structured columns)
 datafusion-spark = "55.1" # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+quick-xml = { version = "0.41", default-features = false } # (Spark's xpath functions read XML: sparksql/xpath.rs; already built for object_store's bucket listings)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 csv-core = "0.1.13" # (the CSV reader Arrow reads with: a COPY INTO refusal's line is found by reading the file as it does)
 postgres-types = { version = "0.2", optional = true } # (DECIMAL as NUMERIC over the Postgres protocol; already built for pgwire)

@@ -1,0 +1,6 @@
++28_500
+pondra.from_ossie and CREATE … FROM an Ossie model (#1099, S1-8c): the page builds with `lake`, so the Ossie
+reader (serde_yaml's parser and the model's types) reaches its module, as the publishers' writer did (#1098).
+Measured on CI at brotli 11 as tools/web_check.mjs --sizes runs it: the train's run on 357a2eef (#1098 and #1099)
+had the module at 9,786,957 bytes, run 71e3ded8 (#1098 alone) at 9,758,483: +28,474 B. With #1098's file this
+keeps about 3 KB of room.

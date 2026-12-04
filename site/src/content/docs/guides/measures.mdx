@@ -390,8 +390,8 @@ ALTER VIEW sales ALTER COLUMN region RESET (synonyms);
 SHOW CREATE VIEW sales;
 ```
 
-A view's outputs can say it where the view is made, with `WITH (…)` after the output's name, a measure's
-included:
+A view's outputs, and a materialized view's, can say it where the view is made, with `WITH (…)` after the
+output's name, a measure's included:
 
 ```sql
 CREATE VIEW regional_sales AS
@@ -400,9 +400,16 @@ SELECT c.region AS region WITH (synonyms = ['area', 'territory'], comment = 'whe
 FROM orders o LEFT JOIN customers c ON o.customer_id = c.id;
 ```
 
+```sql
+CREATE MATERIALIZED VIEW daily AS
+SELECT date_trunc('day', ordered_at) AS day WITH (label = 'Day'),
+       sum(amount) AS total WITH (label = 'Total', format = 'currency', unit = 'USD')
+FROM orders GROUP BY 1;
+```
+
 It is kept as the `ALTER COLUMN` form keeps it, so the view's query is plain SQL. Only the outputs of a view's
-own `SELECT` take it: anywhere else, in a materialized view (for now), in a temporary view or in a view that names
-its columns in a list after its name, it is refused by name; there, say it with `ALTER … ALTER COLUMN`.
+own `SELECT` take it: anywhere else, in a temporary view or in a view that names its columns in a list after its
+name, it is refused by name; there, say it with `ALTER … ALTER COLUMN`.
 
 `SHOW CREATE` writes them back as these statements, after the view's own. `CREATE OR REPLACE VIEW` keeps
 what each column still there means, sets what its outputs say inline over it, and a rename or a clone takes it along. A table keeps it on the column
@@ -435,10 +442,10 @@ lists the keys:
 |---|---|---|---|
 | `format` | text | columns | how a value is shown (currency, percent, accounting) |
 | `hierarchy` | columns, coarsest first: 'a > b; c > d' | tables and views | its drill levels, coarsest first, which dashboards and agents break a number down along |
-| `instructions` | text | columns, tables, views and schemas | guidance for agents (only paid orders count; the fiscal year starts in April) |
-| `label` | text | columns, tables, views and schemas | the name people see (Net revenue) |
+| `instructions` | text | columns, tables, views, schemas and every other kind | guidance for agents (only paid orders count; the fiscal year starts in April) |
+| `label` | text | columns, tables, views, schemas and every other kind | the name people see (Net revenue) |
 | `over_time` | one of 'last', 'first' or 'avg' | columns | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
-| `synonyms` | a list of text | columns, tables, views and schemas | other words people use for it, which find matches |
+| `synonyms` | a list of text | columns, tables, views, schemas and every other kind | other words people use for it, which find matches |
 | `time` | a column | views | its time column, a dimension of the view: running and rolling totals (AT (WHERE day &lt;= CURRENT day)) take their periods from its calendar, so a period with no rows is still one |
 | `unit` | text | columns | what a number counts (USD, ms, orders) |
 | `private` | text | columns | a measure only other measures read; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
@@ -783,6 +790,10 @@ example question is dropped.
   vendor's `nonportable_extensions`, by the vendor's name, and anything else Ossie holds that nothing here says.
 - Without `into`, a dataset Pondra wrote gives back the statements it was written from, its labels, formats, tags
   and questions too. With `into`, each one is made from its Ossie parts, in that schema.
+- A document from elsewhere brings no statement of its own. A `source` is a table's name or one query that only
+  reads, written back as it parses; anything else drops its dataset. Statements under vendor `PONDRA` are taken only
+  when each is one `SHOW CREATE` writes for that dataset (its `CREATE`, a `COMMENT ON` it or its columns, an `ALTER`
+  that says what it means); else that row is `dropped` and the dataset is made from its Ossie parts.
 - The older shape is read too (0.1.1's `semantic_model` list, `dialects` and `custom_extensions`). An expression only
   in another dialect is kept as written and marked `changed`.
 - A document that isn't YAML or JSON is refused (`22P02`), and so is `into` for a document of several models (`22023`).
