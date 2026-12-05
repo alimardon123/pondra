@@ -21,7 +21,7 @@
 //! every partition, so no use runs its own beside it (a scan's partitions share its files out as they run, and a
 //! partition of a second copy, run alone, would read them all). A plan reset to run again (`fresh`'s kept plans, a
 //! recursive query's rounds) runs each use's own copy, as without this. A spread query's slices (`optimize::spread`)
-//! aren't touched: every node plans a slice the same way.
+//! hold copies too, each node its own share, every node alike (`Reuse`).
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -65,14 +65,15 @@ impl PhysicalOptimizerRule for Reuse {
         if plan.exists(|p| Ok(p.is::<ReuseExec>()))? {
             return Ok(plan);
         }
-        // A spread query's slice holds only a copy that runs within one step on each node (no exchange in it:
-        // `spmd::stays`), and each node holds its own share of it from the step that runs it to the steps that read it, as
-        // one node holds all of it: TPC-DS q27's and q36's `results`, named once by each side of a union, each side
-        // grouped and shuffled in a step of its own, read `store_sales` three times. Every node decides alike: the copies
-        // are alike on each node or on none, and their statistics are the whole table's. A use a join filters keeps its
-        // own copy there too (`keyed`): the joins of a step filter its scans as it runs (`spmd::filtered`).
+        // A spread query's slice holds a copy that splits over the nodes (`spmd::holds`), and each node holds its own
+        // share of it from the step that runs it to the steps that read it, as one node holds all of it: TPC-DS q27's and
+        // q36's `results`, named once by each side of a union, each side grouped and shuffled in a step of its own, read
+        // `store_sales` three times; q57's `v1`, grouped by a shuffle and ranked by another, was shuffled, grouped and
+        // ranked once a use. The exchanges in a copy run once for every use (`alike`). Every node decides alike: the
+        // copies are alike on each node or on none, and their statistics are the whole table's. A use a join filters
+        // keeps its own copy there too (`keyed`): the joins of a step filter its scans as it runs (`spmd::filtered`).
         let spread = crate::optimize::spread(&plan)?;
-        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p| !spread || crate::spmd::stays(p))
+        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p| !spread || crate::spmd::holds(p))
     }
 
     fn name(&self) -> &str {
@@ -138,6 +139,31 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
         None => Ok(Transformed::no(p)),
     })
     .data()
+}
+
+/// `plans` (a spread query's, then its subqueries') with every use of each held copy one plan, the first use's. A node
+/// runs only the copy that runs first, whichever use asks (`Held::input`), so this changes nothing it runs; but the
+/// exchanges in a copy held across them (`spmd::holds`) are then one plan wherever it is used, and `spmd::spread` adds
+/// each once: they run once for every use.
+pub(crate) fn alike(plans: Vec<Arc<dyn ExecutionPlan>>) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
+    let mut first: HashMap<*const Held, Arc<dyn ExecutionPlan>> = HashMap::new();
+    plans
+        .into_iter()
+        .map(|plan| {
+            plan.transform_up(|p| {
+                let Some(r) = p.downcast_ref::<ReuseExec>() else { return Ok(Transformed::no(p)) };
+                match first.get(&Arc::as_ptr(&r.held)) {
+                    Some(input) if !Arc::ptr_eq(input, &r.input) => Ok(Transformed::yes(Arc::new(ReuseExec { input: input.clone(), held: r.held.clone() }) as Arc<dyn ExecutionPlan>)),
+                    Some(_) => Ok(Transformed::no(p)),
+                    None => {
+                        first.insert(Arc::as_ptr(&r.held), r.input.clone());
+                        Ok(Transformed::no(p))
+                    }
+                }
+            })
+            .data()
+        })
+        .collect()
 }
 
 /// A subplan as text, every detail of each of its nodes, with what each of its scans reads where the text doesn't say
