@@ -29,7 +29,7 @@ orders.write.mode("overwrite").saveAsTable("orders")
 |---|---|
 | `SparkSession.builder` | `.remote(url)` for a node, `.master("local[*]")` for a lake here (`.config("spark.pondra.lake", folder)`), `.config(key, value)`, `.appName(name)` (accepted, not used), `.getOrCreate()` |
 | `SparkSession.getActiveSession()` | the session in use, or `None` |
-| `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range`. A statement that isn't a query (an `INSERT`, `CREATE TABLE … AS`, `UPDATE`, `MERGE`) runs now, read as Spark SQL as a Spark session reads it (`spark_sql_text`), in the session's time zone; Pondra's own statements (`SHOW`, `SET`…) as written |
+| `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range`. Its numbers are typed as Spark's: `0.5` is a DECIMAL and `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column, `array`, `map` or `if` becomes a DOUBLE. A statement that isn't a query (an `INSERT`, `CREATE TABLE … AS`, `UPDATE`, `MERGE`) runs now, read as Spark SQL as a Spark session reads it (`spark_sql_text`), in the session's time zone; Pondra's own statements (`SHOW`, `SET`…) as written |
 | `spark.table(name)` | a table or view as a DataFrame |
 | `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone (`spark.sql.session.timeZone`) is Spark's: see the timestamps' row below. ANSI mode is on, as PySpark 4's is by default: an index past an array's end raises (and `elt`'s past its values), as an overflow does: `+`, `-`, `*`, a minus sign and `sum` of whole numbers raise `ARITHMETIC_OVERFLOW` past their type (an INT's or a BIGINT's) in F and in `spark.sql`, where the node's own SQL would wrap round. `size` of NULL is NULL. ANSI mode set to `false`, or a map key policy other than `EXCEPTION`, raises `NotImplementedError` |
 | `spark.range(n)`, `spark.range(start, end)` | a column `id` from `start` up to `end` minus 1 |
@@ -69,6 +69,7 @@ True
 | `column.cast(type)`, `column.astype(type)` | the type, as a name (`"double"`) or a type (`types.DoubleType()`) |
 | `isNull()`, `isNotNull()` | a test for null |
 | `isin(*values)` | `True` when the value is one of them |
+| `outer()` | in a subquery (`scalar()`, `exists()`), the column of the query around it: `F.col("o.user").outer()` names the outer DataFrame's alias, a bare name the query just around it |
 | `between(low, high)` | from `low` to `high`, both included |
 | `like(pattern)`, `rlike(regex)` | SQL's `LIKE` (`%` is any text, `_` one character), or a regular expression |
 | `contains(text)`, `startswith(text)`, `endswith(text)` | the text is inside, at the start, or at the end |
@@ -160,7 +161,8 @@ ann
 | `columns`, `dtypes`, `schema` | the names; (name, type) pairs; the Arrow schema, whose `names` are the names |
 | `printSchema()` | the schema as a tree |
 | `colRegex(pattern)` | the columns whose names match the regex (backticks around it are taken off): a list, for `select` |
-| `scalar()` | this one-column DataFrame as a value, for a `where` or a `select`: an uncorrelated subquery |
+| `scalar()` | this one-column DataFrame as a value, for a `where` or a `select`: a subquery. With an `outer()` column in it, a correlated one, worked out for each row of the query around it |
+| `exists()` | `True` where this DataFrame has a row, a condition for a `where`: Spark SQL's `EXISTS`, correlated with `outer()` |
 
 ```python
 o = spark.table("orders")
@@ -187,6 +189,26 @@ root
  id user item  units  price  total  half
   1  ann  tea      2    3.5    7.0  3.50
   2  bob cake      1    4.5    4.5  2.25
+```
+
+A subquery reads a column of the query around it through `outer()`. Here each order's share of its buyer's items, and the
+orders whose buyer has another:
+
+```python
+o = spark.table("orders").alias("o")
+theirs = spark.table("orders").alias("t").where(F.col("t.user") == F.col("o.user").outer())
+share = F.format_number(F.col("qty") * 100 / theirs.select(F.sum("qty")).scalar(), 1).alias("pct")
+o.select("id", "user", share).orderBy("id").show()
+print(o.where(theirs.where(F.col("t.id") != F.col("o.id").outer()).exists()).select("id").orderBy("id").collect())
+```
+
+```text
+ id user   pct
+  1  ann  66.7
+  2  bob 100.0
+  3  ann  33.3
+  4   cy 100.0
+[Row(id=1), Row(id=3)]
 ```
 
 ## Filtering, ordering and distinct rows
@@ -426,6 +448,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.abs`, `F.sqrt`, `F.exp`, `F.floor`, `F.ceil` | the absolute value, square root, e to the power, and the whole number below or above |
 | `F.round(col, scale)` | rounds half up to `scale` decimals |
 | `F.bround(col, scale)` | rounds half even (2.5 is 2, 3.5 is 4, -2.5 is -2) to `scale` decimals, a negative one to tens, hundreds, …; a whole number and a float keep their type, and a float rounds on its shortest decimal, as Spark's (2.675 is 2.68 to 2 places). A DECIMAL(p, s) gives DECIMAL(p - s + 1 + min(s, scale), min(s, scale)), Spark's type |
+| `F.format_number(col, d)` | the number as text with `d` places, rounded half even, its whole part grouped by commas (`1,234,567.89`), as Spark's; a negative `d` gives null |
 | `F.pow(a, b)` | `a` to the power `b` |
 | `F.log(col)` | the natural logarithm of one column |
 | `F.greatest(*cols)`, `F.least(*cols)` | the largest and smallest of the columns in each row |
@@ -797,7 +820,7 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
 - What isn't covered raises `NotImplementedError` naming the way round: RDDs (use DataFrame methods
   or `spark.sql`), `pivot` (write a `CASE WHEN`), `readStream` (a materialized view),
   `DeltaTable.forPath` (a Pondra table goes by name). So do global temporary views, `Observation`,
-  `Column.outer` (a correlated subquery), `udtf` and `spark.udtf`, `aggregate` and `reduce` (the node has no fold), `rand(seed)`
+  `udtf` and `spark.udtf`, `aggregate` and `reduce` (the node has no fold), `rand(seed)`
   and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `percentile_approx` (its answers differ), `schema_of_json` of a column, `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
   node's CSV reader drops a file's empty lines, which PySpark keeps as rows), and a `select` of two columns of one name.
