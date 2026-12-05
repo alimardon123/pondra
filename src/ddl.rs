@@ -1402,7 +1402,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         Some(b) => (b.about.into_iter().filter(|(c, _)| has(c)).collect(), crate::about::kept(b.own, &has), b.questions), // (what it and its columns still there mean, and its questions)
         None => Default::default(),
     };
-    let (mut puts, gone) = crate::about::said_inline(&name, &mut about, inline, &has)?; // (and what its outputs say inline)
+    let (mut puts, gone) = crate::about::said_inline(&name, &sql, &mut about, inline, &has)?; // (and what its outputs say inline)
     crate::about::kept_on_entry(lake, !about.is_empty() || !own.is_empty() || !questions.is_empty()).await?;
     puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own, questions })));
     lake.cat.commit(puts, &gone).await?;
@@ -1842,6 +1842,20 @@ pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str
     }
     let moves: Vec<(&str, Option<&str>)> = dropped.iter().map(|d| (*d, None)).chain(renames.iter().map(|(f, t)| (*f, Some(*t)))).collect();
     puts.extend(crate::shares::tables_moved(lake, &moves).await?.0);
+    Ok((puts, gone))
+}
+
+/// What follows the tables a commit drops (`moves`' `None`) and renames (`Some(to)`), and the tables whose new entries it
+/// writes (`entries`), in that commit, as `apply`'s followers do after each at once (a transaction's COMMIT,
+/// `txn::write_changes_in`): the indexes on them (`index::followed`), then the comments on those tables and on the indexes
+/// that go (`objects::followed`). The commit's puts and deletes.
+pub(crate) async fn followers(lake: &Lake, moves: &[(&str, Option<&str>)], entries: &[(String, Arc<TableMeta>)]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut puts, index_gone) = crate::index::followed(lake, moves, entries).await?;
+    let mut gone: Vec<String> = index_gone.iter().map(|n| crate::index::key(n)).collect();
+    let index_moves: Vec<(&str, Option<&str>)> = moves.iter().copied().chain(index_gone.iter().map(|n| (n.as_str(), None))).collect();
+    let (comment_puts, comment_gone) = crate::objects::followed(lake, &index_moves, entries).await?;
+    puts.extend(comment_puts);
+    gone.extend(comment_gone);
     Ok((puts, gone))
 }
 
@@ -2480,7 +2494,7 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     let kept: Vec<crate::constraints::Constraint> = m.described().constraints.into_iter().filter(|c| !c.enforced).collect();
     let o = crate::views::options(&options)?;
     let asked = v.rerun.as_ref().is_some_and(|r| r.asked); // (asked for by key or whole: without it, it is chosen again)
-    if o.once || o.history.is_some() || o.delete_when.is_some() || (asked && o.refresh.is_none()) || serde_json::to_value(&facts)? != serde_json::to_value(&kept)? {
+    if o.once || o.history.is_some() || o.delete_when.is_some() || o.newest.is_some() || (asked && o.refresh.is_none()) || serde_json::to_value(&facts)? != serde_json::to_value(&kept)? {
         return Ok(None);
     }
     if crate::views::create(lake, name, v.query(), o, &crate::auth::Principal::node().scope).await.is_err() { // (its query as the lake keeps it)
@@ -2745,6 +2759,7 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, keep: bool) -> Resu
         }
     }
     let (mut unshared, from) = crate::shares::tables_moved(lake, &[(tables[0].as_str(), None), (tables[1].as_str(), None)]).await?;
+    unshared.extend(crate::views::unlooked(lake, name, &view).await?); // (the tables it joins: plain appends again, unless another joins them)
     // (kept as the statement that makes it again: its rows are worked out from its sources, as they are when it comes back)
     if keep {
         let made = crate::objects::materialized_sql(&crate::objects::name_sql(shown), &view, lake.cat.get::<TableMeta>(&table_key(shown)).await?.as_ref());
@@ -2781,10 +2796,11 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
         "{name} keeps windows, and those still open would be left half counted: make a table of what it has (CREATE TABLE t AS SELECT * FROM {name}_final), then drop it");
     let producers = crate::views::producers(name);
     let mut gone: Vec<String> = [crate::views::view_key(name), format!("w/{name}")].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
-    if lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.is_some_and(|v| v.matches.is_some()) {
+    let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.context("not a materialized view")?;
+    if view.matches.is_some() {
         gone.extend(crate::matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
     }
-    lake.cat.commit(vec![], &gone).await?;
+    lake.cat.commit(crate::views::unlooked(lake, name, &view).await?, &gone).await?;
     crate::log::forget_producers(lake, producers);
     crate::views::forget(lake);
     Ok(j!({"view": name, "detached": true, "table": name}))
@@ -2832,6 +2848,44 @@ mod tests {
         assert!(lake.cat.get::<TableMeta>(&table_key("t")).await?.is_none(), "the job's own table was kept");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A transaction's COMMIT takes comments and indexes along as at once does (`followers`): an index or comment on a dropped
+    /// table or column goes, one on a renamed table is on the new name, an index moves once in a swap, and what the commit does
+    /// not touch stays out of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commits_drops_and_renames_take_comments_and_indexes_along() -> Result<()> {
+        let lake = Lake::open(&format!("memory://follow-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for (name, spec) in [("t", r#"{"columns": [["a", "Int64"]]}"#), ("r", r#"{"columns": [["a", "Int64"]]}"#), ("d", r#"{"columns": [["a", "Int64"], ["b", "Int64"]]}"#), ("a", r#"{"columns": [["a", "Int64"]]}"#), ("b", r#"{"columns": [["a", "Int64"]]}"#)] {
+            crate::write::create_table(&lake, name, spec).await?;
+        }
+        let index = |name: &str, table: &str, column: &str| crate::index::Change::Create { name: Some(name.into()), table: table.into(), keys: vec![crate::index::Key { expr: column.into(), rest: String::new() }], using: None, include: vec![], predicate: None, with: vec![], if_not_exists: false };
+        for (name, table, column) in [("ti", "t", "a"), ("ri", "r", "a"), ("di", "d", "b"), ("ai", "a", "a"), ("bi", "b", "a")] {
+            crate::index::apply(&lake, index(name, table, column)).await?;
+        }
+        lake.cat.commit(vec![(crate::objects::comment_key("relation", "t"), json(&"old t")), (crate::objects::comment_key("relation", "r"), json(&"r"))], &[]).await?;
+        // (d's entry as the commit leaves it: its column b dropped on a copy, which writes nothing)
+        let mut d = lake.cat.get::<TableMeta>(&table_key("d")).await?.expect("d is made");
+        column_changed(&lake, "d", &mut d, "b", Change::Drop { if_exists: false }).await?;
+        let entries = vec![("d".to_string(), Arc::new(d))];
+        let moves: Vec<(&str, Option<&str>)> = vec![("t", None), ("r", Some("r2")), ("a", Some("b")), ("b", Some("a"))];
+        let (puts, gone) = followers(&lake, &moves, &entries).await?;
+        {
+            let mut keys: Vec<&str> = puts.iter().map(|(k, _)| k.as_str()).collect();
+            keys.sort();
+            assert_eq!(keys, vec!["cm/relation/r2", "ix/ai", "ix/bi", "ix/ri"]);
+            let mut dead = gone.clone();
+            dead.sort();
+            assert_eq!(dead, vec!["cm/relation/r", "cm/relation/t", "ix/di", "ix/ti"]);
+        }
+        let puts: std::collections::BTreeMap<String, Vec<u8>> = puts.into_iter().collect();
+        let table = |k: &str| serde_json::from_slice::<crate::index::Index>(&puts[k]).map(|i| i.table);
+        assert_eq!(table("ix/ri")?, "r2");
+        assert_eq!(table("ix/ai")?, "b");
+        assert_eq!(table("ix/bi")?, "a");
+        assert_eq!(serde_json::from_slice::<String>(&puts["cm/relation/r2"])?, "r");
+        lake.cat.close().await?;
         Ok(())
     }
 

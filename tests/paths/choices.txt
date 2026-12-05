@@ -94,7 +94,10 @@ SELECT * FROM per_region ORDER BY c_region
   Lean
     sort
       group by, Linear
-        scan hot (c_region, n, total)
+        hash join Right, Partitioned
+          group by, Linear
+            scan hot (c_region, _reset), filtered
+          scan hot (c_region, n, total, _reset), filtered
 
 SELECT DISTINCT c_region FROM customers ORDER BY c_region
   here

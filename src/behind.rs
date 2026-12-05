@@ -44,12 +44,12 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     };
     let mut asked: Vec<&String> = vec![];
     match a.measure.trim() {
-        "" => asked.extend(d.measures.iter().map(|(n, _)| n)),
+        "" => asked.extend(d.shown()),
         list => {
             for m in list.split(',').map(str::trim) {
-                let found = d.measures.iter().map(|(n, _)| n).find(|n| *n == m).or_else(|| d.measures.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(m)));
+                let found = d.shown().find(|n| *n == m).or_else(|| d.shown().find(|n| n.eq_ignore_ascii_case(m)));
                 let Some(found) = found else {
-                    let names = d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+                    let names = d.shown().map(String::as_str).collect::<Vec<_>>().join(", ");
                     return Err(coded("42703", format!("pondra.rows_behind: {what} has no measure {m} (its {of}: {names})")));
                 };
                 if !asked.contains(&found) {
@@ -354,7 +354,7 @@ pub fn definition_of(sql: &str) -> Result<Definition> {
             }
         }
     }
-    Ok(Definition { select: (**s).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![] })
+    Ok(Definition { select: (**s).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default() })
 }
 
 /// A condition, read whole: one expression, nothing after it.
