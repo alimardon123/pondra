@@ -1062,6 +1062,9 @@ pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
     Some(format!("hot {held:?} {:?} {:?} {predicate:?}", s.parts, s.fetch))
 }
 
+/// The filter pushed into a hot scan, as text (`Some(None)`: none); None for a source that isn't one (`chosen::scan`).
+pub(crate) fn filter(source: &dyn DataSource) -> Option<Option<String>> { source.downcast_ref::<HotSource>().map(|s| s.predicate.as_ref().map(|p| p.to_string())) }
+
 impl std::fmt::Debug for HotSource {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "HotSource({} partitions)", self.parts.len()) }
 }

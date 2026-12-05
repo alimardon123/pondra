@@ -1096,6 +1096,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
                 forget(lake, &job.id);
                 return Ok(refused("it wouldn't pay"));
             }
+            crate::chosen::note(|| format!("shuffled {how:?}{}", scheme.as_ref().map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default()));
             if crate::env::is_set("PONDRA_DEBUG_SPREAD") {
                 let over = job.exchanges.iter().map(|x| displayable(x.plan.as_ref()).one_line().to_string().trim().to_string()).collect::<Vec<_>>();
                 eprintln!("spread: shuffled {how:?}{}: {over:?}", scheme.map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default());

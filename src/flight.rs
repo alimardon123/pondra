@@ -1011,6 +1011,8 @@ impl FlightSqlService for Sql {
             [t, p, s] => (t.clone(), p.clone(), s.parse().map_err(|_| refused("22023", "the first seq is a number"))?),
             _ => return Err(refused("22023", "DoPut to a path: [table] or [table, producer, first seq]")),
         };
+        // (as its caller's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
+        let table = crate::auth::WHO.scope(who.clone(), crate::path::table(&self.0.lake, &table)).await.map_err(w.err())?;
         crate::writer::may(Some(&who), &crate::auth::catalog_name(&table), None, false).map_err(|e| {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
             w.denied(e)
