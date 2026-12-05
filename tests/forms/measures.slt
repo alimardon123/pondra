@@ -45,3 +45,40 @@ SELECT region, MEASURE(revenue) FROM sales GROUP BY ROLLUP (region)
 NULL 100
 north 60
 south 40
+
+# A SELECT with AS MEASURE runs alone at its own grain, then its own ORDER BY and LIMIT (M20). A WITH part or a TEMP VIEW
+# holding measures is a view with measures to its query or its session: read at any grain, joined by keys, no ORDER BY
+# (a TEMP VIEW is a session's: tools/harness.py measures reads one over the Postgres port).
+query TR
+SELECT region, sum(amount) AS MEASURE revenue FROM sold ORDER BY revenue DESC LIMIT 1
+----
+north 60
+
+query TR rowsort
+WITH s AS (SELECT day, region, sum(amount) AS MEASURE revenue FROM sold) SELECT region, MEASURE(revenue) FROM s
+----
+north 60
+south 40
+
+query I
+WITH s AS (SELECT day, region, count(DISTINCT customer) AS MEASURE customers FROM sold) SELECT MEASURE(customers) FROM s WHERE region = 'north'
+----
+2
+
+statement error 42P17 no ORDER BY
+WITH s AS (SELECT region, sum(amount) AS MEASURE revenue FROM sold ORDER BY region) SELECT MEASURE(revenue) FROM s
+
+statement ok
+CREATE TABLE regions_m20 (code VARCHAR PRIMARY KEY, name VARCHAR)
+
+statement ok
+INSERT INTO regions_m20 VALUES ('north', 'North'), ('south', 'South')
+
+query TR rowsort
+WITH s AS (SELECT r.name, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.code) SELECT name, MEASURE(revenue) FROM s
+----
+North 60
+South 40
+
+statement error 42P17 not on a key
+WITH s AS (SELECT r.code, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.name) SELECT MEASURE(revenue) FROM s

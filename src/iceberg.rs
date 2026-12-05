@@ -49,7 +49,7 @@ pub(crate) struct Published {
     inline: Option<Avro>,              // the inline files' manifest
     inlined: BTreeMap<String, u64>,    // those files (path -> rows), to see when they change
     snapshots: Vec<(Value, String)>,   // kept, oldest first: (snapshot entry, its manifest list)
-    dropped: Vec<(u64, String)>,       // manifests no longer named, deleted once no kept snapshot names them
+    dropped: Vec<(u64, Dropped)>,      // manifests no longer named (the version that let go of each), deleted once no kept snapshot names them
     #[serde(default)]
     shape: u64, // its schema's and layout's (a hash): a version is published when they change too
     /// The delete manifests: one per manifest of ours whose files have rows deleted by position,
@@ -86,7 +86,42 @@ pub(crate) struct Published {
     /// the readers already reading them. (0: published before this was kept, or never let a file go.)
     #[serde(default)]
     listed_from: u64,
+    /// The current version's metadata besides its snapshots (`frame`): its schema, layout and properties as its
+    /// `v{N}.metadata.json` says them, so a load builds that version's metadata whatever the table has become since
+    /// (`current`). (None: published before it was kept.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<Value>,
 }
+
+/// A manifest no longer named (`Published::dropped`): its record, so a kept snapshot's manifest list is written again from
+/// the state alone (`named_at`); or, let go of before the record was kept, its path.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+enum Dropped {
+    Avro(Avro),
+    Path(String),
+}
+
+impl Dropped {
+    fn path(&self) -> &str {
+        match self {
+            Dropped::Avro(a) => &a.path,
+            Dropped::Path(p) => p,
+        }
+    }
+}
+
+/// Where a version's manifest list and metadata are written (`PONDRA_ICEBERG_FILES`): `round`, by the round that
+/// publishes it, for readers that read a table's files by its path (Snowflake, Athena, `iceberg_scan` of a folder); or
+/// `asked`, when a client of the REST catalog first loads it (`written`), so a commit writes no list or metadata for
+/// clients that plan their scans on the server (step 14d).
+fn asked() -> bool { crate::env::text("PONDRA_ICEBERG_FILES").trim().eq_ignore_ascii_case("asked") }
+
+/// The name of version `v`'s manifest list written on request (`asked`): its own, so every node writes the same object.
+fn asked_list(dir: &str, v: u64) -> String { format!("{dir}/snap-{v}.avro") }
+
+/// Is a kept snapshot's manifest `list` written on request (`asked_list`), rather than by its round?
+fn on_request(snapshot: &Value, list: &str) -> bool { list.ends_with(&format!("/snap-{}.avro", snapshot["sequence-number"].as_u64().unwrap_or(0))) }
 
 impl Published {
     /// Do the inline files (their paths and rows, and the rows deleted from them) differ from those its last version listed?
@@ -361,6 +396,11 @@ fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, named: 
 /// The table's next Iceberg version, if its files changed (or `named`: another engine's commit
 /// is in them, and its version carries that engine's snapshot id); returns the new state to record.
 pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>, at: u64) -> Result<Option<(String, Vec<u8>)>> {
+    publish_as(lake, table, meta, named, at, asked()).await
+}
+
+/// `publish`, its version's list and metadata written by it, or (`on_load`) when a client loads the version (`asked`).
+async fn publish_as(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>, at: u64, on_load: bool) -> Result<Option<(String, Vec<u8>)>> {
     let Some(fields) = fields(meta) else { return Ok(None) }; // a type Iceberg can't carry
     let Some(parts) = crate::delta::publishable(lake, meta).await? else { return Ok(None) };
     let cols = columns(meta);
@@ -457,15 +497,14 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
         false => st.inline.iter().chain(&st.inline_deleting).chain(st.more.get("").into_iter().flatten()).cloned().collect(),
     };
     let all: Vec<Avro> = written.iter().map(|(_, a)| a.clone()).chain(more.values().flatten().cloned()).chain(kept).chain(inline).collect();
-    let entries: Vec<Vec<u8>> = all.iter().map(|a| {
-        let (files, rows) = a.added.unwrap_or((a.files, a.rows)); // (added by it, or all of them: written before round 28)
-        let (min_seq, by) = (if a.min_seq > 0 { a.min_seq } else { a.seq }, if a.id != 0 { a.id } else { id });
-        manifest_file(&lake.full(&a.path), a.bytes as usize, a.spec, a.content, a.seq, min_seq, by, [files, a.files - files], [rows, a.rows - rows])
-    }).collect();
-    let list = format!("{dir}/snap-{v}-{}.avro", uuid::Uuid::new_v4());
+    // (a list written by its round is named apart from an attempt's that crashed, whose manifests had other names; one
+    // written on request is named for its version, the same bytes whoever writes it: `list_bytes`)
+    let asked = on_load;
+    let list = match asked {
+        true => asked_list(&dir, v),
+        false => format!("{dir}/snap-{v}-{}.avro", uuid::Uuid::new_v4()),
+    };
     let parent = st.snapshots.last().map(|(s, _)| s["snapshot-id"].clone());
-    let list_meta = [("snapshot-id", id.to_string()), ("parent-snapshot-id", parent.as_ref().map_or("null".into(), Value::to_string)), ("sequence-number", v.to_string()), ("format-version", "2".into())];
-    lake.put(&list, ocf(&list_schema(), &list_meta, &entries)).await?;
     let data = |a: &&Avro| a.content == 0;
     let (files, rows) = (all.iter().filter(data).map(|a| a.files).sum::<u64>(), all.iter().filter(data).map(|a| a.rows).sum::<u64>());
     let added: u64 = written.iter().map(|(_, a)| a).chain(more.values().flatten()).filter(data).map(|a| a.added.map_or(a.files, |x| x.0)).sum();
@@ -486,31 +525,19 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
     if let Some(p) = parent {
         snapshot["parent-snapshot-id"] = p;
     }
-    st.snapshots.push((snapshot, list));
+    st.snapshots.push((snapshot.clone(), list.clone()));
     if lets_go(&before, &now_named) || moved {
         st.listed_from = v;
     }
     let gone: Vec<(Value, String)> = stale.into_iter().chain(st.snapshots.drain(..st.snapshots.len().saturating_sub(HISTORY))).collect();
-    let body = metadata(lake, meta.folder(table), &st.uuid, v, now, &schema, &layout, meta, listed_from(&st.snapshots, st.listed_from));
-    // Written once, never overwritten; if it's there, an attempt that crashed wrote it, and this
-    // one's objects are garbage the next round's version replaces.
-    lake.put(&format!("{dir}/v{v}.metadata.json"), body.to_string().into_bytes()).await?;
-    lake.store.put(&Path::from(format!("{dir}/version-hint.text")), v.to_string().into_bytes().into()).await?; // (only a hint)
-    // Manifests no longer named go once no snapshot that named them is kept; so do dropped snapshots.
+    // The state as of this version: the manifests no longer named kept until no snapshot that named them is (`dropped`,
+    // each with its record), the new ones named.
     for p in &went {
-        st.dropped.extend([st.manifests.remove(p), st.deleting.remove(p)].into_iter().flatten().chain(st.more.remove(p).into_iter().flatten()).map(|a| (v, a.path)));
+        st.dropped.extend([st.manifests.remove(p), st.deleting.remove(p)].into_iter().flatten().chain(st.more.remove(p).into_iter().flatten()).map(|a| (v, Dropped::Avro(a))));
     }
     if inline_changed {
-        st.dropped.extend([st.inline.take(), st.inline_deleting.take()].into_iter().flatten().chain(st.more.remove("").into_iter().flatten()).map(|a| (v, a.path)));
+        st.dropped.extend([st.inline.take(), st.inline_deleting.take()].into_iter().flatten().chain(st.more.remove("").into_iter().flatten()).map(|a| (v, Dropped::Avro(a))));
     }
-    for object in snapshot_objects(&dir, &gone) {
-        lake.delete(&object).await;
-    }
-    let oldest = st.snapshots.first().map_or(v, |(s, _)| s["sequence-number"].as_u64().unwrap_or(v));
-    for (_, path) in st.dropped.iter().filter(|(at, _)| *at < oldest) {
-        lake.delete(path).await;
-    }
-    st.dropped.retain(|(at, _)| *at >= oldest);
     st.more.extend(more);
     for (of, a) in written {
         match (of, a.content) {
@@ -526,7 +553,53 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
     st.rows = rows_now;
     (st.version, st.inlined, st.deleted, st.shape) = (v, inlined, deleted, shape);
     st.location = here;
+    let framed = frame(lake, meta.folder(table), &st.uuid, &schema, &layout, meta);
+    if !asked {
+        // Written once, never overwritten; if it's there, an attempt that crashed wrote it, and this one's objects are
+        // garbage the next round's version replaces. (Asked: written when a client first loads the version, `written`.)
+        let body = metadata_of(lake, meta.folder(table), &framed, v, now, listed_from(&st.snapshots, st.listed_from));
+        lake.put(&list, list_bytes(lake, &st, &snapshot)).await?;
+        lake.put(&format!("{dir}/v{v}.metadata.json"), body.to_string().into_bytes()).await?;
+        lake.store.put(&Path::from(format!("{dir}/version-hint.text")), v.to_string().into_bytes().into()).await?; // (only a hint)
+    }
+    st.frame = Some(framed);
+    // Dropped snapshots go, and the manifests no kept snapshot names.
+    for object in snapshot_objects(&dir, &gone) {
+        lake.delete(&object).await;
+    }
+    let oldest = st.snapshots.first().map_or(v, |(s, _)| s["sequence-number"].as_u64().unwrap_or(v));
+    for (_, d) in st.dropped.iter().filter(|(at, _)| *at < oldest) {
+        lake.delete(d.path()).await;
+    }
+    st.dropped.retain(|(at, _)| *at >= oldest);
     Ok(Some((key, json(&st))))
+}
+
+/// The Iceberg manifests version `k` (a sequence number) listed, from the state alone: those named now that were written
+/// by then, and those let go of since (`dropped`), in their paths' order.
+fn named_at(st: &Published, k: u64) -> Vec<&Avro> {
+    let now = st.manifests.values().chain(st.deleting.values()).chain(st.more.values().flatten()).chain(&st.inline).chain(&st.inline_deleting);
+    let gone = st.dropped.iter().filter(|(at, _)| *at > k).filter_map(|(_, d)| match d {
+        Dropped::Avro(a) => Some(a),
+        Dropped::Path(_) => None,
+    });
+    let mut all: Vec<&Avro> = now.chain(gone).filter(|a| a.seq <= k).collect();
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    all
+}
+
+/// A snapshot's manifest list (an Avro file) from the state (`named_at`): the same bytes on every node and every time
+/// (`ocf`), so one written on request (`written`) is written once, whoever writes it, and is what its round would write.
+fn list_bytes(lake: &Lake, st: &Published, snapshot: &Value) -> Vec<u8> {
+    let (k, id) = (snapshot["sequence-number"].as_u64().unwrap_or(0), snapshot["snapshot-id"].as_i64().unwrap_or(0));
+    let entries: Vec<Vec<u8>> = named_at(st, k).into_iter().map(|a| {
+        let (files, rows) = a.added.unwrap_or((a.files, a.rows)); // (added by it, or all of them: written before round 28)
+        let (min_seq, by) = (if a.min_seq > 0 { a.min_seq } else { a.seq }, if a.id != 0 { a.id } else { id });
+        manifest_file(&lake.full(&a.path), a.bytes as usize, a.spec, a.content, a.seq, min_seq, by, [files, a.files - files], [rows, a.rows - rows])
+    }).collect();
+    let parent = snapshot.get("parent-snapshot-id").map_or("null".into(), Value::to_string);
+    let meta = [("snapshot-id", id.to_string()), ("parent-snapshot-id", parent), ("sequence-number", k.to_string()), ("format-version", "2".into())];
+    ocf(&list_schema(), &meta, &entries)
 }
 
 /// A table whose folder moved (the lake moved, or was copied): its manifests name paths that aren't there any
@@ -536,10 +609,11 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
 /// with their metadata and lists. `uuid`, `version`, `rows` and `shape` stay.
 fn forget(st: &mut Published) -> Vec<(Value, String)> {
     let avro = std::mem::take(&mut st.manifests).into_values().chain(std::mem::take(&mut st.deleting).into_values()).chain(std::mem::take(&mut st.more).into_values().flatten());
-    st.dropped.extend(avro.chain(st.inline.take()).chain(st.inline_deleting.take()).map(|a| (0, a.path)));
+    st.dropped.extend(avro.chain(st.inline.take()).chain(st.inline_deleting.take()).map(|a| (0, Dropped::Avro(a))));
     st.inlined.clear();
     st.deleted.clear();
     st.since.clear();
+    st.frame = None;
     std::mem::take(&mut st.snapshots)
 }
 
@@ -650,6 +724,31 @@ async fn listed(lake: &Lake, path: &str) -> Result<Vec<(String, (u64, i64))>> {
 /// The table metadata file (format v2): its layout (`Layout`), the snapshots kept.
 #[allow(clippy::too_many_arguments)]
 fn metadata(lake: &Lake, folder: &str, uuid: &str, v: u64, now: u64, schema: &Value, layout: &Layout, meta: &TableMeta, snapshots: &[(Value, String)]) -> Value {
+    metadata_of(lake, folder, &frame(lake, folder, uuid, schema, layout, meta), v, now, snapshots)
+}
+
+/// The metadata of version `v`, published at `now`, of its `frame` and the snapshots it lists.
+fn metadata_of(lake: &Lake, folder: &str, frame: &Value, v: u64, now: u64, snapshots: &[(Value, String)]) -> Value {
+    let older = &snapshots[..snapshots.len() - 1];
+    let current = &snapshots[snapshots.len() - 1].0["snapshot-id"];
+    let mut m = frame.clone();
+    for (k, x) in [
+        ("last-sequence-number", json!(v)),
+        ("last-updated-ms", json!(now)),
+        ("current-snapshot-id", current.clone()),
+        ("refs", json!({"main": {"snapshot-id": current, "type": "branch"}})),
+        ("snapshots", json!(snapshots.iter().map(|(s, _)| s).collect::<Vec<_>>())),
+        ("snapshot-log", json!(snapshots.iter().map(|(s, _)| json!({"snapshot-id": s["snapshot-id"], "timestamp-ms": s["timestamp-ms"]})).collect::<Vec<_>>())),
+        ("metadata-log", json!(older.iter().map(|(s, _)| json!({"metadata-file": lake.full(&format!("data/{folder}/metadata/v{}.metadata.json", s["sequence-number"])), "timestamp-ms": s["timestamp-ms"]})).collect::<Vec<_>>())),
+    ] {
+        m[k] = x;
+    }
+    m
+}
+
+/// What a table's metadata says of it besides its versions and snapshots (`metadata_of`): its schema, layout, columns'
+/// names and properties.
+fn frame(lake: &Lake, folder: &str, uuid: &str, schema: &Value, layout: &Layout, meta: &TableMeta) -> Value {
     let list = meta.column_list();
     // A list's elements need a mapping of their own: arrow-rs writes them as `item` (parquet-mr as `element`).
     // (a renamed column by both names: Pondra's files keep the stored one, other writers write SQL's)
@@ -664,21 +763,15 @@ fn metadata(lake: &Lake, folder: &str, uuid: &str, v: u64, now: u64, schema: &Va
     // too (ids of their own, never the schema's), so a reader that maps a file's every column by
     // name — PyIceberg — takes them, and leaves them out as the schema does.
     names.extend(crate::text::NAMES.iter().enumerate().map(|(i, c)| json!({"field-id": 1_000_001 + i, "names": [c]})));
-    let older = &snapshots[..snapshots.len() - 1];
-    let current = &snapshots[snapshots.len() - 1].0["snapshot-id"];
     json!({
         "format-version": 2, "table-uuid": uuid, "location": lake.full(&format!("data/{folder}")),
-        "last-sequence-number": v, "last-updated-ms": now, "last-column-id": crate::column::last_id(list.all().iter().map(|c| (c.id, c.dtype.as_str()))),
+        "last-column-id": crate::column::last_id(list.all().iter().map(|c| (c.id, c.dtype.as_str()))),
         "current-schema-id": 0, "schemas": [schema],
         "default-spec-id": layout.id_of(layout.spec), "last-partition-id": layout.last_field(),
         "partition-specs": std::iter::once(json!({"spec-id": 0, "fields": []})).chain(layout.published().map(|(id, parts)| json!({"spec-id": id, "fields": spec_of(parts)}))).collect::<Vec<_>>(),
         "default-sort-order-id": layout.sort.is_some() as i32,
         "sort-orders": std::iter::once(json!({"order-id": 0, "fields": []})).chain(layout.sort.map(|i| json!({"order-id": 1, "fields": [{"transform": "identity", "source-id": i + 1, "direction": "asc", "null-order": "nulls-last"}]}))).collect::<Vec<_>>(),
         "properties": meta.properties.iter().map(|(k, v)| (k.clone(), json!(v))).chain([("schema.name-mapping.default".to_string(), json!(Value::Array(names).to_string())), ("written-by".to_string(), json!("pondra"))]).collect::<serde_json::Map<_, _>>(),
-        "current-snapshot-id": current, "refs": {"main": {"snapshot-id": current, "type": "branch"}},
-        "snapshots": snapshots.iter().map(|(s, _)| s).collect::<Vec<_>>(),
-        "snapshot-log": snapshots.iter().map(|(s, _)| json!({"snapshot-id": s["snapshot-id"], "timestamp-ms": s["timestamp-ms"]})).collect::<Vec<_>>(),
-        "metadata-log": older.iter().map(|(s, _)| json!({"metadata-file": lake.full(&format!("data/{folder}/metadata/v{}.metadata.json", s["sequence-number"])), "timestamp-ms": s["timestamp-ms"]})).collect::<Vec<_>>(),
     })
 }
 
@@ -754,8 +847,15 @@ fn bytes(b: &mut Vec<u8>, v: &[u8]) {
 }
 
 /// An Avro object container file: header (schema, codec, Iceberg's keys), one block of records.
+/// Its sync marker is a hash of what it holds (its keys, its schema, the hash of its records), so the same records make the
+/// same bytes (`list_bytes`).
 fn ocf(schema: &str, meta: &[(&str, String)], records: &[Vec<u8>]) -> Vec<u8> {
-    let (mut b, sync) = (b"Obj\x01".to_vec(), *uuid::Uuid::new_v4().as_bytes());
+    let body = records.concat();
+    let mut held: Vec<u8> = meta.iter().flat_map(|(k, v)| [k.as_bytes(), b"\0", v.as_bytes(), b"\0"].concat()).collect();
+    held.extend(schema.as_bytes());
+    held.extend(crate::manifest::named_by(&body));
+    let sync = crate::manifest::named_by(&held);
+    let mut b = b"Obj\x01".to_vec();
     let header = [("avro.schema", schema.to_string()), ("avro.codec", "null".into())];
     long(&mut b, (header.len() + meta.len()) as i64);
     for (k, v) in header.iter().chain(meta) {
@@ -765,7 +865,6 @@ fn ocf(schema: &str, meta: &[(&str, String)], records: &[Vec<u8>]) -> Vec<u8> {
     long(&mut b, 0);
     b.extend(sync);
     if !records.is_empty() {
-        let body = records.concat();
         long(&mut b, records.len() as i64);
         bytes(&mut b, &body);
         b.extend(sync);
@@ -898,10 +997,15 @@ pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
 /// (`from_record`), reading no object, or read from the version's file where it can't be.
 async fn current(lake: &Lake, table: &str) -> Result<(Published, Value)> {
     let st: Published = lake.cat.get(&crate::delta::state_key(table, "iceberg")).await?.filter(|p: &Published| p.version > 0).context("not published")?;
-    let path = format!("data/{}/metadata/v{}.metadata.json", crate::store::folder_of(lake, table).await?, st.version);
-    let metadata: Value = match from_record(lake, table, &st).await? {
-        Some(metadata) => metadata,
-        None => serde_json::from_slice(&lake.object(&path).await?)?,
+    let folder = crate::store::folder_of(lake, table).await?;
+    let path = format!("data/{folder}/metadata/v{}.metadata.json", st.version);
+    let metadata: Value = match (&st.frame, st.snapshots.last()) {
+        // (its version's metadata as it was published: `frame`, whatever the table has become since)
+        (Some(frame), Some((last, _))) => metadata_of(lake, &folder, frame, st.version, last["timestamp-ms"].as_u64().unwrap_or(0), listed_from(&st.snapshots, st.listed_from)),
+        _ => match from_record(lake, table, &st).await? {
+            Some(metadata) => metadata,
+            None => serde_json::from_slice(&lake.object(&path).await?)?,
+        },
     };
     Ok((st, json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}})))
 }
@@ -934,11 +1038,50 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
 pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64) -> Result<Value> {
     let (st, mut out) = current(lake, table).await?;
     let listed = reaching_back(&st.snapshots, st.listed_from, crate::log::now_ms(), retain_ms);
+    written(lake, &st, listed, &out).await?;
     if listed.len() > listed_from(&st.snapshots, st.listed_from).len() {
         out["metadata"]["snapshots"] = json!(listed.iter().map(|(s, _)| s).collect::<Vec<_>>());
         out["metadata"]["snapshot-log"] = json!(listed.iter().map(|(s, _)| json!({"snapshot-id": s["snapshot-id"], "timestamp-ms": s["timestamp-ms"]})).collect::<Vec<_>>());
     }
     Ok(out)
+}
+
+/// The objects a load's answer names that are written on request (`asked`): the manifest list of each snapshot it lists,
+/// and its version's metadata file, each once (put if absent: every node writes the same bytes, `list_bytes`), and on
+/// this node once (`Written`). Those of a version its round published are there already.
+async fn written(lake: &Lake, st: &Published, listed: &[(Value, String)], out: &Value) -> Result<()> {
+    let kept = lake.state::<Written>()?;
+    let seen = |path: &str| kept.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(path).is_some();
+    let put = async |path: &str, bytes: Vec<u8>| -> Result<()> {
+        match lake.put(path, bytes).await {
+            Err(e) if !matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::AlreadyExists { .. })) => return Err(e),
+            _ => drop(kept.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(path.to_string(), ())),
+        }
+        Ok(())
+    };
+    let mut current = false;
+    for (snapshot, list) in listed.iter().filter(|(s, l)| on_request(s, l)) {
+        current |= snapshot["sequence-number"].as_u64() == Some(st.version);
+        if !seen(list) {
+            put(list.as_str(), list_bytes(lake, st, snapshot)).await?;
+        }
+    }
+    // (the version's metadata file, as `current` builds it: its round's would have been the same bytes)
+    let file = out["metadata-location"].as_str().and_then(|m| inside(lake, m));
+    if let Some(file) = file.filter(|f| current && !seen(f)) {
+        put(file.as_str(), out["metadata"].to_string().into_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// The objects this node wrote on request (`written`), by path, the newest 65,536: one forgotten is put again, and is
+/// there already.
+pub struct Written(Mutex<lru::LruCache<String, ()>>);
+
+impl crate::lake_state::LakeState for Written {
+    const NAME: &'static str = "iceberg_written";
+    const ABOUT: &'static str = "the Iceberg manifest lists and metadata files it wrote when a client first loaded their version";
+    fn make() -> Self { Written(Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(1 << 16).expect("not 0")))) }
 }
 
 /// The snapshots `served` lists: those the metadata lists (`listed_from`), and the kept ones before them whose files are
@@ -1111,7 +1254,7 @@ async fn files_of(lake: &Lake, table: &str, meta: &TableMeta, st: &Published, li
     let files = Arc::new(match (parts, list) {
         (Some(parts), _) => recorded(lake, parts).await?,
         (None, Some(list)) => {
-            let mut tasks = from_manifests(lake, &Layout::of(meta), list).await?;
+            let mut tasks = from_manifests(lake, &Layout::of(meta), &list_of(lake, st, list).await?).await?;
             tasks.sort_unstable_by(|a, b| path_of(a).cmp(path_of(b)));
             Files::Listed(tasks)
         }
@@ -1285,10 +1428,19 @@ fn said(meta: &TableMeta, schema: &datafusion::arrow::datatypes::SchemaRef, e: &
     })
 }
 
-/// The plan from the Iceberg manifests a snapshot lists (its manifest list `list`, a path in the lake): a position-delete
-/// file applies to the data files of its spec and partition added at or before its sequence number, as Iceberg has it.
-async fn from_manifests(lake: &Lake, layout: &Layout, list: &str) -> Result<Vec<Task>> {
-    let manifests = crate::avro::records(&lake.object(list).await?)?;
+/// A snapshot's manifest list, by its path `list`: one written on request (`asked`) from the state, whether or not it is
+/// written yet (`list_bytes`); one its round wrote, read.
+async fn list_of(lake: &Lake, st: &Published, list: &str) -> Result<bytes::Bytes> {
+    match st.snapshots.iter().find(|(s, l)| l == list && on_request(s, l)) {
+        Some((snapshot, _)) => Ok(list_bytes(lake, st, snapshot).into()),
+        None => lake.object(list).await,
+    }
+}
+
+/// The plan from the Iceberg manifests a snapshot lists (its manifest list, `list`): a position-delete file applies to the
+/// data files of its spec and partition added at or before its sequence number, as Iceberg has it.
+async fn from_manifests(lake: &Lake, layout: &Layout, list: &[u8]) -> Result<Vec<Task>> {
+    let manifests = crate::avro::records(list)?;
     let read = futures::future::try_join_all(manifests.iter().map(async |m| -> Result<Vec<Value>> {
         let path = inside(lake, m["manifest_path"].as_str().unwrap_or_default()).context("a manifest outside the lake")?;
         crate::avro::records(&lake.object(&path).await?)
@@ -2058,7 +2210,7 @@ mod tests {
         let scan = Scan { snapshot: None, filter: filter.clone(), case: true };
         let from_record = recorded(&lake, parts).await.unwrap();
         let record = sorted(page_of(&lake, &meta, &from_record, &scan, &Span::default(), PAGE, true).unwrap());
-        let mut tasks = from_manifests(&lake, &layout, &st.snapshots.last().unwrap().1).await.unwrap();
+        let mut tasks = from_manifests(&lake, &layout, &list_of(&lake, &st, &st.snapshots.last().unwrap().1).await.unwrap()).await.unwrap();
         tasks.sort_unstable_by(|a, b| path_of(a).cmp(path_of(b)));
         let from_lists = Files::Listed(tasks);
         let listed = sorted(page_of(&lake, &meta, &from_lists, &scan, &Span::default(), PAGE, true).unwrap());
@@ -2203,5 +2355,75 @@ mod tests {
         let mut moved = meta.clone();
         moved.folder = Some("elsewhere".into());
         assert_eq!(built(&lake, "t", &moved, &st), None, "moved since");
+    }
+
+    /// A version's manifest list and metadata built from the state are the bytes its round wrote, after later rounds too
+    /// (a manifest let go of since is listed from `dropped`). Asked (`PONDRA_ICEBERG_FILES=asked`): a round writes no
+    /// list, metadata or hint; a plan of an older version reads its manifests with no list written; and a load writes
+    /// each list and the metadata, once, the bytes its round would have written (step 14d).
+    #[tokio::test]
+    async fn a_versions_list_and_metadata_from_the_state_are_its_rounds() {
+        for asked in [false, true] {
+            let lake = Lake::open(&format!("memory://lists-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            let columns = vec![("id".into(), "Int64".into()), ("day".into(), "Date32".into())];
+            let mut meta = TableMeta::made(crate::store::Made { columns, ..Default::default() });
+            meta.partition = Some("day".into());
+            let file = |name: &str, day: &str, by: Option<&str>| DataFile {
+                path: format!("data/t/data/{name}.parquet"), rows: 3, bytes: 100, part: day.into(), deleted: by.is_some() as u64,
+                deletes: by.map(|d| crate::scan::Delete::Positions { path: format!("data/t/data/{d}.parquet"), file: lake.full(&format!("data/t/data/{name}.parquet")), rows: 1, bytes: 10 }).into_iter().collect(),
+                ..Default::default()
+            };
+            let dir = "data/t/metadata";
+            let (mut st, mut lists, mut metadata) = (Published::default(), vec![], vec![]);
+            let rounds = [
+                vec![file("a", "2024-01-31", None)],
+                vec![file("a", "2024-01-31", None), file("b", "2024-02-01", None)],
+                vec![file("a", "2024-01-31", Some("d")), file("c", "2024-02-02", None)],
+                vec![file("e", "2024-02-03", None)], // (a and c let go of: a snapshot listed from it on)
+            ];
+            for (at, files) in rounds.into_iter().enumerate() {
+                meta.files = files;
+                let (key, state) = publish_as(&lake, "t", &meta, None, at as u64 + 1, asked).await.unwrap().expect("a new version");
+                lake.cat.commit(vec![(key, state.clone())], &[]).await.unwrap();
+                st = serde_json::from_slice(&state).unwrap();
+                let (snapshot, list) = st.snapshots.last().cloned().unwrap();
+                let built = metadata_of(&lake, "t", st.frame.as_ref().unwrap(), st.version, snapshot["timestamp-ms"].as_u64().unwrap(), listed_from(&st.snapshots, st.listed_from));
+                let file = format!("{dir}/v{}.metadata.json", st.version);
+                assert_eq!(on_request(&snapshot, &list), asked);
+                if asked {
+                    for path in [&list, &file, &format!("{dir}/version-hint.text")] {
+                        assert!(lake.object(path).await.is_err(), "asked: version {}'s round writes no {path}", st.version);
+                    }
+                } else {
+                    assert_eq!(lake.object(&list).await.unwrap().to_vec(), list_bytes(&lake, &st, &snapshot), "version {}: its round's list is the state's", st.version);
+                    assert_eq!(lake.object(&file).await.unwrap().to_vec(), built.to_string().into_bytes(), "version {}: its round's metadata is the state's", st.version);
+                }
+                lists.push((list, list_bytes(&lake, &st, &snapshot)));
+                metadata.push((file, built));
+            }
+            assert_eq!(st.snapshots.len(), 4, "every version's snapshot is kept");
+            for ((snapshot, list), (was, bytes)) in st.snapshots.iter().zip(&lists) {
+                assert_eq!((list, &list_bytes(&lake, &st, snapshot)), (was, bytes), "version {}'s list, from the state after later rounds", snapshot["sequence-number"]);
+            }
+            // (the first version, from its manifests: a, alone)
+            let first = from_manifests(&lake, &Layout::of(&meta), &list_of(&lake, &st, &st.snapshots[0].1).await.unwrap()).await.unwrap();
+            assert_eq!(first.iter().map(|t| t.data["file-path"].as_str().unwrap().rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>(), ["a.parquet"]);
+            if !asked {
+                continue;
+            }
+            let (file, built) = metadata.last().unwrap();
+            let out = json!({"metadata-location": lake.full(file), "metadata": built});
+            for again in [false, true] {
+                if again {
+                    lake.state::<Written>().unwrap().0.lock().unwrap().clear(); // (another node's load, or a forgotten one: put if absent)
+                }
+                written(&lake, &st, &st.snapshots, &out).await.unwrap();
+                for (list, bytes) in &lists {
+                    assert_eq!(&lake.object(list).await.unwrap().to_vec(), bytes, "{list}: written on load, as its round would have");
+                }
+                assert_eq!(lake.object(file).await.unwrap().to_vec(), built.to_string().into_bytes(), "the version's metadata, on load");
+                assert!(lake.object(&metadata[0].0).await.is_err(), "an older version's metadata isn't loaded: not written");
+            }
+        }
     }
 }

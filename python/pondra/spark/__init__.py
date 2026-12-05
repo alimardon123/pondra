@@ -129,6 +129,7 @@ class Column:
 
     __hash__ = None
     _named = False  # (a column or an alias: PySpark names a struct's field after it; any other value is `colN`)
+    _column = False  # (a column's own name, as col("x"), df.x and df["x"] give it, or an alias of one: `_compared`)
 
     def __init__(self, sql, name, sort=None):
         self.sql, self._name, self._sort = sql, name, sort
@@ -185,13 +186,20 @@ class Column:
             raise NotImplementedError(f"alias({', '.join(options)}=…): pondra keeps no column metadata; an alias keeps only the name")
         out = Column(self.sql, names[0] if names else self._name)
         out._named, out._ordered = True, getattr(self, "_ordered", None)
+        _same_sql(self, out)
         _generator(self, out)
         if gen:  # (a generator's columns, named in order once select knows how many it has)
             out._gen_names = names
         return out
 
     def outer(self):
-        raise NotImplementedError("Column.outer(): a correlated subquery isn't here; write it as a join, or in spark.sql")
+        """PySpark 4's outer reference: this column of the query around a subquery (`scalar()`, `exists()`), which each of
+        the subquery's rows is matched against, a correlated subquery. `F.col("e1.k").outer()` names the outer DataFrame's
+        alias; a bare `F.col("k").outer()` is the column of the query just around it."""
+        n = next(_ids)
+        qualifier, dot, column = self.sql.partition(".") if not _marked(self.sql) else (None, "", self.sql)
+        _OUTER[n] = (qualifier, column) if dot else (None, self.sql)
+        return Column(f"__pondra_outer_{n}__", self._name)
 
     def name(self, alias):  # (PySpark: `col.name("x")` is `col.alias("x")`)
         return self.alias(alias)
@@ -340,6 +348,7 @@ def _bind_text(text, names, label=False):
 def _bind_col(c, names):
     out = Column(_bind_text(c.sql, names), _bind_text(c._name, names, label=True), _bind_text(c._sort, names))
     out._named = c._named
+    _same_sql(c, out)
     ordered = getattr(c, "_ordered", None)
     if ordered is not None:
         out._ordered = lambda order: _bind_text(ordered(order), names)
@@ -350,6 +359,13 @@ def _bind_col(c, names):
         src, kind = out._gen
         out._gen = (_bind_text(src, names), kind)
     return out
+
+
+def _same_sql(c, out):
+    """`out`, whose SQL is `c`'s, compared as `c` is (`_compared`): a column's own name, or a literal of the same value."""
+    out._column = c._column
+    if hasattr(c, "_literal_of"):
+        out._literal_of = c._literal_of
 
 
 def _generator(c, out):
@@ -367,10 +383,10 @@ def _col(name):
         return Column("*", "*")
     if _SIMPLE.match(name):  # (its case is the frame's: see _bind_text)
         c = Column(_mark(name), _mark(name))
-        c._named = True
+        c._named = c._column = True
         return c
     c = Column(_name_sql(name), _label(name))
-    c._named = True
+    c._named = c._column = True
     return c
 
 
@@ -396,13 +412,15 @@ def _compared(x, other):
     """`x`'s SQL as Spark compares it with `other` in the session's time zone: the node's spark_compared, which reads text
     or a date compared with a TIMESTAMP as its instant in the zone, as Spark SQL's comparisons and `spark.sql` read it
     (src/sparksql/zones.rs). As it is where no zone is set, where `x` can't be text or a date (a number, a boolean, None,
-    a datetime), where `other` is a literal (no TIMESTAMP column to compare with), or where both are columns."""
+    a datetime), where `other` is a literal (no TIMESTAMP column to compare with), or where both are columns' own names (a
+    join's keys): the rule the node's Spark front applies to SQL text (zones.rs `compared`), on the SQL each side is, so an
+    alias changes nothing (12-05 audit L11: an alias of any value counted as a column here)."""
     from . import functions as F
     import datetime
     z = F._session_zone()
     value = getattr(x, "_literal_of", _NO_VALUE)
     maybe = value is _NO_VALUE or isinstance(value, (str, datetime.date)) and not isinstance(value, datetime.datetime)
-    if z is None or not maybe or hasattr(other, "_literal_of") or getattr(x, "_named", False) and getattr(other, "_named", False):
+    if z is None or not maybe or hasattr(other, "_literal_of") or getattr(x, "_column", False) and getattr(other, "_column", False):
         return x.sql
     return f"spark_compared({x.sql}, {other.sql}, {_literal(z)})"
 
@@ -1118,7 +1136,7 @@ class DataFrame:
             c = Column(f"{self._alias}.{_ident(found)}", found)
         else:
             c = Column(f"{self._alias}.{_name_sql(name)}", inner)
-        c._named = True
+        c._named = c._column = True
         return c
 
     def __dir__(self):
@@ -1151,9 +1169,11 @@ class DataFrame:
             by = f" ORDER BY {', '.join(o for o, _ in order)}" if order else ""
             return self._new(self._f._with(f"SELECT {select} FROM {src}" + (f" WHERE {w}" if w else "") + by + tail, self._f._ctes, order=order))
         select, where = _strip(select, self._alias), _strip(where, self._alias)
-        build = lambda r: f"SELECT {select} FROM {r}" + (f" WHERE {where}" if where else "")
+        rel, (select, where) = self._correlated(select, where)
+        build = lambda r: f"SELECT {select} FROM {r}" + (f" AS {rel}" if rel else "") + (f" WHERE {where}" if where else "")
         kept = self._sorted_by_gone(build) if gone and not tail else None
-        return kept if kept is not None else self._new(self._f._step(build, order, tail))
+        out = kept if kept is not None else self._new(self._f._step(build, order, tail))
+        return out._new(_carrying(out._f, select + where)) if "/*pondra_sub_" in select + where else out
 
     def _sorted_by_gone(self, build):
         """A step (`build(rel)`, its SELECT) that leaves out a column the frame is sorted by. PySpark keeps its rows in that
@@ -1368,9 +1388,33 @@ class DataFrame:
             src, conds, sel = self._join
             conds = [*conds, c.sql]
             return DataFrame(self.spark, self._f._with(f"SELECT {sel} FROM {src} WHERE {' AND '.join(conds)}", self._f._ctes), join=(src, conds, sel))
-        return self._new(self._f.filter(_strip(c.sql, self._alias)))
+        cond = _strip(c.sql, self._alias)
+        rel, (cond,) = self._correlated(cond)
+        frame = self._f._step(lambda r: f"SELECT * FROM {r} AS {rel} WHERE {cond}", self._f._kept()) if rel else self._f.filter(cond)
+        return self._new(_carrying(frame, cond))
 
     where = filter
+
+    def _correlated(self, *texts):
+        """`texts` with the outer references (`Column.outer`) of their subqueries that are this frame's own as columns of
+        `rel`, the name this frame's step reads its rows as; `rel` None when they have none. A reference that names another
+        DataFrame's alias stays for the query around this one."""
+        if not any(_BIND.search(t) for t in texts):
+            return None, texts
+        rel, names, mine = f"_o{next(_ids)}", None, {a.lower() for a in self._lineage}
+
+        def bind(m):
+            nonlocal names
+            qualifier, column = _OUTER[int(m.group(1))]
+            if qualifier is not None and qualifier.lower() not in mine:
+                return m.group(0)
+            if _marked(column):
+                names = self._names() if names is None else names
+                column = _bind_text(column, names)
+            return f"{rel}.{column}"
+
+        out = tuple(_BIND.sub(bind, t) for t in texts)
+        return (rel, out) if out != texts else (None, texts)
 
     def _ordinal(self, n):
         """A sort by position, as PySpark takes an int: 1 is the first column, -1 the first one descending."""
@@ -1422,7 +1466,10 @@ class DataFrame:
         return [_col(c) for c in self.columns if re.fullmatch(pattern, c)]
 
     def scalar(self):  # (this frame as a value: a subquery)
-        return Column(f"({self._f.sql})", "scalarsubquery()")
+        return Column(f"({_subquery(self._f)})", "scalarsubquery()")
+
+    def exists(self):  # (PySpark 4: true where this frame has a row, a condition; with `outer()`, a correlated one)
+        return Column(f"(EXISTS ({_subquery(self._f)}))", "exists()")
 
     def distinct(self):
         return self._step("DISTINCT *")
@@ -1758,6 +1805,36 @@ class DataFrame:
     def to_view(self, name, **kw):
         """Pondra's own: this DataFrame as a view (materialized=True: kept up to date as rows arrive)."""
         return self._f.to_view(name, **kw)
+
+
+# A correlated subquery (`Column.outer`, `DataFrame.scalar`, `DataFrame.exists`): an outer reference is a token in the
+# subquery's own steps (`__pondra_outer_<n>__`, what `_strip` leaves alone), which `_subquery` marks as ready to bind once the
+# frame is a subquery (`__pondra_bind_<n>__`), and the frame around it binds to its own rows (`DataFrame._correlated`).
+# `_OUTER[n]` is the reference's alias (None: the query just around it) and its column. A subquery's SQL names its frame in
+# a comment, `/*pondra_sub_<n>*/`, so the frame around it sends that frame's rows and parameters (`_SUBS[n]`) with its own
+# (`_carrying`).
+_OUTER = {}
+_SUBS = {}
+_BIND = re.compile(r"__pondra_bind_(\d+)__")
+_SUB = re.compile(r"/\*pondra_sub_(\d+)\*/")
+
+
+def _subquery(frame):
+    """`frame` as a subquery's SQL: its outer references ready for the frame around it to bind, its rows named (`_SUBS`)."""
+    n = next(_ids)
+    _SUBS[n] = (frame._sent, frame._params)
+    return f"/*pondra_sub_{n}*/ " + re.sub(r"__pondra_outer_(\d+)__", r"__pondra_bind_\1__", frame.sql)
+
+
+def _carrying(frame, sql):
+    """`frame`, sending the rows and parameters of the subqueries `sql` holds (`_subquery`) with its own."""
+    subs = [_SUBS[int(n)] for n in dict.fromkeys(_SUB.findall(sql)) if int(n) in _SUBS]
+    if not subs:
+        return frame
+    sent = {k: v for f, _ in subs for k, v in f.items()}
+    params = {k: v for _, f in subs for k, v in f.items()}
+    return frame._with(frame._query, frame._ctes, rel=frame._rel, table=frame._table, order=frame._order,
+                       sent={**sent, **frame._sent}, params={**params, **frame._params})
 
 
 def _strip(sql, alias=None):
