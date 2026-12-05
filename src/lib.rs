@@ -102,6 +102,7 @@ mod codes;
 mod needs;
 mod dialect_fns;
 mod duck_dates;
+mod duck_structs;
 mod dialect_stmts;
 mod friendly;
 mod matcher;
