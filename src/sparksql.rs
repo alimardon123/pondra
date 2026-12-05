@@ -828,8 +828,9 @@ mod tests {
                     trees += 1;
                     let printed = s.to_string();
                     // (read back as the generic parser reads it, or as Pondra's SQL does, its dialect's hooks after: a lambda's
-                    // `LAMBDA x: …` is the arrow there, and `unnest(…) AS u (v)` in FROM is another tree, printed alike)
-                    let same = |back: Vec<super::ast::Statement>| back == [s.clone()] || back.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(";\n") == printed;
+                    // `LAMBDA x: …` is the arrow there, and `unnest(…) AS u (v)` in FROM is another tree, which prints the same
+                    // words but its keyword's case, `UNNEST(…)`)
+                    let same = |back: Vec<super::ast::Statement>| back == [s.clone()] || tokens(&back.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(";\n")).is_some_and(|b| tokens(&printed) == Some(b));
                     let reads = crate::parsed::generic(&printed).is_ok_and(|b| same(b)) || crate::parsed::pondra(&printed).is_ok_and(|b| same(b));
                     let as_written = tokens(&printed).is_some_and(|p| tokens(&one) == Some(p));
                     if !reads && !as_written {
