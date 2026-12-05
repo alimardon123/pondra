@@ -42,6 +42,15 @@ mod with_aggregates {
     } });
 }
 
+/// The world of an extension with file formats too (`infer`, `read-*`, `write-*`): asked for only when `describe()` names
+/// one (step 15-6).
+mod with_formats {
+    wasmtime::component::bindgen!({ path: "wit", world: "extension-with-file-formats", with: {
+        "pondra:log/log": super::pondra::log::log,
+        "pondra:clock/clock": super::pondra::clock::clock,
+    } });
+}
+
 /// The capabilities this Pondra offers an extension's part, each a package versioned on its own (`wit/deps`). A part that
 /// imports any other is refused by its name (`load`); an import's `@2`, if one comes, is offered beside its `@1`.
 pub const OFFERED: [&str; 2] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0"];
@@ -74,18 +83,21 @@ impl Function {
     pub fn schema(&self) -> Arc<Schema> { Arc::new(Schema::new(self.columns.iter().map(|(n, t)| Field::new(n, t.clone(), true)).collect::<Vec<_>>())) }
 }
 
-/// An extension's WebAssembly part, compiled and ready to call: its name and version, its functions, and the kinds of object
-/// and statements it adds (`describe()`'s `kinds` and `statements`, kept in its record: `extension::Installed`).
+/// An extension's WebAssembly part, compiled and ready to call: its name and version, its functions, and the kinds of object,
+/// statements and file formats it adds (`describe()`'s `kinds`, `statements` and `file_formats`, kept in its record:
+/// `extension::Installed`).
 pub struct Loaded {
     pub name: String,
     pub version: String,
     pub functions: Vec<Function>,
     pub kinds: Vec<crate::extension::KindAdded>,
     pub statements: Vec<crate::extension::StatementAdded>,
+    pub formats: Vec<crate::extension::FormatAdded>,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
     said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
     folds: Option<with_aggregates::ExtensionWithAggregatesPre<Held>>,
+    files: Option<with_formats::ExtensionWithFileFormatsPre<Held>>,
 }
 
 impl std::fmt::Debug for Loaded {
@@ -298,7 +310,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
         Ok(said) => said,
         Err(e) => return Err(stopped(&store, limits, "the extension", "describe()", e)),
     };
-    let Said { name, version, mut functions, kinds, statements } = described(&said)?;
+    let Said { name, version, mut functions, kinds, statements, formats } = described(&said)?;
     if imports.iter().any(|i| i == CLOCK) {
         functions.iter_mut().for_each(|f| f.volatile = true);
     }
@@ -316,11 +328,17 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     };
     let folds = match functions.iter().filter(|f| f.is_aggregate()).map(|f| f.name.as_str()).collect::<Vec<_>>() {
         none if none.is_empty() => None,
-        named => Some(with_aggregates::ExtensionWithAggregatesPre::new(instance_pre).map_err(|e| {
+        named => Some(with_aggregates::ExtensionWithAggregatesPre::new(instance_pre.clone()).map_err(|e| {
             coded("22023", format!("{name}'s describe() names aggregates ({}), but it doesn't export update, merge and finish: {e:#}", named.join(", ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, kinds, statements, pre, tables, said, folds })
+    let files = match formats.iter().map(|f| f.name.as_str()).collect::<Vec<_>>() {
+        none if none.is_empty() => None,
+        named => Some(with_formats::ExtensionWithFileFormatsPre::new(instance_pre).map_err(|e| {
+            coded("22023", format!("{name}'s describe() names file formats ({}), but it doesn't export infer, read-open, read-chunk, read-close, write-open, write-batch and write-finish: {e:#}", named.join(", ")))
+        })?),
+    };
+    Ok(Loaded { name, version, functions, kinds, statements, formats, pre, tables, said, folds, files })
 }
 
 /// What `describe()` says.
@@ -330,11 +348,13 @@ struct Said {
     functions: Vec<Function>,
     kinds: Vec<crate::extension::KindAdded>,
     statements: Vec<crate::extension::StatementAdded>,
+    formats: Vec<crate::extension::FormatAdded>,
 }
 
 /// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
-/// object and statements it adds (none before 15-5). Fields a host doesn't know are passed over, as the world says.
-/// tools/surface.py reads the fields from this function's `v[…]`, `f[…]`, `c[…]`, `k[…]` and `s[…]`: keep those names.
+/// object, statements (none before 15-5) and file formats (none before 15-6) it adds. Fields a host doesn't know are passed
+/// over, as the world says. tools/surface.py reads the fields from this function's `v[…]`, `f[…]`, `c[…]`, `a[…]`, `k[…]`,
+/// `s[…]` and `d[…]`: keep those names.
 fn described(json: &str) -> Result<Said> {
     let v: serde_json::Value = serde_json::from_str(json).context("describe() isn't JSON")?;
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().map(str::to_string).with_context(|| format!("describe() has no \"{k}\""));
@@ -381,7 +401,18 @@ fn described(json: &str) -> Result<Said> {
         }
         statements.push(crate::extension::StatementAdded { words, about: s["about"].as_str().unwrap_or_default().to_string() });
     }
-    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements })
+    // (a file format: its name, the endings of its files' names and the options it takes, each a lower-case word: step 15-6)
+    let mut formats = vec![];
+    for d in v["file_formats"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let name = text(d, "name")?;
+        let words = |w: &serde_json::Value| -> Vec<String> { w.as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|w| w.as_str().map(str::to_string)).collect() };
+        let (suffixes, options) = (words(&d["suffixes"]), words(&d["options"]));
+        if let Some(bad) = std::iter::once(&name).chain(&suffixes).chain(&options).find(|w| !crate::extension::word_ok(w)) {
+            return Err(coded("22023", format!("describe()'s file format {name} names {bad:?}: a format's name, suffixes and options are lower-case words of letters, digits and _")));
+        }
+        formats.push(crate::extension::FormatAdded { name, suffixes, options, about: d["about"].as_str().unwrap_or_default().to_string() });
+    }
+    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats })
 }
 
 impl Loaded {
@@ -521,6 +552,119 @@ impl Loaded {
         };
         Ok(Rows { store, instance, handle, name: self.name.clone(), function: function.to_string(), schema: f.schema(), limits, open: true })
     }
+}
+
+/// A file's columns as the file-format world writes them: `[{"name": "a", "type": "Int64"}, …]`.
+pub fn columns_json(schema: &Schema) -> String {
+    serde_json::Value::Array(schema.fields().iter().map(|f| serde_json::json!({"name": f.name(), "type": f.data_type().to_string()})).collect()).to_string()
+}
+
+impl Loaded {
+    /// The file format `format` of this part's, or refused by its name.
+    fn format(&self, format: &str) -> Result<&with_formats::ExtensionWithFileFormatsPre<Held>> {
+        self.files.as_ref().filter(|_| self.formats.iter().any(|f| f.name == format)).with_context(|| format!("{} has no file format {format}", self.name))
+    }
+
+    /// The columns of a file of `format`, from its first bytes (`head`: the whole file when it is at most 1 MiB, else its
+    /// first MiB), read with `options` (JSON, the caller's): each nullable, its type as `infer` wrote it. Within `limits`; the
+    /// extension's own error is 38000 in its words, and columns Pondra can't read fail the call.
+    pub fn infer(&self, format: &str, head: &[u8], options: &str, limits: Limits) -> Result<Schema> {
+        let pre = self.format(format)?;
+        let mut store = store(limits, &self.name);
+        let out = match pre.instantiate(&mut store).and_then(|i| i.call_infer(&mut store, format, head, options)) {
+            Ok(out) => out,
+            Err(e) => return Err(stopped(&store, limits, &self.name, format, e)),
+        };
+        let out = out.map_err(|said| coded("38000", format!("{}'s {format}: {said}", self.name)))?;
+        let wrong = |why: String| coded("22023", format!("{}'s {format} gave columns Pondra can't read ({why}): {out}", self.name));
+        let columns: Vec<serde_json::Value> = serde_json::from_str(&out).map_err(|e| wrong(e.to_string()))?;
+        let mut fields = vec![];
+        for c in &columns {
+            let (Some(name), Some(t)) = (c["name"].as_str(), c["type"].as_str()) else { return Err(wrong("a column is {\"name\": …, \"type\": …}".into())) };
+            fields.push(Field::new(name, t.parse::<DataType>().map_err(|_| wrong(format!("a type Pondra doesn't know: {t}")))?, true));
+        }
+        if fields.is_empty() {
+            return Err(wrong("none".into()));
+        }
+        Ok(Schema::new(fields))
+    }
+
+    /// Starts a read of one file of `format` whose rows have `schema`'s columns, with `options` (JSON, the caller's): its
+    /// rows, a piece of its bytes at a time (`Reading::chunk`). The read keeps its instance until it is dropped, within
+    /// `limits`: its memory for the whole file, its time for each piece.
+    pub fn read(&self, format: &str, schema: Arc<Schema>, options: &str, limits: Limits) -> Result<Reading> {
+        let pre = self.format(format)?;
+        let mut store = store(limits, &self.name);
+        let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_read_open(&mut store, format, &columns_json(&schema), options)?, i)));
+        let (handle, instance) = match opened {
+            Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {format}: {said}", self.name)))?, instance),
+            Err(e) => return Err(stopped(&store, limits, &self.name, format, e)),
+        };
+        Ok(Reading { store, instance, handle, name: self.name.clone(), format: format.to_string(), schema, limits, open: true })
+    }
+}
+
+/// A read of one file of an extension's format in progress: its instance, held until the file is read or it is dropped.
+pub struct Reading {
+    store: Store<Held>,
+    instance: with_formats::ExtensionWithFileFormats,
+    handle: u32,
+    name: String,
+    format: String,
+    schema: Arc<Schema>,
+    limits: Limits,
+    open: bool,
+}
+
+impl Reading {
+    /// The rows the file's next bytes complete (`last`: they end it), in the read's columns: none, one batch or more. A
+    /// batch of other columns fails the read, as a trap or the extension's own error does, and a read that failed is called
+    /// no more.
+    pub fn chunk(&mut self, bytes: &[u8], last: bool) -> Result<Vec<RecordBatch>> {
+        if !self.open {
+            bail!("{}'s {}: the read has ended", self.name, self.format);
+        }
+        self.store.set_epoch_deadline(ticks(self.limits.secs)); // (its time is each piece's)
+        let out = match self.instance.call_read_chunk(&mut self.store, self.handle, bytes, last) {
+            Ok(out) => out,
+            Err(e) => {
+                self.open = false; // (a trapped instance is called no more)
+                return Err(stopped(&self.store, self.limits, &self.name, &self.format, e));
+            }
+        };
+        let out = out.map_err(|said| {
+            self.open = false;
+            coded("38000", format!("{}'s {}: {said}", self.name, self.format))
+        })?;
+        if last {
+            self.close();
+        }
+        if out.is_empty() {
+            return Ok(vec![]);
+        }
+        let types = |s: &Schema| s.fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>();
+        let mut batches = vec![];
+        for got in StreamReader::try_new(out.as_slice(), None)? {
+            let got = got?;
+            if types(&got.schema()) != types(&self.schema) {
+                self.open = false;
+                bail!("{}'s {} gave columns of {:?}, not {:?}", self.name, self.format, types(&got.schema()), types(&self.schema));
+            }
+            batches.push(RecordBatch::try_new_with_options(self.schema.clone(), got.columns().to_vec(), &RecordBatchOptions::new().with_row_count(Some(got.num_rows())))?);
+        }
+        Ok(batches)
+    }
+
+    fn close(&mut self) {
+        if std::mem::take(&mut self.open) {
+            self.store.set_epoch_deadline(1000 / TICK.as_millis() as u64); // (a second to let go)
+            let _ = self.instance.call_read_close(&mut self.store, self.handle);
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) { self.close() } // (a query that stops reading lets the read go)
 }
 
 /// A call's arguments as the part reads them: `rows` rows of one column each, cast to the types `describe()` gave, in Arrow IPC.
@@ -785,6 +929,9 @@ mod tests {
         assert!(said(r#""kinds": [{"name": "widget", "schema": {"type": "array"}}]"#).unwrap().contains("no schema of an object"));
         assert!(said(r#""statements": [{"words": ["create", "widget"]}]"#).unwrap().contains("upper-case words"));
         assert!(said(r#""statements": [{"words": []}]"#).unwrap().contains("one to four"));
+        assert!(said(r#""file_formats": [{"name": "CSVW"}]"#).unwrap().contains("lower-case words"), "a file format's name");
+        assert!(said(r#""file_formats": [{"name": "csvw", "suffixes": [".csvw"]}]"#).unwrap().contains("lower-case words"), "an ending, without its dot");
+        assert!(said(r#""file_formats": [{"name": "csvw"}]"#).is_none(), "neither suffixes nor options: a format read by read_csvw alone");
         assert_eq!(said(r#""kinds": [{"name": "big widget", "schema": {"type": "object"}}], "statements": [{"words": ["MAKE", "BIG", "WIDGET"]}]"#), None);
     }
 
@@ -847,5 +994,51 @@ mod tests {
         assert!(f.fold(&mut None, Fold::Finish, "nope", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap_err().to_string().contains("folds has no aggregate nope"));
         // a part of scalars alone has no aggregates to call
         assert!(words().fold(&mut None, Fold::Finish, "word_count", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).is_err());
+    }
+
+    /// `tests/extensions/csvw` (tools/extension_fixture.sh): CSV as an extension's file format, by arrow-csv (step 15-6).
+    const CSVW: &[u8] = include_bytes!("../tests/fixtures/extensions/csvw-0.1.wasm");
+
+    /// A file format's columns come from its head, and its rows from its bytes pushed a piece at a time: a row (and a quoted
+    /// field's newline) cut by a piece's end waits for the next, so any cut gives the same rows. The extension's own error is
+    /// 38000 in its words; a format it doesn't have is refused by name.
+    #[test]
+    fn a_file_format_reads_a_file_a_piece_at_a_time() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        let c = load(CSVW, "csvw-test").unwrap();
+        assert_eq!(c.formats, [crate::extension::FormatAdded { name: "csvw".into(), suffixes: vec!["csvw".into()], options: ["delim", "header", "quote", "escape", "comment", "all_varchar"].map(String::from).to_vec(), about: "CSV, read and written by arrow-csv inside an extension".into() }]);
+        let file = b"id,name,amount\n1,ann,2.5\n2,\"bo,\njr\",3\n3,cy,";
+        let schema = Arc::new(c.infer("csvw", file, "{}", Limits::now()).unwrap());
+        let types: Vec<String> = schema.fields().iter().map(|f| format!("{} {}", f.name(), f.data_type())).collect();
+        assert_eq!(types, ["id Int64", "name Utf8", "amount Float64"]);
+        let rows = |cuts: &[usize]| -> Vec<(i64, Option<String>)> {
+            let mut read = c.read("csvw", schema.clone(), "{}", Limits::now()).unwrap();
+            let mut out = vec![];
+            let mut from = 0;
+            for (i, &to) in cuts.iter().chain([file.len()].iter()).enumerate() {
+                for b in read.chunk(&file[from..to], i == cuts.len()).unwrap() {
+                    let (ids, names) = (b.column(0).as_primitive::<Int64Type>(), b.column(1).as_string::<i32>());
+                    out.extend((0..b.num_rows()).map(|r| (ids.value(r), names.is_valid(r).then(|| names.value(r).to_string()))));
+                }
+                from = to;
+            }
+            out
+        };
+        let whole = rows(&[]);
+        assert_eq!(whole, [(1, Some("ann".into())), (2, Some("bo,\njr".into())), (3, Some("cy".into()))]);
+        for cut in 1..file.len() {
+            assert_eq!(rows(&[cut]), whole, "cut at {cut}");
+        }
+        assert_eq!(rows(&(1..file.len()).collect::<Vec<_>>()), whole, "a byte a piece");
+        let mut ended = c.read("csvw", schema.clone(), "{}", Limits::now()).unwrap();
+        assert_eq!(ended.chunk(b"", true).unwrap().len(), 0, "an empty file: no rows");
+        assert!(ended.chunk(b"1,a,2", false).unwrap_err().to_string().contains("the read has ended"));
+        let e = c.infer("csvw", file, r#"{"delim": ";;"}"#, Limits::now()).unwrap_err();
+        assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("38000", "csvw's csvw: delim is one character, not \";;\"".to_string()));
+        assert!(c.infer("tsvw", file, "{}", Limits::now()).unwrap_err().to_string().contains("csvw has no file format tsvw"));
+        assert!(words().infer("csvw", file, "{}", Limits::now()).unwrap_err().to_string().contains("words has no file format csvw"));
+        let semi = c.infer("csvw", b"1;x\n2;y\n", r#"{"delim": ";", "header": "false"}"#, Limits::now()).unwrap();
+        assert_eq!(semi.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["column_1", "column_2"]);
     }
 }

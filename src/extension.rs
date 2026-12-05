@@ -62,6 +62,9 @@ pub struct Installed {
     /// The statements it adds, by their leading words, as its `describe()` said (step 15-5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<StatementAdded>,
+    /// The file formats it adds, as its `describe()` said (step 15-6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_formats: Vec<FormatAdded>,
 }
 
 /// A kind of object an installed extension adds: its name (lower-case words, as the core's kinds are named), one line on
@@ -81,6 +84,23 @@ pub struct StatementAdded {
     #[serde(default)]
     pub about: String,
 }
+
+/// A file format an installed extension adds (step 15-6): its name (`read_<name>(…)` and `STORED AS <name>` read it), the
+/// endings of its files' names (`'x.csvw'` is read as it), the options it takes, and one line on it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct FormatAdded {
+    pub name: String,
+    #[serde(default)]
+    pub suffixes: Vec<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub about: String,
+}
+
+/// A word an installed extension's file format, its files' endings and its options are: lower-case letters, digits and `_`,
+/// starting with a letter.
+pub fn word_ok(word: &str) -> bool { word.starts_with(|c: char| c.is_ascii_lowercase()) && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }
 
 /// A name an installed extension's kind may take: lower-case words of letters, digits and `_`, one space between, as the
 /// core's kinds are named (`materialized view`).
@@ -420,7 +440,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
     }
     let version = part.version.clone();
     let functions = described(&part);
-    clash(lake, name, &functions, &part.kinds, &part.statements).await?;
+    clash(lake, name, &functions, &part.kinds, &part.statements, &part.formats).await?;
     let size = bytes.len() as u64;
     let at = file_key(name, &version, &sha256);
     match lake.put(&at, bytes).await {
@@ -443,6 +463,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         functions,
         kinds: part.kinds.clone(),
         statements: part.statements.clone(),
+        file_formats: part.formats.clone(),
     })
 }
 
@@ -459,7 +480,7 @@ pub async fn keep(_: &Lake, name: &str, _: &str, _: Option<String>, _: Vec<u8>, 
 /// extension's or another installed one's does, or another's begin as they do: the core's statements are read first, and a
 /// later release's words win (`statements::taken_by`).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAdded], statements: &[StatementAdded]) -> Result<()> {
+async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAdded], statements: &[StatementAdded], formats: &[FormatAdded]) -> Result<()> {
     let state = lake.session().state();
     let routines = crate::routines::listed(lake).await?;
     let others = listed(lake).await?;
@@ -497,6 +518,29 @@ async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAd
         }
         if let Some((other, _)) = others().find(|(_, r)| r.statements.iter().any(|o| begins(&o.words, &s.words))) {
             return Err(coded("42710", format!("{name}'s statement {}: the extension {other} has a statement that begins so", s.words.join(" "))));
+        }
+    }
+    // (a file format's name, and `read_<name>`, are no built-in format's or read function's, nor a function's; its endings
+    // are no built-in format's or compression's; and neither is another installed extension's: step 15-6)
+    for f in formats {
+        let n = f.name.as_str();
+        let reads = format!("read_{n}");
+        if ["parquet", "csv", "json", "arrow", "delta", "iceberg", "kafka", "share"].contains(&n) || crate::table_formats::named(n).is_some() || crate::ext_names::reader(&reads).is_some() {
+            return Err(coded("42710", format!("{name}'s file format {n}: Pondra reads {n} already")));
+        }
+        if state.table_functions().contains_key(&reads) || routines.iter().any(|(r, _)| *r == reads) {
+            return Err(coded("42710", format!("{name}'s file format {n}: {reads} is a function already")));
+        }
+        if let Some((other, _)) = others().find(|(_, r)| r.file_formats.iter().any(|o| o.name == n) || r.functions.iter().any(|g| g.name == reads)) {
+            return Err(coded("42710", format!("{name}'s file format {n}: the extension {other} has a file format {n} or a function {reads}")));
+        }
+        for end in &f.suffixes {
+            if crate::ext_names::format_of(&format!("x.{end}"), &[]).is_ok() || crate::ext_names::compression_of(&format!("x.{end}")).is_some() {
+                return Err(coded("42710", format!("{name}'s file format {n}: a name ending in .{end} is read by Pondra already")));
+            }
+            if let Some((other, _)) = others().find(|(_, r)| r.file_formats.iter().any(|o| o.suffixes.contains(end))) {
+                return Err(coded("42710", format!("{name}'s file format {n}: a name ending in .{end} is read by the extension {other}")));
+            }
         }
     }
     Ok(())
@@ -537,8 +581,8 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
         Some(p) => p,
         None => part_of(the_file(lake, name, r).await?.to_vec(), &r.sha256, name).await?,
     };
-    if described(&part) != r.functions || part.kinds != r.kinds || part.statements != r.statements {
-        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions, kinds and statements its record names: INSTALL it again")));
+    if described(&part) != r.functions || part.kinds != r.kinds || part.statements != r.statements || part.formats != r.file_formats {
+        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions, kinds, statements and file formats its record names: INSTALL it again")));
     }
     Ok(part)
 }
@@ -686,7 +730,7 @@ impl datafusion::physical_plan::streaming::PartitionStream for Streamed {
 /// [`CALLS`] others run: each holds a thread for as long as its batch takes, up to `PONDRA_EXTENSION_SECS`, and past
 /// that many the queries that call more wait their turn rather than take every thread of the node (audit 11-01 M1).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-fn calling<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn calling<T>(f: impl FnOnce() -> T) -> T {
     use std::sync::{Condvar, LazyLock, Mutex};
     static TURNS: LazyLock<(Mutex<usize>, Condvar)> = LazyLock::new(|| (Mutex::new(0), Condvar::new()));
     struct Turn;
@@ -1089,7 +1133,7 @@ mod call {
 pub async fn install(lake: &Lake, name: &str, record: Installed) -> Result<serde_json::Value> {
     the_file(lake, name, &record).await?;
     #[cfg(not(target_arch = "wasm32"))]
-    clash(lake, name, &record.functions, &record.kinds, &record.statements).await?;
+    clash(lake, name, &record.functions, &record.kinds, &record.statements, &record.file_formats).await?;
     if let Some(have) = lake.cat.get::<Installed>(&key(name)).await? {
         if have.sha256 == record.sha256 {
             return Ok(serde_json::json!({"extension": name, "unchanged": true, "notice": format!("{name} is unchanged: the same file is installed ({})", have.version)}));
@@ -1162,6 +1206,44 @@ pub async fn listed(lake: &Lake) -> Result<Vec<(String, Installed)>> {
         *seen.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((v, all.clone()));
     }
     Ok(all.to_vec())
+}
+
+/// The file formats the lake's installed extensions add (step 15-6): what `read_<format>(…)` and a path's ending name.
+#[cfg(feature = "lake")]
+pub async fn formats(lake: &Lake) -> Result<Vec<FormatAdded>> {
+    Ok(listed(lake).await?.into_iter().flat_map(|(_, r)| r.file_formats).collect())
+}
+
+/// `ctx`, ready to read files of `format` when an installed extension adds it (step 15-6): its part loaded, and the format in
+/// the session's `ext_names::Formats`, which `ext_names::file_format` reads. A built-in format, or one no extension adds,
+/// leaves `ctx` as it is (`file_format` names what it reads). Only the extension a read names is loaded.
+#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+pub async fn formats_into(lake: &Lake, ctx: &datafusion::prelude::SessionContext, format: &str) -> Result<()> {
+    if crate::ext_names::reader(&format!("read_{format}")).is_some() || crate::table_formats::is(format) || ["kafka", "share"].contains(&format) {
+        return Ok(());
+    }
+    let had = ctx.state().config().get_extension::<crate::ext_names::Formats>();
+    if had.as_ref().is_some_and(|f| f.0.contains_key(format)) {
+        return Ok(());
+    }
+    let Some((name, r, added)) = listed(lake).await?.into_iter().find_map(|(n, r)| r.file_formats.iter().find(|f| f.name == format).cloned().map(|f| (n, r, f))) else { return Ok(()) };
+    let part = part(lake, &name, &r).await?;
+    let mut all = had.map(|f| (*f).clone()).unwrap_or_default();
+    let (suffix, options) = (added.suffixes.first().cloned().unwrap_or_else(|| format.to_string()), added.options.clone());
+    let make: crate::ext_names::MakeFormat = Arc::new(move |given| crate::ext_format::format(part.clone(), &added, given));
+    all.0.insert(format.to_string(), crate::ext_names::Added { suffix, options, make });
+    ctx.state_ref().write().config_mut().set_extension(Arc::new(all));
+    Ok(())
+}
+
+/// A page has no host for an extension's part (X3 in the plan: after 1.0): a read of a format an installed extension adds
+/// is refused by its name.
+#[cfg(all(feature = "lake", target_arch = "wasm32"))]
+pub async fn formats_into(lake: &Lake, _: &datafusion::prelude::SessionContext, format: &str) -> Result<()> {
+    match listed(lake).await?.into_iter().find(|(_, r)| r.file_formats.iter().any(|f| f.name == format)) {
+        Some((name, _)) => Err(coded("0A000", format!("{format} is the extension {name}'s file format, and extensions in the page come after 1.0 (X3 in the plan): read it on a node"))),
+        None => Ok(()),
+    }
 }
 
 /// The installed extensions with a function a statement `calls`.
@@ -1640,7 +1722,7 @@ mod tests {
         let e = keep(&lake, "words2", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42723", "words2's function word_count: the extension words has a function word_count already".to_string()));
         let upper = Described { name: "upper".into(), arguments: vec!["Utf8".into()], returns: "Utf8".into(), volatile: false, columns: vec![], state: vec![] };
-        let e = clash(&lake, "mine", &[upper], &[], &[]).await.err().unwrap();
+        let e = clash(&lake, "mine", &[upper], &[], &[], &[]).await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42723", "mine's function upper: Pondra has a function upper already".to_string()));
         // (a branch copies the file each record names: there it is)
         let named = files(&lake.cat.scan_raw("", "\x7f").await?);

@@ -71,7 +71,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     ensure!(!options.contains_key("key"), "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')");
     let format = match options.get("format") {
         Some(f) => f.to_lowercase(),
-        None => format_of(to.trim_end_matches('/')).map(|f| f.0).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg)"))?,
+        None => format_of(to.trim_end_matches('/'), &[]).map(|f| f.0).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg)"))?,
     };
     if crate::table_formats::is(&format) {
         crate::table_formats::may(to.trim_end_matches('/'), &format, crate::table_formats::Ability::CopyTo)?; // (11-14 audit L8)
@@ -418,7 +418,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             let p = if scheme(p).is_none() && owner() { crate::ddl::full(p)? } else { p.clone() };
             let (format, mut reader) = match options.get("format") {
                 Some(f) => (f.to_lowercase(), name_options(&f.to_lowercase(), &p)?),
-                None => format_of(p.trim_end_matches('/')).context("COPY INTO: which FORMAT? (csv, parquet, json or arrow)")?,
+                None => format_of(p.trim_end_matches('/'), &[]).context("COPY INTO: which FORMAT? (csv, parquet, json or arrow)")?,
             };
             reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
             let dialect = (format == "csv").then(|| dialect_of(&reader)).flatten();

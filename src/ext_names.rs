@@ -67,24 +67,22 @@ const LISTING_OPTIONS: &[&str] = &["hive_partitioning", "hive_types", "union_by_
 /// `read_iceberg(…)` with URLs or paths and DuckDB's options by name. Pondra's names come first;
 /// DuckDB's (`parquet_scan`, `read_csv_auto`, `read_json_auto`, `read_ndjson`, `delta_scan`,
 /// `iceberg_scan`) are the same (ADR-028). None: not files.
-pub fn table(t: &TableFactor) -> Result<Option<String>> {
+pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>> {
     let TableFactor::Table { name: n, args, .. } = t else { return Ok(None) };
     let Some(args) = args else {
         let [part] = &n.0[..] else { return Ok(None) };
         let Some(id) = part.as_ident().filter(|i| i.quote_style == Some('\'')) else { return Ok(None) }; // (a name in single quotes: files, as DuckDB reads it)
         let url = through(&id.value);
-        let (format, options) = format_of(&url)?;
+        let (format, options) = format_of(&url, formats)?;
         return Ok(Some(name(&Spec { urls: vec![url], format, options })));
     };
     let f = n.to_string().to_lowercase();
-    let format = match f.as_str() {
-        "read_parquet" | "parquet_scan" => "parquet",
-        "read_csv" | "read_csv_auto" => "csv",
-        "read_json" | "read_json_auto" | "read_ndjson" => "json",
-        "read_arrow" => "arrow",
-        "read_delta" | "delta_scan" => "delta",
-        "read_iceberg" | "iceberg_scan" => "iceberg",
-        _ => return Ok(None),
+    // (an installed extension's format: `read_csvw(…)`, step 15-6)
+    let added = f.strip_prefix("read_").and_then(|n| formats.iter().find(|a| a.name == n));
+    let format = match (reader(&f), added) {
+        (Some(format), _) => format,
+        (None, Some(a)) => a.name.as_str(),
+        (None, None) => return Ok(None),
     };
     let (mut urls, mut options) = (vec![], BTreeMap::new());
     let a = crate::text::args(&f, &args.args)?;
@@ -110,11 +108,15 @@ pub fn table(t: &TableFactor) -> Result<Option<String>> {
         }
         options.extend(named.into_iter().next().unwrap_or_default());
     }
-    let known: Vec<&str> = match format {
-        "csv" => [CSV_OPTIONS, LISTING_OPTIONS, &["types", "compression"][..]].concat(),
-        "json" => [LISTING_OPTIONS, &["compression"][..]].concat(),
-        f => crate::table_formats::named(f).map_or_else(|| LISTING_OPTIONS.to_vec(), |t| t.options.to_vec()),
+    let known: Vec<&str> = match (format, added) {
+        ("csv", _) => [CSV_OPTIONS, LISTING_OPTIONS, &["types", "compression"][..]].concat(),
+        ("json", _) => [LISTING_OPTIONS, &["compression"][..]].concat(),
+        (_, Some(a)) => LISTING_OPTIONS.iter().copied().chain(a.options.iter().map(String::as_str)).collect(),
+        (f, None) => crate::table_formats::named(f).map_or_else(|| LISTING_OPTIONS.to_vec(), |t| t.options.to_vec()),
     };
+    if let (Some(a), Some(u)) = (added, urls.iter().find(|u| compression_of(u).is_some())) {
+        return Err(given(format!("{u}: {} files are read as they are, not compressed: name the file without its .{}", a.name, path_of(u).rsplit('.').next().unwrap_or_default())));
+    }
     if crate::table_formats::is(format) && urls.len() != 1 {
         return Err(crate::codes::coded("0A000", format!("{f}: one table at a time")));
     }
@@ -130,6 +132,19 @@ pub fn table(t: &TableFactor) -> Result<Option<String>> {
         }
     }
     Ok(Some(name(&Spec { urls, format: format.into(), options })))
+}
+
+/// The format a built-in read function reads (`read_csv` and DuckDB's `read_csv_auto`: csv), None for any other name.
+pub(crate) fn reader(f: &str) -> Option<&'static str> {
+    Some(match f {
+        "read_parquet" | "parquet_scan" => "parquet",
+        "read_csv" | "read_csv_auto" => "csv",
+        "read_json" | "read_json_auto" | "read_ndjson" => "json",
+        "read_arrow" => "arrow",
+        "read_delta" | "delta_scan" => "delta",
+        "read_iceberg" | "iceberg_scan" => "iceberg",
+        _ => return None,
+    })
 }
 
 /// A name's lower-case path: no query or fragment, so a web address's ending is its file's.
@@ -171,7 +186,7 @@ pub(crate) fn name_options(format: &str, url: &str) -> Result<BTreeMap<String, S
 
 /// A file's format by its extension (a glob's too: `*.parquet`), before any compression's ending (`x.csv.gz` is CSV, gzip-ed),
 /// with the options its name gives (`name_options`).
-pub(crate) fn format_of(url: &str) -> Result<(String, BTreeMap<String, String>)> {
+pub(crate) fn format_of(url: &str, formats: &[FormatAdded]) -> Result<(String, BTreeMap<String, String>)> {
     if url.starts_with("kafka://") {
         return Ok(("kafka".into(), BTreeMap::new())); // (a topic)
     }
@@ -186,6 +201,14 @@ pub(crate) fn format_of(url: &str) -> Result<(String, BTreeMap<String, String>)>
         "tsv" => ("csv", BTreeMap::from([("delim".to_string(), "\t".to_string())])),
         "json" | "ndjson" | "jsonl" => ("json", BTreeMap::new()),
         "arrow" | "feather" | "ipc" => ("arrow", BTreeMap::new()), // (Arrow's file format: IPC with a footer)
+        // (an installed extension's format, by the endings its files' names have: step 15-6)
+        end if formats.iter().any(|a| a.suffixes.iter().any(|s| s == end)) => {
+            let a = formats.iter().find(|a| a.suffixes.iter().any(|s| s == end)).expect("found");
+            if compression_of(url).is_some() {
+                return Err(given(format!("{url}: {} files are read as they are, not compressed: name the file without its .{}", a.name, path.rsplit('.').next().unwrap_or_default())));
+            }
+            return Ok((a.name.clone(), BTreeMap::new()));
+        }
         _ => return Err(given(format!("{url}: which format? name files by their extension (.parquet, .csv, .json, .arrow; compressed: .csv.gz, .json.zst), or read them with read_parquet(…), read_csv(…), read_json(…) or read_arrow(…)"))),
     };
     options.extend(name_options(format, url)?);
@@ -412,8 +435,30 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
             }
             Arc::new(f)
         }
-        f => return Err(given(format!("files as {f}: parquet, csv, json or arrow"))),
+        f => match state.config().get_extension::<Formats>().and_then(|added| added.0.get(f).cloned()) {
+            Some(added) => (added.make)(&spec.options.iter().filter(|(k, _)| added.options.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect())?,
+            None => return Err(given(format!("files as {f}: parquet, csv, json, arrow, or a format an installed extension adds"))),
+        },
     })
+}
+
+pub use crate::extension::FormatAdded;
+
+/// What makes DataFusion's format of an extension's file format for a read's options (the format's own, as given).
+pub type MakeFormat = Arc<dyn Fn(&BTreeMap<String, String>) -> Result<Arc<dyn FileFormat>> + Send + Sync>;
+
+/// The file formats installed extensions add, as a session has them (step 15-6, set by `extension::formats_into` before a
+/// read of one): each by its name, with the ending its files' names have (a folder's files of the format), the options that
+/// are the format's own, and what makes DataFusion's format of it.
+#[derive(Default, Clone)]
+pub struct Formats(pub BTreeMap<String, Added>);
+
+/// One of `Formats`.
+#[derive(Clone)]
+pub struct Added {
+    pub suffix: String,
+    pub options: Vec<String>,
+    pub make: MakeFormat,
 }
 
 // ---------------------------------------------------------------- one listing, one reader
@@ -452,7 +497,8 @@ pub async fn listed(state: &SessionState, spec: &Spec, none: impl Fn(&str) -> Op
     for u in &spec.urls {
         let url = listing_url(u)?;
         let store = state.runtime_env().object_store(&url)?;
-        let wanted = if u.ends_with('/') { format!(".{}{}", spec.format, compression(spec)?.get_ext()) } else { String::new() }; // (a folder: its files of that format, compressed as it is)
+        let ending = state.config().get_extension::<Formats>().and_then(|f| f.0.get(&spec.format).map(|a| a.suffix.clone())).unwrap_or_else(|| spec.format.clone()); // (an extension's format: its files' ending)
+        let wanted = if u.ends_with('/') { format!(".{ending}{}", compression(spec)?.get_ext()) } else { String::new() }; // (a folder: its files of that format, compressed as it is)
         let objects: Vec<ObjectMeta> = url.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
         if objects.is_empty() {
             if let Some(e) = none(u) {
@@ -927,17 +973,17 @@ mod tests {
     /// `types` with `columns` or with `all_varchar => true`, and `types` on a format but CSV are refused.
     #[test]
     fn types_is_a_struct_of_the_columns_and_their_types() {
-        let name = table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR', 'n': 'INT'})")).unwrap().unwrap();
+        let name = table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR', 'n': 'INT'})"), &[]).unwrap().unwrap();
         assert_eq!(spec(&name).unwrap().options["types"], "\"zip\" VARCHAR, \"n\" INT");
-        assert!(table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR'}, all_varchar => false)")).is_ok());
+        assert!(table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR'}, all_varchar => false)"), &[]).is_ok());
         for sql in ["read_csv('a.csv', types => ['VARCHAR', 'INT'])", "read_csv('a.csv', types => 'zip VARCHAR')"] {
-            assert!(table(&table_of(sql)).unwrap_err().to_string().contains("struct"), "{sql}");
+            assert!(table(&table_of(sql), &[]).unwrap_err().to_string().contains("struct"), "{sql}");
         }
-        let with_columns = table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR'}, columns => {'zip': 'VARCHAR'})")).unwrap_err();
+        let with_columns = table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR'}, columns => {'zip': 'VARCHAR'})"), &[]).unwrap_err();
         assert!(with_columns.to_string().contains("columns"), "{with_columns}");
-        let all_text = table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR'}, all_varchar => true)")).unwrap_err();
+        let all_text = table(&table_of("read_csv('a.csv', types => {'zip': 'VARCHAR'}, all_varchar => true)"), &[]).unwrap_err();
         assert!(all_text.to_string().contains("all_varchar"), "{all_text}");
-        assert!(table(&table_of("read_parquet('a.parquet', types => {'zip': 'VARCHAR'})")).is_err());
+        assert!(table(&table_of("read_parquet('a.parquet', types => {'zip': 'VARCHAR'})"), &[]).is_err());
     }
 
     /// `retyped` replaces the named columns' types and keeps the others; a name the files don't have is refused, naming
@@ -978,19 +1024,19 @@ mod tests {
     #[test]
     fn compressed_names_are_their_format_compressed() {
         let with = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
-        assert_eq!(format_of("s3://b/x.csv.gz").unwrap(), ("csv".to_string(), with(&[("compression", "gzip")])));
-        assert_eq!(format_of("x.CSV.ZST?v=1").unwrap(), ("csv".to_string(), with(&[("compression", "zstd")])));
-        assert_eq!(format_of("x.csv.bz2").unwrap().1["compression"], "bzip2");
-        assert_eq!(format_of("x.csv.xz").unwrap().1["compression"], "xz");
-        assert_eq!(format_of("dir/x.tsv.gz").unwrap(), ("csv".to_string(), with(&[("compression", "gzip"), ("delim", "\t")])));
-        assert_eq!(format_of("x.jsonl.zst").unwrap(), ("json".to_string(), with(&[("compression", "zstd")])));
-        assert_eq!(format_of("x.ndjson.bz2").unwrap(), ("json".to_string(), with(&[("compression", "bzip2")])));
-        assert_eq!(format_of("x.csv").unwrap(), ("csv".to_string(), BTreeMap::new()));
+        assert_eq!(format_of("s3://b/x.csv.gz", &[]).unwrap(), ("csv".to_string(), with(&[("compression", "gzip")])));
+        assert_eq!(format_of("x.CSV.ZST?v=1", &[]).unwrap(), ("csv".to_string(), with(&[("compression", "zstd")])));
+        assert_eq!(format_of("x.csv.bz2", &[]).unwrap().1["compression"], "bzip2");
+        assert_eq!(format_of("x.csv.xz", &[]).unwrap().1["compression"], "xz");
+        assert_eq!(format_of("dir/x.tsv.gz", &[]).unwrap(), ("csv".to_string(), with(&[("compression", "gzip"), ("delim", "\t")])));
+        assert_eq!(format_of("x.jsonl.zst", &[]).unwrap(), ("json".to_string(), with(&[("compression", "zstd")])));
+        assert_eq!(format_of("x.ndjson.bz2", &[]).unwrap(), ("json".to_string(), with(&[("compression", "bzip2")])));
+        assert_eq!(format_of("x.csv", &[]).unwrap(), ("csv".to_string(), BTreeMap::new()));
         assert_eq!(compression_of("x.parquet"), None);
         for name in ["x.parquet.gz", "x.arrow.zst"] {
-            assert!(format_of(name).unwrap_err().to_string().contains("compressed inside the file"), "{name}");
+            assert!(format_of(name, &[]).unwrap_err().to_string().contains("compressed inside the file"), "{name}");
         }
-        assert!(format_of("x.gz").unwrap_err().to_string().contains("which format?"));
+        assert!(format_of("x.gz", &[]).unwrap_err().to_string().contains("which format?"));
         assert_eq!(name_options("json", "x.txt").unwrap(), BTreeMap::new());
         assert_eq!(name_options("delta", "x.gz").unwrap(), BTreeMap::new(), "a table's folder isn't a file");
     }
@@ -1010,18 +1056,18 @@ mod tests {
     /// compressed Parquet or Arrow name.
     #[test]
     fn read_calls_take_the_names_compression() {
-        let read = |sql: &str| spec(&table(&table_of(sql)).unwrap().unwrap()).unwrap();
+        let read = |sql: &str| spec(&table(&table_of(sql), &[]).unwrap().unwrap()).unwrap();
         assert_eq!(read("read_csv('a.csv.gz')").options["compression"], "gzip");
         assert_eq!(read("read_csv('a.csv.gz', compression => 'zstd')").options["compression"], "zstd");
         assert_eq!(read("read_json('a.jsonl.zst')").options["compression"], "zstd");
         assert_eq!(read("read_json('a.jsonl', compression => 'xz')").options["compression"], "xz");
         assert_eq!(read("read_csv(['a.csv.gz', 'b.csv.gz'])").options["compression"], "gzip");
         assert!(read("read_csv('a.csv')").options.get("compression").is_none());
-        let mixed = table(&table_of("read_csv(['a.csv', 'b.csv.gz'])")).unwrap_err();
+        let mixed = table(&table_of("read_csv(['a.csv', 'b.csv.gz'])"), &[]).unwrap_err();
         assert!(mixed.to_string().contains("compressed differently"), "{mixed}");
-        let parquet = table(&table_of("read_parquet('a.parquet.gz')")).unwrap_err();
+        let parquet = table(&table_of("read_parquet('a.parquet.gz')"), &[]).unwrap_err();
         assert!(parquet.to_string().contains("compressed inside the file"), "{parquet}");
-        let option = table(&table_of("read_parquet('a.parquet', compression => 'gzip')")).unwrap_err();
+        let option = table(&table_of("read_parquet('a.parquet', compression => 'gzip')"), &[]).unwrap_err();
         assert!(option.to_string().contains("no option compression"), "{option}");
     }
 
@@ -1079,13 +1125,13 @@ mod tests {
     fn a_blob_url_is_read_by_a_reader_and_never_as_a_path() {
         let blob = "blob:https://o/6f1c0e2a-uuid";
         assert!(crate::lake_files::relative("mem:///", blob).is_none(), "not the lake's file");
-        let bare = format_of(blob).unwrap_err();
+        let bare = format_of(blob, &[]).unwrap_err();
         assert!(bare.to_string().contains("read_csv"), "{bare}");
         assert_eq!(crate::codes::of(&bare), "22023");
-        let name = table(&table_of(&format!("read_csv('{blob}')"))).unwrap().unwrap();
+        let name = table(&table_of(&format!("read_csv('{blob}')")), &[]).unwrap().unwrap();
         let spec = spec(&name).unwrap();
         assert_eq!((spec.urls.as_slice(), spec.format.as_str()), ([blob.to_string()].as_slice(), "csv"));
-        assert!(table(&table_of(&format!("'{blob}'"))).is_err());
+        assert!(table(&table_of(&format!("'{blob}'")), &[]).is_err());
     }
 
     #[test]
@@ -1096,7 +1142,7 @@ mod tests {
         assert!(decoded_here(CompressionTypeVariant::GZIP, true, &urls).is_ok() && decoded_here(CompressionTypeVariant::UNCOMPRESSED, false, &urls).is_ok());
         // (its siblings: what a call is given, refused 22023, as Postgres refuses a bad argument)
         assert_eq!(crate::codes::of(&compression_named("lzma").unwrap_err()), "22023");
-        assert_eq!(crate::codes::of(&format_of("x.txt").unwrap_err()), "22023");
+        assert_eq!(crate::codes::of(&format_of("x.txt", &[]).unwrap_err()), "22023");
         assert_eq!(crate::codes::of(&name_options("parquet", "x.parquet.gz").unwrap_err()), "22023");
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
         assert_eq!(crate::codes::of(&retyped(&schema, &[("zip".into(), DataType::Utf8)]).unwrap_err()), "42703");

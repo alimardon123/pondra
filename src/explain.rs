@@ -114,7 +114,7 @@ mod tests {
         let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT * FROM '{url}'")) else { panic!("{url}") };
         let Statement::Query(q) = stmts.remove(0) else { panic!("a query") };
         let SetExpr::Select(s) = *q.body else { panic!("a select") };
-        crate::ext_names::table(&s.from[0].relation).unwrap().unwrap()
+        crate::ext_names::table(&s.from[0].relation, &[]).unwrap().unwrap()
     }
 
     /// EXPLAIN ANALYZE's answer says the query's bucket requests in a row of its own; a plain EXPLAIN's, and one in

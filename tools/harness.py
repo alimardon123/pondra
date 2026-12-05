@@ -22896,6 +22896,119 @@ def extensions():
     return checks
 
 
+def formats():
+    """File formats an installed extension adds (step 15-6): the csvw extension (tests/extensions/csvw, CSV read by arrow-csv
+    inside a WebAssembly file, for `.csvw` files, with the options delim, header, quote, escape, comment and all_varchar) reads
+    a file as the built-in CSV reader does, at the HTTP door, on one node and spread over three: once installed every node
+    reads a `.csvw` file at once, its rows and column types are the built-in reader's, read_csvw answers as the path form
+    does, a folder and a file of many pieces count as they should, an external table stored as csvw reads a folder on every
+    node, a query spread over three nodes answers as one node does, a bad option or value is refused with its SQLSTATE and
+    words, and UNINSTALL takes the format away on every node, so its files are no longer read."""
+    fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions")
+    fixture = f"{fixtures}/csvw-0.1.wasm"
+    lake, owner_key = new_lake(), uuid.uuid4().hex
+    cache = tempfile.mkdtemp(prefix="pondra-formats-cache-")
+    d = tempfile.mkdtemp(prefix="pondra-formats-")
+    env = {"PONDRA_SECRET_KEY": "one key for the cluster", "PONDRA_OWNER_KEY": owner_key, "PONDRA_ALLOW_UNSIGNED_EXTENSIONS": "true",
+           "PONDRA_EXTENSION_SECS": "2", "PONDRA_CACHE_DIR": cache}
+    nodes = [Node(lake, A.port + i, env=env, admin_token="a", **({"read_token": "rtok"} if i == 1 else {})).start() for i in range(3)]
+    signed, admin, reader = {"x-pondra-owner": owner_key}, {"authorization": "Bearer a"}, {"authorization": "Bearer rtok"}
+    checks = {}
+
+    def q(s, i=0, spread=None, headers=None):
+        return call(A.port + i, "POST", "/sql" + (f"?spread={spread}" if spread is not None else ""), s.encode(), headers=headers or signed, timeout=120)
+
+    def tried(s, i=0):
+        """The answer, or the error's text when the node refuses it (so a wait for the format goes on)."""
+        try:
+            return q(s, i)
+        except RuntimeError as e:
+            return str(e)
+
+    def refused(s, i=0, headers=None):
+        """'' when `s` answers; else its status, SQLSTATE (`x-pondra-sqlstate`) and words, as one string."""
+        c = http.client.HTTPConnection("127.0.0.1", A.port + i, timeout=120)
+        c.request("POST", "/sql", s.encode(), headers or signed)
+        r = c.getresponse()
+        body = r.read().decode(errors="replace")
+        return "" if r.status == 200 else f"{r.status} {r.getheader('x-pondra-sqlstate')}: {body}"
+    try:
+        # The data: one file of the built-in CSV reader's kind and the same bytes as .csvw; a header, quoted names with a comma
+        # and with a newline, an empty (NULL) amount, floats, a date, booleans, and no newline after the last row.
+        rows = ["1,ann,10.5,2024-01-15,true", '2,"bo, jr",3.25,2024-01-16,false', '3,"two\nlines",,2024-01-17,true',
+                "4,dee,0.5,2024-01-18,false", "5,eve,100,2024-01-19,true", "6,fay,12.75,2024-01-20,false",
+                "7,gus,8,2024-01-21,true", "8,hal,,2024-01-22,false", "9,ivy,4.2,2024-01-23,true", "10,jon,9.99,2024-01-24,false",
+                "11,kim,15,2024-01-25,true", "12,lee,2.5,2024-01-26,false", "13,max,6.6,2024-01-27,true", "14,nia,11,2024-01-28,false",
+                "15,oz,3.3,2024-01-29,true", "16,pam,7.7,2024-01-30,false", "17,quin,,2024-01-31,true", "18,ray,1.1,2024-02-01,false",
+                "19,sam,20.25,2024-02-02,true", "20,tia,5,2024-02-03,false"]
+        N = len(rows)
+        sales = ("id,name,amount,day,ok\n" + "\n".join(rows)).encode()
+        for name in ("sales.csv", "sales.csvw"):
+            open(os.path.join(d, name), "wb").write(sales)
+        open(os.path.join(d, "semi.csvw"), "wb").write(b"1;x\n2;y\n")
+        os.mkdir(os.path.join(d, "parts"))
+        for c in "abcdef":
+            open(os.path.join(d, "parts", f"{c}.csvw"), "wb").write(sales)
+        big = ("n,label\n" + "\n".join(f"{i},row {i}" for i in range(600_000))).encode()  # (more than 8 MiB: read in several pieces)
+        for name in ("big.csv", "big.csvw"):
+            open(os.path.join(d, name), "wb").write(big)
+        q(f"INSTALL csvw FROM '{fixture}'")
+        count = f"SELECT count(*) AS n FROM '{d}/sales.csvw'"
+        checks["INSTALL csvw, and every node (0, 1, 2) reads a .csvw file at once, its count the file's rows"] = \
+            all(until(lambda i=i: tried(count, i), [{"n": N}], 15) == [{"n": N}] for i in range(3))
+        by_id = "SELECT * FROM '{}' ORDER BY id"
+        got = q(by_id.format(f"{d}/sales.csvw"))
+        checks["by its ending the rows are the built-in reader's, the same as sales.csv's, ordered by id"] = \
+            got == q(by_id.format(f"{d}/sales.csv")) and len(got) == N
+        checks["the column names and types are the built-in reader's (DESCRIBE of each file is the same)"] = \
+            q(f"DESCRIBE SELECT * FROM '{d}/sales.csvw'") == q(f"DESCRIBE SELECT * FROM '{d}/sales.csv'")
+        checks["the answer keeps a name with a comma and one with a newline in it"] = \
+            any("," in (r["name"] or "") for r in got) and any("\n" in (r["name"] or "") for r in got)
+        checks["read_csvw('file') answers as the path form does"] = \
+            q(f"SELECT * FROM read_csvw('{d}/sales.csvw') ORDER BY id") == got
+        checks["read_csvw with delim ';' and header 'false': columns column_1 and column_2, and WHERE column_2 = 'y' gives column_1 2"] = \
+            q(f"SELECT * FROM read_csvw('{d}/semi.csvw', delim => ';', header => 'false') WHERE column_2 = 'y'") == [{"column_1": 2, "column_2": "y"}]
+        checks["a folder of .csvw files counts six times one file's rows"] = \
+            q(f"SELECT count(*) AS n FROM read_csvw('{d}/parts/')") == [{"n": 6 * N}]
+        q(f"CREATE EXTERNAL TABLE ext_sales STORED AS csvw LOCATION '{d}/parts/'")
+        checks["an external table STORED AS csvw counts the folder's rows on every node (0, 1, 2)"] = \
+            all(until(lambda i=i: tried("SELECT count(*) AS n FROM ext_sales", i), [{"n": 6 * N}], 15) == [{"n": 6 * N}] for i in range(3))
+        q("DROP TABLE ext_sales")
+        one_big = q(f"SELECT count(*) AS n, sum(n) AS s FROM '{d}/big.csvw'")
+        checks["a file of many pieces (600,000 rows) counts and sums as the built-in reader's does"] = \
+            one_big == q(f"SELECT count(*) AS n, sum(n) AS s FROM '{d}/big.csv'") and one_big[0]["n"] == 600_000
+        # (the lake's own files, PUT as the owner: a reader reads a relative name as the lake's files, spread over three nodes)
+        for p in range(6):
+            body = "g,x\n" + "".join(f"{k % 10},{k}\n" for k in range(p * 20_000, (p + 1) * 20_000))
+            call(A.port, "PUT", f"/files/spread/p{p}.csvw", body.encode(), headers=signed)
+        until(lambda: len(call(A.port + 1, "GET", "/stats", headers=admin).get("nodes", ())), 3, 30)
+        before = metrics_of(A.port + 1, signed)["pondra_spread_queries_total"]
+        grouped = "SELECT g, count(*) AS n, sum(x) AS s FROM read_csvw('spread/') GROUP BY g ORDER BY g"
+        one, three = q(grouped, 1, spread=0, headers=reader), q(grouped, 1, spread=1, headers=reader)
+        checks["a folder of .csvw files spread over three nodes == one node's, in 10 groups, and the spread query counted"] = \
+            one == three and len(one) == 10 and metrics_of(A.port + 1, signed)["pondra_spread_queries_total"] > before
+        e = refused(f"SELECT * FROM read_csvw('{d}/sales.csvw', bogus => 'x')")
+        checks["an option the format does not have is refused (22023), naming it: has no option bogus"] = "22023" in e and "has no option bogus" in e
+        e = refused(f"SELECT * FROM '{d}/sales.csvw.gz'")
+        checks["a compressed .csvw file is refused: not compressed"] = "not compressed" in e
+        e = refused(f"SELECT * FROM read_csvw('{d}/sales.csvw', delim => ';;')")
+        checks["a delim of two characters is refused (38000), in the extension's words: delim is one character"] = "38000" in e and "delim is one character" in e
+        q("UNINSTALL csvw")
+        checks["UNINSTALL: on every node (0, 1, 2) a .csvw file is refused, which format?"] = \
+            all(until(lambda i=i: "which format?" in refused(f"SELECT * FROM '{d}/sales.csvw'", i), True, 15) for i in range(3))
+    finally:
+        for n in nodes:
+            n.kill()
+        shutil.rmtree(cache, ignore_errors=True)
+        shutil.rmtree(d, ignore_errors=True)
+    for name_, good in checks.items():
+        print(f"formats: {name_}: {'OK' if good else 'FAIL'}")
+    print(json.dumps({"formats": {"passed": all(checks.values()), "checks": checks}}))
+    if not all(checks.values()):
+        sys.exit(1)
+    return checks
+
+
 def jsonfns():
     """Postgres 16's functions that read a JSON document and expand it into rows (ADR-072 phase 2, brief D1). Reading:
     json(b)_typeof, json(b)_array_length, json(b)_extract_path(_text) (`#>` and `#>>` with the keys as the path; NULL where
@@ -36025,7 +36138,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
         "load": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
         "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
         "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
-        "extensions": 9, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
+        "extensions": 9, "formats": 6, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
         "safety": 7, "schemas": 7, "sequences": 7, "sso_flow": 7, "sso_pg": 7, "windows": 7, "bykey": 6, "clouds": 6,
         "dedup": 6, "dialects": 6, "find": 6, "friendly": 6, "guard": 6, "unique_doors": 6, "attached": 5, "ddlgaps": 5,
         "first": 5, "memorylake": 5, "plans": 5, "scripts": 5, "tiering": 5, "use_path": 5, "across": 4, "finishes": 4,
@@ -36041,7 +36154,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, formats, synced, agents, diffs, otherviews, described, idle_cost)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -36247,7 +36360,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "formats", "synced", "agents", "described", "idle_cost"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -36260,7 +36373,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "formats": formats, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)
