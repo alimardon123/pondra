@@ -1278,12 +1278,12 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Resu
     let data = |a: &&Avro| a.content == 0;
     let all = named_at(&st, 1);
     let (files, rows) = (all.iter().copied().filter(data).map(|a| a.files).sum::<u64>(), all.iter().copied().filter(data).map(|a| a.rows).sum::<u64>());
-    let (list, now) = (format!("{dir}/d-snap-{print}.avro"), crate::log::now_ms());
+    let (list, now) = (format!("{dir}/d-snap-{print}.avro"), made_at(meta, &parts.manifests));
     let summary = json!({"operation": "append", "added-data-files": files.to_string(), "total-data-files": files.to_string(), "total-records": rows.to_string()});
     let snapshot = json!({"snapshot-id": print, "sequence-number": 1, "timestamp-ms": now, "manifest-list": lake.full(&list), "schema-id": 0, "summary": summary});
     st.snapshots = vec![(snapshot.clone(), list.clone())];
     put(&list, list_bytes(lake, &st, &snapshot)).await?;
-    // (its metadata file: the first node's to load the version, its time that node's; a client reads the answer's)
+    // (its metadata file: the first node's to load the version, its time the version's own, `made_at`; a client reads the answer's)
     let metadata = metadata_of(lake, folder, &framed, 1, now, &st.snapshots);
     let path = format!("{dir}/d-{print}.metadata.json");
     put(&path, metadata.to_string().into_bytes()).await?;
@@ -1294,6 +1294,22 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Resu
         kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, both.clone()));
     }
     Ok(Some((*both).clone()))
+}
+
+/// When a version served from its record was made, in ms: its newest row's time (`_updated_at`), by the ranges its files and
+/// its sealed manifests keep, else when the table was made. Every node names the same time, never its own clock's, and it is
+/// never later than the version: a reader that holds a transaction open since before a load (DuckDB's iceberg reads a table
+/// as of its transaction's start) finds the version was there then.
+fn made_at(meta: &TableMeta, manifests: &[crate::manifest::Manifest]) -> u64 {
+    use crate::bounds::Ranged;
+    fn newest(r: &impl Ranged) -> Option<u64> {
+        match r.end(crate::text::UPDATED, &crate::sys::time(), true) {
+            Some(datafusion::common::ScalarValue::TimestampMicrosecond(Some(us), _)) => Some(us.max(0) as u64 / 1000),
+            _ => None,
+        }
+    }
+    let files = meta.files.iter().filter_map(newest);
+    files.chain(manifests.iter().filter_map(newest)).max().or(meta.made.map(|(_, ms)| ms)).unwrap_or(0)
 }
 
 /// The tables this node served from their records lately (`derived`): each one's version (its print), state and answer, so
