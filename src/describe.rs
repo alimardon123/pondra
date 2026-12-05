@@ -219,9 +219,11 @@ async fn fresh(l: &Lake, o: &Object, scope: &crate::rights::Scope) -> Result<Opt
                 None => "current: kept in each write's commit".to_string(),
                 Some(r) => {
                     let way = if r.full.is_some() { "run whole again" } else { "run again by key" };
-                    match r.lag_secs {
-                        Some(s) => format!("{way} after writes, at most every {s} s"),
-                        None => format!("{way} after each write"),
+                    match (&r.moves.cron, &r.moves.after[..], r.lag_secs) {
+                        (Some(c), _, _) => format!("{way} at each tick of {c}"),
+                        (None, [_, ..], _) => format!("{way} after task {}", r.moves.after.join(", ")),
+                        (None, [], Some(s)) => format!("{way} after writes, at most every {s} s"),
+                        (None, [], None) => format!("{way} after each write"),
                     }
                 }
             };

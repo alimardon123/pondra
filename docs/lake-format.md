@@ -201,6 +201,13 @@ The same on local disk and on object storage:
   small manifests are merged 16 at a time. A table of a million files commits a ~19 KB entry, as
   fast as a table of ten (`tools/metadata_bench.py`).
 
+- **Iceberg scans planned on the server** (step 14c): a client that plans on the server is answered from the
+  catalog's record of the table's files, pruned by its filter, in pages of 10,000; each node keeps the files of
+  the versions it planned. Measured with 100,000 files and 1,000 versions (`tools/plan_bench.py`, 12-03): the
+  whole plan, 11 pages, in 0.50 s warm and 0.87 s on a restarted node, where PyIceberg 0.12 reading the written
+  manifests itself takes 1.85 s; a filtered plan (5 files) in 2.5 ms. PyIceberg planning on the server takes
+  2.3 s end to end, most of it its own parsing of the 101,010 tasks.
+
 **Deleted rows are positions** (round 28, ADR-029 §4). A file's record lists the Iceberg
 position-delete files that name it (`deletes`: Parquet files of `file_path` and `pos`, Pondra's own
 under `data/{t}/_deletes/`, other engines' where they wrote them) and how many of its rows they

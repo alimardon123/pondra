@@ -53,7 +53,7 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_timestamp_micros", &[(1, "to_timestamp_micros($_1)")]),
     ("spark_rlike", &[(2, "regexp_like($_1, $_2)")]),
     // (every match, as Java's replaceAll; from a position, the text before it kept as it is)
-    ("spark_regexp_replace", &[(3, "regexp_replace($_1, $_2, $_3, 'g')"), (4, "concat(substring($_1, 1, $_4 - 1), regexp_replace(substring($_1, $_4), $_2, $_3, 'g'))")]),
+    ("spark_regexp_replace", &[(3, "regexp_replace($_1, $_2, $_3, 'g')"), (4, "(substring($_1, 1, $_4 - 1) || regexp_replace(substring($_1, $_4), $_2, $_3, 'g'))")]),
     // (the first match, whole, or NULL: Pondra's first group, with the pattern in one more)
     ("spark_regexp_substr", &[(2, "CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE regexp_match($_1, '(' || $_2 || ')')[1] END")]),
     ("spark_count_if", &[(1, "count(CASE WHEN $_1 THEN 1 END)")]), // (the rows it is true for)
@@ -335,7 +335,8 @@ mod tests {
         assert_eq!(w("SELECT spark_first(a, true) FROM t"), "SELECT first_value(a) IGNORE NULLS FROM t");
         assert_eq!(w("SELECT spark_last(a ORDER BY b) FROM t"), "SELECT last_value(a ORDER BY b) FROM t");
         assert_eq!(w("SELECT spark_e()"), "SELECT exp(1.0)");
-        assert_eq!(w("SELECT spark_regexp_replace(a, 'b', 'X', 3) FROM t"), "SELECT concat(SUBSTRING(a, 1, 3 - 1), regexp_replace(SUBSTRING(a, 3), 'b', 'X', 'g')) FROM t");
+        // (`||`, not concat, which skips a NULL: any NULL argument is NULL, as Spark's; 12-04 audit M6)
+        assert_eq!(w("SELECT spark_regexp_replace(a, 'b', 'X', 3) FROM t"), "SELECT (SUBSTRING(a, 1, 3 - 1) || regexp_replace(SUBSTRING(a, 3), 'b', 'X', 'g')) FROM t");
         // (a lambda's parameters bound to the zip's fields; an inner rule's lambda first, the outer's of a name past it)
         assert_eq!(w("SELECT spark_transform(a, (x, i) -> x + i) FROM t"),
                    "SELECT CASE WHEN a IS NULL THEN NULL ELSE array_transform(arrays_zip(a, range(0, cardinality(a))), __spark0 -> (__spark0['1'] + __spark0['2'])) END FROM t");

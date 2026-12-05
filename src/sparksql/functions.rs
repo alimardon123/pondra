@@ -60,6 +60,8 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkSchemaOfCsv::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkCompared::new())); // (spark_compared: text or a date compared with a TIMESTAMP, in the zone)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::SparkSqlText::new())); // (spark_sql_text: a write's text, in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
@@ -1253,6 +1255,47 @@ mod tests {
         ] {
             assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
         }
+    }
+
+    /// A text or a date compared with a TIMESTAMP is read in the session's zone (`spark_compared`, simplified away as the query
+    /// is planned: the filter below compares with a literal). Los Angeles is UTC-8 on 2024-03-01, so its midnight is 08:00 UTC:
+    /// row 1 is 07:30 UTC, row 2 is 08:30 UTC on 03-01 with date 03-02.
+    #[tokio::test]
+    async fn text_or_a_date_compared_with_a_timestamp_reads_the_zone() -> anyhow::Result<()> {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (TIMESTAMP '2024-03-01 07:30:00', DATE '2024-03-01', 'x'), (TIMESTAMP '2024-03-01 08:30:00', DATE '2024-03-02', 'y')) AS v(ts, d, s)").await?.collect().await?;
+        let z = "'America/Los_Angeles'";
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE spark_compared(ts, '2024-03-01', {z}) >= spark_compared('2024-03-01', ts, {z})")).await?, "1", "(07:30 is before LA's midnight, 08:30 after)");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE spark_compared(ts, DATE '2024-03-01', {z}) >= spark_compared(DATE '2024-03-01', ts, {z})")).await?, "1", "(a date, as text)");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE ts >= spark_compared(d, ts, {z})")).await?, "0", "(row 1 is 07:30 before 03-01's 08:00 UTC; row 2 is 03-01 08:30, before 03-02's midnight)");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE spark_compared(s, 'x', {z}) = spark_compared('x', s, {z})")).await?, "1", "(text with text stays text)");
+        let plan = ctx.sql(&format!("EXPLAIN SELECT count(*) FROM t WHERE spark_compared(ts, '2024-03-01', {z}) >= spark_compared('2024-03-01', ts, {z})")).await?.collect().await?;
+        let mut physical = String::new();
+        for b in &plan {
+            use datafusion::arrow::array::AsArray;
+            let (kinds, plans) = (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>());
+            for r in (0..b.num_rows()).filter(|&r| kinds.value(r).starts_with("physical_plan")) {
+                physical.push_str(plans.value(r));
+            }
+        }
+        assert!(!physical.is_empty(), "a physical plan");
+        assert!(!physical.contains("spark_compared") && !physical.contains("spark_timestamp"), "{physical}");
+        Ok(())
+    }
+
+    /// `spark_sql_text` reads a Spark statement as Pondra's SQL text in the zone where one is given, so a write's TIMESTAMP
+    /// text reads there as its queries do; Pondra's own statements are as written; a zone that isn't one is 22023.
+    #[tokio::test]
+    async fn a_spark_statement_reads_as_pondra_s_text_in_the_zone() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let zoned = text_of(&ctx, "SELECT spark_sql_text('INSERT INTO t VALUES (TIMESTAMP ''2024-01-01 10:00:00'')', 'America/Los_Angeles') AS t").await.unwrap();
+        assert!(zoned.contains("spark_timestamp('2024-01-01 10:00:00', 'America/Los_Angeles')"), "{zoned}");
+        let plain = text_of(&ctx, "SELECT spark_sql_text('INSERT INTO t VALUES (TIMESTAMP ''2024-01-01 10:00:00'')') AS t").await.unwrap();
+        assert!(!plain.contains("spark_timestamp"), "{plain}"); // (no zone: as the literal is)
+        assert_eq!(text_of(&ctx, "SELECT spark_sql_text('SHOW TABLES')").await.unwrap(), "SHOW TABLES"); // (Pondra's own statement, as written)
+        let refused = text_of(&ctx, "SELECT spark_sql_text('SELECT 1', 'Mars/Olympus')").await.err().map(|e| anyhow::anyhow!(e)).unwrap_or_else(|| anyhow::anyhow!(""));
+        assert!(refused.to_string().contains("isn't a time zone"), "{refused}");
+        assert_eq!(crate::codes::of(&refused), "22023", "a zone that isn't one");
     }
 
     /// The first value of a query's first column as text (`NULL` where it is NULL).

@@ -113,6 +113,7 @@ PROCESS = {
     "path.rs:HEADS": "regexes and constants",
     "path.rs:LATE": "regexes and constants",
     "pg_bytea.rs:STRPOS": "a function's definition (strpos, position and instr over bytea and text), the same for every lake",
+    "type_names.rs:NAMED": "a function's definition (an Arrow type's text by its SQL name), the same for every lake",
     "pg_json.rs:FUNCTIONS": "Postgres's JSON operators' and functions' definitions, made once: nothing of a lake",
     "pg_json_edit.rs:FUNCTIONS": "the JSON edits' definitions, made once: nothing of a lake",
     "pg_json_sets.rs:SETS": "the JSON set functions' names and columns, built into the binary",

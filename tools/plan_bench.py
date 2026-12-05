@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Scan planning at scale: is planning on the server, from the catalog's own record, cheaper than a client reading the
+written Iceberg metadata (metadata JSON, manifest list, manifests) itself?
+
+  plan_bench.py [--files 100000] [--versions 1000] [--port 28500] [--out plan_bench.json]
+
+A table `big` gets --files fake files, registered with the leader the way finished INSERT jobs are (`/cluster/files`),
+each with min/max statistics on `id` (file i covers ids [i*1000, i*1000+999]). They don't exist in the bucket, so a plan
+must not open them. Then --versions more versions, one file each, every one waiting until it is published as an Iceberg
+snapshot. Measured, each the median of 5 runs in ms unless noted:
+
+- server_plan_cold: the server's plan (`POST .../plan`, body {}) on a node restarted from the same lake, with every
+  `plan-tasks` page fetched too (5 restarts); server_plan_warm: the same again on the running node;
+- server_plan_filtered: a plan with `id < 5000`; server_plan_after_commit: one file more, then one plan (single run);
+- pyiceberg_server / pyiceberg_client: `load_table().scan().plan_files()` with server planning and with the client's own,
+  wall time including load_table;
+- node RSS before and after the plans, and the objects and bytes one published version writes under data/big/metadata/
+  (the folder's difference over 10 more versions, divided by 10).
+"""
+import argparse, json, os, statistics, subprocess, sys, time, uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import harness
+from harness import Node, call, sql
+
+TABLE = "big"
+COLUMNS = [["id", "Int64"], ["k", "Int64"]]
+JSON = {"content-type": "application/json"}
+PLAN, TASKS = f"/v1/namespaces/default/tables/{TABLE}/plan", f"/v1/namespaces/default/tables/{TABLE}/tasks"
+FILTER = {"filter": {"type": "lt", "term": "id", "value": 5000}}
+
+
+def fake(i):  # file i covers ids [i*1000, i*1000+999], with the statistics a finished INSERT records
+    lo = i * 1000  # (10 million rows and 1 GiB claimed, as metadata_bench claims: a small file would be merged by tiering, and read)
+    return {"path": f"data/{TABLE}/fake-{i:07d}.parquet", "rows": 10_000_000, "bytes": 1 << 30,
+            "stats": {"id": [str(lo), str(lo + 999)], "k": [str(i % 10), str(i % 10)]}}
+
+
+def record(port, files):
+    call(port, "POST", "/cluster/files", json.dumps({"table": TABLE, "job": uuid.uuid4().hex, "columns": COLUMNS, "files": files}).encode(), timeout=600, headers=JSON)
+
+
+def published(cat, total):
+    """True once the table's current Iceberg snapshot counts `total` data files."""
+    try:
+        snap = cat.load_table(f"default.{TABLE}").current_snapshot()
+        return snap is not None and int(snap.summary["total-data-files"]) == total
+    except Exception:
+        return False
+
+
+def wait_published(cat, total, secs):
+    deadline = time.time() + secs
+    while time.time() < deadline:
+        if published(cat, total):
+            return
+        time.sleep(0.2)
+    raise RuntimeError(f"{TABLE} not published with {total} files within {secs} s")
+
+
+def plan_all(port, body):
+    """The files of a server plan: its answer's tasks and those of every page, each fetched by its token."""
+    answer = call(port, "POST", PLAN, json.dumps(body).encode(), timeout=600, headers=JSON)
+    n = len(answer.get("file-scan-tasks", []))
+    for token in answer.get("plan-tasks", []):
+        page = call(port, "POST", TASKS, json.dumps({"plan-task": token}).encode(), timeout=600, headers=JSON)
+        n += len(page.get("file-scan-tasks", []))
+    return n
+
+
+def pyiceberg_plan(cat):
+    return len(list(cat.load_table(f"default.{TABLE}").scan().plan_files()))
+
+
+def median_ms(f, runs=5):
+    times, last = [], None
+    for _ in range(runs):
+        t = time.time()
+        last = f()
+        times.append((time.time() - t) * 1000)
+    return round(statistics.median(times), 1), last
+
+
+def rss_kb(pid):
+    for line in open(f"/proc/{pid}/status"):
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1])
+
+
+def metadata_objects(lake):
+    root = os.path.join(lake, "data", TABLE, "metadata")
+    return {f: os.path.getsize(os.path.join(root, f)) for f in os.listdir(root)}
+
+
+def main():
+    from pyiceberg.catalog import load_catalog
+    started = time.time()
+    lake = harness.new_lake()
+    port = A.port
+    node = Node(lake, port, tier_secs=0.5).start()
+    sql(port, f"CREATE TABLE {TABLE} (id BIGINT, k BIGINT) WITH (publish = 'iceberg')")
+    server = load_catalog("server", type="rest", uri=f"http://127.0.0.1:{port}")  # (the default: planned on the server)
+    client = load_catalog("client", type="rest", uri=f"http://127.0.0.1:{port}", **{"scan-planning-mode": "client"})
+    planning = {"server": server.supports_server_side_planning(), "client": client.supports_server_side_planning()}
+
+    # 1. The files, 50,000 per recorded job as a big INSERT would record them.
+    n, t0, batch_ms = 0, time.time(), []
+    while n < A.files:
+        files = [fake(i) for i in range(n, min(n + 50_000, A.files))]
+        s = time.time()
+        record(port, files)
+        batch_ms.append((time.time() - s) * 1000)
+        n += len(files)
+    wait_published(server, n, 900)
+    build = {"files": n, "seconds": round(time.time() - t0, 1), "record_ms_per_50k_files_median": round(statistics.median(batch_ms))}
+    print("built:", json.dumps(build), flush=True)
+
+    # 2. Versions after it: one file each, every one published before the next.
+    total, made, v0 = n, 0, time.time()
+    while made < A.versions and time.time() - v0 < 1200:  # (20 minutes at most)
+        record(port, [fake(total)])
+        total += 1
+        wait_published(server, total, 300)
+        made += 1
+        if made % 100 == 0:
+            print(f"versions: {made} ({round(time.time() - v0)} s)", flush=True)
+    versions = {"made": made, "requested": A.versions, "seconds": round(time.time() - v0, 1)}
+    print("versions:", json.dumps(versions), flush=True)
+
+    # 3. What one published version writes: 10 more versions, the metadata folder's objects and bytes, divided by 10.
+    before = metadata_objects(lake)
+    for _ in range(10):
+        record(port, [fake(total)])
+        total += 1
+        wait_published(server, total, 300)
+    after = metadata_objects(lake)
+    new = {f: s for f, s in after.items() if f not in before}  # (written: objects whose names are new; publishing also deletes old ones)
+    per_version = {"written_objects": round(len(new) / 10, 2), "written_bytes": round(sum(new.values()) / 10),
+                   "net_objects": round((len(after) - len(before)) / 10, 2), "net_bytes": round((sum(after.values()) - sum(before.values())) / 10),
+                   "folder_objects_at_end": len(after), "folder_bytes_at_end": sum(after.values())}
+    print("per version:", json.dumps(per_version), flush=True)
+
+    # 4. Plans. Cold: a restarted node, nothing cached, five times; the node of the last restart serves the rest.
+    cold, rss_before, cold_files = [], None, None
+    for _ in range(5):
+        node.stop()
+        node = Node(lake, port, tier_secs=0.5).start()
+        rss_before = rss_kb(node.p.pid)
+        s = time.time()
+        cold_files = plan_all(port, {})
+        cold.append((time.time() - s) * 1000)
+    cold_ms = round(statistics.median(cold), 1)
+    warm_ms, warm_files = median_ms(lambda: plan_all(port, {}))
+    filtered_ms, filtered_files = median_ms(lambda: plan_all(port, FILTER))
+    pyi_server_ms, pyi_server_files = median_ms(lambda: pyiceberg_plan(server))
+    pyi_client_ms, pyi_client_files = median_ms(lambda: pyiceberg_plan(client))
+
+    record(port, [fake(total)])  # one commit, then one plan of the new version
+    total += 1
+    wait_published(server, total, 300)
+    after_ms, after_files = median_ms(lambda: plan_all(port, {}), runs=1)
+    rss_after = rss_kb(node.p.pid)
+
+    out = {
+        "commit": subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
+        "files": build["files"], "files_at_end": total, "versions_made": made, "versions_requested": A.versions, "versions_seconds": versions["seconds"],
+        "extra_versions_for_per_version_bytes": 10, "build": build,
+        "planning_mode_supported": planning,
+        "server_plan_cold_ms": cold_ms, "server_plan_cold_runs_ms": [round(c, 1) for c in cold], "server_plan_cold_tasks": cold_files,
+        "server_plan_warm_ms": warm_ms, "server_plan_warm_tasks": warm_files,
+        "server_plan_filtered_ms": filtered_ms, "server_plan_filtered_tasks": filtered_files,
+        "server_plan_after_commit_ms": after_ms, "server_plan_after_commit_tasks": after_files, "server_plan_after_commit_runs": 1,
+        "pyiceberg_server_ms": pyi_server_ms, "pyiceberg_server_files": pyi_server_files,
+        "pyiceberg_client_ms": pyi_client_ms, "pyiceberg_client_files": pyi_client_files,
+        "node_rss_kb_before_plans": rss_before, "node_rss_kb_after_plans": rss_after,
+        "per_version_metadata_written": per_version,
+        "run_seconds": round(time.time() - started, 1),
+    }
+    text = json.dumps(out, indent=1)
+    print(text, flush=True)
+    if A.out:
+        with open(A.out, "w") as f:
+            f.write(text + "\n")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--files", type=int, default=100_000)
+    ap.add_argument("--versions", type=int, default=1000)
+    ap.add_argument("--port", type=int, default=28500)
+    ap.add_argument("--out", help="also write the numbers to this file")
+    A = ap.parse_args()
+    A.s3 = False  # (new_lake reads it: a local lake)
+    harness.A = A
+    main()
