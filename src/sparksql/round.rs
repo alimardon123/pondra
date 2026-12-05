@@ -1,6 +1,6 @@
-//! Spark's `bround(…)` and `mode(…)`, as `spark_bround` and `spark_mode` (Pondra's own SQL keeps the names free; Spark
-//! SQL's and `F.bround`, `F.mode` are these, through `Spark::names`).
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, ListArray};
+//! Spark's `bround(…)`, `mode(…)` and `format_number(…)`, as `spark_bround`, `spark_mode` and `spark_format_number` (Pondra's
+//! own SQL keeps the names free; Spark SQL's and `F.bround`, `F.mode`, `F.format_number` are these, through `Spark::names`).
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, ListArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type};
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -221,6 +221,134 @@ impl ScalarUDFImpl for SparkBround {
     }
 }
 
+/// The most places `format_number` writes: past them a call would only fill memory.
+const MOST_PLACES: i64 = 10_000;
+
+/// `digits` (a whole number's, a sign before them or not) with a comma between each three, as Java's `#,##0` groups them.
+fn grouped(digits: &str) -> String {
+    let (sign, digits) = digits.strip_prefix('-').map_or(("", digits), |d| ("-", d));
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{sign}{out}")
+}
+
+/// A number's text at `places` places (`whole.fraction`, or `whole` at 0), its whole part grouped by threes.
+fn grouped_places(text: &str) -> String {
+    match text.split_once('.') {
+        Some((whole, fraction)) => format!("{}.{fraction}", grouped(whole)),
+        None => grouped(text),
+    }
+}
+
+/// A DOUBLE as Spark's `format_number` writes it (Java's `DecimalFormat`, HALF_EVEN on the double's exact binary value, as
+/// Rust's `{:.N}` rounds it): `-0.001` to 2 places is `-0.00`, as Java's is; NaN is `NaN` and an infinity `∞`.
+fn format_f64(v: f64, places: usize) -> String {
+    match v {
+        v if v.is_nan() => "NaN".into(),
+        v if v.is_infinite() => if v > 0.0 { "∞".into() } else { "-∞".into() },
+        v => grouped_places(&format!("{v:.places$}")),
+    }
+}
+
+/// A DECIMAL's unscaled `v` at `s` places as `format_number` writes it at `places` places: rounded HALF_EVEN, or with zeros
+/// after it.
+fn format_decimal(v: i128, s: i64, places: i64) -> String {
+    let (unscaled, at) = match places < s {
+        true => (half_even_unscaled(v, s, places, places).unwrap_or(v), places), // (dividing: it never passes an i128)
+        false => (v, s),
+    };
+    let digits = unscaled.unsigned_abs().to_string();
+    let at = at.max(0) as usize;
+    let digits = if digits.len() <= at { format!("{}{digits}", "0".repeat(at + 1 - digits.len())) } else { digits };
+    let (whole, fraction) = digits.split_at(digits.len() - at);
+    let sign = if unscaled < 0 || (v < 0 && unscaled == 0) { "-" } else { "" }; // (Java's `-0.00` of a negative number rounded to 0)
+    let zeros = "0".repeat((places.max(0) as usize).saturating_sub(at));
+    match places {
+        0 => format!("{sign}{}", grouped(whole)),
+        _ => format!("{sign}{}.{fraction}{zeros}", grouped(whole)),
+    }
+}
+
+/// Spark's `format_number(x, d)` as `spark_format_number`: `x` as text with a comma between each three whole digits and `d`
+/// places, rounded HALF_EVEN, as Spark's `FormatNumber` writes it with Java's `DecimalFormat` (`#,###,##0.00` at 2):
+/// `format_number(1234567.891, 2)` is `1,234,567.89`. A negative `d` gives NULL, as Spark's does; text is read as a DOUBLE;
+/// a pattern (`format_number(x, '#.#')`) is refused by name.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkFormatNumber {
+    signature: Signature,
+}
+
+impl SparkFormatNumber {
+    pub(super) fn new() -> SparkFormatNumber {
+        SparkFormatNumber { signature: Signature::user_defined(Volatility::Immutable) }
+    }
+}
+
+impl ScalarUDFImpl for SparkFormatNumber {
+    fn name(&self) -> &str {
+        "spark_format_number"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        use DataType::*;
+        let [x, d] = types else { return plan_err!("format_number takes 2 arguments: format_number(x, d)") };
+        let x = match x {
+            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 => Int64,
+            Float32 | Float64 | Decimal128(..) => x.clone(),
+            Float16 => Float32,
+            Null | Utf8 | LargeUtf8 | Utf8View => Float64, // (Spark reads text as a DOUBLE here)
+            Decimal32(p, s) | Decimal64(p, s) => Decimal128(*p, *s),
+            Decimal256(p, s) if *p <= 38 => Decimal128(*p, *s),
+            other => return plan_err!("format_number(x, d) takes a number, not {}", super::functions::spark_type(other)),
+        };
+        match d {
+            Null | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 => Ok(vec![x, Int64]),
+            Utf8 | LargeUtf8 | Utf8View => plan_err!("format_number(x, 'pattern'): a DecimalFormat pattern isn't read here; give the number of places, format_number(x, 2)"),
+            other => plan_err!("format_number(x, d): d is a whole number of places, not {}", super::functions::spark_type(other)),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let x = args.args[0].to_array(n)?;
+        let d = args.args[1].to_array(n)?;
+        let d = d.as_primitive::<Int64Type>();
+        if let Some(most) = d.iter().flatten().find(|p| *p > MOST_PLACES) {
+            return exec_err!("format_number(x, {most}): at most {MOST_PLACES} places");
+        }
+        let places = |i: usize| (d.is_valid(i) && d.value(i) >= 0).then(|| d.value(i)); // (a negative d: NULL, as Spark's)
+        let out: StringArray = match x.data_type() {
+            DataType::Float64 => {
+                let x = x.as_primitive::<Float64Type>();
+                (0..n).map(|i| Some(format_f64(x.is_valid(i).then(|| x.value(i))?, places(i)? as usize))).collect()
+            }
+            DataType::Float32 => {
+                let x = x.as_primitive::<Float32Type>(); // (Java's DecimalFormat widens a float to its exact double)
+                (0..n).map(|i| Some(format_f64(f64::from(x.is_valid(i).then(|| x.value(i))?), places(i)? as usize))).collect()
+            }
+            DataType::Int64 => {
+                let x = x.as_primitive::<Int64Type>();
+                (0..n).map(|i| Some(format_decimal(i128::from(x.is_valid(i).then(|| x.value(i))?), 0, places(i)?))).collect()
+            }
+            DataType::Decimal128(_, s) => {
+                let (x, s) = (x.as_primitive::<Decimal128Type>(), i64::from(*s));
+                (0..n).map(|i| Some(format_decimal(x.is_valid(i).then(|| x.value(i))?, s, places(i)?))).collect()
+            }
+            other => return exec_err!("format_number of {other} isn't written here"),
+        };
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
 /// Spark's `mode(x)` as `spark_mode`: the most frequent value of the group, NULLs passed over (NULL where there is none);
 /// a tie goes to the smallest of the tied values, as Spark's `mode(x, true)` picks (its `mode(x)` may pick any of them, so
 /// this one is an answer it may give too).
@@ -354,5 +482,29 @@ mod tests {
         assert_eq!(bround_type(&DataType::Decimal128(5, 3), 2), DataType::Decimal128(5, 2));
         assert_eq!(bround_type(&DataType::Decimal128(5, 3), -1), DataType::Decimal128(3, 0));
         assert_eq!(bround_type(&DataType::Decimal128(5, 3), 4), DataType::Decimal128(6, 3));
+    }
+
+    #[test]
+    fn format_number_is_spark_s() {
+        assert_eq!(format_f64(5.0, 4), "5.0000");
+        assert_eq!(format_f64(30.612244897959183, 1), "30.6");
+        assert_eq!(format_f64(1234567.891, 2), "1,234,567.89");
+        assert_eq!(format_f64(-1234567.891, 0), "-1,234,568");
+        assert_eq!(format_f64(0.125, 2), "0.12"); // (exactly half: 2 is even)
+        assert_eq!(format_f64(2.675, 2), "2.67"); // (its binary value is below 2.675, as Java's DecimalFormat reads it)
+        assert_eq!(format_f64(-0.001, 2), "-0.00");
+        assert_eq!(format_f64(999.5, 0), "1,000");
+        assert_eq!(format_f64(f64::NAN, 2), "NaN");
+        assert_eq!(format_f64(f64::NEG_INFINITY, 2), "-∞");
+        assert_eq!(format_decimal(5, 0, 4), "5.0000");
+        assert_eq!(format_decimal(-1234567, 0, 0), "-1,234,567");
+        assert_eq!(format_decimal(123456789, 3, 2), "123,456.79");
+        assert_eq!(format_decimal(2345, 3, 2), "2.34");
+        assert_eq!(format_decimal(-1, 3, 2), "-0.00");
+        assert_eq!(format_decimal(5, 3, 1), "0.0");
+        assert_eq!(format_decimal(12, 1, 3), "1.200");
+        assert_eq!(format_decimal(1234, 4, 0), "0");
+        assert_eq!(grouped("-100000"), "-100,000");
+        assert_eq!(grouped("12"), "12");
     }
 }

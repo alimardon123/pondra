@@ -1576,7 +1576,7 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
+        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s) || s.projection.iter().any(|i| unnested(i).is_some());
         let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
@@ -3323,25 +3323,41 @@ fn struct_stars(s: &Select) -> Vec<String> {
 }
 
 /// Each `s.*` of `struct_stars` as its STRUCT's fields, `s['a'] AS a, s['b'] AS b`; one that names no STRUCT column is
-/// left as written (DataFusion then says there's no table of that name).
+/// left as written (DataFusion then says there's no table of that name). DuckDB's `unnest(s)` of a STRUCT the same way
+/// (DataFusion named its columns `t.s.a`), the item's own alias left out as DuckDB leaves it: `s` a column of the FROM,
+/// or a literal (`unnest({'a': 1})`); an `unnest` of anything else is left as written.
 fn star_fields(s: &mut Select, cols: &[Column]) -> Result<()> {
     let stars = struct_stars(s);
-    if stars.is_empty() {
+    if stars.is_empty() && !s.projection.iter().any(|i| unnested(i).is_some()) {
         return Ok(());
     }
+    let column = |e: &Expr| -> Option<&Column> {
+        let held = |c: &&Column| !c.fields.is_empty();
+        match e {
+            Expr::Identifier(n) => cols.iter().filter(held).find(|c| c.name.eq_ignore_ascii_case(&n.value)),
+            Expr::CompoundIdentifier(ns) if ns.len() == 2 => cols.iter().filter(held).find(|c| c.name.eq_ignore_ascii_case(&ns[1].value) && c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&ns[0].value))),
+            _ => None,
+        }
+    };
     let mut out = Vec::with_capacity(s.projection.len());
     for item in std::mem::take(&mut s.projection) {
-        let col = match &item {
+        let fields: Option<(Expr, Vec<String>)> = match &item {
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => {
                 let star = n.0[0].as_ident().map(|i| i.value.clone()).unwrap_or_default();
-                stars.contains(&star).then(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&star) && !c.fields.is_empty())).flatten()
+                let c = stars.contains(&star).then(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&star) && !c.fields.is_empty())).flatten();
+                c.map(|c| expr(&name(&c.name)).map(|e| (e, c.fields.clone()))).transpose()?
             }
-            _ => None,
+            i => match unnested(i) {
+                Some(Expr::Dictionary(d)) => Some((Expr::Nested(Box::new(Expr::Dictionary(d.clone()))), d.iter().map(|f| f.key.value.clone()).collect())),
+                Some(e) => column(e).map(|c| (e.clone(), c.fields.clone())),
+                None => None,
+            },
         };
-        match col {
-            Some(c) => {
-                for f in &c.fields {
-                    out.push(SelectItem::ExprWithAlias { expr: expr(&format!("{}[{}]", name(&c.name), quote(f)))?, alias: Ident::with_quote('"', f.clone()) });
+        match fields {
+            Some((of, fields)) => {
+                for f in fields {
+                    let field = AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(f.clone())) });
+                    out.push(SelectItem::ExprWithAlias { expr: Expr::CompoundFieldAccess { root: Box::new(of.clone()), access_chain: vec![field] }, alias: Ident::with_quote('"', f) });
                 }
             }
             None => out.push(item),
@@ -3349,6 +3365,16 @@ fn star_fields(s: &mut Select, cols: &[Column]) -> Result<()> {
     }
     s.projection = out;
     Ok(())
+}
+
+/// A select item `unnest(x)` (aliased or not), x a name or a struct literal: what it unnests.
+fn unnested(item: &SelectItem) -> Option<&Expr> {
+    let (SelectItem::UnnamedExpr(Expr::Function(f)) | SelectItem::ExprWithAlias { expr: Expr::Function(f), .. }) = item else { return None };
+    let FunctionArguments::List(l) = &f.args else { return None };
+    match l.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(e @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Dictionary(_))))] if function_name(f) == "unnest" => Some(e),
+        _ => None,
+    }
 }
 
 fn has_columns(s: &Select) -> bool {
@@ -4612,6 +4638,22 @@ mod tests {
         let t = text("SELECT TRY(CAST(s AS INT)) AS a, TRY(100 / x) AS b FROM t").unwrap().to_string();
         assert!(t.contains("TRY_CAST(s AS INT) AS a") && t.contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
         assert!(lambdas(&t).unwrap().to_string().contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
+    }
+
+    #[test]
+    fn a_structs_unnest_is_its_fields_by_name() {
+        let col = |n: &str, fields: &[&str]| Column { table: Some("u".into()), name: n.into(), numeric: false, sql_type: "STRUCT".into(), nullable: true, fields: fields.iter().map(|f| f.to_string()).collect() };
+        let cols = [col("s", &["a", "b"]), col("l", &[])];
+        let read = |sql: &str| -> String {
+            let Statement::Query(mut q) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").remove(0) else { panic!() };
+            let SetExpr::Select(s) = q.body.as_mut() else { panic!() };
+            star_fields(s, &cols).unwrap();
+            q.to_string()
+        };
+        // (DuckDB's names, the fields', and its alias left out; a list's unnest and a name no column has are as written)
+        assert_eq!(read("SELECT id, unnest(s) AS q, unnest(l), unnest(z) FROM u"), r#"SELECT id, s['a'] AS "a", s['b'] AS "b", unnest(l), unnest(z) FROM u"#);
+        let s = read("SELECT unnest(u.s), unnest({'x': 1}) FROM u");
+        assert!(s.contains(r#"u.s['a'] AS "a", u.s['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
     }
 
     #[test]

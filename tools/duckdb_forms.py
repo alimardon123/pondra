@@ -69,6 +69,8 @@ FORMS = {
     "LIMIT percent": "SELECT id FROM t ORDER BY id LIMIT 25%",
     "LIMIT percent after an OFFSET": "SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2",
     "LIMIT percent of grouped rows": "SELECT x % 3 AS g, count(*) AS n FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) GROUP BY 1 ORDER BY 1 LIMIT 50 PERCENT",
+    "unnest a struct": "SELECT unnest({'a': 1, 'b': 2})",
+    "unnest a struct column, its alias left out": ["CREATE TABLE ust AS SELECT 1 AS id, {'a': 1, 'b': 'x'} AS s", "SELECT id, unnest(s) AS q FROM ust"],
     "map element": "SELECT (MAP {'a': 1, 'b': 2})['b'] AS v",
     "list literal": "SELECT [1, 2, 3] AS l",
     "list slice with step": "SELECT [1,2,3,4,5][1:5:2] AS a",
@@ -227,7 +229,6 @@ FORMS = {
 # the rest, 2027-03-01 what the duckdb2 review put after 1.0, 2027-06-01 where Postgres's meaning is kept on purpose.
 GAPS = {
     "POSITIONAL JOIN": ("SELECT * FROM u POSITIONAL JOIN w", "2027-01-15", "refused", "refused by name with the row_number() form to write: a table's rows have no order of their own here (it was read as `u AS positional JOIN w`, every row with every row, until D1)"),
-    "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
     "struct to VARCHAR": ("SELECT {'a': 1}::VARCHAR AS a", "2027-01-15", "refused", "a struct cast to VARCHAR"),
     "list_zip, list_concat, flatten": ("SELECT list_zip([1, 2], ['a', 'b']) AS a, list_concat([1], [2]) AS b, flatten([[1], [2, 3]]) AS c", "2027-01-15", "differs", "list_zip's struct fields are named '1', '2'"),
     "TRY around a part that isn't one": ("SELECT TRY(date_diff('x', DATE '2026-01-01', DATE '2026-01-02')) AS a", "2027-03-01", "refused", "a date part the front refuses (22023) as it reads the call, before TRY is read: TRY catches what fails as rows are worked out"),

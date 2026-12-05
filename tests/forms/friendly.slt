@@ -493,3 +493,17 @@ SELECT #1, #3, #2 + 1 AS n FROM sp WHERE #1 = 1
 
 statement error 42703 #9
 SELECT #9 FROM sp
+
+# DuckDB's unnest of a STRUCT: its fields as columns named by them (a, b), an alias of the item left out
+statement ok
+CREATE TABLE ust AS SELECT 1 AS id, {'a': 1, 'b': 'x'} AS s
+
+query IIT
+SELECT id, unnest(s) AS q FROM ust
+----
+1 1 x
+
+query II
+SELECT unnest({'a': 1, 'b': 2})
+----
+1 2
