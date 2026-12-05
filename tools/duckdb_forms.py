@@ -171,6 +171,10 @@ FORMS = {
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
+    "year, month, day, quarter, week, isoyear": "SELECT year(DATE '2021-01-01') AS a, month(TIMESTAMP '2021-08-03 11:59:44') AS b, day(INTERVAL '40 days') AS c, quarter(DATE '2021-08-03') AS d, week(DATE '2021-01-01') AS e, isoyear(DATE '2021-01-01') AS f",
+    "millisecond, microsecond, nanosecond, era": "SELECT millisecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS a, microsecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS b, nanosecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS c, era(DATE '2021-01-01') AS d, era(DATE '0001-01-01' - INTERVAL 1 DAY) AS e",
+    "make_timestamp_ms, make_timestamp_ns, to_quarters": "SELECT make_timestamp_ms(1732117793000) AS a, make_timestamp_ns(1732117793000000000) AS b, year(to_quarters(5)) AS c, month(to_quarters(5)) AS d",
+    "timezone, timezone_hour, timezone_minute": "SELECT timezone(TIMESTAMP '2021-08-03 11:59:44') AS a, timezone_hour(TIMESTAMP '2021-08-03 11:59:44') AS b, timezone_minute(TIMESTAMP '2021-08-03 11:59:44') AS c",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
