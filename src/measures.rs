@@ -7,7 +7,7 @@
 //! (each onto a key of the joined table). A query joining views with measures to each other on dimensions that link to one
 //! key is a drill-across (`across.rs`); joining one to anything else is refused by name in the rewrite.
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use datafusion::sql::sqlparser::{
     ast::{self, Expr, ObjectName, OrderBy, OrderByKind, SelectItem},
     ast::{SetExpr, Statement, TableFactor, VisitorMut},
@@ -427,7 +427,7 @@ fn expanded(d: &Definition, name: &str, path: &mut Vec<String>) -> Result<Expr> 
     if path.iter().any(|p| p == name) {
         return Err(invalid(format!("measures {} and {name} refer to each other", path.last().map_or(name, String::as_str))));
     }
-    let Some((_, expr)) = d.measures.iter().find(|(n, _)| n == name) else { bail!("no measure named {name}") };
+    let Some((_, expr)) = d.measures.iter().find(|(n, _)| n == name) else { return Err(crate::codes::coded("42703", format!("no measure named {name}"))) };
     path.push(name.to_string());
     let mut e = expr.clone();
     let worked = crate::walk::visit_expressions_mut(&mut e, |x: &mut Expr| {
@@ -474,8 +474,8 @@ pub fn kept(sql: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
-    let [Statement::Query(query)] = stmts.as_slice() else { bail!("a view with measures is one SELECT") };
-    let Some(d) = Definition::of(query)? else { bail!("a materialized view's measures are in its own SELECT (… AS MEASURE m), not in a subquery") };
+    let [Statement::Query(query)] = stmts.as_slice() else { return Err(invalid("a view with measures is one SELECT")) };
+    let Some(d) = Definition::of(query)? else { return Err(invalid("a materialized view's measures are in its own SELECT (… AS MEASURE m), not in a subquery")) };
     shape(&d, query)?;
     if d.measures.iter().any(|(n, _)| crate::at::measure_holds_at(&d, n)) {
         return Err(crate::codes::coded("0A000", "a measure with AT (…) in a materialized view isn't taken yet: make it a view with measures, and read it there"));
@@ -1694,7 +1694,7 @@ mod tests {
     /// The shape check, on a view as the user writes it.
     fn shaped(sql: &str) -> Result<()> {
         let stmts = crate::parsed::read(sql)?;
-        let [Statement::Query(query)] = stmts.as_slice() else { bail!("one query") };
+        let [Statement::Query(query)] = stmts.as_slice() else { return Err(anyhow!("one query")) };
         shape(&Definition::of(query)?.ok_or_else(|| anyhow!("no measure"))?, query)
     }
 
@@ -1914,5 +1914,14 @@ mod tests {
         assert_eq!(kept("SELECT a, sum(b) FROM t GROUP BY a").expect("no measure"), None);
         let no_group = kept(&stored("SELECT region, sum(amount) AS MEASURE r FROM sold GROUP BY region")).expect_err("a GROUP BY is refused");
         assert!(format!("{no_group:#}").contains("has no GROUP BY"), "{no_group:#}");
+        assert_eq!(crate::codes::of(&no_group), "42P17", "{no_group:#}");
+        for (sql, why) in [
+            ("SELECT region, sum(amount) AS MEASURE r FROM sold; SELECT 1", "is one SELECT"),
+            ("SELECT * FROM (SELECT region, sum(amount) AS MEASURE r FROM sold) s", "in its own SELECT"),
+        ] {
+            let err = kept(&stored(sql)).expect_err(sql);
+            assert!(format!("{err:#}").contains(why), "{sql}: {err:#}");
+            assert_eq!(crate::codes::of(&err), "42P17", "{sql}: {err:#}");
+        }
     }
 }
