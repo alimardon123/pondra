@@ -909,7 +909,7 @@ pub struct TableMeta {
     pub changed: bool, // append tables: UPDATE, DELETE or MERGE has replaced rows (`{t}$deleted` holds the old ones)
     /// A merge table (a GROUP BY view's) some of whose groups were worked out again (`views::rework`): its rows carry
     /// `_reset` (`RESET`), its markers, which its reads, folds and merges honour (`query::latest_sql`). Never in its
-    /// columns: added as its rows are read (`reading`). A node from before would combine markers as rows (format 14).
+    /// columns: added as its rows are read (`reading`). A node from before would combine markers as rows (format 16).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resets: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

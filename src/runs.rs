@@ -971,18 +971,18 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
 /// `pondra.result('t')` in a task's SQL: what task `t` gave in the same run of the graph (NULL if
 /// it gave nothing, or hasn't run in it), put in as its value.
 async fn results(lake: &Lake, sql: &str, at: u64) -> String {
-    static RESULT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.result\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
+    use datafusion::sql::sqlparser::tokenizer::Token;
     let (mut out, mut from) = (String::new(), 0);
-    for c in RESULT.captures_iter(sql) {
-        let m = c.get(0).expect("a match");
-        let name = c[1].replace("''", "'");
+    for (span, args) in crate::find::calls_of(sql, "result") {
+        let [Token::SingleQuotedString(name)] = &args[..] else { continue }; // (another shape: left as written)
+        let name = name.clone();
         let name = crate::ddl::local(lake, &name).unwrap_or(name);
         let tick = lake.cat.get::<Tick>(&tick_key(&name)).await.ok().flatten();
         let trusted = |t: &Tick| !crate::ext::owner() || owners(lake, t.owner.as_deref(), &t.what(&name)); // (an owner's run reads only the owner's results)
         let value = tick.filter(|t| t.at == at && t.done && trusted(t)).and_then(|t| t.result).unwrap_or_else(|| "NULL".into());
-        out.push_str(&sql[from..m.start()]);
+        out.push_str(&sql[from..span.start]);
         out.push_str(&format!("({value})"));
-        from = m.end();
+        from = span.end;
     }
     out.push_str(&sql[from..]);
     out
