@@ -1079,18 +1079,24 @@ mod tests {
             run("CREATE TABLE o (id BIGINT, k VARCHAR, g BIGINT, v BIGINT)".into()).await;
             run("CREATE MATERIALIZED VIEW hi AS SELECT k, g, max(v) AS m, min(v) AS l, sum(v) AS s FROM o GROUP BY k, g".into()).await;
             run("CREATE MATERIALIZED VIEW hi_k AS SELECT k, max(m) AS m, min(l) AS l, sum(s) AS s FROM hi GROUP BY k".into()).await;
+            // (sums and counts, which subtract a change, but of a column that may be NULL: a group whose values all go has the
+            // sum NULL, not 0, so it works its groups out again too: `TableMeta::null_sums`)
+            let nulls = "SELECT k, count(*) AS n, count(v) AS nv, sum(v) AS s FROM o GROUP BY k";
+            run(format!("CREATE MATERIALIZED VIEW nulls AS {nulls}")).await;
             let query = |by: &str| format!("SELECT {by}, max(v) AS m, min(v) AS l, sum(v) AS s FROM o GROUP BY {by} ORDER BY {by}");
             for sql in ["INSERT INTO o VALUES (1, 'a', 1, 5), (2, 'a', 2, 9), (3, 'b', 1, 4), (4, 'c', 1, 7), (7, NULL, 1, 3)", "UPDATE o SET v = 1 WHERE id = 2", "tier",
                 "DELETE FROM o WHERE id = 1", "INSERT INTO o VALUES (5, 'b', 1, 8), (8, 'a', 1, 0)", "UPDATE o SET v = v + 10 WHERE k IS NULL",
                 "MERGE INTO o t USING (VALUES (3, 'b', 1, 0), (6, 'd', 2, 2)) AS s(id, k, g, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.k, s.g, s.v)",
-                "tier", "UPDATE o SET k = 'c' WHERE k = 'b'", "INSERT INTO o VALUES (9, 'c', 2, 100)", "DELETE FROM o WHERE k = 'd'", "tier", "tier", "DELETE FROM o WHERE v = 100"] {
+                "tier", "UPDATE o SET k = 'c' WHERE k = 'b'", "INSERT INTO o VALUES (9, 'c', 2, 100)", "DELETE FROM o WHERE k = 'd'", "tier", "tier", "DELETE FROM o WHERE v = 100", "UPDATE o SET v = NULL WHERE k = 'a'", "DELETE FROM o WHERE k = 'c' AND v > 7", "tier"] {
                 match sql {
                     "tier" => _ = app.tier_all(0).await.unwrap(),
                     _ => run(sql.into()).await,
                 }
                 assert_eq!(rows("SELECT k, g, m, l, s FROM hi ORDER BY k, g".into()).await, rows(query("k, g")).await, "after {sql}");
                 assert_eq!(rows("SELECT k, m, l, s FROM hi_k ORDER BY k".into()).await, rows(query("k")).await, "the rollup, after {sql}");
+                assert_eq!(rows("SELECT k, n, nv, s FROM nulls ORDER BY k".into()).await, rows(format!("{nulls} ORDER BY k")).await, "the sums of NULLs, after {sql}");
             }
+            assert!(lake.cat.meta(&crate::store::table_key("nulls")).await.unwrap().unwrap().null_sums);
             let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
             assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
             // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)

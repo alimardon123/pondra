@@ -916,6 +916,11 @@ pub struct TableMeta {
     /// lake's lock, so the view works out the groups it touches again in its commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looked_up: bool,
+    /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
+    /// its rows could leave a group's sum 0 where SQL says NULL (every value it summed gone), so it doesn't subtract one, it
+    /// works the groups out again (`views::subtracts`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub null_sums: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub purges: Vec<(u64, u64)>, // changed tables: (commit, when): the old rows of every change up to it are out of the files (`tier::purge`)
     /// Where its files, manifests and Delta and Iceberg copies are: `data/{folder}/`. None: its

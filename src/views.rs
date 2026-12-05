@@ -991,7 +991,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     } else {
         Default::default()
     };
-    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry };
+    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&plan); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::delta::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `delta::left_out`)
     if !expect.is_empty() {
         expectations(lake, name, &source, &planned, &meta, &expect, scope).await?;
@@ -1996,9 +1996,9 @@ async fn marked(lake: &Lake, views: &[String]) -> Result<()> {
 
 /// Can a GROUP BY view's table take its source's old rows back from them alone: their sums and counts subtracted, its
 /// count(*) dropping the groups they empty? Else a change works the groups it touches out again (`rework`): a min or a
-/// max, no count(*), or an unsigned sum (which can't go below what it holds).
+/// max, no count(*), an unsigned sum (which can't go below what it holds), or a sum of what may be NULL (`null_sums`).
 pub(crate) fn subtracts(meta: &TableMeta) -> bool {
-    meta.merge.values().all(|f| ["sum", "count"].contains(&f.as_str()) || crate::finish::parts(f))
+    !meta.null_sums && meta.merge.values().all(|f| ["sum", "count"].contains(&f.as_str()) || crate::finish::parts(f))
         && meta.merge.values().any(|f| f == "count")
         && !meta.columns().any(|(c, t)| meta.merge.contains_key(c) && t.starts_with("UInt"))
 }
@@ -2847,6 +2847,17 @@ fn of_keys(e: &Expr, m: &TableMeta) -> bool {
 
 /// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
 /// limit and filter nodes (aggregates inside joined tables don't count).
+/// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
+/// FILTER, which can leave a group with rows and no value: taken back to 0, its sum would read 0 for SQL's NULL.
+fn null_sums(plan: &LogicalPlan) -> bool {
+    let Some(LogicalPlan::Aggregate(agg)) = top_aggregate(plan) else { return false };
+    let input = agg.input.schema();
+    agg.aggr_expr.iter().any(|e| match e.clone().unalias() {
+        Expr::AggregateFunction(a) if a.func.name() == "sum" => a.params.filter.is_some() || a.params.args.iter().any(|x| datafusion::logical_expr::ExprSchemable::nullable(x, input.as_ref()).unwrap_or(true)),
+        _ => false,
+    })
+}
+
 fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     match plan {
         LogicalPlan::Aggregate(_) => Some(plan),
