@@ -240,6 +240,11 @@ SELECT quantile(x, 0.1) FROM qd
 ----
 1
 
+query T
+SELECT quantile_disc(x, [0.25, 0.75])::text AS a FROM qd
+----
+[1, 5]
+
 query I
 SELECT reservoir_quantile(x, 1.0) FROM qd
 ----

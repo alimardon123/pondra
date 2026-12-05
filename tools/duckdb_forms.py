@@ -171,6 +171,7 @@ FORMS = {
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
     "quantile_disc, quantile, reservoir_quantile": "SELECT quantile_disc(id, 0.5) AS a, quantile(k, 0.25) AS b, reservoir_quantile(id, 0.9) AS c FROM t",
+    "quantile_disc of a list of percentiles": "SELECT quantile_disc(id, [0.25, 0.75]) AS a FROM t",
     "percentile_disc WITHIN GROUP": "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY id) AS a, percentile_disc(0.25) WITHIN GROUP (ORDER BY id DESC) AS b FROM t",
     "mad": "SELECT mad(id) AS a, mad(k) AS b FROM t",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)

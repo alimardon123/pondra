@@ -41,14 +41,17 @@ impl AggregateUDFImpl for PercentileDisc {
     fn aliases(&self) -> &[String] { &self.aliases }
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let [t, _] = args else { return plan_err!("{} takes a value and a percentile", self.name) };
-        Ok(t.clone())
+        let [t, p] = args else { return plan_err!("{} takes a value and a percentile", self.name) };
+        Ok(match p {
+            DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => DataType::List(Arc::new(Field::new_list_field(t.clone(), true))),
+            _ => t.clone(),
+        })
     }
     fn supports_within_group_clause(&self) -> bool { true }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let percentile = percentile_of(&args.exprs[1])?;
+        let (percentiles, list) = percentiles_of(&args.exprs[1])?;
         let descending = args.order_bys.first().is_some_and(|sort| sort.options.descending);
-        Ok(Box::new(Discrete { percentile, descending, reservoir: self.reservoir, ty: args.expr_fields[0].data_type().clone(), values: vec![] }))
+        Ok(Box::new(Discrete { percentiles, list, descending, reservoir: self.reservoir, ty: args.expr_fields[0].data_type().clone(), values: vec![] }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let list = DataType::List(Arc::new(Field::new_list_field(args.input_fields[0].data_type().clone(), true)));
@@ -56,13 +59,21 @@ impl AggregateUDFImpl for PercentileDisc {
     }
 }
 
-/// The percentile: a literal number from 0 to 1. Anything else is refused with 22003, saying what it was.
-fn percentile_of(expr: &Arc<dyn PhysicalExpr>) -> Result<f64> {
-    let literal = expr.downcast_ref::<Literal>().map(|l| l.value().cast_to(&DataType::Float64));
-    match literal {
-        Some(Ok(ScalarValue::Float64(Some(p)))) if (0.0..=1.0).contains(&p) => Ok(p),
-        Some(Ok(ScalarValue::Float64(Some(p)))) => Err(refused(format!("not {p}"))),
-        _ => Err(refused("not a literal number".to_string())),
+/// The percentiles: a literal number from 0 to 1, or a list of them (DuckDB's `quantile_disc(x, [0.25, 0.75])`, a value
+/// each), and whether it was a list. Anything else is refused with 22003, saying what it was.
+fn percentiles_of(expr: &Arc<dyn PhysicalExpr>) -> Result<(Vec<f64>, bool)> {
+    let within = |p: f64| if (0.0..=1.0).contains(&p) { Ok(p) } else { Err(refused(format!("not {p}"))) };
+    match expr.downcast_ref::<Literal>().map(|l| l.value()) {
+        Some(ScalarValue::List(list)) if list.len() == 1 && list.is_valid(0) => {
+            let ps = cast(&list.value(0), &DataType::Float64)?;
+            let ps = ps.as_primitive::<Float64Type>().iter().map(|p| p.ok_or_else(|| refused("not NULL".to_string())).and_then(within)).collect::<Result<Vec<_>>>()?;
+            Ok((ps, true))
+        }
+        Some(v) => match v.cast_to(&DataType::Float64) {
+            Ok(ScalarValue::Float64(Some(p))) => Ok((vec![within(p)?], false)),
+            _ => Err(refused("not a literal number".to_string())),
+        },
+        None => Err(refused("not a literal number".to_string())),
     }
 }
 
@@ -74,7 +85,8 @@ fn refused(why: String) -> DataFusionError {
 /// keeps its own), concatenated and sorted once at the end.
 #[derive(Debug)]
 struct Discrete {
-    percentile: f64,
+    percentiles: Vec<f64>,
+    list: bool,
     descending: bool,
     reservoir: bool,
     ty: DataType,
@@ -124,17 +136,17 @@ impl Accumulator for Discrete {
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let all = self.joined()?;
         if all.is_empty() {
-            return ScalarValue::try_from(&self.ty);
+            return ScalarValue::try_from(&if self.list { DataType::List(Arc::new(Field::new_list_field(self.ty.clone(), true))) } else { self.ty.clone() });
         }
         let options = SortOptions { descending: self.descending, nulls_first: false };
         let order = sort_to_indices(all.as_ref(), Some(options), None)?;
         let n = all.len() as f64;
-        let rank = if self.reservoir {
-            (self.percentile * (n - 1.0)).floor() as usize
-        } else {
-            (self.percentile * n).ceil().max(1.0) as usize - 1
-        };
-        ScalarValue::try_from_array(all.as_ref(), order.value(rank) as usize)
+        let rank = |p: f64| if self.reservoir { (p * (n - 1.0)).floor() as usize } else { (p * n).ceil().max(1.0) as usize - 1 };
+        let values = self.percentiles.iter().map(|&p| ScalarValue::try_from_array(all.as_ref(), order.value(rank(p)) as usize)).collect::<Result<Vec<_>>>()?;
+        match self.list {
+            true => Ok(ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.ty))),
+            false => Ok(values.into_iter().next().expect("one percentile")),
+        }
     }
 
     fn size(&self) -> usize {
@@ -254,6 +266,10 @@ mod tests {
         assert_eq!(answers("SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES ('b'), ('a'), ('c')) AS t(x)").await, vec![ScalarValue::Utf8(Some("b".into()))]);
         assert_eq!(answers("SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (CAST(NULL AS BIGINT)), (3), (1), (CAST(NULL AS BIGINT)), (2)) AS t(x)").await, vec![ScalarValue::Int64(Some(2))]);
         assert_eq!(answers("SELECT percentile_disc(x, 0.5) FROM (VALUES (CAST(NULL AS BIGINT)), (CAST(NULL AS BIGINT))) AS t(x)").await, vec![ScalarValue::Int64(None)]);
+        // (DuckDB's list of percentiles: a value each, in a list; none for no value)
+        let list = |xs: &[i64]| ScalarValue::List(ScalarValue::new_list_nullable(&xs.iter().map(|&x| ScalarValue::Int64(Some(x))).collect::<Vec<_>>(), &DataType::Int64));
+        assert_eq!(answers(&format!("SELECT quantile_disc(x, [0.25, 0.75]) {four}")).await, vec![list(&[1, 3])]);
+        assert_eq!(answers("SELECT quantile_disc(x, [0.5]) FROM (VALUES (CAST(NULL AS BIGINT))) AS t(x)").await, vec![ScalarValue::try_from(&DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)))).unwrap()]);
         let grouped = "FROM (VALUES (1, 1), (1, 5), (1, 9), (2, 4)) AS t(g, x) GROUP BY g ORDER BY g";
         assert_eq!(answers(&format!("SELECT percentile_disc(x, 0.5) {grouped}")).await, vec![ScalarValue::Int64(Some(5)), ScalarValue::Int64(Some(4))]);
     }
@@ -273,6 +289,8 @@ mod tests {
         let e = refusal("SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS t(x)").await;
         assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not 1.5"), "{e}");
         assert_eq!(crate::codes::of(&anyhow::Error::new(e)), "22003");
+        let e = refusal("SELECT quantile_disc(x, [0.5, 2]) FROM (VALUES (1), (2)) AS t(x)").await;
+        assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not 2"), "{e}");
         let e = refusal("SELECT quantile_disc(x, x) FROM (VALUES (1), (2)) AS t(x)").await;
         assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not a literal number"), "{e}");
     }
