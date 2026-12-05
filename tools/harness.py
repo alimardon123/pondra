@@ -22710,7 +22710,9 @@ def extensions():
     takes the functions away on every node. A non-owner may
     not install from a path on the node's machine, and a node started without PONDRA_ALLOW_UNSIGNED_EXTENSIONS refuses INSTALL
     by the variable's name, and runs none another node installed. A record a raw request built, and a file swapped under its
-    hash, are refused."""
+    hash, are refused. An installed extension adds a kind of object and statements (step 15-5's gate): listed on every node,
+    its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
+    its UNINSTALL refused while its objects remain."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -22776,7 +22778,30 @@ def extensions():
         fixtures = os.path.dirname(fixture)
         e = refused(f"INSTALL later FROM '{fixtures}/needs-http.wasm'")
         checks["a file that needs a capability this Pondra doesn't offer is refused at INSTALL, naming it and the import (0A000)"] = \
-            "0A000" in e and "later (needs-http.wasm) needs pondra:http/http@1.0.0, which this Pondra doesn't offer" in e
+            "0A000" in e and "later (needs-http.wasm) needs pondra:http/http@1.0.0, which Pondra " in e and " doesn't offer" in e
+        # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
+        # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
+        # schema; the SQL it answers with runs as its caller.
+        q(f"INSTALL widgets FROM '{fixtures}/widgets-0.1.wasm'")
+        kinds = lambda: q("SELECT kind, statements FROM pondra.kinds WHERE kind = 'widget'", 1)
+        checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
+            until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
+        listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
+        checks["its statements are in pondra.statements, each an admin's"] = \
+            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "admin"), ("DROP WIDGET", "admin"), ("LOG WIDGET", "admin")]
+        made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
+        checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
+            "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
+        q("LOG WIDGET w1", 2)
+        checks["an extension's statement may answer with SQL, run as its caller"] = until(lambda: q("SELECT name FROM widget_log"), [{"name": "w1"}], 15) == [{"name": "w1"}]
+        checks["a reader may not run an extension's statement (42501)"] = "42501" in refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader)
+        checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
+        e = refused("UNINSTALL widgets")
+        checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
+        q("DROP WIDGET w1", 2)
+        q("UNINSTALL widgets")
+        gone = lambda: [r["statement"] for r in q("SELECT statement FROM pondra.statements WHERE extension = 'widgets'", 1)]
+        checks["DROP WIDGET drops it, and UNINSTALL then takes its statements away on every node"] = until(gone, [], 15) == [] and refused("LOG WIDGET w1", 1) != ""
         q(f"INSTALL clocked FROM '{fixtures}/clocked-0.1.wasm'")
         until(lambda: refused("SELECT now_us(1) AS t", 1), "", 15)  # (node 1 has it once the record reaches it)
         stamped = q("SELECT now_us(1) AS t", 1)[0].get("t")
