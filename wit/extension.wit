@@ -38,3 +38,19 @@ world extension-with-tables {
   /// Lets the call go: asked once its rows are read, or its query stops reading.
   export close: func(handle: u32);
 }
+
+/// An extension that adds statements as well (step 15-5): `describe` names each by its leading words, upper-cased,
+/// `"statements": [{"words": ["CREATE", "WIDGET"], "about": "…"}]`, and the kinds of object they keep, `"kinds":
+/// [{"name": "widget", "about": "…", "schema": {"type": "object", …}}]`, a JSON Schema each object's definition is checked
+/// against. A host calls an extension by this world only when `describe` names a statement.
+world extension-with-statements {
+  include extension;
+
+  /// Carries out one of the statements `describe` names: `words` are its leading words as `describe` gave them, joined by
+  /// a space (`CREATE WIDGET`), and `text` the whole statement as its caller wrote it. The answer is JSON, one of
+  /// `{"sql": ["…", …]}`, statements Pondra runs in order as the caller, with the caller's rights;
+  /// `{"put": {"kind": "widget", "name": "w1", "definition": {…}}}`, an object of one of this extension's kinds, kept in
+  /// the catalog once its definition fits the kind's schema; or `{"drop": {"kind": "widget", "name": "w1"}}`. An error is
+  /// the statement's refusal, in the extension's words.
+  export statement: func(words: string, text: string) -> result<string, string>;
+}

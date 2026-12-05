@@ -631,12 +631,15 @@ If another session made a table of the same name and committed first, the `COMMI
 as they do outside a transaction, so a table of any size takes no more memory; other sessions don't see the
 table until `COMMIT`, which names it in the same commit as the rest of the transaction. `ROLLBACK`, a failed
 statement or a `ROLLBACK TO` leaves no table and lets its files go. A write to the new table in the same
-transaction makes the table at once first, with a notice, as before; the write stays the transaction's.
+transaction (`INSERT`, `UPDATE`, `DELETE`, `COPY`) is the transaction's too: `COMMIT` writes its rows and
+names the table in one step, and `ROLLBACK` leaves neither. An `ALTER TABLE` of the new table after such a
+write makes the table at once first, with a notice, and is then the transaction's as any table's is.
 
 A `CREATE TABLE` with a primary key, an identity or `serial` column, a `CHECK` or `UNIQUE`, `partition_by`
 or another file format belongs to the transaction the same way: the empty table is made as the statement
 runs, under a name nobody else reads, and `COMMIT` names it. So a migration's
-`CREATE TABLE users (id bigserial PRIMARY KEY, …)` is all or nothing with the rest of it. An identity's
+`CREATE TABLE users (id bigserial PRIMARY KEY, …)`, and the rows it seeds the table with, are all or
+nothing with the rest of it. An identity's
 sequence is made with the table, under the name it takes after `COMMIT`; other sessions can see that
 sequence before `COMMIT`, and `ROLLBACK` drops it with the table.
 

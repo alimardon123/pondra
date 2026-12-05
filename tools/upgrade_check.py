@@ -29,7 +29,7 @@ Prints the checks as JSON and exits 1 if one fails (a failing release's lakes an
 kept in --work). Needs the Python packages in tools/requirements.txt for other engines' reads
 (deltalake, pyiceberg); without them those checks are skipped, and say so.
 """
-import argparse, atexit, base64, collections, hashlib, hmac, http.client, io, json, os, platform, random, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
+import argparse, atexit, base64, collections, hashlib, hmac, http.client, io, json, os, platform, random, re, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "alimardon123/pondra"
@@ -446,6 +446,40 @@ def questions(v):
     return qs
 
 
+ARROW_SQL = {"Int8": "TINYINT", "Int16": "SMALLINT", "Int32": "INT", "Int64": "BIGINT", "UInt8": "TINYINT UNSIGNED", "UInt16": "SMALLINT UNSIGNED",
+             "UInt32": "INT UNSIGNED", "UInt64": "BIGINT UNSIGNED", "Float16": "REAL", "Float32": "REAL", "Float64": "DOUBLE", "Utf8": "VARCHAR",
+             "LargeUtf8": "VARCHAR", "Utf8View": "VARCHAR", "Boolean": "BOOLEAN", "Date32": "DATE", "Date64": "DATE", "Binary": "BYTEA",
+             "LargeBinary": "BYTEA", "BinaryView": "BYTEA", "Time32": "TIME", "Time64": "TIME", "Interval": "INTERVAL", "Duration": "INTERVAL"}
+
+
+def sql_named(t):
+    """A column's type by its SQL name, as `answer::sql_name` names it: a release before #1161 (12-02) said Arrow's in
+    information_schema (`Int64`, `Timestamp(Microsecond, None)`), this build `BIGINT`, `TIMESTAMP`. Both are read so here,
+    so a type that changed tells, and its new name doesn't. A name it doesn't know stays as it is."""
+    t = t.strip()
+    if t in ARROW_SQL.values() or not t:
+        return t
+    head = re.match(r"\w+", t)
+    head = head.group(0) if head else t
+    if head == "Timestamp":
+        unit = re.match(r"Timestamp\(([^,)]+)", t)
+        unit = {"Second": "(0)", "s": "(0)", "Millisecond": "(3)", "ms": "(3)", "Nanosecond": "(9)", "ns": "(9)"}.get(unit.group(1).strip() if unit else "", "")
+        return f"TIMESTAMP{unit}" + (" WITH TIME ZONE" if "," in t and "None)" not in t else "")
+    if head.startswith("Decimal"):
+        ps = re.search(r"\((\d+),\s*(-?\d+)\)", t)
+        return f"DECIMAL({ps.group(1)}, {ps.group(2)})" if ps else t
+    fixed = re.match(r"FixedSizeList\((\d+) x (?:nullable |non-null )?(.+)\)$", t)
+    if fixed:
+        return f"VECTOR({fixed.group(1)})" if fixed.group(2) == "Float32" else f"{sql_named(fixed.group(2))}[{fixed.group(1)}]"
+    if head in ("List", "LargeList", "ListView", "LargeListView"):
+        inner = re.search(r"data_type: (\w+(?:\([^)]*\))?)", t) or re.match(r"\w+\((?:nullable |non-null )?(.+)\)$", t)
+        return f"{sql_named(inner.group(1))}[]" if inner else t
+    if head == "Dictionary":
+        value = re.match(r"Dictionary\([^,]+,\s*(.+)\)$", t)
+        return sql_named(value.group(1)) if value else t
+    return ARROW_SQL.get(head, t)
+
+
 def canonical(rows):
     # (a system column named in a select beside `*` comes back as `_row_id_1`: invariant 175)
     plain = lambda c: c.rsplit("_", 1)[0] if c.rsplit("_", 1)[0] in SYSTEM and c.rsplit("_", 1)[-1].isdigit() else c
@@ -476,7 +510,10 @@ def ask(n, v, ids=None):
                 continue
             except Failed:
                 pass
-        out[name] = canonical(n.q(sql))
+        got = n.q(sql)
+        if name == "columns":  # (each type by its SQL name, whichever its node said: `sql_named`)
+            got = [dict(r, data_type=sql_named(r["data_type"])) if isinstance(r, dict) and "data_type" in r else r for r in got]
+        out[name] = canonical(got)
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])
     names = [c["name"] for c in feed.get("columns", [])]  # (a row as an object, as older nodes answer it; arrays by the columns)
@@ -670,12 +707,12 @@ def until(what, secs, step=0.5):
 
 LISTS = 6  # every table's columns kept as one list (`format::LISTS`): an older lake moves there by itself
 BOUNDS = 8  # files' ranges kept typed (`format::BOUNDS`): a new lake starts there, an older one moves there by itself
-FORMAT = 12  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`)
+FORMAT = 14  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: a GROUP BY view's markers, only when a change reworks one, `format::RESETS`)
 
 
 def format_check(new_bin, work, port, old=None):
-    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=13:
-    this build's format, 12, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
+    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=15:
+    this build's format, 14, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
     against `old`, the release before (version, binary), this build posing as one that knows only format 5
     (so the lake doesn't move on to its column lists by itself)."""
     checks, info = {}, {}
@@ -692,11 +729,11 @@ def format_check(new_bin, work, port, old=None):
     checks["…and a view of averages keeps its query's own state there (format 7's)"] = \
         until(lambda: fmt(first) == BOUNDS, 3, step=0.1) and until(lambda: first.q("SELECT m FROM means") == [{"m": 1.5}], 10)
     first.stop()
-    a = Node(new_bin, lake, port, work, env=later, token=False).start()  # leads, and knows format 13 (this build's, plus one)
-    b = Node(new_bin, lake, port + 1, work, env=unsealed, token=False).start()  # follows, and knows format 12 (this build's)
+    a = Node(new_bin, lake, port, work, env=later, token=False).start()  # leads, and knows format 15 (this build's, plus one)
+    b = Node(new_bin, lake, port + 1, work, env=unsealed, token=False).start()  # follows, and knows format 14 (this build's)
     time.sleep(22)  # (the leader's first two looks: it must not go past what the follower knows)
     info["with a node of each"] = {"leader's": fmt(a), "follower's": fmt(b), "releases": a.get("/stats")["releases"]}
-    # (by itself as far as `BOUNDS`; 9, 10, 11 and 12 wait for a table's spec or file format to change, a keyed table to keep its past, or a meaning to be said, and the leader's 13 for the follower to go)
+    # (by itself as far as `BOUNDS`; 9 to 14 wait for a table's spec or file format to change, a keyed table to keep its past, a meaning to be said, a view to move on a schedule, or a change to rework a view, and the leader's 15 for the follower to go)
     checks["a lake moves on only to the newest format every node knows"] = fmt(a) == BOUNDS and fmt(b) == BOUNDS
     checks["…and reads as it did"] = all(z.q("SELECT count(*) AS n FROM t") == [{"n": 2}] and z.q("SELECT m FROM means") == [{"m": 1.5}] for z in (a, b))
     b.stop()

@@ -282,6 +282,50 @@ SELECT id, v FROM k10
 ----
 1 one
 
+# Its rows are the transaction's too: ROLLBACK leaves neither the table nor them, COMMIT both.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k9 (id serial PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO k9 (v) VALUES ('a'), ('b')
+
+query IT
+SELECT id, v FROM k9 ORDER BY id
+----
+1 a
+2 b
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM k9
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE k9 AS SELECT id, v FROM a
+
+statement ok
+UPDATE k9 SET v = 'changed' WHERE id = 1
+
+statement ok
+INSERT INTO k9 VALUES (9, 'nine')
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM k9 ORDER BY id
+----
+1 changed
+3 kept
+9 nine
+
 # READ ONLY refuses a write (25006); SERIALIZABLE isn't kept (0A000); DDL under REPEATABLE READ is refused (0A000); a
 # savepoint word outside a transaction is 25P01.
 statement ok

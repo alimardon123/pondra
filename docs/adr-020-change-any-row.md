@@ -99,7 +99,7 @@ UPDATE/DELETE` on an append table:
   and drops its rows of old versions into `{view}$deleted` — so it is changed exactly as its
   source is. A GROUP BY view that can't subtract (a min or max, no count, an unsigned sum) has
   the groups the change touches worked out again from the source as of the change, in the same
-  commit, behind markers in its table (M18a, `views::rework`, format 13). A GROUP BY view of a
+  commit, behind markers in its table (M18a, `views::rework`, format 14). A GROUP BY view of a
   join (made since M18b: `View::looks_up`) works its groups out again the same way when a table
   it joins is written, the touched groups from the written rows, old and new, joined with the
   other tables as of the write; an INSERT into such a table runs as a change, under the lake's

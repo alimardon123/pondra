@@ -684,7 +684,7 @@ pub struct Sequencer {
 /// commits pause, so writers slow to what tiering sustains instead of memory growing.
 pub struct Pace {
     pub rows: u64,
-    pub lock: Arc<tokio::sync::Mutex<()>>, // the lake's, which tiering takes (`App::tier_all`)
+    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
 }
 
 /// While kept, a tiering round holds the lake's lock (`Sequencer::tiering`).

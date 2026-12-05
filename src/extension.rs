@@ -56,6 +56,42 @@ pub struct Installed {
     /// Its functions, as its `describe()` said when it was installed: a session registers those its query names.
     #[serde(default)]
     pub functions: Vec<Described>,
+    /// The kinds of object it adds, as its `describe()` said (step 15-5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<KindAdded>,
+    /// The statements it adds, by their leading words, as its `describe()` said (step 15-5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<StatementAdded>,
+}
+
+/// A kind of object an installed extension adds: its name (lower-case words, as the core's kinds are named), one line on
+/// it, and the JSON Schema each object's definition is checked against before the catalog keeps it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct KindAdded {
+    pub name: String,
+    #[serde(default)]
+    pub about: String,
+    pub schema: serde_json::Value,
+}
+
+/// A statement an installed extension adds: its leading words, upper-cased (`["CREATE", "WIDGET"]`), and one line on it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct StatementAdded {
+    pub words: Vec<String>,
+    #[serde(default)]
+    pub about: String,
+}
+
+/// A name an installed extension's kind may take: lower-case words of letters, digits and `_`, one space between, as the
+/// core's kinds are named (`materialized view`).
+pub fn kind_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.split(' ').all(|w| w.starts_with(|c: char| c.is_ascii_lowercase()) && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+}
+
+/// Leading words an installed extension's statement may take: one to four upper-case words of letters, digits and `_`
+/// (no name among them: what follows the words is the extension's to read).
+pub fn words_ok(words: &[String]) -> bool {
+    (1..=4).contains(&words.len()) && words.iter().all(|w| w.starts_with(|c: char| c.is_ascii_uppercase()) && w.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
 }
 
 /// One of an extension's functions as its record keeps it: its name, its arguments' and answer's types as Arrow writes them
@@ -273,7 +309,7 @@ fn key(name: &str) -> String { format!("xt/{name}") }
 /// through the store of the secret that covers it), checked, and kept under its hash, so any node can read it; then the record
 /// goes to the leader: under this node's lock when it leads, else sent to it, as `backup::statement` sends its attach.
 #[cfg(feature = "lake")]
-pub async fn fetch(lake: &Lake, lock: Option<&tokio::sync::Mutex<()>>, d: Ddl, by: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
+pub async fn fetch(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d: Ddl, by: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
     let Ddl::FetchExtension { name, from, version } = d else { anyhow::bail!("only INSTALL … FROM is read on the node") };
     if cfg!(target_arch = "wasm32") {
         return Err(coded("0A000", format!("{name}: extensions in the page come after 1.0 (X3 in the plan)")));
@@ -380,7 +416,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
     }
     let version = part.version.clone();
     let functions = described(&part);
-    clash(lake, name, &functions).await?;
+    clash(lake, name, &functions, &part.kinds, &part.statements).await?;
     let size = bytes.len() as u64;
     let at = file_key(name, &version, &sha256);
     match lake.put(&at, bytes).await {
@@ -401,6 +437,8 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         by: if by.is_empty() { "admin".to_string() } else { by.to_string() },
         at_ms: crate::log::now_ms(),
         functions,
+        kinds: part.kinds.clone(),
+        statements: part.statements.clone(),
     })
 }
 
@@ -412,9 +450,12 @@ pub async fn keep(_: &Lake, name: &str, _: &str, _: Option<String>, _: Vec<u8>, 
 
 /// Refuses functions whose names are taken: by the engine's own functions (`upper`), the lake's routines, or another
 /// installed extension's (an extension installed again over itself takes its own names back). A function's name is a
-/// plain lower-case word, so a query names it as it names any function.
+/// plain lower-case word, so a query names it as it names any function. A kind's name is refused when the build or another
+/// installed extension has that kind, and a statement's words when they begin as a statement of the core's, a built-in
+/// extension's or another installed one's does, or another's begin as they do: the core's statements are read first, and a
+/// later release's words win (`statements::taken_by`).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-async fn clash(lake: &Lake, name: &str, functions: &[Described]) -> Result<()> {
+async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAdded], statements: &[StatementAdded]) -> Result<()> {
     let state = lake.session().state();
     let routines = crate::routines::listed(lake).await?;
     let others = listed(lake).await?;
@@ -431,6 +472,27 @@ async fn clash(lake: &Lake, name: &str, functions: &[Described]) -> Result<()> {
         }
         if let Some((other, _)) = others.iter().find(|(o, r)| o != name && r.functions.iter().any(|g| g.name == n)) {
             return Err(coded("42723", format!("{name}'s function {n}: the extension {other} has a function {n} already")));
+        }
+    }
+    let others = || others.iter().filter(|(o, _)| o != name);
+    for k in kinds {
+        let n = k.name.as_str();
+        if crate::objects::kind(n).is_some() {
+            return Err(coded("42710", format!("{name}'s kind {n}: Pondra has a kind {n} already")));
+        }
+        if let Some((other, _)) = others().find(|(_, r)| r.kinds.iter().any(|o| o.name == n)) {
+            return Err(coded("42710", format!("{name}'s kind {n}: the extension {other} has a kind {n} already")));
+        }
+    }
+    let begins = |a: &[String], b: &[String]| a.iter().zip(b).all(|(x, y)| x == y);
+    for s in statements {
+        let words: Vec<&str> = s.words.iter().map(String::as_str).collect();
+        if let Some(by) = crate::statements::taken_by(&words) {
+            let by = if by == crate::statements::CORE { "Pondra".to_string() } else { format!("the built-in extension {by}") };
+            return Err(coded("42710", format!("{name}'s statement {}: {by} has a statement that begins so", s.words.join(" "))));
+        }
+        if let Some((other, _)) = others().find(|(_, r)| r.statements.iter().any(|o| begins(&o.words, &s.words))) {
+            return Err(coded("42710", format!("{name}'s statement {}: the extension {other} has a statement that begins so", s.words.join(" "))));
         }
     }
     Ok(())
@@ -471,8 +533,8 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
         Some(p) => p,
         None => part_of(the_file(lake, name, r).await?.to_vec(), &r.sha256, name).await?,
     };
-    if described(&part) != r.functions {
-        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions its record names: INSTALL it again")));
+    if described(&part) != r.functions || part.kinds != r.kinds || part.statements != r.statements {
+        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions, kinds and statements its record names: INSTALL it again")));
     }
     Ok(part)
 }
@@ -493,7 +555,7 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
             if f.is_table() {
                 ctx.register_udtf(&f.name, Arc::new(TableCall { part: part.clone(), function: f.clone() }));
             } else {
-                ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(Call::new(part.clone(), f)));
+                ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(call::Call::new(part.clone(), f)));
             }
         }
     }
@@ -642,59 +704,59 @@ fn calling<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 static CALLS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::cores().max(1));
 
-/// One of an extension's functions in a session: its batches go to the part, a fresh instance for each (`wasm::Loaded::call`).
+/// An extension's scalar functions in a session (`Call`), each batch to its part.
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-#[derive(Debug)]
-struct Call {
-    function: String,
-    returns: datafusion::arrow::datatypes::DataType,
-    signature: datafusion::logical_expr::Signature,
-    part: Arc<crate::wasm::Loaded>,
-}
+mod call {
+    use super::*;
 
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-impl Call {
-    fn new(part: Arc<crate::wasm::Loaded>, f: &crate::wasm::Function) -> Self {
-        use datafusion::logical_expr::{Signature, Volatility};
-        let volatility = if f.volatile { Volatility::Volatile } else { Volatility::Immutable };
-        let signature = if f.arguments.is_empty() { Signature::nullary(volatility) } else { Signature::exact(f.arguments.clone(), volatility) };
-        Call { function: f.name.clone(), returns: f.returns.clone(), signature, part }
+    /// One of an extension's functions in a session: its batches go to the part, a fresh instance for each (`wasm::Loaded::call`).
+    #[derive(Debug)]
+    pub(super) struct Call {
+        function: String,
+        returns: datafusion::arrow::datatypes::DataType,
+        signature: datafusion::logical_expr::Signature,
+        part: Arc<crate::wasm::Loaded>,
     }
-}
 
-// (one function of one file: the same name and hash is the same function)
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-impl PartialEq for Call {
-    fn eq(&self, other: &Self) -> bool { self.function == other.function && Arc::ptr_eq(&self.part, &other.part) }
-}
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-impl Eq for Call {}
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-impl std::hash::Hash for Call {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { (&self.function, Arc::as_ptr(&self.part)).hash(h) }
-}
+    impl Call {
+        pub(super) fn new(part: Arc<crate::wasm::Loaded>, f: &crate::wasm::Function) -> Self {
+            use datafusion::logical_expr::{Signature, Volatility};
+            let volatility = if f.volatile { Volatility::Volatile } else { Volatility::Immutable };
+            let signature = if f.arguments.is_empty() { Signature::nullary(volatility) } else { Signature::exact(f.arguments.clone(), volatility) };
+            Call { function: f.name.clone(), returns: f.returns.clone(), signature, part }
+        }
+    }
 
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-impl datafusion::logical_expr::ScalarUDFImpl for Call {
-    fn name(&self) -> &str { &self.function }
-    fn signature(&self) -> &datafusion::logical_expr::Signature { &self.signature }
-    fn return_type(&self, _: &[datafusion::arrow::datatypes::DataType]) -> datafusion::error::Result<datafusion::arrow::datatypes::DataType> { Ok(self.returns.clone()) }
+    // (one function of one file: the same name and hash is the same function)
+    impl PartialEq for Call {
+        fn eq(&self, other: &Self) -> bool { self.function == other.function && Arc::ptr_eq(&self.part, &other.part) }
+    }
+    impl Eq for Call {}
+    impl std::hash::Hash for Call {
+        fn hash<H: std::hash::Hasher>(&self, h: &mut H) { (&self.function, Arc::as_ptr(&self.part)).hash(h) }
+    }
 
-    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
-        use datafusion::logical_expr::ColumnarValue;
-        let rows = args.number_rows;
-        let columns = args.args.iter().map(|a| match a {
-            ColumnarValue::Array(a) => Ok(a.clone()),
-            ColumnarValue::Scalar(s) => s.to_array_of_size(rows),
-        }).collect::<datafusion::error::Result<Vec<_>>>()?;
-        // (on the node's runtime its worker first hands its other tasks to another, so a call that takes seconds holds no
-        // door or heartbeat behind it: audit 11-01 M1; elsewhere, a test's one-thread runtime or a blocking thread, as it is)
-        let call = || calling(|| self.part.call(&self.function, &columns, rows));
-        let answer = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(call),
-            _ => call(),
-        };
-        answer.map(ColumnarValue::Array).map_err(crate::codes::for_datafusion)
+    impl datafusion::logical_expr::ScalarUDFImpl for Call {
+        fn name(&self) -> &str { &self.function }
+        fn signature(&self) -> &datafusion::logical_expr::Signature { &self.signature }
+        fn return_type(&self, _: &[datafusion::arrow::datatypes::DataType]) -> datafusion::error::Result<datafusion::arrow::datatypes::DataType> { Ok(self.returns.clone()) }
+
+        fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+            use datafusion::logical_expr::ColumnarValue;
+            let rows = args.number_rows;
+            let columns = args.args.iter().map(|a| match a {
+                ColumnarValue::Array(a) => Ok(a.clone()),
+                ColumnarValue::Scalar(s) => s.to_array_of_size(rows),
+            }).collect::<datafusion::error::Result<Vec<_>>>()?;
+            // (on the node's runtime its worker first hands its other tasks to another, so a call that takes seconds holds no
+            // door or heartbeat behind it: audit 11-01 M1; elsewhere, a test's one-thread runtime or a blocking thread, as it is)
+            let call = || calling(|| self.part.call(&self.function, &columns, rows));
+            let answer = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(call),
+                _ => call(),
+            };
+            answer.map(ColumnarValue::Array).map_err(crate::codes::for_datafusion)
+        }
     }
 }
 
@@ -706,7 +768,7 @@ impl datafusion::logical_expr::ScalarUDFImpl for Call {
 pub async fn install(lake: &Lake, name: &str, record: Installed) -> Result<serde_json::Value> {
     the_file(lake, name, &record).await?;
     #[cfg(not(target_arch = "wasm32"))]
-    clash(lake, name, &record.functions).await?;
+    clash(lake, name, &record.functions, &record.kinds, &record.statements).await?;
     if let Some(have) = lake.cat.get::<Installed>(&key(name)).await? {
         if have.sha256 == record.sha256 {
             return Ok(serde_json::json!({"extension": name, "unchanged": true, "notice": format!("{name} is unchanged: the same file is installed ({})", have.version)}));
@@ -718,7 +780,8 @@ pub async fn install(lake: &Lake, name: &str, record: Installed) -> Result<serde
 }
 
 /// The leader drops a record (`Ddl::UninstallExtension`). Its bytes stay: they are named by their hash, and nothing else is
-/// removed. Not installed: 42704, or a notice with `IF EXISTS`.
+/// removed. Not installed: 42704, or a notice with `IF EXISTS`. One whose kinds still have objects is refused naming them
+/// (2BP01): drop them first.
 #[cfg(feature = "lake")]
 pub async fn uninstall(lake: &Lake, name: &str, if_exists: bool) -> Result<serde_json::Value> {
     if lake.cat.get::<Installed>(&key(name)).await?.is_none() {
@@ -726,6 +789,12 @@ pub async fn uninstall(lake: &Lake, name: &str, if_exists: bool) -> Result<serde
             return Err(coded("42704", format!("extension {name} is not installed")));
         }
         return Ok(serde_json::json!({"extension": name, "removed": false, "notice": format!("extension {name} is not installed, skipping")}));
+    }
+    let prefix = format!("xo/{name}/");
+    let left: Vec<String> = lake.cat.scan::<serde_json::Value>(&prefix, &format!("xo/{name}0")).await?.into_iter().map(|(k, _)| k[prefix.len()..].replacen('/', " ", 1)).collect();
+    if !left.is_empty() {
+        let named = left.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        return Err(coded("2BP01", format!("extension {name} still has {} object{} of its kinds ({named}{}): drop them first", left.len(), if left.len() == 1 { "" } else { "s" }, if left.len() > 5 { ", …" } else { "" })));
     }
     lake.cat.commit(vec![], &[key(name)]).await?;
     Ok(serde_json::json!({"extension": name, "removed": true}))
@@ -802,8 +871,205 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         // (only those it calls, even where it asks for every function: loading a part is not free, `functions`)
         sets.mentioned("installed", |lake, ctx, calls| Box::pin(async move { functions(lake, ctx, &|n| calls.names(ctx, n)).await }));
         r.section_mut::<crate::lake_state::Registered>().add::<Listed>();
+        let lists = r.section_mut::<crate::lists::Mores>();
+        lists.add(crate::lists::More { list: "kinds", rows: kind_rows });
+        lists.add(crate::lists::More { list: "statements", rows: statement_rows });
+        r.section_mut::<crate::records::Prefixes>().add(PREFIXES);
+        #[cfg(not(target_arch = "wasm32"))]
+        r.section_mut::<crate::statements::Installs>().set(asked::ask, keep_object, asked::claims);
     },
 };
+
+/// The extension host's own records beside the `extension` kind's (`xt/`).
+#[cfg(feature = "lake")]
+const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "xo/", owner: "extension", holds: "an installed extension's objects: xo/<extension>/<kind>/<name>, each a definition its kind's schema checked" }];
+
+/// The lake's installed statements, asked of on the node (`statements::Installs`), off the page: a page runs no
+/// extension's part.
+#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+mod asked {
+    use super::*;
+
+    /// The installed statement `sql` is: its extension, its record and its entry, the one with the most words where two begin
+    /// it.
+    pub(super) fn found<'i>(installed: &'i [(String, Installed)], sql: &str) -> Option<(&'i String, &'i Installed, &'i StatementAdded)> {
+        if installed.iter().all(|(_, r)| r.statements.is_empty()) {
+            return None;
+        }
+        let said = crate::words::Words::of(sql)?;
+        installed.iter().flat_map(|(n, r)| r.statements.iter().map(move |s| (n, r, s))).filter(|(_, _, s)| said.begins(&s.words.iter().map(String::as_str).collect::<Vec<_>>())).max_by_key(|(_, _, s)| s.words.len())
+    }
+
+    /// `statements::Installs`' claims: whether `sql` is one of the lake's installed statements.
+    pub(super) fn claims<'a>(lake: &'a Lake, sql: &'a str) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move { Ok(found(&listed(lake).await?, sql).is_some()) })
+    }
+
+    /// The statement `sql` is, if a lake's installed extension adds it (`statements::Installs::ask`): the entry whose words
+    /// begin it, the longest where two do. Run on its own, by an admin (until 15-3's grants): the extension's part is asked
+    /// what it means (`Loaded::statement`), and its answer carried out as the caller (`answered`).
+    pub(super) fn ask<'a>(app: &'a crate::app::App, sql: &'a str, who: &'a crate::routines::Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Option<crate::answer::Answer>>> {
+        Box::pin(async move {
+            let installed = listed(&app.lake).await?;
+            let Some((name, r, s)) = found(&installed, sql) else { return Ok(None) };
+            let words = s.words.join(" ");
+            if crate::txn::open() {
+                return Err(coded("0A000", format!("{words} is the extension {name}'s, and runs on its own: not inside BEGIN … COMMIT")));
+            }
+            if who.role < crate::auth::Role::Admin {
+                return Err(coded("42501", format!("{words} is the extension {name}'s: an admin runs it")));
+            }
+            if who.depth >= 16 {
+                return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
+            }
+            let part = part(&app.lake, name, r).await?;
+            let (text, w) = (sql.to_string(), words.clone());
+            let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
+            answered(app, name, r, &words, sql, answer, who, job).await.map(Some)
+        })
+    }
+}
+
+/// What an extension's statement answered, carried out as its caller: `{"sql": […]}` run in order through
+/// `routines::one`, one deeper, the last one's answer given; `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
+/// sent to the leader (`keep_object`). Anything else is refused in the extension's name (38000).
+#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>) -> Result<crate::answer::Answer> {
+    let wrong = |why: &str| coded("38000", format!("{name}'s {words} answered {why}"));
+    if let Some(all) = answer.get("sql") {
+        let all = all.as_array().ok_or_else(|| wrong("\"sql\" that isn't a list of statements"))?;
+        let mut last = crate::answer::Answer::done(serde_json::json!({"command": words}));
+        for s in all {
+            let s = s.as_str().ok_or_else(|| wrong("a statement that isn't text"))?;
+            last = Box::pin(crate::routines::deeper(app, s, who, job.clone())).await?;
+        }
+        return Ok(last);
+    }
+    let (put, of) = match (answer.get("put"), answer.get("drop")) {
+        (Some(p), None) => (true, p),
+        (None, Some(d)) => (false, d),
+        _ => return Err(wrong("neither {\"sql\": …}, {\"put\": …} nor {\"drop\": …}")),
+    };
+    let (kind, object) = (of["kind"].as_str().unwrap_or_default(), of["name"].as_str().unwrap_or_default());
+    if !r.kinds.iter().any(|k| k.name == kind) {
+        return Err(wrong(&format!("an object of the kind {kind:?}, which isn't one of its kinds")));
+    }
+    if !valid(object) {
+        return Err(wrong(&format!("an object named {object:?}: a name is lower-case letters, digits, _ and -")));
+    }
+    let tree = serde_json::json!({"extension": name, "kind": kind, "name": object, "definition": if put { of["definition"].clone() } else { serde_json::Value::Null }, "text": sql, "by": who.name()});
+    let stmt = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Entry { words: crate::statements::INSTALLED.to_string(), object: format!("xo/{name}/{kind}/{object}"), tree }]);
+    let said = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
+    Ok(crate::answer::Answer::done(said))
+}
+
+/// Leader: an object of an installed extension's kind kept (`definition` given) or dropped, as `answered` sent it. Checked
+/// again here: the extension is installed and has the kind, and the definition fits the kind's schema (`fits`).
+#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+fn keep_object(lake: &Lake, tree: serde_json::Value) -> futures::future::BoxFuture<'_, Result<serde_json::Value>> {
+    Box::pin(async move {
+        let text = |k: &str| tree[k].as_str().unwrap_or_default().to_string();
+        let (extension, kind, name) = (text("extension"), text("kind"), text("name"));
+        let r = lake.cat.get::<Installed>(&key(&extension)).await?.with_context(|| format!("extension {extension} is not installed"))?;
+        let k = r.kinds.iter().find(|k| k.name == kind).with_context(|| format!("the extension {extension} has no kind {kind}"))?;
+        let at = format!("xo/{extension}/{kind}/{name}"); // (an object's key: `PREFIXES`)
+        let have = lake.cat.get::<serde_json::Value>(&at).await?;
+        if tree["definition"].is_null() {
+            if have.is_none() {
+                return Err(coded("42704", format!("{kind} {name} does not exist")));
+            }
+            lake.cat.commit(vec![], &[at]).await?;
+            return Ok(serde_json::json!({"command": format!("DROP {}", kind.to_uppercase()), kind: name}));
+        }
+        fits(&tree["definition"], &k.schema, &format!("{kind} {name}")).map_err(|e| coded("22023", format!("{e}")))?;
+        let record = serde_json::json!({"definition": tree["definition"], "text": tree["text"], "by": tree["by"], "at_ms": crate::log::now_ms()});
+        lake.cat.commit(vec![(at, json(&record))], &[]).await?;
+        Ok(serde_json::json!({"command": format!("{} {}", if have.is_some() { "REPLACE" } else { "CREATE" }, kind.to_uppercase()), kind: name}))
+    })
+}
+
+/// Whether `v` fits `schema`, a JSON Schema's small part an extension's kind may use: `type` (object, array, string,
+/// integer, number, boolean, null), an object's `properties` and `required`, an array's `items`, and `enum`. Other words
+/// are passed over. The first place it doesn't fit is named (`widget w1: size: not an integer`).
+#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+fn fits(v: &serde_json::Value, schema: &serde_json::Value, at: &str) -> Result<()> {
+    use serde_json::Value;
+    let is = |t: &str| match t {
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "string" => v.is_string(),
+        "integer" => v.is_i64() || v.is_u64(),
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "null" => v.is_null(),
+        _ => true,
+    };
+    if let Some(t) = schema["type"].as_str() {
+        anyhow::ensure!(is(t), "{at}: not {} {t}", if t.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" });
+    }
+    if let Some(allowed) = schema["enum"].as_array() {
+        anyhow::ensure!(allowed.contains(v), "{at}: {v} is none of {}", Value::Array(allowed.clone()));
+    }
+    if let Value::Object(fields) = v {
+        for need in schema["required"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str) {
+            anyhow::ensure!(fields.contains_key(need), "{at}: {need} is missing");
+        }
+        if let Value::Object(props) = &schema["properties"] {
+            for (k, s) in props {
+                if let Some(field) = fields.get(k) {
+                    fits(field, s, &format!("{at}: {k}"))?;
+                }
+            }
+        }
+    }
+    if let (Value::Array(items), Some(each)) = (v, schema.get("items")) {
+        for (i, item) in items.iter().enumerate() {
+            fits(item, each, &format!("{at}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The installed extensions as `listed` last read them on `lake` (a session reads them before its lists: `functions`).
+#[cfg(feature = "lake")]
+fn last_listed(lake: &dyn std::any::Any) -> Vec<(String, Installed)> {
+    let Some(seen) = lake.downcast_ref::<Lake>().and_then(|l| l.state::<Listed>().ok()) else { return vec![] };
+    let last = seen.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    last.as_ref().map(|(_, all)| all.to_vec()).unwrap_or_default()
+}
+
+/// `pondra.kinds`' rows for the lake's installed extensions' kinds, in its columns (`objects::rows`): each statement of its
+/// extension whose words end in the kind's name is one of its statements.
+#[cfg(feature = "lake")]
+fn kind_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
+    let mut out = vec![];
+    for (_, r) in last_listed(lake) {
+        for k in &r.kinds {
+            let spelled = k.name.to_uppercase();
+            let statements: Vec<String> = r.statements.iter().map(|s| s.words.join(" ")).filter(|w| w.ends_with(&spelled)).collect();
+            out.push(serde_json::json!({"kind": k.name, "is": "object", "family": k.name, "inside": null, "statements": statements, "privileges": [],
+                "on_clone": "copy", "in_project": false, "undrop": false, "secret": false, "lists": null, "about": k.about, "also": []}));
+        }
+    }
+    out
+}
+
+/// `pondra.statements`' rows for the lake's installed extensions' statements, in its columns (`statements::rows`). One whose
+/// words a statement of the core's or a built-in extension's now begins as (a later release's) is shadowed: the core's is
+/// read first.
+#[cfg(feature = "lake")]
+fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
+    let mut out = vec![];
+    for (name, r) in last_listed(lake) {
+        for s in &r.statements {
+            let words: Vec<&str> = s.words.iter().map(String::as_str).collect();
+            let shadowed = crate::statements::taken_by(&words).map(|by| format!("shadowed: {} has a statement that begins so, read first", if by == crate::statements::CORE { "Pondra" } else { by }));
+            out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "admin", "needs": [], "refused": shadowed, "example": null, "code": null}));
+        }
+    }
+    out
+}
 
 /// `extensions()`: each extension's name, version, file's hash and size, where it came from, who installed it and when, and
 /// whether it is built in (the DuckDB names, with the version `built in`). `SHOW EXTENSIONS` reads it.
@@ -873,6 +1139,31 @@ impl datafusion::catalog::TableProvider for Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An installed kind's objects are checked against its schema's small part (type, required, properties, enum, items), the
+    /// first place one doesn't fit named; other words of a schema are passed over.
+    #[test]
+    fn a_definition_fits_its_kinds_schema_or_is_refused_saying_where() {
+        let schema = serde_json::json!({"type": "object", "required": ["size"], "additionalProperties": false, "properties": {"size": {"type": "integer"},
+            "color": {"type": "string", "enum": ["red", "blue"]}, "tags": {"type": "array", "items": {"type": "string"}}}});
+        let fit = |v: serde_json::Value| fits(&v, &schema, "widget w").map_err(|e| e.to_string());
+        assert_eq!(fit(serde_json::json!({"size": 3, "color": "red", "tags": ["a"], "other": 1})), Ok(()));
+        assert_eq!(fit(serde_json::json!({"color": "red"})).unwrap_err(), "widget w: size is missing");
+        assert_eq!(fit(serde_json::json!({"size": "3"})).unwrap_err(), "widget w: size: not an integer");
+        assert_eq!(fit(serde_json::json!({"size": 3, "color": "pink"})).unwrap_err(), r#"widget w: color: "pink" is none of ["red","blue"]"#);
+        assert_eq!(fit(serde_json::json!({"size": 3, "tags": ["a", 2]})).unwrap_err(), "widget w: tags[1]: not a string");
+        assert_eq!(fit(serde_json::json!([1])).unwrap_err(), "widget w: not an object");
+    }
+
+    /// A kind's name is lower-case words, as the core's are; a statement's words one to four upper-case words.
+    #[test]
+    fn a_kinds_name_and_a_statements_words_are_spelled_as_the_cores() {
+        assert!(kind_name_ok("widget") && kind_name_ok("big widget") && kind_name_ok("w_2"));
+        assert!(!kind_name_ok("") && !kind_name_ok("Widget") && !kind_name_ok("big  widget") && !kind_name_ok("2w") && !kind_name_ok("w-x"));
+        let w = |s: &[&str]| words_ok(&s.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert!(w(&["CREATE", "WIDGET"]) && w(&["LOG"]) && w(&["A", "B", "C", "D"]));
+        assert!(!w(&[]) && !w(&["create"]) && !w(&["A", "B", "C", "D", "E"]) && !w(&["CREATE", "*"]));
+    }
 
     fn answered(sql: &str) -> Result<Said> {
         let ask = read_sql(sql).unwrap_or_else(|| panic!("{sql}: not an extension statement"));
@@ -1028,7 +1319,7 @@ mod tests {
         let e = keep(&lake, "words2", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42723", "words2's function word_count: the extension words has a function word_count already".to_string()));
         let upper = Described { name: "upper".into(), arguments: vec!["Utf8".into()], returns: "Utf8".into(), volatile: false, columns: vec![] };
-        let e = clash(&lake, "mine", &[upper]).await.err().unwrap();
+        let e = clash(&lake, "mine", &[upper], &[], &[]).await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42723", "mine's function upper: Pondra has a function upper already".to_string()));
         // (a branch copies the file each record names: there it is)
         let named = files(&lake.cat.scan_raw("", "\x7f").await?);
