@@ -31,6 +31,9 @@ pub trait Host: Send + Sync {
     fn routines(&self) -> impl Future<Output = Result<Routines>> + Send;
     /// Other engines' catalogs attached (`ext::attached`).
     fn attached(&self) -> impl Future<Output = Result<Vec<(String, Attached)>>> + Send;
+    /// The file formats the lake's installed extensions add (step 15-6), which `read_<format>(…)` and a path's ending name.
+    /// None where no extension runs (a page, before 1.1).
+    fn formats(&self) -> impl Future<Output = Result<Vec<crate::ext_names::FormatAdded>>> + Send { async { Ok(vec![]) } }
     /// The columns of these tables of the lake (names inside it, as `text::local_in` gives them), system columns last;
     /// a name with no table is left out.
     fn columns(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<String>>>> + Send;
@@ -85,6 +88,7 @@ pub trait Front: Send + Sync {
     fn own<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Own>>;
     fn routines(&self) -> BoxFuture<'_, Result<Routines>>;
     fn attached(&self) -> BoxFuture<'_, Result<Vec<(String, Attached)>>>;
+    fn formats(&self) -> BoxFuture<'_, Result<Vec<crate::ext_names::FormatAdded>>>;
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>>;
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
@@ -98,6 +102,7 @@ impl<H: Host + 'static> Front for H {
     fn own<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Own>> { Box::pin(Host::own(self, sql)) }
     fn routines(&self) -> BoxFuture<'_, Result<Routines>> { Box::pin(Host::routines(self)) }
     fn attached(&self) -> BoxFuture<'_, Result<Vec<(String, Attached)>>> { Box::pin(Host::attached(self)) }
+    fn formats(&self) -> BoxFuture<'_, Result<Vec<crate::ext_names::FormatAdded>>> { Box::pin(Host::formats(self)) }
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>> { Box::pin(Host::columns(self, tables)) }
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>> { Box::pin(Host::measure_views(self, sql)) }
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>> {
@@ -119,6 +124,7 @@ impl<'x> Host for dyn Front + 'x {
     fn own(&self, sql: &str) -> impl Future<Output = Result<Own>> + Send { async move { Front::own(self, sql).await } }
     fn routines(&self) -> impl Future<Output = Result<Routines>> + Send { Front::routines(self) }
     fn attached(&self) -> impl Future<Output = Result<Vec<(String, Attached)>>> + Send { Front::attached(self) }
+    fn formats(&self) -> impl Future<Output = Result<Vec<crate::ext_names::FormatAdded>>> + Send { Front::formats(self) }
     fn columns(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<String>>>> + Send { Front::columns(self, tables) }
     fn measure_views(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, Arc<Definition>>>>> + Send { async move { Front::measure_views(self, sql).await } }
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send {
@@ -144,6 +150,8 @@ pub struct Facts<'f> {
     pub views: &'f HashMap<String, String>,
     pub routines: Routines,
     pub outside: Vec<(String, Attached)>,
+    /// The file formats the lake's installed extensions add (`Host::formats`).
+    pub formats: Vec<crate::ext_names::FormatAdded>,
     pub measure_views: Arc<HashMap<String, Arc<Definition>>>,
     /// The text names a measure, or a view with measures (`measures::wanted`), or the fallback dialect read `AS MEASURE`.
     pub measured: bool,
@@ -276,9 +284,10 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let sql: &str = &passes.text(sql)?.into_owned();
     let routines = Host::routines(host).await?;
     let outside = Host::attached(host).await?;
+    let formats = Host::formats(host).await?;
     let named = |n: &String| crate::text::mentions(sql, n);
     let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::expander::FROM_FIRST.is_match(sql) || crate::ext_names::mentions(sql)
-        || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql);
+        || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql) || formats.iter().any(|f| named(&format!("read_{}", f.name)));
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
             Some(apart) => Expanded::of_text(apart),
@@ -306,7 +315,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     // (Postgres's grouping where generic groups otherwise, `grouping.rs`: here, on the tree whichever dialect read, so a
     // page, FROM first and every door group alike, 11-10 audit H3; a node's door grouped text generic reads already)
     let grouped = crate::grouping::wanted(sql) && crate::grouping::regroup(&mut stmts);
-    let facts = Facts { name: Host::name(host), sql, views, routines, outside, measure_views, measured, read_apart, expands: AtomicBool::new(expands) };
+    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands) };
     // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)

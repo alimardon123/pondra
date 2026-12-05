@@ -43,4 +43,10 @@ linux-x64 170800000 61600000
 # 12-05, the train of six on 594211a1's main (run 47457238335): 347,176,336 bytes, its download 101,633,041, 133 KB past the
 # line; each PR alone about 100.1 MB to download (#1199's run 52a7ab80: 100,146,281). The car is 1.5 MB more, the 16 codegen
 # units inlining differently together, as on 11-09 and 12-01. Again about 2%.
-linux-x64-release 354500000 103500000
+# 12-05, #1249 (step 15-6: an installed extension adds a file format): main's own release build, at 10:08 with #1246's
+# client-only change (run 47507799133), is 352,075,152 bytes, its download 103,447,394, 53 KB under the line; at 02:57's
+# line each pull request alone was about 100.1 MB to download, so most of the room went to main's own growth since. #1249
+# alone is 352,570,736 and 103,507,021 (run 47509683570): 495 KB and 60 KB more, an extension's format read and written
+# as the built-in ones are (its reader and writer on the host, COPY's sink to it, its place in the formats' list). Again
+# about 2% over main's own.
+linux-x64-release 359100000 105500000
