@@ -129,6 +129,7 @@ class Column:
 
     __hash__ = None
     _named = False  # (a column or an alias: PySpark names a struct's field after it; any other value is `colN`)
+    _column = False  # (a column's own name, as col("x"), df.x and df["x"] give it, or an alias of one: `_compared`)
 
     def __init__(self, sql, name, sort=None):
         self.sql, self._name, self._sort = sql, name, sort
@@ -185,6 +186,7 @@ class Column:
             raise NotImplementedError(f"alias({', '.join(options)}=…): pondra keeps no column metadata; an alias keeps only the name")
         out = Column(self.sql, names[0] if names else self._name)
         out._named, out._ordered = True, getattr(self, "_ordered", None)
+        _same_sql(self, out)
         _generator(self, out)
         if gen:  # (a generator's columns, named in order once select knows how many it has)
             out._gen_names = names
@@ -346,6 +348,7 @@ def _bind_text(text, names, label=False):
 def _bind_col(c, names):
     out = Column(_bind_text(c.sql, names), _bind_text(c._name, names, label=True), _bind_text(c._sort, names))
     out._named = c._named
+    _same_sql(c, out)
     ordered = getattr(c, "_ordered", None)
     if ordered is not None:
         out._ordered = lambda order: _bind_text(ordered(order), names)
@@ -356,6 +359,13 @@ def _bind_col(c, names):
         src, kind = out._gen
         out._gen = (_bind_text(src, names), kind)
     return out
+
+
+def _same_sql(c, out):
+    """`out`, whose SQL is `c`'s, compared as `c` is (`_compared`): a column's own name, or a literal of the same value."""
+    out._column = c._column
+    if hasattr(c, "_literal_of"):
+        out._literal_of = c._literal_of
 
 
 def _generator(c, out):
@@ -373,10 +383,10 @@ def _col(name):
         return Column("*", "*")
     if _SIMPLE.match(name):  # (its case is the frame's: see _bind_text)
         c = Column(_mark(name), _mark(name))
-        c._named = True
+        c._named = c._column = True
         return c
     c = Column(_name_sql(name), _label(name))
-    c._named = True
+    c._named = c._column = True
     return c
 
 
@@ -402,13 +412,15 @@ def _compared(x, other):
     """`x`'s SQL as Spark compares it with `other` in the session's time zone: the node's spark_compared, which reads text
     or a date compared with a TIMESTAMP as its instant in the zone, as Spark SQL's comparisons and `spark.sql` read it
     (src/sparksql/zones.rs). As it is where no zone is set, where `x` can't be text or a date (a number, a boolean, None,
-    a datetime), where `other` is a literal (no TIMESTAMP column to compare with), or where both are columns."""
+    a datetime), where `other` is a literal (no TIMESTAMP column to compare with), or where both are columns' own names (a
+    join's keys): the rule the node's Spark front applies to SQL text (zones.rs `compared`), on the SQL each side is, so an
+    alias changes nothing (12-05 audit L11: an alias of any value counted as a column here)."""
     from . import functions as F
     import datetime
     z = F._session_zone()
     value = getattr(x, "_literal_of", _NO_VALUE)
     maybe = value is _NO_VALUE or isinstance(value, (str, datetime.date)) and not isinstance(value, datetime.datetime)
-    if z is None or not maybe or hasattr(other, "_literal_of") or getattr(x, "_named", False) and getattr(other, "_named", False):
+    if z is None or not maybe or hasattr(other, "_literal_of") or getattr(x, "_column", False) and getattr(other, "_column", False):
         return x.sql
     return f"spark_compared({x.sql}, {other.sql}, {_literal(z)})"
 
@@ -1124,7 +1136,7 @@ class DataFrame:
             c = Column(f"{self._alias}.{_ident(found)}", found)
         else:
             c = Column(f"{self._alias}.{_name_sql(name)}", inner)
-        c._named = True
+        c._named = c._column = True
         return c
 
     def __dir__(self):

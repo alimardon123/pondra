@@ -2550,7 +2550,10 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    `ddl::create_view`): each JOIN or LEFT JOIN's equalities cover a PRIMARY KEY or UNIQUE of the table or
    view it joins (NOT ENFORCED is enough); a query that joins the view to anything else is refused.
    `harness.py measures`: "refused by name, and nothing made" ('not on a key', 'has no key', 'inside the
-   view').
+   view'). A materialized view with measures (M8a) takes the same check in `Ddl::CreateMaterialized` and keeps
+   its grain's GROUP BY, its default form (`measures::kept`, which the engine asks through the `views::Keeps`
+   registry section): the GROUP BY view's own machinery keeps it, and `View::defined` keeps its query as written
+   for SHOW CREATE, the listings and `pg_matviews` (`View::definition`). tests/forms/measures_materialized.slt.
 348. **A view's key facts are its own entry's, name only its columns, and nothing checks them** (`facts.rs`):
    a stored view's in `StoredView::facts`, a materialized view's in its table's constraints, never enforced;
    set by the statement that makes the view; a `CREATE OR REPLACE VIEW` that drops a column one names is
@@ -2759,13 +2762,15 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    colnames`: Postgres 16's names over psycopg three ways (extended, prepared, simple), the rows as HTTP
    answers them.
 
-400. **The Postgres port remembers an answer as HTTP does, from one definition** (`App::remembers`,
-   `App::remembered`, `pg::answer`): the same statement as bound, at the same catalog version, gets the
-   same answer, and identical statements asking at once share one run. Never inside a transaction, never
-   for what may answer otherwise (`remembers`' list), never for a user granted some tables. An answer
-   over 1 MB is its caller's alone. `harness.py remembered`: one run for five asks from two connections,
-   a commit, a transaction's own write, now() and temporary tables, a setting, parameters in text and
-   binary, a user's grants.
+400. **Every door remembers an answer from one cache** (`App::remembers`, `App::remembered`,
+   `statement::query`): the Postgres port asks phase 5 with `Takes::KeptRows`, so its answer is kept as
+   HTTP's Arrow answer and either door's is the other's. The same statement as bound, at the same catalog
+   version, gets the same answer, and identical statements asking at once share one run. Never inside a
+   transaction, never for what may answer otherwise (`remembers`' list), never under MAX_ROWS; a user
+   granted some tables has its answers kept under its grants' key (`Scope::key`). An answer over 1 MB is
+   its caller's alone. `harness.py remembered`: one run for five asks from two connections, one run for
+   HTTP's Arrow and the port, a commit, a transaction's own write, now() and temporary tables, a setting,
+   parameters in text and binary, a user's grants.
 401. **An INSERT's literal rows are DataFusion's, without its planner** (`literals.rs`, from `write::rows_of`):
    a `VALUES` of literals, casts of them and the statement's time functions is built as the planner would
    build it (its own `sql_to_expr` and `simplify`, one start time a statement, the session's
@@ -3498,7 +3503,7 @@ python3 tools/harness.py constraints    # UNIQUE from every door and three nodes
 python3 tools/harness.py pkey           # a plain INSERT of a held key: 23505 at every door, two nodes at once, transactions and savepoints, upserts still upsert, CTAS, pondra sql
 python3 tools/harness.py returning      # INSERT/UPDATE/DELETE … RETURNING at every door == Postgres: ORMs (Django, SQLAlchemy), keys, UNIQUE, upserts, transactions, a follower, jobs (55000), grants (42501)
 python3 tools/harness.py colnames       # the Postgres port names answer columns as Postgres 16 does, three protocols, rows == HTTP's
-python3 tools/harness.py remembered     # the Postgres port's remembered answers: once for identical asks, a commit, transactions, now(), temp tables, settings, grants
+python3 tools/harness.py remembered     # the Postgres port's remembered answers: once for identical asks, a commit, transactions, now(), temp tables, settings, grants, one cache with HTTP's Arrow
 python3 tools/harness.py reached        # a reader's temporary secret reaches only public addresses (names as they resolve, redirects); scopes on a boundary
 python3 tools/harness.py sqla           # Postgres's catalog over HTTP (?catalog=postgres) == the port's; a user's grants in pg_class and information_schema
 python3 tools/sqla_check.py --bin <pondra> --lib <pondra_lib> [--postgres <url>]   # SQLAlchemy (ORM, Core, inspector, pandas, Alembic) and pondra.dbapi on every door == Postgres 16
