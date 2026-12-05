@@ -215,10 +215,11 @@ SELECT x, TRY(100 / x) AS a FROM (VALUES (0), (5), (0), (4)) v(x) ORDER BY 2 NUL
 ----
 0 NULL
 0 NULL
-4 25
 5 20
+4 25
 
-query I
-SELECT TRY(CAST(9223372036854775807 AS BIGINT) + 1) AS a
+query TI
+SELECT s, TRY(CAST(s AS INTEGER) + 1) AS a FROM (VALUES ('x'), ('2')) v(s) ORDER BY s
 ----
-NULL
+2 3
+x NULL

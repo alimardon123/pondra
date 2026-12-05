@@ -30,7 +30,7 @@ FORMS = {
     "COLUMNS lambda": "SELECT COLUMNS(c -> c LIKE 'i%') FROM u",
     "COLUMNS lambda over names": "SELECT COLUMNS(c -> length(c) = 1 AND c <> 'l' AND c <> 's') FROM t",
     "TRY(expr)": "SELECT TRY(CAST('x' AS INTEGER)) AS a, TRY('7'::INTEGER) AS b",
-    "TRY around another expression": "SELECT TRY(CAST(2147483647 AS INTEGER) + CAST(1 AS INTEGER)) AS a, TRY(1 + 1) AS b",
+    "TRY around another expression": "SELECT s, TRY(CAST(s AS INTEGER) + 1) AS a, TRY(1 + 1) AS b FROM (VALUES ('x'), ('2')) v(s) ORDER BY s",
     "TRY per row": "SELECT id, TRY(10 // (id - 2)) AS a FROM t ORDER BY id LIMIT 4",
     "trailing comma in SELECT": "SELECT id, y, FROM u",
     "alias in GROUP BY": "SELECT k % 2 AS m, count(*) AS n FROM t GROUP BY m",

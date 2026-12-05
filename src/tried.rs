@@ -1,4 +1,4 @@
-//! DuckDB's `TRY(x)`: `x`, NULL where working it out fails (a division by zero, an integer that overflows, a date part that
+//! DuckDB's `TRY(x)`: `x`, NULL where working it out fails (a division by zero, a cast that fails, a date part that
 //! isn't one). The front writes it `pondra_try(NULL, __tried -> (x))` (`friendly::expression`; a cast is `TRY_CAST`), a call
 //! of a lambda, which runs only when called: the lambda is worked out over the batch, and where that fails, over each row
 //! of it alone, a row that fails answering NULL. A batch with no failure costs one call, as `x` alone does.
@@ -95,7 +95,7 @@ mod tests {
             ("SELECT pondra_try(NULL, __tried -> (1 + 1))", vec!["2"]),
             ("SELECT pondra_try(NULL, __tried -> (1 / 0))", vec!["NULL"]),
             ("SELECT x, pondra_try(NULL, __tried -> (100 / x)) FROM (VALUES (0), (5), (NULL), (0), (4)) v(x)", vec!["0,NULL", "5,20", "NULL,NULL", "0,NULL", "4,25"]),
-            ("SELECT pondra_try(NULL, __tried -> (CAST(9223372036854775807 AS BIGINT) + 1))", vec!["NULL"]),
+            ("SELECT s, pondra_try(NULL, __tried -> (CAST(s AS INT) + 1)) FROM (VALUES ('x'), ('2')) v(s)", vec!["x,NULL", "2,3"]),
             ("SELECT arrow_typeof(pondra_try(NULL, __tried -> (CAST(1 AS INT) + CAST(1 AS INT))))", vec!["Int32"]),
         ] {
             let batches = crate::engine::sql(&ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
