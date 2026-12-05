@@ -668,6 +668,16 @@ fn levels_there(c: &Change, name: &str, has: &dyn Fn(&str) -> bool) -> Result<()
     Ok(())
 }
 
+/// What a query that reads `name` is told when its own tags hold `deprecated` (`ALTER TABLE t SET TAG deprecated = 'use
+/// orders_v2'`, semantic S3-7's third check): `orders_old is tagged deprecated: use orders_v2`, the tag's value after the
+/// colon where it has one. None for an object not so tagged.
+pub fn deprecated(name: &str, about: &About) -> Option<String> {
+    crate::store::tags(about).find(|(t, _)| t.eq_ignore_ascii_case("deprecated")).map(|(_, said)| match said.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(said) => format!("{name} is tagged deprecated: {said}"),
+        None => format!("{name} is tagged deprecated"),
+    })
+}
+
 /// What an object means, kept through a replace of it (`CREATE OR REPLACE`): a hierarchy or a time column that names a
 /// column it no longer has goes.
 pub fn kept(mut own: About, has: &dyn Fn(&str) -> bool) -> About {
@@ -1168,6 +1178,16 @@ mod tests {
         &Key { name: "hierarchy", holds: Holds::Levels, about: "", on: &[Part::Table, Part::View], later: None },
         &Key { name: "over_time", holds: Holds::Text, about: "", on: &[Part::Column], later: Some("later") },
     ];
+
+    /// A table or view tagged `deprecated` is told of by name, with the tag's value where it has one (semantic S3-7).
+    #[test]
+    fn a_deprecated_tag_is_told_with_its_value() {
+        let tagged = |t: serde_json::Value| About::from([(TAGS.to_string(), t)]);
+        assert_eq!(deprecated("orders_old", &tagged(j!({"deprecated": "use orders_v2"}))).as_deref(), Some("orders_old is tagged deprecated: use orders_v2"));
+        assert_eq!(deprecated("t", &tagged(j!({"deprecated": null, "domain": "sales"}))).as_deref(), Some("t is tagged deprecated"));
+        assert_eq!(deprecated("t", &tagged(j!({"certified": null}))), None);
+        assert_eq!(deprecated("t", &About::new()), None);
+    }
 
     /// `x AS name WITH (…)` and `AS MEASURE m WITH (…)` in a view's definition: the hook reads the list into the alias,
     /// CREATE VIEW takes it back out (`inline`) and reads it against the keys; anywhere else it is refused (`placed`).
