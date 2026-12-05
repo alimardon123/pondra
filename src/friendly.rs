@@ -61,7 +61,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
         "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
         "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "array_aggregate",
-        "array_aggr", "list_count", "list_min", "list_avg", "list_product", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "grouping_id",
+        "array_aggr", "list_count", "list_min", "list_avg", "list_product", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "struct_update", "grouping_id",
         "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "to_varchar", "div0", "dayname", "n_unique", "xor", "try",
     ];
     forms.extend(tables);
@@ -170,7 +170,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|age|struct_insert|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique|grouping_id|xor|try)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique|grouping_id|xor|try)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -2545,15 +2545,15 @@ fn expression(e: &mut Expr) -> Result<()> {
                     ensure!(!fields.is_empty(), "struct_pack(name := value, …): a struct has at least one field");
                     *e = grouped(expr(&format!("named_struct({})", fields.join(", ")))?);
                 }
-                // (DuckDB's `struct_insert(s, b := 2)`: each name a literal, `struct_insert(s, 'b', 2)`, as the function takes it)
-                ("struct_insert", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
+                // (DuckDB's `struct_insert(s, b := 2)` and `struct_update(s, b := 2)`: each name a literal, `struct_insert(s, 'b', 2)`, as the function takes it)
+                ("struct_insert" | "struct_update", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
                     let FunctionArguments::List(l) = &f.args else { unreachable!() };
                     let parts = l.args.iter().enumerate().map(|(i, x)| match (i, x) {
                         (0, FunctionArg::Unnamed(FunctionArgExpr::Expr(s))) => Ok(s.to_string()),
                         (_, FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. }) if i > 0 => Ok(format!("{}, {v}", quote(&name.value))),
-                        _ => Err(crate::codes::coded("42601", "struct_insert(s, name := value, …): the struct first, then each field a named argument")),
+                        _ => Err(crate::codes::coded("42601", format!("{n}(s, name := value, …): the struct first, then each field a named argument"))),
                     }).collect::<Result<Vec<_>>>()?;
-                    *e = grouped(expr(&format!("struct_insert({})", parts.join(", ")))?);
+                    *e = grouped(expr(&format!("{n}({})", parts.join(", ")))?);
                 }
                 // (DuckDB's dates and patterns, and the part-first DATEDIFF and DATEADD of Snowflake and SQL Server: `dates`)
                 ("strftime" | "strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "timestampadd" | "timeadd", _) => {
@@ -3890,6 +3890,7 @@ mod tests {
         assert!(struct_stars(&select("SELECT d.* FROM (SELECT 1 AS a) AS d")).is_empty());
         assert!(wanted("SELECT s.* FROM t"));
         assert_eq!(call("struct_insert(s, b := 2, \"C\" := 'x')").unwrap(), "struct_insert(s, 'b', 2, 'C', 'x')");
+        assert_eq!(call("struct_update(s, b := 2)").unwrap(), "struct_update(s, 'b', 2)");
         assert_eq!(call("struct_insert(s, 'b', 2)").unwrap(), "struct_insert(s, 'b', 2)");
     }
 
