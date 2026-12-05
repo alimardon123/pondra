@@ -204,5 +204,21 @@ SELECT CAST(TRY(CAST('x' AS INTEGER)) AS VARCHAR) AS a, TRY(CAST('3' AS INTEGER)
 ----
 NULL 3
 
-statement error 0A000 TRY_CAST
-SELECT TRY(1 + 1) AS a
+# TRY(x) around anything but a cast: x, NULL in each row where working it out fails
+query II
+SELECT TRY(1 + 1) AS a, TRY(1 / 0) AS b
+----
+2 NULL
+
+query II
+SELECT x, TRY(100 / x) AS a FROM (VALUES (0), (5), (0), (4)) v(x) ORDER BY 2 NULLS FIRST, 1
+----
+0 NULL
+0 NULL
+4 25
+5 20
+
+query I
+SELECT TRY(CAST(9223372036854775807 AS BIGINT) + 1) AS a
+----
+NULL

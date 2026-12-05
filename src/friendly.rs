@@ -2487,12 +2487,13 @@ fn expression(e: &mut Expr) -> Result<()> {
                 }
             }
             match (n.as_str(), a.len()) {
-                // (DuckDB's `TRY(x)`, NULL where x fails: around a cast, as it is mostly written, TRY_CAST)
+                // (DuckDB's `TRY(x)`, NULL where x fails: around a cast, as it is mostly written, TRY_CAST; around anything else,
+                // a lambda `tried::Tried` works out row by row where the batch fails)
                 ("try", 1) if f.name.0.len() == 1 && f.over.is_none() => match a[0] {
                     Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: x, data_type, array, format } => {
                         *e = Expr::Cast { kind: CastKind::TryCast, expr: x.clone(), data_type: data_type.clone(), array: *array, format: format.clone() };
                     }
-                    _ => return Err(crate::codes::coded("0A000", "TRY(…) takes a cast here: TRY(CAST(x AS t)) is TRY_CAST(x AS t), NULL where the cast fails; Pondra has no NULL-on-error for other expressions")),
+                    x => *e = grouped(expr(&format!("pondra_try(NULL, __tried -> ({x}))"))?),
                 },
                 ("max_by" | "arg_max" | "min_by" | "arg_min", 2) => {
                     ensure!(f.over.is_none(), "{n}(…) OVER (…): first_value(a) OVER (… ORDER BY b DESC) is the window's form");
@@ -3522,7 +3523,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
 // ---------------------------------------------------------------- lambdas
 
 /// The higher-order functions, by every name they go by: their second argument is a lambda.
-const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first"];
+const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "pondra_try"];
 
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
@@ -4163,6 +4164,14 @@ mod tests {
         let SetExpr::Select(s) = &*q.body else { panic!("a select") };
         let SelectItem::UnnamedExpr(e) = &s.projection[0] else { panic!("an item") };
         assert!(matches!(columns_call(e), Some(Pattern::Names(n)) if n == ["a", "b"]));
+    }
+
+    /// DuckDB's `TRY(x)`: a cast is TRY_CAST; anything else a lambda of `tried`'s, which the planner reads as one.
+    #[test]
+    fn a_try_is_a_try_cast_or_a_lambda_worked_out_row_by_row() {
+        let t = text("SELECT TRY(CAST(s AS INT)) AS a, TRY(100 / x) AS b FROM t").unwrap().to_string();
+        assert!(t.contains("TRY_CAST(s AS INT) AS a") && t.contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
+        assert!(lambdas(&t).unwrap().to_string().contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
     }
 
     #[test]
