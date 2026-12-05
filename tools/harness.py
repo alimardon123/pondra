@@ -27485,7 +27485,7 @@ def measures():
         and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
-        ("ALTER VIEW meant ALTER COLUMN revenue SET (over_time = 'last')", "S3"),
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (private = 'true')", "S3"),
         ("ALTER TABLE meant ALTER COLUMN revenue SET (label = 'x')", "is a view: ALTER VIEW"),
         ("ALTER VIEW meant ALTER COLUMN nothing SET (label = 'x')", "has no column nothing"),
     ]
@@ -27592,7 +27592,7 @@ def measures():
         ("CREATE VIEW said_l (s) AS SELECT status AS st WITH (label = 'x') FROM orders", "in a list after its name"),
         ("CREATE VIEW said_k AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
         ("CREATE VIEW said_h AS SELECT status AS s WITH (hierarchy = 's') FROM orders", "a column's meaning takes"),
-        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (over_time = 'last') FROM orders", "S3"),
+        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (private = 'true') FROM orders", "S3"),
     ]
     inline_refused = [http(s) for s, _ in inline_refusals]
     none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mk', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
@@ -28195,6 +28195,104 @@ def measures():
         b_ms.append(ms(at_named(at_h)))
     info["at_timing_ms"] = {"at": round(median(a_ms), 2), "hand": round(median(b_ms), 2)}
     checks["AT: share of the total costs what the query written by hand costs"] = median(a_ms) <= median(b_ms) * 1.5 + 5
+
+    # 21. the time column and its calendar (S3-3): a view whose day has gaps in its rows. With `time = 'day'`, a running
+    # and a rolling total take their days from the calendar, so a day with no rows is a row; pondra.calendar lists them.
+    q("CREATE TABLE cal_o (ordered_at TIMESTAMP, region VARCHAR, amount DOUBLE)")
+    q("INSERT INTO cal_o VALUES ('2026-02-01 09:00', 'north', 10), ('2026-02-01 18:00', 'south', 4), ('2026-02-04 10:00', 'north', 30), "
+      "('2026-02-07 11:00', 'south', 6), ('2026-02-07 12:00', 'north', 1)")
+    q("CREATE VIEW cal_v AS SELECT ordered_at::date AS day, region, sum(amount) AS MEASURE revenue FROM cal_o")
+    no_time_yet = answer_or_error("SELECT count(*) AS n FROM (SELECT day, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS r FROM cal_v GROUP BY day)")
+    time_set = http("ALTER VIEW cal_v SET (time = 'day')")
+    CAL = "(SELECT CAST(unnest(generate_series(DATE '2026-02-01', DATE '2026-02-07', INTERVAL '1 day')) AS DATE) AS day)"
+    cal_pairs = {
+        "a running total over every day, the days with no rows too": (
+            "SELECT day, MEASURE(revenue) AS r, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM cal_v GROUP BY day",
+            f"SELECT c.day, d.r, sum(o.amount) AS running FROM {CAL} c "
+            f"LEFT JOIN (SELECT ordered_at::date AS day, sum(amount) AS r FROM cal_o GROUP BY 1) d ON d.day = c.day "
+            f"LEFT JOIN cal_o o ON o.ordered_at::date <= c.day GROUP BY c.day, d.r"),
+        "a rolling three days by region, each region over every day": (
+            "SELECT region, day, MEASURE(revenue) AT (WHERE region = CURRENT region AND day BETWEEN CURRENT day - INTERVAL '2 days' AND CURRENT day) AS r3 "
+            "FROM cal_v GROUP BY region, day",
+            f"SELECT g.region, c.day, sum(o.amount) AS r3 FROM {CAL} c CROSS JOIN (SELECT DISTINCT region FROM cal_o) g "
+            f"LEFT JOIN cal_o o ON o.region = g.region AND o.ordered_at::date BETWEEN c.day - INTERVAL '2 days' AND c.day GROUP BY g.region, c.day"),
+    }
+    cal_got = {k: (answer_or_error(m), q(h)) for k, (m, h) in cal_pairs.items()}
+    calendar_rows = answer_or_error("SELECT day FROM pondra.calendar(cal_v) ORDER BY day")
+    calendar_months = answer_or_error("SELECT * FROM pondra.calendar(cal_v, 'month')")
+    cal_shown = definition("SHOW CREATE VIEW cal_v")
+    cal_refusals = [
+        ("ALTER VIEW cal_v SET (time = 'week')", "week"),
+        ("SELECT * FROM pondra.calendar(sales)", "has no time column: ALTER VIEW sales SET (time = 'day')"),
+        ("SELECT * FROM pondra.calendar(cal_v, 'fortnight')", "no grain 'fortnight'"),
+    ]
+    cal_refused = [http(s) for s, _ in cal_refusals]
+    info["calendar"] = {"before": no_time_yet, "set": time_set, "got": {k: [m if isinstance(m, str) else m[:4], h[:4]] for k, (m, h) in cal_got.items()},
+                        "rows": calendar_rows, "months": calendar_months, "shown": cal_shown, "refused": [[c, t[:200]] for c, t in cal_refused]}
+    checks["calendar: before a time column, a running total's days are the rows' (3)"] = isinstance(no_time_yet, list) and no_time_yet[0]["n"] == 3
+    cal_keys = {"a running total over every day, the days with no rows too": ["day", "r", "running"],
+                "a rolling three days by region, each region over every day": ["region", "day", "r3"]}
+    for k, (m, h) in cal_got.items():
+        checks[f"calendar: {k}, as written by hand"] = isinstance(m, list) and len(m) == len(h) > 0 and same(m, h, cal_keys[k])
+    checks["calendar: pondra.calendar lists each day from the first row's to the last's, and a grain of its own"] = \
+        time_set[0] == 200 and isinstance(calendar_rows, list) and [str(r["day"])[:10] for r in calendar_rows] == [f"2026-02-0{i}" for i in range(1, 8)] \
+        and isinstance(calendar_months, list) and len(calendar_months) == 1
+    checks["calendar: SHOW CREATE VIEW writes the time column back"] = isinstance(cal_shown, str) and "time = 'day'" in cal_shown
+    checks["calendar: a time column that isn't the view's, a view without one, a grain that isn't one: refused by name"] = \
+        all(400 <= st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(cal_refused, cal_refusals))
+
+    # 22. semi-additive measures (S3-4): a balance is its value at the group's last day, not the sum over every day; 'first'
+    # and 'avg' likewise, said inline or by ALTER; grouped by the day it is the day's sum. Each equal to the query written by
+    # hand, on one node and spread over three; SHOW CREATE writes it back; refused by name without a time column.
+    q("CREATE TABLE bal_o (day DATE, account VARCHAR, region VARCHAR, amount DOUBLE)")
+    q("INSERT INTO bal_o VALUES ('2026-03-01', 'a1', 'north', 100), ('2026-03-01', 'a2', 'north', 50), ('2026-03-01', 'a3', 'south', 10), "
+      "('2026-03-02', 'a1', 'north', 120), ('2026-03-02', 'a3', 'south', 20), ('2026-03-03', 'a3', 'south', 30)")
+    q("CREATE VIEW bal_v AS SELECT day, region, account, sum(amount) AS MEASURE balance WITH (over_time = 'last'), sum(amount) AS MEASURE opening, "
+      "sum(amount) AS MEASURE average, count(*) AS MEASURE n FROM bal_o")
+    semi_set = [http("ALTER VIEW bal_v ALTER COLUMN opening SET (over_time = 'first')"), http("ALTER VIEW bal_v ALTER COLUMN average SET (over_time = 'avg')")]
+    semi_untimed = http("SELECT region, balance FROM bal_v GROUP BY region")
+    semi_time = http("ALTER VIEW bal_v SET (time = 'day')")
+    PER_DAY = "(SELECT region, day, sum(amount) AS v FROM bal_o GROUP BY region, day)"
+    semi_pairs = {
+        "each region's balance at its own last day, opening at its first, the average over its days": (
+            "SELECT region, balance, opening, average, n FROM bal_v GROUP BY region",
+            f"SELECT e.region, l.v AS balance, f.v AS opening, a.average, a.n FROM (SELECT region, max(day) AS last_day, min(day) AS first_day FROM {PER_DAY} p GROUP BY region) e "
+            f"JOIN {PER_DAY} l ON l.region = e.region AND l.day = e.last_day JOIN {PER_DAY} f ON f.region = e.region AND f.day = e.first_day "
+            "JOIN (SELECT region, avg(v) AS average, sum(c) AS n FROM (SELECT region, day, sum(amount) AS v, count(*) AS c FROM bal_o GROUP BY region, day) x GROUP BY region) a ON a.region = e.region"),
+        "the whole view's last day beside each region's": (
+            "SELECT region, balance, MEASURE(balance) AT (ALL region) AS total FROM bal_v GROUP BY region",
+            f"SELECT p.region, p.v AS balance, t.total FROM {PER_DAY} p JOIN (SELECT region, max(day) AS d FROM bal_o GROUP BY region) m ON m.region = p.region AND m.d = p.day "
+            "CROSS JOIN (SELECT sum(amount) AS total FROM bal_o WHERE day = (SELECT max(day) FROM bal_o)) t"),
+        "grouped by the day, the day's sum": (
+            "SELECT day, balance, opening FROM bal_v GROUP BY day",
+            "SELECT day, sum(amount) AS balance, sum(amount) AS opening FROM bal_o GROUP BY day"),
+        "the query's WHERE first: the last day before the 3rd": (
+            "SELECT region, balance FROM bal_v WHERE day < DATE '2026-03-03' GROUP BY region",
+            "SELECT region, sum(amount) AS balance FROM bal_o WHERE day = DATE '2026-03-02' GROUP BY region"),
+    }
+    semi_got = {k: (answer_or_error(m), q(h)) for k, (m, h) in semi_pairs.items()}
+    semi_spread = {k: (_try(lambda m=m: q(m, "/sql?spread=0")), _try(lambda m=m: q(m, "/sql?spread=1"))) for k, (m, _) in semi_pairs.items()}
+    semi_shown = definition("SHOW CREATE VIEW bal_v")
+    semi_option = answer_or_error("SELECT holds, later FROM pondra.about_options WHERE option = 'over_time'")
+    semi_ossie = definition("SHOW CREATE VIEW bal_v WITH (format = 'ossie')")
+    semi_refusals = [
+        ("ALTER VIEW bal_v ALTER COLUMN balance SET (over_time = 'sum')", "one of 'last', 'first' or 'avg'"),
+    ]
+    semi_refused = [http(s) for s, _ in semi_refusals]
+    info["semi"] = {"set": semi_set, "untimed": [semi_untimed[0], semi_untimed[1][:200]], "time": semi_time,
+                    "got": {k: [m if isinstance(m, str) else m[:4], h[:4]] for k, (m, h) in semi_got.items()},
+                    "shown": semi_shown, "option": semi_option, "ossie": semi_ossie, "refused": [[c, t[:200]] for c, t in semi_refused]}
+    checks["semi-additive: over_time said inline and by ALTER; before the view has a time column, a balance is refused by name (42P17)"] = \
+        all(st_code == 200 for st_code, _ in semi_set) and 400 <= semi_untimed[0] != 500 and "has no time column" in semi_untimed[1] and semi_time[0] == 200
+    for k, (m, h) in semi_got.items():
+        checks[f"semi-additive: {k}, as written by hand"] = isinstance(m, list) and len(m) == len(h) > 0 and same(m, h)
+    checks["semi-additive: spread over three nodes == one node"] = all(isinstance(a, list) and isinstance(b, list) and same(a, b) for a, b in semi_spread.values())
+    checks["semi-additive: SHOW CREATE VIEW writes over_time back; pondra.about_options lists it, not for later; a word it doesn't take refused by name"] = \
+        isinstance(semi_shown, str) and "over_time = 'last'" in semi_shown and "over_time = 'first'" in semi_shown \
+        and isinstance(semi_option, list) and [(r.get("holds"), r.get("later")) for r in semi_option] == [("one of 'last', 'first' or 'avg'", None)] \
+        and all(400 <= st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(semi_refused, semi_refusals))
+    checks["semi-additive: Ossie leaves a balance out of its metrics and says so at the head; n, which adds, is a metric"] = \
+        isinstance(semi_ossie, str) and "# left out: measure balance of bal_v" in semi_ossie and "- name: balance" not in semi_ossie and "- name: n" in semi_ossie
 
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
