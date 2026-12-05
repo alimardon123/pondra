@@ -928,7 +928,7 @@ struct Friendly {
     orders: Vec<Option<usize>>,
     selects: Vec<Option<Vec<Column>>>,
     names: Vec<Vec<Option<String>>>,
-    /// Each enclosing select's FROM items, as text, and whether each is a LATERAL subquery (parallel to `selects`).
+    /// Each enclosing select's FROM tables and subqueries (a join's too), as text, and whether each is LATERAL (parallel to `selects`).
     froms: Vec<Vec<(String, bool)>>,
     /// The enclosing FROM items' columns that a select's later alias must lose to (parallel to `selects`).
     outer: Vec<Vec<Column>>,
@@ -1204,8 +1204,9 @@ impl VisitorMut for Friendly {
             _ => None,
         }).collect());
         let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty();
-        let items: Vec<(String, bool)> = s.from.iter().map(|t| (t.to_string(), lateral_item(t))).collect();
-        let from = items.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(", ");
+        let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
+        let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
                 let probe = self.over(format!("SELECT * FROM {from} LIMIT 0"));
@@ -2814,14 +2815,10 @@ fn shallow_names(e: &Expr) -> Vec<String> {
     n.0
 }
 
-/// Whether a FROM item holds a LATERAL subquery (its own, or one of its joins').
-fn lateral_item(t: &TableWithJoins) -> bool {
-    std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)).any(|r| matches!(r, TableFactor::Derived { lateral: true, .. }))
-}
-
-/// The FROM items (as text) of an enclosing select that a select written as `inner` can read: all of them when `inner` is not in
-/// one (it is in the select's list or WHERE), those before its item when that is a LATERAL subquery, none when a plain subquery
-/// holds it (it reads no FROM item of its enclosing select, as in DuckDB).
+/// The FROM items (as text: each table or subquery, a join's too) of an enclosing select that a select written as `inner` can
+/// read: all of them when `inner` is not in one (it is in the select's list or WHERE), those before its item when that is a
+/// LATERAL subquery (`t, LATERAL (…)` and `t CROSS JOIN LATERAL (…)` alike), none when a plain subquery holds it (it reads no
+/// FROM item of its enclosing select, as in DuckDB).
 fn scope_items<'a>(froms: &'a [(String, bool)], inner: &str) -> Vec<&'a str> {
     match froms.iter().position(|(t, _)| t.contains(inner)) {
         None => froms.iter().map(|(t, _)| t.as_str()).collect(),

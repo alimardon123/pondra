@@ -35,18 +35,25 @@ SELECT x * 10 AS big FROM f WHERE big > 20 ORDER BY big
 ----
 50
 
-# 12-05 audit L7, L10: a later alias in a LATERAL loses to the outer FROM's column (Postgres reads the inner `total` as lt.total, so n is 6),
-# and a DESCRIBE after a comment answers DuckDB's six columns
+# 12-05 audit L7, L10: a later alias in a LATERAL loses to the outer FROM's column, as Postgres reads it (the inner `total`
+# is lt.total, so n is 6, never the alias's 2). DataFusion can't yet plan an outer column in a LATERAL's select list, so
+# that is refused (0A000) rather than answered 2. And a DESCRIBE after a comment answers DuckDB's six columns
 statement ok
 CREATE TABLE lt (total INT)
 
 statement ok
 INSERT INTO lt VALUES (5)
 
-query I
+statement error 0A000
 SELECT x.n FROM lt, LATERAL (SELECT 1 AS total, total + 1 AS n) x
+
+statement error 0A000
+SELECT x.n FROM lt CROSS JOIN LATERAL (SELECT 1 AS total, total + 1 AS n FROM (VALUES (0)) v(z)) x
+
+query I
+SELECT x.n FROM lt, LATERAL (SELECT 1 AS one, one + 1 AS n) x
 ----
-6
+2
 
 query TTTTTT
 -- note
