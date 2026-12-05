@@ -1162,15 +1162,33 @@ async fn put_once(lake: &Lake, path: &str, bytes: Vec<u8>) -> Result<()> {
 /// A table nobody loads costs nothing. Refused (`Unserved`): a table `unserved` names.
 async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>> {
     let Some(meta) = lake.table_meta_if(table).await? else { return Ok(None) };
-    if let Some(why) = unserved(&meta) {
+    derive(lake, table, &meta, true).await
+}
+
+/// The objects the current version of a table served from its record names (`derived`): those the daily sweep keeps of
+/// its `d-` objects (`tier::sweep`). None for a table not served so.
+pub(crate) async fn derived_objects(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Vec<String>> {
+    if unserved(meta).is_some() || is_published(lake, table).await? {
+        return Ok(vec![]);
+    }
+    let Some((st, _)) = derive(lake, table, meta, false).await? else { return Ok(vec![]) };
+    let dir = metadata_dir(meta.folder(table));
+    let avros = st.manifests.values().chain(st.more.values().flatten()).chain(&st.inline).map(|a| a.path.clone());
+    let lists = st.snapshots.iter().flat_map(|(s, l)| [l.clone(), format!("{dir}/d-{}.metadata.json", s["snapshot-id"])]);
+    Ok(avros.chain(lists).collect())
+}
+
+/// `derived`, of the table's record `meta`; `write`: its objects written (else only named, nothing kept).
+async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Result<Option<(Published, Value)>> {
+    if let Some(why) = unserved(meta) {
         return Err(Unserved(format!("the Iceberg catalog serves {table} once it publishes Iceberg: {why}")).into());
     }
-    let (Some(fields), Some(parts)) = (fields(&meta), publishable(lake, &meta).await?) else { return Ok(None) }; // (`unserved` refuses either)
-    let (folder, layout) = (meta.folder(table), Layout::of(&meta));
-    let (dir, here, shape) = (metadata_dir(folder), lake.full(&format!("data/{folder}")), shape_of(&fields, &layout, &meta));
+    let (Some(fields), Some(parts)) = (fields(meta), publishable(lake, meta).await?) else { return Ok(None) }; // (`unserved` refuses either)
+    let (folder, layout) = (meta.folder(table), Layout::of(meta));
+    let (dir, here, shape) = (metadata_dir(folder), lake.full(&format!("data/{folder}")), shape_of(&fields, &layout, meta));
     let uuid = crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg");
     let schema = schema_of(fields, &layout);
-    let framed = frame(lake, folder, &uuid, &schema, &layout, &meta);
+    let framed = frame(lake, folder, &uuid, &schema, &layout, meta);
     // (what the version holds: where, its shape and frame, and its files)
     let mut inline = String::new();
     for f in &parts.inline {
@@ -1196,7 +1214,13 @@ async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>>
     if let Some(hit) = lock(&kept.tables) {
         return Ok(Some((*hit).clone()));
     }
-    let (cols, none) = (columns(&meta), BTreeMap::new());
+    let (cols, none) = (columns(meta), BTreeMap::new());
+    let put = async |path: &str, bytes: Vec<u8>| -> Result<()> {
+        match write {
+            true => put_once(lake, path, bytes).await,
+            false => Ok(()),
+        }
+    };
     // (a manifest of ours, or the inline files, as Iceberg manifests: one a spec, its data then its deletes)
     let made = async |key: &[u8], files: &[DataFile]| -> Result<Vec<Avro>> {
         let mut by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
@@ -1209,7 +1233,7 @@ async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>>
             for content in [0, 1].into_iter().filter(|c| *c == 0 || files.iter().any(|f| !f.deletes.is_empty())) {
                 let path = derived_name(&dir, &[key, here.as_bytes(), shape_s.as_bytes(), spec.to_string().as_bytes()], &format!("-m{content}.avro"));
                 let (a, body, _) = manifest_of(lake, path, &schema, &layout, spec, &cols, (1, 1), &files, content, &none)?;
-                put_once(lake, &a.path, body).await?;
+                put(&a.path, body).await?;
                 out.push(a);
             }
         }
@@ -1223,7 +1247,9 @@ async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>>
             Some(a) => a,
             None => {
                 let a = Arc::new(made(m.path.as_bytes(), &crate::manifest::files(lake, m).await?).await?);
-                kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, a.clone());
+                if write {
+                    kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, a.clone());
+                }
                 a
             }
         };
@@ -1247,15 +1273,17 @@ async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>>
     let summary = json!({"operation": "append", "added-data-files": files.to_string(), "total-data-files": files.to_string(), "total-records": rows.to_string()});
     let snapshot = json!({"snapshot-id": print, "sequence-number": 1, "timestamp-ms": now, "manifest-list": lake.full(&list), "schema-id": 0, "summary": summary});
     st.snapshots = vec![(snapshot.clone(), list.clone())];
-    put_once(lake, &list, list_bytes(lake, &st, &snapshot)).await?;
+    put(&list, list_bytes(lake, &st, &snapshot)).await?;
     // (its metadata file: the first node's to load the version, its time that node's; a client reads the answer's)
     let metadata = metadata_of(lake, folder, &framed, 1, now, &st.snapshots);
     let path = format!("{dir}/d-{print}.metadata.json");
-    put_once(lake, &path, metadata.to_string().into_bytes()).await?;
+    put(&path, metadata.to_string().into_bytes()).await?;
     st.frame = Some(framed);
     let out = json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}});
     let both = Arc::new((st, out));
-    kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, both.clone()));
+    if write {
+        kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, both.clone()));
+    }
     Ok(Some((*both).clone()))
 }
 

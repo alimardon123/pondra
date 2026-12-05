@@ -1460,10 +1460,10 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
         tables.extend(d.deleted.map(|m| (format!("t/{}", crate::sys::deleted(&n)), m)));
     }
     // (a folder's files are listed by its table, a table kept under its old name's, and its clones)
-    let mut folders: std::collections::HashMap<String, Vec<&TableMeta>> = Default::default();
+    let mut folders: std::collections::HashMap<String, Vec<(&str, &TableMeta)>> = Default::default();
     for (k, m) in &tables {
         for f in std::iter::once(m.folder(&k[2..])).chain(m.shares.iter().map(String::as_str)) {
-            folders.entry(key(&format!("data/{f}"))).or_default().push(m);
+            folders.entry(key(&format!("data/{f}"))).or_default().push((&k[2..], m));
         }
     }
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
@@ -1478,6 +1478,9 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     for part in due {
         // A Bloom filter of the paths in use there, sized for them (a few megabytes for a million files: ADR-013).
         let named = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
+        // (the Iceberg objects a load of a table served from its record wrote, `d-…` under its metadata/: those of versions
+        // before the current one go, as anything else not in use does, `iceberg::derived_objects`; none while that fails)
+        let mut derived_kept = false;
         let used = match (part.as_str(), folders.get(&part)) {
             ("log", _) => {
                 let segments = lake.cat.segments("s/", "s0").await?;
@@ -1486,8 +1489,12 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
                 used
             }
             (_, Some(all)) => {
-                let mut used = Seen::of(all.iter().map(|m| m.files.len() + m.versions.len() + m.garbage.len() + m.garbage_deletes.len() + m.sealed.as_ref().map_or(0, |s| s.files as usize) + 64).sum());
-                for m in all {
+                let mut used = Seen::of(all.iter().map(|(_, m)| m.files.len() + m.versions.len() + m.garbage.len() + m.garbage_deletes.len() + m.sealed.as_ref().map_or(0, |s| s.files as usize) + 64).sum());
+                for (name, m) in all {
+                    match crate::iceberg::derived_objects(lake, name, m).await {
+                        Ok(objects) => objects.iter().for_each(|p| used.add(&key(p))),
+                        Err(_) => derived_kept = true,
+                    }
                     for manifest in crate::manifest::list(lake, m).await? {
                         crate::manifest::files(lake, &manifest).await?.iter().flat_map(named).for_each(|p| used.add(&key(&p)));
                         used.add(&key(&manifest.path));
@@ -1504,7 +1511,8 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
         let objects: Vec<object_store::ObjectMeta> = lake.store.list(Some(&at)).try_collect().await?;
         for o in objects {
             let old = bucket_now - o.last_modified.timestamp_millis() > DAY as i64;
-            if old && o.last_modified.timestamp_millis() > pinned && !used.has(o.location.as_ref()) && !crate::store::published(o.location.as_ref()) {
+            let derived = o.location.as_ref().contains("/metadata/d-") && !derived_kept;
+            if old && o.last_modified.timestamp_millis() > pinned && !used.has(o.location.as_ref()) && (derived || !crate::store::published(o.location.as_ref())) {
                 let _ = object_store::ObjectStoreExt::delete(&lake.store, &o.location).await; // (by the listed path itself)
             }
         }
