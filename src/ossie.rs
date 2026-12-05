@@ -15,7 +15,7 @@
 //!   `PONDRA`, so a model read back in (S1-8c) is made exactly again, labels, formats, tags and questions too.
 //!
 //! What Ossie can't hold is said in comments at the document's head, never left out unsaid (a link to another schema's
-//! table, a link to a table with no key).
+//! table, a link to a table with no key, a semi-additive measure).
 
 use crate::measures::Definition;
 use crate::publish::{Entity, Model};
@@ -109,6 +109,13 @@ fn dataset(m: &Model, e: &Entity, said: &mut Vec<String>) -> Result<Y> {
     let mut fields = vec![];
     let mut metrics = vec![];
     for c in &e.columns {
+        // A semi-additive measure (its value at the last time, not a sum over every row) is no metric Ossie can say: only
+        // the PONDRA extension's statements make it again, and the head says so.
+        if let Some(how) = c.about.as_ref().and_then(|a| a.get("over_time")).and_then(|v| v.as_str()).filter(|_| c.is_measure) {
+            said.push(format!("measure {} of {}: its value over time is the one at a group's {} (over_time = '{how}'), which an Ossie metric can't say; the {VENDOR} extension makes it again",
+                c.name, e.name, match how { "first" => "first time", "avg" => "times, averaged", _ => "last time" }));
+            continue;
+        }
         let mut f = Mapping::new();
         put(&mut f, "name", text(&c.name));
         let expression = match (c.is_measure, &over, &definition) {

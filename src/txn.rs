@@ -3087,7 +3087,10 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
     let id = c.id.clone();
     let tables: Vec<String> = c.tables.iter().map(|(name, _, _)| name.clone()).collect();
     // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
-    let out = match c.rows_alone() {
+    // (a table a view follows: the whole lock, which sees every commit before it, as a GROUP BY view may work its groups out
+    // again from what the lake holds, M18a; a turn doesn't see the commits in flight. A failed look takes the whole lock too)
+    let alone = c.rows_alone() && !crate::views::any_followed(lake, &tables).await.unwrap_or(true);
+    let out = match alone {
         // (rows alone, as most commits are: checked and queued in a turn of the lake's lock, and waited for outside it, so the
         // commits of transactions that write other rows share a flush: group commit, `lake_lock::LakeLock`)
         true => {

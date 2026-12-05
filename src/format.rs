@@ -48,7 +48,9 @@ use std::time::Duration;
 /// runs as its tables change and drops when it writes the view's entry again (`MOVES`).
 /// 14: an `EMIT FINAL` view's sliding window (`Once::hop`), which a node from before reads as a tumbling one (`WINDOWS`).
 /// 15: a suspended materialized view (`Rerun::suspended`, M17), which a node from before keeps running (`SUSPENDED`).
-pub const FORMAT: u32 = 15;
+/// 16: a GROUP BY view's groups worked out again in a change's commit, its table's markers (`TableMeta::resets`, M18a),
+/// which a node from before would combine as rows (`RESETS`).
+pub const FORMAT: u32 = 16;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -100,6 +102,12 @@ pub const WINDOWS: u32 = 14;
 /// node from before runs on and drops when it writes the view's entry again. A lake moves to it only by `require`, when a
 /// view is first suspended.
 pub const SUSPENDED: u32 = 15;
+
+/// The format whose merge tables may carry markers (`TableMeta::resets`, `_reset`): a change a GROUP BY view can't take
+/// from its rows (a min or max, no count(*), an unsigned sum) works the groups it touched out again, and marks the rows
+/// they replace. A node from before reads a marker as a row. A lake moves to it only by `require`, at the first such
+/// change.
+pub const RESETS: u32 = 16;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
