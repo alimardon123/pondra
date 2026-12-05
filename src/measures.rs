@@ -194,7 +194,7 @@ pub struct Definition {
     pub private: std::collections::BTreeSet<String>,
     /// A materialized view's, whose rows keep each measure at its grain in every commit (M8b): a measure that adds up
     /// from them is read from them (`from_rows`). False for a stored view's or a query's: read from the base rows.
-    pub kept: bool,
+    pub stored_rows: bool,
 }
 
 impl Definition {
@@ -266,7 +266,7 @@ impl Definition {
                 _ => {} // a wildcard: `shape` refuses it
             }
         }
-        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default(), kept: false }))
+        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default(), stored_rows: false }))
     }
 }
 
@@ -595,7 +595,7 @@ pub(crate) fn base(d: &Definition, used_dims: &HashSet<String>, used: &[String],
     Ok((as_query(select), over))
 }
 
-/// The rows a query's measures are worked out over, when a materialized view's own rows add up to them (M8b, `kept`): the
+/// The rows a query's measures are worked out over, when a materialized view's own rows add up to them (M8b, `stored_rows`): the
 /// dimensions the query uses and each stored measure a used one calls, under hidden names, each call its combine over them
 /// (sum of sums, sum of counts, min of mins, max of maxes). None when a used measure reads anything else: `base` then.
 fn from_rows(d: &Definition, relation: &TableFactor, used_dims: &HashSet<String>, used: &[String], alias: &str) -> Result<Option<(ast::Query, HashMap<String, Expr>)>> {
@@ -992,7 +992,8 @@ fn rewrite_select(d: &Definition, alias: &str, s: &mut ast::Select, mut order: O
     ensure!(s.from.len() == 1 && s.from[0].joins.is_empty(), "a query with measures reads its view alone: join inside the view, where its joins are checked");
     ensure!(!s.projection.iter().any(is_wildcard), "name the dimensions beside a measure: a * can't be used with one");
     // (a kept view's rows answer for its measures, unless a plain aggregate beside them is worked out over the base rows)
-    let from_kept = d.kept && rows && !found.plain_aggregate && matches!(s.from[0].relation, TableFactor::Table { .. });
+    // (and not read at a version: its rows then are not its base's then)
+    let from_kept = d.stored_rows && rows && !found.plain_aggregate && matches!(s.from[0].relation, TableFactor::Table { version: None, args: None, .. });
     let used = unique(found.found);
     let names = names_used(s, order.as_deref());
     let used_dims: HashSet<String> = d.dimensions.iter().map(|(n, _)| n.clone()).filter(|n| names.contains(n)).collect();
@@ -1909,7 +1910,7 @@ mod tests {
     #[test]
     fn a_kept_view_reads_its_rows_where_they_add_up() {
         let d = Definition::parse(&stored("SELECT day, region, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, avg(amount) AS MEASURE avg_order, revenue / orders AS MEASURE per_order FROM sold")).expect("parses").expect("has measures");
-        let kept = Arc::new(Definition { kept: true, ..d.clone() });
+        let kept = Arc::new(Definition { stored_rows: true, ..d.clone() });
         let rewritten = |view: Arc<Definition>, sql: &str| -> Result<String> {
             let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
             let found = |name: &ObjectName| -> Option<Arc<Definition>> { (text::object(name) == "daily").then(|| view.clone()) };

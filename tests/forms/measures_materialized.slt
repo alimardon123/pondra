@@ -240,6 +240,39 @@ SELECT d.region, sum(revenue) FROM daily_v d WHERE d.region = 'north' GROUP BY d
 ----
 north 75
 
+# Read through a CTE that keeps some of its rows: the CTE's WHERE is the query's.
+query RI
+WITH n AS (SELECT * FROM daily WHERE region = 'north') SELECT MEASURE(revenue), MEASURE(orders) FROM n
+----
+75 3
+
+query RI
+WITH n AS (SELECT * FROM daily_v WHERE region = 'north') SELECT MEASURE(revenue), MEASURE(orders) FROM n
+----
+75 3
+
+# In a transaction, its writes aren't in daily's rows yet: a measure reads the base rows, with them (south 52 + 8).
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO sold VALUES (DATE '2026-01-09', 'south', 8, 6)
+
+query TR rowsort
+SELECT region, MEASURE(revenue) FROM daily
+----
+north 75
+south 60
+
+statement ok
+ROLLBACK
+
+query TR rowsort
+SELECT region, MEASURE(revenue) FROM daily
+----
+north 75
+south 52
+
 # A view made from a query that names a measure reads the base rows: the same answers as daily_v's.
 statement ok
 CREATE MATERIALIZED VIEW by_region AS SELECT region, revenue FROM daily

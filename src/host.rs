@@ -53,7 +53,12 @@ impl Host for Asking {
     }
 
     async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
-        let all = measure_views(&self.lake, sql).await?;
+        let mut all = measure_views(&self.lake, sql).await?;
+        // (a materialized view's rows answer for its measures only as its base rows would for this asker now: not in a
+        // transaction, whose writes they don't hold yet, nor for an asker whose grants filter rows, M8b)
+        if all.values().any(|d| d.stored_rows) && (crate::txn::open() || self.scope.filters_rows()) {
+            all = Arc::new(all.iter().map(|(k, d)| (k.clone(), if d.stored_rows { Arc::new(Definition { stored_rows: false, ..(**d).clone() }) } else { d.clone() })).collect());
+        }
         if self.scope.whole() {
             return Ok(all);
         }
@@ -187,7 +192,7 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         let Ok(v) = serde_json::from_slice::<crate::views::View>(&raw) else { continue }; // (one bad entry must not fail every query)
         let Some(defined) = v.defined.as_deref() else { continue };
         if let Ok(Some(mut d)) = Definition::parse(defined) {
-            d.kept = v.rerun.is_none() && v.fill.as_ref().is_none_or(|f| f.upto.is_some());
+            d.stored_rows = v.rerun.is_none() && v.fill.as_ref().is_none_or(|f| f.upto.is_some());
             if !out.contains_key(local) {
                 out.insert(local.to_string(), Arc::new(d));
             }
