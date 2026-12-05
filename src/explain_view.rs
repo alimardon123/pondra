@@ -40,7 +40,7 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     };
     let Ddl::CreateMaterialized { name, sql, mut options, .. } = made else { return Err(coded("42601", SHAPE)) };
     let name = crate::ddl::new_name(lake, &name).await?;
-    crate::facts::taken(&mut options)?; // (its facts say nothing of how it is kept)
+    crate::about::said_apart(&mut options)?; // (its facts and its outputs' meaning say nothing of how it is kept)
     let outside = crate::ext_names::names(&sql);
     if let [topic] = &outside[..] {
         if crate::ext_names::spec(topic).is_some_and(|s| s.format == "kafka") {

@@ -36,3 +36,11 @@ EXPLAIN CREATE MATERIALIZED VIEW ev_bad (CHECK (amount > 0)) AS SELECT * FROM ev
 
 statement error 42601
 EXPLAIN CREATE MATERIALIZED VIEW ev_odd (CHECK amount > 0) AS SELECT * FROM ev_orders
+
+# A view whose outputs say what they mean inline is explained as it is made (12-04 audit L5)
+query TT
+EXPLAIN CREATE MATERIALIZED VIEW ev_meant AS SELECT region AS region WITH (label = 'Region'), sum(amount) AS total WITH (label = 'Total') FROM ev_orders GROUP BY region
+----
+kept from each change: a write's rows are worked into it in the write's own commit
+key region: one row each, total (sum) combined as they are read
+refuses an UPDATE or DELETE of ev_orders: the view has no count(*) to drop the groups a change empties: make it again with count(*) among its columns, or WITH (refresh = 'by key')
