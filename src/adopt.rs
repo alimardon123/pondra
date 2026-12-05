@@ -182,8 +182,13 @@ impl FileCommit {
 /// log's readers (the change feed, Kafka topics, `/watch`, tasks); and the views that follow a
 /// table derive their rows from the new files' rows, and take back the rows taken out or deleted
 /// (those files must still be the table's: else 409), in the same catalog write. The commit's
-/// number, or None if its jobs were in already.
+/// number, or None if its jobs were in already. A GROUP BY or row view that joins one of the tables works the groups or
+/// rows the files touch out again in the commit (`views::LOCKED`, M18b), its source's appends held meanwhile.
 pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
+    crate::views::LOCKED.scope(true, file_locked(lake, seq, commits)).await
+}
+
+async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
     use crate::log::{Append, Filing, Outcome, Src};
     let mut added = vec![];
     for c in commits {
@@ -199,6 +204,12 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
             };
             if !c.added.is_empty() {
                 crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
+            }
+            if meta.looked_up && (!c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty()) {
+                crate::views::can_follow_joined(lake, &c.table).await?; // (as a door's rows into a table views join: `constraints::append`)
+                if let Some(v) = crate::views::filling(lake, &c.table).await? {
+                    return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {}'s rows: commit again once it is (in a moment)", c.table)));
+                }
             }
             let (removed, deleted) = carry(lake, &c.table, &meta, c).await?;
             let gone = take_out(lake, &c.table, &mut meta, &removed).await?;
@@ -231,8 +242,10 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
             };
             filings.push(Filing { table: c.table.clone(), meta, added: files, removed: gone, deleted: hit, also: record, gone: lost });
         }
+        let hold = crate::views::holding(lake, seq, &marks).await?; // (before it is packed: `change::queue_defining`)
         let mut flush = crate::log::pack_with(lake, &marks, followed, followed_by).await?;
         flush.filed = filings;
+        flush.hold = hold;
         match seq.submit(flush).await? {
             Outcome::Acks(a) if a.iter().any(|a| a.duplicate) => return Ok(None),
             Outcome::Acks(a) => {
