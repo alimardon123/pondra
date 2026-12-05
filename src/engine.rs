@@ -803,9 +803,10 @@ type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 
 #[cfg(feature = "lake")]
 impl crate::store::Lake {
-    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`).
+    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`), or a share of them in a
+    /// slice of background work beside the foreground (`pace::partitions`).
     pub fn session(&self) -> SessionContext {
-        self.session_with(self.partitions())
+        self.session_with(crate::pace::partitions(self.partitions()))
     }
 
     /// A session with a fixed number of partitions: 1 for point lookups, where splitting the work
