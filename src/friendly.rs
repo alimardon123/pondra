@@ -84,7 +84,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
                 &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &[")", "in"], &[")", "not"], &["char", "varying"], &["default", "values"], &["escape", "'"],
-                &["["], &["->", "'$"], &["->>", "'$"], &["n'"]],
+                &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"]],
             run: Run::Wants(wants_marked),
         },
         Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update", "as"], marks: vec![], run: Run::Wants(wants_aliases) },
@@ -151,6 +151,18 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: glob_next, read: glob_read, settle: |_| {} },
             }),
         },
+        // (Postgres's `a # b`, bitwise XOR: sqlparser reads `#` so in Postgres's dialect only)
+        Pass {
+            name: "friendly.xor",
+            order: 55,
+            words: vec![],
+            marks: vec![&["#"]],
+            run: Run::Parse(Parse {
+                claims: "#",
+                reads: &["SELECT 5 # 3", "SELECT x # 1 FROM t", "SELECT 1 + 2 # 4 << 1"],
+                hook: Hook::Infix { next: xor_next, read: xor_read, settle: |_| {} },
+            }),
+        },
         Pass {
             name: "friendly.lambda",
             order: 20,
@@ -196,9 +208,10 @@ fn wants_marked(sql: &str) -> bool {
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
     // `(a, b) IN (SELECT …)`, a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
-    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), and a national string `N'…'`)
+    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, and a bitwise NOT `~x`
+    // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`))
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'"#).expect("a regex")
+        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]"#).expect("a regex")
     });
     MORE.is_match(sql)
 }
@@ -458,6 +471,20 @@ fn glob_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
             false => found,
         })
     }))
+}
+
+/// Whether the token ahead is Postgres's `#`, bitwise XOR, which binds as sqlparser binds `^`, `<<` and `>>`
+/// (`Precedence::Caret`, as it gives `#` in Postgres's dialect).
+fn xor_next(p: &Parser) -> Option<u8> {
+    use datafusion::sql::sqlparser::dialect::Precedence;
+    matches!(p.peek_token_ref().token, Token::Sharp).then(|| GenericDialect {}.prec_value(Precedence::Caret))
+}
+
+/// `a # b` as the XOR DataFusion plans (`PGBitwiseXor`, its `BitwiseXor`).
+fn xor_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    let at = xor_next(p)?;
+    p.next_token(); // (the `#`)
+    Some(p.parse_subexpr(at).map(|right| Expr::BinaryOp { left: Box::new(left.clone()), op: BinaryOperator::PGBitwiseXor, right: Box::new(right) }))
 }
 
 /// The regex a GLOB pattern means, against the whole text (`^(?s:` … `)$`, case counts): `*` any run, `?` one character,
@@ -2385,6 +2412,11 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::Like { pattern, escape_char, .. } | Expr::ILike { pattern, escape_char, .. } = e {
         return like_escape(pattern, escape_char);
     }
+    // (Postgres's and DuckDB's `~x`, bitwise NOT, which DataFusion's SQL has no operator for: `pondra_bit_not`, in x's type)
+    if let Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr } = e {
+        *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
+        return Ok(());
+    }
     // (DuckDB's `a // b`: a whole number of two whole numbers, toward zero, and a plain division of any other two, which is
     // Postgres's `/`: -7 // 2 is -3, 7.5 // 2 is 3.75, as DuckDB answers)
     if let Expr::BinaryOp { op: op @ BinaryOperator::DuckIntegerDivide, .. } = e {
@@ -3913,6 +3945,25 @@ mod tests {
         assert_eq!(call("7 // 2").unwrap(), "7 / 2");
         assert_eq!(text("WITH m AS MATERIALIZED (SELECT 1), n AS NOT MATERIALIZED (SELECT 2) SELECT 1").unwrap(), "WITH m AS (SELECT 1), n AS (SELECT 2) SELECT 1");
         assert_eq!(text("SELECT count(*) FILTER (k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t").unwrap(), "SELECT count(*) FILTER (WHERE k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t");
+    }
+
+    #[test]
+    fn a_hash_is_a_bitwise_xor_and_a_tilde_a_bitwise_not() {
+        // (Postgres's `a # b`, which GenericDialect doesn't read, binding as `<<` does; and Postgres's and DuckDB's `~x`,
+        // which DataFusion doesn't plan, as `pondra_bit_not(x)`)
+        let read = |sql| crate::parsed::read(sql).unwrap();
+        let stmts = read("SELECT 1 + 2 # 4 << 1");
+        let Statement::Query(q) = &stmts[0] else { panic!("a query") };
+        let SetExpr::Select(s) = &*q.body else { panic!("a select") };
+        let SelectItem::UnnamedExpr(Expr::BinaryOp { left, op: BinaryOperator::PGBitwiseShiftLeft, .. }) = &s.projection[0] else { panic!("a shift: {s}") };
+        assert!(matches!(&**left, Expr::BinaryOp { op: BinaryOperator::PGBitwiseXor, left, .. } if matches!(&**left, Expr::BinaryOp { op: BinaryOperator::Plus, .. })), "{left}");
+        let mut e = Parser::new(&GenericDialect {}).try_with_sql("~x + ~(y - 1)").unwrap().parse_expr().unwrap();
+        let _ = crate::walk::visit_expressions_mut(&mut e, |e| {
+            expression(e).unwrap();
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(e.to_string(), "pondra_bit_not(x) + pondra_bit_not((y - 1))");
+        assert!(wanted("SELECT ~x FROM t") && wanted("SELECT 1, ~(x + 1) FROM t") && wanted("SELECT x FROM t WHERE ~x = 0"));
     }
 
     #[test]

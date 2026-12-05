@@ -613,6 +613,7 @@ pub(crate) mod tests {
                 (Phase::Parse, "at.current"),
                 (Phase::Parse, "friendly.in_list"),
                 (Phase::Parse, "friendly.glob"),
+                (Phase::Parse, "friendly.xor"),
             ]
         );
     }

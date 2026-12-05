@@ -537,6 +537,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
     ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
+    ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
@@ -564,6 +565,8 @@ mod duck {
     }
 
     pub(super) fn histogram() -> AggregateUDF { AggregateUDF::from(Histogram(Signature::any(1, Volatility::Immutable))) }
+
+    pub(super) fn bit_not() -> ScalarUDF { ScalarUDF::new_from_impl(BitNot(Signature::any(1, Volatility::Immutable))) }
 
     pub(super) fn struct_insert() -> ScalarUDF { ScalarUDF::new_from_impl(StructInsert(Signature::variadic_any(Volatility::Immutable))) }
 
@@ -1087,6 +1090,45 @@ mod duck {
         fn state(&mut self) -> Result<Vec<ScalarValue>> { Ok(vec![ScalarValue::Float64(self.0)]) }
         fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.0)) }
         fn size(&self) -> usize { size_of::<Self>() }
+    }
+
+    /// `pondra_bit_not(x)`: `~x`, Postgres's and DuckDB's bitwise NOT, each bit of a whole number flipped, in its own type
+    /// (DataFusion's SQL has no `~`: the front writes it as this call). Anything else is refused as Postgres refuses it.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct BitNot(Signature);
+
+    impl ScalarUDFImpl for BitNot {
+        fn name(&self) -> &str { "pondra_bit_not" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+            match args {
+                [t] if t.is_integer() => Ok(t.clone()),
+                [t] if t.is_null() => Ok(DataType::Int64),
+                [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("operator does not exist: ~ {}", crate::answer::sql_name(t))))),
+                _ => plan_err!("~ takes one value"),
+            }
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            use datafusion::arrow::compute::kernels::bitwise::bitwise_not;
+            use datafusion::arrow::datatypes::{Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt8Type};
+            let [x] = &args.args[..] else { return exec_err!("~ takes one value") };
+            let a = x.to_array(args.number_rows)?;
+            let out: ArrayRef = match a.data_type() {
+                DataType::Int8 => Arc::new(bitwise_not(a.as_primitive::<Int8Type>())?),
+                DataType::Int16 => Arc::new(bitwise_not(a.as_primitive::<Int16Type>())?),
+                DataType::Int32 => Arc::new(bitwise_not(a.as_primitive::<Int32Type>())?),
+                DataType::Int64 => Arc::new(bitwise_not(a.as_primitive::<Int64Type>())?),
+                DataType::UInt8 => Arc::new(bitwise_not(a.as_primitive::<UInt8Type>())?),
+                DataType::UInt16 => Arc::new(bitwise_not(a.as_primitive::<UInt16Type>())?),
+                DataType::UInt32 => Arc::new(bitwise_not(a.as_primitive::<UInt32Type>())?),
+                DataType::UInt64 => Arc::new(bitwise_not(a.as_primitive::<UInt64Type>())?),
+                _ => Arc::new(Int64Array::new_null(a.len())), // (a NULL)
+            };
+            Ok(match x {
+                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+                ColumnarValue::Array(_) => ColumnarValue::Array(out),
+            })
+        }
     }
 
     /// `len(x)`: a list's number of values, or a string's number of characters, as DuckDB has both.
