@@ -70,7 +70,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec!["for", "asof", "sample", "tablesample", "tblproperties", "top", "positional", "materialized", "filter", "struct"],
+            words: vec!["for", "asof", "sample", "tablesample", "tblproperties", "top", "positional", "materialized", "filter", "struct", "like", "ilike", "similar"],
             marks: vec![&["@@"], &["^"], &[":"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             run: Run::Text(text),
         },
@@ -242,14 +242,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, positional_join, carets, digit_groups, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias];
+    let passes = [prefix_aliases, positional_join, carets, digit_groups, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias, star_patterns];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1158,6 +1158,56 @@ fn property_keys(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
                 break;
             }
         }
+    }
+    Ok(edits)
+}
+
+/// DuckDB's `SELECT * [NOT] LIKE | ILIKE | SIMILAR TO 'pattern'`, a select's columns whose names match: `COLUMNS('…')`
+/// over the names: LIKE's pattern as an anchored regular expression (`%` and `_`; ILIKE without case), SIMILAR TO's as
+/// written, matching anywhere in a name as DuckDB's does; NOT as `COLUMNS(pondra_unlike('…'))`. Snowflake's `* ILIKE`, which the parser reads and
+/// DataFusion ignored (every column, a silent wrong answer), so too. Only a select item's `*` (after SELECT, DISTINCT,
+/// ALL or a comma) before a string; one with ESCAPE is left as written, for the parser to refuse.
+fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
+    for i in (0..t.toks.len()).filter(|&i| matches!(t.toks[i], Token::Mul)) {
+        let before = (0..i).rev().find(|&j| !matches!(t.toks[j], Token::Whitespace(_)));
+        if !before.is_some_and(|j| matches!(t.toks[j], Token::Comma) || [Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL].iter().any(|&k| t.word(j, k))) {
+            continue;
+        }
+        let mut at = t.next(i);
+        let not = t.word(at, Keyword::NOT);
+        if not {
+            at = t.next(at);
+        }
+        let (how, lit) = match () {
+            _ if t.word(at, Keyword::LIKE) => ("like", t.next(at)),
+            _ if t.word(at, Keyword::ILIKE) => ("ilike", t.next(at)),
+            _ if t.word(at, Keyword::SIMILAR) && t.word(t.next(at), Keyword::TO) => ("similar", t.next(t.next(at))),
+            _ => continue,
+        };
+        let Some(Token::SingleQuotedString(p)) = t.toks.get(lit) else { continue };
+        if t.word(t.next(lit), Keyword::ESCAPE) {
+            continue;
+        }
+        let re = match how {
+            "similar" => format!("(?:{p})"),
+            _ => {
+                let body: String = p.chars().map(|c| match c {
+                    '%' => ".*".to_string(),
+                    '_' => ".".to_string(),
+                    c => regex::escape(&c.to_string()),
+                }).collect();
+                format!("{}^(?s:{body})$", if how == "ilike" { "(?i)" } else { "" })
+            }
+        };
+        if Regex::new(&re).is_err() {
+            return Err(crate::codes::coded("2201B", format!("* SIMILAR TO {}: not a regular expression", quote(p))));
+        }
+        let call = match not {
+            true => format!("COLUMNS(pondra_unlike({}))", quote(&re)),
+            false => format!("COLUMNS({})", quote(&re)),
+        };
+        edits.push((t.start[i], t.end(lit), call));
     }
     Ok(edits)
 }
@@ -2802,6 +2852,8 @@ enum Pattern {
     Names(Vec<String>),
     /// `COLUMNS(* EXCLUDE (a, b))`: every column but these.
     AllBut(Vec<String>),
+    /// `COLUMNS(pondra_unlike('…'))`, `* NOT LIKE 'p'` as the text pass writes it: every column whose name doesn't match.
+    Unlike(Regex),
 }
 
 fn columns_call(e: &Expr) -> Option<Pattern> {
@@ -2824,6 +2876,13 @@ fn columns_call(e: &Expr) -> Option<Pattern> {
             Some(Pattern::AllBut(but.into_iter().map(|n| n.trim_matches('"').to_string()).collect()))
         }
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(re), .. })))] => Regex::new(re).ok().map(Pattern::Like),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(g)))] if function_name(g) == "pondra_unlike" => match &g.args {
+            FunctionArguments::List(a) => match a.args.as_slice() {
+                [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(re), .. })))] => Regex::new(re).ok().map(Pattern::Unlike),
+                _ => None,
+            },
+            _ => None,
+        },
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Array(Array { elem, .. })))] => Some(Pattern::Names(elem.iter().map(|e| match e {
             Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => s.clone(),
             e => e.to_string(),
@@ -2838,6 +2897,7 @@ fn matching<'c>(p: &Pattern, cols: &'c [Column]) -> Result<Vec<&'c Column>> {
         Pattern::Like(re) => re.is_match(&c.name),
         Pattern::Names(n) => n.iter().any(|n| n.eq_ignore_ascii_case(&c.name)),
         Pattern::AllBut(n) => !n.iter().any(|n| n.eq_ignore_ascii_case(&c.name)),
+        Pattern::Unlike(re) => !re.is_match(&c.name),
     }).collect();
     ensure!(!picked.is_empty(), "COLUMNS(…) matches no column");
     Ok(picked)
@@ -3399,6 +3459,15 @@ mod tests {
         assert_eq!(text("SELECT positional FROM t JOIN q ON true").unwrap(), "SELECT positional FROM t JOIN q ON true");
         assert_eq!(text("SELECT * FROM t \"positional\" JOIN q ON true").unwrap(), "SELECT * FROM t \"positional\" JOIN q ON true");
         assert_eq!(text("SELECT * FROM t USING SAMPLE 5 ROWS").unwrap(), "SELECT * FROM t WHERE pondra_sample('5 ROWS') ");
+        // (DuckDB's `* LIKE`, `* ILIKE`, `* SIMILAR TO` and their NOT: a select's columns by name, as COLUMNS(…); only a select
+        // item's star before a string: `2 * like` is a column named like)
+        assert_eq!(text("SELECT * LIKE 'i%' FROM t").unwrap(), "SELECT COLUMNS('^(?s:i.*)$') FROM t");
+        assert_eq!(text("SELECT DISTINCT * ILIKE 'A_' FROM t").unwrap(), "SELECT DISTINCT COLUMNS('(?i)^(?s:A.)$') FROM t");
+        assert_eq!(text("SELECT x, * NOT LIKE 'a.b%' FROM t").unwrap(), "SELECT x, COLUMNS(pondra_unlike('^(?s:a\\.b.*)$')) FROM t");
+        assert_eq!(text("SELECT * SIMILAR TO '(id|k)' FROM t").unwrap(), "SELECT COLUMNS('(?:(id|k))') FROM t");
+        assert_eq!(text("SELECT 2 * like FROM t WHERE y LIKE 'a%'").unwrap(), "SELECT 2 * like FROM t WHERE y LIKE 'a%'");
+        assert_eq!(text("SELECT * LIKE 'a!%' ESCAPE '!' FROM t").unwrap(), "SELECT * LIKE 'a!%' ESCAPE '!' FROM t");
+        assert_eq!(crate::codes::of(&text("SELECT * SIMILAR TO '(' FROM t").unwrap_err()), "2201B");
         // (DuckDB's PIVOT and UNPIVOT statements are the fallback dialect's: `pivot_hooks_read_as_the_old_pass_wrote`)
         assert_eq!(text("PIVOT t ON g USING sum(x) GROUP BY id").unwrap(), "PIVOT t ON g USING sum(x) GROUP BY id");
         assert_eq!(text("SELECT 'a lambda: no', 1").unwrap(), "SELECT 'a lambda: no', 1");
