@@ -133,13 +133,9 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
     // publish (a DDL or a writer's commit) still sees them.
     let done = futures::future::join_all(changed.iter().map(|(key, meta)| async move {
         let table = &key[2..];
-        // (not as Iceberg while its struct columns' files wait to be checked for their fields' ids: `tier::unchecked`)
-        let formats = futures::future::join_all(meta.publish.iter().filter(|f| refused(meta, f).is_none() && !(*f == "iceberg" && crate::tier::unchecked(meta))).map(|format| async move {
-            match format.as_str() {
-                "delta" => publish(lake, table, meta, at).await,
-                _ => crate::iceberg::publish(lake, table, meta, named.iter().find(|n| n.table == table), at).await,
-            }
-        }))
+        // (each outside format's entry: one that waits for something, Iceberg for its struct files' field ids, publishes later)
+        let views = meta.publish.iter().filter(|f| refused(meta, f).is_none()).filter_map(|f| crate::outside::named(f)).filter(|v| !(v.waits)(meta));
+        let formats = futures::future::join_all(views.map(|v| (v.publish)(lake, table, meta, named.iter().find(|n| n.table == table), at)))
         .await;
         let mut puts = vec![];
         for r in formats {
@@ -211,10 +207,8 @@ pub fn refused(meta: &TableMeta, format: &str) -> Option<String> {
     if meta.history.is_some() {
         return Some("a history view's __start_at and __end_at are worked out as it is read".into());
     }
-    let carried = |t: &str| match format {
-        "delta" => schema_string(&[(String::new(), t.to_string())]).is_some(),
-        _ => crate::iceberg::carries(t),
-    };
+    let Some(view) = crate::outside::named(format) else { return Some(format!("{format} isn't a format Pondra publishes ({})", crate::outside::names())) };
+    let carried = view.carries;
     // (a part is named by the value as its type shows it, an INET's address, which neither format's partition values hold)
     let parted = meta.partition.as_deref().and_then(|p| crate::partition::Spec::parse(p).ok()).map_or(vec![], |s| s.columns().into_iter().map(str::to_string).collect());
     if let Some((_, name, held)) = meta.live().filter(|(s, _, _)| parted.iter().any(|p| p == s)).find_map(|(s, n, _)| Some((s, n, meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some())?))) {
@@ -274,10 +268,8 @@ impl Copies {
     /// state names them any more, so they are garbage.
     pub async fn delete(&self, lake: &Lake) {
         for format in &self.formats {
-            let dir = match format.as_str() {
-                "delta" => format!("data/{}/_delta_log", self.folder),
-                _ => format!("data/{}/metadata", self.folder),
-            };
+            let Some(view) = crate::outside::named(format) else { continue };
+            let dir = format!("data/{}/{}", self.folder, view.folder);
             let listed: Result<Vec<_>, _> = futures::TryStreamExt::try_collect(lake.store.list(Some(&Path::from(dir)))).await;
             match listed {
                 Ok(objects) => drop(futures::future::join_all(objects.iter().map(|o| lake.delete(o.location.as_ref()))).await),
@@ -305,6 +297,19 @@ pub fn delta_log(path: &str) -> bool { path.contains("/_delta_log/") }
 pub fn decimal(t: &str) -> Option<(u8, i8)> {
     let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;
     Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
+}
+
+/// Delta's log as an outside format (`outside::View`).
+pub static VIEW: crate::outside::View = crate::outside::View {
+    name: "delta",
+    folder: "_delta_log",
+    carries: |t| schema_string(&[(String::new(), t.to_string())]).is_some(),
+    waits: |_| false,
+    publish: publish_view,
+};
+
+fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::iceberg::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
+    Box::pin(publish(lake, table, meta, at))
 }
 
 /// The table's next Delta commit, if its files changed; returns the new publish state to record. `at`: the version of ours it

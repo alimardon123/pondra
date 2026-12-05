@@ -208,7 +208,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         if let Some((c, _)) = columns.iter().find(|(c, _)| !merge.is_empty() && !key.contains(c) && !merge.contains_key(c)) {
             bail!("a merge table combines every column but its key: {c} needs a merge function too ({c} … MERGE sum|count|min|max)");
         }
-        ensure!(publish.iter().flatten().all(|f| ["delta", "iceberg"].contains(&f.as_str())), "publish formats: delta, iceberg");
+        ensure!(publish.iter().flatten().all(|f| crate::outside::named(f).is_some()), "publish formats: {}", crate::outside::names());
         // (A keyed table takes them too: each tiering round's newest rows go into a file per
         // partition, sorted by cluster_by, then the key; reads let a newer round's key shadow an older
         // round's wherever its partition, `query::upsert_view`.)
