@@ -98,6 +98,41 @@ those tools need no special client.
 [{"day":"2026-01-05","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"south","status":"open","revenue":40.0,"customers":1,"per_customer":40.0}]
 ```
 
+## Measures in one query or one session
+
+A `SELECT` with `AS MEASURE` runs on its own too. It answers at its own grain: grouped by its plain
+columns, each measure worked out per group, which is what a view with measures shows read as it is. Its
+own `ORDER BY` and `LIMIT` then order and cut those rows.
+
+<Ways sql={`SELECT c.region, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void' ORDER BY revenue DESC LIMIT 1`} />
+
+```text
+[{"region":"north","revenue":60.0}]
+```
+
+A `WITH` part holding measures is a view with measures for that one query, so a slicing can be tried
+before anything is kept. Its readers ask for its measures at their own grain, as they would a view's:
+
+<Ways sql={`WITH s AS (SELECT o.ordered_at::date AS day, c.region, sum(o.amount) AS MEASURE revenue, count(DISTINCT o.customer_id) AS MEASURE customers FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void') SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM s ORDER BY region`} />
+
+```text
+[{"region":"north","revenue":60.0,"customers":2},{"region":"south","revenue":40.0,"customers":1}]
+```
+
+A `TEMP VIEW` holding measures is one for the session: a procedure's, a pipeline step's, or a Postgres
+connection's. Both are made as a view with measures is: no `ORDER BY` of their own, each join onto a key,
+and the same refusals below.
+
+```sql norun
+CREATE TEMP VIEW by_status AS
+SELECT o.ordered_at::date AS day, o.status, sum(o.amount) AS MEASURE revenue
+FROM orders o;
+SELECT status, MEASURE(revenue) FROM by_status;
+```
+
+A temporary view's columns can't say what they mean (`WITH (label = …)`): nothing keeps what a session's
+view says, so make it a view to say it.
+
 ## A measure at another context
 
 A query's group and its `WHERE` are a measure's context: `MEASURE(revenue)` by region is each region's
@@ -640,10 +675,13 @@ what to write instead:
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) WHERE status = 'paid' GROUP BY region` | `WHERE sales.status: status is a dimension of sales alone, …` | Filter `sales` alone first, in a `WITH` query |
 | `CREATE VIEW … AS WITH RECURSIVE r AS (…) SELECT n, count(*) AS MEASURE c FROM r` | `a view with measures has no WITH RECURSIVE: make the recursive part a view of its own` | A plain view of the recursive query, and the view with measures over it |
 
-<Aside type="caution">
-A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,
-and a materialized view of `MEASURE(…)` over it.
-</Aside>
+### In a materialized view
+
+A materialized view can hold measures too, written as a view's, with no GROUP BY: its other columns are its grain.
+It keeps each measure worked out at its grain from each change, as a GROUP BY view keeps its groups (an average its
+sum and count), so `SELECT * FROM daily` reads them without reading the rows under it, and `SHOW CREATE` gives its
+query as written. Reading one of its measures by name at a coarser grain (`MEASURE(revenue)` by region) comes next;
+until then, make a view with measures of the same SELECT and read it there.
 
 ## Key facts on views
 

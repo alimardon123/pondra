@@ -459,6 +459,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 return Ok(Some(j!({"view": name, "temporary": true, "exists": true}))); // (IF NOT EXISTS)
             }
             ensure!(*replace || !has(&s, name, false), "temporary view {name} exists (CREATE OR REPLACE TEMP VIEW replaces it)");
+            crate::facts::measures_checked(&app.lake, sql).await.with_context(|| format!("temporary view {name}"))?; // (one with measures is a view with measures to the session, shaped and joined as one: M20)
             let expanded = crate::routines::expand_temp_view(&app.lake, sql, &by.scope).await.with_context(|| format!("temporary view {name}"))?; // (as it is read: its functions' bodies in their places, `query.rs`)
             crate::engine::sql(&crate::query::session_for(&app.lake, &expanded, "", None, &by.scope).await?, &crate::sys::planned(&expanded)?).await.with_context(|| format!("temporary view {name}"))?; // (it plans)
             with(&s, true, |x| Ok(x.views.insert(name.clone(), sql.clone())))?;

@@ -12,6 +12,12 @@ The page's target is counted the same way: each module's lines that name `target
 `module -> wasm32` with that many uses. The page's platform lives in web/, so the core names its target nowhere once
 step 2 and the later steps have moved each line (§9): a module that starts naming it fails, as does one naming it more.
 
+A door (a module the map marks `door`: HTTP's, MCP's, Flight's, Iceberg REST's, Delta Sharing's) reads its protocol,
+signs in, and calls only the statement path, the writer, the follow reader, the catalog's listing, sign-in, answers, codes
+and the registry (§7; step 13-10's gate). Each other module it uses is an edge `door -> module`, kept in the baseline with no
+count: a door may not start using one more module, while the lanes still change what it does with those it uses; each
+piece of step 13 that moves a door's work into the path removes some, and the report counts what is left per door.
+
 `unsafe` is counted the same way (Krishiv review U1, his yes 11-29): each module's `unsafe` words in code are an edge
 `module -> unsafe`, so only the modules the baseline names may hold any, and none more than it counts; step 16's crate
 cut makes it `#![forbid(unsafe_code)]` in each crate that has none.
@@ -28,19 +34,33 @@ SRC = os.path.join(ROOT, "src")
 MAP = os.path.join(ROOT, "tools", "layers.txt")
 BASELINE = os.path.join(ROOT, "tools", "layers-baseline.txt")
 ORDER = {"base": 0, "catalog": 1, "engine": 2, "extensions": 3, "hosts": 4}
+# What a door may call (§7): run and describe, write, follow, the listing, sign-in and its principal, answers and the answers
+# it holds for later reads, codes, the registry; and the base floor's shared words, and its own extension's modules.
+DOOR_CALLS = {"statement", "writer", "follow", "objects", "signin", "auth", "answer", "held", "codes", "registry"}
 
 
 def load_map():
-    floors = {}
+    """Each module's floor and extension, and the modules marked `door`."""
+    floors, doors = {}, set()
     for line in open(MAP):
         line = line.split("#", 1)[0].strip()
         if not line:
             continue
-        name, where = line.split()
+        name, where, *marks = line.split()
         floor, _, ext = where.partition(":")
         assert floor in ORDER or floor == "platform", f"{name}: unknown floor {floor}"
+        assert set(marks) <= {"door"}, f"{name}: unknown mark {marks}"
         floors[name] = (floor, ext or None)
-    return floors
+        if "door" in marks:
+            doors.add(name)
+    return floors, doors
+
+
+def door_calls(name, dst, floors):
+    """Why door `name`'s use of `dst` isn't a door's, if it isn't."""
+    if dst in DOOR_CALLS or floors[dst][0] == "base" or (floors[name][1] and floors[dst][1] == floors[name][1]):
+        return None
+    return "a door calls only run, write, follow, the listing, sign-in, answers, codes and the registry (§7, 13-10)"
 
 
 def modules():
@@ -193,7 +213,7 @@ def main():
     text, want = LEXED
     got = [m.group(1) for m in re.finditer(r"crate::(\w+)", strip_comments(text))]
     assert got == want, f"strip_comments keeps {got}, not {want}"
-    floors = load_map()
+    floors, doors = load_map()
     mods = modules()
     missing = sorted(set(mods) - set(floors))
     if missing:
@@ -202,7 +222,7 @@ def main():
     for name, files in mods.items():
         for dst, n in uses(files, set(mods)).items():
             if dst != name:
-                why = broken(name, dst, floors)
+                why = broken(name, dst, floors) or (door_calls(name, dst, floors) if name in doors else None)
                 if why:
                     edges[f"{name} -> {dst}"] = (why, n)
         n = wasm32_lines(files)
@@ -216,7 +236,7 @@ def main():
             out.write("# Uses that break the floors, as main has them (tools/layers.py --write-baseline): each edge and how many\n")
             out.write("# `crate::` uses it has. Each redesign step removes some; nothing may add an edge or a use along one.\n")
             for e in sorted(edges):
-                out.write(f"{e}  {edges[e][1]}\n")
+                out.write(f"{e}\n" if edges[e][0].startswith("a door") else f"{e}  {edges[e][1]}\n")  # (a door's: any number of uses)
         print(f"{len(edges)} edges ({sum(n for _, n in edges.values())} uses) written to tools/layers-baseline.txt")
         return
     if "--baseline" in sys.argv:
@@ -246,6 +266,10 @@ def main():
     print(f"\n{len(edges)} module uses break the floors ({sum(n for _, n in edges.values())} references):")
     for why, n in by_rule.most_common():
         print(f"  {n:>4}  {why}")
+    print("\ndoor          lines   edges   uses   (calls past run, write, follow, the listing and sign-in: 13-10)")
+    for d in sorted(doors):
+        out = [(e, n) for e, (why, n) in edges.items() if e.startswith(f"{d} -> ") and e.split(" -> ")[1] in mods]
+        print(f"{d:<13} {sum(sum(1 for _ in open(f, encoding='utf-8')) for f in mods[d]):>5} {len(out):>7} {sum(n for _, n in out):>6}")
     if "-v" in sys.argv:
         for e, (why, n) in sorted(edges.items(), key=lambda kv: (kv[1][0], kv[0])):
             print(f"{e:<40} {n:>4}  {why}")
