@@ -515,6 +515,7 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `refresh` | `incremental` (from each write's rows, in its commit), `by key` (the groups a commit touched, worked out again right after it) or `full` (its query run whole again) |
 | `reason` | why a view is kept by key or run whole, or null |
 | `moves` | when a view that runs its query again moves, if not as its tables change: `SCHEDULE '1 minute'` (at most once a minute), `SCHEDULE 'cron …'` (at each tick) or `AFTER task` (once the tasks it follows have ended well); null: with its tables |
+| `suspended` | true while `ALTER MATERIALIZED VIEW … SUSPEND` holds it still |
 | `reads` | other tables its query reads, or null |
 | `checks` | how many checks it has |
 | `late_rows` | an `EMIT FINAL` view's rows that came for a group already kept, or for a `MATCH_RECOGNIZE` behind its watermark; null for other views |

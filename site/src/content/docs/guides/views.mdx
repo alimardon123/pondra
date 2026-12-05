@@ -169,8 +169,9 @@ when, before `AS`, in the words tasks take:
 Whatever it says, `CREATE` runs it once, so it answers at once with the rows there are now; from
 then on it moves as it says.
 
-`REFRESH MATERIALIZED VIEW v` runs it at once whatever it says, and `SHOW CREATE` and `pondra.flows`
-(`moves`) give the words back. A view kept in each write's commit moves with every commit; a
+`ALTER MATERIALIZED VIEW v SUSPEND` holds it still until `RESUME`, as a task is held, and
+`REFRESH MATERIALIZED VIEW v` runs it at once whatever it says or holds. `SHOW CREATE` and
+`pondra.flows` (`moves`, `suspended`) give the words back. A view kept in each write's commit moves with every commit; a
 schedule for it is refused (`0A000`) until a later release lets it hold still. `WITH (lag = '…')`,
 the older form, is refused naming `SCHEDULE`; a view made with it keeps it.
 

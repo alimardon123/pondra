@@ -75,6 +75,8 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RENAME"], rename_view, "a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one)"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "a view's new name: a materialized view keeps its own"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "DETACH"], detach, "a materialized view's rows stop following, and stay as a table of its name"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SUSPEND"], suspend, "a view that runs its query again holds still, as a task does (M17)"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESUME"], suspend, "a suspended view moves again"),
     entry(&["CREATE", "TABLE", "*", "CLONE"], clone_table, "a table of another's files as they are now, copying none (ADR-043)"),
     entry(&["CREATE", "TABLE", "*", "SHALLOW", "CLONE"], clone_table, "a table of another's files as they are now, copying none"),
     entry(&["CREATE", "TABLE", "IF", "NOT", "EXISTS", "*", "CLONE"], clone_table, "a clone of a table, unless one of its name is there"),
@@ -248,6 +250,24 @@ fn if_exists(w: &mut Words) -> Result<()> {
         w.expect("exists")?;
     }
     Ok(())
+}
+
+/// `ALTER MATERIALIZED VIEW v SUSPEND | RESUME` (M17): a view that runs its query again holds still until RESUME, as a task
+/// does (`REFRESH MATERIALIZED VIEW` still runs it).
+fn suspend(w: &mut Words) -> Result<Stmt> {
+    formed("ALTER MATERIALIZED VIEW v SUSPEND | RESUME", w, |w| {
+        w.expect_all(&["alter", "materialized", "view"])?;
+        let name = w.name()?;
+        let suspended = match () {
+            _ if w.is("suspend") => true,
+            _ => {
+                w.expect("resume")?;
+                false
+            }
+        };
+        w.done()?;
+        Ok(Stmt::Ddl(vec![Ddl::SuspendView { name, suspended }]))
+    })
 }
 
 /// `ALTER MATERIALIZED VIEW v DETACH`: its rows stop following, and stay as a table of that name.
@@ -537,7 +557,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (134, 143), "the core's 134, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (136, 145), "the core's 136, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

@@ -3972,6 +3972,23 @@ def refreshed():
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
     }
     q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more")
+    # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
+    q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
+    q("ALTER MATERIALIZED VIEW held SUSPEND")
+    q("INSERT INTO loaded VALUES (1)")
+    time.sleep(3)
+    held_rows = [q("SELECT n FROM held"), q("SELECT suspended FROM pondra.flows WHERE name = 'held'")]
+    q("REFRESH MATERIALIZED VIEW held")
+    held_rows.append(q("SELECT n FROM held"))
+    q("INSERT INTO loaded VALUES (1)")
+    time.sleep(3)
+    held_rows.append(q("SELECT n FROM held"))
+    q("ALTER MATERIALIZED VIEW held RESUME")
+    held_rows.append(until(lambda: q("SELECT n FROM held"), [{"n": 5}], secs=30))
+    held_rows.append(q("SELECT suspended FROM pondra.flows WHERE name = 'held'"))
+    q("CREATE MATERIALIZED VIEW sums_now AS SELECT n, count(*) AS c FROM loaded GROUP BY n")
+    held_rows.append([_http_post(A.port, s)[0] for s in ("ALTER MATERIALIZED VIEW sums_now SUSPEND", "ALTER MATERIALIZED VIEW nobody SUSPEND", "ALTER MATERIALIZED VIEW held PAUSE")])
+    q("DROP MATERIALIZED VIEW held"); q("DROP MATERIALIZED VIEW sums_now")
     # What follows a full view takes its rows back.
     q("CREATE MATERIALIZED VIEW top_names AS SELECT customer FROM top WHERE amount > 150")
     q("INSERT INTO orders VALUES ('west', 'yy', NULL, 600.0, TIMESTAMP '2026-10-06 00:00:00')")
@@ -4038,6 +4055,8 @@ def refreshed():
             and moves == {"after_load": "AFTER load_more", "at_minute": "SCHEDULE 'cron * * * * * UTC'", "hourly": "SCHEDULE '1 hour'", "clock": "SCHEDULE '1 second'"}
             and "AFTER load_more AS" in shown_moves[0] and "SCHEDULE 'cron * * * * * UTC' AS" in shown_moves[1] and "SCHEDULE '1 second' AS" in shown_moves[2]
             and "after_load runs after load_more" in kept_task,
+        "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
+            held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
         "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one":
             "in its commit" in moves_refused["in commit"] and "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
@@ -4062,7 +4081,7 @@ def refreshed():
     if not ok:
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
                           "shown": shown, "refused": refused, "asked_now": asked_now, "moved": moved, "moves": moves, "shown_moves": shown_moves,
-                          "kept_task": kept_task, "moves_refused": moves_refused, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
+                          "kept_task": kept_task, "moves_refused": moves_refused, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
 
