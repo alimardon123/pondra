@@ -412,3 +412,18 @@ query III
 SELECT date_part(['year', 'month'], DATE '2026-02-10')['month'] AS a, date_part(['year', 'month', 'day'], DATE '2026-02-10')['day'] AS b, date_part('year', DATE '2026-02-10') AS c
 ----
 2 10 2026
+
+# DuckDB's list_sum keeps its items' kind (an integer list's sum is an integer: DataFusion's was a DOUBLE), url_encode and
+# url_decode percent-encode as DuckDB writes it (D1): each answer is DuckDB 2.0's
+query IRT
+SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, arrow_typeof(list_sum([1, 2])) AS c
+----
+3 3.5 Int64
+
+query TT
+SELECT url_encode('a b/c?é~') AS a, url_decode('a%20b+c%2F') AS b
+----
+a%20b%2Fc%3F%C3%A9~ a b+c/
+
+statement error 22021 aren't UTF-8
+SELECT url_decode('%C3')

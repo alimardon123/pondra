@@ -54,6 +54,8 @@ FORMS = {
     "MAP literal": "SELECT MAP {'a': 1, 'b': 2} AS m",
     "MAP(VARCHAR, INTEGER) column type": ["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1}), (MAP {'b': 2, 'c': 3})", "SELECT m['a'] AS a, m['c'] AS c FROM mt ORDER BY c NULLS FIRST"],
     "a cast to MAP(K, V), a map's value a list": "SELECT CAST(MAP {'a': [1, 2]} AS MAP(VARCHAR, BIGINT[]))['a'][2] AS a",
+
+    "list_sum of integers, url_encode, url_decode": "SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, url_encode('a b/c?é~') AS c, url_decode('a%20b+c%2F') AS d",
     "map element": "SELECT (MAP {'a': 1, 'b': 2})['b'] AS v",
     "list literal": "SELECT [1, 2, 3] AS l",
     "list slice with step": "SELECT [1,2,3,4,5][1:5:2] AS a",

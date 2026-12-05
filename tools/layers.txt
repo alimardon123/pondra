@@ -120,6 +120,7 @@ diff engine
 redirect engine
 diff_steps engine
 divide engine
+duck_scalars engine
 eager engine
 engine engine
 expander engine
