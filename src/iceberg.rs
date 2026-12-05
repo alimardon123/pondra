@@ -906,9 +906,7 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
     let (fields, (last, _)) = (fields(meta)?, st.snapshots.last()?);
     let layout = Layout::of(meta);
     let folder = meta.folder(table);
-    let here = lake.full(&format!("data/{folder}"));
-    let moved = !st.location.is_empty() && st.location.trim_end_matches('/') != here.trim_end_matches('/');
-    if st.shape != shape_of(&fields, &layout, meta) || moved || st.uuid.is_empty() {
+    if st.shape != shape_of(&fields, &layout, meta) || st.moved(&lake.full(&format!("data/{folder}"))) || st.uuid.is_empty() {
         return None;
     }
     let at = last["timestamp-ms"].as_u64()?; // (the version's time: its snapshot's)
@@ -1247,7 +1245,11 @@ fn said(meta: &TableMeta, schema: &datafusion::arrow::datatypes::SchemaRef, e: &
     }
     let name = e["term"].as_str()?;
     let list = meta.column_list();
-    let c = list.stored_order().find(|c| if case { c.name == name } else { c.name.eq_ignore_ascii_case(name) })?;
+    let mut named = list.stored_order().filter(|c| if case { c.name == name } else { c.name.eq_ignore_ascii_case(name) });
+    let c = named.next()?;
+    if named.next().is_some() {
+        return None; // (`ID` and `id`, read case-insensitively: which one is meant isn't known, so neither rules a file out, 12-05 audit M13)
+    }
     let t = schema.field_with_name(&c.stored).ok()?.data_type().clone();
     let value = |v: &Value| -> Option<Expr> {
         let text = match v {
@@ -2032,6 +2034,7 @@ mod tests {
         // (a delete file holds one partition's deletes, as the files it names do)
         let file = |name: &str, day: &str, by: Option<&str>| DataFile {
             path: format!("data/t/data/{name}.parquet"), rows: 3, bytes: 100, part: day.into(), deleted: by.is_some() as u64,
+            stats: [("day".to_string(), (day.to_string(), day.to_string()))].into(), // (its day's range, which a filter on day prunes by)
             deletes: by.map(|d| crate::scan::Delete::Positions { path: format!("data/t/data/{d}.parquet"), file: lake.full(&format!("data/t/data/{name}.parquet")), rows: 1, bytes: 10 }).into_iter().collect(),
             ..Default::default()
         };
@@ -2113,6 +2116,12 @@ mod tests {
         assert_eq!(p(json!({"type": "eq", "term": "id", "value": "x"}), true), None, "not a value of its type");
         assert_eq!(p(json!(false), true), Some(lit(false)));
         assert_eq!(p(json!(true), true), None);
+        // (`ID` and `id` both, read in any case: which one is meant isn't known, so neither prunes; asked as written, each its own)
+        let two = TableMeta::made(crate::store::Made { columns: vec![("ID".into(), "Int64".into()), ("id".into(), "Int64".into())], ..Default::default() });
+        let both = two.schema().unwrap();
+        let q = |e: Value, case: bool| pruning(&two, &both, &e, case).map(|e| e.to_string());
+        assert_eq!(q(json!({"type": "eq", "term": "id", "value": 5}), false), None, "12-05 audit M13");
+        assert_eq!(q(json!({"type": "eq", "term": "ID", "value": 5}), true), Some(Expr::Column(datafusion::common::Column::new_unqualified("ID")).eq(lit(5i64)).to_string()));
     }
 
     /// A plan past a page answers its first page and a token for each later one, which gives that page alone; a page lists
@@ -2167,6 +2176,7 @@ mod tests {
         meta.partition = Some("day".into());
         let file = |name: &str, day: &str, by: Option<&str>| DataFile {
             path: format!("data/t/data/{name}.parquet"), rows: 3, bytes: 100, part: day.into(), deleted: by.is_some() as u64,
+            stats: [("day".to_string(), (day.to_string(), day.to_string()))].into(), // (its day's range, which a filter on day prunes by)
             deletes: by.map(|d| crate::scan::Delete::Positions { path: format!("data/t/data/{d}.parquet"), file: lake.full(&format!("data/t/data/{name}.parquet")), rows: 1, bytes: 10 }).into_iter().collect(),
             ..Default::default()
         };

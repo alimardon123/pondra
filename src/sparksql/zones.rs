@@ -13,13 +13,12 @@
 //!
 //! In a gap (the hour a spring skips) wall-clock time is read with the offset before it, so it moves past the gap, and
 //! in an overlap as the earlier instant, as Java's `ZonedDateTime.of` reads them.
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, TimestampMicrosecondArray};
-use datafusion::arrow::compute::kernels::cast_utils::string_to_datetime;
 use datafusion::arrow::datatypes::{DataType, Date32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::datatypes::{Field, FieldRef};
-use datafusion::common::{exec_err, internal_err, plan_err, DataFusionError, Result};
+use datafusion::common::{exec_err, plan_err, DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -51,13 +50,8 @@ impl SparkZone {
     }
 }
 
-/// The instant of wall-clock time `local` in `tz`: in a gap, with the offset before it; in an overlap, the earlier.
-pub(super) fn instant(local: NaiveDateTime, tz: &Tz) -> DateTime<Utc> {
-    match tz.from_local_datetime(&local).earliest() {
-        Some(at) => at.to_utc(),
-        None => (local - tz.from_utc_datetime(&(local - chrono::Duration::days(1))).offset().fix()).and_utc(),
-    }
-}
+// (the instant of wall-clock time in a zone, and of text: the write's reading of a marked value too, `casts::zoned`)
+pub(super) use crate::casts::{instant, text_instant};
 
 /// The wall-clock time in `tz` of the instant `utc` (UTC's own wall-clock time).
 pub(super) fn wall(utc: NaiveDateTime, tz: &Tz) -> NaiveDateTime {
@@ -78,35 +72,18 @@ const SHORT: [(&str, &str); 28] = [
 /// A zone as Spark names one: a region (`America/Los_Angeles`), an offset (`-08:00`, `+8:00`), or a short name Java reads
 /// (`JST`).
 pub(super) fn zone(z: &str) -> std::result::Result<Tz, String> {
+    named(z).parse::<Tz>().map_err(|_| format!("'{z}' isn't a time zone (a region's name, America/Los_Angeles, an offset, -08:00, or a short name, PST)"))
+}
+
+/// A zone's name as `Tz` reads it: a short name as its region (`PST`, `America/Los_Angeles`), an offset's one-digit hour as two.
+fn named(z: &str) -> String {
     let t = z.trim();
     let t = SHORT.iter().find(|(short, _)| *short == t).map_or(t, |&(_, zone)| zone);
     // (an offset's one-digit hour as two, as Spark writes `+8:00` for Java: `+08:00`)
-    let t = match t.as_bytes() {
+    match t.as_bytes() {
         [s @ (b'+' | b'-'), h, b':', ..] if h.is_ascii_digit() => format!("{}0{}", *s as char, &t[1..]),
         _ => t.to_string(),
-    };
-    t.parse::<Tz>().map_err(|_| format!("'{z}' isn't a time zone (a region's name, America/Los_Angeles, an offset, -08:00, or a short name, PST)"))
-}
-
-/// The microseconds since 1970 of text, read in `tz` unless it names its own zone or offset; in chrono's `pattern` (a
-/// date alone in one is its midnight) where one is given.
-pub(super) fn text_instant(s: &str, tz: &Tz, pattern: Option<&str>) -> std::result::Result<i64, String> {
-    let s = s.trim();
-    if let Some(p) = pattern {
-        let local = NaiveDateTime::parse_from_str(s, p)
-            .or_else(|e| NaiveDate::parse_from_str(s, p).map(|d| d.and_time(NaiveTime::MIN)).map_err(|_| e))
-            .map_err(|e| format!("'{s}' isn't a timestamp in its pattern ({e})"))?;
-        return Ok(instant(local, tz).timestamp_micros());
     }
-    let fixed = crate::optimize::seconds(s); // (`10:30` as `10:30:00`, as every reader of a timestamp's text takes it)
-    let s = fixed.as_deref().unwrap_or(s);
-    let read = |e: datafusion::arrow::error::ArrowError| format!("'{s}' isn't a timestamp ({e})");
-    let utc = string_to_datetime(&Utc, s).map_err(read)?;
-    let east = string_to_datetime(&FixedOffset::east_opt(3600).expect("an offset"), s).map_err(read)?;
-    Ok(match utc.timestamp_micros() == east.timestamp_micros() {
-        true => utc.timestamp_micros(), // (the same instant read in two zones: the text names its own)
-        false => instant(utc.naive_utc(), tz).timestamp_micros(),
-    })
 }
 
 /// A microsecond count as UTC's wall-clock time.
@@ -171,11 +148,18 @@ impl ScalarUDFImpl for SparkZone {
         if self.way == Way::Wall && !matches!(args.args[0].data_type(), DataType::Timestamp(..)) {
             return Ok(args.args[0].clone());
         }
-        let xs = args.args[0].to_array(n)?;
-        let zones = args.args[1].to_array(n)?;
-        let zones = zones.as_string::<i32>();
         let patterns = args.args.get(2).map(|p| p.to_array(n)).transpose()?;
-        let patterns = patterns.as_ref().map(|p| p.as_string::<i32>());
+        Ok(ColumnarValue::Array(self.run(&args.args[0].to_array(n)?, &args.args[1].to_array(n)?, patterns.as_ref())?))
+    }
+}
+
+impl SparkZone {
+    /// Its answers for `xs` (a timestamp, a date, text or a number, as `coerce_types` gives them), each in its row's zone of
+    /// `zones`, and its pattern of `patterns` where they are given.
+    fn run(&self, xs: &ArrayRef, zones: &ArrayRef, patterns: Option<&ArrayRef>) -> Result<ArrayRef> {
+        let n = xs.len();
+        let zones = zones.as_string::<i32>();
+        let patterns = patterns.map(|p| p.as_string::<i32>());
         let mut out = Vec::with_capacity(n);
         let mut last: Option<(String, Tz)> = None; // (one zone's rules, read once: a literal's are every row's)
         let mut chrono: Option<(String, String)> = None; // (a Java pattern as chrono's, the same way)
@@ -201,12 +185,12 @@ impl ScalarUDFImpl for SparkZone {
                 }
             }
             let tz = &last.as_ref().expect("read above").1;
-            match self.one(&xs, r, tz, pattern) {
+            match self.one(xs, r, tz, pattern) {
                 Ok(v) => out.push(v),
                 Err(why) => return exec_err!("{}: {why}", self.name),
             }
         }
-        Ok(ColumnarValue::Array(Arc::new(TimestampMicrosecondArray::from(out))))
+        Ok(Arc::new(TimestampMicrosecondArray::from(out)))
     }
 }
 
@@ -260,8 +244,17 @@ impl ScalarUDFImpl for SparkCompared {
         let nullable = x.is_nullable() || t != *x.data_type(); // (as what it is simplified to: `x`, or spark_timestamp's)
         Ok(Arc::new(Field::new(COMPARED, t, nullable)))
     }
-    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        internal_err!("{COMPARED} runs as its first argument or spark_timestamp of it, which it is simplified to")
+    /// As what it is simplified to, where it isn't (an expression evaluated alone, a lambda's body: 12-05 audit M9): `x`, or
+    /// `spark_timestamp(x, zone)`.
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [x, other, zone] = &args.args[..] else { return plan_err!("{COMPARED} takes three arguments") };
+        if !read_as_instant(&x.data_type(), &other.data_type()) {
+            return Ok(x.clone());
+        }
+        let n = args.number_rows;
+        let want = if matches!(x.data_type(), DataType::Date32 | DataType::Date64) { DataType::Date32 } else { DataType::Utf8 };
+        let xs = datafusion::arrow::compute::cast(&x.to_array(n)?, &want)?;
+        Ok(ColumnarValue::Array(SparkZone::new("spark_timestamp", Way::Cast).run(&xs, &zone.to_array(n)?, None)?))
     }
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
         let [x, other, zone] = <[Expr; 3]>::try_from(args).map_err(|_| DataFusionError::Plan(format!("{COMPARED} takes three arguments")))?;
@@ -275,6 +268,184 @@ impl ScalarUDFImpl for SparkCompared {
         let f = Arc::new(ScalarUDF::new_from_impl(SparkZone::new("spark_timestamp", Way::Cast)));
         Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(ScalarFunction::new_udf(f, vec![x, zone]))))
     }
+}
+
+/// `spark_stored(x, zone)`: `x` as it is, its field marked with the zone (`casts::ZONE_MARK`), so a write that puts its text or
+/// date into a TIMESTAMP column reads it as wall-clock time there, as Spark's session writes it and as a comparison with the
+/// column reads it (12-05 audit H3: `casts::zoned`). `written` puts it around what an INSERT and a MERGE's INSERT give, and
+/// pondra.spark around the columns a DataFrame appends; a query's answer and a column of another type take `x` as it is.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkStored {
+    signature: Signature,
+}
+
+impl SparkStored {
+    pub(super) fn new() -> Self {
+        SparkStored { signature: Signature::user_defined(Volatility::Immutable) }
+    }
+}
+
+const STORED: &str = "spark_stored";
+
+impl ScalarUDFImpl for SparkStored {
+    fn name(&self) -> &str {
+        STORED
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [x, _] => Ok(vec![x.clone(), DataType::Utf8]),
+            _ => plan_err!("{STORED} takes a value and a time zone"),
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(types[0].clone())
+    }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let x = &args.arg_fields[0];
+        let Some(z) = args.scalar_arguments.get(1).copied().flatten().and_then(|z| z.try_as_str().flatten()) else {
+            return plan_err!("{STORED}: its time zone is a literal");
+        };
+        if let Err(why) = zone(z) {
+            return plan_err!("{STORED}: {why}");
+        }
+        let marked = std::collections::HashMap::from([(crate::casts::ZONE_MARK.to_string(), named(z))]);
+        Ok(Arc::new(Field::new(STORED, x.data_type().clone(), x.is_nullable()).with_metadata(marked)))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(args.args[0].clone())
+    }
+}
+
+/// A write's values in the session's zone (12-05 audit H3): text or a date a statement writes into a TIMESTAMP column is
+/// wall-clock time there, as Spark's session writes it (Spark 4 writes a DATE as the zone's midnight, and text where its store
+/// assignment is LEGACY; ANSI's refuses text, which Pondra's write casts, as Postgres's does, now in the zone) and as the
+/// statement's comparisons read it (`compared`). The column's type picks, so a value for a column of another type is as it was:
+/// - an INSERT's and a MERGE's INSERT's values, each marked with the zone (`spark_stored`), which the write reads
+///   (`casts::zoned`): each of a VALUES row's (but in a column some row says DEFAULT for: DataFusion's VALUES takes one mark
+///   a column), each of a SELECT's items, or `SELECT spark_stored(COLUMNS(*), zone) FROM (query)` around any other query
+///   (`*`, a UNION);
+/// - an UPDATE's and a MERGE's SET: `spark_compared(value, column, zone)`, as a comparison with the column reads the value.
+pub(super) fn written(s: &mut ast::Statement, z: &str) -> anyhow::Result<()> {
+    match s {
+        ast::Statement::Insert(i) => {
+            if let Some(q) = i.source.as_mut() {
+                stored_query(q, z)?;
+            }
+        }
+        ast::Statement::Update(u) => {
+            for a in u.assignments.iter_mut() {
+                set_compared(a, &[], z)?;
+            }
+        }
+        ast::Statement::Merge(m) => {
+            // (the target's name, which a SET's column is read in: the source may have a column of that name too)
+            let target: Vec<ast::Ident> = match &m.table {
+                ast::TableFactor::Table { alias: Some(a), .. } => vec![a.name.clone()],
+                ast::TableFactor::Table { name, .. } => name.0.iter().filter_map(|p| p.as_ident().cloned()).collect(),
+                _ => vec![],
+            };
+            for c in m.clauses.iter_mut() {
+                match &mut c.action {
+                    ast::MergeAction::Update(u) => {
+                        for a in u.assignments.iter_mut() {
+                            set_compared(a, &target, z)?;
+                        }
+                    }
+                    ast::MergeAction::Insert(i) => {
+                        if let ast::MergeInsertKind::Values(v) = &mut i.kind {
+                            stored_values(v, z)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `spark_stored(x, zone)`.
+fn stored(x: ast::Expr, z: &str) -> anyhow::Result<ast::Expr> {
+    let mut call = super::expr(&format!("{STORED}(x, {})", quoted(z)))?;
+    if let ast::Expr::Function(f) = &mut call {
+        if let ast::FunctionArguments::List(list) = &mut f.args {
+            list.args[0] = ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x));
+        }
+    }
+    Ok(call)
+}
+
+/// An INSERT's query with each value it gives marked (`written`).
+fn stored_query(q: &mut ast::Query, z: &str) -> anyhow::Result<()> {
+    match q.body.as_mut() {
+        ast::SetExpr::Values(v) if q.order_by.is_none() && q.limit_clause.is_none() => return stored_values(v, z),
+        ast::SetExpr::Select(s) if !s.projection.iter().any(crate::rules::rows::is_wildcard) => {
+            for item in s.projection.iter_mut() {
+                match item {
+                    ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => *e = stored(e.clone(), z)?,
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let wrap = format!("SELECT {STORED}(COLUMNS(*), {}) FROM (SELECT 1) AS __spark_written", quoted(z));
+    let outer = *datafusion::sql::sqlparser::parser::Parser::new(&datafusion::sql::sqlparser::dialect::GenericDialect {}).try_with_sql(&wrap)?.parse_query()?;
+    let given = std::mem::replace(q, outer);
+    if let ast::SetExpr::Select(s) = q.body.as_mut() {
+        if let Some(ast::TableFactor::Derived { subquery, .. }) = s.from.first_mut().map(|f| &mut f.relation) {
+            **subquery = given; // (the query, in place of the wrap's `SELECT 1`)
+        }
+    }
+    Ok(())
+}
+
+/// Each value of a VALUES marked (`written`), but a column's where some row says DEFAULT.
+fn stored_values(v: &mut ast::Values, z: &str) -> anyhow::Result<()> {
+    let default = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"));
+    let width = v.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    for at in 0..width {
+        if v.rows.iter().any(|r| r.get(at).is_some_and(default)) {
+            continue;
+        }
+        for r in v.rows.iter_mut() {
+            if let Some(e) = r.get_mut(at) {
+                *e = stored(e.clone(), z)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A SET's value as a comparison with its column reads it (`spark_compared`), the column in `target` where it is a name alone.
+fn set_compared(a: &mut ast::Assignment, target: &[ast::Ident], z: &str) -> anyhow::Result<()> {
+    let ast::AssignmentTarget::ColumnName(column) = &a.target else { return Ok(()) };
+    if !maybe_text(&a.value) {
+        return Ok(());
+    }
+    let mut parts: Vec<ast::Ident> = column.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
+    if parts.len() == 1 && !target.is_empty() {
+        parts = target.iter().cloned().chain(parts).collect();
+    }
+    let column = match parts.len() {
+        1 => ast::Expr::Identifier(parts.remove(0)),
+        _ => ast::Expr::CompoundIdentifier(parts),
+    };
+    let mut call = super::expr(&format!("{COMPARED}(x, y, {})", quoted(z)))?;
+    if let ast::Expr::Function(f) = &mut call {
+        if let ast::FunctionArguments::List(list) = &mut f.args {
+            for (arg, to) in list.args.iter_mut().zip([a.value.clone(), column]) {
+                *arg = ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(to));
+            }
+        }
+    }
+    a.value = call;
+    Ok(())
 }
 
 /// Spark SQL's text in a session zone (`sparksql::statements_in`), as the turn reads it before it renames Spark's
@@ -348,14 +519,7 @@ fn compares(op: &ast::BinaryOperator) -> bool {
 fn compared(x: &ast::Expr, other: &ast::Expr, z: &str) -> anyhow::Result<Option<ast::Expr>> {
     let column = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_));
     let literal = |e: &ast::Expr| matches!(e, ast::Expr::Value(_) | ast::Expr::TypedString(_) | ast::Expr::Interval(_));
-    let maybe = match x {
-        ast::Expr::Value(v) => matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_)),
-        ast::Expr::TypedString(t) => type_name(&t.data_type) == "DATE",
-        ast::Expr::Interval(_) => false,
-        ast::Expr::Function(f) => !matches!(crate::text::object(&f.name).as_str(), "spark_timestamp" | "spark_instant" | COMPARED),
-        _ => true,
-    };
-    if !maybe || literal(other) || column(x) && column(other) || has_query(x) || has_query(other) {
+    if !maybe_text(x) || literal(other) || column(x) && column(other) || has_query(x) || has_query(other) {
         return Ok(None);
     }
     let mut call = super::expr(&format!("{COMPARED}(x, y, {})", quoted(z)))?;
@@ -367,6 +531,17 @@ fn compared(x: &ast::Expr, other: &ast::Expr, z: &str) -> anyhow::Result<Option<
         }
     }
     Ok(Some(call))
+}
+
+/// Whether `x` may be text or a date: not a number, a boolean, NULL, an interval or a timestamp's call.
+fn maybe_text(x: &ast::Expr) -> bool {
+    match x {
+        ast::Expr::Value(v) => matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_)),
+        ast::Expr::TypedString(t) => type_name(&t.data_type) == "DATE",
+        ast::Expr::Interval(_) => false,
+        ast::Expr::Function(f) => !matches!(crate::text::object(&f.name).as_str(), "spark_timestamp" | "spark_instant" | COMPARED),
+        _ => true,
+    }
 }
 
 /// Whether `e` holds a query (`(SELECT …)`, `EXISTS`, `IN (SELECT …)`).

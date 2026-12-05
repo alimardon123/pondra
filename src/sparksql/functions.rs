@@ -59,6 +59,7 @@ fn add(ctx: SessionContext) -> SessionContext {
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkCompared::new())); // (spark_compared: text or a date compared with a TIMESTAMP, in the zone)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkStored::new())); // (spark_stored: a written value, its text or date read in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::SparkSqlText::new())); // (spark_sql_text: a write's text, in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
@@ -1235,6 +1236,57 @@ mod tests {
         let refused = text_of(&ctx, "SELECT spark_sql_text('SELECT 1', 'Mars/Olympus')").await.err().map(|e| anyhow::anyhow!(e)).unwrap_or_else(|| anyhow::anyhow!(""));
         assert!(refused.to_string().contains("isn't a time zone"), "{refused}");
         assert_eq!(crate::codes::of(&refused), "22023", "a zone that isn't one");
+    }
+
+    /// A Spark session's write reads text and a date given for a TIMESTAMP column in its zone (12-05 audit H3): values marked
+    /// with it (`spark_stored`, as `zones::written` marks an INSERT's) keep the mark through a VALUES, a query of one and the
+    /// query an INSERT's rows are built with (`rows::rows_for`), and the write's cast reads them there (`casts::zoned`), as a
+    /// comparison with the column does (`spark_compared`). A text column keeps its text; an unmarked value is read as before.
+    /// Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC.
+    #[tokio::test]
+    async fn a_write_in_a_zone_reads_its_text_and_dates_there() -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{Field, Schema, TimeUnit, TimestampMicrosecondType};
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let target = std::sync::Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true), Field::new("s", DataType::Utf8, true)]));
+        let utc = |text: &str| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_micros();
+        let written = |sql: String| {
+            let (ctx, target) = (&ctx, &target);
+            async move {
+                let batches = ctx.sql(&sql).await?.collect().await?;
+                let rows = datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+                let fitted = crate::rules::fit::fit(target, &rows)?;
+                let ts = fitted.column(0).as_primitive::<TimestampMicrosecondType>().iter().collect::<Vec<_>>();
+                let s = fitted.column(1).as_string::<i32>().iter().map(|s| s.map(str::to_string)).collect::<Vec<_>>();
+                anyhow::Ok((ts, s))
+            }
+        };
+        let z = "'America/Los_Angeles'";
+        let (ts, s) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00', {z}), spark_stored('2024-01-01 10:00:00', {z})), (spark_stored(NULL, {z}), spark_stored(NULL, {z}))")).await?;
+        assert_eq!((ts, s), (vec![Some(utc("2024-01-01 18:00:00")), None], vec![Some("2024-01-01 10:00:00".to_string()), None]), "(text in the zone; a text column keeps it)");
+        let (ts, _) = written(format!("SELECT __pondra_q.c0 AS ts, __pondra_q.c1 AS s FROM (SELECT spark_stored(d, {z}), spark_stored(s, {z}) FROM (VALUES (DATE '2024-01-02', 'x')) AS v(d, s)) AS __pondra_q(c0, c1)")).await?;
+        assert_eq!(ts, vec![Some(utc("2024-01-02 08:00:00"))], "(a date: the zone's midnight, through rows_for's query)");
+        let (ts, _) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00+02:00', {z}), 'x')")).await?;
+        assert_eq!(ts, vec![Some(utc("2024-01-01 08:00:00"))], "(text naming its own offset: that instant)");
+        let (ts, _) = written("VALUES ('2024-01-01 10:00:00', 'x')".to_string()).await?;
+        assert_eq!(ts, vec![Some(utc("2024-01-01 10:00:00"))], "(unmarked: UTC, as Pondra's own write reads it)");
+        let refused = written(format!("VALUES (spark_stored('not a time', {z}), 'x')")).await.err().map(|e| crate::codes::of(&e).to_string());
+        assert_eq!(refused.as_deref(), Some("22007"), "(text that is no timestamp, refused)");
+        // (the comparison it matches: the row written at LA's 10:00 is found by that text)
+        ctx.sql("CREATE TABLE w AS SELECT TIMESTAMP '2024-01-01 18:00:00' AS ts").await?.collect().await?;
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM w WHERE ts = spark_compared('2024-01-01 10:00:00', ts, {z})")).await?, "1");
+        // (spark_compared, where nothing simplifies it away (an expression run alone): as what it would be, 12-05 audit M9)
+        let udf = ctx.udf("spark_compared")?;
+        let alone = datafusion::logical_expr::ScalarFunctionArgs {
+            args: vec![datafusion::logical_expr::ColumnarValue::from(datafusion::common::ScalarValue::from("2024-01-01 10:00:00")), datafusion::logical_expr::ColumnarValue::from(datafusion::common::ScalarValue::TimestampMicrosecond(Some(0), None)), datafusion::logical_expr::ColumnarValue::from(datafusion::common::ScalarValue::from("America/Los_Angeles"))],
+            arg_fields: vec![std::sync::Arc::new(Field::new("x", DataType::Utf8, true)), std::sync::Arc::new(Field::new("o", DataType::Timestamp(TimeUnit::Microsecond, None), true)), std::sync::Arc::new(Field::new("z", DataType::Utf8, true))],
+            number_rows: 1,
+            return_field: std::sync::Arc::new(Field::new("r", DataType::Timestamp(TimeUnit::Microsecond, None), true)),
+            config_options: std::sync::Arc::new(datafusion::config::ConfigOptions::default()),
+        };
+        let read = udf.invoke_with_args(alone)?.into_array(1)?;
+        assert_eq!(read.as_primitive::<TimestampMicrosecondType>().value(0), utc("2024-01-01 18:00:00"));
+        Ok(())
     }
 
     /// The first value of a query's first column as text (`NULL` where it is NULL).

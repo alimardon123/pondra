@@ -823,7 +823,12 @@ fn part(all: &RecordBatch, meta: &TableMeta, prefix: &str, ids: bool) -> Result<
     let target = crate::column_types::parsing(meta.schema()?, |n| meta.held_of(n)); // (an INET column's text is read as one: `fit::strict_to`)
     let get = |name: &str| all.column_by_name(name).cloned().with_context(|| format!("{name}?"));
     let mut fields: Vec<Arc<Field>> = target.fields().to_vec();
-    let mut columns = target.fields().iter().map(|f| crate::rules::fit::strict_to(&get(&format!("{prefix}{}", f.name()))?, f)).collect::<Result<Vec<ArrayRef>>>()?;
+    // (from its own field: a MERGE's INSERT in a Spark session's zone marks its values, `fit::strict_from`)
+    let given = |f: &Field| -> Result<ArrayRef> {
+        let at = all.schema().index_of(&format!("{prefix}{}", f.name())).with_context(|| format!("{prefix}{}?", f.name()))?;
+        crate::rules::fit::strict_from(all.column(at), all.schema().field(at), f)
+    };
+    let mut columns = target.fields().iter().map(|f| given(f)).collect::<Result<Vec<ArrayRef>>>()?;
     if ids {
         let old = if prefix == "__o_" { vec![crate::text::VERSION] } else { vec![] };
         for c in [ROW_ID, crate::text::CREATED].into_iter().chain(old) {
