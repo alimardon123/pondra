@@ -3387,8 +3387,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    fallen behind (16+ small files or generations, `tier::behind`) never wait. A slice that starts beside the foreground
    (it moved during the last slice or since) also plans on that share of the node's partitions (`pace::partitions`,
    round(n·s), at least 1), so a compaction leaves the foreground about 3/4 of the cores; an idle node's slice plans on
-   all of them. Gate: `python3 tools/harness.py compacting` (a commit's p99 beside a big compaction within 10% of its
-   p99 alone, or 50 ms; key lookups' and a dashboard's within 2x). `cargo test --lib pace merges_wait`
+   all of them. Gate: `python3 tools/harness.py compacting` (a commit's median beside a big compaction within 10% of
+   its median alone, or 5 ms, and none waits a tenth of it, or 1 s: not the p99, which a shared disk's syncs move;
+   key lookups' and a dashboard's p99 within 2x). `cargo test --lib pace merges_wait`
 489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
    round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
