@@ -2626,6 +2626,46 @@ mod tests {
         .await
     }
 
+    /// A MERGE's INSERT in a Spark session's zone reads its text and dates there (`spark_stored`, as the Spark front marks its
+    /// values), through the one join a MERGE's clauses take (`change::one_pass`, whose CASE drops a value's marks) and a MERGE
+    /// of an INSERT alone, into a keyed and an append table; its UPDATE's SET is read as a comparison with the column reads it
+    /// (`spark_compared`) (12-05 audit H3). Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00.
+    #[tokio::test]
+    async fn a_merges_insert_in_a_spark_zone_reads_its_text_there() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.map(|_| ()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+                }
+            };
+            let rows = |t: &str| {
+                let (app, node, sql) = (app.clone(), node.clone(), format!("SELECT CAST(id AS TEXT) || ':' || CAST(CAST(date_part('epoch', ts) AS BIGINT) AS TEXT) AS r FROM {t} ORDER BY id"));
+                async move {
+                    let b = app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| { let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap(); (0..c.len()).map(move |i| c.as_string::<i32>().value(i).to_string()).collect::<Vec<_>>() }).collect::<Vec<_>>()
+                }
+            };
+            let z = "'America/Los_Angeles'";
+            for (t, key) in [("zk", " PRIMARY KEY"), ("za", "")] {
+                run(format!("CREATE TABLE {t} (id BIGINT{key}, ts TIMESTAMP)")).await;
+                run(format!("INSERT INTO {t} VALUES (2, TIMESTAMP '2024-01-01 00:00:00')")).await;
+                run(format!("MERGE INTO {t} AS x USING (VALUES (8, '2024-01-08 10:00:00'), (2, '2024-01-09 10:00:00')) AS s(id, v) ON x.id = s.id \
+                    WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))")).await;
+                run(format!("MERGE INTO {t} AS x USING (VALUES (9, DATE '2024-01-10')) AS s(id, d) ON x.id = s.id \
+                    WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.d, {z}))")).await;
+                assert_eq!(rows(t).await, ["2:1704823200", "8:1704736800", "9:1704873600"], "{t}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A bulk INSERT … SELECT's rows (`write::write_rows`, which COPY INTO and a member's share of a spread INSERT write through
     /// too) are shaped as every other write's (`rules::shape`, step 9 piece 2d-ii): by position into the table's live columns,
     /// a renamed one's and one added after a drop (stored `a~2`) too, the columns left out taking their DEFAULT, cast as an

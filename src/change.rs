@@ -1158,11 +1158,14 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     let ctx = session(lake, &sql, upto, scope).await?;
     // A NOT MATCHED clause sees the source's columns alone, as in Postgres and in `merge`'s own join for it (an anti join):
     // it is planned on the source first, so one that names the target is refused as it is there, not read as NULL here.
-    for (c, w) in m.clauses.iter().zip(&writes).filter(|(c, _)| c.kind == Kind::NotMatched) {
+    // Its values' own fields, each column's, are kept (`marks`): the CASE a clause's value is taken in drops what a field
+    // says of its value, as a MERGE's INSERT in a Spark session's zone marks its text (`fit::strict_from`, 12-05 audit H3).
+    let mut marks = vec![vec![]; writes.len()];
+    for (i, (c, w)) in m.clauses.iter().zip(&writes).enumerate().filter(|(_, (c, _))| c.kind == Kind::NotMatched) {
         let Writes::Row(values) = w else { continue };
         let values: Vec<String> = cols.iter().zip(values).enumerate().map(|(i, (c, v))| format!("({}) AS __v{i}", crate::rules::rows::value(meta, c, v))).collect();
         let alone = format!("SELECT {} FROM {s} WHERE coalesce(({}), false)", values.join(", "), c.when.as_deref().unwrap_or("true"));
-        ctx.sql(&crate::asof::as_of(&alone)?).await?;
+        marks[i] = ctx.sql(&crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect();
     }
     let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
     // (a volatile WHEN `steady` didn't know by its name: refused as it is there, never drawn again for each column's CASE)
@@ -1197,7 +1200,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
                 old[i].push(part(&rows, meta, "__o_", true)?);
             }
             if !matches!(w, Writes::Delete) {
-                new_rows[i].push(part(&news_of(&rows, &cols, i, matches!(w, Writes::Set(_)))?, meta, "__n_", matches!(w, Writes::Set(_)))?);
+                new_rows[i].push(part(&news_of(&rows, &cols, i, &marks[i], matches!(w, Writes::Set(_)))?, meta, "__n_", matches!(w, Writes::Set(_)))?);
             }
         }
     }
@@ -1205,12 +1208,13 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
 }
 
 /// Clause `i`'s rows of a one-pass MERGE (`one_pass`) under the names `part` reads (`__n_{c}`): the clause's own value for a
-/// column, else (an UPDATE's column it leaves) the row's old one, and (`ids`) the row's ids.
-fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, ids: bool) -> Result<RecordBatch> {
+/// column, else (an UPDATE's column it leaves) the row's old one, and (`ids`) the row's ids. `marks`: an INSERT's values' own
+/// fields' metadata, a column each (`one_pass`).
+fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, marks: &[std::collections::HashMap<String, String>], ids: bool) -> Result<RecordBatch> {
     let (mut fields, mut columns) = (vec![], vec![]);
-    for c in cols {
+    for (k, c) in cols.iter().enumerate() {
         let v = rows.column_by_name(&format!("__n{i:03}_{c}")).or_else(|| rows.column_by_name(&format!("__o_{c}"))).with_context(|| format!("__n{i:03}_{c}?"))?;
-        fields.push(Field::new(format!("__n_{c}"), v.data_type().clone(), true));
+        fields.push(Field::new(format!("__n_{c}"), v.data_type().clone(), true).with_metadata(marks.get(k).cloned().unwrap_or_default()));
         columns.push(v.clone());
     }
     for c in [ROW_ID, crate::text::CREATED].into_iter().filter(|_| ids) {
