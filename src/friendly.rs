@@ -20,7 +20,7 @@
 //! the answers in the same order (`Asks`).
 use crate::expander::grouped; // (a call written as an expression: in parentheses inside an operator)
 use crate::refusals::{Named, RefusedName};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::*;
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
@@ -62,7 +62,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
         "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "array_aggregate",
         "array_aggr", "list_count", "list_min", "list_avg", "list_product", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert",
-        "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "to_varchar", "div0", "dayname", "n_unique", "xor",
+        "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "to_varchar", "div0", "dayname", "n_unique", "xor", "try",
     ];
     forms.extend(tables);
     vec![
@@ -170,7 +170,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|age|struct_insert|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique|xor)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|age|struct_insert|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique|xor|try)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -1191,14 +1191,7 @@ fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         }
         let re = match how {
             "similar" => format!("(?:{p})"),
-            _ => {
-                let body: String = p.chars().map(|c| match c {
-                    '%' => ".*".to_string(),
-                    '_' => ".".to_string(),
-                    c => regex::escape(&c.to_string()),
-                }).collect();
-                format!("{}^(?s:{body})$", if how == "ilike" { "(?i)" } else { "" })
-            }
+            _ => like_regex(p, how == "ilike"),
         };
         if Regex::new(&re).is_err() {
             return Err(crate::codes::coded("2201B", format!("* SIMILAR TO {}: not a regular expression", quote(p))));
@@ -1210,6 +1203,17 @@ fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         edits.push((t.start[i], t.end(lit), call));
     }
     Ok(edits)
+}
+
+/// A LIKE pattern as an anchored regular expression: `%` any run, `_` one character, the rest as written; `ilike`
+/// without case.
+fn like_regex(p: &str, ilike: bool) -> String {
+    let body: String = p.chars().map(|c| match c {
+        '%' => ".*".to_string(),
+        '_' => ".".to_string(),
+        c => regex::escape(&c.to_string()),
+    }).collect();
+    format!("{}^(?s:{body})$", if ilike { "(?i)" } else { "" })
 }
 
 /// SQL Server's `TOP` where it is a name (`top.amount`, `) top ON true`, `AS top`, `SELECT top FROM t`): quoted, so the
@@ -2483,6 +2487,13 @@ fn expression(e: &mut Expr) -> Result<()> {
                 }
             }
             match (n.as_str(), a.len()) {
+                // (DuckDB's `TRY(x)`, NULL where x fails: around a cast, as it is mostly written, TRY_CAST)
+                ("try", 1) if f.name.0.len() == 1 && f.over.is_none() => match a[0] {
+                    Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: x, data_type, array, format } => {
+                        *e = Expr::Cast { kind: CastKind::TryCast, expr: x.clone(), data_type: data_type.clone(), array: *array, format: format.clone() };
+                    }
+                    _ => return Err(crate::codes::coded("0A000", "TRY(…) takes a cast here: TRY(CAST(x AS t)) is TRY_CAST(x AS t), NULL where the cast fails; Pondra has no NULL-on-error for other expressions")),
+                },
                 ("max_by" | "arg_max" | "min_by" | "arg_min", 2) => {
                     ensure!(f.over.is_none(), "{n}(…) OVER (…): first_value(a) OVER (… ORDER BY b DESC) is the window's form");
                     let (desc, (x, by)) = (n.starts_with("max") || n == "arg_max", (a[0].to_string(), a[1].to_string()));
@@ -2854,6 +2865,8 @@ enum Pattern {
     AllBut(Vec<String>),
     /// `COLUMNS(pondra_unlike('…'))`, `* NOT LIKE 'p'` as the text pass writes it: every column whose name doesn't match.
     Unlike(Regex),
+    /// DuckDB's `COLUMNS(c -> c LIKE 'i%')`: every column whose name the lambda's body holds for (`name_holds`).
+    Lambda(String, Box<Expr>),
 }
 
 fn columns_call(e: &Expr) -> Option<Pattern> {
@@ -2883,6 +2896,17 @@ fn columns_call(e: &Expr) -> Option<Pattern> {
             },
             _ => None,
         },
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(x))] if matches!(x, Expr::Lambda(_)) || lambda(x).is_some() => match x {
+            Expr::Lambda(l) => Some(l.clone()),
+            x => match lambda(x) {
+                Some(Expr::Lambda(l)) => Some(l),
+                _ => None,
+            },
+        }
+        .and_then(|l| match l.params {
+            OneOrManyWithParens::One(p) => Some(Pattern::Lambda(p.name.value.clone(), l.body)),
+            OneOrManyWithParens::Many(_) => None,
+        }),
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Array(Array { elem, .. })))] => Some(Pattern::Names(elem.iter().map(|e| match e {
             Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => s.clone(),
             e => e.to_string(),
@@ -2892,7 +2916,18 @@ fn columns_call(e: &Expr) -> Option<Pattern> {
 }
 
 fn matching<'c>(p: &Pattern, cols: &'c [Column]) -> Result<Vec<&'c Column>> {
+    if let Pattern::Lambda(param, body) = p {
+        let mut picked = vec![];
+        for c in cols {
+            if name_holds(body, param, &c.name)? {
+                picked.push(c);
+            }
+        }
+        ensure!(!picked.is_empty(), "COLUMNS(…) matches no column");
+        return Ok(picked);
+    }
     let picked: Vec<&Column> = cols.iter().filter(|c| match p {
+        Pattern::Lambda(..) => unreachable!("matched above"),
         Pattern::All => true,
         Pattern::Like(re) => re.is_match(&c.name),
         Pattern::Names(n) => n.iter().any(|n| n.eq_ignore_ascii_case(&c.name)),
@@ -2901,6 +2936,152 @@ fn matching<'c>(p: &Pattern, cols: &'c [Column]) -> Result<Vec<&'c Column>> {
     }).collect();
     ensure!(!picked.is_empty(), "COLUMNS(…) matches no column");
     Ok(picked)
+}
+
+/// A value of a `COLUMNS(c -> …)` body, read over one column's name.
+#[derive(Clone, Debug, PartialEq)]
+enum Held {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Null,
+}
+
+/// Whether a `COLUMNS(c -> …)` lambda's body holds for a column's name: `c` is the name, read with what DuckDB's bodies
+/// are written with (LIKE, ILIKE, SIMILAR TO, `=`, `<>`, IN, `||`, starts_with, ends_with, contains, prefix, suffix,
+/// regexp_matches, regexp_full_match, lower, upper, length, NOT, AND, OR); anything else is refused by name, never
+/// guessed. NULL holds for no column, as a WHERE's does.
+fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
+    fn text(v: Held, e: &Expr) -> Result<String> {
+        match v {
+            Held::Text(t) => Ok(t),
+            _ => Err(crate::codes::coded("42804", format!("COLUMNS(… -> …): {e} is no text"))),
+        }
+    }
+    fn eval(e: &Expr, param: &str, name: &str) -> Result<Held> {
+        let ev = |x: &Expr| eval(x, param, name);
+        let truth = |v: Held, x: &Expr| -> Result<Option<bool>> {
+            match v {
+                Held::Bool(b) => Ok(Some(b)),
+                Held::Null => Ok(None),
+                _ => Err(crate::codes::coded("42804", format!("COLUMNS(… -> …): {x} is no boolean"))),
+            }
+        };
+        let matched = |x: &Expr, re: String, negated: bool| -> Result<Held> {
+            match ev(x)? {
+                Held::Null => Ok(Held::Null),
+                v => {
+                    let re = Regex::new(&re).map_err(|err| crate::codes::coded("2201B", format!("COLUMNS(… -> …): {err}")))?;
+                    Ok(Held::Bool(re.is_match(&text(v, x)?) != negated))
+                }
+            }
+        };
+        let pattern = |p: &Expr| -> Result<Option<String>> {
+            match ev(p)? {
+                Held::Null => Ok(None),
+                v => Ok(Some(text(v, p)?)),
+            }
+        };
+        Ok(match e {
+            Expr::Identifier(i) if i.value.eq_ignore_ascii_case(param) => Held::Text(name.to_string()),
+            Expr::Value(v) => match &v.value {
+                Value::SingleQuotedString(t) | Value::DoubleQuotedString(t) => Held::Text(t.clone()),
+                Value::Number(n, _) => Held::Number(n.parse().map_err(|_| anyhow!("COLUMNS(… -> …): {n} is no number"))?),
+                Value::Boolean(b) => Held::Bool(*b),
+                Value::Null => Held::Null,
+                _ => bail!(refused_body(e)),
+            },
+            Expr::Nested(x) => ev(x)?,
+            Expr::UnaryOp { op: UnaryOperator::Not, expr: x } => match truth(ev(x)?, x)? {
+                Some(b) => Held::Bool(!b),
+                None => Held::Null,
+            },
+            Expr::IsNull(x) => Held::Bool(ev(x)? == Held::Null),
+            Expr::IsNotNull(x) => Held::Bool(ev(x)? != Held::Null),
+            Expr::BinaryOp { left, op: op @ (BinaryOperator::And | BinaryOperator::Or), right } => {
+                let (l, r) = (truth(ev(left)?, left)?, truth(ev(right)?, right)?);
+                match (op, l, r) {
+                    (BinaryOperator::And, Some(false), _) | (BinaryOperator::And, _, Some(false)) => Held::Bool(false),
+                    (BinaryOperator::Or, Some(true), _) | (BinaryOperator::Or, _, Some(true)) => Held::Bool(true),
+                    (BinaryOperator::And, Some(_), Some(_)) => Held::Bool(true), // (neither false: both true)
+                    (_, Some(_), Some(_)) => Held::Bool(false),                  // (OR, neither true: both false)
+                    _ => Held::Null,
+                }
+            }
+            Expr::BinaryOp { left, op: BinaryOperator::StringConcat, right } => match (ev(left)?, ev(right)?) {
+                (Held::Null, _) | (_, Held::Null) => Held::Null,
+                (a, b) => Held::Text(format!("{}{}", text(a, left)?, text(b, right)?)),
+            },
+            Expr::BinaryOp { left, op, right } if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq) => {
+                let ord = match (ev(left)?, ev(right)?) {
+                    (Held::Null, _) | (_, Held::Null) => return Ok(Held::Null),
+                    (Held::Text(a), Held::Text(b)) => a.cmp(&b),
+                    (Held::Number(a), Held::Number(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+                    (Held::Bool(a), Held::Bool(b)) => a.cmp(&b),
+                    _ => bail!(crate::codes::coded("42804", format!("COLUMNS(… -> …): {e} compares a text with a number"))),
+                };
+                Held::Bool(match op {
+                    BinaryOperator::Eq => ord.is_eq(),
+                    BinaryOperator::NotEq => ord.is_ne(),
+                    BinaryOperator::Lt => ord.is_lt(),
+                    BinaryOperator::LtEq => ord.is_le(),
+                    BinaryOperator::Gt => ord.is_gt(),
+                    _ => ord.is_ge(),
+                })
+            }
+            Expr::Like { negated, any: false, expr: x, pattern: p, escape_char: None } => match pattern(p)? {
+                Some(p) => matched(x, like_regex(&p, false), *negated)?,
+                None => Held::Null,
+            },
+            Expr::ILike { negated, any: false, expr: x, pattern: p, escape_char: None } => match pattern(p)? {
+                Some(p) => matched(x, like_regex(&p, true), *negated)?,
+                None => Held::Null,
+            },
+            // (SIMILAR TO matching anywhere in the name, as DuckDB 2.0's does: `* SIMILAR TO` reads it so too)
+            Expr::SimilarTo { negated, expr: x, pattern: p, escape_char: None } => match pattern(p)? {
+                Some(p) => matched(x, format!("(?:{p})"), *negated)?,
+                None => Held::Null,
+            },
+            Expr::InList { expr: x, list, negated } => match ev(x)? {
+                Held::Null => Held::Null,
+                v => {
+                    let items = list.iter().map(ev).collect::<Result<Vec<_>>>()?;
+                    Held::Bool(items.contains(&v) != *negated)
+                }
+            },
+            Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.name.0.len() == 1 => {
+                let a = args(f);
+                let n = function_name(f);
+                let vals = a.iter().map(|x| ev(x)).collect::<Result<Vec<_>>>()?;
+                if vals.contains(&Held::Null) {
+                    return Ok(Held::Null);
+                }
+                let t = |i: usize| text(vals[i].clone(), a[i]);
+                match (n.as_str(), vals.len()) {
+                    ("lower" | "lcase", 1) => Held::Text(t(0)?.to_lowercase()),
+                    ("upper" | "ucase", 1) => Held::Text(t(0)?.to_uppercase()),
+                    ("length" | "len" | "char_length" | "character_length" | "strlen", 1) => Held::Number(t(0)?.chars().count() as f64),
+                    ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),
+                    ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
+                    ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
+                    ("regexp_matches", 2) => matched(a[0], t(1)?, false)?,
+                    ("regexp_full_match", 2) => matched(a[0], format!("^(?:{})$", t(1)?), false)?,
+                    _ => bail!(refused_body(e)),
+                }
+            }
+            _ => bail!(refused_body(e)),
+        })
+    }
+    match eval(body, param, name)? {
+        Held::Bool(b) => Ok(b),
+        Held::Null => Ok(false),
+        _ => Err(crate::codes::coded("42804", format!("COLUMNS(… -> {body}): the body says whether to take a column, true or false"))),
+    }
+}
+
+/// What a `COLUMNS(c -> …)` body may be written with, for a part it can't read.
+fn refused_body(e: &Expr) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("COLUMNS(c -> …) reads {e} nowhere: its body takes c with LIKE, ILIKE, SIMILAR TO, =, <>, <, >, IN, ||, starts_with, ends_with, contains, regexp_matches, regexp_full_match, lower, upper, length, IS NULL, NOT, AND and OR"))
 }
 
 /// A column as the query should name it: by its table too where two have its name.
@@ -3437,6 +3618,33 @@ mod tests {
             let e = crate::parsed::read(sql).unwrap_err().to_string();
             assert!(e.contains(said), "{sql}: {e}");
         }
+    }
+
+    #[test]
+    fn a_columns_lambda_reads_each_name() {
+        let body = |sql: &str| -> (String, Box<Expr>) {
+            let e = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_expr()).expect("parses");
+            match lambda(&e) {
+                Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::One(p), body, .. })) => (p.name.value, body),
+                _ => panic!("{sql}: no lambda"),
+            }
+        };
+        let names = ["id", "idx", "Name", "y"];
+        let held = |sql: &str| {
+            let (p, b) = body(sql);
+            names.iter().filter(|n| name_holds(&b, &p, n).unwrap_or_else(|e| panic!("{sql}: {e}"))).copied().collect::<Vec<_>>()
+        };
+        assert_eq!(held("c -> c LIKE 'i%'"), ["id", "idx"]);
+        assert_eq!(held("c -> c ILIKE 'n%' OR c = 'y'"), ["Name", "y"]);
+        assert_eq!(held("c -> NOT c IN ('id', 'y')"), ["idx", "Name"]);
+        assert_eq!(held("c -> length(c) > 2 AND lower(c) <> 'name'"), ["idx"]);
+        assert_eq!(held("c -> regexp_matches(c, 'd')"), ["id", "idx"]);
+        assert_eq!(held("c -> c SIMILAR TO 'x'"), ["idx"]);
+        assert_eq!(held("c -> starts_with(c, 'i') AND NOT ends_with(c, 'x')"), ["id"]);
+        let (p, b) = body("c -> md5(c) = 'x'");
+        assert!(name_holds(&b, &p, "id").unwrap_err().to_string().contains("reads md5"));
+        let (p, b) = body("c -> length(c)");
+        assert!(name_holds(&b, &p, "id").unwrap_err().to_string().contains("true or false"));
     }
 
     #[test]
