@@ -850,8 +850,8 @@ fn ocf(schema: &str, meta: &[(&str, String)], records: &[Vec<u8>]) -> Vec<u8> {
     let body = records.concat();
     let mut held: Vec<u8> = meta.iter().flat_map(|(k, v)| [k.as_bytes(), b"\0", v.as_bytes(), b"\0"].concat()).collect();
     held.extend(schema.as_bytes());
-    held.extend(crate::crypto::sha256(&body));
-    let sync: [u8; 16] = crate::crypto::sha256(&held)[..16].try_into().expect("a SHA-256 has 32 bytes");
+    held.extend(crate::manifest::named_by(&body));
+    let sync = crate::manifest::named_by(&held);
     let mut b = b"Obj\x01".to_vec();
     let header = [("avro.schema", schema.to_string()), ("avro.codec", "null".into())];
     long(&mut b, (header.len() + meta.len()) as i64);
