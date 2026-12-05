@@ -2007,3 +2007,29 @@ async fn an_idle_leader_answers_its_catalogs_polls_from_what_it_wrote() {
         println!("seed {seed}: idle for 30 s, the leader read the bucket {idle} times");
     }
 }
+
+/// A member asked for a step past its plan's last (the coordinator planned the query with more exchanges than it did)
+/// answers that the nodes planned the query differently, and keeps serving: GCP 12-05, TPC-DS q47's members, asked for
+/// their step 7 of 5, panicked, and the coordinator waited 600 s on them before it ran the query alone.
+#[tokio::test(start_paused = true)]
+async fn a_step_past_a_members_plan_is_planned_apart_not_a_panic() {
+    use crate::spmd::{How, Part, Shuffle, Slice};
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        for m in 0..2 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears its member", Duration::from_secs(30), || async { c.known(0).await == 2 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t AS SELECT i AS k, i % 7 AS g FROM generate_series(1, 1000) AS s(i)").await.unwrap();
+        c.until("the member sees the rows", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(1000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let id = format!("past-{seed}");
+        let shuffle = Shuffle { id: id.clone(), nodes: vec!["a".into(), "b".into()], me: 1, step: 7, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None };
+        let slice = Slice { sql: "SELECT g, count(*) AS n FROM t GROUP BY g".into(), parts: vec![Part { table: "t".into(), ..Default::default() }], shuffle: Some(shuffle), id, whole: vec![], upto: 0, partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false };
+        let json = [("content-type".to_string(), "application/json".to_string())];
+        let (status, _, body) = c.ask_with(1, "POST", "/cluster/stage", &json, serde_json::to_vec(&slice).unwrap()).await.unwrap_or_else(|e| panic!("seed {seed}: the member answers: {e}"));
+        let body = String::from_utf8_lossy(&body);
+        assert!(status >= 400 && body.contains("planned the query differently"), "seed {seed}: {status} {body}");
+        assert_eq!(count(&c, 1, "t").await, Some(1000), "seed {seed}: the member still serves");
+        println!("seed {seed}: a step past a member's plan answered as planned apart");
+    }
+}

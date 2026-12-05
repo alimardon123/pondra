@@ -69,6 +69,7 @@ struct State {
     cols: HashMap<(String, String), Col>, // (file, column) -> its arrays, a batch each
     rows: BTreeMap<String, Arc<Vec<usize>>>, // file -> rows per batch (the same for all its columns)
     groups: HashMap<String, Arc<Vec<(u64, u64)>>>, // file decoded whole -> its row groups' first bytes and rows (`Hot::share`)
+    shares: HashMap<(String, String, String), Share>, // (file held whole, column, a share's byte ranges) -> its arrays cut to the share
     used: usize,
     loading: usize,                  // what the decode running now holds, about: its footer's estimate (`load`)
     busy: HashSet<String>,           // files being loaded
@@ -81,6 +82,13 @@ struct Col {
     ranges: Option<Ranges>,
     bytes: usize,
     read: Instant,
+}
+
+/// A column of a file held whole, cut to a share of the file (`Hot::share`), and the whole column's arrays it was cut from
+/// (where they are held: cut from arrays loaded again, it is cut again).
+struct Share {
+    from: usize,
+    arrays: Arc<Vec<ArrayRef>>,
 }
 
 /// A column's least and greatest value in each batch of a file (null: none known), and each
@@ -220,6 +228,7 @@ impl Hot {
             }
             if let Some(c) = s.cols.remove(&k) {
                 (freed, s.used) = (freed + c.bytes, s.used.saturating_sub(c.bytes));
+                s.shares.retain(|(file, column, _), _| (file, column) != (&k.0, &k.1));
                 if !s.cols.keys().any(|(file, _)| *file == k.0) {
                     s.rows.remove(&k.0);
                     s.groups.remove(&k.0);
@@ -260,6 +269,7 @@ impl Hot {
         });
         s.rows.retain(|k, _| !gone.contains(base(k)));
         s.groups.retain(|k, _| !gone.contains(base(k)));
+        s.shares.retain(|(k, ..), _| !gone.contains(base(k)));
         s.used = s.used.saturating_sub(freed);
     }
 
@@ -304,7 +314,25 @@ impl Hot {
             }
             at = next;
         }
-        (at == whole.rows.iter().sum::<usize>()).then(|| whole.within(&spans, schema)) // (else not the file's every row)
+        if at != whole.rows.iter().sum::<usize>() {
+            return None; // (not the file's every row)
+        }
+        let mut held = whole.within(&spans, schema);
+        // Every scan of the share reads the same arrays, as every scan of a file held reads its columns': the reuse rule
+        // tells scans apart by the arrays they read (`identity`). Cut anew for each, a CTE read twice was two subplans on
+        // the node holding the file, shuffled twice, and one on the others: GCP 12-05, TPC-DS q47 and q65 on 3 nodes, its
+        // plan had more exchanges than theirs, and a member asked for its step 7 of 5 panicked.
+        let cut = format!("{cut:?}");
+        let mut s = self.state.lock().unwrap();
+        for ((f, column), from) in schema.fields().iter().zip(held.columns.iter_mut()).zip(&whole.columns) {
+            let from = Arc::as_ptr(from) as usize;
+            let share = s.shares.entry((file.to_string(), f.name().clone(), cut.clone())).or_insert_with(|| Share { from, arrays: column.clone() });
+            if share.from != from {
+                *share = Share { from, arrays: column.clone() }; // (the column was loaded again since)
+            }
+            *column = share.arrays.clone();
+        }
+        Some(held)
     }
 
     /// Decode `file`'s columns among `fields` that aren't here yet, in the background, if they
@@ -383,6 +411,7 @@ impl Hot {
             }
             for (((f, arrays), ranges), bytes) in fields.iter().zip(arrays).zip(ranges).zip(sizes) {
                 s.used += bytes;
+                s.shares.retain(|(file, column, _), _| (file, column) != (&key, f.name())); // (cut from the arrays replaced)
                 s.cols.insert((key.clone(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, read: Instant::now() });
             }
             drop(s);
@@ -539,6 +568,7 @@ impl State {
             }
             let c = self.cols.remove(&k).expect("listed");
             self.used -= c.bytes;
+            self.shares.retain(|(file, column, _), _| (file, column) != (&k.0, &k.1));
             if !self.cols.keys().any(|(file, _)| *file == k.0) {
                 self.rows.remove(&k.0);
                 self.groups.remove(&k.0);
@@ -1821,9 +1851,26 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             waited += 1;
         }
+        // (what the reuse rule knows a scan of a share by: `identity`)
+        let identity_of = |cut: Vec<(u64, u64)>| {
+            let table = HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: TableMeta::default(), known: Default::default(), cuts: Some(Arc::new(crate::scan::Ranges { by: [(path.to_string(), cut)].into(), read: Default::default() })) };
+            let ctx = lake.session();
+            async move {
+                let plan = ctx.read_table(Arc::new(table))?.create_physical_plan().await?;
+                let mut found = vec![];
+                plan.apply(|p| {
+                    found.extend(p.downcast_ref::<DataSourceExec>().and_then(|s| identity(s.data_source().as_ref())));
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+                anyhow::Ok(found)
+            }
+        };
         let mut all = vec![];
         for (m, share) in shares.iter().enumerate() {
             let held = lake.hot().share(path, share, &schema).expect("a share of a file held whole");
+            let once = identity_of(share.clone()).await?;
+            assert!(!once.is_empty(), "member {m}: its share read from the whole file");
+            assert_eq!(identity_of(share.clone()).await?, once, "member {m}: two scans of its share read the same arrays, one subplan to the reuse rule (a CTE read twice)");
             assert_eq!(held.rows.iter().sum::<usize>(), cold[m].0.len(), "member {m}: its row groups' rows");
             assert!(held.rows.iter().all(|&r| r < BATCH), "member {m}: batches cut at row groups' edges: {:?}", held.rows);
             for _ in 0..3 {
