@@ -281,6 +281,8 @@ fn largest(t: &DataType) -> Result<ScalarValue> {
         DataType::Float64 => ScalarValue::Float64(Some(f64::INFINITY)),
         DataType::Date32 => ScalarValue::Date32(Some(2_932_896)),
         DataType::Utf8 => ScalarValue::Utf8(Some(String::new())),
+        DataType::Utf8View => ScalarValue::Utf8View(Some(String::new())),
+        DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(String::new())),
         _ => return Err(refuse("42883", format!("histogram_exact takes a whole number, a DOUBLE, a DATE or text, not {t}"))),
     })
 }
