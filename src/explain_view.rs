@@ -136,6 +136,15 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
     match () {
         _ if v.rerun.is_some() => {
             let r = v.rerun.as_ref().expect("a rerun");
+            if let Some(n) = &r.newest {
+                let by = n.sequence_by.as_ref().map_or_else(|| "the commit that changed it".to_string(), |s| s.clone());
+                let gone = n.delete_when.as_ref().map_or(String::new(), |d| format!("; a key whose newest row {d} holds for is gone"));
+                let key = n.key.join(", ");
+                say("history", match &r.versions {
+                    Some(vs) => format!("{}{gone}", vs.said(&key)), // (M10b)
+                    None => format!("the newest row of each {key}, by {by}{gone} (scd = 1)"),
+                });
+            }
             match &r.full {
                 Some(f) => {
                     say("kept", format!("run whole: {}", r.reason));

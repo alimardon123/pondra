@@ -24,7 +24,8 @@ GROUPS, CODES = ["east", "west", "north", "south"], ["a", "b", "c", "d", "e"]
 TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP)",
           "CREATE TABLE m (g VARCHAR, who VARCHAR)")
 
-# Each shape: (the way it is meant to be kept, its query; `{x}` a random amount, `{c}` a random code).
+# Each shape: (the way it is meant to be kept, its query; `{x}` a random amount, `{c}` a random code), and for a view
+# with a key (M10a) what goes before AS and the query it equals.
 SHAPES = [
     ("incremental", "SELECT id, g, amount FROM o WHERE amount > {x}"),
     ("incremental", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> '{c}'"),  # (M18c: a write to m or a change of o works the o rows it touches out again)
@@ -41,6 +42,9 @@ SHAPES = [
     ("by key", "SELECT g, amount, who FROM (SELECT o.g, o.amount, m.who, row_number() OVER (PARTITION BY o.g ORDER BY o.amount DESC NULLS LAST, o.id, m.who) AS place "
                "FROM o JOIN m ON o.g = m.g) WHERE place <= 2"),
     ("full", "SELECT o.c, count(*) AS n, sum(o.amount) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c"),
+    # (M10a: each key's newest row, by sequence_by: kept from the change while rows are only added, by key after a change)
+    ("by key", "SELECT g, c, id, amount FROM o WHERE amount > {x}", " (PRIMARY KEY (g, c)) WITH (sequence_by = id)",
+     "SELECT g, c, id, amount FROM (SELECT g, c, id, amount, row_number() OVER (PARTITION BY g, c ORDER BY id DESC) AS r FROM o WHERE amount > {x}) WHERE r = 1"),
 ]
 
 
@@ -59,10 +63,13 @@ class Gen:
         return "INSERT INTO o VALUES " + ", ".join(out)
 
     def view(self):
-        way, shape = self.rnd.choice(SHAPES)
-        sql = shape.format(x=self.rnd.randint(10, 80), c=self.rnd.choice(CODES))
+        way, shape, *keyed = self.rnd.choice(SHAPES)
+        x, c = self.rnd.randint(10, 80), self.rnd.choice(CODES)
+        sql = shape.format(x=x, c=c)
+        if keyed:
+            return way, sql, keyed[0], keyed[1].format(x=x, c=c)
         full = way != "full" and self.rnd.random() < 0.15  # (any shape kept whole when asked)
-        return ("full" if full else way), sql, " WITH (refresh = 'full')" if full else ""
+        return ("full" if full else way), sql, " WITH (refresh = 'full')" if full else "", sql
 
     def write(self):
         r = self.rnd
@@ -105,9 +112,9 @@ def main():
                 q(s)
             views = {}
             for i in range(rnd.randint(4, 8)):
-                way, sql, opts = g.view()
+                way, sql, opts, query = g.view()
                 q(f"CREATE MATERIALIZED VIEW v{i}{opts} AS {sql}")
-                views[f"v{i}"] = sql
+                views[f"v{i}"] = query
             kept = {r[0]: r[1] for r in pondra(A.port, "SELECT name, refresh FROM pondra.flows")}
             for w in kept.values():
                 stats["ways"][w] = stats["ways"].get(w, 0) + 1

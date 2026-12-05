@@ -114,6 +114,8 @@ mod measure_query;
 mod measures;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a measure at a changed context, AT (…): the front's pass)
 mod at;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the checks on a query's SQL, an aggregate across a join and a hand-computed measure: the front's pass)
+mod agent_checks;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
 mod behind;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (views with measures joined to each other: drill-across, the front's pass)
@@ -191,6 +193,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_when;
 #[cfg(feature = "lake")] mod top;
+#[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
 #[cfg(feature = "lake")] mod auth;

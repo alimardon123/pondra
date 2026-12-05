@@ -193,7 +193,7 @@
   "CREATE CONNECTION f TYPE folder WITH (url = '/data/drop', secret = k)": "ddl [{\"op\":\"entry\",\"words\":\"CREATE CONNECTION\",\"object\":\"f\",\"tree\":{\"name\":\"f\",\"type\":\"folder\",\"options\":{\"secret\":\"k\",\"url\":\"/data/drop\"},\"replace\":false,\"if_not_exists\":false}}]",
   "CREATE EXTERNAL TABLE": "invalid SQL error: ParserError(\"Expected: identifier, found: EOF\")",
   "CREATE EXTERNAL TABLE IF NOT EXISTS c1 STORED AS CSV LOCATION 'a.csv'": "ddl [{\"op\":\"create_external\",\"name\":\"c1\",\"sql\":\"SELECT * FROM read_csv('a.csv')\",\"replace\":false,\"if_not_exists\":true}]",
-  "CREATE EXTERNAL TABLE b1 STORED AS AVRO LOCATION 'x.avro'": "invalid files stored as avro: Pondra reads Parquet, CSV, JSON (a value a line) and Arrow",
+  "CREATE EXTERNAL TABLE b1 STORED AS AVRO LOCATION 'x.avro'": "ddl [{\"op\":\"create_external\",\"name\":\"b1\",\"sql\":\"SELECT * FROM read_avro('x.avro')\",\"replace\":false,\"if_not_exists\":false}]",
   "CREATE EXTERNAL TABLE b2 STORED AS CSV LOCATION 'a.csv' OPTIONS ('format.compression' 'lz4')": "ddl [{\"op\":\"create_external\",\"name\":\"b2\",\"sql\":\"SELECT * FROM read_csv('a.csv', compression => 'lz4')\",\"replace\":false,\"if_not_exists\":false}]",
   "CREATE EXTERNAL TABLE b3 STORED AS CSV LOCATION 'nothing.csv'": "ddl [{\"op\":\"create_external\",\"name\":\"b3\",\"sql\":\"SELECT * FROM read_csv('nothing.csv')\",\"replace\":false,\"if_not_exists\":false}]",
   "CREATE EXTERNAL TABLE b5 STORED AS CSV LOCATION 'a.csv' OPTIONS ('format.null_regex' 'x')": "invalid CREATE EXTERNAL TABLE … OPTIONS ('format.null_regex' …): Pondra doesn't read files with it (CSV takes format.has_header, format.delimiter, format.quote, format.escape, format.comment and format.terminator)",
