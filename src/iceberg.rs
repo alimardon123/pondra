@@ -1133,6 +1133,10 @@ impl std::fmt::Display for Unserved {
 
 impl std::error::Error for Unserved {}
 
+/// Whether the REST catalog lists table `name` (its `schema.table`) from its record: not one a statement still stages
+/// (`sys::staged_for`), and one it serves (`unserved`). Its listing asks this, so the door uses no more than the catalog.
+pub(crate) fn served_from_record(name: &str, meta: &TableMeta) -> bool { crate::sys::staged_for(name).is_none() && unserved(meta).is_none() }
+
 /// Why the REST catalog doesn't serve table `meta` from its record (`derived`), if it doesn't: what `publish = 'iceberg'`
 /// refuses (`delta::refused`); a keyed table, whose files hold rows later ones replace until they're merged (published, its
 /// versions are published merged); struct columns whose files wait to be checked for their fields' ids (`tier::unchecked`).

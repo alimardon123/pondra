@@ -164,7 +164,7 @@ async fn tables(axum::extract::State(app): axum::extract::State<crate::app::App>
     let listed = crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
     let shown: std::collections::HashSet<&str> = listed.iter().filter(|o| o.lake == catalog && o.schema == schema).map(|o| o.name.as_str()).collect();
     let tables = lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
-    let served = tables.iter().filter(|(k, m)| crate::sys::staged_for(&k[2..]).is_none() && crate::iceberg::unserved(m).is_none()).map(|(k, _)| crate::text::split(&k[2..]));
+    let served = tables.iter().filter(|(k, m)| crate::iceberg::served_from_record(&k[2..], m)).map(|(k, _)| crate::text::split(&k[2..]));
     let names: std::collections::BTreeSet<String> = published.iter().filter(|(_, p)| p.version > 0).map(|(k, _)| crate::text::split(&k[2..])).chain(served)
         .filter(|(s, t)| *s == schema && shown.contains(t)).map(|(_, t)| t.to_string()).collect();
     let ids: Vec<Value> = names.iter().map(|t| json!({"namespace": parts, "name": t})).collect();
