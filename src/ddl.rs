@@ -2476,7 +2476,7 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     let kept: Vec<crate::constraints::Constraint> = m.described().constraints.into_iter().filter(|c| !c.enforced).collect();
     let o = crate::views::options(&options)?;
     let asked = v.rerun.as_ref().is_some_and(|r| r.asked); // (asked for by key or whole: without it, it is chosen again)
-    if o.once || o.history.is_some() || o.delete_when.is_some() || (asked && o.refresh.is_none()) || serde_json::to_value(&facts)? != serde_json::to_value(&kept)? {
+    if o.once || o.history.is_some() || o.delete_when.is_some() || o.newest.is_some() || (asked && o.refresh.is_none()) || serde_json::to_value(&facts)? != serde_json::to_value(&kept)? {
         return Ok(None);
     }
     if crate::views::create(lake, name, v.query(), o, &crate::auth::Principal::node().scope).await.is_err() { // (its query as the lake keeps it)

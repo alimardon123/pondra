@@ -165,6 +165,28 @@ n
 
 The order sent after `DETACH` (id 7) isn't in `eu_orders`: only the three eu orders it held.
 
+## The newest row per key (SCD type 1)
+
+A materialized view with a key and no SCD type keeps each key's newest row of its query: the
+latest click of each user, each customer as the change log last said. Newest by `sequence_by` when
+you give it (a row that arrives late stays behind a newer one), else by the commit that changed the
+row. A key that leaves the query's answer (a `DELETE`, a row filtered out) leaves the view, and the
+row before it comes back if there is one. `delete_when` names a column (or a condition) that ends a
+key when its newest row holds it, as a change log's delete does; that column isn't kept.
+
+```sql
+CREATE TABLE clicks (u VARCHAR, page VARCHAR, ts BIGINT);
+CREATE MATERIALIZED VIEW last_click (PRIMARY KEY (u)) WITH (sequence_by = ts) AS
+  SELECT u, page, ts FROM clicks;
+INSERT INTO clicks VALUES ('ann', 'home', 10), ('ann', 'cart', 20), ('bo', 'home', 5);
+INSERT INTO clicks VALUES ('ann', 'late', 15);      -- older than 'cart': ann stays at 'cart'
+SELECT * FROM last_click ORDER BY u;                -- ann cart 20, bo home 5
+```
+
+Any query works, joins included. Over one table, rows only added keep the newest rows from the
+change, never reading the table again; a `DELETE` or an `UPDATE` works out the keys it touched;
+a join is run whole as it changes.
+
 ## History per key (SCD type 2)
 
 A history view keeps every version of each key as it arrives, and gives each its `__start_at` and

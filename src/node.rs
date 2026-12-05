@@ -1373,6 +1373,111 @@ mod tests {
         .await
     }
 
+    /// M10a: a materialized view with a key and no SCD type (type 1, the default) keeps each key's newest row of its query:
+    /// by `sequence_by` (a late row stays behind), else by the commit that changed it; a key whose newest row `delete_when`
+    /// holds for is gone; over a join too. After every write each equals its query ranked so; while rows are only added the
+    /// one-table views keep their newest rows from the change (`top.rs`, commit order too). SHOW CREATE says it as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_view_keeps_each_keys_newest_row() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE clicks (u VARCHAR, page VARCHAR, ts BIGINT)".into()).await;
+            run("CREATE TABLE changes (id BIGINT, name VARCHAR, at BIGINT, op VARCHAR)".into()).await;
+            run("CREATE TABLE customers (id BIGINT, name VARCHAR)".into()).await;
+            run("CREATE TABLE addresses (customer_id BIGINT, city VARCHAR)".into()).await;
+            run("INSERT INTO clicks VALUES ('a', 'home', 10), ('b', 'home', 11)".into()).await; // (rows its first run reads)
+            run("INSERT INTO customers VALUES (1, 'ann'), (2, 'bo')".into()).await;
+            run("INSERT INTO addresses VALUES (1, 'oslo')".into()).await;
+            // (each view, its columns, and its query ranked as it keeps it)
+            let views = [
+                ("last", "(PRIMARY KEY (u)) WITH (sequence_by = ts)", "SELECT u, page, ts FROM clicks", "u, page, ts",
+                    "SELECT u, page, ts FROM (SELECT *, row_number() OVER (PARTITION BY u ORDER BY ts DESC) AS r FROM clicks) WHERE r = 1"),
+                ("cur", "(PRIMARY KEY (u))", "SELECT u, page FROM clicks WHERE page <> 'gone'", "u, page",
+                    "SELECT u, page FROM (SELECT *, row_number() OVER (PARTITION BY u ORDER BY _version DESC) AS r FROM clicks WHERE page <> 'gone') WHERE r = 1"),
+                ("dim", "(PRIMARY KEY (id)) WITH (sequence_by = at, delete_when = gone)", "SELECT id, name, at, op = 'D' AS gone FROM changes", "id, name, at",
+                    "SELECT id, name, at FROM (SELECT *, row_number() OVER (PARTITION BY id ORDER BY at DESC) AS r FROM (SELECT id, name, at, op = 'D' AS gone FROM changes)) WHERE r = 1 AND NOT gone"),
+                ("cust", "(PRIMARY KEY (id))", "SELECT c.id, c.name, a.city FROM customers c JOIN addresses a ON a.customer_id = c.id", "id, name, city",
+                    "SELECT id, name, city FROM (SELECT c.id, c.name, a.city, row_number() OVER (PARTITION BY c.id ORDER BY greatest(c._version, a._version) DESC) AS r FROM customers c JOIN addresses a ON a.customer_id = c.id) WHERE r = 1"),
+            ];
+            for (name, list, query, _, _) in &views {
+                run(format!("CREATE MATERIALIZED VIEW {name} {list} AS {query}")).await;
+            }
+            let same = |name: &'static str, columns: &'static str, reference: &'static str, after: &'static str| {
+                let (app, rows) = (app.clone(), &rows);
+                async move {
+                    let want = rows(format!("SELECT {columns} FROM ({reference}) ORDER BY {columns}")).await;
+                    for _ in 0..400 {
+                        app.run_tasks().await.unwrap(); // (the leader's turn at its views: a guest runs no loop)
+                        if rows(format!("SELECT {columns} FROM {name} ORDER BY {columns}")).await == want {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    panic!("{name} after {after}: {} != {want}", rows(format!("SELECT {columns} FROM {name} ORDER BY {columns}")).await);
+                }
+            };
+            for sql in ["made", "INSERT INTO clicks VALUES ('a', 'cart', 20)", "INSERT INTO clicks VALUES ('a', 'late', 5), ('c', 'home', 1)",
+                "INSERT INTO clicks VALUES ('b', 'pay', 9)", "tier", "UPDATE clicks SET page = 'basket' WHERE page = 'cart'", "DELETE FROM clicks WHERE page = 'pay'",
+                "INSERT INTO clicks VALUES ('c', 'gone', 30)", "DELETE FROM clicks WHERE u = 'b'",
+                "INSERT INTO changes VALUES (1, 'ann', 1, 'I'), (2, 'bo', 1, 'I')", "INSERT INTO changes VALUES (1, 'anne', 2, 'U')", "INSERT INTO changes VALUES (2, 'bo', 3, 'D')",
+                "INSERT INTO changes VALUES (2, 'old', 2, 'U')", "INSERT INTO changes VALUES (2, 'bob', 4, 'I')", "DELETE FROM changes WHERE at = 4",
+                "INSERT INTO addresses VALUES (2, 'rome')", "UPDATE customers SET name = 'anna' WHERE id = 1", "INSERT INTO addresses VALUES (1, 'bergen')",
+                "DELETE FROM addresses WHERE city = 'bergen'", "tier"] {
+                match sql {
+                    "made" => {}
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                for (name, _, _, columns, reference) in views {
+                    same(name, columns, reference, sql).await;
+                }
+            }
+            let ran = crate::rerun::FROM_CHANGE.lock().unwrap().clone();
+            for name in ["last", "cur"] {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let r = v.rerun.as_ref().expect("kept by key");
+                assert!(r.full.is_none() && r.keys == ["u"], "{name}: by key, {r:?}");
+                assert!(ran.contains(&r.id), "{name}: its newest rows were kept from the change while rows were only added ({})", r.reason);
+                assert!(r.reason.contains(if name == "cur" { "newest row" } else { "first row" }), "{name}: {}", r.reason);
+            }
+            for (name, list, query, columns, _) in &views {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let meta = lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap();
+                let said = crate::objects::materialized_sql(name, &v, Some(&meta));
+                let key = list.split(" WITH").next().unwrap();
+                assert!(said.contains(&format!("\n  {}\n)", &key[1..key.len() - 1])) && said.contains(&format!("AS\n{query}")), "{name}: {said}");
+                assert_eq!(said.contains(" WITH ("), list.contains("WITH"), "{name}: {said}");
+                let shown: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| !c.starts_with('_')).collect();
+                assert_eq!(shown.join(", "), *columns, "{name}: its columns are its query's, without delete_when's");
+                // (made again the same, asked again: nothing; with another key, refused)
+                run(format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {name} {list} AS {query}")).await;
+            }
+            for name in ["cust", "dim", "cur", "last"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M18b2: a flush whose GROUP BY view's rows read a joined table goes back to be packed again when that table was written
     /// after it was packed (an append to the view's source, packed before an UPDATE of the joined table commits); a write to the
     /// joined table that works the view's groups out again goes back when the source was written after it was packed; and while

@@ -32,6 +32,10 @@ pub struct Top {
     pub rank: Rank,
     /// The column that shows each row's rank, if the view selects it.
     pub ranked: Option<String>,
+    /// Newest first by the commit that changed each row (`rerun::CHANGED`, a view of each key's newest row with no
+    /// `sequence_by`: M10a), its place among the rows the window reads; the view doesn't keep it, and needs none: a row the
+    /// change added is newer than every kept one. One row of each key.
+    pub commit: Option<usize>,
 }
 
 /// How rows are counted toward n: one at a time (`row_number()`, `LIMIT`), or tied rows alike (`rank()`, counting the rows
@@ -49,7 +53,7 @@ impl Top {
     /// is). None for any other query.
     pub fn of(plan: &LogicalPlan) -> Option<Top> {
         let top = peeled(plan);
-        limited(top).or_else(|| ranked(top)).filter(|t| t.n > 0 && !t.order.is_empty())
+        limited(top).or_else(|| ranked(top)).filter(|t| t.n > 0 && (!t.order.is_empty() || t.commit.is_some()))
     }
 
     /// The rows a first-rows window reads (the view's query under it) and, for each of the view's columns, the column of
@@ -65,6 +69,19 @@ impl Top {
 
     /// Each key's first n of `input` (rows `beneath` gives), as the view's columns `schema` (its query's) shows them.
     pub fn rows(&self, schema: &SchemaRef, input: &[RecordBatch], shown: &[Option<usize>]) -> Result<RecordBatch> {
+        let newest;
+        let input = match (self.commit, input.first()) {
+            (Some(c), Some(b)) => {
+                // (newest first: by the commit that changed each row, then the later of one commit's)
+                let all = concat_batches(&b.schema(), input)?;
+                let at = UInt32Array::from_iter_values(0..all.num_rows() as u32);
+                let down = SortOptions { descending: true, nulls_first: false };
+                let order = lexsort_to_indices(&[SortColumn { values: all.column(c).clone(), options: Some(down) }, SortColumn { values: std::sync::Arc::new(at), options: Some(down) }], None)?;
+                newest = [take_record_batch(&all, &order)?];
+                &newest[..]
+            }
+            _ => input,
+        };
         let n: usize = input.iter().map(|b| b.num_rows()).sum();
         let columns = shown.iter().zip(schema.fields()).map(|(at, f)| match at {
             Some(i) => {
@@ -103,13 +120,24 @@ impl Top {
                 (Some(filter_record_batch(&added, &new)?), filter_record_batch(&added, &old)?)
             }
         };
-        let first = self.first(schema, &concat_batches(schema, [&kept, &mixed])?)?;
+        let first = match self.commit {
+            Some(_) => mixed, // (each key's newest of the change, newer than the row kept)
+            None => self.first(schema, &concat_batches(schema, [&kept, &mixed])?)?,
+        };
         Ok((fresh.unwrap_or_else(|| RecordBatch::new_empty(schema.clone())), first))
     }
 
-    /// Each key's first n rows of `rows`, their rank column (if shown) counted again.
+    /// Each key's first n rows of `rows`, their rank column (if shown) counted again. Newest first by commit: each key's
+    /// first row as `rows` has them (`rows` put them newest first).
     fn first(&self, schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
         let col = |c: &str| -> Result<ArrayRef> { Ok(rows.column(schema.index_of(c)?).clone()) };
+        if self.commit.is_some() {
+            let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
+            let k = keys.convert_columns(&self.by.iter().map(|c| col(c)).collect::<Result<Vec<_>>>()?)?;
+            let mut seen = HashSet::new();
+            let keep: Vec<u32> = (0..rows.num_rows()).filter(|&i| seen.insert(k.row(i).data().to_vec())).map(|i| i as u32).collect();
+            return Ok(take_record_batch(rows, &UInt32Array::from(keep))?);
+        }
         let mut sort: Vec<SortColumn> = self.by.iter().map(|c| Ok(SortColumn { values: col(c)?, options: None })).collect::<Result<_>>()?;
         sort.extend(self.order.iter().map(|(c, o)| Ok(SortColumn { values: col(c)?, options: Some(*o) })).collect::<Result<Vec<_>>>()?);
         let sorted = lexsort_to_indices(&sort, None)?;
@@ -158,6 +186,9 @@ impl Top {
             1 => "row is".to_string(),
             n => format!("{n} rows are"),
         };
+        if self.commit.is_some() {
+            return "each key's newest row is kept from the change (an added row takes its key's place)".into();
+        }
         let (of, ord) = match self.by.is_empty() {
             true => (String::from("the first"), "the"),
             false => (String::from("each key's first"), "its key's"),
@@ -195,7 +226,7 @@ fn limited(top: &LogicalPlan) -> Option<Top> {
         Expr::Column(c) => Some((shown(top, node, sort.input.schema().index_of_column(c).ok()?)?, SortOptions { descending: !s.asc, nulls_first: s.nulls_first })),
         _ => None,
     });
-    Some(Top { by: vec![], order: order.collect::<Option<_>>()?, n, rank: Rank::Row, ranked: None })
+    Some(Top { by: vec![], order: order.collect::<Option<_>>()?, n, rank: Rank::Row, ranked: None, commit: None })
 }
 
 /// A filter that bounds a ranking window's rank, under the view's projections and aliases, the window over rows read row
@@ -221,8 +252,17 @@ fn ranked(top: &LogicalPlan) -> Option<Top> {
         _ => None,
     };
     let by = wf.params.partition_by.iter().map(column).collect::<Option<Vec<_>>>()?;
+    // (newest first by the commit that changed each row: one of each key, the column not kept)
+    if let [s] = &wf.params.order_by[..] {
+        if let Expr::Column(c) = &s.expr {
+            if c.name == crate::rerun::CHANGED && !s.asc && n == 1 && rank == Rank::Row && !by.is_empty() && column(&s.expr).is_none() {
+                let at = win.input.schema().index_of_column(c).ok()?;
+                return Some(Top { by, order: vec![], n, rank, ranked: shown(top, w, width), commit: Some(at) });
+            }
+        }
+    }
     let order = wf.params.order_by.iter().map(|s| Some((column(&s.expr)?, SortOptions { descending: !s.asc, nulls_first: s.nulls_first })));
-    Some(Top { by, order: order.collect::<Option<_>>()?, n, rank, ranked: shown(top, w, width) })
+    Some(Top { by, order: order.collect::<Option<_>>()?, n, rank, ranked: shown(top, w, width), commit: None })
 }
 
 /// `plan` under the ORDER BYs with no LIMIT at its top: its rows are a set.
@@ -341,9 +381,9 @@ mod tests {
     #[tokio::test]
     async fn each_keys_first_rows_by_a_rank_kept_under_a_bound() {
         let q18 = planned("SELECT auction, bidder, price, at FROM (SELECT *, row_number() OVER (PARTITION BY bidder, auction ORDER BY at DESC) AS r FROM bid) WHERE r <= 1").await;
-        assert_eq!(Top::of(&q18), Some(Top { by: vec!["bidder".into(), "auction".into()], order: vec![("at".into(), desc())], n: 1, rank: Rank::Row, ranked: None }));
+        assert_eq!(Top::of(&q18), Some(Top { by: vec!["bidder".into(), "auction".into()], order: vec![("at".into(), desc())], n: 1, rank: Rank::Row, ranked: None, commit: None }));
         let q19 = planned("SELECT * FROM (SELECT auction, bidder, price, rank() OVER (PARTITION BY auction ORDER BY price DESC) AS place FROM bid) AS b WHERE place < 11 ORDER BY auction").await;
-        assert_eq!(Top::of(&q19), Some(Top { by: vec!["auction".into()], order: vec![("price".into(), desc())], n: 10, rank: Rank::Rank, ranked: Some("place".into()) }));
+        assert_eq!(Top::of(&q19), Some(Top { by: vec!["auction".into()], order: vec![("price".into(), desc())], n: 10, rank: Rank::Rank, ranked: Some("place".into()), commit: None }));
         let dense = planned("SELECT auction, price, d FROM (SELECT *, dense_rank() OVER (PARTITION BY auction ORDER BY price) AS d FROM bid WHERE price > 5) WHERE 1 = d").await;
         assert_eq!(Top::of(&dense).map(|t| (t.n, t.rank, t.order[0].1.descending)), Some((1, Rank::Dense, false)));
     }
@@ -351,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn the_first_rows_of_all_under_order_by_and_limit() {
         let t = planned("SELECT auction, price FROM bid WHERE price > 5 ORDER BY price DESC, auction LIMIT 3").await;
-        assert_eq!(Top::of(&t), Some(Top { by: vec![], order: vec![("price".into(), desc()), ("auction".into(), SortOptions { descending: false, nulls_first: false })], n: 3, rank: Rank::Row, ranked: None }));
+        assert_eq!(Top::of(&t), Some(Top { by: vec![], order: vec![("price".into(), desc()), ("auction".into(), SortOptions { descending: false, nulls_first: false })], n: 3, rank: Rank::Row, ranked: None, commit: None }));
     }
 
     #[tokio::test]
@@ -393,7 +433,7 @@ mod tests {
     #[test]
     fn a_keys_first_rows_come_from_its_kept_rows_and_the_added_ones() {
         let schema = Arc::new(Schema::new(["k", "price", "place"].map(|c| Field::new(c, DataType::Int64, true)).to_vec()));
-        let top = |rank| Top { by: vec!["k".into()], order: vec![("price".into(), desc())], n: 2, rank, ranked: Some("place".into()) };
+        let top = |rank| Top { by: vec!["k".into()], order: vec![("price".into(), desc())], n: 2, rank, ranked: Some("place".into()), commit: None };
         // key 1 kept 9 and 7; the change adds 8 (goes in second), 3 (stays out); key 2 is new: its added rows as they came.
         let kept = rows(&schema, &[("k", vec![1, 1]), ("price", vec![9, 7]), ("place", vec![1, 2])]);
         let added = rows(&schema, &[("k", vec![1, 1, 2]), ("price", vec![8, 3, 5]), ("place", vec![1, 2, 1])]);
@@ -404,7 +444,7 @@ mod tests {
         assert_eq!(sorted(&both(top(Rank::Rank).kept(&schema, &[kept.clone()], &[added.clone()]).unwrap())), ["1,9,1", "1,9,1"]);
         assert_eq!(sorted(&both(top(Rank::Dense).kept(&schema, &[kept], &[added]).unwrap())), ["1,8,2", "1,9,1", "1,9,1"]);
         // the first rows of all: no key
-        let all = Top { by: vec![], order: vec![("price".into(), desc())], n: 2, rank: Rank::Row, ranked: None };
+        let all = Top { by: vec![], order: vec![("price".into(), desc())], n: 2, rank: Rank::Row, ranked: None, commit: None };
         let kept = rows(&schema, &[("k", vec![1, 2]), ("price", vec![9, 7])]);
         let added = rows(&schema, &[("k", vec![3]), ("price", vec![8])]);
         assert_eq!(sorted(&both(all.kept(&schema, &[kept], &[added]).unwrap())), ["1,9,", "3,8,"]);
@@ -431,7 +471,7 @@ mod tests {
         let read = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true), Field::new("price", DataType::Int64, true), Field::new("_row_id", DataType::Int64, true)]));
         let kept = RecordBatch::try_new(read, vec![Arc::new(StringArray::from(vec!["a"])), Arc::new(Int64Array::from(vec![4])), Arc::new(Int64Array::from(vec![17]))]).unwrap();
         let added = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![6, 1]))]).unwrap();
-        let top = Top { by: vec!["k".into()], order: vec![("price".into(), desc())], n: 1, rank: Rank::Row, ranked: None };
+        let top = Top { by: vec!["k".into()], order: vec![("price".into(), desc())], n: 1, rank: Rank::Row, ranked: None, commit: None };
         assert_eq!(sorted(&both(top.kept(&schema, &[kept], &[added]).unwrap())), ["a,6", "b,1"]);
     }
 }
