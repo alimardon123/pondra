@@ -6,7 +6,8 @@
 //!   `FROM_UNIXTIME(n)` is Pondra's own);
 //! - Spark's `date_format(ts, 'yyyy-MM-dd HH:mm')`, Java's letters (a `%` in the format is MySQL's, as above);
 //! - BigQuery's `COUNTIF`, `DATE(ts)`, `DATE_TRUNC(d, MONTH)`, `TIMESTAMP_TRUNC(ts, HOUR)`,
-//!   `TIMESTAMP_DIFF(a, b, HOUR)`, `FORMAT_DATE(fmt, d)`, `PARSE_DATE(fmt, s)`, `UNIX_SECONDS(ts)`, `TIMESTAMP_SECONDS(n)`.
+//!   `TIMESTAMP_DIFF(a, b, HOUR)`, `FORMAT_DATE(fmt, d)`, `PARSE_DATE(fmt, s)`, `UNIX_SECONDS(ts)`, `TIMESTAMP_SECONDS(n)`;
+//! - DuckDB's and Spark's `GROUPING_ID(a, b)` (`grouping_id`, which Spark's front and F's `grouping_id` write too).
 //!
 //! BigQuery's `SAFE_DIVIDE(a, b)` answers in a type its arguments decide, so it is a function of its own (`register`).
 //!
@@ -311,8 +312,15 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("format_date" | "format_timestamp" | "format_datetime", 2) => format!("to_char({}, {})", a[1], a[0]),
         ("parse_date", 2) => format!("to_date({}, {})", a[1], a[0]),
         ("parse_timestamp" | "parse_datetime", 2) => format!("to_timestamp({}, {})", a[1], a[0]),
+        ("grouping_id", n) if n >= 1 => grouping_id(&list(a)),
         _ => return Ok(None),
     }))
+}
+
+/// `grouping_id(columns)`: a grouped row's bits, one a column it is not grouped by, the first column the highest (`grouping`'s),
+/// as a BIGINT, as DuckDB and Spark give it.
+pub(crate) fn grouping_id(columns: &str) -> String {
+    format!("CAST(grouping({columns}) AS BIGINT)")
 }
 
 fn list(a: &[&Expr]) -> String { a.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ") }
@@ -1321,6 +1329,7 @@ mod tests {
         assert_eq!(said("DECODE(c, 1, 'one')").unwrap(), "CASE WHEN c IS NOT DISTINCT FROM 1 THEN 'one' END");
         assert_eq!(said("decode(b, 'hex')"), None); // (Pondra's own)
         assert_eq!(said("CHARINDEX('@', email)").unwrap(), "strpos(email, '@')");
+        assert_eq!(said("GROUPING_ID(a, b)").unwrap(), "CAST(grouping(a, b) AS BIGINT)");
         assert_eq!(said("TRY_CONVERT(date, '2026-03-01')").unwrap(), "TRY_CAST('2026-03-01' AS date)");
         assert_eq!(said("DATEPART(weekday, d)").unwrap(), "CAST(date_part('dow', d) + 1 AS INT)");
         assert_eq!(said("DATEPART(month, d)").unwrap(), "CAST(date_part('month', d) AS INT)");
