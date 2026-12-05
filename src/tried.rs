@@ -34,6 +34,8 @@ impl HigherOrderUDFImpl for Tried {
         &self.signature
     }
 
+    fn coerce_value_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> { Ok(arg_types.to_vec()) } // (its one value, the NULL, as it is)
+
     fn lambda_parameters(&self, _step: usize, _fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>]) -> Result<LambdaParametersProgress> {
         Ok(LambdaParametersProgress::Complete(vec![vec![Arc::new(Field::new("__tried", DataType::Null, true))]]))
     }
