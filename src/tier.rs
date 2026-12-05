@@ -1478,8 +1478,9 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     for part in due {
         // A Bloom filter of the paths in use there, sized for them (a few megabytes for a million files: ADR-013).
         let named = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
-        // (the Iceberg objects a load of a table served from its record wrote, `d-…` under its metadata/: those of versions
-        // before the current one go, as anything else not in use does, `iceberg::derived_objects`; none while that fails)
+        // (an outside format's objects a table not published in it has in use, `outside::View::in_use`: Iceberg's that a
+        // load of a table served from its record wrote, `d-…` under its metadata/; those of versions before the current one
+        // go, as anything else not in use does; none while that fails)
         let mut derived_kept = false;
         let used = match (part.as_str(), folders.get(&part)) {
             ("log", _) => {
@@ -1491,9 +1492,11 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
             (_, Some(all)) => {
                 let mut used = Seen::of(all.iter().map(|(_, m)| m.files.len() + m.versions.len() + m.garbage.len() + m.garbage_deletes.len() + m.sealed.as_ref().map_or(0, |s| s.files as usize) + 64).sum());
                 for (name, m) in all {
-                    match crate::iceberg::derived_objects(lake, name, m).await {
-                        Ok(objects) => objects.iter().for_each(|p| used.add(&key(p))),
-                        Err(_) => derived_kept = true,
+                    for view in crate::outside::all() {
+                        match (view.in_use)(lake, name, m).await {
+                            Ok(objects) => objects.iter().for_each(|p| used.add(&key(p))),
+                            Err(_) => derived_kept = true,
+                        }
                     }
                     for manifest in crate::manifest::list(lake, m).await? {
                         crate::manifest::files(lake, &manifest).await?.iter().flat_map(named).for_each(|p| used.add(&key(&p)));

@@ -390,10 +390,15 @@ pub static VIEW: crate::outside::View = crate::outside::View {
     carries,
     waits: crate::tier::unchecked, // (its struct columns' files wait to be checked for their fields' ids)
     publish: publish_view,
+    in_use: in_use_view,
 };
 
 fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, named: Option<&'a Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
     Box::pin(publish(lake, table, meta, named, at))
+}
+
+fn in_use_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta) -> futures::future::BoxFuture<'a, Result<Vec<String>>> {
+    Box::pin(derived_objects(lake, table, meta))
 }
 
 /// The table's next Iceberg version, if its files changed (or `named`: another engine's commit
@@ -1137,7 +1142,7 @@ pub(crate) fn unserved(meta: &TableMeta) -> Option<String> {
     if !meta.key.is_empty() {
         return Some("it is a keyed table, whose files hold rows that later ones replace until they are merged: SET (publish = 'iceberg') publishes its versions merged".into());
     }
-    if let Some(why) = crate::delta::refused(meta, "iceberg") {
+    if let Some(why) = crate::outside::refused(meta, "iceberg") {
         return Some(why);
     }
     if crate::tier::unchecked(meta) {
@@ -1174,8 +1179,8 @@ async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>>
 }
 
 /// The objects the current version of a table served from its record names (`derived`): those the daily sweep keeps of
-/// its `d-` objects (`tier::sweep`). None for a table not served so.
-pub(crate) async fn derived_objects(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Vec<String>> {
+/// its `d-` objects (`tier::sweep`, through `VIEW.in_use`). None for a table not served so.
+async fn derived_objects(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Vec<String>> {
     if unserved(meta).is_some() || is_published(lake, table).await? {
         return Ok(vec![]);
     }
