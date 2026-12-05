@@ -1005,9 +1005,8 @@ mod tests {
             assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
             let casts = types.iter().enumerate().map(|(i, t)| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
             run(format!("CREATE VIEW cast_back AS SELECT {casts} FROM every")).await.unwrap_or_else(|e| panic!("{casts}: {e:#}"));
-            // (a query's bare TIMESTAMP is DataFusion's, nanoseconds: named so, as `TIMESTAMP(9)`, which casts back to itself)
-            let nanos: Vec<(String, String)> = expected.iter().map(|(c, t)| (c.clone(), t.replacen("TIMESTAMP", "TIMESTAMP(9)", 1))).collect();
-            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), nanos, "each name cast back");
+            // (a query's bare TIMESTAMP is microseconds, as a table's column: `friendly::spell`, so each name casts back to itself)
+            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), expected, "each name cast back");
         })
         .await;
     }
@@ -1090,6 +1089,11 @@ mod tests {
                 let around = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id) SELECT id, s FROM (SELECT id, v + w AS s FROM j WHERE v > 0) AT (VERSION => {v}) AS q ORDER BY id");
                 assert_eq!(rows(around).await, want, "a subquery reading the query's CTE, as of version {v}");
                 assert_eq!(rows(format!("SELECT id, s FROM (SELECT * FROM top) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a view in a subquery as of version {v}");
+                // (a door's wrap of a statement for its version, `SELECT * FROM (<q>) AT (…) AS q`: an ORDER BY with a LIMIT holds, its
+                // rows and their order; a bare ORDER BY in a derived table isn't kept, AT or not: DataFusion's
+                // `sql_parser.enable_subquery_sort_elimination`)
+                let then = written(&format!("VERSION => {v}")).replace("ORDER BY id", "ORDER BY id DESC LIMIT 2");
+                assert_eq!(rows(format!("SELECT * FROM ({joined} ORDER BY id DESC LIMIT 2) AT (VERSION => {v}) AS q")).await, rows(then).await, "a LIMIT in a subquery as of version {v}");
             }
             // (a table's own AT in one wins, and a view's own AT; a CTE named as a table reads the table in its own query)
             let own = format!("SELECT * FROM (SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id) AT (VERSION => {last}) AS q ORDER BY id");
@@ -1105,6 +1109,85 @@ mod tests {
             // (one its reader holds nothing on: none, as a plain read says)
             let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
             assert!(e.contains("no table nothing_here"), "{e}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// `ATTACH memory AS nov1 AT (…)` (V4 piece 3): this database as it was at a moment, by a name of its own. Its tables
+    /// (a schema's too) and its views read as `t AT (…)` reads them, by a version and by a time, beside the tables as
+    /// they are; one made after isn't there; nothing is written into it; SHOW CREATE says it; DETACH lets it go.
+    #[tokio::test]
+    async fn a_database_is_attached_as_it_was_at_a_moment() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let said = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let text = crate::routines::expand_front(&app.lake, &sql, &node.scope).await?.text;
+                    let stmt = crate::write::parse(&text).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    let out = crate::write::on_node(&app, stmt, None, &node).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await; // (each commit its own millisecond)
+                    out
+                }
+            };
+            let run = |sql: &str| {
+                let (said, sql) = (&said, sql.to_string());
+                async move { said(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let query = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let rows = |sql: String| {
+                let query = &query;
+                async move {
+                    let b = query(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE a (id BIGINT, v BIGINT)").await;
+            run("CREATE SCHEMA s").await;
+            run("CREATE TABLE s.b (id BIGINT, w BIGINT)").await;
+            run("CREATE VIEW ab AS SELECT a.id, a.v, b.w FROM a JOIN s.b AS b ON a.id = b.id").await;
+            run("INSERT INTO a VALUES (1, 10), (2, 20)").await;
+            run("INSERT INTO s.b VALUES (1, 100), (2, 200)").await;
+            let (v, ms) = (lake.visible(), crate::log::now_ms());
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            run("UPDATE a SET v = 11 WHERE id = 1").await;
+            run("DELETE FROM s.b WHERE id = 2").await;
+            run("CREATE TABLE later (x BIGINT)").await;
+            run(&format!("ATTACH memory AS nov1 AT (VERSION => {v})")).await;
+            run(&format!("ATTACH memory AS back AT (TIMESTAMP => to_timestamp_millis({ms}))")).await;
+            for db in ["nov1", "back"] {
+                for (then, at) in [("a", "a"), ("s.b", "s.b"), ("ab", "ab")] {
+                    let want = rows(format!("SELECT * FROM {at} AT (VERSION => {v}) ORDER BY id")).await;
+                    assert_eq!(rows(format!("SELECT * FROM {db}.{then} ORDER BY id")).await, want, "{db}.{then}");
+                }
+                let beside = format!("SELECT n.id, n.v AS now, t.v AS then FROM a AS n JOIN {db}.a AS t ON n.id = t.id ORDER BY n.id");
+                assert!(rows(beside).await.contains("| 1  | 11  | 10   |"), "{db}: beside the table as it is");
+                let e = query(format!("SELECT * FROM {db}.later")).await.unwrap_err();
+                assert!(format!("{e:#}").contains("later"), "{db}: a table made after isn't there: {e:#}");
+            }
+            assert_ne!(rows("SELECT * FROM a ORDER BY id".into()).await, rows("SELECT * FROM nov1.a ORDER BY id".into()).await, "the rows moved");
+            for sql in ["INSERT INTO nov1.a VALUES (9, 9)", "UPDATE nov1.a SET v = 0", "DELETE FROM nov1.s.b", "CREATE TABLE nov1.c (x INT)", "DROP TABLE nov1.a", "ALTER TABLE nov1.a ADD COLUMN x INT"] {
+                let e = said(sql.into()).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "25006", "{sql}: {e:#}");
+            }
+            let shown = rows("SHOW CREATE DATABASE nov1".into()).await;
+            assert!(shown.contains(&format!("ATTACH memory AS nov1 AT (VERSION => {v})")), "{shown}");
+            let e = said(format!("ATTACH memory AS soon AT (VERSION => {})", v + 100)).await.expect_err("a version to come");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            let e = said("ATTACH nowhere AS x AT (VERSION => 1)".into()).await.expect_err("no database");
+            assert_eq!(crate::codes::of(&e), "3D000", "{e:#}");
+            let e = said("ATTACH nov1 AS x AT (VERSION => 1)".into()).await.expect_err("a moment's moment");
+            assert_eq!(crate::codes::of(&e), "42809", "{e:#}");
+            run("DETACH nov1").await;
+            assert!(query("SELECT * FROM nov1.a".into()).await.is_err(), "detached");
+            assert_eq!(rows("SELECT * FROM back.a ORDER BY id".into()).await, rows(format!("SELECT * FROM a AT (VERSION => {v}) ORDER BY id")).await, "the other stays");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

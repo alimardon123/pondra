@@ -28,7 +28,7 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens |
 | `BOOLEAN` | `LOGICAL` | true or false |
-| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds |
+| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262) |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |
 | `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes |
 | `JSON` | `VARIANT` | JSON text, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)) |

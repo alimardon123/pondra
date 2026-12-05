@@ -1,0 +1,48 @@
+# A TIMESTAMP of no precision is microseconds, as Postgres's, DuckDB's and Spark's are and as a table keeps it
+# (friendly::spell). DataFusion read it as nanoseconds, whose years end at 1677 and 2262, so an open version's
+# '9999-12-31' end, a year 1500 or a DATE in 2900 cast to one was an overflow.
+
+query T
+SELECT CAST(CAST('9999-12-31 23:59:59' AS TIMESTAMP) AS VARCHAR)
+----
+9999-12-31T23:59:59
+
+query T
+SELECT CAST(TIMESTAMP '1500-01-01 12:00:00' AS VARCHAR)
+----
+1500-01-01T12:00:00
+
+query T
+SELECT CAST('9999-12-31'::timestamp AS VARCHAR)
+----
+9999-12-31T00:00:00
+
+query T
+SELECT CAST(CAST(DATE '2900-01-01' AS TIMESTAMP) AS VARCHAR)
+----
+2900-01-01T00:00:00
+
+# The same type as a table's column; a precision written is kept
+query TTTT
+SELECT arrow_typeof('2024-01-01'::timestamp), arrow_typeof(CAST('2024-01-01 00:00:00+00' AS TIMESTAMPTZ)), arrow_typeof(CAST('2024-01-01' AS TIMESTAMP(9))), arrow_typeof(CAST('2024-01-01' AS DATETIME))
+----
+Timestamp(µs) Timestamp(µs, "+00:00") Timestamp(ns) Timestamp(µs)
+
+statement ok
+CREATE TABLE versions (id INT, valid_to TIMESTAMP)
+
+statement ok
+INSERT INTO versions VALUES (1, TIMESTAMP '2024-06-30 00:00:00'), (2, CAST('9999-12-31' AS TIMESTAMP))
+
+query I
+SELECT id FROM versions WHERE valid_to = TIMESTAMP '9999-12-31 00:00:00'
+----
+2
+
+query I
+SELECT count(*) FROM versions WHERE valid_to > now()
+----
+1
+
+statement ok
+DROP TABLE versions

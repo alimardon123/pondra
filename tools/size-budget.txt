@@ -13,7 +13,12 @@
 # line, so main itself was red and the train waited on it. Main's own growth since 11-15 (3.4 MB, 2.1%), over the 646
 # commits that landed since; the lock file changed only for Vortex, behind its off-by-default feature, so the bytes are
 # our own code. Again about 2% for growth.
-linux-x64 167000000 60100000
+# 12-05, at d90149ba (main's own run 47445608623): the program 167,406,720 bytes, its download 60,397,433, 407 KB and
+# 297 KB past the line; main had been red on it since 3ec6a274 (12-03, run 47027393575, the download first). Main's own
+# growth since 12-01 (3.7 MB, 2.3%), over the 622 commits that landed since (steps 5, 6, 8, 9 and 11 of the redesign);
+# the lock file gained no crate (http-body, serde_yaml and quick-xml were built for others before and are now called
+# by our code too), so the bytes are our own code. Again about 2% for growth.
+linux-x64 170800000 61600000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the
@@ -35,4 +40,7 @@ linux-x64 167000000 60100000
 # them alone was 333.6 to 334.3 MB on its own base, 0 to 0.7 MB over main (1.8 MB for the six of its first car,
 # a17460f1, together), yet that car measured 339,985,728: 6.4 MB, the 16 codegen units inlining differently once they
 # are together (as on 11-09). Nothing in them is large; the shipped program is held by linux-x64 above. Again about 2%.
-linux-x64-release 347600000 101500000
+# 12-05, the train of six on 594211a1's main (run 47457238335): 347,176,336 bytes, its download 101,633,041, 133 KB past the
+# line; each PR alone about 100.1 MB to download (#1199's run 52a7ab80: 100,146,281). The car is 1.5 MB more, the 16 codegen
+# units inlining differently together, as on 11-09 and 12-01. Again about 2%.
+linux-x64-release 354500000 103500000
