@@ -151,6 +151,8 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
             d.time = view.own.get("time").and_then(|t| t.as_str()).map(str::to_string);
             // (and how each semi-additive measure adds up over it: `WITH (over_time = 'last')`)
             d.over_time = d.measures.iter().filter_map(|(m, _)| Some((m.clone(), view.about.get(m)?.get("over_time")?.as_str()?.to_string()))).collect();
+            // (and the keys its dimensions link to, by its key facts: what a drill-across joins on, `across.rs`)
+            d.linked(local, &view.facts);
             out.insert(local.to_string(), Arc::new(d));
         }
     }

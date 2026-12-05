@@ -877,7 +877,10 @@ impl Backend {
             Again::Token(credential) => crate::signin::again(&self.app, credential).await,
             // (a password signed it in, so it had a verifier: none now, or none then, signs no one in)
             Again::User { user, verifier } => match crate::users::verifier(lake, user).await {
-                Some(v) if Some(&v) == verifier.as_ref() => crate::users::principal(lake, user).await.map_err(|e| format!("{e:#}")),
+                Some(v) if Some(&v) == verifier.as_ref() => match crate::users::principal(lake, user).await {
+                    Ok(p) => Ok(crate::signin::placed(&self.app, p).await), // (its branch kept, as at every sign-in)
+                    Err(e) => Err(format!("{e:#}")),
+                },
                 None => Err("it can't sign in any more (dropped, or NOLOGIN)".into()),
                 Some(_) => Err("its password was changed".into()),
             },
