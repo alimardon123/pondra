@@ -213,13 +213,7 @@ FORMS = {
 GAPS = {
     "POSITIONAL JOIN": ("SELECT * FROM u POSITIONAL JOIN w", "2027-01-15", "refused", "refused by name with the row_number() form to write: a table's rows have no order of their own here (it was read as `u AS positional JOIN w`, every row with every row, until D1)"),
     "positional column #1": ("SELECT #1, #2 FROM u", "2027-01-15", "refused", "`#n` for the n-th column"),
-    "list_reduce": ("SELECT list_reduce([1,2,3], (a, b) -> a + b) AS d", "2027-01-15", "refused", "list_reduce: DataFusion's lambdas take one value"),
     "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
-    "list_transform with index": ("SELECT list_transform([7, 8], (x, i) -> x + i) AS a", "2027-01-15", "refused", "a lambda's second parameter, the index"),
-
-    "MAP(VARCHAR, INTEGER) column type": (["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1})", "SELECT m['a'] AS a FROM mt"], "2027-01-15", "refused", "DuckDB's MAP(k, v) as a column's type: DataFusion's SQL reads no MAP type, so it waits for Pondra's own type names (STRUCT(…) is read as STRUCT<…>)"),
-    "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
-    "unnest recursive": ("SELECT unnest([[1, 2], [3]], recursive := true) AS v", "2027-01-15", "refused", "unnest(…, recursive := true)"),
     "struct to VARCHAR": ("SELECT {'a': 1}::VARCHAR AS a", "2027-01-15", "refused", "a struct cast to VARCHAR"),
     "list_zip, list_concat, flatten": ("SELECT list_zip([1, 2], ['a', 'b']) AS a, list_concat([1], [2]) AS b, flatten([[1], [2, 3]]) AS c", "2027-01-15", "differs", "list_zip's struct fields are named '1', '2'"),
     "dot function chaining": ("SELECT y.upper() AS a, 'abc'.length() AS b FROM u", "2027-01-15", "refused", "x.upper(): a function called as a method"),
