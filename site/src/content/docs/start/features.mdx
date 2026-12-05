@@ -303,11 +303,11 @@ SELECT * FROM big_events;
 ```
 
 ### Measures
-A view can say a number once, as `AS MEASURE`, and each query gets it right at its own grain with `MEASURE(name)`. [Measures and key facts](/pondra/guides/measures/)
+A view can say a number once, as `AS MEASURE`, and each query gets it right at its own grain with `MEASURE(name)`. `AT (ALL …)` gives it at another context, such as each person's share of the total. [Measures and key facts](/pondra/guides/measures/)
 
 ```sql
 CREATE VIEW user_totals AS SELECT e.user AS person, sum(e.amount) AS MEASURE total FROM events e;
-SELECT person, MEASURE(total) AS total FROM user_totals GROUP BY person ORDER BY person;
+SELECT person, MEASURE(total) AS total, MEASURE(total) / MEASURE(total) AT (ALL) AS share FROM user_totals GROUP BY person ORDER BY person;
 ```
 
 ### Temporary tables
@@ -929,7 +929,7 @@ SELECT object, rule, on_violation, failed_rows FROM pondra.checks
 A history view keeps every version of each key, with `__start_at` and `__end_at` when you read it, put in order by `sequence_by` (Databricks' SCD type 2). [Flows](/pondra/guides/flows/#history-per-key-scd-type-2)
 
 ```sql
-CREATE MATERIALIZED VIEW order_history WITH (history = 'id', sequence_by = 'at') AS
+CREATE MATERIALIZED VIEW order_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS
   SELECT id, region, amount, status, at FROM raw_orders;
 SELECT id, amount, __start_at, __end_at FROM order_history ORDER BY id, __start_at;
 ```

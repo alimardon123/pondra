@@ -31,35 +31,17 @@ pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: 
 /// Is this one of the statements kept here? (`USE`, too: the session's search path, `path.rs`.)
 pub fn is(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase();
-    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "REFRESH" | "USE")
+    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "USE")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
 }
 
-/// What Postgres's tools send that has nothing to do here (dbt and BI tools send both): `ANALYZE
-/// [t]`, since statistics are kept with every write, and `REFRESH MATERIALIZED VIEW v`, since a
-/// view is current as rows arrive. Refused for a name that isn't one.
-async fn current(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Done>> {
-    let name = {
-        let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
-        let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
-        if word(&mut p, "analyze") || word(&mut p, "analyse") {
-            return Ok(Some(Done::Said(Kind::new("ANALYZE"))));
-        }
-        if !word(&mut p, "refresh") {
-            return Ok(None);
-        }
-        ensure!(word(&mut p, "materialized") && word(&mut p, "view"), "REFRESH MATERIALIZED VIEW name");
-        let _ = word(&mut p, "concurrently");
-        crate::text::object(&p.parse_object_name(false)?)
-    };
-    let (other, local) = crate::ddl::resolve(lake, &name).await?;
-    let l = other.as_deref().unwrap_or(lake);
-    let (schema, view) = crate::text::split(&local);
-    let here = crate::ddl::lake_name(l);
-    let found = crate::ddl::listed_for(l, scope).await?.into_iter().any(|t| t.lake == here && t.schema == schema && t.name == view && t.kind == "materialized view");
-    ensure!(found, "REFRESH MATERIALIZED VIEW {name}: there is no materialized view of that name");
-    Ok(Some(Done::Said(Kind::new("REFRESH MATERIALIZED VIEW"))))
+/// What Postgres's tools send that has nothing to do here (dbt and BI tools send it): `ANALYZE [t]`, since statistics
+/// are kept with every write. (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
+fn current(sql: &str) -> Result<Option<Done>> {
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
+    Ok((word(&mut p, "analyze") || word(&mut p, "analyse")).then(|| Done::Said(Kind::new("ANALYZE"))))
 }
 
 /// What a statement kept here comes to.
@@ -76,7 +58,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         crate::routines::heard(crate::answer::Notice::notice(said.notice));
         return Ok(Done::Said(Kind::new(said.tag)));
     }
-    if let Some(done) = current(lake, sql, scope).await? {
+    if let Some(done) = current(sql)? {
         return Ok(done);
     }
     let session = crate::temp::current();
@@ -288,6 +270,8 @@ const SESSION: &[Setting] = &[
     // (DuckDB's: how many parts a query runs in at once; the node's, by its cores and memory, until set)
     own("threads", Int, No).kept_as("datafusion.execution.target_partitions").also(&["worker_threads"]),
     own("agent_answer_bytes", Int, Is("32768")), // (`answer.rs`'s `agent` format: the bytes an answer may take, the first row always sent)
+    // (how a query that likely counts wrong is told, as its role's MEASURE_CHECKS says; the strictest of the two wins: `measure_checks`)
+    own("measure_checks", Text, Is("notice")).only(&["error", "notice", "off"], "22023", "it is 'error', 'notice' or 'off' (the stricter of this and the role's holds)"),
     own("application_name", Text, No), // (`pg_catalog.rs`, the sessions' list)
     own("client_encoding", Text, Is("UTF8")).only(&["utf8", "utf-8", "unicode", "utf8mb4", "utf8mb3"], "22023", "text is UTF-8 here: SET client_encoding = 'UTF8'"),
     own("standard_conforming_strings", Bool, Is("on")).only(ON, "22023", "a backslash in '…' is itself here, as Postgres has it by default; E'a\\nb' writes an escape"),
@@ -646,6 +630,31 @@ pub fn durable() -> bool { shown("ack").is_some_and(|v| v.trim().eq_ignore_ascii
 /// The byte budget an `agent` answer is cut to in the current session (`agent_answer_bytes`), if the session sets one.
 pub fn agent_budget() -> Option<usize> { shown("agent_answer_bytes")?.trim().parse().ok() }
 
+/// The level a query that likely counts wrong is told at, in the current session (`measure_checks`, semantic S3-7): the
+/// strictest of the session's own SET and its role's (`limits`: MEASURE_CHECKS, or ERROR for an agent's), so a session
+/// tightens what its role says and never loosens it; NOTICE where neither says.
+pub(crate) fn measure_checks(limits: Option<&crate::users::Limits>) -> crate::users::Checks {
+    let session = shown("measure_checks").and_then(|v| crate::users::Checks::of(&v));
+    session.max(limits.and_then(|l| l.measure_checks())).unwrap_or(crate::users::Checks::Notice)
+}
+
+/// Tell what the checks on a query found (semantic S3-7) at `level`: each as a warning (01000) under NOTICE, the first as
+/// the query's refusal (42000) under ERROR, nothing under OFF. The answer is never changed.
+pub(crate) fn tell_checks(level: crate::users::Checks, found: impl IntoIterator<Item = String>) -> Result<()> {
+    use crate::users::Checks;
+    let mut found = found.into_iter();
+    match level {
+        Checks::Off => {}
+        Checks::Notice => found.for_each(|f| crate::routines::heard(crate::answer::Notice::warning(f))),
+        Checks::Error => {
+            if let Some(f) = found.next() {
+                return Err(crate::codes::coded("42000", f));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A setting the current session set (`SHOW name`): one set `TO DEFAULT` is unset, as Postgres's is.
 pub fn shown(n: &str) -> Option<String> {
     let s = crate::temp::current()?;
@@ -683,6 +692,20 @@ impl VisitorMut for Arguments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `measure_checks` (semantic S3-7): NOTICE where neither the session nor the role says, else the strictest of the two,
+    /// so an agent's ERROR can't be set off by a session.
+    #[test]
+    fn measure_checks_is_the_strictest_of_the_session_and_the_role() {
+        use crate::users::{Checks, Limits};
+        let role = |c: Option<Checks>| Limits { measure_checks: c, ..Default::default() };
+        assert_eq!(measure_checks(None), Checks::Notice, "no session, no role: the default");
+        assert_eq!(measure_checks(Some(&role(Some(Checks::Off)))), Checks::Off, "a role that says OFF, and no SET");
+        assert_eq!(measure_checks(Some(&role(Some(Checks::Error)))), Checks::Error);
+        let agent = Limits { to_branch: Some(true), ..Default::default() };
+        assert_eq!(measure_checks(Some(&agent)), Checks::Error, "an agent's errors by default");
+        assert_eq!(measure_checks(Some(&Limits { to_branch: Some(true), measure_checks: Some(Checks::Off), ..Default::default() })), Checks::Off, "an agent's role that says no to the default");
+    }
 
     /// A session takes no other role or user by the setting's name either, as SET ROLE and SET SESSION AUTHORIZATION refuse
     /// them (0A000): `set_config('role', …)` doesn't answer what it didn't do (11-28 audit L1). NONE and DEFAULT keep.

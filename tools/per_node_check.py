@@ -113,6 +113,7 @@ PROCESS = {
     "path.rs:HEADS": "regexes and constants",
     "path.rs:LATE": "regexes and constants",
     "pg_bytea.rs:STRPOS": "a function's definition (strpos, position and instr over bytea and text), the same for every lake",
+    "type_names.rs:NAMED": "a function's definition (an Arrow type's text by its SQL name), the same for every lake",
     "pg_json.rs:FUNCTIONS": "Postgres's JSON operators' and functions' definitions, made once: nothing of a lake",
     "pg_json_edit.rs:FUNCTIONS": "the JSON edits' definitions, made once: nothing of a lake",
     "pg_json_sets.rs:SETS": "the JSON set functions' names and columns, built into the binary",
@@ -180,7 +181,8 @@ PLAIN = {"std", "sync", "collections", "time", "path", "num", "borrow", "regex",
          "languages", "Language",  # (a language of the registry's, `languages::Language`: its names and a function too)
          "node_metrics", "Metric",  # (a metric of the registry's, `node_metrics::Metric`: its words and how to read it, as well)
          "Refused",  # (a refused statement of the registry's, `refusals::Refused`: its words and what it says)
-         "Publisher"}  # (a publisher of the registry's, `objects::Publisher`: its format, kinds, levels and a function)
+         "Publisher",  # (a publisher of the registry's, `objects::Publisher`: its format, kinds, levels and a function)
+         "outside", "View"}  # (a format a table is published in, the registry's `outside::View`: its names and functions)
 # Where a `"PONDRA_…"` name isn't a setting anything reads, by file, with the reason.
 NOT_READ = {
     "ci.rs": "GitHub secrets' names, which `pondra ci init` sets for a repository's workflows",

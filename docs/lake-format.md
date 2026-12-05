@@ -76,6 +76,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 | Path | Format | Who reads it | Changes? |
 |---|---|---|---|
 | `catalog/` | SlateDB (LSM of SSTs + WAL). Keys: `t/` tables, `s/` log segments, `d/` small segments' data, `p/` producer progress (and bulk-insert jobs; `g/` the expiry of each mark, `g/{due, 20 digits}/{producer}` → its seq, and `g/~old`, the pass that keyed marks from before expiries; Kafka producers `kafka:{id}:{topic}` (`{id}/{epoch}` once a producer has bumped its epoch), consumer-group offsets `kafka-group:{group}:{topic}`, window and session emission `emit:{view}`, stream joins `join:{view}`, a view's filling `fill:{view}`), `v/` views (a view's `fill.upto`: the last commit its filling covers; an `EMIT FINAL` view's entry is `v/{view}$open`, the hidden table of its partial rows, with `once`: the table its groups go to, the bucket and its column, `lateness_secs`, `idle_secs`, and its emission is producer `emit:{view}$open`: ADR-052), `w/` a session view's bound (no open session starts before it), `k/` tasks, `r/` functions and procedures (their kind, parameters, language, body, result and options: ADR-023, ADR-027), `j/` tasks on a schedule and `jt/` their last tick (claimed, then done: ADR-027), `q/` stored views, `f/` functions over Arrow Flight, `ns/` schemas, `a/` attached lakes, `e/` secrets (sealed with `PONDRA_SECRET_KEY`, AES-256-GCM: ADR-026), `o/` catalogs attached from outside (Delta folders, Iceberg REST catalogs, Kafka clusters), `fd/` feeds (a view kept from a topic; its progress is producer `feed:{view}:{partition}` in `p/`), `cm/` comments (`cm/{family}/{name}`, a column's `cm/column/{table}/{stored column}`: ADR-049), `sh/` shares (the tables each holds, as what name, which partitions, with history or not, and the recipients granted it: ADR-046), `sr/` recipients (a token's SHA-256, its end), `x/` Delta state, `i/` Iceberg state, `m` the followers whose copies count (replicated acks), `n` next segment, `b` the next block of row ids (a counter of its own: ADR-029 §11), `c` commit number | Pondra | new objects only; old ones compacted away |
+| `catalog/snapshot/` | zstd: every record of the catalog at one commit, named `{commit}-{term}-{mark}` (the mark: the last WAL file its writer wrote) | a `pondra sql` read, while its term is the newest and the WAL holds nothing after its mark | written by the leader with nothing in flight: at its clean stop, and a minute after the last at most while the catalog changes; the newest two kept |
 | `cluster/term/` | JSON: leader address and term (empty address: a `pondra sql` INSERT recording its files) | Pondra | one new object per election |
 | `cluster/alive/` | empty; its timestamp is what counts | Pondra | rewritten every 10 s by the leader; a one-off writer deletes its own when done |
 | `inbox/` | JSON requests (a flush as its binary body), JSON answers | the leader | each request deleted once answered; answers deleted by the writer (unclaimed ones after an hour) |
@@ -199,6 +200,13 @@ The same on local disk and on object storage:
   behind one manifest list. Small files of a partition are merged before they're sealed, and
   small manifests are merged 16 at a time. A table of a million files commits a ~19 KB entry, as
   fast as a table of ten (`tools/metadata_bench.py`).
+
+- **Iceberg scans planned on the server** (step 14c): a client that plans on the server is answered from the
+  catalog's record of the table's files, pruned by its filter, in pages of 10,000; each node keeps the files of
+  the versions it planned. Measured with 100,000 files and 1,000 versions (`tools/plan_bench.py`, 12-03): the
+  whole plan, 11 pages, in 0.50 s warm and 0.87 s on a restarted node, where PyIceberg 0.12 reading the written
+  manifests itself takes 1.85 s; a filtered plan (5 files) in 2.5 ms. PyIceberg planning on the server takes
+  2.3 s end to end, most of it its own parsing of the 101,010 tasks.
 
 **Deleted rows are positions** (round 28, ADR-029 §4). A file's record lists the Iceberg
 position-delete files that name it (`deletes`: Parquet files of `file_path` and `pos`, Pondra's own

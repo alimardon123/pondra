@@ -1,0 +1,8 @@
++30_000
+
+A RENAME in a transaction taking effect at COMMIT (#1153, step 10 T3c), with T3b's column renames (#1147) under it:
+the renames named at COMMIT (`txn::rename_kept`, `renamed_first`, `stored_as`), the rows of a renamed table read and
+written under its old name until then, and `ddl::moved` shared with the RENAME at once. Measured on CI's web job at
+brotli 11 as web_check.mjs runs it: #1153 on main a392a7b7 (with #1147 merged in) 9,983,938 B (run 46898361125), main
+a392a7b7 alone 9,952,712 B, 31,226 B over main with both. The line was 9,957,300 B; this puts it at 9,987,300 B, 3,362 B
+above #1153's module, the README's 3 KB of room.

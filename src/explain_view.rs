@@ -1,0 +1,272 @@
+//! `EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW …` (M11, approved 12-02): how the view would be kept, and why, making
+//! nothing. Its CREATE runs as it would (`views::create`), with every check it makes, while the catalog keeps what it
+//! would write aside (`store::DRY`); the answer says what that was: the way the view would be kept (from each change, by
+//! key, or run whole) and why, the table it would keep, the change to its source it would refuse, and its checks.
+//! ANALYZE also runs its query once over the rows there are now and keeps nothing: the rows the view would hold, the
+//! rows each check drops or stops on, the time and the bytes read. (Postgres's EXPLAIN ANALYZE CREATE TABLE … AS makes
+//! the table; DDL here can't be taken back, so ours never does.)
+use crate::codes::{coded, Coded};
+use crate::ddl::Ddl;
+use crate::rights::Scope;
+use crate::store::{table_key, Lake, TableMeta, DRY};
+use crate::views::{view_key, Expect, OnViolation, View};
+use crate::write::Stmt;
+use anyhow::Result;
+use std::sync::{Arc, LazyLock, Mutex};
+
+const SHAPE: &str = "EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW v AS SELECT …";
+
+/// When `sql` is an `EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW`, the query that answers it: one row for each thing said,
+/// as `plan_type` and `plan` (EXPLAIN's two columns).
+pub async fn answer(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option<String>> {
+    static ASKED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^EXPLAIN\s+(ANALYZE\s+)?(CREATE\s+(?:OR\s+REPLACE\s+)?MATERIALIZED\s+VIEW\b.*?)[\s;]*$").expect("a regex"));
+    let Some(c) = ASKED.captures(crate::text::first_word(sql)) else { return Ok(None) };
+    let rows = Box::pin(explained(lake, &c[2], c.get(1).is_some(), scope)).await?;
+    let values: Vec<String> = rows.iter().enumerate().map(|(i, (k, v))| format!("({i}, {}, {})", crate::text::literal(k), crate::text::literal(v))).collect();
+    Ok(Some(format!("SELECT plan_type, plan FROM (VALUES {}) AS said(n, plan_type, plan) ORDER BY n", values.join(", "))))
+}
+
+/// What `EXPLAIN [ANALYZE] <stmt>` says of the view `stmt` makes.
+async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Result<Vec<(String, String)>> {
+    let made = match crate::write::parse(stmt) {
+        Some(Stmt::Ddl(d)) if d.len() == 1 => d.into_iter().next().expect("one"),
+        Some(Stmt::Refused(code, said)) => return Err(coded(code, said)),
+        Some(Stmt::Invalid(said)) => return Err(coded("42601", said)),
+        _ => return Err(coded("42601", SHAPE)),
+    };
+    let made = match made {
+        Ddl::Replacing { then, .. } | Ddl::Unless { then, .. } => *then,
+        d => d,
+    };
+    let Ddl::CreateMaterialized { name, sql, mut options, .. } = made else { return Err(coded("42601", SHAPE)) };
+    let name = crate::ddl::new_name(lake, &name).await?;
+    crate::about::said_apart(&mut options)?; // (its facts and its outputs' meaning say nothing of how it is kept)
+    let outside = crate::ext_names::names(&sql);
+    if let [topic] = &outside[..] {
+        if crate::ext_names::spec(topic).is_some_and(|s| s.format == "kafka") {
+            return Ok(vec![("kept".into(), "a topic's records, each once, as they arrive".into())]);
+        }
+    }
+    anyhow::ensure!(outside.is_empty(), "a materialized view follows the rows its tables take in, and files outside the lake take none: read them into a table (CREATE TABLE … AS, INSERT … SELECT) and follow that, or make a stored view (CREATE VIEW)");
+    anyhow::ensure!(!crate::seq::calls(&sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change");
+    let mut o = crate::views::options(&options)?;
+    let checks = o.expect.clone();
+    if analyze {
+        // (a FAIL check is counted here, not refused: how it is kept doesn't hang on it)
+        o.expect.iter_mut().filter(|e| e.on == OnViolation::Fail).for_each(|e| e.on = OnViolation::Drop);
+    }
+    // (made under a name no one has when its own is taken, and said with its own)
+    let taken = lake.cat.get::<serde_json::Value>(&table_key(&name)).await?.is_some() || lake.cat.get::<serde_json::Value>(&view_key(&name)).await?.is_some()
+        || lake.cat.get::<serde_json::Value>(&view_key(&crate::once::open(&name))).await?.is_some();
+    let scratch = match taken {
+        true => match name.rsplit_once('.') {
+            Some((schema, _)) => format!("{schema}.explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            None => format!("explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        },
+        false => name.clone(),
+    };
+    let said = |t: &str| t.replace(&scratch, &name);
+    let kept = Arc::new(Mutex::new(vec![]));
+    if let Err(e) = DRY.scope(kept.clone(), Box::pin(crate::views::create(lake, &scratch, &sql, o, scope))).await {
+        let words = said(&format!("{e:#}"));
+        return Err(match e.chain().find_map(|c| c.downcast_ref::<Coded>()) {
+            Some(c) => coded(c.0, words),
+            None => anyhow::anyhow!(words),
+        });
+    }
+    let puts = std::mem::take(&mut *kept.lock().unwrap());
+    let entry = |key: &str| puts.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let (view_name, view) = [scratch.clone(), crate::once::open(&scratch)].into_iter()
+        .find_map(|n| entry(&view_key(&n)).and_then(|v| serde_json::from_slice::<View>(&v).ok()).map(|v| (n, v)))
+        .ok_or_else(|| anyhow::anyhow!("{SHAPE}: no view was made"))?;
+    let meta: TableMeta = match entry(&table_key(&view_name)) {
+        Some(m) => serde_json::from_slice(&m)?,
+        None => anyhow::bail!("{SHAPE}: the view {name} made no table"),
+    };
+    let mut rows = kept_as(&view, &meta);
+    let source = lake.cat.meta(&table_key(&view.source)).await?;
+    let append = source.as_ref().is_none_or(|s| s.key.is_empty());
+    match crate::views::unfollowable(lake, &view, &meta, append).await? {
+        Some(why) => rows.push(("refuses".into(), format!("an UPDATE or DELETE of {}: the view {why}", view.source))),
+        None if append && view.inline() && !meta.merge.is_empty() && !crate::views::subtracts(&meta) => {
+            rows.push(("changes".into(), format!("an UPDATE or DELETE of {}: the groups it touches are worked out again in its own commit", view.source)))
+        }
+        None => {}
+    }
+    if !view.looks_up.is_empty() {
+        rows.push(("changes".into(), format!("a write to {}: the groups it touches are worked out again in its own commit", view.looks_up.join(", "))));
+    }
+    if taken {
+        rows.push(("note".into(), format!("{name} exists: CREATE makes nothing when it is this view, else is refused; CREATE OR REPLACE makes it again")));
+    }
+    let counted = match analyze && view.sessions.is_none() && view.matches.is_none() {
+        true => Some(ran(lake, &sql, &checks, scope).await?),
+        false => None,
+    };
+    for (i, e) in checks.iter().enumerate() {
+        let mut said = format!("{} {}", e.name, crate::objects::expect_sql(e));
+        if let Some((_, broken, _, _)) = &counted {
+            let n = broken[i];
+            said.push_str(&match e.on {
+                OnViolation::Drop => format!(": drops {n} of the rows there are now"),
+                OnViolation::Fail if n > 0 => format!(": {n} of the rows there are now break it, so CREATE would be refused"),
+                OnViolation::Fail => ": no row there is now breaks it".into(),
+                OnViolation::Keep => format!(": {n} of the rows there are now break it, kept and counted"),
+            });
+        }
+        rows.push(("check".into(), said));
+    }
+    if let Some((held, _, ms, bytes)) = counted {
+        rows.push(("rows".into(), format!("{held} from the rows there are now")));
+        rows.push(("time".into(), format!("{ms} ms to run its query once")));
+        if let Some(b) = bytes {
+            rows.push(("bytes".into(), format!("{b} read from its tables' files")));
+        }
+    } else if analyze {
+        rows.push(("rows".into(), "cut as each session or match closes: not counted ahead".into()));
+    }
+    Ok(rows.into_iter().map(|(k, v)| (k, said(&v))).collect())
+}
+
+/// How view `v` (its table `meta`) is kept, in words: the way and why, its key, its history.
+fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
+    let mut rows = vec![];
+    let mut say = |k: &str, t: String| rows.push((k.to_string(), t));
+    let secs = |s: u64| crate::objects::span(s);
+    match () {
+        _ if v.rerun.is_some() => {
+            let r = v.rerun.as_ref().expect("a rerun");
+            if let Some(n) = &r.newest {
+                let by = n.sequence_by.as_ref().map_or_else(|| "the commit that changed it".to_string(), |s| s.clone());
+                let gone = n.delete_when.as_ref().map_or(String::new(), |d| format!("; a key whose newest row {d} holds for is gone"));
+                let key = n.key.join(", ");
+                say("history", match &r.versions {
+                    Some(vs) => format!("{}{gone}", vs.said(&key)), // (M10b)
+                    None => format!("the newest row of each {key}, by {by}{gone} (scd = 1)"),
+                });
+            }
+            match &r.full {
+                Some(f) => {
+                    say("kept", format!("run whole: {}", r.reason));
+                    let timed = if f.timed { ", and as time passes (now(), another lake's table)" } else { "" };
+                    say("runs", format!("after a commit to {}{timed}", f.reads.join(", ")));
+                }
+                None => {
+                    say("kept", format!("by key: {}", r.reason));
+                    if !r.keys.is_empty() {
+                        say("key", format!("{}: the ones a change touches are worked out again", r.keys.join(", ")));
+                    }
+                    if !r.joins.is_empty() {
+                        say("runs", format!("after a commit to {}", r.joins.join(", ")));
+                    }
+                }
+            }
+            if let Some(lag) = r.lag_secs {
+                say("lag", format!("at most one run each {}", secs(lag)));
+            }
+        }
+        _ if v.sessions.is_some() => {
+            let s = v.sessions.as_ref().expect("sessions");
+            say("kept", format!("each session once it is over: rows of a key with no gap of {} in {}, rows up to {} late", secs(s.gap_secs), s.time, secs(s.lateness_secs)));
+        }
+        _ if v.join.is_some() => {
+            let j = v.join.as_ref().expect("a join");
+            let within = j.within_secs.map_or(String::new(), |w| format!(", within {} of each other", secs(w)));
+            say("kept", format!("a stream join: rows of {} paired as they arrive on either side{within}", j.tables.join(" and ")));
+        }
+        _ if v.matches.is_some() => say("kept", "each match once, when it is decided (EMIT FINAL)".into()),
+        _ if v.once.is_some() => {
+            let o = v.once.as_ref().expect("once");
+            say("kept", format!("each {} group once it is over (EMIT FINAL): once the newest {} is past it, rows up to {} late counted", o.column, o.time, secs(o.lateness_secs)));
+        }
+        _ if v.emit.is_some() => {
+            let e = v.emit.as_ref().expect("windows");
+            let slide = e.slide_secs.map_or(String::new(), |s| format!(", starting each {}", secs(s)));
+            say("kept", format!("windows of {} as {}{slide}, from each change", secs(e.size_secs), e.window));
+        }
+        _ => say("kept", "from each change: a write's rows are worked into it in the write's own commit".into()),
+    }
+    if v.rerun.is_none() && !meta.merge.is_empty() {
+        let kept: Vec<String> = meta.merge.iter().map(|(c, f)| format!("{c} ({f})")).collect();
+        say("key", format!("{}: one row each, {} combined as they are read", meta.key.join(", "), kept.join(", ")));
+    }
+    if meta.finish.is_some() {
+        say("finished", "as it is read, from the parts it keeps (avg, HAVING, …)".into());
+    }
+    if let Some(h) = &meta.history {
+        let gone = if h.deletes { ", a version delete_when holds for ending its key" } else { "" };
+        say("history", format!("every version of each {}, in the order of {}{gone}", h.key.join(", "), h.sequence_by));
+    }
+    if v.ids {
+        say("follows", "row by row: each row follows its source row's changes".into());
+    }
+    rows
+}
+
+/// ANALYZE: view query `sql` run once over the rows there are now, keeping nothing: the rows it would hold (those its
+/// DROP ROW checks let in), each check's rows that break it, its time in ms, and the bytes its scans read (None: files
+/// that don't count them).
+async fn ran(lake: &Lake, sql: &str, checks: &[Expect], scope: &Scope) -> Result<(i64, Vec<i64>, u128, Option<i64>)> {
+    use datafusion::arrow::array::{Array, Int64Array};
+    let sql = crate::views::written_in(lake, sql, scope).await?; // (its CTEs and the plain views it reads, as the view runs them)
+    let drops: Vec<String> = checks.iter().filter(|e| e.on == OnViolation::Drop).map(|e| format!("({}) IS NOT FALSE", e.check)).collect();
+    let held = match drops.is_empty() {
+        true => "count(*)".to_string(),
+        false => format!("count(*) FILTER (WHERE {})", drops.join(" AND ")),
+    };
+    let broken: String = checks.iter().map(|e| format!(", count(*) FILTER (WHERE ({}) IS FALSE)", e.check)).collect();
+    let q = format!("SELECT {held}{broken} FROM ({sql}) AS __view");
+    let planned = crate::sys::planned(&q)?;
+    let ctx = crate::query::session_for(lake, &planned, "", None, scope).await?;
+    let started = crate::clock::Instant::now();
+    let plan = crate::engine::sql(&ctx, &planned).await?.create_physical_plan().await?;
+    let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?;
+    let ms = started.elapsed().as_millis();
+    let at = |c: usize| batches.first().and_then(|b| b.column(c).as_any().downcast_ref::<Int64Array>().map(|a| a.value(0))).unwrap_or(0);
+    Ok((at(0), (1..=checks.len()).map(at).collect(), ms, crate::history::cost(&plan).1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each way a view is kept is said, with its key, checks and what it would refuse, and nothing is made; a name taken
+    /// is said as its own; a check CREATE would refuse on is refused here too, and counted by ANALYZE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_explained_is_said_and_never_made() -> Result<()> {
+        let lake = Lake::open(&format!("memory://explain-view-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let scope = Scope::everything();
+        crate::write::create_table(&lake, "orders", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#).await?;
+        let said = |sql: &'static str, analyze: bool| { let (lake, scope) = (lake.clone(), scope.clone()); async move { Box::pin(explained(&lake, sql, analyze, &scope)).await } };
+        let get = |rows: &[(String, String)], k: &str| rows.iter().filter(|(r, _)| r == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        let sums = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(coalesce(amount, 0)) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
+        assert!(get(&sums, "kept")[0].starts_with("from each change") && get(&sums, "key")[0].starts_with("region: one row each") && get(&sums, "refuses").is_empty() && get(&sums, "changes").is_empty(), "{sums:?}");
+        // (a sum of what may be NULL doesn't subtract a change: a group whose values all go has the sum NULL, not 0, so its
+        // groups are worked out again, `TableMeta::null_sums`)
+        let nullable = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
+        assert!(get(&nullable, "changes")[0].ends_with("worked out again in its own commit"), "{nullable:?}");
+        let most = said("CREATE MATERIALIZED VIEW top AS SELECT region, max(amount) AS most FROM orders GROUP BY region", false).await?;
+        assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].ends_with("worked out again in its own commit"), "{most:?}");
+        let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
+        assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
+        let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
+        assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
+        let checked = said("CREATE MATERIALIZED VIEW good (CHECK (amount > 0) ON VIOLATION DROP ROW, CHECK (id < 100)) AS SELECT * FROM orders", true).await?;
+        assert_eq!(get(&checked, "check"), ["good_amount_check CHECK (amount > 0) ON VIOLATION DROP ROW: drops 0 of the rows there are now", "good_id_check CHECK (id < 100): no row there is now breaks it"], "{checked:?}");
+        assert_eq!(get(&checked, "rows"), ["0 from the rows there are now"]);
+        assert_eq!(get(&checked, "follows"), ["row by row: each row follows its source row's changes"], "{checked:?}");
+        assert_eq!(get(&checked, "time").len(), 1, "{checked:?}");
+        assert!(lake.cat.scan::<View>("v/", "v0").await?.is_empty() && lake.cat.get::<TableMeta>(&table_key("good")).await?.is_none(), "nothing made");
+        let node = crate::auth::Principal::node();
+        let Some(Stmt::Ddl(d)) = crate::write::parse("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region") else { panic!("a statement") };
+        crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
+        let again = said("CREATE OR REPLACE MATERIALIZED VIEW by_region AS SELECT region, min(amount) AS least FROM orders GROUP BY region", false).await?;
+        assert!(get(&again, "changes")[0].starts_with("an UPDATE or DELETE of orders") && get(&again, "note")[0].starts_with("by_region exists") && !format!("{again:?}").contains("explained_"), "{again:?}");
+        let e = said("CREATE MATERIALIZED VIEW orders AS SELECT nope FROM orders", false).await.unwrap_err();
+        assert!(!format!("{e:#}").contains("explained_"), "said with its own name: {e:#}");
+        assert!(answer(&lake, "SELECT 1", &scope).await?.is_none());
+        let q = answer(&lake, "-- a note\nexplain create materialized view n AS SELECT count(*) AS n FROM orders;", &scope).await?.expect("an answer");
+        assert!(q.starts_with("SELECT plan_type, plan FROM (VALUES (0, 'kept', '") && q.ends_with("AS said(n, plan_type, plan) ORDER BY n"), "{q}");
+        Ok(())
+    }
+}

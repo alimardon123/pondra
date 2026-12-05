@@ -78,6 +78,7 @@ pub mod lake_files;
 pub mod sketch;
 mod asof;
 mod explain;
+#[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod divide;
 mod sparksql;
@@ -111,8 +112,14 @@ mod lateral_join;
 mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod measures;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a measure at a changed context, AT (…): the front's pass)
+mod at;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the checks on a query's SQL, an aggregate across a join and a hand-computed measure: the front's pass)
+mod agent_checks;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
 mod behind;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (views with measures joined to each other: drill-across, the front's pass)
+mod across;
 #[cfg(feature = "lake")] mod publish; // (a schema as a diagram or a model file: SHOW CREATE's publishers)
 #[cfg(feature = "lake")] mod ossie; // (Apache Ossie's semantic model, written by the publisher `ossie`)
 mod about;
@@ -138,6 +145,7 @@ mod pg_casts;
 mod pg_trace;
 pub mod pg_bytea;
 mod lifted;
+mod type_names;
 mod one_row;
 mod set_all;
 mod optimize;
@@ -145,6 +153,7 @@ mod or_ranges;
 mod in_turn;
 mod few_groups;
 mod zeros_in;
+mod wrap_order;
 mod held;
 mod keys_below;
 mod late_rows;
@@ -172,6 +181,7 @@ mod table_record;
 #[cfg(feature = "doors")] pub mod cli;
 #[cfg(feature = "doors")] mod os; // (the native machine: the program's and a library's process install it)
 #[cfg(feature = "lake")] mod adopt;
+#[cfg(feature = "lake")] mod agent;
 #[cfg(feature = "lake")] mod app;
 #[cfg(feature = "lake")] mod audit;
 #[cfg(feature = "lake")] mod authored;
@@ -181,6 +191,9 @@ mod table_record;
 #[cfg(feature = "lake")] mod branch;
 #[cfg(feature = "lake")] mod bridge;
 #[cfg(feature = "lake")] mod rerun;
+#[cfg(feature = "lake")] mod view_when;
+#[cfg(feature = "lake")] mod top;
+#[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
 #[cfg(feature = "lake")] mod auth;
@@ -202,10 +215,12 @@ mod table_record;
 #[cfg(feature = "lake")] mod hilbert;
 #[cfg(feature = "lake")] mod partition;
 #[cfg(feature = "lake")] mod history;
+#[cfg(feature = "lake")] mod chosen; // (P1: the path each statement takes, pinned by tests/paths/choices.txt)
 #[cfg(feature = "lake")] mod ddl;
 #[cfg(feature = "lake")] mod apply;
 #[cfg(feature = "lake")] mod defaults;
 #[cfg(feature = "lake")] mod delta;
+#[cfg(feature = "lake")] mod outside; // (the formats a table is published in: Delta, Iceberg; step 14b)
 #[cfg(feature = "lake")] pub mod calls;
 #[cfg(feature = "lake")] pub mod dial;
 #[cfg(feature = "lake")] mod ext;
@@ -238,6 +253,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod keep_parquet;
 #[cfg(feature = "lake")] mod lake_scan;
 #[cfg(feature = "doors")] mod live;
+#[cfg(feature = "lake")] mod lake_lock;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod serve;
 #[cfg(feature = "doors")] mod served;
@@ -264,7 +280,10 @@ mod table_record;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
+#[cfg(feature = "lake")] mod pace; // (R1: one pacer for background work)
+#[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
+#[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)
 #[cfg(feature = "doors")] pub mod library;
 #[cfg(feature = "lake")] mod pages;
 #[cfg(feature = "lake")] mod panics;
@@ -278,6 +297,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
 #[cfg(feature = "lake")] mod past;
+#[cfg(feature = "lake")] mod attach_at;
 #[cfg(feature = "lake")] mod view_check;
 #[cfg(feature = "lake")] mod path;
 #[cfg(feature = "lake")] mod pg_catalog;
@@ -390,8 +410,6 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &extension::EXT_HOST,
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
-        #[cfg(feature = "doors")]
-        &flight::FLIGHT,
     ];
     BUILT_IN
 }

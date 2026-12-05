@@ -5,7 +5,9 @@
 //! COPY, Kafka, Flight's DoPut and HTTP's `/append` write through it, and each load leaves its line in the audit log
 //! ([`Load`]). So do SQL's writes of rows worked out on this node: an INSERT's (`write::run_listed`), and a keyed
 //! table's INSERT, UPDATE, DELETE and one-key upsert, whose rows are shaped by one and, outside a transaction, queued by
-//! it (`txn`). A transaction's COMMIT, an append table's changes and a bulk load's files follow (l3/step9-piece2-plan.md).
+//! it (`txn`). A bulk write's rows go the other way, as files the leader records ([`Writer::stage`]): an INSERT … SELECT
+//! and `/insert` into a table there is. A transaction's COMMIT and an append table's changes follow
+//! (l3/step9-piece2-plan.md).
 
 use crate::app::App;
 use crate::auth::Principal;
@@ -105,6 +107,9 @@ pub enum Ask {
     /// SQL's own write: its statement's actions (`rights::asks`), as `rights::may_run` asks them: it reads the rows it
     /// changes through its writer's filters on them (`change.rs`), so those filters don't refuse it.
     Sql(Vec<crate::rights::Action>),
+    /// A door that hands over a query whose rows are written as files (`/insert`, `Writer::stage`): INSERT, as a door asks
+    /// it (`Via::Door`), so a filter on the rows its caller may insert refuses it: its rows aren't held one by one.
+    Files,
 }
 
 impl Ask {
@@ -117,8 +122,14 @@ impl Ask {
             // at its door, as CREATE OR REPLACE TABLE, and its rows are asked for nothing more, as before the Writer)
             Ask::Sql(_) if crate::sys::staged_for(table).is_some() => Ok(()),
             Ask::Sql(actions) => actions.iter().try_for_each(|a| crate::rights::may_via(who, *a, crate::rights::Object::Table(table), crate::rights::Via::Sql)),
+            Ask::Files => crate::rights::may_via(who, crate::rights::Action::Insert, crate::rights::Object::Table(table), crate::rights::Via::Door),
         }
     }
+}
+
+/// A writer's caller: `who`, or the request being served's (this file's one read of it: `tools/scope_check.py`).
+fn caller(who: Option<&Principal>) -> Option<std::borrow::Cow<'_, Principal>> {
+    who.map(std::borrow::Cow::Borrowed).or_else(|| crate::auth::current().map(std::borrow::Cow::Owned))
 }
 
 /// A write into one table, opened by one caller.
@@ -126,6 +137,9 @@ pub struct Writer {
     app: App,
     who: Option<Principal>,
     table: String,
+    /// Another database's table (an agent's branch, step 6 piece 6d-2): that database, and the table's name there. None:
+    /// this database's.
+    there: Option<(Arc<crate::store::Lake>, String)>,
     meta: Arc<TableMeta>,
     rules: Arc<crate::rules::Table>,
     how: How,
@@ -136,17 +150,37 @@ impl Writer {
     /// `table` for `who`, written as `how` says. The caller's rights come first, so a caller without them learns
     /// nothing of the table, not even whether it is there. Then its entry (a follower catches up first: `table_meta`),
     /// then the rights the entry asks for (UPDATE, for a keyed table).
+    ///
+    /// Another database's table, named in full (a door places its name by the session's path, `path::table`: an agent's
+    /// `t` is its branch's), is written there, through its own leader (`queue`), when that database opens to the caller
+    /// (`users::across`: its own branch to an agent) and no grant here filters its rows (checked here, not there).
     pub async fn open(app: &App, who: Option<Principal>, table: &str, how: How, ask: Ask) -> Result<Writer, Refused> {
-        ask.asked(who.as_ref(), &crate::auth::catalog_name(table), None, false).map_err(Refused::Rights)?;
-        let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
+        let name = crate::auth::catalog_name(table);
+        ask.asked(who.as_ref(), &name, None, false).map_err(Refused::Rights)?;
+        let (other, local) = crate::ddl::resolve(&app.lake, table).await.map_err(Refused::Table)?;
+        let Some(other) = other else {
+            let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
+            let rules = meta.rules().map_err(Refused::Table)?;
+            return Self::with(app, who, table, meta, rules, how, ask);
+        };
+        let scope = caller(who.as_ref()).map_or_else(crate::rights::Scope::nothing, |p| p.scope.clone());
+        let ns = table.split('.').next().unwrap_or_default();
+        crate::users::across(&app.lake, &other, ns, &scope).await.map_err(Refused::Rights)?;
+        use crate::rights::Privilege::{Delete, Insert, Update};
+        if [Insert, Update, Delete].iter().any(|p| scope.rows_named(p, &name).is_some()) {
+            return Err(Refused::Rights(crate::write::filtered_there(table)));
+        }
+        let meta = other.table_meta(&local).await.map_err(Refused::Table)?;
         let rules = meta.rules().map_err(Refused::Table)?;
-        Self::with(app, who, table, meta, rules, how, ask)
+        let mut w = Self::with(app, who, table, meta, rules, how, ask)?;
+        w.there = Some((other, local));
+        Ok(w)
     }
 
     /// The same, for a caller that has read the table's entry itself (Kafka once for a topic's partitions, SQL's statement).
     pub fn with(app: &App, who: Option<Principal>, table: &str, meta: Arc<TableMeta>, rules: Arc<crate::rules::Table>, how: How, ask: Ask) -> Result<Writer, Refused> {
         ask.asked(who.as_ref(), &crate::auth::catalog_name(table), Some(&meta), false).map_err(Refused::Rights)?;
-        Ok(Writer { app: app.clone(), who, table: table.to_string(), meta, rules, how, ask })
+        Ok(Writer { app: app.clone(), who, table: table.to_string(), there: None, meta, rules, how, ask })
     }
 
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
@@ -171,8 +205,13 @@ impl Writer {
         // (its DEFAULTs run as its caller, so an identity's or a default's `nextval` moves its sequence for whoever may move
         // it, `seq::may_move`: a door that holds its caller in hand, not in scope, as Postgres's COPY between its messages
         // does, has it here)
-        let node = crate::defaults::Node::new(&self.app.lake);
-        let shape = crate::rules::shape(&self.rules, &self.table, rows, self.how, &node);
+        // (another database's table: its DEFAULTs' and identities' sequences are that database's, by the table's name there)
+        let (lake, table) = match &self.there {
+            Some((other, local)) => (&**other, local.as_str()),
+            None => (&*self.app.lake, self.table.as_str()),
+        };
+        let node = crate::defaults::Node::new(lake);
+        let shape = crate::rules::shape(&self.rules, table, rows, self.how, &node);
         let shaped = match &self.who {
             Some(who) => crate::auth::WHO.scope(who.clone(), shape).await,
             None => shape.await,
@@ -184,15 +223,7 @@ impl Writer {
             self.ask.asked(self.who.as_ref(), &name, Some(&self.meta), marked).map_err(Refused::Rights)?;
         }
         // (the caller's, or the request's being served: a door's COPY between its messages holds its caller in hand)
-        let current;
-        let who = match &self.who {
-            Some(who) => Some(who),
-            None => {
-                current = crate::auth::current();
-                current.as_ref()
-            }
-        };
-        if let (Some(who), false) = (who, matches!(self.how, How::Change)) {
+        if let (Some(who), false) = (caller(self.who.as_ref()), matches!(self.how, How::Change)) {
             crate::write::held(&self.app.lake, &name, shaped.rows(), &who.scope).await.map_err(Refused::Rights)?;
         }
         Ok(shaped)
@@ -200,8 +231,33 @@ impl Writer {
 
     /// Rows `shape` made, into the log's queue.
     pub async fn queue(&self, shaped: Shaped, src: Src) -> Result<Queued, Refused> {
+        if let Some((other, table)) = &self.there {
+            // (another database's: through its leader's log, answered once in, so its ack is ready)
+            let placed = crate::log::placed_for(&self.table); // (a COPY's without a column list: by the order of the columns there)
+            let ack = crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed).await.map_err(Refused::Log)?;
+            return Ok(Queued { ack: Box::pin(std::future::ready(Ok(ack))), src, rows: shaped });
+        }
         let log = self.app.log().map_err(Refused::Log)?;
         let ack = log.queue_shaped(self.table.clone(), src.clone(), shaped.clone()).await.map_err(Refused::Log)?;
         Ok(Queued { ack: Box::pin(ack), src, rows: shaped })
+    }
+
+    /// A bulk write's end, beside `queue`: `query` runs here in `ctx`, each batch is shaped as a load's (`write::write_rows`,
+    /// `rules::shape`) and written as Parquet into the table's folder, for the leader to record with `job`
+    /// (`App::record_files`). None: `job` was recorded already. Out of memory, it runs once more, frugally
+    /// (`write::write_files`). `stamp`: the rows' commit number and time, as `write::stamp` reserves them. Its rights were
+    /// asked as it opened: a door's (`Ask::Files`) refuse a caller under a filter on the rows it may insert, and SQL's
+    /// statement comes here only when no such filter holds (`write::on_node_as`).
+    pub async fn stage(&self, ctx: &datafusion::prelude::SessionContext, query: &str, job: &str, stamp: Option<crate::log::Reserved>) -> Result<Option<crate::write::Files>, Refused> {
+        if self.there.is_some() {
+            return Err(Refused::Table(crate::codes::coded("0A000", format!("{}: another database's table takes a door's rows a batch at a time (`/append`, COPY, DoPut), or SQL's INSERT … SELECT", self.table))));
+        }
+        // (its DEFAULTs' `nextval` moves sequences as its caller, as `shape`'s do)
+        let write = crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp);
+        match &self.who {
+            Some(who) => crate::auth::WHO.scope(who.clone(), write).await,
+            None => write.await,
+        }
+        .map_err(Refused::Rows)
     }
 }
