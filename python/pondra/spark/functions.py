@@ -1000,6 +1000,16 @@ def _on_date(name, sql=None):
 weekday, monthname = _on_date("weekday"), _on_date("monthname", "spark_monthname")  # (the node's monthname is DuckDB's, April)
 
 
+def url_encode(str):
+    """Spark's (`spark_url_encode`): `+` for a space, as Java's URLEncoder writes it (the node's url_encode is DuckDB's, `%20`)."""
+    return _f("url_encode", str, sql="spark_url_encode")
+
+
+def url_decode(str):
+    """Spark's (`spark_url_decode`): `+` is a space (the node's url_decode is DuckDB's)."""
+    return _f("url_decode", str, sql="spark_url_decode")
+
+
 def datediff(end, start):
     e, s = (_col(x) for x in (end, start))
     return Column(f"CAST(CAST({_wall(e.sql)} AS DATE) - CAST({_wall(s.sql)} AS DATE) AS INT)", f"datediff({e._name}, {s._name})")
