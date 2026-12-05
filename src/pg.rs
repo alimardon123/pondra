@@ -958,15 +958,27 @@ impl Backend {
             return refuse("COPY FROM STDIN takes a table, in text or CSV");
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
-        crate::writer::may(None, &crate::auth::catalog_name(&c.table), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
+        let placed = crate::path::table(&self.app.lake, &c.table).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
+        crate::writer::may(None, &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
         // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
         // transaction refuse the COPY (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
-        let (other, table) = crate::ddl::resolve(&self.app.lake, &c.table).await.map_err(self.err())?;
+        let (other, table) = crate::ddl::resolve(&self.app.lake, &placed).await.map_err(self.err())?;
         if other.is_some() {
-            return refuse("COPY into an attached lake: INSERT INTO it instead");
+            // (another database's table: its rows go to its own leader a chunk at a time, `Writer::open`. A transaction here
+            // doesn't keep them yet: into an agent's own branch it runs at once with a notice, `txn::on_branch`, step 6 piece
+            // 6d-2 D; into any other database's, it is refused)
+            if crate::txn::open() {
+                let Some(note) = crate::txn::on_branch("COPY", &placed, &self.who().scope).map_err(self.err())? else {
+                    return Err(self.err()(crate::codes::coded("0A000", format!("COPY into another database's table ({placed}) runs outside a transaction for now: run it with autocommit on"))));
+                };
+                let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
+            }
+            let writer = copy_writer(&self.app, None, &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+            let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
+            return Ok((Copy { table: placed, ..c }, n, None));
         }
         // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
         if let Some(note) = Box::pin(crate::txn::renamed_first(&self.app, &table)).await.map_err(self.err())? {

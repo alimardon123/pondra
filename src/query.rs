@@ -2102,7 +2102,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
             continue;
         }
-        let locked = crate::users::across(&other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
+        let locked = crate::users::across(lake, &other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
         let catalog = Arc::new(MemoryCatalogProvider::new());
         for s in crate::ddl::schemas(&other).await? {
             catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
@@ -2291,7 +2291,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.deregister_table(datafusion::common::TableReference::bare(n))?; // (files its views read: theirs, not tables to list)
         }
     }
-    if (listing || shows_columns(sql)) && !scope.whole() {
+    if (listing || shows_columns(sql) || crate::friendly::showing()) && !scope.whole() {
         shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)

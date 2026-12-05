@@ -1667,6 +1667,13 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::MOVES);
             run(SCHEDULED).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MOVES, "every node knows the format: the schedule is kept");
+            // (and one held still, format 15: a node from before would run it on)
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED - 1);
+            let (code, msg) = run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_err();
+            assert!(code == "0A000" && msg.contains("format 15"), "{code} {msg}");
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED);
+            run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            run("ALTER MATERIALIZED VIEW hourly RESUME").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
         })
         .await
     }
@@ -2190,6 +2197,75 @@ mod tests {
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
         })
         .await
+    }
+
+    /// P1 (step 8, rst1204): every statement of `tests/paths/statements.sql` takes the path `tests/paths/choices.txt`
+    /// pins for it (`chosen.rs`): the phase that answered it, here or spread, and its plan's choices. A change that flips
+    /// one fails here showing the flipped statements, old and new, for review; `PONDRA_BLESS=1` writes the file again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_statement_takes_its_pinned_path() {
+        use futures::TryStreamExt;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/paths");
+        let statements = std::fs::read_to_string(format!("{dir}/statements.sql")).unwrap();
+        let (setup, pinned) = statements.split_once("\n-- pinned\n").expect("a `-- pinned` line");
+        let lines = |text: &str| text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("--")).map(str::to_string).collect::<Vec<_>>();
+        let said = crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let _: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap(); // (run to its end)
+                    chosen
+                }
+            };
+            for sql in lines(setup) {
+                match sql.as_str() {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => _ = run(sql).await,
+                }
+            }
+            // (the paths a warm node takes: a scan reads a file's hot columns once a read before loaded them, in the
+            // background, so the statements run again, each time once the loads they started are done and the answers they
+            // left remembered are let go, until two runs agree)
+            let mut said = String::new();
+            for _ in 0..6 {
+                crate::ledger::Charged::give_back(app.results.as_ref(), usize::MAX);
+                let mut now = String::new();
+                for sql in lines(pinned) {
+                    let chosen = run(sql.clone()).await;
+                    now.push_str(&format!("{sql}\n{}\n", chosen.iter().map(|c| format!("  {c}\n")).collect::<String>()));
+                }
+                while app.lake.hot().usage().2 > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let same = now == said;
+                said = now;
+                if same {
+                    break;
+                }
+            }
+            said
+        })
+        .await;
+        let path = format!("{dir}/choices.txt");
+        let head = "# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by\n# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.\n\n";
+        if crate::env::is_set("PONDRA_BLESS") {
+            return std::fs::write(&path, format!("{head}{said}")).unwrap();
+        }
+        let pinned = std::fs::read_to_string(&path).unwrap_or_default();
+        let blocks = |text: &str| text.split("\n\n").filter(|b| !b.starts_with('#') && !b.trim().is_empty()).map(|b| b.trim_end().to_string()).collect::<Vec<_>>();
+        let (was, now) = (blocks(&pinned), blocks(&said));
+        let flipped: Vec<String> = now.iter().filter(|b| !was.contains(b)).map(|b| {
+            let sql = b.lines().next().unwrap_or_default();
+            let before = was.iter().find(|w| w.lines().next() == Some(sql)).map_or("(not pinned)".to_string(), |w| w.lines().skip(1).collect::<Vec<_>>().join("\n"));
+            format!("{sql}\n was:\n{before}\n now:\n{}", b.lines().skip(1).collect::<Vec<_>>().join("\n"))
+        }).collect();
+        let gone: Vec<&String> = was.iter().filter(|w| !now.iter().any(|b| b.lines().next() == w.lines().next())).collect();
+        assert!(flipped.is_empty() && gone.is_empty(), "paths changed (PONDRA_BLESS=1 writes them, once reviewed):\n\n{}\n{}", flipped.join("\n\n"), gone.iter().map(|g| format!("no longer pinned: {}", g.lines().next().unwrap_or_default())).collect::<Vec<_>>().join("\n"));
     }
 
     /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection
