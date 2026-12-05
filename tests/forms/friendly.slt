@@ -239,9 +239,30 @@ a 5 1 10 1
 a 9 2 11 6
 b 4 3 NULL NULL
 
-# DuckDB's LIMIT 25%: refused by name, with the form that keeps a share
-statement error 0A000 QUALIFY
-SELECT * FROM sp LIMIT 25%
+# DuckDB's LIMIT 25%: of the query's rows, in its order, past its OFFSET, the first floor(n * 25 / 100)
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2
+----
+8
+7
+
+query I
+SELECT count(*) AS a FROM (SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) LIMIT 33%)
+----
+3
+
+query II
+SELECT x % 3 AS g, count(*) AS n FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) GROUP BY 1 ORDER BY 1 LIMIT 50 PERCENT
+----
+0 3
+
+query I
+SELECT count(*) FROM (SELECT * FROM sp LIMIT 0%)
+----
+0
+
+statement error 22003 from 0% to 100%
+SELECT * FROM sp LIMIT 150%
 
 # DuckDB's #n: the FROM's n-th column, named as it is
 query ITI

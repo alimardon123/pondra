@@ -113,7 +113,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `TRY(CAST(x AS t))`, `TRY(x::t)` | `TRY_CAST(x AS t)`: NULL where the cast fails. `TRY` around anything else is refused by name (`0A000`) |
 | `x.upper()`, `'abc'.length()`, `l.list_transform(v -> v + 1)` | DuckDB's dot call: `upper(x)`, the function with what stands before its dot first. A schema's own function (`s.f(x)`) is called as written |
 | `SELECT #1, #3 FROM t` | DuckDB's positions: the FROM's first and third columns, named as they are |
-| `LIMIT 25%` | refused by name (`0A000`): a LIMIT is a count here; `QUALIFY row_number() OVER (ORDER BY …) <= count(*) OVER () * 25 / 100` keeps a share |
+| `LIMIT 25%`, `LIMIT 25 PERCENT` | the first `floor(n * 25 / 100)` of the query's n rows, in its order, past its `OFFSET` (as DuckDB); a share past 100% is refused (`22003`) |
 | `* LIKE 'id%'`, `* ILIKE 'ID%'`, `* NOT LIKE 'i%'`, `* SIMILAR TO '^i'` | the select's columns whose names match (DuckDB's, and Snowflake's `* ILIKE`): LIKE's over the whole name, SIMILAR TO's regular expression anywhere in it; none matching is an error |
 | `SELECT * RENAME (a AS b)`, `* EXCLUDE (…)`, `* REPLACE (… AS …)` | the columns `*` gives, renamed, left out or replaced |
 | `ORDER BY ALL [DESC]`, `GROUP BY ALL` | by every column of the answer, left to right; by every column not aggregated |

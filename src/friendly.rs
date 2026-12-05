@@ -801,18 +801,22 @@ fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     }
 }
 
-/// DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows: refused (0A000) with the form that says it, since
-/// a LIMIT here is a count the plan knows before it reads, and a share needs the rows counted first.
+/// DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows, as `LIMIT pondra_limit_percent(25)`, which
+/// `limit_percent_of` makes the query's share. A share is from 0% to 100% (22003 past it, as DuckDB); `LIMIT 25 % 7` is a
+/// remainder, as it was.
 fn limit_percent(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
     for i in (0..t.toks.len()).filter(|&i| t.word(i, Keyword::LIMIT)) {
         let n = t.next(i);
         let Some(Token::Number(share, _)) = t.toks.get(n) else { continue };
         let after = t.next(n);
-        if t.toks.get(after) == Some(&Token::Mod) || t.word(after, Keyword::PERCENT) {
-            return Err(crate::codes::coded("0A000", format!("LIMIT {share}% is DuckDB's share of the rows: a LIMIT counts rows here, so keep the share with QUALIFY row_number() OVER (ORDER BY …) <= count(*) OVER () * {share} / 100")));
+        let remainder = matches!(t.toks.get(t.next(after)), Some(Token::Number(..) | Token::LParen));
+        if (t.toks.get(after) == Some(&Token::Mod) && !remainder) || t.word(after, Keyword::PERCENT) {
+            ensure!(share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
+            edits.push((t.start[n], t.end(after), format!("pondra_limit_percent({share})")));
         }
     }
-    Ok(Vec::new())
+    Ok(edits)
 }
 
 /// DuckDB 1.2's prefix alias, `name: expr` in a SELECT list and `name: table` in a FROM list, as the AS form DuckDB reads
@@ -1552,7 +1556,7 @@ impl VisitorMut for Friendly {
         if self.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| limit_percent_of(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -2271,6 +2275,69 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
     let options = es[0].options;
     *es = (1..=items).map(|n| OrderByExpr { expr: expr(&n.to_string()).expect("a number"), options, with_fill: None }).collect();
     Ok(())
+}
+
+/// DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from `limit_percent`): of the query's n rows, in its order and
+/// past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered by its ORDER BY's keys, read as its answer's
+/// columns (`ORDER BY 2` the second's name, `t.x` the column x), and counted, beside its own rows:
+/// `SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY keys) AS __pondra_n, count(*)
+/// OVER () AS __pondra_c FROM (query) …) … WHERE __pondra_n > k AND __pondra_n <= k + floor(__pondra_c * 25 / 100.0)`.
+fn limit_percent_of(q: &mut Query) -> Result<()> {
+    let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), offset, .. }) = &q.limit_clause else { return Ok(()) };
+    if function_name(f) != "pondra_limit_percent" {
+        return Ok(());
+    }
+    let given = args(f);
+    let [share] = given.as_slice() else { bail!("pondra_limit_percent takes the share") };
+    let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
+    let keys = match q.order_by.take() {
+        Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
+        Some(_) => bail!(crate::codes::coded("0A000", "LIMIT …%: ORDER BY ALL over * names no column here; order by the columns' names")),
+        None => vec![],
+    };
+    let keys = keys.into_iter().map(|mut o| {
+        o.expr = match o.expr {
+            Expr::Value(ValueWithSpan { value: Value::Number(i, _), .. }) => match i.parse().ok().and_then(|i| output_name(&q.body, i)) {
+                Some(name) => Expr::Identifier(name),
+                None => bail!(crate::codes::coded("0A000", format!("LIMIT …% ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
+            },
+            Expr::CompoundIdentifier(mut names) => Expr::Identifier(names.pop().expect("a name")),
+            e => e,
+        };
+        Ok(o)
+    }).collect::<Result<Vec<_>>>()?;
+    let template = format!("SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE __pondra_n > {k} AND __pondra_n <= {k} + floor(__pondra_c * {share} / 100.0) ORDER BY __pondra_n");
+    let Statement::Query(mut w) = Parser::parse_sql(&GenericDialect {}, &template)?.remove(0) else { unreachable!("a query") };
+    let SetExpr::Select(outer) = &mut *w.body else { unreachable!("a select") };
+    let TableFactor::Derived { subquery: numbered, .. } = &mut outer.from[0].relation else { unreachable!("a derived table") };
+    let SetExpr::Select(inner) = &mut *numbered.body else { unreachable!("a select") };
+    if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), .. } = &mut inner.projection[1] {
+        spec.order_by = keys;
+    }
+    let TableFactor::Derived { subquery: rows, .. } = &mut inner.from[0].relation else { unreachable!("a derived table") };
+    std::mem::swap(&mut rows.body, &mut q.body);
+    (q.body, q.order_by, q.limit_clause) = (w.body, w.order_by, None);
+    Ok(())
+}
+
+/// The name of the answer's column `i` (from 1) as the query writes it (its alias, or the column it is), where the columns
+/// before it are written one by one; None for an expression without an alias, or past a `*`.
+fn output_name(body: &SetExpr, i: usize) -> Option<Ident> {
+    let mut b = body;
+    while let SetExpr::SetOperation { left, .. } = b {
+        b = left;
+    }
+    let SetExpr::Select(s) = b else { return None };
+    let before = s.projection.get(..i.checked_sub(1)?)?;
+    if before.iter().any(|p| matches!(p, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+        return None;
+    }
+    match s.projection.get(i - 1)? {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.clone()),
+        SelectItem::UnnamedExpr(Expr::Identifier(n)) => Some(n.clone()),
+        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ns)) => ns.last().cloned(),
+        _ => None,
+    }
 }
 
 pub(crate) fn function_name(f: &Function) -> String { f.name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_lowercase()).unwrap_or_default() }
@@ -3855,14 +3922,26 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_of_a_share_is_refused_by_name() {
-        for sql in ["SELECT id FROM t ORDER BY id LIMIT 25%", "SELECT id FROM t LIMIT 10 PERCENT"] {
-            let e = text(sql).unwrap_err();
-            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
-            assert!(e.to_string().contains("QUALIFY row_number()"), "{sql}: {e}");
-        }
+    fn a_limit_of_a_share_is_the_share_of_the_rows() {
+        assert_eq!(text("SELECT id FROM t ORDER BY id LIMIT 25%").unwrap(), "SELECT id FROM t ORDER BY id LIMIT pondra_limit_percent(25)");
+        assert_eq!(text("SELECT id FROM t LIMIT 12.5 PERCENT OFFSET 2").unwrap(), "SELECT id FROM t LIMIT pondra_limit_percent(12.5) OFFSET 2");
+        assert_eq!(crate::codes::of(&text("SELECT id FROM t LIMIT 150%").unwrap_err()), "22003");
         assert_eq!(text("SELECT id % 3 FROM t LIMIT 2").unwrap(), "SELECT id % 3 FROM t LIMIT 2");
+        assert_eq!(text("SELECT id FROM t LIMIT 25 % 7").unwrap(), "SELECT id FROM t LIMIT 25 % 7"); // (a remainder)
         assert_eq!(text("SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3").unwrap(), "SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3");
+        let shared = |sql: &str| -> Result<String> {
+            let mut q = query(sql)?;
+            limit_percent_of(&mut q)?;
+            Ok(q.to_string())
+        };
+        let s = shared("SELECT id, t.name AS n FROM t ORDER BY 2 DESC, t.id LIMIT pondra_limit_percent(25) OFFSET 2").unwrap();
+        for part in ["SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY n DESC, id) AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id, t.name AS n FROM t) AS __pondra_q) AS __pondra_r", "WHERE __pondra_n > 2 AND __pondra_n <= 2 + floor(__pondra_c * 25 / 100.0) ORDER BY __pondra_n"] {
+            assert!(s.contains(part) && !s.contains("LIMIT"), "{s}");
+        }
+        let s = shared("WITH w AS (SELECT 1 AS id) SELECT id FROM w UNION ALL SELECT 2 LIMIT pondra_limit_percent(50)").unwrap();
+        assert!(s.starts_with("WITH w AS (SELECT 1 AS id) SELECT * EXCLUDE") && s.contains("row_number() OVER () AS __pondra_n") && s.contains("FROM (SELECT id FROM w UNION ALL SELECT 2) AS __pondra_q"), "{s}");
+        assert_eq!(crate::codes::of(&shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
+        assert_eq!(shared("SELECT id FROM t LIMIT 3").unwrap(), "SELECT id FROM t LIMIT 3");
     }
 
     #[test]
