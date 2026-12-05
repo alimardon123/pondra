@@ -3354,6 +3354,12 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+488. **Background work takes a share of a busy node, all of an idle one** (`pace.rs`, R1a, step 11). Each merge,
+   compaction, squash, history merge and purge is timed as a slice (`pace::slice`); when the node's foreground moved
+   meanwhile (statements begun or ended, rows taken in), merges and compactions wait d·(1−s)/s before the next
+   (`PONDRA_BACKGROUND_SHARE`, s = 0.25). The wait is never a sleep: a tiering round holds the lake's whole lock, so
+   `tier::maintain` leaves them to a later round (`Pacer::due`). Folds, purges, CHECKPOINT, struct-id rewrites and a table
+   fallen behind (16+ small files or generations, `tier::behind`) never wait. `cargo test --lib pace merges_wait`
 
 ```bash
 cargo build --release
