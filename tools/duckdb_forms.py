@@ -180,6 +180,9 @@ FORMS = {
     "IN a list": "SELECT 2 IN [1, 2] AS a",
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
+    "duck names: list_unique, binom, like_escape": "SELECT list_unique([1, 1, NULL, -3, 1, 5]) AS a, array_unique([NULL]) AS b, binom(10, 3) AS c, like_escape('a%c', 'a$%c', '$') AS d, not_ilike_escape('abc', 'a$%C', '$') AS e",
+    "duck names: datesub, alias, graphemes": "SELECT datesub('month', TIMESTAMP '2020-03-31', TIMESTAMP '2020-01-31') AS a, datesub('week', DATE '2020-01-01', DATE '2020-01-14') AS b, alias(42 + 1) AS c, length_grapheme('abc') AS d, substring_grapheme('abcdef', 3) AS e",
+    "duck names: strptime fills, equi_width_bins": "SELECT epoch(strptime('2020-05', '%Y-%m')) AS a, epoch(try_strptime('nope', '%Y')) AS b, equi_width_bins(1.5, 9.25, 4, true) AS c, equi_width_bins(0, 10, 3, false) AS d",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
 }
 

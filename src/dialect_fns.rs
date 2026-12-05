@@ -144,7 +144,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("startswith", 2) => format!("starts_with({}, {})", a[0], a[1]),
         ("endswith", 2) => format!("ends_with({}, {})", a[0], a[1]),
         ("rlike", 2) => format!("regexp_like({}, {})", a[0], a[1]),
-        ("editdistance", 2) => format!("levenshtein({}, {})", a[0], a[1]),
+        ("editdistance" | "editdist3", 2) => format!("levenshtein({}, {})", a[0], a[1]),
         ("to_varchar", 1) => format!("CAST({} AS VARCHAR)", a[0]),
         // (Snowflake's `/` divides whole numbers exactly, so `div0(1, 2)` is 0.5: the dividend as a double, 12-05 audit M7)
         ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE CAST({0} AS DOUBLE) / {1} END", a[0], a[1]),
@@ -275,6 +275,35 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             }
         }
         ("list_count", 1) => count_of(a[0]),
+        // (DuckDB's distinct values of a list that aren't NULL, a BIGINT; its values sorted descending, NULLs last)
+        ("list_unique" | "array_unique", 1) => format!("CAST(cardinality(array_filter(array_distinct({}), __v -> __v IS NOT NULL)) AS BIGINT)", a[0]),
+        ("list_reverse_sort" | "array_reverse_sort", 1) => format!("array_sort({}, 'DESC', 'NULLS LAST')", a[0]),
+        // (DuckDB's LIKE, ILIKE and their negations with an escape character: `s LIKE p ESCAPE e`)
+        ("like_escape" | "not_like_escape" | "ilike_escape" | "not_ilike_escape", 3) => {
+            format!("({} {} {} ESCAPE {})", a[0], name.trim_end_matches("_escape").replace('_', " ").to_uppercase(), a[1], a[2])
+        }
+        // (NULL where any of the b's is NULL, else a)
+        ("constant_or_null", n) if n >= 2 => format!("CASE WHEN {} THEN NULL ELSE {} END", a[1..].iter().map(|b| format!("{b} IS NULL")).collect::<Vec<_>>().join(" OR "), a[0]),
+        // (DuckDB's whole parts from a to b, the part first, truncated toward zero: 23 hours is 0 days. Weeks and the
+        // smaller parts count the time between; months, quarters and years count whole months, `whole_months`)
+        ("datesub" | "date_sub", 3) => {
+            let Some(p) = part_word(a[0], name)? else { return Ok(None) };
+            let (x, y) = (format!("CAST({} AS TIMESTAMP)", a[1]), format!("CAST({} AS TIMESTAMP)", a[2]));
+            let months = format!("CASE WHEN {y} >= {x} THEN {} ELSE -{} END", whole_months(&x, &y), whole_months(&y, &x));
+            let span = |unit: i64| format!("(({} - {}) / {unit})", micros(&y), micros(&x));
+            match p {
+                "month" => months,
+                "quarter" => format!("(({months}) / 3)"),
+                "year" => format!("(({months}) / 12)"),
+                "week" => span(604800000000),
+                "day" => span(86400000000),
+                "hour" => span(3600000000),
+                "minute" => span(60000000),
+                "second" => span(1000000),
+                "millisecond" => span(1000),
+                _ => span(1),
+            }
+        }
         ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP), {})", a[0]), // (Postgres's: from today's midnight)
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
@@ -327,6 +356,16 @@ fn list(a: &[&Expr]) -> String { a.iter().map(|e| e.to_string()).collect::<Vec<_
 
 /// A list's values that aren't NULL, counted, as DuckDB's list_count counts them.
 fn count_of(l: &Expr) -> String { format!("cardinality(array_filter({l}, __v -> __v IS NOT NULL))") }
+
+/// The whole months from `lo` to `hi` (no later), as DuckDB counts them: the month boundaries crossed, less one when `hi`'s
+/// day and time come before `lo`'s, where `lo`'s day is held to the last day of `hi`'s month (31 January to 30 April is 3).
+fn whole_months(lo: &str, hi: &str) -> String {
+    let part = |p: &str, x: &str| format!("CAST(date_part('{p}', {x}) AS BIGINT)");
+    let month = format!("date_trunc('month', {hi})");
+    let last = part("day", &format!("{month} + INTERVAL '1 month' - INTERVAL '1 day'"));
+    let held = format!("{month} + (least({}, {last}) - 1) * INTERVAL '1 day' + ({lo} - date_trunc('day', {lo}))", part("day", lo));
+    format!("({} * 12 + {} - ({} * 12 + {}) - CASE WHEN {hi} < {held} THEN 1 ELSE 0 END)", part("year", hi), part("month", hi), part("year", lo), part("month", lo))
+}
 
 /// Is `e` written as a DATE: a DATE literal, or a cast to DATE?
 fn dated(e: &Expr) -> bool {
@@ -537,6 +576,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
     ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
+    crate::duck_names::register(ctx);
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:

@@ -1,0 +1,339 @@
+//! DuckDB's scalar functions under DuckDB's names, for what DataFusion has under others or not at all: `binom`,
+//! `equi_width_bins`, `try_strptime` and `duck_strptime` (a format that leaves parts out is filled, as DuckDB fills it),
+//! and the grapheme functions (`length_grapheme`, `left_grapheme`, `right_grapheme`, `substring_grapheme`). A NULL in
+//! gives a NULL out. The names that are rewrites of Pondra's SQL are `dialect_fns::call`'s.
+use crate::codes::{coded, for_datafusion};
+use chrono::format::{parse, Parsed, StrftimeItems};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
+use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Int64Type, TimeUnit};
+use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::prelude::SessionContext;
+use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// The functions of this module, in a session.
+pub fn register(ctx: &SessionContext) {
+    ctx.register_udf(ScalarUDF::new_from_impl(Binom(Signature::any(2, Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(Bins(Signature::any(4, Volatility::Immutable))));
+    for lenient in [false, true] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Strptime { lenient, signature: Signature::string(2, Volatility::Immutable) }));
+    }
+    for name in ["length_grapheme", "left_grapheme", "right_grapheme", "substring_grapheme"] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Grapheme { name, signature: Signature::variadic_any(Volatility::Immutable) }));
+    }
+}
+
+fn refused(code: &'static str, why: impl Into<String>) -> DataFusionError { for_datafusion(coded(code, why)) }
+
+/// Each argument as a column of the call's rows, cast to `to`.
+fn columns(args: &ScalarFunctionArgs, to: &DataType) -> Result<Vec<ArrayRef>> {
+    args.args.iter().map(|a| a.cast_to(to, None)?.into_array(args.number_rows)).collect()
+}
+
+/// `out` as the answer: a scalar when every argument is one, as the arguments were.
+fn answer(out: ArrayRef, args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    match args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
+        true => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)),
+        false => Ok(ColumnarValue::Array(out)),
+    }
+}
+
+/// `binom(n, k)`: n choose k, a BIGINT (DuckDB's is a HUGEINT: an answer past a BIGINT is refused, 22003, as is a negative
+/// n or k).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Binom(Signature);
+
+impl ScalarUDFImpl for Binom {
+    fn name(&self) -> &str { "binom" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Int64) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let cols = columns(&args, &DataType::Int64)?;
+        let (n, k) = (cols[0].as_primitive::<Int64Type>(), cols[1].as_primitive::<Int64Type>());
+        let rows = n.iter().zip(k.iter()).map(|(n, k)| match (n, k) {
+            (Some(n), Some(k)) => choose(n, k).map(Some),
+            _ => Ok(None),
+        }).collect::<Result<Vec<Option<i64>>>>()?;
+        answer(Arc::new(Int64Array::from(rows)), &args.args)
+    }
+}
+
+/// n choose k, exactly: each step's product divides evenly, so the running answer is always a whole number.
+fn choose(n: i64, k: i64) -> Result<i64> {
+    if n < 0 || k < 0 {
+        return Err(refused("22003", "binom with negative input is undefined"));
+    }
+    if k > n {
+        return Ok(0);
+    }
+    let (n, k) = (n as u128, k as u128);
+    let k = k.min(n - k);
+    let mut r: u128 = 1;
+    for i in 1..=k {
+        r = r * (n - k + i) / i;
+        if r > i64::MAX as u128 {
+            return Err(refused("22003", "binom's answer is past a BIGINT"));
+        }
+    }
+    Ok(r as i64)
+}
+
+/// `equi_width_bins(min, max, n, nice)`: the upper bounds of `n` bins from `min` to `max`, as DuckDB has them. Even bins are
+/// `n` steps of `(max - min) / n`, the last at `max`. `nice` steps by a round width (1, 2 or 5 times a power of ten, the
+/// step Heckbert's axis labels take for the even width) and bounds at the multiples of it above `min`, up to the first at
+/// or past `max`. A list of INTEGERs when `min` and `max` are whole, where each bound is cut to its whole part and a bound
+/// the same as the one before is dropped (`[0, 0, 1]` is `[0, 1]`); otherwise a list of DOUBLEs.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Bins(Signature);
+
+impl ScalarUDFImpl for Bins {
+    fn name(&self) -> &str { "equi_width_bins" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        let item = match args {
+            [lo, hi, n, _] if lo.is_integer() && hi.is_integer() && n.is_integer() => DataType::Int32,
+            [_, _, _, _] => DataType::Float64,
+            _ => return plan_err!("equi_width_bins takes a min, a max, a bin count and nice"),
+        };
+        Ok(DataType::List(Arc::new(Field::new_list_field(item, true))))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let cols = columns(&args, &DataType::Float64)?;
+        let (lo, hi, n, nice) = (cols[0].as_primitive::<Float64Type>(), cols[1].as_primitive::<Float64Type>(), cols[2].as_primitive::<Float64Type>(), cols[3].as_primitive::<Float64Type>());
+        let rows = lo.iter().zip(hi.iter()).zip(n.iter()).zip(nice.iter()).map(|(((lo, hi), n), nice)| match (lo, hi, n, nice) {
+            (Some(lo), Some(hi), Some(n), Some(nice)) => bins(lo, hi, n as i64, nice != 0.0).map(Some),
+            _ => Ok(None),
+        }).collect::<Result<Vec<Option<Vec<f64>>>>>()?;
+        let out: ArrayRef = match matches!(args.return_field.data_type(), DataType::List(f) if f.data_type() == &DataType::Int32) {
+            true => {
+                let lists = rows.into_iter().map(|r| r.map(|v| {
+                    let mut whole: Vec<i32> = v.into_iter().map(|x| x as i32).collect();
+                    whole.dedup();
+                    whole.into_iter().map(Some).collect::<Vec<_>>()
+                }));
+                Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(lists))
+            }
+            false => {
+                let lists = rows.into_iter().map(|r| r.map(|v| v.into_iter().map(Some).collect::<Vec<_>>()));
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(lists))
+            }
+        };
+        answer(out, &args.args)
+    }
+}
+
+/// The upper bounds of `n` bins from `lo` to `hi` (see `Bins`).
+fn bins(lo: f64, hi: f64, n: i64, nice: bool) -> Result<Vec<f64>> {
+    if n <= 0 {
+        return Err(refused("22023", "Invalid input for bin function - there must be > 0 bins"));
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return Err(refused("22003", "equi_width_bins takes finite bounds"));
+    }
+    if hi <= lo {
+        return Ok(vec![hi]);
+    }
+    let width = (hi - lo) / n as f64;
+    if !nice {
+        return Ok((1..=n).map(|k| if k == n { hi } else { lo + k as f64 * width }).collect());
+    }
+    // (the width's mantissa, Heckbert's round step: below 1.5 is 1, below 3 is 2, below 7 is 5, else 10)
+    let e = width.log10().floor();
+    let f = width / 10f64.powf(e);
+    let step = if f < 1.5 { 1.0 } else if f < 3.0 { 2.0 } else if f < 7.0 { 5.0 } else { 10.0 };
+    // (k steps, as a quotient when e is negative: 3 × 0.1 is 0.3 exactly, as DuckDB has it)
+    let at = |k: f64| if e < 0.0 { k * step / 10f64.powf(-e) } else { k * step * 10f64.powf(e) };
+    let mut k = (lo / at(1.0)).floor();
+    let mut out = Vec::new();
+    loop {
+        k += 1.0;
+        let u = at(k);
+        if u <= lo {
+            continue;
+        }
+        out.push(u);
+        if u >= hi {
+            return Ok(out);
+        }
+    }
+}
+
+/// `try_strptime(s, format)` (NULL where the text doesn't match) and `duck_strptime(s, format)` (an error there): DuckDB's
+/// `strptime`, with the format in chrono's codes (friendly.rs writes them so). A TIMESTAMP, in microseconds.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Strptime {
+    lenient: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Strptime {
+    fn name(&self) -> &str { if self.lenient { "try_strptime" } else { "duck_strptime" } }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Timestamp(TimeUnit::Microsecond, None)) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let cols = columns(&args, &DataType::Utf8)?;
+        let (text, format) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
+        let rows = (0..text.len())
+            .map(|i| {
+                if text.is_null(i) || format.is_null(i) {
+                    return Ok(None);
+                }
+                match (parse_micros(text.value(i), format.value(i)), self.lenient) {
+                    (Some(us), _) => Ok(Some(us)),
+                    (None, true) => Ok(None),
+                    (None, false) => Err(refused("22007", format!("Could not parse \"{}\" according to format \"{}\"", text.value(i), format.value(i)))),
+                }
+            })
+            .collect::<Result<Vec<Option<i64>>>>()?;
+        answer(Arc::new(TimestampMicrosecondArray::from(rows)), &args.args)
+    }
+}
+
+/// `text` read in `format` (chrono's codes) as a moment, in microseconds since 1970; None where it doesn't match. A part the
+/// format leaves out is filled as DuckDB fills it: the year 1900, the month and the day 1, the time 00:00:00.
+fn parse_micros(text: &str, format: &str) -> Option<i64> {
+    let mut p = Parsed::new();
+    parse(&mut p, text, StrftimeItems::new(format)).ok()?;
+    if p.year().is_none() {
+        p.set_year(1900).ok()?;
+    }
+    if p.month().is_none() {
+        p.set_month(1).ok()?;
+    }
+    if p.day().is_none() {
+        p.set_day(1).ok()?;
+    }
+    if p.hour_mod_12().is_none() {
+        p.set_hour(0).ok()?;
+    }
+    if p.minute().is_none() {
+        p.set_minute(0).ok()?;
+    }
+    if p.second().is_none() {
+        p.set_second(0).ok()?;
+    }
+    let at = match p.offset() {
+        Some(_) => p.to_datetime().ok()?.naive_utc(),
+        None => p.to_naive_datetime_with_offset(0).ok()?,
+    };
+    Some(at.and_utc().timestamp_micros())
+}
+
+/// `length_grapheme(s)`, `left_grapheme(s, n)`, `right_grapheme(s, n)` and `substring_grapheme(s, start[, length])`, over
+/// the graphemes (user-perceived characters, as DuckDB counts them). A negative `n` counts from the other end: left leaves
+/// out its last |n|, right its first. A `start` below 1 counts from the end (-1 is the last) and 0 is before the first, so
+/// a length from 0 is one short.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Grapheme {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Grapheme {
+    fn name(&self) -> &str { self.name }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match (self.name, args.len()) {
+            ("length_grapheme", 1) => Ok(DataType::Int64),
+            ("left_grapheme" | "right_grapheme", 2) | ("substring_grapheme", 2 | 3) => Ok(DataType::Utf8),
+            _ => plan_err!("{} takes a string and the numbers DuckDB's takes ({} given)", self.name, args.len()),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let text = args.args[0].cast_to(&DataType::Utf8, None)?.into_array(n)?;
+        let text = text.as_string::<i32>();
+        let nums = args.args[1..].iter().map(|a| a.cast_to(&DataType::Int64, None)?.into_array(n)).collect::<Result<Vec<ArrayRef>>>()?;
+        let nums: Vec<&Int64Array> = nums.iter().map(|a| a.as_primitive::<Int64Type>()).collect();
+        let out: ArrayRef = match self.name {
+            "length_grapheme" => Arc::new(Int64Array::from_iter((0..n).map(|i| (!text.is_null(i)).then(|| text.value(i).graphemes(true).count() as i64)))),
+            _ => Arc::new(StringArray::from_iter((0..n).map(|i| {
+                if text.is_null(i) || nums.iter().any(|a| a.is_null(i)) {
+                    return None;
+                }
+                let v: Vec<i64> = nums.iter().map(|a| a.value(i)).collect();
+                Some(part(self.name, text.value(i), &v))
+            }))),
+        };
+        answer(out, &args.args)
+    }
+}
+
+/// `name`'s answer for the string `s` and its numbers `v` (see `Grapheme`).
+fn part(name: &str, s: &str, v: &[i64]) -> String {
+    let g: Vec<&str> = s.graphemes(true).collect();
+    let len = g.len() as i64;
+    // (the graphemes from `from` up to `to`, each held to the string)
+    let cut = |from: i64, to: i64| {
+        let a = from.clamp(0, len);
+        g[a as usize..to.clamp(a, len) as usize].concat()
+    };
+    // (a 1-based position: a start below 0 counts from the end, -1 is the last, 0 is before the first)
+    let at = |start: i64| if start >= 0 { start } else { len + start + 1 };
+    match (name, v) {
+        ("left_grapheme", [n]) => cut(0, if *n >= 0 { *n } else { len + *n }),
+        ("right_grapheme", [n]) => cut(if *n >= 0 { len - *n } else { -*n }, len),
+        ("substring_grapheme", [start]) => cut(at(*start).max(1) - 1, len),
+        ("substring_grapheme", [start, l]) if *l > 0 => cut(at(*start).max(1) - 1, at(*start) + *l - 1),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+    use std::sync::Arc;
+
+    /// Each column of `sql`'s one row as text (`NULL` for a NULL), or the error's words.
+    async fn row(sql: &str) -> Result<Vec<String>, String> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.map_err(|e| format!("{e:#}"))?.collect().await.map_err(|e| format!("{e:#}"))?;
+        let b = &batches[0];
+        Ok(b.columns().iter().map(|c| if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() }).collect())
+    }
+
+    fn ok(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    #[tokio::test]
+    async fn binom_chooses_and_refuses() {
+        // (DuckDB 2.0: 120, 1, 0, NULL; a negative n is refused, and an answer past a BIGINT)
+        assert_eq!(row("SELECT binom(10, 3), binom(10, 0), binom(3, 5), binom(10, NULL)").await.unwrap(), ok(&["120", "1", "0", "NULL"]));
+        let negative = row("SELECT binom(-1, 0)").await.unwrap_err();
+        assert!(negative.contains("binom with negative input is undefined"), "{negative}");
+        let past = row("SELECT binom(120, 60)").await.unwrap_err();
+        assert!(past.contains("past a BIGINT"), "{past}");
+    }
+
+    #[tokio::test]
+    async fn equi_width_bins_even_and_nice() {
+        // (DuckDB 2.0: [5, 10]; [3, 6, 10]; [2, 4, 6, 8]; [2.0, 4.0, 6.0, 8.0, 10.0]; [0, 1] for 3 bins of 0..1; [0, 1, 2])
+        assert_eq!(row("SELECT equi_width_bins(0, 10, 2, true), equi_width_bins(0, 10, 3, false)").await.unwrap(), ok(&["[5, 10]", "[3, 6, 10]"]));
+        assert_eq!(row("SELECT equi_width_bins(0, 7, 3, true), equi_width_bins(1.5, 9.25, 4, true)").await.unwrap(), ok(&["[2, 4, 6, 8]", "[2.0, 4.0, 6.0, 8.0, 10.0]"]));
+        assert_eq!(row("SELECT equi_width_bins(0, 1, 3, true), equi_width_bins(0, 2, 3, true)").await.unwrap(), ok(&["[0, 1]", "[0, 1, 2]"]));
+        assert_eq!(row("SELECT equi_width_bins(0, 1000, 7, true)").await.unwrap(), ok(&["[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]"]));
+    }
+
+    #[tokio::test]
+    async fn strptime_fills_the_parts_a_format_leaves_out() {
+        // (DuckDB 2.0: 2020-01-01 and 2020-05-01 as seconds since 1970; 1900-01-01 10:30; NULL for a text that doesn't match)
+        let secs = "CAST(date_part('epoch', {}) AS BIGINT)";
+        let check = |t: &str| secs.replace("{}", t);
+        assert_eq!(row(&format!("SELECT {}, {}", check("duck_strptime('2020', '%Y')"), check("duck_strptime('2020-05', '%Y-%m')"))).await.unwrap(), ok(&["1577836800", "1588291200"]));
+        assert_eq!(row(&format!("SELECT {}", check("duck_strptime('10:30', '%H:%M')"))).await.unwrap(), ok(&["-2208951000"]));
+        assert_eq!(row("SELECT try_strptime('nope', '%Y')").await.unwrap(), ok(&["NULL"]));
+        let no_match = row("SELECT duck_strptime('nope', '%Y')").await.unwrap_err();
+        assert!(no_match.contains("Could not parse"), "{no_match}");
+    }
+
+    #[tokio::test]
+    async fn graphemes_count_and_cut_from_either_end() {
+        // (DuckDB 2.0: 2; 'ab' and 'bc'; 'cdef'; 'a'; 'b'; '' for a start too far back; the family emoji is one grapheme)
+        assert_eq!(row("SELECT length_grapheme('🤦🏼‍♂️🤦🏽‍♀️'), left_grapheme('abc', -1), right_grapheme('abc', 2)").await.unwrap(), ok(&["2", "ab", "bc"]));
+        assert_eq!(row("SELECT substring_grapheme('abcdef', 3), substring_grapheme('abc', 0, 2), substring_grapheme('abc', -2, 1), substring_grapheme('abc', -5, 2)").await.unwrap(), ok(&["cdef", "a", "b", ""]));
+        assert_eq!(row("SELECT substring_grapheme('🦆🤦🏼‍♂️🤦🏽‍♀️🦆', 3, 2), left_grapheme(NULL, 1)").await.unwrap(), ok(&["🤦🏽‍♀️🦆", "NULL"]));
+    }
+}

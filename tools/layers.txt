@@ -117,6 +117,7 @@ defaults engine
 dialect_fns engine
 dialect_stmts engine
 diff engine
+duck_names engine
 redirect engine
 diff_steps engine
 divide engine
