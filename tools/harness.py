@@ -29570,7 +29570,9 @@ def sparksql():
                                     str(spark.sql("SELECT ts FROM zone_writes").collect()[0][0])],
                 "compared": [ts2.filter("ts >= '2024-03-01'").count(), ts2.filter(F.col("ts") >= "2024-03-01").count(),
                              ts2.filter(F.col("ts").between("2024-03-01", "2024-03-02")).count(), ts2.filter("ts >= DATE '2024-03-01'").count(),
-                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count()],
+                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count(),
+                             ts2.filter(F.col("ts") >= F.lit("2024-03-01").alias("d")).count(),
+                             ts2.filter(F.concat(F.lit("2024-03-"), F.lit("01")).alias("d") <= F.col("ts")).count()],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
                 # (a timestamp inside a struct or an array is walled in the session's zone too, as a shown row reads it)
                 "nested": [spark.sql("SELECT named_struct('t', TIMESTAMP '2024-01-01 10:00:00') AS s").collect()[0].s.t,
@@ -29601,8 +29603,8 @@ def sparksql():
                                "2014-12-27 21:30:45.887000", "2024-01-01", "5"] \
         and sz["F.expr"] == [10, 3, 1] and sz["selectExpr"] == [1437584400, 1615717800, 1636273800] and sz["filter"] == 1 \
         and sz["today"] is True and sz["F's cast"] == "5"
-    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4)"] = \
-        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1]
+    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4); an alias of either side changes nothing (12-05 audit L11)"] = \
+        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1, 1, 1]
     # (Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC; Spark 4 writes a DATE so, and text so
     # where its store assignment is LEGACY)
     checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES, INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3)"] = \

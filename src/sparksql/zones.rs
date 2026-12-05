@@ -595,7 +595,8 @@ fn compares(op: &ast::BinaryOperator) -> bool {
 /// `spark_compared(x, other, zone)` where `x` may be text or a date and `other` a TIMESTAMP, so the types pick when the
 /// query is planned; None where neither can be: `x` a number, a boolean, NULL, an interval or a timestamp's call, or
 /// `other` a literal. Two columns are left as they are (a join's key stays one before it is planned), and so is a side
-/// with a query in it (it would be written twice).
+/// with a query in it (it would be written twice). pondra.spark's `_compared` applies this rule to the SQL of F's
+/// operators' sides (12-05 audit L11).
 fn compared(x: &ast::Expr, other: &ast::Expr, z: &str) -> anyhow::Result<Option<ast::Expr>> {
     let column = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_));
     let literal = |e: &ast::Expr| matches!(e, ast::Expr::Value(_) | ast::Expr::TypedString(_) | ast::Expr::Interval(_));
