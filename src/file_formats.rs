@@ -108,6 +108,10 @@ pub trait OpenFile: Send {
     /// From now on only the rows a scan of these byte ranges of it reads (a spread query's share of a big file:
     /// `spmd::deal`), for `estimate` and `read` alike. A format that reads no file by ranges can't.
     fn within(&mut self, _ranges: &[(u64, u64)]) -> Result<()> { anyhow::bail!("this format reads no file by byte ranges") }
+    /// Its row groups in order, each one's first byte and rows, when it is read whole: which of its rows a read of some
+    /// byte ranges of it reads is known then, without its footer (`hot.rs` serves a share of a file from the whole file
+    /// held). None: a format with no such groups, or a file read `within` ranges.
+    fn groups(&self) -> Option<Vec<(u64, u64)>> { None }
 }
 
 /// Rows read again by their places: what a top-N of a wide scan reads its rows' other columns with, once it has sorted
