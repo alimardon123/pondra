@@ -31,11 +31,16 @@ while read -r login ip; do
         echo "clock of $login moved by $env s"
       fi ;;
     start)
-      scp -pq "$bin" "$env" "$login":/tmp/  # (-p: env.sh keeps its 0600 mode on the node; it is only sourced there)
-      ssh -n "$login" "chmod +x /tmp/pondra; . /tmp/$(basename "$env"); nohup /tmp/pondra serve --dir \$LAKE --addr $ip:8080 \
+      # (the binary under its own name whatever $PONDRA_BIN calls it, put in place by a rename: a node still stopping
+      # holds the old file open, which a copy over it fails on, "text file busy". 12-01: a binary named otherwise never ran)
+      scp -q "$bin" "$login":/tmp/pondra.new
+      scp -pq "$env" "$login":/tmp/  # (-p: env.sh keeps its 0600 mode on the node; it is only sourced there)
+      ssh -n "$login" "mv -f /tmp/pondra.new /tmp/pondra; chmod +x /tmp/pondra; . /tmp/$(basename "$env"); nohup /tmp/pondra serve --dir \$LAKE --addr $ip:8080 \
         --flight 0.0.0.0:8815 --kafka 0.0.0.0:9092 --kafka-advertise $ip:9092 $* > /tmp/pondra.log 2>&1 &"
       echo "started $login ($ip)" ;;
     stop)
-      ssh -n "$login" "pkill -x pondra || true"; echo "stopped $login" ;;
+      # (until it has exited, its port freed: a node stopping drains first; past 30 s it is killed)
+      ssh -n "$login" "pkill -x pondra || true; for i in \$(seq 30); do pgrep -x pondra > /dev/null || break; sleep 1; done; pkill -9 -x pondra || true"
+      echo "stopped $login" ;;
   esac
 done < "$hosts"
