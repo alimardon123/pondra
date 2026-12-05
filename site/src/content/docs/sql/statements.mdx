@@ -250,6 +250,14 @@ columns (a row with no list would need a value there), and a `RIGHT` or `FULL` j
 constants (`generate_series(1, 3)`) is planned as it always was, and `WITH ORDINALITY` numbers each
 row's elements from 1, as Postgres does.
 
+A `LATERAL (SELECT …)` with no `FROM` makes one row from each row before it, so a computed column is
+named once and read by name after: `FROM orders o CROSS JOIN LATERAL (SELECT o.qty * o.price AS total) x`
+reads `x.total` in the `SELECT`, the `WHERE` and the `ORDER BY`, in the same one plan. Two of them chain, the
+second reading the first. A `LEFT JOIN` one takes `ON true` and no `WHERE` of its own (each row has its one
+row then), and is refused by name otherwise. As DuckDB does, a subquery in a `FROM` that reads an earlier item
+of it (`FROM orders o, (SELECT o.qty * 2 AS q) x`, or by a bare name, `(SELECT qty * 2 AS q)`) is `LATERAL`
+without the word, unless a query around it has an item of that name, which it then reads, as Postgres does.
+
 <Aside type="caution">
 A `LATERAL (SELECT …)` over a function's rows is this rule's, as above. One over an aggregate or a scan
 is planned by DataFusion, not by this rule. A correlated aggregate needs an equality between the two

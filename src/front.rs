@@ -427,6 +427,12 @@ mod tests {
         assert!(w.any().unwrap() && w.any_of(types).unwrap() && !w.any_of(friendly).unwrap());
         let mut w = passes.wants("SELECT * FROM pondra.diff('a', 'b')");
         assert!(w.any().unwrap() && w.any_of(diff).unwrap() && !w.any_of(friendly).unwrap());
+        // (a FROM's subquery after another item, which may read it: DuckDB's implicit LATERAL, Postgres's casts' pass)
+        let implicit = mask(&["lateral.implicit"]);
+        let mut w = passes.wants("SELECT t.n, r.v FROM t, (SELECT t.n * 10 AS v) r");
+        assert!(w.any().unwrap() && w.any_of(implicit).unwrap() && !w.any_of(friendly).unwrap());
+        let mut w = passes.wants("SELECT t.n FROM t JOIN\n( SELECT 1 AS v) r ON true");
+        assert!(w.any_of(implicit).unwrap());
         // (a plain query: none)
         let mut w = passes.wants("SELECT g, count(*) FROM t GROUP BY g");
         assert!(!w.any().unwrap() && !w.any_of(friendly | types | diff).unwrap());
