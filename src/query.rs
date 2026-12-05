@@ -824,6 +824,34 @@ async fn view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMet
     }
 }
 
+/// The materialized views' parts a query reads (`"parts:<view>"`, `finish::PARTS`), by name: sorted, each once.
+fn parts_names(sql: &str) -> Vec<String> {
+    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(parts:[^"]+)""#).expect("a regex"));
+    let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].to_string()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A materialized view's parts (M8c, `measures::from_rows`): its table's merged partial rows as they are, not finished. For a
+/// whole grant only, and outside a transaction, whose writes the rows don't hold.
+async fn parts_table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    let local = name.strip_prefix(crate::finish::PARTS).unwrap_or(name);
+    if !scope.whole() {
+        return Err(crate::codes::coded("42501", "permission denied: a view's parts are read for a whole grant only"));
+    }
+    if crate::txn::open() {
+        return Err(crate::codes::coded("0A000", "a view's parts are not read in a transaction"));
+    }
+    let meta = match lake.cat.meta(&crate::store::table_key(local)).await? {
+        Some(m) if !m.merge.is_empty() => m,
+        _ => return Err(crate::codes::coded("42P01", format!("no materialized view {local}"))),
+    };
+    let mut parts = (*meta).clone();
+    parts.finish = None; // (the partial rows, not the answers)
+    view(lake, ctx, local, &Arc::new(parts), false, None, upto, scope).await
+}
+
 /// What a version of an append table gives every query that plans it, worked out once (`facts`): its read schema, its
 /// manifests, the ranges of its whole contents, its statistics (`Pruned::sized`) and what `hot::known` makes of them.
 pub struct Facts {
@@ -1130,12 +1158,8 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         _ => String::new(), // (two or more cluster_by columns: a Hilbert curve's order, `tier::latest`)
     };
     if !meta.merge.is_empty() {
-        let cols = meta.columns().filter(|(c, _)| *c != RESET).map(|(c, t)| match meta.merge.get(c).map(String::as_str) {
-            Some("count") => format!("sum({}) AS {}", q(c), q(c)), // (partial counts add up)
-            // (a DECIMAL's partial sums add up in the type the table keeps: DataFusion's sum of them is ten digits wider,
-            // so a view's sum would take its type, and its average its places, from how many files it has)
-            Some("sum") if t.starts_with("Decimal") => format!("arrow_cast(sum({}), '{t}') AS {}", q(c), q(c)),
-            Some(f) => format!("{f}({}) AS {}", q(c), q(c)),
+        let cols = meta.columns().filter(|(c, _)| *c != RESET).map(|(c, t)| match meta.merge.get(c) {
+            Some(k) => format!("{} AS {}", crate::finish::merged(k, &q(c), t), q(c)),
             None => q(c),
         });
         let live = if keep_deleted { String::new() } else { live(meta) }; // (windows past their TTL drop out; emptied groups too)
@@ -2130,6 +2154,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     }
     for name in crate::change_feed::names(&text) {
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), crate::change_feed::table(lake, &name, upto, scope).await?)?; // (`changes(t)`, M4: its feed, read as the query runs)
+    }
+    for name in parts_names(&text) {
+        ctx.register_table(datafusion::common::TableReference::bare(name.clone()), parts_table(lake, &ctx, &name, upto, scope).await?)?; // (a materialized view's kept parts, M8c)
     }
     let attached = lake.attached.read().unwrap().clone();
     for (ns, other) in attached {

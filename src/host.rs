@@ -2,7 +2,7 @@
 
 use crate::ext_names::Attached;
 use crate::front::{Host, Own, Relation};
-use crate::measures::Definition;
+use crate::measures::{Definition, Stored};
 use crate::pg_trace::Ty;
 use crate::rights::Scope;
 use crate::store::{Lake, TableMeta};
@@ -71,10 +71,10 @@ impl Host for Asking {
 
     async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
         let mut all = with_temporary(measure_views(&self.lake, sql).await?, sql);
-        // (a materialized view's rows answer for its measures only as its base rows would for this asker now: not in a
-        // transaction, whose writes they don't hold yet, nor for an asker whose grants filter rows, M8b)
-        if all.values().any(|d| d.stored_rows) && (crate::txn::open() || self.scope.filters_rows()) {
-            all = Arc::new(all.iter().map(|(k, d)| (k.clone(), if d.stored_rows { Arc::new(Definition { stored_rows: false, ..(**d).clone() }) } else { d.clone() })).collect());
+        // (a materialized view's parts answer for its measures only as its base rows would for this asker now: not in a
+        // transaction, whose writes they don't hold yet, nor for an asker whose grant isn't whole, M8b/M8c)
+        if all.values().any(|d| d.stored.is_some()) && (crate::txn::open() || !self.scope.whole()) {
+            all = Arc::new(all.iter().map(|(k, d)| (k.clone(), if d.stored.is_some() { Arc::new(Definition { stored: None, ..(**d).clone() }) } else { d.clone() })).collect());
         }
         if self.scope.whole() {
             return Ok(all);
@@ -203,7 +203,12 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         let Ok(v) = serde_json::from_slice::<crate::views::View>(&raw) else { continue }; // (one bad entry must not fail every query)
         let Some(defined) = v.defined.as_deref() else { continue };
         if let Ok(Some(mut d)) = Definition::parse(defined) {
-            d.stored_rows = v.rerun.is_none() && v.fill.as_ref().is_none_or(|f| f.upto.is_some());
+            // (kept by its own rows, once filled and not re-run: its table's parts answer, M8c; one whose table won't read reads the base)
+            if v.rerun.is_none() && v.fill.as_ref().is_none_or(|f| f.upto.is_some()) {
+                if let Some(meta) = lake.cat.meta(&crate::store::table_key(local)).await.ok().flatten().filter(|m| !m.merge.is_empty()) {
+                    d.stored = Some(Arc::new(Stored { table: local.to_string(), meta }));
+                }
+            }
             if !out.contains_key(local) {
                 out.insert(local.to_string(), Arc::new(d));
             }
@@ -245,10 +250,12 @@ async fn measure_views(lake: &Lake, sql: &str) -> Result<Arc<HashMap<String, Arc
     let mut out: HashMap<String, Arc<Definition>> = own_measure_views(lake).await?.iter().map(|(k, d)| (k.clone(), d.clone())).collect();
     for (name, other) in attached {
         for (local, d) in own_measure_views(&other).await?.iter() {
+            // (another lake's parts are its own table's: here its measures read its base, as the parts are not read here)
+            let d = Arc::new(Definition { stored: None, ..(**d).clone() });
             if !local.contains('.') {
                 out.insert(format!("{name}.public.{local}"), d.clone());
             }
-            out.insert(format!("{name}.{local}"), d.clone());
+            out.insert(format!("{name}.{local}"), d);
         }
     }
     Ok(Arc::new(out))
