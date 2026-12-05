@@ -9,6 +9,9 @@ Rows, each with its requests by kind and its time:
 - **query, cold / warm**: three queries over `t` (`--rows` rows in files), each first in a new process with nothing in
   its caches (a Pondra node's SSD tier emptied; DuckDB's cache is in memory), then again.
 - **commit**: `--commits` single-row INSERTs one after another: requests a commit, and its latency p50 and p99.
+- **commit, N writers**: `--writers` sessions at once, each `BEGIN; INSERT one row; COMMIT` `--per-writer` times on
+  its own ids: requests a commit, commits a second, and a commit's latency p50 and p99 (Pondra's group commit shares
+  the flushes of the commits that queue together; DuckLake retries a commit that conflicts, counted).
 - **idle**: what the lake asks of the bucket a second when nothing is sent (Pondra's terms, marks and history; DuckLake
   none), so the rows above can be read without it.
 
@@ -16,20 +19,26 @@ Pondra runs on one node and on three (a leader and two followers, the commits an
 statements' own requests (`pondra.history`'s `object_*`, EXPLAIN ANALYZE's `Bucket requests`: `requests.rs`) are beside
 the bucket's count, which has the node's own work too: a commit's log write is the node's, one for many commits.
 
-  catalog_bench.py [--bin target/release/pondra] [--rows 1000000] [--commits 200] [--latency zero|r2] [--port 9681]
-                   [--only pondra|ducklake] [--out result.json]
+  catalog_bench.py [--bin target/release/pondra] [--rows 1000000] [--commits 200] [--writers 16] [--per-writer 25]
+                   [--latency zero|r2] [--port 9681] [--only pondra|ducklake] [--out result.json]
 
 `--latency r2` gives each request R2's published latency (`sim_r2.py`'s defaults: a PUT's p50 197 ms, a GET's 100 ms),
 so times read as on a far bucket; `zero` (the default) gives the requests alone, and times as on a near one.
-Needs `pip install duckdb moto[server]` and a Postgres 16 server (`initdb`, `pg_ctl`) for DuckLake's Postgres catalog.
+Needs `pip install duckdb moto[server] psycopg`, DuckDB's `ducklake` and `httpfs` extensions (`INSTALL ducklake; INSTALL
+httpfs` once), and a Postgres 16 server (`initdb`, `pg_ctl`) for DuckLake's Postgres catalog.
 """
 import argparse, glob, json, os, pwd, shutil, statistics, subprocess, sys, tempfile, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ADMIN_TOKEN = "catalog-bench-admin-token-0123456789"  # (a Pondra node's admin token: its Postgres password is it, its /sql needs it)
+AUTH = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 ap = argparse.ArgumentParser()
 ap.add_argument("--bin", default=os.path.join(HERE, "..", "target", "release", "pondra"))
 ap.add_argument("--rows", type=int, default=1_000_000)
 ap.add_argument("--commits", type=int, default=200)
+ap.add_argument("--writers", type=int, default=16, help="sessions committing at once (0 skips the rows)")
+ap.add_argument("--per-writer", type=int, default=25, help="transactions each writer commits")
 ap.add_argument("--latency", choices=["zero", "r2"], default="zero")
 ap.add_argument("--port", type=int, default=9681)
 ap.add_argument("--only", choices=["pondra", "ducklake"])
@@ -46,8 +55,8 @@ QUERIES = {
 procs, rows = [], []
 
 
-def http(port, path, body=None, timeout=600):
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body.encode() if isinstance(body, str) else body, method="POST" if body is not None else "GET")
+def http(port, path, body=None, timeout=600, headers=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body.encode() if isinstance(body, str) else body, method="POST" if body is not None else "GET", headers=headers or {})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -92,11 +101,12 @@ class Node:
         log = open(os.path.join(WORK, f"node-{self.port}-{len(procs)}.log"), "w")
         # (an SSD tier of its own, so a cold start is cold: `cold` empties it)
         self.cache = os.path.join(WORK, f"cache-{self.port}")
-        self.p = subprocess.Popen([A.bin, "serve", "--lake", self.lake, "--addr", f"127.0.0.1:{self.port}", "--cache-dir", self.cache], env=ENV, stdout=subprocess.DEVNULL, stderr=log)
+        self.p = subprocess.Popen([A.bin, "serve", "--lake", self.lake, "--addr", f"127.0.0.1:{self.port}", "--cache-dir", self.cache,
+                                   "--pg", f"127.0.0.1:{self.port + 100}", "--admin-token", ADMIN_TOKEN], env=ENV, stdout=subprocess.DEVNULL, stderr=log)
         procs.append(self.p)
         for _ in range(6000):
             try:
-                http(self.port, "/stats", timeout=2)
+                http(self.port, "/stats", timeout=2, headers=AUTH)
                 return self
             except Exception:
                 if self.p.poll() is not None:
@@ -105,7 +115,7 @@ class Node:
         raise RuntimeError("the node didn't start: " + open(log.name).read()[-800:])
 
     def sql(self, q):
-        return json.loads(http(self.port, "/sql", q) or b"[]")
+        return json.loads(http(self.port, "/sql", q, headers=AUTH) or b"[]")
 
     def stop(self):
         if self.p and self.p.poll() is None:
@@ -131,6 +141,30 @@ def explained(node, q):
     return None
 
 
+def pctl(xs, p):
+    """The p-th percentile of `xs` (seconds), in milliseconds."""
+    return round(statistics.quantiles(xs, n=100)[p - 1] * 1e3, 2)
+
+
+def pondra_writers(port, writers, per):
+    """`writers` sessions at once, each its own Postgres connection doing `per` one-row transactions; each commit's seconds,
+    from its INSERT to the commit's return."""
+    import psycopg
+
+    def run(w):
+        times = []
+        with psycopg.connect(f"host=127.0.0.1 port={port} user=admin password={ADMIN_TOKEN} dbname=lake", autocommit=False) as conn:
+            for i in range(per):
+                t0 = time.perf_counter()
+                conn.execute("INSERT INTO w VALUES (%s, %s)", (w * 1_000_000 + i, f"writer {w} row {i}"))
+                conn.commit()
+                times.append(time.perf_counter() - t0)
+        return times
+
+    with ThreadPoolExecutor(max_workers=writers) as ex:
+        return [t for ts in ex.map(run, range(writers)) for t in ts]
+
+
 def pondra(nodes):
     system = f"pondra, {nodes} node{'s' if nodes > 1 else ''}"
     lake = f"s3://lake/pondra-{nodes}"
@@ -140,10 +174,10 @@ def pondra(nodes):
     row(system, "make the lake", req, took)
     followers = [Node(lake, p).start() for p in ports[1:]]
     for f in followers:  # (each knows the leader before anything is sent)
-        while len(json.loads(http(f.port, "/stats")).get("nodes", ())) < nodes:
+        while len(json.loads(http(f.port, "/stats", headers=AUTH)).get("nodes", ())) < nodes:
             time.sleep(0.2)
     leader.sql("CREATE TABLE t (id BIGINT, k BIGINT, v DOUBLE)")
-    _, req, took = asked(lambda: (leader.sql(f"INSERT INTO t SELECT value, value % 1000, random() FROM range(0, {A.rows})"), http(leader.port, "/tier", "")))
+    _, req, took = asked(lambda: (leader.sql(f"INSERT INTO t SELECT value, value % 1000, random() FROM range(0, {A.rows})"), http(leader.port, "/tier", "", headers=AUTH)))
     row(system, f"load {A.rows:,} rows, tiered", req, took)
     time.sleep(2)
     idle(system)
@@ -157,8 +191,15 @@ def pondra(nodes):
             at.sql(f"INSERT INTO c VALUES ({i}, 'row {i}')")
             times.append(time.perf_counter() - t0)
     _, req, took = asked(commits)
-    q = lambda p: round(statistics.quantiles(times, n=100)[p - 1] * 1e3, 2)
-    row(system, "commit, one row", per(req, A.commits), took / A.commits, p50_ms=q(50), p99_ms=q(99))
+    row(system, "commit, one row", per(req, A.commits), took / A.commits, p50_ms=pctl(times, 50), p99_ms=pctl(times, 99))
+    if A.writers:
+        leader.sql("CREATE TABLE w (id BIGINT, v TEXT)")
+        n = A.writers * A.per_writer
+        wt, req, took = asked(lambda: pondra_writers(at.port + 100, A.writers, A.per_writer))
+        count = at.sql("SELECT count(*) AS n FROM w")[0]["n"]
+        if count != n:
+            raise RuntimeError(f"{system}: {count} rows in w, {n} committed")
+        row(system, f"commit, {A.writers} writers", per(req, n), took / n, per_sec=round(n / took, 1), p50_ms=pctl(wt, 50), p99_ms=pctl(wt, 99))
     # a new process (the leader on one node, a follower on three): its start, its first query, each query cold and warm
     _, req, took = asked(at.cold)
     row(system, "start a node", req, took)
@@ -205,6 +246,56 @@ def duck(catalog, data, steps):
     return json.loads(r.stdout)
 
 
+WRITERS = r'''
+import duckdb, json, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+catalog, data, port, writers, per = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+c = duckdb.connect()
+def stats():
+    return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/__sim/stats").read())["ops"]
+c.execute("LOAD ducklake; LOAD httpfs")
+c.execute(f"CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', REGION 'us-east-1', ENDPOINT '127.0.0.1:{port}', URL_STYLE 'path', USE_SSL false)")
+c.execute(f"ATTACH 'ducklake:{catalog}' AS dl (DATA_PATH '{data}')")
+c.execute("CREATE TABLE dl.w (id BIGINT, v VARCHAR)")
+retries = [0]
+def writer(w):
+    """One session (a cursor of the same database): `per` transactions, each retried on a conflict (up to 50 times)."""
+    cur, times = c.cursor(), []
+    for i in range(per):
+        t0 = time.perf_counter()
+        for attempt in range(51):
+            try:
+                cur.execute("BEGIN")
+                cur.execute(f"INSERT INTO dl.w VALUES ({w * 1_000_000 + i}, 'writer {w} row {i}')")
+                cur.execute("COMMIT")
+                break
+            except duckdb.Error as e:
+                try:
+                    cur.execute("ROLLBACK")
+                except duckdb.Error:
+                    pass
+                if "onflict" not in str(e) or attempt == 50:
+                    raise
+                retries[0] += 1
+        times.append(time.perf_counter() - t0)
+    cur.close()
+    return times
+before, t0 = stats(), time.perf_counter()
+with ThreadPoolExecutor(max_workers=writers) as ex:
+    each = [t for ts in ex.map(writer, range(writers)) for t in ts]
+secs, after = time.perf_counter() - t0, stats()
+print(json.dumps({"secs": secs, "each": each, "retries": retries[0], "requests": {k: after.get(k, 0) - before.get(k, 0) for k in ("read", "list", "write", "delete")}}))
+'''
+
+
+def duck_writers(catalog, data, writers, per):
+    """`writers` sessions in one new DuckDB process (WRITERS): the commits' seconds, retries and the bucket's requests."""
+    r = subprocess.run([sys.executable, "-c", WRITERS, catalog, data, str(SP), str(writers), str(per)], capture_output=True, text=True, timeout=3600)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip())
+    return json.loads(r.stdout)
+
+
 def postgres():
     """A Postgres server for DuckLake's catalog, as a user of its own (it won't run as root): its connection string."""
     bins = sorted(glob.glob("/usr/lib/postgresql/*/bin"))
@@ -244,8 +335,14 @@ def ducklake(kind):
         row(system, "make the lake", made[0]["requests"], made[0]["secs"])
         row(system, f"load {A.rows:,} rows", made[2]["requests"], made[2]["secs"])
         each = made[4]["each"]
-        q = lambda p: round(statistics.quantiles(each, n=100)[p - 1] * 1e3, 2)
-        row(system, "commit, one row", per(made[4]["requests"], A.commits), made[4]["secs"] / A.commits, p50_ms=q(50), p99_ms=q(99))
+        row(system, "commit, one row", per(made[4]["requests"], A.commits), made[4]["secs"] / A.commits, p50_ms=pctl(each, 50), p99_ms=pctl(each, 99))
+        if A.writers:
+            n, what = A.writers * A.per_writer, f"commit, {A.writers} writers"
+            try:
+                w = duck_writers(catalog, data, A.writers, A.per_writer)
+                row(system, what, per(w["requests"], n), w["secs"] / n, per_sec=round(n / w["secs"], 1), p50_ms=pctl(w["each"], 50), p99_ms=pctl(w["each"], 99), retries=w["retries"])
+            except RuntimeError as e:
+                row(system, what, {}, 0, error=str(e).splitlines()[-1][:300])
         steps = [["open, cold: count(*)", attach, 1]]
         ran = duck(catalog, data, steps + [["open, cold: count(*)", "SELECT count(*) FROM dl.t", 1]])
         row(system, "open, cold: count(*)", {k: ran[0]["requests"][k] + ran[1]["requests"][k] for k in ran[0]["requests"]}, ran[0]["secs"] + ran[1]["secs"])

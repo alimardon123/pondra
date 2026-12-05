@@ -44,12 +44,12 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     };
     let mut asked: Vec<&String> = vec![];
     match a.measure.trim() {
-        "" => asked.extend(d.measures.iter().map(|(n, _)| n)),
+        "" => asked.extend(d.shown()),
         list => {
             for m in list.split(',').map(str::trim) {
-                let found = d.measures.iter().map(|(n, _)| n).find(|n| *n == m).or_else(|| d.measures.iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(m)));
+                let found = d.shown().find(|n| *n == m).or_else(|| d.shown().find(|n| n.eq_ignore_ascii_case(m)));
                 let Some(found) = found else {
-                    let names = d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+                    let names = d.shown().map(String::as_str).collect::<Vec<_>>().join(", ");
                     return Err(coded("42703", format!("pondra.rows_behind: {what} has no measure {m} (its {of}: {names})")));
                 };
                 if !asked.contains(&found) {
@@ -61,7 +61,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     let measure = asked.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ");
     let mut parts = vec![];
     for m in &asked {
-        aggregates(d, m, &mut vec![], &mut parts)?;
+        aggregates(d, m, &mut vec![], &mut parts, &[])?;
     }
     let items = items(&d.select);
     let item = &items[table_of(&measure, &parts, &items, columns)?];
@@ -94,36 +94,82 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     let table = format!("'{}'", item.written.replace('\'', "''"));
     // one SELECT for each set of rows the aggregates read (each FILTER), the measures reading it named together: each
     // set is exactly the rows its measures aggregate, so a ratio gives its numerator's rows and its denominator's
-    let mut sets: Vec<(Option<String>, Vec<&str>)> = vec![];
+    // (and one for each context a measure is at, and each way over time: the cell's conditions apply to each set apart)
+    struct Set<'p> {
+        filter: Option<String>,
+        mods: &'p [crate::at::Modifier],
+        context: String,
+        over: Option<&'p str>,
+        names: Vec<&'p str>,
+    }
+    let mut sets: Vec<Set> = vec![];
     for p in &parts {
         let key = p.filter.as_ref().map(|f| f.to_string());
-        match sets.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, names)) if names.contains(&p.measure.as_str()) => {}
-            Some((_, names)) => names.push(p.measure.as_str()),
-            None => sets.push((key, vec![p.measure.as_str()])),
+        let context = crate::at::written_at("", &p.mods);
+        match sets.iter_mut().find(|s| s.filter == key && s.context == context && s.over == p.over.as_deref()) {
+            Some(s) if s.names.contains(&p.measure.as_str()) => {}
+            Some(s) => s.names.push(p.measure.as_str()),
+            None => sets.push(Set { filter: key, mods: &p.mods, context, over: p.over.as_deref(), names: vec![p.measure.as_str()] }),
         }
     }
     let from = &d.select.from[0];
-    let selects = sets.iter().map(|(filter, names)| {
-        let conditions = d.select.selection.iter().map(|w| format!("({w})")).chain(filter.iter().map(|f| format!("({f})"))).collect::<Vec<_>>();
-        let measures = format!("'{}'", names.join(", ").replace('\'', "''"));
+    let selects: Vec<String> = sets.iter().map(|set| {
+        let conditions = d.select.selection.iter().map(|w| format!("({w})")).chain(set.filter.iter().map(|f| format!("({f})"))).collect::<Vec<_>>();
+        let measures = format!("'{}'", set.names.join(", ").replace('\'', "''"));
         let mut q = format!("SELECT {measures} AS _measure, {}{table} AS _table, {r}._row_id AS _row_id, {r}._version AS _version FROM {from}", select.iter().map(|s| format!("{s}, ")).collect::<String>(), r = item.refer);
         if !conditions.is_empty() {
             q.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
         }
         q
-    });
-    let mut out = format!("SELECT * FROM ({}) AS behind", selects.collect::<Vec<_>>().join(" UNION ALL "));
-    // the condition, on the view's columns. (A cell is the WHERE after the call, as every door writes it, `Behind::call`:
-    // a call read from SQL holds none, 12-02 audit L8.)
+    }).collect();
+    // the cell is the condition, on the view's columns. (A cell is the WHERE after the call, as every door writes it,
+    // `Behind::call`: a call read from SQL holds none, 12-02 audit L8.)
     debug_assert!(a.cell.is_empty(), "a cell is the WHERE after the call");
     let mut conditions = vec![];
     if let Some(w) = a.filter.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
         conditions.push(format!("({})", condition(w)?));
     }
-    if !conditions.is_empty() {
-        out.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
-    }
+    // A set at a changed context, or of a measure over time, is the cell's rows as its context leaves the cell (the
+    // rows of last year's cell for `revenue AT (SET year = CURRENT year - 1)`), and for `last` or `first` those at the
+    // cell's last or first time. Each set takes its own conditions then; else the cell's apply to every row at once.
+    let out = match sets.iter().any(|s| !s.mods.is_empty() || s.over.is_some()) {
+        false => {
+            let mut out = format!("SELECT * FROM ({}) AS behind", selects.join(" UNION ALL "));
+            if !conditions.is_empty() {
+                out.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
+            }
+            out
+        }
+        true => {
+            let cell: Vec<Expr> = conditions.iter().map(|c| condition(c)).collect::<Result<Vec<_>>>()?.iter().flat_map(crate::at::conjuncts).collect();
+            let mut each = vec![];
+            for (set, q) in sets.iter().zip(&selects) {
+                let at = crate::at::cell_at(d, &cell, set.mods)?;
+                let mut kept = at.iter().map(|c| format!("({c})")).collect::<Vec<_>>();
+                let pick = match set.over {
+                    Some("last") => Some("max"),
+                    Some("first") => Some("min"),
+                    _ => None,
+                };
+                if let Some(pick) = pick {
+                    let Some(t) = d.time.as_deref().map(ident) else {
+                        return Err(coded("42P17", format!("pondra.rows_behind: {} adds up over time (over_time = '{}'), and {what} has no time column to say which time is {}: ALTER VIEW {what} SET (time = 'day')", set.names.join(", "), set.over.unwrap_or_default(), if pick == "max" { "last" } else { "first" })));
+                    };
+                    let whole = match kept.is_empty() {
+                        true => String::new(),
+                        false => format!(" WHERE {}", kept.join(" AND ")),
+                    };
+                    kept.push(format!("{t} = (SELECT {pick}({t}) FROM ({q}) AS cell{whole})"));
+                }
+                each.push(match kept.is_empty() {
+                    true => q.clone(),
+                    false => format!("SELECT * FROM ({q}) AS cell WHERE {}", kept.join(" AND ")),
+                });
+            }
+            format!("SELECT * FROM ({}) AS behind", each.join(" UNION ALL "))
+        }
+    };
+    let mut out = out;
     match a.limit {
         Some(n) if n < 1 => return Err(coded("22023", format!("pondra.rows_behind: limit is 1 or more, not {n}"))),
         Some(n) => out.push_str(&format!(" LIMIT {n}")),
@@ -308,7 +354,7 @@ pub fn definition_of(sql: &str) -> Result<Definition> {
             }
         }
     }
-    Ok(Definition { select: (**s).clone(), dimensions, measures, time: None, over_time: Default::default() })
+    Ok(Definition { select: (**s).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default() })
 }
 
 /// A condition, read whole: one expression, nothing after it.
@@ -328,15 +374,25 @@ struct Part {
     measure: String,
     reads: Vec<Expr>,
     filter: Option<Expr>,
+    /// The context it is at (`m AT (…)`, S3-8): the cell's conditions as these leave them.
+    mods: Vec<crate::at::Modifier>,
+    /// How its measure adds up over time (`over_time`, S3-4): `last` and `first` are the rows at that time of the cell.
+    over: Option<String>,
 }
 
-/// The aggregates of `name`, and of each measure it names, in order; `path` refuses a loop.
-fn aggregates(d: &Definition, name: &str, path: &mut Vec<String>, out: &mut Vec<Part>) -> Result<()> {
+/// The aggregates of `name`, and of each measure it names, in order, each at the context `mods` (and its own `AT`s
+/// after); `path` refuses a loop.
+fn aggregates(d: &Definition, name: &str, path: &mut Vec<String>, out: &mut Vec<Part>, mods: &[crate::at::Modifier]) -> Result<()> {
     if path.iter().any(|p| p == name) {
         return Err(coded("42P17", format!("pondra.rows_behind: measures {} and {name} refer to each other", path.last().map_or(name, String::as_str))));
     }
     let Some((_, expr)) = d.measures.iter().find(|(n, _)| n == name) else { return Err(coded("42703", format!("pondra.rows_behind: no measure named {name}"))) };
     path.push(name.to_string());
+    // (a use at a changed context is its measure's rows at that context: taken out here, read below with its modifiers)
+    let (expr, ats) = crate::at::outer_ats(expr)?;
+    let expr = &expr;
+    let over = d.over_time.get(name).cloned();
+    let label = crate::at::written_at(name, mods);
     let _ = crate::walk::visit_expressions(expr, |x: &Expr| {
         if let Expr::Function(f) = x {
             if crate::measures::aggregate(&f.name) {
@@ -348,7 +404,7 @@ fn aggregates(d: &Definition, name: &str, path: &mut Vec<String>, out: &mut Vec<
                         reads.push(c); // (what its FILTER reads too: why a row is in)
                     }
                 }
-                out.push(Part { measure: name.to_string(), reads, filter: f.filter.as_deref().cloned() });
+                out.push(Part { measure: label.clone(), reads, filter: f.filter.as_deref().cloned(), mods: mods.to_vec(), over: over.clone() });
             }
         }
         ControlFlow::<()>::Continue(())
@@ -372,7 +428,11 @@ fn aggregates(d: &Definition, name: &str, path: &mut Vec<String>, out: &mut Vec<
         ControlFlow::<()>::Continue(())
     });
     for inner in named {
-        aggregates(d, &inner, path, out)?;
+        aggregates(d, &inner, path, out, mods)?;
+    }
+    for (inner, more) in ats {
+        let m = crate::at::own_measure(d, &inner)?;
+        aggregates(d, &m, path, out, &[mods, &more[..]].concat())?;
     }
     path.pop();
     Ok(())
@@ -502,6 +562,62 @@ mod tests {
              WHERE (region = 'north' AND day IS NULL AND day > DATE '2026-11-01') LIMIT 5");
     }
 
+    /// A measure at a changed context gives the rows of the cell its context makes (S3-8): the day before's for a SET of
+    /// the day, every region's for ALL region beside the cell's own; a balance (`over_time = 'last'`) the rows at the
+    /// cell's last day. In SQL the query's WHERE is the cell. CURRENT of a dimension the cell doesn't name is refused.
+    #[tokio::test]
+    async fn the_rows_behind_a_measure_at_another_context() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql("CREATE TABLE orders AS SELECT * FROM (VALUES (DATE '2026-01-05', 'north', 10.0, 1, 1), (DATE '2026-01-05', 'north', 20.0, 2, 1), \
+            (DATE '2026-01-05', 'south', 5.0, 3, 1), (DATE '2026-01-06', 'north', 30.0, 4, 2), (DATE '2026-01-06', 'south', 40.0, 5, 2), \
+            (DATE '2026-01-07', 'north', 7.0, 6, 3)) AS t(day, region, amount, _row_id, _version)").await.unwrap().collect().await.unwrap();
+        let mut d = view("SELECT day, region, sum(amount) AS MEASURE revenue@, pondra_at(revenue, pondra_set(day, pondra_current(day) - INTERVAL '1 day')) AS MEASURE prev@, \
+            revenue / pondra_at(revenue, pondra_all(region)) AS MEASURE share@, sum(amount) AS MEASURE balance@ FROM orders");
+        d.time = Some("day".into());
+        d.over_time = [("balance".to_string(), "last".to_string())].into();
+        let tables = HashMap::from([("orders".to_string(), vec!["day".into(), "region".into(), "amount".into()])]);
+        let rows = |sql: String| {
+            let ctx = &ctx;
+            async move {
+                let batches = ctx.sql(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let mut out: Vec<(String, i64)> = vec![];
+                for b in &batches {
+                    let m = datafusion::arrow::compute::cast(b.column_by_name("_measure").unwrap(), &datafusion::arrow::datatypes::DataType::Utf8).unwrap();
+                    let r = datafusion::arrow::compute::cast(b.column_by_name("_row_id").unwrap(), &datafusion::arrow::datatypes::DataType::Int64).unwrap();
+                    let (m, r) = (m.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap(), r.as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap());
+                    out.extend((0..b.num_rows()).map(|i| (m.value(i).to_string(), r.value(i))));
+                }
+                out.sort();
+                out
+            }
+        };
+        // (a cell is the WHERE after the call: 12-02 audit L8)
+        let cell = |m: &str, c: &[(&str, &str)]| Behind { view: "sales".into(), measure: m.into(), filter: Some(c.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(" AND ")), ..Behind::default() };
+        // the day before's rows: north's on the 5th
+        let prev = sql(&d, &cell("prev", &[("day", "DATE '2026-01-06'"), ("region", "'north'")]), &tables).unwrap();
+        assert_eq!(rows(prev.clone()).await, vec![("revenue AT (SET day = CURRENT day - INTERVAL '1 day')".to_string(), 1), ("revenue AT (SET day = CURRENT day - INTERVAL '1 day')".to_string(), 2)], "{prev}");
+        // a share: the cell's rows, and every region's beside them
+        let share = sql(&d, &cell("share", &[("region", "'north'")]), &tables).unwrap();
+        let got = rows(share.clone()).await;
+        assert_eq!(got.iter().filter(|(m, _)| m == "revenue").map(|(_, r)| *r).collect::<Vec<_>>(), vec![1, 2, 4, 6], "{share}");
+        assert_eq!(got.iter().filter(|(m, _)| m == "revenue AT (ALL region)").count(), 6, "{share}");
+        // a balance: the rows at north's last day, the 7th
+        let balance = sql(&d, &cell("balance", &[("region", "'north'")]), &tables).unwrap();
+        assert_eq!(rows(balance.clone()).await, vec![("balance".to_string(), 6)], "{balance}");
+        // no day in the cell: which day is the day before isn't known
+        let refused = sql(&d, &cell("prev", &[("region", "'north'")]), &tables).unwrap_err().to_string();
+        assert!(refused.contains("CURRENT day is the cell's day"), "{refused}");
+        // a plain measure's cell still applies to every row at once, as before
+        assert!(sql(&d, &cell("revenue", &[("region", "'north'")]), &tables).unwrap().ends_with("AS behind WHERE (region = 'north')"));
+        // in SQL, the query's WHERE is the cell (its columns named through the call's alias too)
+        let mut stmts = crate::parsed::read("SELECT * FROM pondra.rows_behind(sales.prev) AS b WHERE b.day = DATE '2026-01-06' AND region = 'north'").unwrap();
+        let d = std::sync::Arc::new(d);
+        let views = |n: &str| (n == "sales").then(|| d.clone());
+        crate::measures::calls_in(&mut stmts, &views, &tables).unwrap();
+        let said = stmts[0].to_string();
+        assert_eq!(rows(said.clone()).await.iter().map(|(_, r)| *r).collect::<Vec<_>>(), vec![1, 2], "{said}");
+    }
+
     /// A ratio gives the rows behind each measure it names: a set of rows for each FILTER, the measures reading the same
     /// rows named together.
     #[test]
@@ -562,7 +678,7 @@ mod tests {
 
     /// SQL's call names a view's measure (`sales.revenue`), each of a view's measures (`sales.*`), or a WITH query's column in
     /// scope (`q.revenue`); a WITH query over the view is the view's measure with its WHERE. The call becomes its rows, and
-    /// the query's own WHERE filters them.
+    /// the query's own WHERE is the cell it reads (taken into the call, S3-8).
     #[test]
     fn the_name_a_call_gives() {
         let d = std::sync::Arc::new(view("SELECT c.region, o.day, sum(o.amount) AS MEASURE revenue@, count(*) AS MEASURE n@ FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void'"));
@@ -574,7 +690,7 @@ mod tests {
             Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
         };
         let one = run("SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' LIMIT 5").unwrap();
-        assert!(one.starts_with("SELECT * FROM (SELECT * FROM (SELECT 'revenue' AS _measure, c.region AS region") && one.ends_with(") AS rows_behind WHERE region = 'north' LIMIT 5"), "{one}");
+        assert!(one.starts_with("SELECT * FROM (SELECT * FROM (SELECT 'revenue' AS _measure, c.region AS region") && one.ends_with(") AS behind WHERE (region = 'north')) AS rows_behind LIMIT 5"), "{one}");
         let quoted = run("SELECT * FROM pondra.rows_behind('crm.sales.revenue')").unwrap();
         assert!(quoted.contains("SELECT 'revenue' AS _measure"), "{quoted}");
         let each = run("SELECT * FROM pondra.rows_behind(sales.*)").unwrap();
@@ -583,7 +699,7 @@ mod tests {
         assert_eq!(run("SELECT * FROM pondra.rows_behind(crm.sales.*)").unwrap(), each);
         let q = run("WITH q AS (SELECT c.region, sum(o.amount) AS revenue FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY 1) \
                      SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north'").unwrap();
-        assert!(q.contains("SELECT 'revenue' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table") && q.ends_with("AS rows_behind WHERE region = 'north'"), "{q}");
+        assert!(q.contains("SELECT 'revenue' AS _measure, c.region AS region, o.amount AS amount, 'orders' AS _table") && q.ends_with("AS behind WHERE (region = 'north')) AS rows_behind"), "{q}");
         let over = run("WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE day > DATE '2026-11-01' GROUP BY region) SELECT * FROM pondra.rows_behind(q.r)").unwrap();
         assert!(over.contains("SELECT 'revenue' AS _measure") && over.contains("AS behind WHERE (day > DATE '2026-11-01')"), "{over}");
         let refused = |sql: &str| run(sql).unwrap_err().to_string();

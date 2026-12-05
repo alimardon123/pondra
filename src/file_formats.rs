@@ -258,7 +258,7 @@ pub fn place(name: &str) -> datafusion::arrow::datatypes::FieldRef {
 }
 
 /// Whether other engines read `f` when a table is published (Delta, Iceberg): a file in Parquet, the one format both
-/// name and every reader reads. A table's file_format refuses publishing (`delta::refused`); this holds out the files a
+/// name and every reader reads. A table's file_format refuses publishing (`outside::refused`); this holds out the files a
 /// table kept from before its format changed back to Parquet: its publish fails, naming one, while it has any.
 pub fn published(f: &crate::data_file::DataFile) -> Result<()> {
     match f.format.is_empty() {

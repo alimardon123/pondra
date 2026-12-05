@@ -189,6 +189,13 @@ pub type About = BTreeMap<String, serde_json::Value>;
 /// for none. Reserved: no `SET (…)` key takes it. `tags` is its one reader and `about::changed` its one writer.
 pub const TAGS: &str = "tags";
 
+/// The alias a view's measure is stored under in its SQL: `sum(x) AS MEASURE m` is kept as `sum(x) AS "pondra_measure:m"`
+/// (`measures.rs`), so what its columns mean tells its measures from its dimensions (`about.rs`).
+pub const MEASURE: &str = "pondra_measure:";
+
+/// Is `column` one of the measures of the view whose stored SQL is `sql` (`MEASURE`)?
+pub fn measured(sql: &str, column: &str) -> bool { sql.contains(&format!("\"{MEASURE}{}\"", column.replace('"', "\"\""))) }
+
 /// An `About`'s tags (`TAGS`): each name, and its value if it has one, in name order.
 pub fn tags(about: &About) -> impl Iterator<Item = (&str, Option<&str>)> {
     about.get(TAGS).and_then(|t| t.as_object()).into_iter().flatten().map(|(name, value)| (name.as_str(), value.as_str()))
@@ -826,6 +833,10 @@ macro_rules! entry {
     };
 }
 
+/// A merge table's markers (`TableMeta::resets`): on a marker, the commit up to which its key's rows are gone (a group
+/// worked out again in a change's commit, `views::rework`); NULL on every other row.
+pub const RESET: &str = "_reset";
+
 entry! {
 /// A table: columns, the Parquet files already tiered, and the last log segment they cover.
 #[derive(Serialize, Clone, Default)]
@@ -903,6 +914,20 @@ pub struct TableMeta {
     pub struct_ids_after: Option<String>,
     #[serde(default)]
     pub changed: bool, // append tables: UPDATE, DELETE or MERGE has replaced rows (`{t}$deleted` holds the old ones)
+    /// A merge table (a GROUP BY view's) some of whose groups were worked out again (`views::rework`): its rows carry
+    /// `_reset` (`RESET`), its markers, which its reads, folds and merges honour (`query::latest_sql`). Never in its
+    /// columns: added as its rows are read (`reading`). A node from before would combine markers as rows (format 16).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resets: bool,
+    /// A GROUP BY view joins this table (`View::looks_up`, M18b): an INSERT into it is carried out as a change, under the
+    /// lake's lock, so the view works out the groups it touches again in its commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looked_up: bool,
+    /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
+    /// its rows could leave a group's sum 0 where SQL says NULL (every value it summed gone), so it doesn't subtract one, it
+    /// works the groups out again (`views::subtracts`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub null_sums: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub purges: Vec<(u64, u64)>, // changed tables: (commit, when): the old rows of every change up to it are out of the files (`tier::purge`)
     /// Where its files, manifests and Delta and Iceberg copies are: `data/{folder}/`. None: its
@@ -991,6 +1016,17 @@ impl TableMeta {
     /// The log's last commit before the table was made: a segment at or below it that holds rows under this name holds
     /// another table's (one this replaced, or a dropped one of the same name), so the log's readers start after it.
     pub fn begins(&self) -> u64 { self.made.map_or(0, |(n, _)| n) }
+
+    /// Its columns as its rows are read and folded: a merge table with markers (`resets`) with `_reset` (`RESET`) last, as
+    /// its log rows and files hold it (NULL on a row a marker didn't write).
+    pub fn reading(&self) -> std::borrow::Cow<'_, TableMeta> {
+        if !self.resets || self.merge.is_empty() || self.columns().any(|(c, _)| c == RESET) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut m = self.clone();
+        m.append_columns(vec![(RESET.into(), "Int64".into())]);
+        std::borrow::Cow::Owned(m)
+    }
 
     /// Is this column an upsert table's delete markers (`_deleted`)? Others never see it: published,
     /// its rows are positions (`tier::shadow`), and Iceberg keeps the name for its own.
