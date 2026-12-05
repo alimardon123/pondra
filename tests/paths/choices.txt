@@ -19,7 +19,7 @@ SELECT o_id, o_total FROM orders WHERE o_total > 7000 ORDER BY o_total DESC LIMI
   here
   top 5
     scan memory (o_id, o_total)
-    scan parquet (o_id, o_total), with a dynamic filter
+    scan hot (o_id, o_total), with a dynamic filter
 
 SELECT o_customer, sum(o_total) AS s FROM orders GROUP BY o_customer ORDER BY s DESC LIMIT 3
   here
@@ -33,7 +33,7 @@ SELECT o_day, count(*) FROM orders WHERE o_day < 3 GROUP BY o_day ORDER BY o_day
   sort
     group by, Linear
       scan memory (o_day)
-      scan parquet (o_day), filtered
+      scan hot (o_day), filtered
 
 SELECT c_region, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_region ORDER BY c_region
   here
@@ -49,7 +49,7 @@ SELECT count(*) FROM orders LEFT JOIN customers ON o_customer = c_id WHERE c_nam
   here
   aggregate
     hash join Right, CollectLeft
-      scan parquet (c_id, c_name, _deleted), filtered
+      scan hot (c_id, c_name, _deleted)
       scan memory (o_customer)
       scan hot (o_customer)
 
@@ -94,7 +94,7 @@ SELECT * FROM per_region ORDER BY c_region
   Lean
     sort
       group by, Linear
-        scan parquet (c_region, n, total)
+        scan hot (c_region, n, total)
 
 SELECT DISTINCT c_region FROM customers ORDER BY c_region
   here

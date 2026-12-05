@@ -2026,10 +2026,25 @@ mod tests {
                     _ => _ = run(sql).await,
                 }
             }
+            // (the paths a warm node takes: a scan reads a file's hot columns once a read before loaded them, in the
+            // background, so the statements run again, each time once the loads they started are done and the answers they
+            // left remembered are let go, until two runs agree)
             let mut said = String::new();
-            for sql in lines(pinned) {
-                let chosen = run(sql.clone()).await;
-                said.push_str(&format!("{sql}\n{}\n", chosen.iter().map(|c| format!("  {c}\n")).collect::<String>()));
+            for _ in 0..6 {
+                crate::ledger::Charged::give_back(app.results.as_ref(), usize::MAX);
+                let mut now = String::new();
+                for sql in lines(pinned) {
+                    let chosen = run(sql.clone()).await;
+                    now.push_str(&format!("{sql}\n{}\n", chosen.iter().map(|c| format!("  {c}\n")).collect::<String>()));
+                }
+                while app.lake.hot().usage().2 > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let same = now == said;
+                said = now;
+                if same {
+                    break;
+                }
             }
             said
         })

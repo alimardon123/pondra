@@ -3358,7 +3358,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    answered it (a key lookup, remembered, a run), here or spread (and the shuffle), and its plan's choices: each scan
    (hot, a file format, the log tail; filtered, a dynamic filter (a join's keys, a top n's bound), a first n), join (kind, partition mode, whether it
    filters its probe side), sort or top n, aggregate (its input's order) and operator of ours, without the numbers that
-   move from run to run. Noted where each is made, only while `chosen::recorded` runs (one task-local lookup otherwise).
+   move from run to run, as a warm node takes it (the statements run until two runs agree, the hot columns they started
+   loading loaded and the answers they left remembered let go in between). Noted where each is made, only while `chosen::recorded` runs (one task-local lookup otherwise).
    A change that flips one fails `every_statement_takes_its_pinned_path`, showing the flipped statements; review them,
    then `PONDRA_BLESS=1` writes the file and its PR says why. New statements go in `tests/paths/statements.sql`.
 
