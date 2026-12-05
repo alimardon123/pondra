@@ -55,9 +55,10 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "semantic",
     requires: &["engine"],
     register: |r| {
-        passes().into_iter().chain(crate::at::passes()).chain([asked_look()]).for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
+        passes().into_iter().chain(crate::at::passes()).chain([asked_look(), crate::agent_checks::look()]).for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
         r.section_mut::<crate::front::Trees>().add(tree_pass());
         r.section_mut::<crate::front::Trees>().add(calls_pass());
+        r.section_mut::<crate::front::Trees>().add(crate::agent_checks::tree_pass());
         ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
         #[cfg(feature = "lake")] // (SHOW CREATE is a node's: `objects.rs`)
         r.section_mut::<crate::objects::Publishers>().add(&crate::publish::MERMAID);
