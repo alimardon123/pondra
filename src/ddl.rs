@@ -716,6 +716,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             }
             ensure!(!crate::seq::calls(&sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))");
             ensure!(outside.is_empty(), "a materialized view follows the rows its tables take in, and files outside the lake take none: read them into a table (CREATE TABLE … AS, INSERT … SELECT) and follow that, or make a stored view (CREATE VIEW)");
+            crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key, as a view's: ADR-065 §3)
             crate::views::create(lake, &name, &sql, crate::views::options(&options)?, &by.scope).await?;
             let unwritten = match text {
                 Some(text) => !written_as(lake, &name, &text, &sql, &by.scope).await? && crate::authored::commented(&text), // (its query as written, comments kept: `authored.rs`)
@@ -2437,7 +2438,7 @@ async fn authored_moved(lake: &Lake, was: &Option<crate::authored::Authored>, qu
 async fn written_as(lake: &Lake, name: &str, text: &str, sql: &str, scope: &crate::rights::Scope) -> Result<bool> {
     let key = crate::views::view_key(name);
     let Some(mut v) = lake.cat.get::<crate::views::View>(&key).await? else { return Ok(false) };
-    if v.query() != sql || !crate::authored::proved(lake, text, sql, true, scope).await {
+    if v.definition() != sql || !crate::authored::proved(lake, text, sql, true, scope).await {
         return Ok(false);
     }
     v.authored = Some(crate::authored::Authored { text: text.to_string(), of: sql.to_string() });
@@ -2496,6 +2497,7 @@ async fn movable(lake: &Lake, name: &str, column: &str) -> Result<(crate::views:
         _ if v.sessions.is_some() => Some("it cuts sessions"),
         _ if v.matches.is_some() => Some("it keeps MATCH_RECOGNIZE's matches"),
         _ if m.history.is_some() => Some("it is a history view, whose __start_at and __end_at are worked out as it is read"),
+        _ if v.defined.is_some() => Some("it keeps measures by its grain"),
         _ if crate::views::shown(v.query()) != v.query() => Some("its query is kept rewritten (measures, MATCH_RECOGNIZE)"),
         _ if v.fill.as_ref().is_some_and(|f| f.upto.is_none()) => Some("it is still taking in the rows its tables had: move it a moment later"), // (`views::bound` writes its entry once more)
         _ => None,
