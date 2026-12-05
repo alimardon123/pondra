@@ -23138,8 +23138,14 @@ def extensions():
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
+        # (under a job, as a script, a task or `?job=` runs it: its CREATE TABLE and INSERT each get their own, `{job}:{i}`, so the
+        # INSERT isn't answered as the CREATE's duplicate; sent again, each is that job's duplicate: 12-05 audit H4)
+        logged = [call(A.port + 2, "POST", "/sql?job=log-w0", b"LOG WIDGET w0", headers=signed, timeout=120) for _ in range(2)]
         q("LOG WIDGET w1", 2)
-        checks["an extension's statement may answer with SQL, run as its caller"] = until(lambda: q("SELECT name FROM widget_log"), [{"name": "w1"}], 15) == [{"name": "w1"}]
+        names = lambda: q("SELECT name FROM widget_log ORDER BY name")
+        checks["an extension's statement may answer with SQL, run as its caller"] = until(names, [{"name": "w0"}, {"name": "w1"}], 15) == [{"name": "w0"}, {"name": "w1"}]
+        checks["an extension's statement answered with two writes, under one job (?job=), makes both, and sent again neither (12-05 audit H4)"] = \
+            len(logged) == 2 and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["a reader may not run an extension's statement (42501)"] = "42501" in refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader)
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
         e = refused("UNINSTALL widgets")
