@@ -120,6 +120,8 @@ FORMS = {
     "struct_pack": "SELECT struct_pack(a := 1, b := 2) AS a",
     "top-n max(x, n)": "SELECT max(id, 2) AS a FROM t",
     "arg_max(x, y, n)": "SELECT arg_max(id, x, 2) AS a FROM t",
+    "arg_max leaves a NULL arg out; arg_max_null, arg_max_nulls_last": "SELECT arg_max(a, b) AS x, argmin(a, b) AS y, arg_max_null(a, b) AS z, arg_min_nulls_last(a, b) AS w FROM (VALUES (NULL, 5), (1, 3), (2, NULL), (4, 1)) t(a, b)",
+    "count_star, arbitrary, sum_no_overflow, group_concat(x, sep), listagg": "SELECT count_star() AS a, sum_no_overflow(id) AS b, group_concat(g, '-' ORDER BY g) AS c, listagg(g ORDER BY g) AS d FROM t",
     "approx_count_distinct, approx_quantile": "SELECT approx_count_distinct(k) AS a FROM t",
     "first, last, any_value": "SELECT first(id ORDER BY id) AS a, last(id ORDER BY id) AS b FROM t",
     "count_if, bool_and, bool_or": "SELECT count_if(k = 1) AS a, bool_and(id >= 0) AS b, bool_or(k = 5) AS c FROM t",

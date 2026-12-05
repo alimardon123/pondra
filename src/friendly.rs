@@ -63,6 +63,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "array_aggregate",
         "array_aggr", "list_count", "list_min", "list_avg", "list_product", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "struct_update", "grouping_id",
         "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "to_varchar", "div0", "dayname", "n_unique", "xor", "try", "weighted_avg", "wavg",
+        "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last", "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
     ];
     forms.extend(tables);
     vec![
@@ -182,7 +183,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique|grouping_id|xor|try|weighted_avg|wavg)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -2213,13 +2214,16 @@ fn within_group(f: &mut Function) -> Result<()> {
     Ok(())
 }
 
-/// MySQL's and DuckDB's `group_concat(x [ORDER BY …] [SEPARATOR ', '])`: `string_agg(x, ', ' [ORDER BY …])`, its
-/// separator `,` when none is given.
+/// MySQL's and DuckDB's `group_concat(x [ORDER BY …] [SEPARATOR ', '])`, and DuckDB's `group_concat(x, sep)` and
+/// `listagg(x[, sep])`: `string_agg(x, ', ' [ORDER BY …])`, its separator `,` when none is given.
 fn group_concat(f: &mut Function) {
-    if function_name(f) != "group_concat" {
+    if !matches!(function_name(f).as_str(), "group_concat" | "listagg") {
         return;
     }
     let FunctionArguments::List(l) = &mut f.args else { return };
+    if l.args.len() == 2 {
+        f.name = ObjectName::from(vec![Ident::new("string_agg")]);
+    }
     if l.args.len() != 1 {
         return;
     }
@@ -2557,32 +2561,41 @@ fn expression(e: &mut Expr) -> Result<()> {
                     }
                     _ => return Err(crate::codes::coded("0A000", "TRY(…) takes a cast here: TRY(CAST(x AS t)) is TRY_CAST(x AS t), NULL where the cast fails; Pondra has no NULL-on-error for other expressions")),
                 },
-                ("max_by" | "arg_max" | "min_by" | "arg_min", 2) => {
-                    ensure!(f.over.is_none(), "{n}(…) OVER (…): first_value(a) OVER (… ORDER BY b DESC) is the window's form");
-                    let (desc, (x, by)) = (n.starts_with("max") || n == "arg_max", (a[0].to_string(), a[1].to_string()));
-                    let only = match &f.filter {
-                        Some(w) => format!("({w}) AND ({by}) IS NOT NULL"),
-                        None => format!("({by}) IS NOT NULL"),
-                    };
-                    *e = grouped(expr(&format!("first_value({x} ORDER BY {by} {} NULLS LAST) FILTER (WHERE {only})", if desc { "DESC" } else { "ASC" }))?);
-                }
-                // (DuckDB's n greatest or least: `max(x, n)`, `arg_max(arg, val, n)`, a list of them, the first first)
-                ("max" | "min", 2) | ("max_by" | "arg_max" | "min_by" | "arg_min", 3) => {
-                    ensure!(f.over.is_none(), "{n}(…, n) OVER (…): the n greatest or least are an aggregate's, not a window's");
-                    let desc = n.starts_with("max") || n == "arg_max";
-                    let (x, by, many) = match a.len() {
-                        2 => (a[0].to_string(), a[0].to_string(), a[1].to_string()),
-                        _ => (a[0].to_string(), a[1].to_string(), a[2].to_string()),
-                    };
-                    let only = match &f.filter {
-                        Some(w) => format!("({w}) AND ({by}) IS NOT NULL"),
-                        None => format!("({by}) IS NOT NULL"),
-                    };
-                    *e = grouped(expr(&format!("array_slice(array_agg({x} ORDER BY {by} {}) FILTER (WHERE {only}), 1, {many})", if desc { "DESC" } else { "ASC" }))?);
+                // (DuckDB's `arg_max(arg, val)` (max_by, argmax; and the min's): the arg at the greatest val, the rows with a NULL
+                // arg or val left out; `arg_max_null` keeps a NULL arg, `arg_max_nulls_last` a NULL val too, sorted last. With an
+                // n, `arg_max(arg, val, n)` and `max(x, n)`, the n greatest, a list, the first first)
+                ("max" | "min", 2)
+                | ("max_by" | "arg_max" | "argmax" | "min_by" | "arg_min" | "argmin" | "arg_max_nulls_last" | "arg_min_nulls_last", 2 | 3)
+                | ("arg_max_null" | "arg_min_null", 2) => {
+                    let many = a.len() == 3 || matches!(n.as_str(), "max" | "min");
+                    let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
+                    ensure!(f.over.is_none(), "{n}(…) OVER (…): {window}");
+                    let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
+                    let (x, by) = (a[0].to_string(), if matches!(n.as_str(), "max" | "min") { a[0].to_string() } else { a[1].to_string() });
+                    let mut only: Vec<String> = f.filter.iter().map(|w| format!("({w})")).collect();
+                    if !n.ends_with("_nulls_last") {
+                        only.push(format!("({by}) IS NOT NULL"));
+                    }
+                    if x != by && !n.ends_with("_null") && !n.ends_with("_nulls_last") {
+                        only.push(format!("({x}) IS NOT NULL"));
+                    }
+                    let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
+                    let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
+                    *e = grouped(expr(&match many {
+                        true => format!("array_slice(array_agg({x} ORDER BY {order}){only}, 1, {})", a[a.len() - 1]),
+                        false => format!("first_value({x} ORDER BY {order}){only}"),
+                    })?);
                 }
                 ("string_split" | "str_split" | "split", 2) => f.name = ObjectName::from(vec![Ident::new("string_to_array")]),
                 // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
-                ("first", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
+                ("first" | "arbitrary", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
+                ("sum_no_overflow", 1) => f.name = ObjectName::from(vec![Ident::new("sum")]),
+                ("count_star", 0) => {
+                    f.name = ObjectName::from(vec![Ident::new("count")]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
+                    }
+                }
                 ("last", 1) => f.name = ObjectName::from(vec![Ident::new("last_value")]),
                 ("approx_count_distinct", 1) => f.name = ObjectName::from(vec![Ident::new("approx_distinct")]),
                 ("mode", 1) => f.name = ObjectName::from(vec![Ident::new("spark_mode")]), // (the most frequent value, the least of a tie)
@@ -3905,8 +3918,17 @@ mod tests {
             let mut e = expr(sql).unwrap();
             expression(&mut e).map(|_| e.to_string())
         };
-        assert_eq!(call("max(x, 2)").unwrap(), "array_slice(array_agg(x ORDER BY x DESC) FILTER (WHERE (x) IS NOT NULL), 1, 2)");
-        assert_eq!(call("arg_min(y, x, 3) FILTER (WHERE k > 1)").unwrap(), "array_slice(array_agg(y ORDER BY x ASC) FILTER (WHERE (k > 1) AND (x) IS NOT NULL), 1, 3)");
+        assert_eq!(call("max(x, 2)").unwrap(), "array_slice(array_agg(x ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL), 1, 2)");
+        assert_eq!(call("arg_min(y, x, 3) FILTER (WHERE k > 1)").unwrap(), "array_slice(array_agg(y ORDER BY x ASC NULLS LAST) FILTER (WHERE (k > 1) AND (x) IS NOT NULL AND (y) IS NOT NULL), 1, 3)");
+        // (DuckDB's arg_max leaves a NULL arg out too; arg_max_null keeps it, arg_max_nulls_last a NULL val too, last)
+        assert_eq!(call("argmax(y, x)").unwrap(), "first_value(y ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL AND (y) IS NOT NULL)");
+        assert_eq!(call("arg_min_null(y, x)").unwrap(), "first_value(y ORDER BY x ASC NULLS LAST) FILTER (WHERE (x) IS NOT NULL)");
+        assert_eq!(call("arg_max_nulls_last(y, x, 2)").unwrap(), "array_slice(array_agg(y ORDER BY x DESC NULLS LAST), 1, 2)");
+        assert_eq!(call("count_star() FILTER (WHERE k > 1)").unwrap(), "count(*) FILTER (WHERE k > 1)");
+        assert_eq!(call("arbitrary(k)").unwrap(), "first_value(k)");
+        assert_eq!(call("sum_no_overflow(k)").unwrap(), "sum(k)");
+        assert_eq!(call("group_concat(DISTINCT s, ';')").unwrap(), "string_agg(DISTINCT s, ';')");
+        assert_eq!(call("listagg(s)").unwrap(), "string_agg(s, ',')");
         assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("not a window's"));
         assert_eq!(call("max(x)").unwrap(), "max(x)");
         assert_eq!(call("first(id ORDER BY id)").unwrap(), "first_value(id ORDER BY id)");
