@@ -702,8 +702,10 @@ fn materialized(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
 }
 
 /// DuckDB's `STRUCT(a INTEGER, b VARCHAR)` as a type: `STRUCT<a INTEGER, b VARCHAR>`, the spelling GenericDialect reads. A
-/// STRUCT whose parenthesis opens on a name and then a word (a type's) is a type; the function `struct(a, b)` has a comma,
-/// an operator or AS after its first value.
+/// STRUCT whose parenthesis opens on a name and then a word is a type. The function `struct(a, b)` has a comma, an
+/// operator or AS after its first value, or a word that goes on with an expression (`struct(x IS NULL)`,
+/// `struct(ts AT TIME ZONE 'UTC')`) or begins one (`struct(CASE WHEN …)`, `struct(NOT x)`): those are values, not names
+/// (12-05 audit L5).
 fn struct_types(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     let mut edits = Vec::new();
     for i in 0..t.toks.len() {
@@ -713,7 +715,14 @@ fn struct_types(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
             continue;
         }
         let name = t.next(open);
-        let typed = matches!(t.toks.get(name), Some(Token::Word(_))) && matches!(t.toks.get(t.next(name)), Some(Token::Word(x)) if x.quote_style.is_none() && x.keyword != Keyword::AS);
+        use Keyword as K;
+        let begins = |k: Keyword| matches!(k, K::CASE | K::NOT | K::EXISTS | K::INTERVAL | K::CAST | K::TRY_CAST | K::ARRAY | K::DISTINCT);
+        let goes_on = |k: Keyword| {
+            matches!(k, K::AS | K::IS | K::AT | K::AND | K::OR | K::NOT | K::IN | K::LIKE | K::ILIKE | K::SIMILAR | K::BETWEEN | K::COLLATE | K::DIV
+                | K::REGEXP | K::RLIKE | K::XOR | K::ESCAPE | K::NOTNULL | K::OVERLAPS | K::OPERATOR)
+        };
+        let typed = matches!(t.toks.get(name), Some(Token::Word(n)) if n.quote_style.is_some() || !begins(n.keyword))
+            && matches!(t.toks.get(t.next(name)), Some(Token::Word(x)) if x.quote_style.is_none() && !goes_on(x.keyword) && !["glob", "isnull"].iter().any(|w| x.value.eq_ignore_ascii_case(w)));
         let mut depth = 0usize;
         let close = (open..t.toks.len()).find(|&j| {
             match t.toks[j] {
@@ -3187,7 +3196,7 @@ mod tests {
         assert_eq!(crate::codes::of(&call("struct_pack(1, b := 'x')").unwrap_err()), "42601");
         assert_eq!(call("count_if(k = 1)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
-        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('^(?:', '[pq]', ')$'))");
+        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('\\A(?:', '[pq]', ')\\z'))");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         assert!(wanted("SELECT max(x, 2) FROM t") && wanted("SELECT first(x) FROM t") && !wanted("SELECT max(x), min(y) FROM t") && !wanted("SELECT x FROM t ORDER BY x NULLS FIRST"));
     }
@@ -3199,6 +3208,11 @@ mod tests {
         assert_eq!(t("CREATE TABLE st (s STRUCT(a INTEGER, b VARCHAR(3)), n STRUCT(\"in\" STRUCT(c INT)))"), "CREATE TABLE st (s STRUCT<a INTEGER, b VARCHAR(3)>, n STRUCT<\"in\" STRUCT<c INT>>)");
         assert_eq!(t("SELECT struct(a, b), CAST(x AS STRUCT(a INT)) FROM t"), "SELECT struct(a, b), CAST(x AS STRUCT<a INT>) FROM t");
         assert_eq!(t("SELECT struct(a AS x) FROM t"), "SELECT struct(a AS x) FROM t");
+        // (a value that goes on, or begins, with a keyword is the function's, not a field's name: 12-05 audit L5)
+        for kept in ["SELECT struct(x IS NULL) FROM t", "SELECT struct(CASE WHEN x > 1 THEN 1 END) FROM t", "SELECT struct(ts AT TIME ZONE 'UTC') FROM t", "SELECT struct(NOT b) FROM t", "SELECT struct(y LIKE 'p%') FROM t"] {
+            assert_eq!(t(kept), kept);
+        }
+        assert_eq!(t("SELECT CAST(x AS STRUCT(key INTEGER, m mood, u UUID))"), "SELECT CAST(x AS STRUCT<key INTEGER, m mood, u UUID>)");
         let call = |sql: &str| {
             let mut e = expr(sql).unwrap();
             expression(&mut e).map(|_| e.to_string())
