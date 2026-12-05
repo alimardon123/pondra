@@ -4167,8 +4167,9 @@ def refreshed():
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
         "what follows it takes its rows back": follows,
-        "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS)
-            and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and "DISTINCT" in listed["kinds"]["reason"]
+        # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
+        "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
+            and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and listed["kinds"]["refresh"] == "incremental"
             and "twice" in listed["above"]["reason"] and "median()" in listed["by_tier"]["reason"] and "asked" in listed["asked"]["reason"]
             and sorted(listed["by_tier"]["follows"].split(", ")) == ["orders", "tiers"] and listed["by_tier"]["kind"] == "aggregate"
             and listed["price_med"]["follows"] == "prices" and "keyed" in listed["price_med"]["reason"],
@@ -19261,6 +19262,100 @@ def begin():
     info["txf"] = txf
     checks["a transaction's DROP TABLE, RENAME TO and DROP COLUMN take the table's comments and indexes along in its commit, as at once: gone with a dropped table or column, on the new name after a rename, none on a table made again under the old name; ROLLBACK leaves them (leader and follower)"] = \
         all(txf[d]["rolled"] and txf[d]["committed"] == txf[d]["wanted"] for d in ("leader", "follower"))
+    # (step 10, T11) CREATE INDEX in a transaction is the transaction's until COMMIT, as a CREATE TABLE is: a migration's tables and
+    # indexes land in one commit (another session sees neither until it; ROLLBACK leaves none, and the table count goes back); an
+    # index whose name another session took meanwhile refuses the COMMIT (42P07), writing nothing; IF NOT EXISTS of a taken name is
+    # a notice and nothing more; an index kept on a table the transaction drops goes with it. Leader and follower (the COMMIT goes to the leader).
+    t11 = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        cs = f"host=127.0.0.1 port={port} user=u dbname=lake"
+        def pgq(s):  # a read on this door's Postgres port
+            with psycopg.connect(cs, autocommit=True) as x:
+                return x.execute(s).fetchall()
+        names = lambda s: {"m": f"m_{s}", "p": f"p_{s}", "e": f"e_{s}", "ei": f"ei_{s}", "k": f"k_{s}", "d": f"d_{s}", "di": f"di_{s}"}
+        def listed(c, s):  # the indexes and the tables a session sees with a suffix
+            return (sorted(r[0] for r in c.execute(f"SELECT indexname FROM pg_indexes WHERE tablename LIKE '%{s}'").fetchall()),
+                    sorted(r[0] for r in c.execute(f"SELECT table_name FROM information_schema.tables WHERE table_name LIKE '%{s}'").fetchall()))
+        def migrate(c, s, seen, end):  # one migration: its tables, indexes and rows; `seen` runs before `end`, and gives what it saw
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {s['m']} (id SERIAL PRIMARY KEY, email TEXT)")
+            c.execute(f"CREATE INDEX ON {s['m']} (email)")
+            c.execute(f"CREATE INDEX {s['m']}_named ON {s['m']} (id, email)")
+            c.execute(f"CREATE TABLE {s['p']} (a INT)")
+            c.execute(f"CREATE INDEX ON {s['p']} (a)")
+            c.execute(f"INSERT INTO {s['m']} (email) VALUES ('x')")
+            c.execute(f"INSERT INTO {s['p']} VALUES (1)")
+            seen()
+            c.execute(end)
+        r = {}
+        n = names(f"t11_{door}_{tag}")  # (a suffix of its own: the blocks above end their names with the door and tag too)
+        with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
+            def inside():
+                r["own_inside"] = sorted(x[0] for x in c.execute(f"SELECT indexname FROM pg_indexes WHERE tablename LIKE '%t11_{door}_{tag}'").fetchall())
+                r["other_before"] = listed(o, f"t11_{door}_{tag}")
+            migrate(c, n, inside, "COMMIT")
+            r["other_after"] = listed(o, f"t11_{door}_{tag}")
+            r["rows"] = (sorted(x[0] for x in o.execute(f"SELECT email FROM {n['m']}").fetchall()), sorted(x[0] for x in o.execute(f"SELECT a FROM {n['p']}").fetchall()))
+        # (ROLLBACK: nothing is left, and the lake's table count goes back once the hidden table of a CREATE TABLE … AS's kind is let go)
+        rb = f"t11_{door}_{tag}_rb"
+        base = metrics_of(hp).get("pondra_tables")
+        with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
+            migrate(c, names(rb), lambda: None, "ROLLBACK")
+            r["rolled"] = listed(o, rb)
+        for _ in range(50):
+            if metrics_of(hp).get("pondra_tables") == base:
+                break
+            time.sleep(0.1)
+        r["rolled_count"] = metrics_of(hp).get("pondra_tables") == base
+        # (an index another session takes meanwhile: its COMMIT refused with 42P07, nothing written)
+        e = names(f"t11_{door}_{tag}_clash")
+        q(f"CREATE TABLE {e['e']} (a INT)", hp)
+        q(f"INSERT INTO {e['e']} VALUES (1)", hp)
+        with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {e['e']} VALUES (2)")
+            c.execute(f"CREATE INDEX {e['ei']} ON {e['e']} (a)")
+            o.execute(f"CREATE INDEX {e['ei']} ON {e['e']} (a)")
+            try:
+                c.execute("COMMIT")
+                r["clash"] = "committed"
+            except psycopg.Error as x:  # (not `err`: begin's helper of that name)
+                r["clash"] = x.sqlstate
+        r["clash_after"] = (sorted(x["a"] for x in q(f"SELECT a FROM {e['e']}", hp)), len(pgq(f"SELECT indexname FROM pg_indexes WHERE indexname = '{e['ei']}'")))
+        # (IF NOT EXISTS: a name the lake has, and one the transaction kept, are notices; nothing else is made)
+        notes = []
+        with psycopg.connect(cs, autocommit=True) as c:
+            c.add_notice_handler(lambda x: notes.append(x.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"CREATE INDEX IF NOT EXISTS {e['ei']} ON {e['e']} (a)")
+            c.execute(f"CREATE INDEX {e['k']} ON {e['e']} (a)")
+            c.execute(f"CREATE INDEX IF NOT EXISTS {e['k']} ON {e['e']} (a)")
+            c.execute("COMMIT")
+        r["if_not_exists"] = (sum("already exists" in x for x in notes), sorted(x[0] for x in pgq(f"SELECT indexname FROM pg_indexes WHERE tablename = '{e['e']}'")))
+        # (an index kept on a table the transaction drops: no index is left)
+        d = names(f"t11_{door}_{tag}_drop")
+        q(f"CREATE TABLE {d['d']} (a INT)", hp)
+        with psycopg.connect(cs, autocommit=True) as c:
+            c.execute("BEGIN")
+            c.execute(f"CREATE INDEX {d['di']} ON {d['d']} (a)")
+            c.execute(f"DROP TABLE {d['d']}")
+            c.execute("COMMIT")
+        r["dropped"] = (len(pgq(f"SELECT indexname FROM pg_indexes WHERE indexname = '{d['di']}'")), len(pgq(f"SELECT table_name FROM information_schema.tables WHERE table_name = '{d['d']}'")))
+        t11[door] = {"r": r, "n": n, "e": e}
+    info["t11"] = t11
+    want_idx = lambda n: sorted([f"{n['m']}_email_idx", f"{n['m']}_named", f"{n['m']}_pkey", f"{n['p']}_a_idx"])
+    def t11_ok(d):
+        r, n = t11[d]["r"], t11[d]["n"]
+        return r["own_inside"] == [f"{n['m']}_pkey"] and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
+            and r["rows"] == (["x"], [1])
+    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows its index from COMMIT, as the docs say"] = \
+        all(t11_ok(d) for d in ("leader", "follower"))
+    checks["… ROLLBACK leaves no table and no index, and the lake's table count goes back"] = \
+        all(t11[d]["r"]["rolled"] == ([], []) and t11[d]["r"]["rolled_count"] for d in ("leader", "follower"))
+    checks["… an index another session takes meanwhile refuses the COMMIT (42P07), and nothing is written: the row kept is not there, one index of the name"] = \
+        all(t11[d]["r"]["clash"] == "42P07" and t11[d]["r"]["clash_after"] == ([1], 1) for d in ("leader", "follower"))
+    checks["… IF NOT EXISTS of a name the lake has, and of one the transaction kept, is a notice and nothing more; an index kept on a table the transaction drops goes with it"] = \
+        all(t11[d]["r"]["if_not_exists"] == (2, sorted([t11[d]["e"]["ei"], t11[d]["e"]["k"]])) and t11[d]["r"]["dropped"] == (0, 0) for d in ("leader", "follower"))
     # (step 10, T8) CREATE TABLE … AS in a transaction is its own until COMMIT: its rows go to files at once, under a hidden name
     # nobody else reads, and its COMMIT names the table with the rest, in one commit. So a dbt run's `__dbt_tmp` is never seen,
     # and ROLLBACK, a failed statement or ROLLBACK TO leave no table, nor the hidden one (dropped after the answer: the lake's
@@ -19647,7 +19742,7 @@ def begin():
         unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
     a.kill(); b.kill()
     ok = all(checks.values())
-    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset}}, indent=1, default=str))
+    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t11": info.get("t11")}}, indent=1, default=str))
     if not ok:
         sys.exit(1)
 
@@ -23133,7 +23228,8 @@ def remembered():
     remembered under what it may read: it is told a table another user's remembered answer read isn't there (it holds
     no privilege on it), a user granted fewer columns is refused, a REVOKE is another key; and its key lookups are answered of the columns it may
     read. Each connection sends the answer in its own formats (text, binary) and parameters are part of the text a
-    prepared statement runs."""
+    prepared statement runs. An answer HTTP's Arrow kept is the port's, and the port's HTTP's: one cache for every
+    door (`Takes::KeptRows`)."""
     import psycopg
     lake = new_lake()
     pg = A.port + 10
@@ -23169,6 +23265,19 @@ def remembered():
     before = ran()
     after = b.execute(Q).fetchall()
     checks["after a commit the next ask runs again, with the new row, as HTTP answers it"] = ran() - before == 1 and after[0][0] == 335 and q(Q) == [{"n": 335, "s": after[0][1]}]
+
+    # 2b. One results cache for every door: an answer HTTP's Arrow kept is the port's, and the port's is HTTP's Arrow's.
+    Q2, Q3 = "SELECT count(*) AS n FROM r_t WHERE id % 3 = 2", "SELECT count(*) AS n FROM r_t WHERE id % 3 = 0"
+    before = ran()
+    s2 = raw_sql(A.port, Q2, fmt="arrow")[0]
+    p2 = b.execute(Q2).fetchall()
+    first = ran() - before
+    before = ran()
+    p3 = b.execute(Q3).fetchall()
+    s3 = raw_sql(A.port, Q3, fmt="arrow")[0]
+    second = ran() - before
+    info["HTTP's Arrow then the port, the port then HTTP's Arrow: runs"] = [first, second]
+    checks["one results cache for every door: what HTTP's Arrow answer kept is the port's, and the port's is HTTP's Arrow's (one run each)"] = (first, second) == (1, 1) and (s2, s3) == (200, 200) and p2 == p3 == [(333,)]
 
     # 3. In a transaction: its own write is read, never the remembered answer; outside, the committed one.
     a.execute("BEGIN")
@@ -27976,7 +28085,7 @@ def measures():
         ("CREATE VIEW bad3 AS SELECT o.status, sum(o.amount) AS MEASURE m FROM orders o LEFT JOIN customers c ON o.status = c.region", "not on a key"),
         ("CREATE VIEW bad4 AS SELECT o.status, sum(o.amount) AS MEASURE m FROM orders o LEFT JOIN orders o2 ON o.id = o2.id", "has no key"),
         ("CREATE VIEW bad5 AS SELECT a + 1 AS MEASURE b, b + 1 AS MEASURE a FROM orders", "refer to each other"),
-        ("CREATE MATERIALIZED VIEW bad6 AS SELECT sum(amount) AS MEASURE m FROM orders", "materialized view"),
+        ("CREATE MATERIALIZED VIEW bad6 AS SELECT status, sum(amount) AS MEASURE m FROM orders GROUP BY status", "GROUP BY"),
         ("CREATE VIEW bad7 (s, m) AS SELECT status, sum(amount) AS MEASURE m FROM orders", "not in a list"),
     ]
     refused = [http(s) for s, _ in refusals]
@@ -30034,7 +30143,9 @@ def sparksql():
                                     str(spark.sql("SELECT ts FROM zone_writes").collect()[0][0])],
                 "compared": [ts2.filter("ts >= '2024-03-01'").count(), ts2.filter(F.col("ts") >= "2024-03-01").count(),
                              ts2.filter(F.col("ts").between("2024-03-01", "2024-03-02")).count(), ts2.filter("ts >= DATE '2024-03-01'").count(),
-                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count()],
+                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count(),
+                             ts2.filter(F.col("ts") >= F.lit("2024-03-01").alias("d")).count(),
+                             ts2.filter(F.concat(F.lit("2024-03-"), F.lit("01")).alias("d") <= F.col("ts")).count()],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
                 # (from_xml, from_csv and their options' timeZone: the session's zone, as the wall-clock text is read in it)
                 # (each field's instant, its epoch seconds: how a struct's timestamp is shown is M8's)
@@ -30082,8 +30193,8 @@ def sparksql():
     checks["in the session's time zone, from_xml and from_csv read a TIMESTAMP's wall-clock text in it (F and spark.sql alike), as Spark's timeZone option defaults to the session's zone"] = \
         isinstance(sz, dict) and sz["from_xml"] == [1437584400] \
         and sz["from_csv"] == [1437584400, 1615717800, 1636273800] and sz["from_csv sql"] == [1437584400]
-    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4)"] = \
-        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1]
+    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4); an alias of either side changes nothing (12-05 audit L11)"] = \
+        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1, 1, 1]
     # (Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC; Spark 4 writes a DATE so, and text so
     # where its store assignment is LEGACY)
     checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES, INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3)"] = \

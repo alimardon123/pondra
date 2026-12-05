@@ -1428,8 +1428,9 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
     let marks = p.marks;
     let node = app.lake.node.clone(); // (its door closing ends the watch: `Drain::endless`)
     let lake = app.lake.clone();
+    let took = Arc::new(std::sync::Mutex::new(crate::follow::Held::default())); // (the last step's lines, held for the watches still to take them)
     let rows = crate::follow::steps(app.lake.clone(), name.clone(), after, kind).then(move |step| {
-        let (lake, name) = (lake.clone(), name.clone());
+        let (lake, name, took) = (lake.clone(), name.clone(), took.clone());
         async move {
             let crate::follow::Step { rows, from, to } = step?;
             // (written once for every watch at this step: `follow::Shared`; a table that moved a column in SQL's order)
@@ -1437,7 +1438,8 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
                 let (lake, name) = (lake.clone(), name.clone());
                 move || async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(ndjson(&sql_ordered(&lake, &name, rows).await?)?)) }
             };
-            let lines = lake.state::<crate::follow::Watched>()?.0.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
+            let (lines, held) = lake.state::<crate::follow::Watched>()?.0.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
+            *took.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = held;
             Ok::<_, anyhow::Error>(match marks && !lines.is_empty() {
                 true => bytes::Bytes::from([lines.as_ref(), format!("{{\"_after\":{to}}}\n").as_bytes()].concat()),
                 false => lines,
