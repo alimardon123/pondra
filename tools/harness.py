@@ -5694,7 +5694,7 @@ def changes():
     at once lose none; a retried job applies once. A row-by-row view and an adding-up one follow
     every change; the change feed (MCP `changes`, `/watch?changes=true`) replays to the same rows,
     each old version as it was; a spread query over the changed tables == one node. Keyed tables
-    keep a row's id through an UPDATE and a MERGE. What can't follow a change is refused."""
+    keep a row's id through an UPDATE and a MERGE. A view keeping a max or min works the groups a change touches out again; what can't follow is refused."""
     import deltalake
     lake, rnd = new_lake(), random.Random(19)
     env = {"PONDRA_PURGE_ROWS": "1"}
@@ -5870,13 +5870,26 @@ def changes():
     n_big = q("SELECT count(*) AS n, sum(v) AS s FROM big")[0]
     expect_n = sum(1 for i in range(1, 120001) if not (i % 20000 % 50 >= 45 or i % 20000 % 50 == 20))
     checks["spread over three nodes == one node, over the changed tables"] = all(a == b and ran for a, b, ran in spread) and n_big["n"] == expect_n
-    # views: what can't follow is refused; a view's table isn't changed by hand
-    q("CREATE MATERIALIZED VIEW top AS SELECT owner, max(bal) AS m FROM acct GROUP BY owner")
-    refused = [err("UPDATE acct SET bal = 0 WHERE id = 1"), err("UPDATE rich SET bal = 0"), err("UPDATE acct SET _row_id = 1"),
+    # views: a change under a view keeping a max goes through, and the view works the owners it touched out again
+    # (M18a), on any node, while tiering folds its table; a view's table isn't changed by hand
+    q("CREATE MATERIALIZED VIEW top AS SELECT owner, max(bal) AS m, min(bal) AS l, count(*) AS n FROM acct GROUP BY owner")
+    def tops():
+        out = {}
+        for o, b in model.values():
+            t = out.setdefault(o, [b, b, 0])
+            t[0], t[1], t[2] = max(t[0], b), min(t[1], b), t[2] + 1
+        return [{"owner": o, "m": t[0], "l": t[1], "n": t[2]} for o, t in sorted(out.items())]
+    under = []
+    for step in range(12):
+        rnd.choice([insert, update, reown, delete, merge])(rnd.randrange(3))
+        if step % 4 == 3:
+            under.append(until(lambda: q("SELECT owner, m, l, n FROM top ORDER BY owner", rnd.randrange(3)), tops(), 10) == tops())
+    refused = [err("UPDATE rich SET bal = 0"), err("UPDATE acct SET _row_id = 1"),
                err("MERGE INTO acct t USING (VALUES (1, 'x', 1.0), (1, 'y', 2.0)) AS s(id, owner, bal) ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal")]
     q("DROP MATERIALIZED VIEW top")
-    checks["refused: a change under a view keeping a max; a view's table; a system column; a MERGE matching a row twice"] = \
-        "view top (keeps a min or max)" in (refused[0] or "") and "view's" in (refused[1] or "") and all(refused[2:]) and until(table, want(), 10) == want()
+    checks["a change under a view keeping a max and a min goes through: the view == its query on every node, while tiering (M18a)"] = all(under)
+    checks["refused: a view's table; a system column; a MERGE matching a row twice"] = \
+        "view's" in (refused[0] or "") and all(refused[1:]) and until(table, want(), 10) == want()
     # keyed tables: an UPDATE keeps the row's id; MERGE updates, inserts and deletes
     q("CREATE TABLE kv (k BIGINT, v BIGINT, _deleted BOOLEAN, PRIMARY KEY (k))")
     q("INSERT INTO kv (k, v, _deleted) VALUES (1, 10, false), (2, 20, false)")
@@ -8318,8 +8331,8 @@ def rewrites():
     ids, rows it rewrote get new ones (Iceberg v2's rule: a delete and an insert); an overwrite
     with a filter (a delete's snapshot and an append's, in one commit); the files taken out gone
     after --retain-secs; the stale rule: a row still in the log when the writer read the table
-    gets it 409, and its DELETE, done again, takes that row too; refused by name: a change a view
-    of the table can't take back (`followers`: those it can). Schema changes (PyIceberg's update_schema): a column added, renamed, widened and
+    gets it 409, and its DELETE, done again, takes that row too; a change a view of the table
+    can't take back by itself (no count) goes through, the view working its groups out again. Schema changes (PyIceberg's update_schema): a column added, renamed, widened and
     dropped, each an ALTER TABLE; a required column added refused."""
     import deltalake, pyarrow as pa
     from pyiceberg.catalog import load_catalog
@@ -8365,8 +8378,9 @@ def rewrites():
     q("CHECKPOINT")
     until(lambda: _try(lambda: cat.load_table("default.s").scan().to_arrow().num_rows), 2, 20)
     followed = _raises_text(lambda: cat.load_table("default.s").delete("region = 'eu'"))
-    checks["refused by name: a change to a table a view follows that can't take it back (no count to drop the groups it empties)"] = "count(*)" in followed \
-        and q("SELECT count(*) AS n FROM s") == [{"n": 2}]
+    checks["a change to a table a view follows that can't take it back by itself (no count to drop the groups it empties): the view works its groups out again"] = \
+        followed == "" and q("SELECT count(*) AS n FROM s") == [{"n": 1}] \
+        and until(lambda: q("SELECT region, total FROM per_region ORDER BY region"), [{"region": "us", "total": 2.0}], 20) == [{"region": "us", "total": 2.0}]
     q("CREATE TABLE u (id INT, name VARCHAR) WITH (publish = 'iceberg')")
     q("INSERT INTO u VALUES (1, 'a')")
     q("CHECKPOINT")
@@ -10493,8 +10507,9 @@ def found():
     checks["UPDATE and DELETE on a merge table made by CREATE TABLE refused by name (not called a view's), 0A000"] = \
         all(a[0] != 200 and a[1] == "0A000" and ("merge tables combine rows per key" in a[2] or "is a merge table" in a[2]) and "is a view's" not in a[2]
             for a in (seen["merge_upd"], seen["merge_del"])) and total == [{"k": 1, "n": 6}]
-    # dbt's snapshots: a DELETE or UPDATE that matches no row changes nothing, so a view that can't take rows back (a sum
-    # with no count) doesn't refuse it; a MERGE that only inserts is followed; a column named *_deleted isn't _deleted.
+    # dbt's snapshots: a DELETE or UPDATE that matches no row changes nothing under a view that can't take rows back by itself
+    # (a sum with no count); a MERGE that only inserts is followed; a real take-back has the view work the group out again
+    # (M18a); a column named *_deleted isn't _deleted.
     q("CREATE TABLE snap (k BIGINT, v BIGINT)")
     q("INSERT INTO snap VALUES (1, 10), (2, 20)")
     q("CREATE MATERIALIZED VIEW snap_sum AS SELECT k, sum(v) AS v FROM snap GROUP BY k")
@@ -10503,12 +10518,11 @@ def found():
     seen["taken_back"] = answer("/sql", "DELETE FROM snap WHERE k = 1")
     seen["snap_sum"] = q("SELECT k, v FROM snap_sum ORDER BY k")
     seen["dbt_deleted"] = answer("/sql", "SELECT *, 'False' AS dbt_is_deleted FROM snap ORDER BY k")
-    checks["dbt's snapshots: a DELETE and an UPDATE matching no row change nothing (rows 0) under a view that can't take rows back; a MERGE that only inserts is followed; a real take-back still refused"] = \
+    checks["dbt's snapshots: a DELETE and an UPDATE matching no row change nothing (rows 0) under a view that can't take rows back; a MERGE that only inserts is followed; a real take-back has the view work the group out again"] = \
         all(a[0] == 200 and '"rows":0' in a[2].replace(" ", "") for a in seen["noop"]) and seen["merge_in"][0] == 200 \
-        and seen["taken_back"][0] != 200 and "count(*)" in seen["taken_back"][2] \
-        and seen["snap_sum"] == [{"k": 1, "v": 10}, {"k": 2, "v": 20}, {"k": 3, "v": 30}]
+        and seen["taken_back"][0] == 200 and seen["snap_sum"] == [{"k": 2, "v": 20}, {"k": 3, "v": 30}]
     checks["a column named dbt_is_deleted isn't a keyed table's _deleted: SELECT *, 'False' AS dbt_is_deleted answers"] = \
-        seen["dbt_deleted"][0] == 200 and len(json.loads(seen["dbt_deleted"][2])) == 3
+        seen["dbt_deleted"][0] == 200 and len(json.loads(seen["dbt_deleted"][2])) == 2
     # An UPDATE of a keyed table keeps the row's own _deleted: an updated row isn't deleted, so it stays NULL, not false.
     q("CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR)")
     q("INSERT INTO kv VALUES (1, 'a')")

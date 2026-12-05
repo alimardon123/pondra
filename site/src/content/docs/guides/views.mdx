@@ -206,7 +206,8 @@ view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
 
 `EXPLAIN CREATE MATERIALIZED VIEW` says how a view would be kept, and why, and makes nothing. Each row
 says one thing: `kept` (from each change, by key, or run whole, and why), `key` (the groups it keeps
-a row of), `refuses` (a change of its source it couldn't follow) and `check` (each of its checks).
+a row of), `changes` (how it follows an `UPDATE` or `DELETE` of its source when it can't take rows back),
+`refuses` (a change of its source it couldn't follow) and `check` (each of its checks).
 
 ```sql
 EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
@@ -217,7 +218,7 @@ EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
 plan_type  plan
 kept       from each change: a write's rows are worked into it in the write's own commit
 key        page: one row each, most (max) combined as they are read
-refuses    an UPDATE or DELETE of clicks: the view keeps a min or max
+changes    an UPDATE or DELETE of clicks: the groups it touches are worked out again in its own commit
 ```
 
 `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` also runs its query once over the rows there are now, and

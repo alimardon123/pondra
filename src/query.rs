@@ -83,9 +83,10 @@ async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, 
         anyhow::Ok(rows)
     }).collect();
     let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
+    // (a merge table's markers too: `TableMeta::reading`)
     let target = match meta {
-        Some(m) if sys => Some(crate::sys::with_sys(&m).schema()?),
-        Some(m) => Some(m.schema()?),
+        Some(m) if sys => Some(crate::sys::with_sys(&m).reading().schema()?),
+        Some(m) => Some(m.reading().schema()?),
         None => None,
     };
     let mut out = vec![];
@@ -326,9 +327,10 @@ pub async fn sources(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Table
         let files = meta.files.iter().collect::<Vec<_>>(); // (files outside the lake: no log, no hot columns)
         return Ok((None, if files.is_empty() { vec![] } else { vec![crate::ext::read(lake, ctx, &files, &meta.read_schema()?, spec, meta.outside.as_ref(), scope).await?] }));
     }
+    let meta = &*meta.reading(); // (a merge table's markers, `_reset`: its reads leave out what they mark, by `_ord`)
     let (schema, keyed, upsert) = (meta.read_schema()?, !meta.key.is_empty(), !meta.key.is_empty() && meta.merge.is_empty());
     let mut files = vec![];
-    if upsert {
+    if upsert || (keyed && meta.resets) {
         let mut by_ord: std::collections::BTreeMap<u64, Vec<&DataFile>> = Default::default();
         for f in &meta.files {
             by_ord.entry(f.ord).or_default().push(f);
@@ -434,7 +436,7 @@ fn union_all(parts: Vec<DataFrame>) -> Result<DataFrame> {
 }
 
 fn empty(ctx: &SessionContext, meta: &TableMeta) -> Result<DataFrame> {
-    let df = ctx.read_table(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?))?;
+    let df = ctx.read_table(Arc::new(MemTable::try_new(meta.reading().read_schema()?, vec![vec![]])?))?;
     Ok(if meta.key.is_empty() { df } else { df.with_column("_ord", lit(0u64))? })
 }
 
@@ -1128,7 +1130,7 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         _ => String::new(), // (two or more cluster_by columns: a Hilbert curve's order, `tier::latest`)
     };
     if !meta.merge.is_empty() {
-        let cols = meta.columns().map(|(c, t)| match meta.merge.get(c).map(String::as_str) {
+        let cols = meta.columns().filter(|(c, _)| *c != RESET).map(|(c, t)| match meta.merge.get(c).map(String::as_str) {
             Some("count") => format!("sum({}) AS {}", q(c), q(c)), // (partial counts add up)
             // (a DECIMAL's partial sums add up in the type the table keeps: DataFusion's sum of them is ten digits wider,
             // so a view's sum would take its type, and its average its places, from how many files it has)
@@ -1137,7 +1139,25 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
             None => q(c),
         });
         let live = if keep_deleted { String::new() } else { live(meta) }; // (windows past their TTL drop out; emptied groups too)
-        return format!("SELECT * FROM (SELECT {} FROM \"{raw_table}\" GROUP BY {key}){live}{order}", cols.collect::<Vec<_>>().join(", "));
+        if !meta.resets {
+            return format!("SELECT * FROM (SELECT {} FROM \"{raw_table}\" GROUP BY {key}){live}{order}", cols.collect::<Vec<_>>().join(", "));
+        }
+        // Markers (`_reset`, `views::rework`): a key's newest leaves out its rows up to that commit, and itself; a fold or a
+        // merge that keeps markers (`keep_deleted`) keeps it beside the row of what is past it, to leave out what older
+        // files hold.
+        // (each in brackets: the parser reads all that follows `IS NOT DISTINCT FROM` as its right side, ANDs too)
+        let on = meta.key.iter().map(|k| format!("(r.{} IS NOT DISTINCT FROM z.{})", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
+        let newest = format!("SELECT {key}, max({r}) AS \"__reset\" FROM \"{raw_table}\" WHERE {r} IS NOT NULL GROUP BY {key}", r = q(RESET));
+        let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR CAST(r.\"_ord\" / {} AS BIGINT) > z.\"__reset\")", 1u64 << crate::log::ORD_BITS, r = q(RESET));
+        let rows = format!("SELECT r.* FROM \"{raw_table}\" r LEFT JOIN ({newest}) z ON {on} WHERE {}", match keep_deleted {
+            true => format!("({past}) OR r.{r} = z.\"__reset\"", r = q(RESET)),
+            false => past,
+        });
+        let (marker, by) = match keep_deleted {
+            true => (format!(", max({r}) AS {r}", r = q(RESET)), format!(", {} IS NULL", q(RESET))),
+            false => (String::new(), String::new()),
+        };
+        return format!("SELECT * FROM (SELECT {}{marker} FROM ({rows}) GROUP BY {key}{by}){live}{order}", cols.collect::<Vec<_>>().join(", "));
     }
     let out = meta.columns().map(|(c, _)| q(c)).collect::<Vec<_>>().join(", ");
     let deleted = if keep_deleted { String::new() } else { live(meta) }; // (a partial merge keeps markers and expired rows)
@@ -1162,7 +1182,7 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
 /// per key — a single file, with nothing in the log after it — the "newest wins" window (or the
 /// merge GROUP BY) is skipped, so reads of a compacted table cost a plain scan.
 pub fn current_sql(meta: &TableMeta, raw_table: &str, logged: bool) -> String {
-    if meta.files.len() > 1 || logged {
+    if meta.files.len() > 1 || logged || meta.resets {
         return latest_sql(meta, raw_table, false, false);
     }
     let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
