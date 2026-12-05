@@ -119,10 +119,17 @@ mod tests {
     use datafusion::prelude::SessionConfig;
     use std::sync::Arc;
 
-    /// The one answer of `sql` as text, or None where it is NULL.
+    /// The one answer of `sql` as text, None where it is NULL, or the error's words.
     async fn text(sql: &str) -> Option<String> {
         let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
-        let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
+        let batches = match crate::engine::sql(&ctx, sql).await {
+            Ok(df) => df.collect().await.map_err(anyhow::Error::from),
+            Err(e) => Err(e),
+        };
+        let batches = match batches {
+            Ok(b) => b,
+            Err(e) => return Some(format!("error: {e}")),
+        };
         let column = batches[0].column(0).as_string::<i32>();
         (!column.is_null(0)).then(|| column.value(0).to_string())
     }
@@ -143,10 +150,10 @@ mod tests {
             ("DATE", "CAST('2020-01-01' AS DATE)"),
             ("TIMESTAMP", "to_timestamp_micros(1577836800000000)"), // (Pondra's TIMESTAMP; a bare session's CAST is DataFusion's, in ns)
             ("TIMESTAMP_NS", "to_timestamp_nanos(0)"),
-            ("TIMESTAMP WITH TIME ZONE", "CAST('2020-01-01' AS TIMESTAMPTZ)"),
+            ("TIMESTAMP WITH TIME ZONE", "arrow_cast(0, 'Timestamp(Microsecond, Some(\"UTC\"))')"), // (a bare session's TIMESTAMPTZ has no zone)
             ("TIME", "CAST('10:00' AS TIME)"),
             ("INTERVAL", "INTERVAL '1' DAY"),
-            ("BLOB", "CAST('a' AS BLOB)"),
+            ("BLOB", "CAST('a' AS BYTEA)"), // (the front writes BLOB as BYTEA)
             ("INTEGER[]", "CAST([1] AS INTEGER[])"),
             ("INTEGER[][]", "CAST([[1]] AS INTEGER[][])"),
             ("MAP(VARCHAR, INTEGER)", "map(['a'], [CAST(1 AS INTEGER)])"),
@@ -154,9 +161,14 @@ mod tests {
             ("\"NULL\"", "NULL"),
             ("INTEGER", "CAST(NULL AS INTEGER)"),
         ];
+        let mut wrong = Vec::new();
         for (want, value) in cases {
-            assert_eq!(text(&format!("SELECT typeof({value})")).await.as_deref(), Some(want), "typeof({value})");
+            let got = text(&format!("SELECT typeof({value})")).await;
+            if got.as_deref() != Some(want) {
+                wrong.push(format!("typeof({value}): {got:?}, not {want}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         assert_eq!(text("SELECT typeof(1)").await.as_deref(), Some("BIGINT"), "a literal's type is Pondra's");
     }
 
