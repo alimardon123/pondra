@@ -367,6 +367,27 @@ pub(crate) fn kept_since(meta: &TableMeta) -> Option<(u64, u64)> {
     }
 }
 
+/// When `AT (at => expr)` comes to, worked out now, for `what` (its words, for its errors): `ATTACH … AT`'s moment
+/// (`attach_at.rs`).
+pub(crate) async fn moment(lake: &Lake, what: &str, at: &str, expr: &str, scope: &crate::rights::Scope) -> Result<crate::attach_at::When> {
+    use crate::attach_at::When;
+    let spec = Spec { table: what.into(), at: at.into(), expr: expr.into(), within: None, query: None };
+    Ok(match when(lake, &spec, scope).await? {
+        At::Version(n) => When::Version(n),
+        At::Time(us) => When::Time(us),
+    })
+}
+
+/// Was the table `meta` is the entry of there at `when`? Not when it was made after it; one CREATE OR REPLACE made after
+/// it is, as the table it replaced (`was`), which `table` reads.
+pub(crate) fn there(meta: &TableMeta, when: crate::attach_at::When) -> bool {
+    let at = match when {
+        crate::attach_at::When::Version(n) => At::Version(n),
+        crate::attach_at::When::Time(us) => At::Time(us),
+    };
+    meta.in_place_of.is_some() || meta.made.is_none_or(|(v, ms)| !before(&at, v, ms))
+}
+
 /// When the query asked for: a version, or a time (TIMESTAMP, or OFFSET seconds from now).
 async fn when(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Result<At> {
     use datafusion::arrow::array::AsArray;
