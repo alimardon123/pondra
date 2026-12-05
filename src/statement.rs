@@ -109,10 +109,11 @@ enum Ran {
 
 /// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then a key lookup ahead of everything
 /// (`point_first`), one plain statement through the plain path (the front, its class, the gate, the point lookup of a
-/// text the front made one, the remembered answer, the run, its record), or anything else as a script whose statements
+/// text the front made one, the remembered answer, the run, its record), any other one statement as a script's statement is,
+/// its front expanded once (`one_statement`), or anything else as a script whose statements
 /// each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
-/// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
-/// (`codes::placed`), E1.
+/// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), a script's statement's
+/// (`codes::placed`), and one statement's as a plain statement's (`spanned`), E1.
 async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
@@ -122,17 +123,8 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
         return Ok(Ran::Plain(Some(answer)));
     }
     if req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
-        if let Some((sent, one)) = plain_of(app, &req.sql, &who.scope).await? {
-            if !crate::txn::open() {
-                crate::query::mark("request read and checked");
-                let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, &how, who.files, &who.scope, takes)).await; // (the audit log and history keep it as it was sent)
-                // (a place in its plan is one in the caller's text when no language read changed it, and the door and the
-                // front left the text as it came, or changed only its tree: E1)
-                return answer.map(Ran::Plain).map_err(|e| match as_sent {
-                    true => spanned(&req.sql, &sent, one.sent, e),
-                    false => e,
-                });
-            }
+        if let Some(ran) = one_statement(app, &req.sql, &how, &who, takes, as_sent).await? {
+            return Ok(ran);
         }
     }
     // A script sent without a session is one of its own while it runs: its SET, PREPARE, BEGIN
@@ -156,6 +148,50 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
         false => e,
     });
     Ok(Ran::Script(out?.whole().await?))
+}
+
+/// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
+/// expanded once (`front_of`): a transaction's word as it was sent (`routines::one`); a plain read through the plain
+/// path, outside a transaction audited as sent with its remembered answer (`query`), in one as the transaction takes a
+/// statement (`routines::guarded`): a locking read's rows (`txn::locked_read`), else `query` (a transaction's reads
+/// run here: `App::here_only_for`); any other statement as a script's statement is, under its text as sent
+/// (`authored::sent`), by `routines::one`. None: several statements, or an extension's statement, which the script
+/// runner takes. A plan's error says where it stood in `sql` as the plain path says it (`spanned`, E1).
+async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Takes<'_>, as_sent: bool) -> Result<Option<Ran>> {
+    let Some(sent) = single_statement(sql) else { return Ok(None) };
+    let job = || how.job.map(str::to_string);
+    if crate::text::control(&sent).is_some() {
+        crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
+        let answer = Box::pin(routines::one(app, &sent, who.clone(), job())).await?;
+        return Ok(Some(Ran::Script(answer.whole().await?)));
+    }
+    let Some(one) = front_of(app, &sent, &who.scope).await? else { return Ok(None) };
+    let plain = plain_statement(&one.text);
+    crate::query::mark("classified");
+    // (a place in its plan is one in the caller's text when no language read changed it, and the door and the front left
+    // the text as it came, or changed only its tree: E1)
+    let places = one.sent;
+    let place = |e: anyhow::Error| match as_sent {
+        true => spanned(sql, &sent, places, e),
+        false => e,
+    };
+    if plain && !crate::txn::open() {
+        crate::query::mark("request read and checked");
+        let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, how, who.files, &who.scope, takes)).await; // (the audit log and history keep it as it was sent)
+        return answer.map(|a| Some(Ran::Plain(a))).map_err(place);
+    }
+    crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
+    if plain {
+        let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sent, async {
+            match crate::txn::locked_read(app, &one.text, &who.scope).await? {
+                Some(rows) => Ok(Some(written(rows, takes, &app.lake)?.1)),
+                None => query(app, &one, how, who.files, &who.scope, takes).await,
+            }
+        });
+        return crate::authored::sent(&sent, read).await.map(|a| Some(Ran::Plain(a))).map_err(place);
+    }
+    let answer = crate::authored::sent(&sent, Box::pin(routines::one(app, &one.text, who.clone(), job()))).await.map_err(place)?;
+    Ok(Some(Ran::Script(answer.whole().await?)))
 }
 
 /// `e` with the spot it stood at in `sql`, the text its caller sent, when its plan says one: `text`, the statement as the
@@ -336,10 +372,10 @@ pub(crate) fn single_statement(sql: &str) -> Option<String> {
 }
 
 /// The second half, on the statement once its `$name`s and functions are expanded: none of a checkpoint, a procedure's
-/// CALL, a write, transaction control, a setting or several statements. Such a statement is answered from a read, and a
+/// CALL, a write, transaction control, a setting, a cursor's statement or several statements. Such a statement is answered from a read, and a
 /// `pondra sql` process leaves it to a guest that reads (`node::Guest::Reads`).
 pub(crate) fn plain_statement(one: &str) -> bool {
-    !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none()
+    !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
 }
 
 /// Does `sql` only read, as `pondra sql` asks it: one plain statement (`single_statement`, `plain_statement`), or an
@@ -434,17 +470,25 @@ impl Lookup {
 /// change or a write, which `run` runs whole. Flight plans a query from the second half without running it.
 pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(String, crate::front::Expanded)>> {
     let Some(sent) = single_statement(sql) else { return Ok(None) };
-    if crate::statements::claimed(&app.lake, &sent).await? {
-        return Ok(None); // (an installed extension's statement, which `routines::one` carries out: never a query to plan)
-    }
-    crate::query::mark("one statement");
-    let bound = crate::vars::bound(&sent)?;
-    let mut one = routines::expand_front(&app.lake, &bound, scope).await?; // (`$name`: the session's variables)
-    one.sent = one.sent.and(crate::codes::Places::of(&bound, &sent)); // (a variable's value in its place: a place in the text is no longer the caller's)
-    crate::query::mark("front");
+    let Some(one) = front_of(app, &sent, scope).await? else { return Ok(None) };
     let plain = plain_statement(&one.text);
     crate::query::mark("classified");
     Ok(plain.then_some((sent, one)))
+}
+
+/// `sent`, one statement (`single_statement`), as it runs: its `$name`s bound to the session's variables (`vars::bound`)
+/// and its front expanded (`routines::expand_front`), with where its places stand in `sent` (E1). None: an installed
+/// extension's statement, which `routines::one` carries out (never a query to plan).
+async fn front_of(app: &App, sent: &str, scope: &crate::rights::Scope) -> Result<Option<crate::front::Expanded>> {
+    if crate::statements::claimed(&app.lake, sent).await? {
+        return Ok(None);
+    }
+    crate::query::mark("one statement");
+    let bound = crate::vars::bound(sent)?;
+    let mut one = routines::expand_front(&app.lake, &bound, scope).await?; // (`$name`: the session's variables)
+    one.sent = one.sent.and(crate::codes::Places::of(&bound, sent)); // (a variable's value in its place: a place in the text is no longer the caller's)
+    crate::query::mark("front");
+    Ok(Some(one))
 }
 
 /// What a statement's answer will be, found without running it (`describe`).
@@ -488,7 +532,7 @@ async fn describe_in(app: &App, sql: &str, scope: &crate::rights::Scope) -> Resu
 /// transaction does. (What it takes is listed, not what it refuses, so a statement kind added later is refused until it
 /// is called a read.)
 pub(crate) fn is_write(sql: &str) -> bool {
-    routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some()))
+    routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
 }
 
 /// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
@@ -515,6 +559,9 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
             }
         }
     }
+    // (the Postgres door's rows, `KeptRows`, past `query::stream_bytes`, go to `told` as the plan makes them: each waits
+    // for the client as long as an idle session lives, so a portal suspended between Executes holds its answer until then)
+    let _armed = matches!(takes, Takes::KeptRows).then(|| crate::query::arm_rows(|| crate::env::secs("PONDRA_SESSION_IDLE_SECS")));
     // The program that started the node (`files`) has its answers remembered apart, run with its
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
@@ -872,5 +919,13 @@ mod tests {
         assert!(crate::codes::words(&alter).contains("a token is never changed"), "{alter:#}");
         assert!(super::refused("INSERT INTO t VALUES (1)").is_none());
         assert!(super::is_write("INSERT INTO t VALUES (1)"));
+    }
+
+    #[test]
+    fn a_cursors_statement_is_no_plain_query_and_no_write() {
+        for sql in ["DECLARE c CURSOR FOR SELECT 1", "DECLARE c CURSOR WITH HOLD FOR SELECT 1", "FETCH 2 FROM c", "MOVE 1 IN c", "CLOSE ALL"] {
+            assert!(!super::plain_statement(sql) && !super::is_write(sql), "{sql}");
+        }
+        assert!(super::plain_statement("SELECT 1") && !super::is_write("SELECT 1"));
     }
 }

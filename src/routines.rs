@@ -905,12 +905,20 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
         return Ok(done.answer());
     }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
-    // (the gate runs inside the audited statement, so a refusal there is audited and fails the transaction too: a write
-    // in a READ ONLY one (25006) leaves it failed, and the next statement gets 25P02)
-    let out = crate::audit::statement(app, by.as_ref(), sql, Box::pin(async move {
-        let busy = crate::txn::next(app, sql).await?; // (a failed transaction takes nothing but its end; READ COMMITTED reads the newest commit; the guard keeps the transaction busy while this runs)
-        crate::txn::began(busy.id(), one_or_locked(app, sql, who, job)).await // (the transaction it began in: a write that outlives it is refused, 25000)
-    }))
+    guarded(app, by.as_ref(), shows, sql, Box::pin(one_or_locked(app, sql, who, job))).await // (on the heap: procedures call procedures deep)
+}
+
+/// `f`, a statement `sql`, as a session's transaction takes one, audited as `sql` (`audit::statement`; the gate runs
+/// inside it, so a refusal there is audited and fails the transaction too: a write in a READ ONLY one (25006) leaves it
+/// failed, and the next statement gets 25P02). A failed transaction takes nothing but its end, READ COMMITTED reads the
+/// newest commit, and the transaction stays busy while `f` runs (`txn::next`); a write that outlives the transaction it
+/// began in is refused (25000, `txn::began`); an error fails the transaction it ran in (`txn::failed`, told as `shows`
+/// says). Every statement `one` runs, and a read `statement::run` runs in a transaction.
+pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, shows: bool, sql: &str, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let out = crate::audit::statement(app, by, sql, async move {
+        let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs)
+        crate::txn::began(busy.id(), f).await
+    })
     .await;
     if let Err(e) = &out {
         crate::txn::failed(&crate::codes::told(e, shows)); // (in a transaction: it fails with the statement)
