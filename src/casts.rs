@@ -748,4 +748,22 @@ mod tests {
             assert_eq!(got, want, "{sql}");
         }
     }
+
+    /// DuckDB's `MAP(K, V)` as a cast's type (`column_types::sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.
+    #[tokio::test]
+    async fn a_map_type_is_the_type_a_map_literal_has() {
+        use datafusion::arrow::array::Array as _;
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, answer) in [
+            ("SELECT arrow_typeof(CAST(MAP {'a': 1} AS MAP(VARCHAR, BIGINT))) = arrow_typeof(MAP {'a': 1})", "true"),
+            ("SELECT CAST(MAP {'a': 1} AS MAP(VARCHAR, INT))['a'] + 1", "2"),
+            ("SELECT CAST(MAP {1: MAP {'a': [1.5]}} AS MAP(INT, MAP(VARCHAR, DOUBLE[])))[1]['a'][1]", "1.5"),
+            ("SELECT CAST(NULL AS MAP(VARCHAR, INT))", "NULL"),
+        ] {
+            let batches = crate::engine::sql(&ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let c = batches[0].column(0);
+            let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
+            assert_eq!(got, answer, "{sql}");
+        }
+    }
 }
