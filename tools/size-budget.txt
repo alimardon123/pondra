@@ -40,4 +40,7 @@ linux-x64 170800000 61600000
 # them alone was 333.6 to 334.3 MB on its own base, 0 to 0.7 MB over main (1.8 MB for the six of its first car,
 # a17460f1, together), yet that car measured 339,985,728: 6.4 MB, the 16 codegen units inlining differently once they
 # are together (as on 11-09). Nothing in them is large; the shipped program is held by linux-x64 above. Again about 2%.
-linux-x64-release 347600000 101500000
+# 12-05, the train of six on 594211a1's main (run 47457238335): 347,176,336 bytes, its download 101,633,041, 133 KB past the
+# line; each PR alone about 100.1 MB to download (#1199's run 52a7ab80: 100,146,281). The car is 1.5 MB more, the 16 codegen
+# units inlining differently together, as on 11-09 and 12-01. Again about 2%.
+linux-x64-release 354500000 103500000
