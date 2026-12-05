@@ -59,6 +59,8 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::front::Trees>().add(tree_pass());
         r.section_mut::<crate::front::Trees>().add(calls_pass());
         r.section_mut::<crate::front::Trees>().add(crate::agent_checks::tree_pass());
+        #[cfg(feature = "lake")] // (a materialized view with measures keeps its grain's GROUP BY: M8)
+        r.section_mut::<crate::views::Keeps>().0.push(kept);
         ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
         #[cfg(feature = "lake")] // (SHOW CREATE is a node's: `objects.rs`)
         r.section_mut::<crate::objects::Publishers>().add(&crate::publish::MERMAID);
@@ -454,6 +456,23 @@ pub fn default_form(d: &Definition) -> Result<ast::Query> {
     // GROUP BY 1, ..., k over the dimensions; with none, there is no GROUP BY and one row in all.
     select.group_by = ast::GroupByExpr::Expressions((1..=d.dimensions.len()).map(position).collect(), vec![]);
     Ok(as_query(select))
+}
+
+/// What a materialized view with measures keeps (M8): its plain read, each dimension and measure worked out and grouped
+/// by its dimensions, its grain (`default_form`), which the GROUP BY view keeps from each change as any. None for a query
+/// with no measure. Shaped as a view with measures is (`shape`); a measure with AT (…) isn't taken yet.
+pub fn kept(sql: &str) -> Result<Option<String>> {
+    if !sql.contains(MARK) {
+        return Ok(None);
+    }
+    let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let [Statement::Query(query)] = stmts.as_slice() else { bail!("a view with measures is one SELECT") };
+    let Some(d) = Definition::of(query)? else { bail!("a materialized view's measures are in its own SELECT (… AS MEASURE m), not in a subquery") };
+    shape(&d, query)?;
+    if d.measures.iter().any(|(n, _)| crate::at::measure_holds_at(&d, n)) {
+        return Err(crate::codes::coded("0A000", "a measure with AT (…) in a materialized view isn't taken yet: make it a view with measures, and read it there"));
+    }
+    Ok(Some(default_form(&d)?.to_string()))
 }
 
 fn position(n: usize) -> Expr {
@@ -1223,16 +1242,16 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
 
 /// Rewrites the statements in place and returns whether anything changed. `view` finds a view with measures by the name a query
 /// gives it; `routine` says whether the lake has a function or macro of a name. CREATE VIEW (not materialized), CREATE MACRO and
-/// CREATE FUNCTION are stored as written: their queries are rewritten when read. A materialized view can't hold the alias yet.
+/// CREATE FUNCTION are stored as written: their queries are rewritten when read. A materialized view with measures is kept
+/// as written too: `views::Keeps` makes its GROUP BY (M8).
 pub fn rewrite_with(stmts: &mut [Statement], view: &dyn Fn(&ObjectName) -> Option<Arc<Definition>>, routine: &dyn Fn(&str) -> bool) -> Result<bool> {
     let mut rewrite = Rewrite { view, routine, changed: false, passes: vec![] };
     for stmt in stmts.iter_mut() {
         let stored = match stmt {
             Statement::CreateMacro { .. } | Statement::CreateFunction(_) => true,
             Statement::CreateView(v) => {
-                ensure!(!(v.materialized && has_marks(&v.query)), "AS MEASURE in a materialized view isn't taken yet: make a view with measures, and a materialized view of MEASURE(...) over it");
                 ensure!(v.columns.is_empty() || !has_marks(&v.query), "a view with measures names its columns in its SELECT (... AS name, ... AS MEASURE name), not in a list after its name");
-                !v.materialized
+                !v.materialized || has_marks(&v.query)
             }
             _ => false,
         };
@@ -1869,5 +1888,15 @@ mod tests {
         let d = Definition::parse(&stored(asof)).expect("parses").expect("has measures");
         joins_checked(&d, &no_keys).expect("ASOF needs no key");
         shaped(asof).expect("ASOF is a join a view with measures takes");
+    }
+
+    /// A materialized view with measures keeps its grain's GROUP BY: each measure worked out, grouped by the dimensions (M8).
+    #[test]
+    fn a_materialized_view_keeps_its_grain() {
+        let joined = stored("SELECT o.day, c.region, sum(o.amount) AS MEASURE revenue, count(*) AS MEASURE orders, revenue / orders AS MEASURE per_order FROM orders o JOIN customers c ON o.customer = c.id");
+        assert_eq!(kept(&joined).expect("kept").as_deref(), Some("SELECT o.day AS day, c.region AS region, sum(o.amount) AS revenue, count(*) AS orders, (sum(o.amount)) / (count(*)) AS per_order FROM orders o JOIN customers c ON o.customer = c.id GROUP BY 1, 2"));
+        assert_eq!(kept("SELECT a, sum(b) FROM t GROUP BY a").expect("no measure"), None);
+        let no_group = kept(&stored("SELECT region, sum(amount) AS MEASURE r FROM sold GROUP BY region")).expect_err("a GROUP BY is refused");
+        assert!(format!("{no_group:#}").contains("has no GROUP BY"), "{no_group:#}");
     }
 }

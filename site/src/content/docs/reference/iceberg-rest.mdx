@@ -131,6 +131,10 @@ the snapshot and filter, and the node answers with the files to read. The client
   and its pages read them once, and each plan prunes them by its own filter in memory. They count against the
   node's memory, which takes them back when queries need it.
 - **An incremental scan (`start-snapshot-id`) is refused.** Plan each snapshot's scan instead.
+- **With `PONDRA_ICEBERG_FILES=asked`, a commit writes no manifest list or metadata file.** The node writes a
+  version's list and metadata when a client first loads that version, so clients that plan on the server never
+  cause them. Every node writes the same bytes, so two loads at once write one object. Leave it at `round` when
+  an engine reads the table's folder itself (Snowflake, Athena, DuckDB's `iceberg_scan`).
 
 To plan on the client, as before, set the client's own `scan-planning-mode` to `client`. It reads the
 same rows:
