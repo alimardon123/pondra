@@ -703,9 +703,14 @@ transaction's. Other sessions' writes to it meanwhile land, and are renamed with
 drops or renames it, or takes its new name, first, the `COMMIT` is refused with `40001`.
 
 A `CREATE TABLE` of a table that publishes (to Delta or Iceberg) runs at once.
+A non-unique `CREATE INDEX` in a transaction is the transaction's until `COMMIT`, as a `CREATE TABLE` is: `COMMIT` writes it
+with the rest, in one commit, and `ROLLBACK` leaves none. Its name is fixed when it runs (Postgres's `{table}_{columns}_idx`,
+then `1`, `2`… if none is written and one is taken), and `COMMIT` is refused with `42P07` if another session took the name
+meanwhile. Other sessions see it from `COMMIT`, and so do the transaction's own catalog listings (`pg_indexes`,
+`SHOW CREATE INDEX`), which Postgres shows inside the transaction.
 The rest of DDL isn't part of a transaction yet: `CREATE OR REPLACE TABLE`, `CREATE TABLE … LIKE` or
 `CLONE`, `SET NOT NULL`, the `ALTER`s of the table itself
-(keys, constraints, options), a view's rename, views and the rest each
+(keys, constraints, options), a view's rename, `CREATE UNIQUE INDEX`, `ALTER INDEX` and `DROP INDEX`, views and the rest each
 run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:
 

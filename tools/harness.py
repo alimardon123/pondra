@@ -19262,6 +19262,100 @@ def begin():
     info["txf"] = txf
     checks["a transaction's DROP TABLE, RENAME TO and DROP COLUMN take the table's comments and indexes along in its commit, as at once: gone with a dropped table or column, on the new name after a rename, none on a table made again under the old name; ROLLBACK leaves them (leader and follower)"] = \
         all(txf[d]["rolled"] and txf[d]["committed"] == txf[d]["wanted"] for d in ("leader", "follower"))
+    # (step 10, T11) CREATE INDEX in a transaction is the transaction's until COMMIT, as a CREATE TABLE is: a migration's tables and
+    # indexes land in one commit (another session sees neither until it; ROLLBACK leaves none, and the table count goes back); an
+    # index whose name another session took meanwhile refuses the COMMIT (42P07), writing nothing; IF NOT EXISTS of a taken name is
+    # a notice and nothing more; an index kept on a table the transaction drops goes with it. Leader and follower (the COMMIT goes to the leader).
+    t11 = {}
+    for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
+        cs = f"host=127.0.0.1 port={port} user=u dbname=lake"
+        def pgq(s):  # a read on this door's Postgres port
+            with psycopg.connect(cs, autocommit=True) as x:
+                return x.execute(s).fetchall()
+        names = lambda s: {"m": f"m_{s}", "p": f"p_{s}", "e": f"e_{s}", "ei": f"ei_{s}", "k": f"k_{s}", "d": f"d_{s}", "di": f"di_{s}"}
+        def listed(c, s):  # the indexes and the tables a session sees with a suffix
+            return (sorted(r[0] for r in c.execute(f"SELECT indexname FROM pg_indexes WHERE tablename LIKE '%{s}'").fetchall()),
+                    sorted(r[0] for r in c.execute(f"SELECT table_name FROM information_schema.tables WHERE table_name LIKE '%{s}'").fetchall()))
+        def migrate(c, s, seen, end):  # one migration: its tables, indexes and rows; `seen` runs before `end`, and gives what it saw
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {s['m']} (id SERIAL PRIMARY KEY, email TEXT)")
+            c.execute(f"CREATE INDEX ON {s['m']} (email)")
+            c.execute(f"CREATE INDEX {s['m']}_named ON {s['m']} (id, email)")
+            c.execute(f"CREATE TABLE {s['p']} (a INT)")
+            c.execute(f"CREATE INDEX ON {s['p']} (a)")
+            c.execute(f"INSERT INTO {s['m']} (email) VALUES ('x')")
+            c.execute(f"INSERT INTO {s['p']} VALUES (1)")
+            seen()
+            c.execute(end)
+        r = {}
+        n = names(f"t11_{door}_{tag}")  # (a suffix of its own: the blocks above end their names with the door and tag too)
+        with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
+            def inside():
+                r["own_inside"] = sorted(x[0] for x in c.execute(f"SELECT indexname FROM pg_indexes WHERE tablename LIKE '%t11_{door}_{tag}'").fetchall())
+                r["other_before"] = listed(o, f"t11_{door}_{tag}")
+            migrate(c, n, inside, "COMMIT")
+            r["other_after"] = listed(o, f"t11_{door}_{tag}")
+            r["rows"] = (sorted(x[0] for x in o.execute(f"SELECT email FROM {n['m']}").fetchall()), sorted(x[0] for x in o.execute(f"SELECT a FROM {n['p']}").fetchall()))
+        # (ROLLBACK: nothing is left, and the lake's table count goes back once the hidden table of a CREATE TABLE … AS's kind is let go)
+        rb = f"t11_{door}_{tag}_rb"
+        base = metrics_of(hp).get("pondra_tables")
+        with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
+            migrate(c, names(rb), lambda: None, "ROLLBACK")
+            r["rolled"] = listed(o, rb)
+        for _ in range(50):
+            if metrics_of(hp).get("pondra_tables") == base:
+                break
+            time.sleep(0.1)
+        r["rolled_count"] = metrics_of(hp).get("pondra_tables") == base
+        # (an index another session takes meanwhile: its COMMIT refused with 42P07, nothing written)
+        e = names(f"t11_{door}_{tag}_clash")
+        q(f"CREATE TABLE {e['e']} (a INT)", hp)
+        q(f"INSERT INTO {e['e']} VALUES (1)", hp)
+        with psycopg.connect(cs, autocommit=True) as c, psycopg.connect(cs, autocommit=True) as o:
+            c.execute("BEGIN")
+            c.execute(f"INSERT INTO {e['e']} VALUES (2)")
+            c.execute(f"CREATE INDEX {e['ei']} ON {e['e']} (a)")
+            o.execute(f"CREATE INDEX {e['ei']} ON {e['e']} (a)")
+            try:
+                c.execute("COMMIT")
+                r["clash"] = "committed"
+            except psycopg.Error as x:  # (not `err`: begin's helper of that name)
+                r["clash"] = x.sqlstate
+        r["clash_after"] = (sorted(x["a"] for x in q(f"SELECT a FROM {e['e']}", hp)), len(pgq(f"SELECT indexname FROM pg_indexes WHERE indexname = '{e['ei']}'")))
+        # (IF NOT EXISTS: a name the lake has, and one the transaction kept, are notices; nothing else is made)
+        notes = []
+        with psycopg.connect(cs, autocommit=True) as c:
+            c.add_notice_handler(lambda x: notes.append(x.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"CREATE INDEX IF NOT EXISTS {e['ei']} ON {e['e']} (a)")
+            c.execute(f"CREATE INDEX {e['k']} ON {e['e']} (a)")
+            c.execute(f"CREATE INDEX IF NOT EXISTS {e['k']} ON {e['e']} (a)")
+            c.execute("COMMIT")
+        r["if_not_exists"] = (sum("already exists" in x for x in notes), sorted(x[0] for x in pgq(f"SELECT indexname FROM pg_indexes WHERE tablename = '{e['e']}'")))
+        # (an index kept on a table the transaction drops: no index is left)
+        d = names(f"t11_{door}_{tag}_drop")
+        q(f"CREATE TABLE {d['d']} (a INT)", hp)
+        with psycopg.connect(cs, autocommit=True) as c:
+            c.execute("BEGIN")
+            c.execute(f"CREATE INDEX {d['di']} ON {d['d']} (a)")
+            c.execute(f"DROP TABLE {d['d']}")
+            c.execute("COMMIT")
+        r["dropped"] = (len(pgq(f"SELECT indexname FROM pg_indexes WHERE indexname = '{d['di']}'")), len(pgq(f"SELECT table_name FROM information_schema.tables WHERE table_name = '{d['d']}'")))
+        t11[door] = {"r": r, "n": n, "e": e}
+    info["t11"] = t11
+    want_idx = lambda n: sorted([f"{n['m']}_email_idx", f"{n['m']}_named", f"{n['m']}_pkey", f"{n['p']}_a_idx"])
+    def t11_ok(d):
+        r, n = t11[d]["r"], t11[d]["n"]
+        return r["own_inside"] == [f"{n['m']}_pkey"] and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
+            and r["rows"] == (["x"], [1])
+    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows its index from COMMIT, as the docs say"] = \
+        all(t11_ok(d) for d in ("leader", "follower"))
+    checks["… ROLLBACK leaves no table and no index, and the lake's table count goes back"] = \
+        all(t11[d]["r"]["rolled"] == ([], []) and t11[d]["r"]["rolled_count"] for d in ("leader", "follower"))
+    checks["… an index another session takes meanwhile refuses the COMMIT (42P07), and nothing is written: the row kept is not there, one index of the name"] = \
+        all(t11[d]["r"]["clash"] == "42P07" and t11[d]["r"]["clash_after"] == ([1], 1) for d in ("leader", "follower"))
+    checks["… IF NOT EXISTS of a name the lake has, and of one the transaction kept, is a notice and nothing more; an index kept on a table the transaction drops goes with it"] = \
+        all(t11[d]["r"]["if_not_exists"] == (2, sorted([t11[d]["e"]["ei"], t11[d]["e"]["k"]])) and t11[d]["r"]["dropped"] == (0, 0) for d in ("leader", "follower"))
     # (step 10, T8) CREATE TABLE … AS in a transaction is its own until COMMIT: its rows go to files at once, under a hidden name
     # nobody else reads, and its COMMIT names the table with the rest, in one commit. So a dbt run's `__dbt_tmp` is never seen,
     # and ROLLBACK, a failed statement or ROLLBACK TO leave no table, nor the hidden one (dropped after the answer: the lake's
@@ -19648,7 +19742,7 @@ def begin():
         unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
     a.kill(); b.kill()
     ok = all(checks.values())
-    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset}}, indent=1, default=str))
+    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t11": info.get("t11")}}, indent=1, default=str))
     if not ok:
         sys.exit(1)
 
