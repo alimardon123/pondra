@@ -206,3 +206,17 @@ NULL 3
 
 statement error 0A000 TRY_CAST
 SELECT TRY(1 + 1) AS a
+
+# DuckDB's unnest of a STRUCT: its fields as columns named by them (a, b), an alias of the item left out
+statement ok
+CREATE TABLE ust AS SELECT 1 AS id, {'a': 1, 'b': 'x'} AS s
+
+query IIT
+SELECT id, unnest(s) AS q FROM ust
+----
+1 1 x
+
+query II
+SELECT unnest({'a': 1, 'b': 2})
+----
+1 2
