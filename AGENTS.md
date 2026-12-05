@@ -3394,7 +3394,10 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    (`rework_rows`: `rerun::after_writes` keyed by `_row_id`, the ids carried through the query): the rows it holds of
    them go to `{view}$deleted` by the versions read from its table, never a version guessed from the source's, and
    their rows now take their place. A row view of it carries those ids on. An outer join or a subquery keeps the lookup
-   as each write arrives (ADR-059 §2). `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
+   as each write arrives (ADR-059 §2), except a LEFT JOIN of other tables to its source (M18d): each row still holds one
+   source row, and a write to the other table works out the source rows its written rows join, before or after
+   (`rerun::matched_through`: that join made inner, the filters above it left out). Whether a view's joins are plain is
+   read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
    joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`

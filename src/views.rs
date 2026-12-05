@@ -1029,7 +1029,10 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     }
     // (the tables a GROUP BY view joins, or a row view over inner joins: a write to one works the groups, or the source
     // rows, it touches out again, M18b, M18c)
-    let rows = meta.merge.is_empty() && crate::rerun::plain_joins(&plan);
+    let rows = meta.merge.is_empty() && match crate::rerun::shape(lake, &planned, &source, None, scope).await? {
+        Some(p) => crate::rerun::plain_joins(&p, Some(&source)),
+        None => false,
+    };
     let looks_up = joined(lake, name, written, &source, &meta, plain && !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids), rows).await?;
     if !looks_up.is_empty() {
         crate::format::require(lake, crate::format::RESETS, "a view that joins tables").await?;
@@ -2061,7 +2064,7 @@ pub(crate) async fn unfollowable(lake: &Lake, v: &View, meta: &TableMeta, append
         _ if v.rerun.is_some() => None, // (it works the groups a change touches out again)
         _ if !append => None,
         _ if !v.looks_up.is_empty() => None, // (a GROUP BY view of the tables it joins: the groups a change touches are worked out again, M18b)
-        _ if meta.merge.is_empty() && !v.ids => Some("isn't row by row over the table alone or its inner joins (an outer join, a subquery, …), or was made before Pondra could follow it: make it again"),
+        _ if meta.merge.is_empty() && !v.ids => Some("isn't row by row over the table alone or its joins to it (a FULL JOIN, a subquery, …), or was made before Pondra could follow it: make it again"),
         _ if meta.merge.is_empty() => None,
         _ if !alone(&plan(lake, v).await?, true) => Some("reads other tables too"),
         _ => None, // (what it can't subtract, the change works out again in its commit: `subtracts`, `rework`)
@@ -2700,7 +2703,12 @@ impl Streamed {
     async fn run(self, app: &crate::app::App, seq: &crate::log::Sequencer, log: &crate::log::Log) -> Result<Option<Filled>> {
         let lake = &app.lake;
         let Streamed { name, v, meta, sql, upto, producer, node } = self;
-        let (files, failed, rejected) = match spread(app, &name, &v, upto, &node).await {
+        // (a row view of the tables it joins carries its source rows' ids, as `written` writes them: M18c)
+        let spread_files = match by_source(&v, &meta) {
+            true => None,
+            false => spread(app, &name, &v, upto, &node).await,
+        };
+        let (files, failed, rejected) = match spread_files {
             Some(files) => (files, vec![], vec![]), // (no expectations: `spread` takes only a view without them)
             None => written(lake, &name, &v, &meta, &sql, upto, &node).await?,
         };
@@ -2734,8 +2742,11 @@ impl Streamed {
 async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str, upto: u64, node: &crate::rights::Scope) -> Result<(Vec<crate::store::DataFile>, Vec<RecordBatch>, Vec<RecordBatch>)> {
     use futures::StreamExt;
     // (the source as `fill_one` reads it, at `upto`; a view that isn't row by row reads it without its system columns, as
-    // `over` gives them. The view's query itself is planned as `fresh::run` plans it: the other tables it reads as they are)
-    let sql = match v.ids {
+    // `over` gives them. The view's query itself is planned as `fresh::run` plans it: the other tables it reads as they are.
+    // A row view of the tables it joins keeps its source rows' ids from the start, as each write's rows give them: else a
+    // write to a joined table, taking back the rows of the source rows it touches, would find none of the filled ones, 12-05)
+    let ids = v.ids || by_source(v, meta);
+    let sql = match ids {
         true => sql.to_string(),
         false => format!("SELECT * FROM {} WHERE \"{}\" <= {upto}", crate::write::sql_name(&v.source), crate::text::VERSION),
     };
@@ -2743,7 +2754,7 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
     let ctx = session_for(lake, &v.sql, &v.source, None, node).await?;
     ctx.register_table(crate::query::table_ref(&v.source), rows.into_view())?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?;
-    let (df, target) = match v.ids {
+    let (df, target) = match ids {
         false => (df, meta.schema()?),
         true => {
             let ids = vec![(crate::text::ROW_ID.to_string(), "Int64".to_string()), crate::sys::columns()[2].clone(), (crate::text::VERSION.into(), "Int64".into())];
@@ -2874,15 +2885,11 @@ pub(crate) fn carry(plan: LogicalPlan, names: &[&str], source: &str) -> Result<L
     use datafusion::common::tree_node::{Transformed, TreeNode};
     let of = crate::query::table_ref(source);
     fn go(plan: LogicalPlan, names: &[&str], of: &datafusion::common::TableReference) -> datafusion::common::Result<(LogicalPlan, bool)> {
-        if let LogicalPlan::TableScan(s) = &plan {
-            let t = &s.table_name;
-            let read = t.table() == of.table() && match (t.schema(), of.schema()) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            };
+        if let LogicalPlan::TableScan(_) = &plan {
+            let read = crate::rerun::names(&plan, of);
             return Ok((plan, read));
         }
-        let mut above = false;
+        let mut above = crate::rerun::names(&plan, of); // (the source's own plan, inlined: its alias)
         let plan = plan.map_children(|c| {
             let (c, read) = go(c, names, of)?;
             above |= read;

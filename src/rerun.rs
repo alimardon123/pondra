@@ -1932,7 +1932,15 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     };
     let view = |p: &LogicalPlan| -> Arc<dyn datafusion::catalog::TableProvider> { Arc::new(ViewTable::new(p.clone(), None)) };
     let now = with(after.iter().map(|(w, _, a, ..)| (w.table.clone(), view(a))).collect()).await?;
-    let plain = plain_joins(now.logical_plan());
+    // (read off the view's own shape: `now`'s plan holds each written table's rows then and now inlined, a union)
+    let plain = match shape(lake, &sql, &v.source, Some(at), scope).await? {
+        Some(p) => plain_joins(&p, (!carried.is_empty()).then_some(v.source.as_str())),
+        None => false,
+    };
+    #[cfg(test)]
+    if !plain {
+        WHOLE.lock().unwrap().insert(format!("{}/{target}", lake.url));
+    }
     let mut touched: Vec<RecordBatch> = vec![];
     if plain {
         for (w, schema, _, _, old, new) in &after {
@@ -1942,7 +1950,11 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             }
             let mut read: Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> = vec![(w.table.clone(), Arc::new(MemTable::try_new(schema.clone(), vec![rows])?))];
             read.extend(after.iter().filter(|(o, ..)| o.table != w.table).map(|(o, _, _, both, ..)| (o.table.clone(), view(both))));
-            let df = with(read).await?;
+            let mut df = with(read).await?;
+            if !carried.is_empty() && w.table != v.source {
+                let (state, plan) = df.into_parts();
+                df = DataFrame::new(state, matched_through(plan, &w.table)?.0);
+            }
             touched.extend(df.select(keys.iter().map(|k| ident(k)).collect::<Vec<_>>())?.distinct()?.collect().await?);
         }
     } else {
@@ -1984,8 +1996,10 @@ fn live(b: &RecordBatch) -> Result<RecordBatch> {
 
 /// Is a view's plan one GROUP BY (under projections alone: no HAVING), or none (a row view, M18c), over inner joins,
 /// filters and projections of its tables, with no subquery: then each output row a write changes holds a written row
-/// (`after_writes`).
-pub(crate) fn plain_joins(plan: &LogicalPlan) -> bool {
+/// (`after_writes`). `rows_of`: a row view kept by its source's row ids (M18c), which may also LEFT JOIN other tables to
+/// its source (M18d): each of its rows still holds exactly one source row, and the ones a write to another table changes
+/// are those its written rows join (`matched_through`).
+pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
     use datafusion::common::tree_node::TreeNode;
     let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
     let mut top = plan;
@@ -2002,12 +2016,85 @@ pub(crate) fn plain_joins(plan: &LogicalPlan) -> bool {
     let below = input.exists(|p| {
         let node = match p {
             LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
-            LogicalPlan::Join(j) => j.join_type == JoinType::Inner,
+            LogicalPlan::Join(j) => j.join_type == JoinType::Inner || rows_of.is_some_and(|s| match j.join_type {
+                JoinType::Left => scans(&j.left, s) && !scans(&j.right, s),
+                JoinType::Right => scans(&j.right, s) && !scans(&j.left, s),
+                _ => false,
+            }),
             _ => false,
         };
         Ok(!node || p.expressions().iter().any(subquery))
     });
     !top.expressions().iter().any(subquery) && matches!(below, Ok(false))
+}
+
+/// Does `plan` read table `table`: a scan of it, or a view of it the plan inlined (DataFusion names it as the table)?
+pub(crate) fn scans(plan: &LogicalPlan, table: &str) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    let of = crate::query::table_ref(table);
+    plan.exists(|p| Ok(names(p, &of))).unwrap_or(true)
+}
+
+/// Is `p` a scan of table `of`, or the alias of its plan inlined?
+pub(crate) fn names(p: &LogicalPlan, of: &datafusion::common::TableReference) -> bool {
+    let named = |t: &datafusion::common::TableReference| t.table() == of.table() && match (t.schema(), of.schema()) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    match p {
+        LogicalPlan::TableScan(s) => named(&s.table_name),
+        LogicalPlan::SubqueryAlias(a) => named(&a.alias),
+        _ => false,
+    }
+}
+
+/// A view's query planned over an empty table of the columns of each table it reads: its shape alone, which `plain_joins`
+/// reads. A lake's table is planned as the query over its files and log, and `after_writes` reads a written one as its
+/// rows then and now; DataFusion inlines each such plan where it scans it, so read off the real plan no view of a join was
+/// ever plain, and each write worked its view out whole (12-05). None when it reads anything but this lake's tables.
+pub(crate) async fn shape(lake: &Lake, sql: &str, source: &str, at: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<LogicalPlan>> {
+    let (read, elsewhere) = reads(lake, sql, source).await?;
+    if elsewhere {
+        return Ok(None);
+    }
+    let ctx = session_for(lake, sql, "", at, scope).await?;
+    for t in &read {
+        let Some(m) = lake.cat.get::<TableMeta>(&table_key(t)).await? else { return Ok(None) };
+        let empty = datafusion::datasource::MemTable::try_new(crate::answer::schema(&m.sql_columns())?, vec![vec![]])?;
+        let _ = ctx.deregister_table(table_ref(t));
+        ctx.register_table(table_ref(t), Arc::new(empty))?;
+    }
+    Ok(Some(crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan()))
+}
+
+/// The views a write worked out whole, by lake: `plain_joins` didn't hold (tests say which views must never be).
+#[cfg(test)]
+pub(crate) static WHOLE: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// A row view's query for the source rows a write to `table` touches (M18d): each outer join whose other side reads
+/// `table`, made inner, so a source row counts when the written rows join it, matched before or after; and the filters
+/// above such a join left out, as a row it would drop (`m.who IS NULL`) may be the one the write takes away. More source
+/// rows than changed, never fewer: each is worked out again whole.
+fn matched_through(plan: LogicalPlan, table: &str) -> datafusion::common::Result<(LogicalPlan, bool)> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    if matches!(plan, LogicalPlan::TableScan(_)) {
+        return Ok((plan, false));
+    }
+    let mut below = false;
+    let plan = plan.map_children(|c| {
+        let (c, made) = matched_through(c, table)?;
+        below |= made;
+        Ok(Transformed::yes(c))
+    })?.data;
+    let plan = match plan {
+        LogicalPlan::Join(mut j) if (j.join_type == JoinType::Left && scans(&j.right, table)) || (j.join_type == JoinType::Right && scans(&j.left, table)) => {
+            (j.join_type, below) = (JoinType::Inner, true);
+            LogicalPlan::Join(j)
+        }
+        LogicalPlan::Filter(f) if below => Arc::unwrap_or_clone(f.input),
+        p => p,
+    };
+    Ok((plan.recompute_schema()?, below))
 }
 
 /// The table scan a stack of single-input nodes reads.

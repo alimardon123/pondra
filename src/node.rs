@@ -1249,6 +1249,12 @@ mod tests {
                 }
                 assert_eq!(rows("SELECT who, hi, lo FROM top ORDER BY who".into()).await, rows(format!("SELECT * FROM ({}) ORDER BY who", views[1].2)).await, "the rollup, after {sql}");
             }
+            // (inner joins: the groups each write touches, M18d; an outer join's GROUP BY is worked out whole)
+            let whole = crate::rerun::WHOLE.lock().unwrap().clone();
+            for name in ["n", "hi", "three"] {
+                assert!(!whole.contains(&format!("{}/{name}", lake.url)), "{name} was worked out whole: {whole:?}");
+            }
+            assert!(whole.contains(&format!("{}/lj", lake.url)), "lj: a LEFT JOIN's groups, whole");
             let looked_up = |t: &'static str| {
                 let lake = lake.clone();
                 async move { lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap().looked_up }
@@ -1306,6 +1312,8 @@ mod tests {
                 ("jx", "who, hi", "SELECT who, max(v) AS hi FROM (SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g) GROUP BY who"),
                 ("jd", "who, g", "SELECT DISTINCT m.who, o.g FROM o JOIN m ON o.g = m.g"),
                 ("od", "g", "SELECT DISTINCT g FROM o WHERE v > 3"),
+                ("jl", "id, v, who", "SELECT o.id, o.v, m.who FROM o LEFT JOIN m ON o.g = m.g"),
+                ("ju", "id, g", "SELECT o.id, o.g FROM o LEFT JOIN m ON o.g = m.g WHERE m.who IS NULL"),
             ];
             run(format!("CREATE MATERIALIZED VIEW j AS {}", views[0].2)).await;
             run(format!("CREATE MATERIALIZED VIEW j3 AS {}", views[1].2)).await;
@@ -1316,6 +1324,10 @@ mod tests {
                 run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
                 let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
                 assert!(v.inline(), "{name}: a DISTINCT is a GROUP BY of what it selects, kept from each write (M18c2)");
+            }
+            for name in ["jl", "ju"] {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(v.looks_up, ["m"], "{name}: a row view that LEFT JOINs m to its source follows m's writes (M18d)");
             }
             for name in ["j", "j3"] {
                 let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
@@ -1346,7 +1358,12 @@ mod tests {
                     assert_eq!(rows(format!("SELECT {columns} FROM {name} ORDER BY {columns}")).await, rows(format!("SELECT {columns} FROM ({query}) ORDER BY {columns}")).await, "{name}, after {sql}");
                 }
             }
-            for name in ["od", "jd", "jx", "jn", "jf", "j3", "j"] {
+            // (each write's touched rows or groups worked out, never the whole view: `rerun::shape`, M18d)
+            let whole = crate::rerun::WHOLE.lock().unwrap().clone();
+            for name in ["j", "j3", "jd", "jx", "jl", "ju"] {
+                assert!(!whole.contains(&format!("{}/{name}", lake.url)), "{name} was worked out whole: {whole:?}");
+            }
+            for name in ["ju", "jl", "od", "jd", "jx", "jn", "jf", "j3", "j"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
             assert!(!lake.cat.meta(&crate::store::table_key("m")).await.unwrap().unwrap().looked_up, "no view joins m now");
