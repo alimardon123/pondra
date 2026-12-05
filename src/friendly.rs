@@ -3597,6 +3597,7 @@ pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
                         if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a {
                             if let Some(lambda) = lambda(x) {
                                 *x = lambda;
+                                fields_of_params(x);
                                 found = true;
                             }
                         }
@@ -3611,6 +3612,24 @@ pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
         ControlFlow::<()>::Continue(())
     });
     found.then(|| datafusion::sql::parser::Statement::Statement(Box::new(stmts.remove(0))))
+}
+
+/// A lambda's `x.a`, `x` its parameter, as the field `x['a']` (DuckDB's), where SQL would read table x's column a.
+fn fields_of_params(e: &mut Expr) {
+    let Expr::Lambda(l) = e else { return };
+    let names: Vec<String> = match &l.params {
+        OneOrManyWithParens::One(p) => vec![crate::text::ident(&p.name)],
+        OneOrManyWithParens::Many(ps) => ps.iter().map(|p| crate::text::ident(&p.name)).collect(),
+    };
+    let _ = crate::walk::visit_expressions_mut(&mut *l.body, |e| {
+        if let Expr::CompoundIdentifier(ids) = e {
+            if ids.len() > 1 && names.contains(&crate::text::ident(&ids[0])) {
+                let field = |id: &Ident| AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(crate::text::ident(id))) });
+                *e = Expr::CompoundFieldAccess { root: Box::new(Expr::Identifier(ids[0].clone())), access_chain: ids[1..].iter().map(field).collect() };
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// DuckDB's lambda that takes each element's position too (`list_transform(l, (x, i) -> x + i)`, `list_filter(l, (x, i)
@@ -4303,6 +4322,8 @@ mod tests {
         let s = lambdas("SELECT array_filter(l, x -> x > 1 AND x < 5), j -> 'a' FROM t").unwrap().to_string();
         assert!(s.contains("x -> x > 1 AND x < 5"), "{s}");
         assert!(lambdas("SELECT j -> 'a' FROM t").is_none());
+        let s = lambdas("SELECT list_filter(l, x -> x.a = 2 AND t.b = x.\"C\".d) FROM t").unwrap().to_string();
+        assert!(s.contains("x -> x['a'] = 2 AND t.b = x['C']['d']"), "{s}");
     }
 
     /// A lambda that takes each element's position too reads the list zipped with its positions, from 1: a transform
@@ -4313,7 +4334,7 @@ mod tests {
         for (sql, wrote) in [
             ("SELECT list_transform(l, (x, i) -> x + i) FROM t", format!("array_transform({pairs}, __pair -> __pair['1'] + __pair['2'])")),
             ("SELECT list_filter(l, (x, I) -> i % 2 = 0 AND x > 1) FROM t", format!("array_transform(array_filter({pairs}, __pair -> __pair['2'] % 2 = 0 AND __pair['1'] > 1), __pair -> __pair['1'])")),
-            ("SELECT list_transform(s, (x, i) -> x.a * i) FROM t", "array_transform(arrays_zip(s, range(1, CAST(array_length(s) AS BIGINT) + 1)), __pair -> __pair['1'].a * __pair['2'])".into()),
+            ("SELECT list_transform(s, (x, i) -> x.a * i) FROM t", "array_transform(arrays_zip(s, range(1, CAST(array_length(s) AS BIGINT) + 1)), __pair -> __pair['1']['a'] * __pair['2'])".into()),
         ] {
             let s = lambdas(sql).unwrap().to_string();
             assert!(s.contains(&wrote), "{sql}: {s}");
