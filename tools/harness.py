@@ -1940,6 +1940,83 @@ def pace():
     return f"writes keep their pace beside 64 querying clients and eight busy views: acks p50 {p50(alone):.1f} ms alone, {p50(beside):.1f} and {p50(viewed):.1f} ms beside"
 
 
+def compacting():
+    """A big compaction beside the foreground (R1, step 11): a commit, a key lookup and a dashboard's aggregate each keep
+    their pace while a tiering round compacts a keyed table of 5 million rows at its eighth generation (a small one, so the
+    round's fold, which still takes the lake's lock, is short beside its compaction). The round merges
+    outside the lake's lock and takes it only to swap the files in (`tier::maintain`, R1b): before, every COMMIT, UPDATE,
+    COPY and DDL waited out the whole compaction under the round's lock. A compaction that starts beside them plans on the
+    background's share of the partitions (`pace::partitions`, R1c), so they keep about 3/4 of the cores. A commit's p99
+    beside it stays within 10% of its p99 alone (or 50 ms: a small machine's noise; the wait it guards against is the
+    compaction's whole length). The key lookups' and the dashboard's p99s are held within 2x (or 50 ms): a compaction is
+    one slice of work until R1's v2 cuts it in pieces, so they still share cores with it. The compaction runs as paced work
+    (`pondra_background_seconds_total{kind="compact"}`) and the table reads right after it."""
+    N = 750_000
+    lake = new_lake()
+    node = Node(lake, A.port).start()
+    q = lambda s: sql(A.port, s)
+    q("CREATE TABLE k (id BIGINT PRIMARY KEY, v DOUBLE, pad VARCHAR)")
+    q("CREATE TABLE s (id BIGINT PRIMARY KEY, n BIGINT)")
+    q("INSERT INTO s VALUES (1, 0)")
+    q("CREATE TABLE d (g BIGINT, x DOUBLE)")
+    q("INSERT INTO d SELECT value % 100, value * 0.25 FROM generate_series(1, 1000000)")
+    fill = lambda g, n=N: q(f"INSERT INTO k SELECT value + {g * N}, value * 0.5, 'a row of a keyed table, a few dozen bytes wide' FROM generate_series(1, {n})")
+    for g in range(7):  # (seven generations: a keyed table compacts at its eighth, `tier::merge`)
+        fill(g)
+        call(A.port, "POST", "/tier", timeout=600)
+    stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": []}, []
+    want = q("SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g")
+
+    def timed(kind, statement, check=None, gap=0.02):
+        c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=600)
+        while not stop.is_set():
+            text = statement()
+            t = time.time()
+            c.request("POST", "/sql", text.encode())
+            got = json.loads(c.getresponse().read())
+            times[kind].append((t, (time.time() - t) * 1000))
+            if check and not check(got):
+                wrong.append((kind, str(got)[:200]))
+            time.sleep(gap)
+
+    threads = [
+        threading.Thread(target=timed, args=("commit", lambda: "UPDATE s SET n = n + 1 WHERE id = 1", lambda a: isinstance(a, dict) and a.get("rows") == 1), daemon=True),
+        threading.Thread(target=timed, args=("point", lambda: f"SELECT v FROM k WHERE id = {random.randrange(1, 7 * N)}", lambda a: len(a) == 1), daemon=True),
+        threading.Thread(target=timed, args=("dashboard", lambda: f"SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g -- {uuid.uuid4()}", lambda a: a == want, 0.1), daemon=True),
+    ]
+    [t.start() for t in threads]
+    time.sleep(8)
+    began = time.time()  # (the eighth generation, a small one, then the round that folds it and compacts all eight)
+    fill(7, 1000)
+    call(A.port, "POST", "/tier", timeout=600)
+    ended = time.time()
+    time.sleep(1)
+    stop.set()
+    [t.join(60) for t in threads]
+    g = metrics_of(A.port)
+    compacted = sum(v for k, v in g.items() if k.startswith("pondra_background_seconds_total") and 'kind="compact"' in k and 'spent="ran"' in k)
+    rows = q("SELECT count(*) AS n FROM k")[0]["n"]
+    node.kill()
+    p = lambda xs, f: sorted(xs)[min(len(xs) - 1, int(len(xs) * f))] if xs else float("nan")
+    alone = {k: [ms for t, ms in v if t < began - 0.5] for k, v in times.items()}
+    beside = {k: [ms for t, ms in v if began <= t <= ended] for k, v in times.items()}
+    said = {k: f"{k} p50 {p(alone[k], 0.5):.1f}/{p(beside[k], 0.5):.1f} ms, p99 {p(alone[k], 0.99):.1f}/{p(beside[k], 0.99):.1f} ms ({len(alone[k])}/{len(beside[k])})" for k in times}
+    checks = {
+        "every answer is right, and the table reads right after its compaction": not wrong and rows == 7 * N + 1000,
+        "the compaction ran as paced work beside them": compacted > 0,
+        "a commit's p99 beside a big compaction stays within 10% of its p99 alone (or 50 ms)": p(beside["commit"], 0.99) <= max(1.1 * p(alone["commit"], 0.99), p(alone["commit"], 0.99) + 50),
+        "key lookups' and the dashboard's p99s beside it stay within 2x (or 50 ms)": all(p(beside[k], 0.99) <= max(2 * p(alone[k], 0.99), p(alone[k], 0.99) + 50) for k in ("point", "dashboard")),
+    }
+    for name, good in checks.items():
+        print(f"compacting: {name}: {'OK' if good else 'FAIL'}")
+    print(f"compacting: alone/beside a {ended - began:.1f} s eighth generation and compaction ({compacted:.1f} s compacting): {'; '.join(said.values())}; wrong {wrong[:2]}")
+    slow = sorted((round(t - began, 2), round(ms)) for k in times for t, ms in times[k] if began <= t <= ended and ms > 100 and k == "commit")
+    print(f"compacting: commits over 100 ms beside it, at (s after it began, ms): {slow[:20]}")
+    if not all(checks.values()):
+        sys.exit(1)
+    return f"a commit keeps its pace beside a big compaction: {said['commit']}"
+
+
 def memory():
     """A node keeps few threads, and its own memory levels off, under a steady stream of small
     commits (the soak's, ten times as often): four producers append 10-row batches, each a commit,
@@ -36700,7 +36777,7 @@ def memorylake():
 # counts as 5 s. (Dealt by the table of 2026-10-26, the parts took 3.5 to 9.3 minutes of sections, the longest the run's
 # last job in 16 of 24 pull requests' runs; by this one, about 6.7 each.)
 SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
-        "waits": 72, "serverless": 70, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
+        "waits": 72, "serverless": 70, "compacting": 70, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
         "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
         "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
         "load": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
@@ -36722,7 +36799,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -36928,7 +37005,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -36941,7 +37018,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)
