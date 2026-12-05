@@ -70,6 +70,7 @@ clap = { version = "4", features = ["derive", "string"], optional = true } # (`s
 futures = "0.3"
 async-trait = "0.1"
 lru = "0.18"
+unicode-segmentation = "1.13" # (graphemes, `duck_names.rs`: already built for comfy-table's column widths)
 chrono = { version = "0.4", default-features = false } # (already built for object_store: ObjectMeta timestamps)
 chrono-tz = { version = "0.10", default-features = false, optional = true } # (already built for arrow: time zones; tasks' cron schedules)
 url = "2"

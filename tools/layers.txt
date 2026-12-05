@@ -122,6 +122,7 @@ duck_aggs engine
 dialect_stmts engine
 quantiles engine
 diff engine
+duck_names engine
 redirect engine
 diff_steps engine
 divide engine
