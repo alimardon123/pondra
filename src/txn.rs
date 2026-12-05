@@ -2815,16 +2815,20 @@ pub struct Commit {
     pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
 }
 
+/// The fields of a `Commit` a leader before step 10 reads (`Commit::kept`).
+const READ_BEFORE: [&str; 6] = ["id", "job", "reads", "tables", "placed", "named"];
+
 impl Commit {
     /// It writes rows alone, no table's definition (none made, dropped, altered or renamed): committed in a turn of the lake's
     /// lock, not the whole lock (`commit_here`).
     fn rows_alone(&self) -> bool { self.made.is_empty() && self.dropped.is_empty() && self.altered.is_empty() && self.renamed.is_empty() }
 
-    /// Does it carry what a leader before step 10 drops unread (serde skips fields it doesn't know): a table's definition
-    /// (`rows_alone`'s), or a keyed COPY's rows? Such a commit goes by a route and an inbox kind of its own
-    /// (`write::Request::http`), which an older leader refuses, rather than committing the rest and answering that it
-    /// committed all (ADR-039: a rolling upgrade moves the leader last).
-    pub fn kept(&self) -> bool { !self.rows_alone() || !self.loads.is_empty() }
+    /// Does `sent`, a commit as it is sent (`write::Request::http`), carry what a leader before step 10 drops unread (serde
+    /// skips fields it doesn't know)? Any field it serialized that such a leader doesn't read (`READ_BEFORE`): a table's
+    /// definition, a keyed COPY's rows, and whatever field comes next, with no list of them to keep (12-05 audit L1). Such
+    /// a commit goes by a route and an inbox kind of its own, which an older leader refuses, rather than committing the
+    /// rest and answering that it committed all (ADR-039: a rolling upgrade moves the leader last).
+    pub fn kept(sent: &Value) -> bool { sent.as_object().is_none_or(|m| m.keys().any(|k| !READ_BEFORE.contains(&k.as_str()))) }
 
     /// The rows of the tables its CREATE TABLEs made under hidden names (`Renamed::made`) that it wrote (T9), taken out of this
     /// commit as one of their own, to those tables by their hidden names: a commit of rows alone (`write_changes`). None: none.
@@ -3654,7 +3658,9 @@ mod tests {
     fn a_commit_an_older_leader_would_drop_part_of_goes_where_it_is_refused() -> Result<()> {
         let plain: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]]}"#)?;
         let kept: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "made": [["t", "{}"]]}"#)?;
-        assert!(!plain.kept() && kept.kept());
+        assert!(!Commit::kept(&serde_json::to_value(&plain)?) && Commit::kept(&serde_json::to_value(&kept)?));
+        let loads: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "loads": {"t": ["", ""]}}"#)?;
+        assert!(Commit::kept(&serde_json::to_value(&loads)?), "a keyed COPY's rows, and any field a leader before step 10 skips");
         let (plain, kept) = (crate::write::Request::Txn(plain), crate::write::Request::Txn(kept));
         assert_eq!((plain.http()?.0, plain.inbox()?.0), ("/cluster/txn".to_string(), "txn".to_string()), "as a leader of any release takes it");
         assert_eq!((kept.http()?.0, kept.inbox()?.0), ("/cluster/txn/kept".to_string(), "txn-kept".to_string()));
