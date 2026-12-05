@@ -256,6 +256,7 @@ leads. A write prints its outcome as JSON.
 | `--lake LAKE` (or `--dir`) | `:memory:` | the lake: a folder, `s3://bucket/prefix`, or `:memory:` for one held in this process's memory |
 | `--attach NAME=DIR` | none | another lake to read as `name.table`. Repeat it for more |
 | `--format FORMAT` | `table` | how the answer is printed. `table` is for people; for a program, `agent` (the columns once, then each row as an array, within 32 KB, with `total`, and `next` when cut: as [HTTP's](/pondra/reference/http/#run-sql) `?format=agent`), `json`, `ndjson`, `csv`, `tsv`, `typed`, `arrow`, `parquet` or `xlsx`, alone on stdout, and what the statement printed on stderr |
+| `--at MOMENT` | none | read the query as of a moment: a version (`5`), a time (`'2026-12-01 10:00:00'`) or seconds back (`-30`). Every table it reads is read at that commit ([Read the past](/pondra/guides/past/)); a statement that isn't a query is refused |
 
 ```bash
 pondra sql --lake shell-lake "SELECT id, amount * 2 AS double_amount FROM orders ORDER BY id"

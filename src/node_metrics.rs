@@ -258,7 +258,8 @@ mod tests {
         assert_eq!(row("queries_running", Value::Null)["kind"], "gauge");
         assert!(rows.iter().any(|r| r["name"] == "ai_requests_total" && r["labels"] == "result=answered"), "an extension's metric is listed too");
         let b = crate::lists::batch(list, &rows).expect("its columns");
-        assert_eq!(b.schema().field(3).data_type(), &datafusion::arrow::datatypes::DataType::Float64);
+        assert_eq!(b.schema().field(0).name(), "node", "each row's member first (`each_node`)");
+        assert_eq!(b.schema().field_with_name("value").unwrap().data_type(), &datafusion::arrow::datatypes::DataType::Float64);
         assert!(crate::lists::rows(list).is_empty(), "a docs page has no node's lake to read");
     }
 

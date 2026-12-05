@@ -1,6 +1,7 @@
 # pondra.metrics: the node's metrics by SQL at every form (src/node_metrics.rs), one row a sample, from the same entries
 # GET /metrics says. A write makes the node write to its bucket (or its lake in memory), which object_requests_total
-# counts by op; a gauge with no labels has NULL labels.
+# counts by op; a gauge with no labels has NULL labels. Its rows are every member's (`node`, rst1204/N1): a cluster's
+# three answer three times, so these read each member's alike.
 statement ok
 CREATE TABLE metered (a INT)
 
@@ -8,16 +9,27 @@ statement ok
 INSERT INTO metered VALUES (1)
 
 query TT
-SELECT kind, CASE WHEN value >= 0 THEN 'counted' END FROM pondra.metrics WHERE name = 'object_requests_total' AND labels = 'op=write'
+SELECT DISTINCT kind, CASE WHEN value >= 0 THEN 'counted' END FROM pondra.metrics WHERE name = 'object_requests_total' AND labels = 'op=write'
 ----
 counter counted
 
 query T
-SELECT kind FROM pondra.metrics WHERE name = 'queries_running' AND labels IS NULL
+SELECT DISTINCT kind FROM pondra.metrics WHERE name = 'queries_running' AND labels IS NULL
 ----
 gauge
 
 query I
-SELECT count(*) FROM pondra.metrics WHERE name = 'object_requests_total'
+SELECT count(*) / count(DISTINCT node) FROM pondra.metrics WHERE name = 'object_requests_total'
 ----
 4
+
+# A filter on node asks only the members it names: none here
+query I
+SELECT count(*) FROM pondra.metrics WHERE node = 'no-such-member:1' OR node IN ('nor-this:2')
+----
+0
+
+query I
+SELECT count(*) FROM pondra.metrics WHERE node IN ('no-such-member:1', 'nor-this:2')
+----
+0
