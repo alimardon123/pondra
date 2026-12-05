@@ -3417,6 +3417,15 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
    joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
+492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
+   materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
+   query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a
+   query is: by key, and while rows are only added its newest rows kept from the change (`top.rs`); over a join, whole.
+   Newest by `sequence_by`, else by the commit that changed the row: `rerun::with_changed` adds `__changed`, the greatest
+   `_version` of the tables in its FROM, which `top.rs` reads as commit order (a row the change added is newer than any
+   kept) and the view never keeps. `delete_when` (a column, not kept, or a condition) ends a key whose newest row it holds
+   for. SHOW CREATE gives back the key and options; scd = 0, track and scd = 2 without sequence_by wait for M10b.
+   `cargo test --lib a_keyed_view_keeps a_rows_commit_is`
 
 ```bash
 cargo build --release

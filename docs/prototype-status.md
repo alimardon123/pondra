@@ -494,7 +494,9 @@ Python in one notebook** (the owner's list after the first part):
    `pondra.flows`, and the console's details panel draws each table's flow. **History per
    key** (SCD type 2): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = '…')` keeps every
    version, each with its `__start_at` and `__end_at` worked out when read, late versions in their
-   place, a delete ending its key.
+   place, a delete ending its key. **The newest row per key** (SCD type 1, the default with a key):
+   `(PRIMARY KEY (u)) [WITH (sequence_by = ts)] AS <any query>`, newest by `sequence_by` or by the commit
+   that changed the row, kept from the change while rows are only added.
 2. **Expectations**: `CONSTRAINT c CHECK (…) [ON VIOLATION DROP ROW | FAIL]` and `EXPECT (…)` on a
    materialized view, counted exactly in `pondra$expectations` with the rows (`pondra.expectations`).
    A row a `FAIL` one refuses fails its own INSERT only: the flush it was packed in is checked

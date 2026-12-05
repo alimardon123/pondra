@@ -146,8 +146,8 @@ view is kept current with every row its table takes in. `EMIT FINAL` keeps each 
 once, when it is over ([windows](#windows-emit-final)). Checks go before `AS`:
 `CREATE MATERIALIZED VIEW v (CHECK (amount > 0) ON VIOLATION DROP ROW) AS …`
 ([checks](/pondra/guides/flows/#checks)), and so does a key:
-`CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …` keeps every
-version of each key ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). When a view
+`CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) AS …` keeps each key's newest row ([newest row per key](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1)),
+and with `scd = 2` every version of each key ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). When a view
 that runs its query again moves goes there too: `SCHEDULE '1 minute'`, `SCHEDULE 'cron …'` or `AFTER task`
 ([when it moves](/pondra/guides/views/#when-it-moves)); `lag = '…'`, the older form, is refused naming it. An option
 the view doesn't know is an error that lists the ones it does.
@@ -158,9 +158,9 @@ the view doesn't know is an error that lists the ones it does.
 | | `idle` | a time | none | `EMIT FINAL`: once no newer row has come for this long, the watermark moves on with the clock |
 | | `emit` | `'final'` | | the same as `EMIT FINAL` at the statement's end, for clients that build the statement |
 | cost | `refresh` | `'incremental'`, `'by key'` or `'full'` | chosen | how the view is kept current: from each write's rows, in its commit; by working out again the groups a commit touched, right after it ([kept by key](/pondra/guides/views/#medians-and-distinct-counts-kept-by-key)); or by running its query whole again ([run whole](/pondra/guides/views/#anything-else-run-whole)). Unset, the first of these that can keep it |
-| history | `scd` | `2` | | with `(PRIMARY KEY (…))`: keep every version of each key, with `__start_at` and `__end_at` when read ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). `0` and `1` (keep the first or the latest row of each key) are refused for now |
-| | `sequence_by` | column name | | the order of a key's versions: a time, or a number that grows |
-| | `delete_when` | a condition | none | a version that ends its key, not shown |
+| history | `scd` | `1` or `2` | `1` | with `(PRIMARY KEY (…))`: `1` keeps each key's newest row of the query ([newest row per key](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1)); `2` every version of each key, with `__start_at` and `__end_at` when read ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). `0` (each key's first row) is refused for now |
+| | `sequence_by` | column name | the commit that changed the row | which row of a key is newer: a time, or a number that grows (`scd = 2` needs it for now) |
+| | `delete_when` | a column or a condition | none | a row it holds for ends its key, not shown (the column isn't kept) |
 | Kafka | `start` | `'earliest'` or `'latest'` | `'earliest'` | for a view over a Kafka topic: where to start reading |
 | stream joins | `join` | `'streams'` | | pair rows of two tables as they arrive on either side ([stream joins](#stream-joins)) |
 | | `time` | `'col'` or `'col1, col2'` | | the event-time column both tables have, or one for each table |

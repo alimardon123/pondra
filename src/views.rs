@@ -288,6 +288,8 @@ pub struct Options {
     pub from: Vec<String>,
     /// Its query as written, when that differs from the one it runs (`create` sets it): what a plain view keeps as `View::written`.
     pub written: Option<String>,
+    /// `(PRIMARY KEY (id)) [WITH (scd = 1, sequence_by = …, delete_when = …)]`: each key's newest row (M10a).
+    pub newest: Option<crate::rerun::Newest>,
 }
 
 /// How a view is kept current, when asked for: from each write's rows in its commit, refused if it
@@ -436,13 +438,15 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
         None => vec![],
     };
     let list = |v: &str| v.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect::<Vec<_>>();
-    let key = scd_key(kv)?.or_else(|| kv.get("history").cloned()); // (`history = 'id'`: a view made before M10)
+    let scd = scd_key(kv)?;
+    let newest = scd.as_ref().filter(|(_, t)| *t == 1).map(|(k, _)| crate::rerun::Newest { key: list(k), sequence_by: kv.get("sequence_by").map(|s| crate::text::object_of(s.trim())), delete_when: kv.get("delete_when").cloned() });
+    let key = scd.filter(|(_, t)| *t == 2).map(|(k, _)| k).or_else(|| kv.get("history").cloned()); // (`history = 'id'`: a view made before M10)
     let history = key.map(|k| Ok::<_, anyhow::Error>(History {
         key: list(&k),
         sequence_by: kv.get("sequence_by").map(|s| crate::text::object_of(s.trim())).context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
         deletes: kv.contains_key("delete_when"),
     })).transpose()?;
-    ensure!(history.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
+    ensure!(history.is_some() || newest.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
     let refresh = match kv.get("refresh").map(|r| r.trim().to_lowercase().replace(['_', '-'], " ")) {
         Some(r) if r == "incremental" => Some(Refresh::Incremental),
         Some(r) if r == "by key" => Some(Refresh::ByKey),
@@ -466,14 +470,15 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
             return Err(coded("0A000", format!("{words} moves a view that runs its query again: refresh = 'incremental' keeps it in each write's commit")));
         }
     }
-    Ok(Options { emit, sessions, join, expect, history, delete_when: kv.get("delete_when").cloned(), once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, moves, from: vec![], written: None })
+    let delete_when = kv.get("delete_when").cloned().filter(|_| newest.is_none()); // (a history view's; a view of each key's newest row keeps its own)
+    Ok(Options { emit, sessions, join, expect, history, delete_when, once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, moves, from: vec![], written: None, newest })
 }
 
 /// A view's key and SCD type (M10, approved 12-02 02:11): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when
-/// = gone)` keeps every version of each key, as `history = 'id'` did, so its key. Type 1 (the newest row of each key, the
-/// default once there is a key) and type 0 (its first), a version from each commit without `sequence_by`, and `track`
-/// come with step 11's keeping by key: refused until then (0A000), each naming what keeps such rows today.
-fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<String>> {
+/// = gone)` keeps every version of each key, as `history = 'id'` did; type 1, the default once there is a key, its newest
+/// row (M10a: `rerun::Newest`). Type 0 (its first row), versions from each commit without `sequence_by`, and `track` come
+/// with history over any query (M10b): refused until then (0A000), each naming what keeps such rows today.
+fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<(String, u8)>> {
     let Some(key) = kv.get(KEY) else {
         if kv.contains_key("scd") || kv.contains_key("track") {
             return Err(coded("42601", "scd says how much of each key's past a view keeps: give it its key, CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …"));
@@ -483,10 +488,11 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<Str
     if kv.contains_key("history") {
         return Err(coded("42601", "history and a PRIMARY KEY say the same: give the key alone, with scd = 2"));
     }
-    let soon = |what: &str, until: &str| Err(coded("0A000", format!("{what} comes with keeping views by key (step 11): until then {until}")));
+    let soon = |what: &str, until: &str| Err(coded("0A000", format!("{what} comes with history over any query (step 11): until then {until}")));
     match kv.get("scd").map(|s| s.trim()) {
         Some("2") => {}
-        None | Some("1") => return soon("A view of the newest row of each key (scd = 1, the default with a key)", &format!("a keyed table keeps it, CREATE TABLE t (…, PRIMARY KEY ({key})) SEQUENCE BY at, or scd = 2 keeps every version")),
+        None | Some("1") if kv.contains_key("track") => return Err(coded("42601", "track says which columns start a new version: it goes with scd = 2, which keeps every version")),
+        None | Some("1") => return Ok(Some((key.clone(), 1))),
         Some("0") => return soon("A view of each key's first row (scd = 0)", "scd = 2 keeps every version, the first among them"),
         Some(other) => return Err(coded("22023", format!("scd = {other}: 0 (each key's first row), 1 (its newest) or 2 (every version)"))),
     }
@@ -496,7 +502,39 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<Str
     if !kv.contains_key("sequence_by") {
         return soon("A version from each commit, without sequence_by", "sequence_by = a column of the query (a time, or a number that grows) orders them");
     }
-    Ok(Some(key.clone()))
+    Ok(Some((key.clone(), 2)))
+}
+
+/// A view of each key's newest row (M10a): its query `sql` wrapped to rank each key's rows newest first and keep the first
+/// (`rerun::Newest::query`), by `sequence_by`, else by the commit that changed each (`rerun::with_changed`; a query that
+/// can't say it, or its tables can't, ranks none: each of its keys has one row). What it then keeps is chosen as for any
+/// query: by key, its newest rows kept from the change while rows are only added (`top.rs`), or whole.
+async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, scope: &crate::rights::Scope) -> Result<String> {
+    let planned = crate::sys::planned(sql)?;
+    let ctx = session_for(lake, &planned, "", None, scope).await?;
+    let columns: Vec<String> = crate::engine::sql(&ctx, &planned).await?.schema().fields().iter().map(|f| f.name().clone()).collect();
+    let has = |c: &str| columns.iter().any(|n| n == c);
+    let said = || format!("PRIMARY KEY ({}){}", n.key.iter().map(|k| crate::objects::ident(k)).collect::<Vec<_>>().join(", "), n.sequence_by.as_ref().map_or(String::new(), |s| format!(" and sequence_by = {}", crate::objects::ident(s))));
+    if let Some(c) = n.key.iter().chain(n.sequence_by.iter()).find(|c| !has(c)) {
+        bail!("{c}: {} name columns the view's query gives", said());
+    }
+    if let Some(c) = [crate::rerun::CHANGED, "__newest", "__delete"].into_iter().find(|c| has(c)) {
+        bail!("{c} is a name a view of each key's newest row keeps for itself: name your column something else");
+    }
+    // (each in a session of its own: the commit column reads the tables' system columns)
+    let plans = |q: String| async move {
+        let planned = crate::sys::planned(&q).ok()?;
+        let ctx = session_for(lake, &planned, "", None, scope).await.ok()?;
+        crate::engine::sql(&ctx, &planned).await.ok().map(|_| q)
+    };
+    if n.sequence_by.is_none() {
+        if let Some(changed) = crate::rerun::with_changed(sql) {
+            if let Some(q) = plans(n.query(sql, &columns, Some(&changed))).await {
+                return Ok(q);
+            }
+        }
+    }
+    plans(n.query(sql, &columns, None)).await.with_context(|| format!("{}: the query that keeps each key's newest row doesn't plan", said()))
 }
 
 /// `CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) [ON VIOLATION DROP ROW | FAIL], …) AS …`:
@@ -840,15 +878,24 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     if o.once {
         return crate::once::create(lake, name, sql, o, scope).await; // (`EMIT FINAL`)
     }
-    let Options { mut emit, sessions, join, expect, history, delete_when, keep, refresh, lag_secs, moves, from, written: query_written, .. } = o;
-    // (a history view's deletes: a column of its rows saying which versions end their key)
+    let Options { mut emit, sessions, join, expect, history, delete_when, keep, refresh, lag_secs, moves, from, written: query_written, newest, .. } = o;
+    // (a history view's deletes: a column of its rows saying which versions end their key; a view of each key's newest
+    // row, its query ranking them, M10a: kept as its query as written says, `View::written`)
     let wrapped;
-    let sql = match &delete_when {
-        Some(w) => {
-            wrapped = crate::objects::history_wrapped(w, &sql);
-            wrapped.as_str()
+    let (sql, query_written) = match (&delete_when, &newest) {
+        (_, Some(n)) => {
+            ensure!(emit.is_none() && sessions.is_none() && join.is_none() && keep.is_none(), "a view of each key's newest row keeps its query's rows as they change: not with windows, sessions or a stream join");
+            if !expect.is_empty() {
+                return Err(coded("0A000", "checks on a view of each key's newest row come later: put them on a view of the rows before it, which it then follows"));
+            }
+            wrapped = newest_query(lake, sql, n, scope).await?;
+            (wrapped.as_str(), query_written.or_else(|| Some(as_written.to_string())))
         }
-        None => sql,
+        (Some(w), None) => {
+            wrapped = crate::objects::history_wrapped(w, &sql);
+            (wrapped.as_str(), query_written)
+        }
+        (None, None) => (sql, query_written),
     };
     if let Some(v) = lake.cat.get::<View>(&view_key(name)).await? {
         let windows = |e: &Option<Emit>| e.as_ref().map(|e| (e.window.clone(), e.size_secs, e.lateness_secs, e.slide_secs));
@@ -857,7 +904,8 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         let onces = |o: &Option<Once>| o.as_ref().map(|o| (o.bucket.clone(), o.lateness_secs, o.idle_secs, o.hop.clone()));
         let kept = v.rerun.as_ref().map(|r| if r.full.is_some() { Refresh::Full } else { Refresh::ByKey }).unwrap_or(Refresh::Incremental);
         let same = (v.query() == sql || v.query() == as_written) && windows(&v.emit) == windows(&emit) && gaps(&v.sessions) == gaps(&sessions) && joins(&v.join) == joins(&join) && v.expect == expect && onces(&v.once) == onces(&keep)
-            && refresh.is_none_or(|r| r == kept) && v.rerun.as_ref().and_then(|r| r.lag_secs) == lag_secs && v.rerun.as_ref().map(|r| &r.moves).unwrap_or(&Default::default()) == &moves;
+            && refresh.is_none_or(|r| r == kept) && v.rerun.as_ref().and_then(|r| r.lag_secs) == lag_secs && v.rerun.as_ref().map(|r| &r.moves).unwrap_or(&Default::default()) == &moves
+            && v.rerun.as_ref().and_then(|r| r.newest.as_ref()) == newest.as_ref();
         ensure!(same, "view {name} already exists, with other SQL or options");
         return Ok(()); // (asked again, the same: a notebook cell run twice)
     }
@@ -904,7 +952,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // Its query run again (ADR-056, ADR-059) when asked, or when the rows alone can't keep it: by
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
     let plain = emit.is_none() && keep.is_none() && history.is_none() && expect.is_empty();
-    let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, moves.clone(), from.clone(), query_written.clone(), scope);
+    let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, moves.clone(), from.clone(), query_written.clone(), newest.clone(), scope);
     let whole = |why: String| rerun(crate::rerun::How::Full, Some(format!("{why}: the whole query is run again")));
     if let Some(how) = refresh.filter(|r| *r != Refresh::Incremental) {
         ensure!(plain, "a view that runs its query again writes its rows as it works them out: not with windows, EMIT FINAL, history or checks");
@@ -968,6 +1016,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             },
         };
     }
+    ensure!(newest.is_none(), "{name}: a view of each key's newest row ranks its rows, so it is kept by key or run whole");
     if let Some(words) = moves.words(lag_secs) {
         // (M17: one kept from the change holds still on a schedule once the lake's versions are its kept state, step 11)
         return Err(coded("0A000", format!("{words}: {name} is kept from each write's rows, in its commit, so it moves with them (a schedule for such a view comes in a later release); refresh = 'full' runs its query again on that schedule instead")));
@@ -3326,6 +3375,14 @@ mod tests {
         assert_eq!(options(&kv(&[(KEY, "id"), ("scd", "2"), ("sequence_by", "At")])).unwrap().history.unwrap().sequence_by, "at", "one without, as SQL reads it (12-04 audit L6)");
         let old = options(&kv(&[("history", "id"), ("sequence_by", "at")])).unwrap().history.unwrap();
         assert_eq!(old.key, ["id"], "a view made with history = 'id' is read as before");
+        // (M10a: type 1, the default with a key, each key's newest row: by sequence_by, else by commit; delete_when its own)
+        for (pairs, seq) in [(&[(KEY, "user")][..], None), (&[(KEY, "user"), ("scd", "1"), ("sequence_by", "Ts")], Some("ts"))] {
+            let o = options(&kv(pairs)).unwrap();
+            assert!(o.history.is_none() && o.delete_when.is_none(), "{pairs:?}");
+            assert_eq!(o.newest, Some(crate::rerun::Newest { key: vec!["user".into()], sequence_by: seq.map(String::from), delete_when: None }), "{pairs:?}");
+        }
+        let o = options(&kv(&[(KEY, "id"), ("sequence_by", "at"), ("delete_when", "gone")])).unwrap();
+        assert_eq!((o.newest.unwrap().delete_when.as_deref(), o.delete_when), (Some("gone"), None));
         let code = |pairs: &[(&str, &str)]| {
             let e = options(&kv(pairs)).err().expect("refused");
             (e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()).map(|c| c.0), format!("{e:#}"))
@@ -3333,8 +3390,7 @@ mod tests {
         for (pairs, want, says) in [
             (&[("scd", "2"), ("sequence_by", "at")][..], "42601", "give it its key"),
             (&[(KEY, "id"), ("history", "id"), ("scd", "2"), ("sequence_by", "at")], "42601", "say the same"),
-            (&[(KEY, "id")], "0A000", "scd = 1"),
-            (&[(KEY, "id"), ("scd", "1")], "0A000", "keyed table keeps it"),
+            (&[(KEY, "id"), ("track", "city")], "42601", "scd = 2"),
             (&[(KEY, "id"), ("scd", "0"), ("sequence_by", "at")], "0A000", "first row"),
             (&[(KEY, "id"), ("scd", "3")], "22023", "0 (each key's first row)"),
             (&[(KEY, "id"), ("scd", "2"), ("sequence_by", "at"), ("track", "city")], "0A000", "track"),
