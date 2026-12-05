@@ -1141,8 +1141,8 @@ mod tests {
             run("CREATE MATERIALIZED VIEW hi_k AS SELECT k, max(m) AS m, min(l) AS l, sum(s) AS s FROM hi GROUP BY k".into()).await;
             // (a transaction's commit to a table a view follows takes the lake's whole lock, which sees the commits in flight
             // that a turn of it doesn't: the groups are worked out again from what the lake holds)
-            assert!(crate::views::followed(&lake, &["o".to_string()]).await.unwrap() && crate::views::followed(&lake, &["hi".to_string()]).await.unwrap());
-            assert!(!crate::views::followed(&lake, &["hi_k".to_string()]).await.unwrap(), "no view follows it");
+            assert!(crate::views::any_followed(&lake, &["o".to_string()]).await.unwrap() && crate::views::any_followed(&lake, &["hi".to_string()]).await.unwrap());
+            assert!(!crate::views::any_followed(&lake, &["hi_k".to_string()]).await.unwrap(), "no view follows it");
             let query = |by: &str| format!("SELECT {by}, max(v) AS m, min(v) AS l, sum(v) AS s FROM o GROUP BY {by} ORDER BY {by}");
             for sql in ["INSERT INTO o VALUES (1, 'a', 1, 5), (2, 'a', 2, 9), (3, 'b', 1, 4), (4, 'c', 1, 7), (7, NULL, 1, 3)", "UPDATE o SET v = 1 WHERE id = 2", "tier",
                 "DELETE FROM o WHERE id = 1", "INSERT INTO o VALUES (5, 'b', 1, 8), (8, 'a', 1, 0)", "UPDATE o SET v = v + 10 WHERE k IS NULL",
