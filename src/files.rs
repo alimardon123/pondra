@@ -182,6 +182,7 @@ pub async fn put(lake: &Lake, path: &str, if_match: Option<&str>, body: bytes::B
     let role = by.role;
     let (path, bytes) = (under_files(path)?, body.len());
     refuse_kept(&path)?;
+    may_change(by)?;
     // (the HTTP door's gate (`Auth::needed`) asks the same of the raw path; this asks it of the name the store keeps, so the
     // two can't disagree. `role` is its door's caller's)
     if crate::auth::py_name(&stored_name(&path)) && role < crate::auth::Role::Admin {
@@ -208,6 +209,11 @@ pub async fn put(lake: &Lake, path: &str, if_match: Option<&str>, body: bytes::B
         Err(e) => Err(e),
     }
 }
+
+/// May `by` change the lake's files (`put`, `restore`, `remove`)? A write to the lake where no table is named
+/// (`rights::Action::Write`), so refused as every write is at every door: to a READ ONLY role, and to one whose writes go
+/// to its branch (WRITES TO BRANCH), whose files are the main database's (12-05 audit H1).
+fn may_change(by: &crate::auth::Principal) -> anyhow::Result<()> { Ok(crate::rights::may(by, crate::rights::Action::Write, crate::rights::Object::Lake)?) }
 
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content type by its
 /// name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes. Both doors call it.
@@ -239,6 +245,7 @@ pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, 
 pub async fn restore(lake: &Lake, path: &str, q: &std::collections::HashMap<String, String>, by: &crate::auth::Principal) -> anyhow::Result<Filed> {
     let path = under_files(path)?;
     refuse_kept(&path)?;
+    may_change(by)?;
     let id = q.get("restore").ok_or_else(|| anyhow::anyhow!("POST /files/<path>?restore=<a version's id> (GET ?versions lists them)"))?;
     let bytes = version(lake, &path, id).await?;
     let now = match lake.version(&path).await {
@@ -253,13 +260,14 @@ pub async fn restore(lake: &Lake, path: &str, q: &std::collections::HashMap<Stri
 }
 
 /// `DELETE /files/<path>`: that object gone (a writer's, as `PUT`); its versions stay. A path no file is at:
-/// 404. Both doors call it; `by` (a name) deleted it.
-pub async fn remove(lake: &Lake, path: &str, by: &str) -> anyhow::Result<Filed> {
+/// 404. Both doors call it; `by` deleted it.
+pub async fn remove(lake: &Lake, path: &str, by: &crate::auth::Principal) -> anyhow::Result<Filed> {
     let path = under_files(path)?;
     refuse_kept(&path)?;
+    may_change(by)?;
     match lake.remove_file(&path).await {
         Ok(()) => {
-            if let Err(e) = note_deleted(lake, &path, by).await {
+            if let Err(e) = note_deleted(lake, &path, &by.name).await {
                 eprintln!("{path}: deleted, but when and by whom not noted: {e:#}"); // (UNDROP FILE still brings it back)
             }
             Ok(Filed::json(serde_json::json!({"removed": path})))
@@ -527,7 +535,7 @@ mod tests {
         let by = ""; // (the node's own: `who`)
         assert_eq!(undrop(&lake, "notes/a.txt", by).await.map_err(code).unwrap_err(), "42710", "refused while the file is there");
 
-        remove(&lake, "notes/a.txt", by).await.unwrap();
+        remove(&lake, "notes/a.txt", &crate::auth::Principal::node()).await.unwrap();
         let gone = deleted(&lake).await.unwrap();
         assert_eq!(gone.iter().map(|d| (d.path.as_str(), d.bytes, d.by.as_str())).collect::<Vec<_>>(), [("notes/a.txt", 6, "node")]);
         assert_eq!(gone[0].kept_until(), gone[0].at_ms + 90 * 86_400_000);
@@ -543,7 +551,7 @@ mod tests {
         assert_eq!(undrop(&lake, ".deleted/notes/a.txt", by).await.map_err(code).unwrap_err(), "42501", "and so is a note");
         // (deleted again and saved again: the save lets its note go, after it answers)
         let second = versions(&lake, "files/notes/a.txt").await.unwrap().remove(1).id;
-        remove(&lake, "notes/a.txt", by).await.unwrap();
+        remove(&lake, "notes/a.txt", &crate::auth::Principal::node()).await.unwrap();
         let noted = || async { lake.store.list(Some(&object_store::path::Path::from(DELETED))).try_collect::<Vec<_>>().await.unwrap().len() };
         assert_eq!(noted().await, 1);
         save(&lake, "notes/a.txt", b"third").await;
@@ -555,9 +563,39 @@ mod tests {
         }
         assert_eq!(noted().await, 0, "a save lets its file's notes go");
         // (a note named by a later version than a save kept is a later deletion's: it stays)
-        remove(&lake, "notes/a.txt", by).await.unwrap();
+        remove(&lake, "notes/a.txt", &crate::auth::Principal::node()).await.unwrap();
         forget_deleted(&lake, "files/notes/a.txt", &second).await.unwrap();
         let gone = deleted(&lake).await.unwrap();
         assert_eq!((gone.len(), gone[0].bytes), (1, 5), "the later deletion's note, of the third version (5 bytes)");
+    }
+
+    /// A READ ONLY user, and one whose writes go to its branch (WRITES TO BRANCH, step 6d), change no file: the lake's
+    /// files are the main database's, so `put`, `restore` and `remove` refuse both as every write to the lake is (12-05 H1).
+    #[tokio::test]
+    async fn a_read_only_or_branch_writer_changes_no_file() {
+        use crate::{auth::*, rights::*};
+        let lake = Lake::open(&format!("memory://files-may-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        save(&lake, "notes/a.txt", b"one").await;
+        let first = versions(&lake, "files/notes/a.txt").await.unwrap()[0].id.clone();
+        let user = |to_branch: bool, read_only: bool| {
+            let mut a = crate::users::Access::granted(vec![]);
+            a.limits = crate::users::Limits { to_branch: to_branch.then_some(true), read_only: read_only.then_some(true), ..Default::default() };
+            a.branch = a.limits.writes_to_branch().then(|| crate::users::Home { name: crate::agent::branch_name("Bot"), base: "/lake".into() });
+            Principal { name: "Bot".into(), scope: Scope::granted(std::sync::Arc::new(a)), ..Principal::of(Role::Write) }.asking()
+        };
+        let code = |e: anyhow::Error| crate::codes::of(&e).to_string();
+        let back = std::collections::HashMap::from([("restore".to_string(), first.clone())]);
+        for who in [user(true, false), user(false, true)] {
+            let new = bytes::Bytes::from_static(b"two");
+            assert_eq!(put(&lake, "notes/b.txt", None, new.clone(), &who).await.map_err(code).err().as_deref(), Some("42501"), "a new file");
+            assert_eq!(put(&lake, "notes/a.txt", Some(&first), new, &who).await.map_err(code).err().as_deref(), Some("42501"), "a replaced one");
+            assert_eq!(restore(&lake, "notes/a.txt", &back, &who).await.map_err(code).err().as_deref(), Some("42501"));
+            assert_eq!(remove(&lake, "notes/a.txt", &who).await.map_err(code).err().as_deref(), Some("42501"));
+        }
+        assert_eq!(&lake.file("files/notes/a.txt").await.unwrap().0[..], b"one", "the file as it was");
+        assert!(lake.file("files/notes/b.txt").await.is_err(), "and no new one");
+        assert_eq!(versions(&lake, "files/notes/a.txt").await.unwrap().len(), 1);
+        // (a writer of its own, with no limit, still may)
+        assert!(remove(&lake, "notes/a.txt", &user(false, false)).await.is_ok());
     }
 }
