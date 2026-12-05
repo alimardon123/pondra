@@ -127,6 +127,9 @@ static CORE: &[Metric] = &[
             by("op", [("write", get(&m.object_writes)), ("list", get(&m.object_lists)), ("delete", get(&m.object_deletes)), ("read", get(&m.object_reads))])
         },
     ),
+    counter("background_seconds_total", "time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
+        l.node.pacer.times().into_iter().flat_map(|(kind, ran, rested)| [(vec![("kind", kind.to_string()), ("spent", "ran".to_string())], ran), (vec![("kind", kind.to_string()), ("spent", "rested".to_string())], rested)]).collect()
+    }),
     counter("background_failures_total", "background jobs (tiering, publishing, emission, tasks, checkpoints) that failed; a rising count is a stall to look at", |l| {
         by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
     }),
