@@ -1,0 +1,26 @@
+# A SQL call written in a string, a comment or a quoted name is text, not a call: pondra.expectations, view_check,
+# pondra.parameters, pondra.git_status and the rest read only the statement's code (find::calls_of, find::names).
+query T
+SELECT 'see pondra.expectations' AS t
+----
+see pondra.expectations
+
+query T
+SELECT 'view_check(''v'')' AS t
+----
+view_check('v')
+
+query T
+SELECT 'pondra.parameters(''nope.sql'')' AS t
+----
+pondra.parameters('nope.sql')
+
+query T
+SELECT 'pondra.git_status(''x'')' AS t
+----
+pondra.git_status('x')
+
+query I
+SELECT 1 AS n /* view_check('v') */
+----
+1

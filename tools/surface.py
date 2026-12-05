@@ -5,8 +5,8 @@
     python3 tools/surface.py --bin PATH --check docs/surface.json [--base OLD.json]
 
 --write reads the build's public surface (command line, HTTP routes, SQL functions and system
-tables, SQLSTATEs, kinds, metrics, Python and JavaScript names, the console's `register.*`) and
-writes it sorted, so diffs are stable. --check reads it again and compares: a name the build has
+tables, SQLSTATEs, kinds, metrics, Python and JavaScript names, the console's `register.*`, an
+extension's world and the fields of its `describe()`) and writes it sorted, so diffs are stable. --check reads it again and compares: a name the build has
 that the file lacks is "added", a name the file has that the build lacks "gone". Until the file is
 promised (`--write --promise`, at the freeze) they are notices, so the lanes adding names before
 then don't all edit one file; once it is, either fails until the file says so. --base OLD also
@@ -279,7 +279,7 @@ def system_tables(base):
         except RuntimeError:
             continue
         if rows:
-            found[full] = [f"{r['column_name']} {r['data_type']}" for r in rows]
+            found[full] = [f"{r['column_name']} {r['column_type']}" for r in rows]
     how = f"information_schema.columns, then DESCRIBE of the {len(names)} pondra.* names in src/*.rs: {len(found)} tables"
     return found, how
 
@@ -398,11 +398,27 @@ def collect_extension_world():
     return out
 
 
+def collect_extension_describe():
+    """The fields of an extension's `describe()` a host reads (ADR-075 §2, docs/extension-contract.md), from `described` in
+    src/wasm.rs, by their place: `functions[].columns[].type`. The JSON only grows: a field gone breaks every extension that
+    writes it."""
+    with open(os.path.join(REPO, "src", "wasm.rs"), encoding="utf-8") as f:
+        text = f.read()
+    start = text.find("\nfn described(")
+    if start < 0:
+        fail("src/wasm.rs has no `fn described(`, where describe()'s fields are read")
+    body = text[start:text.index("\n}\n", start)]
+    # (the top, a function, a table function's column, a kind, a statement)
+    place = {"v": "", "f": "functions[].", "c": "functions[].columns[].", "k": "kinds[].", "s": "statements[]."}
+    read = re.findall(r'\b([vfcks])\["(\w+)"\]', body) + re.findall(r'text\(&?([vfcks]), "(\w+)"\)', body)
+    return [f"describe: {place[at]}{key}" for at, key in read]
+
+
 # ---- collect, write, compare ----
 
 def collect(bin_path):
     data = {"cli": collect_cli(bin_path), "http": collect_http(), "sqlstates": collect_sqlstates(), "console": collect_console(),
-            "extension_world": collect_extension_world()}
+            "extension_world": collect_extension_world() + collect_extension_describe()}
     node, how = collect_node(bin_path)
     data.update(node)
     data["python"], how["python"] = collect_python()

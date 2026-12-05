@@ -1028,6 +1028,13 @@ pub(crate) fn taken(options: &mut std::collections::BTreeMap<String, String>) ->
     serde_json::from_str(&text).context("what a view's outputs say")
 }
 
+/// What a materialized view's statement says beside how it is kept, taken out of its options: its facts (`facts::taken`)
+/// and what its outputs say inline (`taken`). The one taking for each place that reads such a statement, so none is left
+/// for `views::options` to refuse (CREATE, EXPLAIN, a reorder in place: 12-04 audit L5).
+pub(crate) fn said_apart(options: &mut std::collections::BTreeMap<String, String>) -> Result<(Vec<crate::constraints::Constraint>, Vec<Change>)> {
+    Ok((crate::facts::taken(options)?, taken(options)?))
+}
+
 /// Leader, once materialized view `name` is made (and what it meant carried over, for OR REPLACE): what its outputs
 /// said inline, put on its columns as `ALTER MATERIALIZED VIEW … ALTER COLUMN c SET (…)` puts it.
 pub(crate) async fn said_on(lake: &Lake, name: &str, said: Vec<Change>) -> Result<()> {
