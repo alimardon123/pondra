@@ -1142,7 +1142,14 @@ fn series_names(s: &mut Statement) {
 tokio::task_local! {
     /// How many asks this one is inside (an ask's query is expanded, and may ask in turn).
     static ASKING: usize;
+    /// A DESCRIBE's own ask (`describe`): its columns are planned as DESCRIBE shows them (`showing`).
+    static SHOWING: ();
 }
+
+/// Is this a DESCRIBE's own ask? Then a table granted in part is planned with only the columns its asker may read
+/// (`query::session_for`, `Guarded::shown`), as DataFusion's DESCRIBE planned it, so `DESCRIBE t` names no column the
+/// asker may not read (the harness's `listings`).
+pub fn showing() -> bool { SHOWING.try_with(|_| ()).is_ok() }
 
 /// The answer to an ask, from a query run as the caller (itself expanded: it may hold friendly
 /// SQL too). Asks inside asks stop 8 deep: a probe that asked itself again overflowed the stack
@@ -2981,7 +2988,7 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
         (false, true) if !["share", "table", "extended", "formatted", "history", "detail"].contains(&what.to_lowercase().as_str()) => what.to_string(),
         _ => return Ok(None),
     };
-    let cols = Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0")))).await?;
+    let cols = SHOWING.scope((), Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))))).await?; // (the columns its asker may read: `showing`)
     if cols.is_empty() {
         return Ok(None);
     }
