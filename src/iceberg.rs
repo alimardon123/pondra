@@ -537,7 +537,7 @@ fn lets_go(before: &std::collections::BTreeSet<String>, now: &std::collections::
 
 /// A hash of what a table's metadata says of it besides its snapshots: its schema, its layout, its columns' names and its
 /// properties. A version is published when it changes (a rename, say), and the current version's metadata is built from
-/// the record only while it is the same (`recorded`).
+/// the record only while it is the same (`from_record`).
 fn shape_of(fields: &[Value], layout: &Layout, meta: &TableMeta) -> u64 {
     std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(),
         json!([fields, layout.spec(), layout.sort, layout.keys, meta.columns().map(|(c, _)| meta.name_of(c)).collect::<Vec<_>>(), meta.properties]).to_string())
@@ -882,11 +882,11 @@ pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
 }
 
 /// A table's published state and its current version (`loaded`): its metadata built from the catalog's record
-/// (`recorded`), reading no object, or read from the version's file where it can't be.
+/// (`from_record`), reading no object, or read from the version's file where it can't be.
 async fn current(lake: &Lake, table: &str) -> Result<(Published, Value)> {
     let st: Published = lake.cat.get(&crate::delta::state_key(table, "iceberg")).await?.filter(|p: &Published| p.version > 0).context("not published")?;
     let path = format!("data/{}/metadata/v{}.metadata.json", crate::store::folder_of(lake, table).await?, st.version);
-    let metadata: Value = match recorded(lake, table, &st).await? {
+    let metadata: Value = match from_record(lake, table, &st).await? {
         Some(metadata) => metadata,
         None => serde_json::from_slice(&lake.object(&path).await?)?,
     };
@@ -897,11 +897,11 @@ async fn current(lake: &Lake, table: &str) -> Result<(Published, Value)> {
 /// schema and layout, and the snapshots its publishing kept (step 14c: a REST load reads no object). None where the table
 /// is no longer as that version described it (its shape changed, or its folder moved, and the next round publishes again),
 /// so its file is read.
-async fn recorded(lake: &Lake, table: &str, st: &Published) -> Result<Option<Value>> {
+async fn from_record(lake: &Lake, table: &str, st: &Published) -> Result<Option<Value>> {
     Ok(lake.table_meta_if(table).await?.and_then(|meta| built(lake, table, &meta, st)))
 }
 
-/// `recorded`, of the table's record `meta` and its published state `st`.
+/// `from_record`, of the table's record `meta` and its published state `st`.
 fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<Value> {
     let (fields, (last, _)) = (fields(meta)?, st.snapshots.last()?);
     let layout = Layout::of(meta);
