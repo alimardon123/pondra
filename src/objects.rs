@@ -11,6 +11,7 @@
 //! editing for it to be listed, described and shown. Comments are kept apart (`cm/{family}/{name}`,
 //! `cm/column/{table}/{stored column}`, a view's column by its name), and follow a rename or go with a drop (`follow`, from
 //! `ddl::apply`).
+use crate::branch::{Bases, BASES};
 use crate::ddl::Ddl;
 use crate::rights::Scope;
 use crate::text::{join, split, PUBLIC};
@@ -597,16 +598,16 @@ async fn attached_protected(lake: &Lake, name: &str) -> bool {
 fn attached_db(lake: &Lake, name: &str) -> Option<std::sync::Arc<Lake>> { lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()) }
 
 /// The record of the branch attached as `name` (None: not a branch, or not attached).
-async fn bases_of(lake: &Lake, name: &str) -> Option<crate::branch::Bases> {
-    attached_db(lake, name)?.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()?
+async fn bases_of(lake: &Lake, name: &str) -> Option<Bases> {
+    attached_db(lake, name)?.cat.get::<Bases>(BASES).await.ok()?
 }
 
 /// Is the branch whose record this is an agent's (`agent::ready` made it at a sign-in, under WRITES TO BRANCH)?
-fn agent_branch(bases: Option<&crate::branch::Bases>) -> bool { bases.is_some_and(|b| b.agent.is_some()) }
+fn agent_branch(bases: Option<&Bases>) -> bool { bases.is_some_and(|b| b.agent.is_some()) }
 
 /// A branch is made by the clone that made it (ADR-047), never by its `ATTACH`: `DROP DATABASE`
 /// deletes a branch, so there would be nothing left to attach.
-fn branched(lake: &Lake, name: &str, dir: &str, branch: crate::branch::Bases) -> Option<String> {
+fn branched(lake: &Lake, name: &str, dir: &str, branch: Bases) -> Option<String> {
     let lakes = lake.attached.read().unwrap().clone();
     let base = match branch.base == lake.url {
         true => crate::naming::lake_name(lake),
