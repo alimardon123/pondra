@@ -115,6 +115,7 @@ cursors engine
 ddl engine
 defaults engine
 dialect_fns engine
+duck_aggs engine
 dialect_stmts engine
 diff engine
 redirect engine

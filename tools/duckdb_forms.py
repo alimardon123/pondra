@@ -171,6 +171,9 @@ FORMS = {
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
+    "approx_quantile and approx_top_k": "SELECT approx_quantile(x, 0.5) AS q, approx_quantile(x, [0.25, 0.75]) AS qs, approx_top_k(k, 2) AS top FROM t",
+    "histogram_exact and sem": "SELECT histogram_exact(k, [0, 1]) AS h, round(sem(x), 9) AS e FROM t",
+    "lttb": "SELECT p.x AS px, p.y AS py FROM (SELECT unnest(lttb(id, x, 4 ORDER BY id)) AS p FROM t) AS u",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
