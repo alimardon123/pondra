@@ -135,12 +135,6 @@ impl Point {
         out
     }
 
-    /// The row, or none: as its columns (no planning). None: a parameter in its key (`rows_by`).
-    pub async fn rows(&self, lake: &Lake) -> Result<Option<RecordBatch>> {
-        let Some(key) = self.key.iter().cloned().collect::<Option<Vec<String>>>() else { return Ok(None) };
-        self.row(lake, &typed(&self.meta, &key)?).await.map(Some)
-    }
-
     /// Its key's values in key order, as its columns' types, each parameter's taken from `params` (a request's, by name: a
     /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a parameter with no value there (a session's
     /// variable, say), one SQL reads otherwise than the same text written in its place (NULL, an expression, a list, a
@@ -160,15 +154,18 @@ impl Point {
         typed(&self.meta, &parts.collect::<Option<Vec<String>>>()?).ok()
     }
 
+    /// A row of its table (its columns by the table's names, as `lookup_versioned` or a transaction gives it) as its answer: its
+    /// columns, by name (a row from before an ADD COLUMN lacks one), under the names its answer gives them.
+    pub fn shaped(&self, r: &RecordBatch) -> Result<RecordBatch> {
+        let read = crate::query::conform(r, &self.typed(&self.names)?)?;
+        Ok(RecordBatch::try_new(self.schema()?, read.columns().to_vec())?)
+    }
+
     /// The row of `key` (`key_by`), or no rows: as its columns.
     pub async fn row(&self, lake: &Lake, key: &[(&str, ScalarValue)]) -> Result<RecordBatch> {
-        let schema = self.schema()?;
         Ok(match lookup_typed(lake, &self.table, &self.meta, key).await? {
-            Some(r) => {
-                let read = crate::query::conform(&r, &self.typed(&self.names)?)?; // (by name: a row from before an ADD COLUMN lacks it)
-                RecordBatch::try_new(schema, read.columns().to_vec())?
-            }
-            None => RecordBatch::new_empty(schema),
+            Some(r) => self.shaped(&r)?,
+            None => RecordBatch::new_empty(self.schema()?),
         })
     }
 }
@@ -367,14 +364,6 @@ pub fn key_where(meta: &TableMeta, cond: &str) -> Option<Vec<String>> {
         return None;
     }
     key_of(meta, &filter)?.0.into_iter().collect()
-}
-
-/// A SQL point query answered like `/lookup` (`Point`): its rows as JSON, or `None` for any other
-/// query (it runs as SQL).
-pub async fn point_sql(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Vec<u8>>> {
-    let Some(p) = point(lake, sql, scope).await? else { return Ok(None) };
-    let Some(row) = p.rows(lake).await? else { return Ok(None) };
-    Ok(Some(crate::answer::json([&row])?))
 }
 
 /// The log tail's rows of one table by the hash of their key, each hash to its newest row

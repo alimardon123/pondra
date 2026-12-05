@@ -24,11 +24,22 @@ pub fn strip(sql: &str) -> Result<Option<(String, BTreeMap<String, String>)>> {
         _ => String::new(),
     };
     let mut i = 0;
-    for w in ["CREATE", "OR", "REPLACE", "MATERIALIZED", "VIEW", "IF", "NOT", "EXISTS"] {
+    for w in ["CREATE", "OR", "REPLACE", "MATERIALIZED", "VIEW"] {
         match (w, word(i) == w) {
             (_, true) => i += 1,
-            ("OR" | "REPLACE" | "IF" | "NOT" | "EXISTS", false) => {}
+            ("OR" | "REPLACE", false) => {}
             _ => return Ok(None),
+        }
+    }
+    // (IF NOT EXISTS as a whole: a view named not or exists is a name)
+    if word(i) == "IF" && word(i + 1) == "NOT" && word(i + 2) == "EXISTS" {
+        i += 3;
+    }
+    // (the view's name, one word or words joined by `.`, quoted or not, is passed over: a view may be named after or schedule)
+    if matches!(solid.get(i).map(|s| s.token), Some(Token::Word(_))) {
+        i += 1;
+        while matches!(solid.get(i).map(|s| s.token), Some(Token::Period)) && matches!(solid.get(i + 1).map(|s| s.token), Some(Token::Word(_))) {
+            i += 2;
         }
     }
     // (the words before AS at depth 0: the name, its list and WITH (…) are passed over)
@@ -102,6 +113,19 @@ mod tests {
         // (a column or alias named schedule, after AS, is the query's)
         assert!(strip("CREATE MATERIALIZED VIEW v AS SELECT 1 AS schedule").unwrap().is_none());
         assert!(strip("SELECT 'SCHEDULE'").unwrap().is_none());
+        // (the name comes first: a view named after or schedule reads, quoted or not, and a quoted schedule or after is a name)
+        assert!(strip("CREATE MATERIALIZED VIEW after AS SELECT 1").unwrap().is_none());
+        assert!(strip("CREATE MATERIALIZED VIEW \"after\" AS SELECT 1").unwrap().is_none());
+        let (rest, o) = strip("CREATE MATERIALIZED VIEW s.schedule SCHEDULE '1 hour' AS SELECT 1").unwrap().unwrap();
+        assert_eq!(rest, "CREATE MATERIALIZED VIEW s.schedule  AS SELECT 1");
+        assert_eq!(o.get("schedule").map(String::as_str), Some("1 hour"));
+        let (rest, o) = strip("CREATE MATERIALIZED VIEW after AFTER t AS SELECT 1").unwrap().unwrap();
+        assert_eq!(rest, "CREATE MATERIALIZED VIEW after  AS SELECT 1");
+        assert_eq!(o.get("after").map(String::as_str), Some("t"));
+        let (rest, o) = strip("CREATE MATERIALIZED VIEW IF NOT EXISTS \"schedule\" SCHEDULE '1 hour' AS SELECT 1").unwrap().unwrap();
+        assert_eq!(rest, "CREATE MATERIALIZED VIEW IF NOT EXISTS \"schedule\"  AS SELECT 1");
+        assert_eq!(o.get("schedule").map(String::as_str), Some("1 hour"));
+        assert!(strip("CREATE MATERIALIZED VIEW not AS SELECT 1").unwrap().is_none());
         let code = |sql: &str| crate::codes::of(&strip(sql).unwrap_err()).to_string();
         assert_eq!(code("CREATE MATERIALIZED VIEW v SCHEDULE 1 minute AS SELECT 1"), "42601");
         assert_eq!(code("CREATE MATERIALIZED VIEW v SCHEDULE '1 minute' AFTER t AS SELECT 1"), "42601");

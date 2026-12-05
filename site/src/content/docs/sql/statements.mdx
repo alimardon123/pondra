@@ -133,7 +133,8 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `N'gift'` | Postgres's (and the standard's) national character string: the string `'gift'` |
 | `SELECT x * 2 AS y FROM t WHERE y > 1` | a select's alias in its `WHERE` (a column of that name wins) |
 | `SUMMARIZE t`, `SUMMARIZE SELECT …` | a row per column: its type, min and max, distinct values about, mean, spread, quartiles, count and NULLs |
-| `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |
+| `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE 10%`, `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |
+| `1_000_000`, `s ^@ 'ab'`, `x IN [1, 2]`, `s GLOB 'p*'` | DuckDB's: a number with its digits grouped, `starts_with(s, 'ab')`, whether the list holds x (NULL for a NULL x), and a glob (`*` any run, `?` one character, `[…]` a class, `[!…]` not one of them; case counts) |
 | `EXPLAIN SELECT …`, `EXPLAIN ANALYZE SELECT …` | the estimated plan, each step with the rows it expects (`expected_rows`), and whether it would spread over the nodes; run, the actual plan: each step's rows (`output_rows`) and time beside what it expected, and, run on one node, a `Bucket requests` row: the requests it made of the lake's bucket (reads, lists, writes, deletes) |
 | `DESCRIBE t`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW COLUMNS FROM t` | what the lake holds: SHOW TABLES the current schema's tables and views and the session's temporary ones, SHOW ALL TABLES every schema's with their columns |
 | `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS [LIKE 'p%']`, `SELECT … FROM pondra.tables` | each table and view with its kind (see [system tables](/pondra/sql/system-tables/#tables-and-views)) |

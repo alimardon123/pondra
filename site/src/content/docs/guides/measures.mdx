@@ -44,6 +44,9 @@ WHERE o.status <> 'void';
 ```
 
 A view with measures is an ordinary view. You list it, grant it, comment on it and drop it the same way.
+Its `FROM` may be a subquery, and its parts may be a `WITH` before its `SELECT` (`WITH paid AS (…) SELECT …
+FROM paid`): each is read where it is named. A measure reads the same in a subquery, a `UNION`, a `WITH`,
+`CREATE TABLE … AS`, `INSERT … SELECT`, `MERGE`, a macro, a function and a procedure as it does alone.
 
 ## Query a measure at any grain
 
@@ -245,6 +248,33 @@ value, and `AT (…)` works with it: `MEASURE(balance) AT (ALL region)` is the w
 day. A view with no time column can't say which day is last, so a query of such a measure is refused (42P17)
 until `ALTER VIEW … SET (time = …)` names one. An Ossie model leaves it out of its metrics and says so at
 its head: only Pondra's own statements, which it carries, make it again.
+
+## A measure only other measures read
+
+A measure can be a step that other measures build on, with no meaning of its own to show. Say
+`private = true` after its name, or with `ALTER VIEW … ALTER COLUMN … SET (private = true)`:
+
+```sql
+CREATE TABLE sold (region VARCHAR, amount DOUBLE, cost DOUBLE);
+INSERT INTO sold VALUES ('north', 100, 60), ('north', 50, 20), ('south', 30, 10);
+CREATE VIEW margins AS SELECT region,
+  sum(amount) AS MEASURE revenue WITH (private = true),
+  sum(cost) AS MEASURE spend,
+  revenue - spend AS MEASURE margin
+FROM sold;
+```
+
+<Ways sql={`SELECT * FROM margins ORDER BY region`} />
+
+```text
+[{"region":"north","spend":80.0,"margin":70.0},{"region":"south","spend":10.0,"margin":20.0}]
+```
+
+`margin` reads `revenue`, and nothing else does: `SELECT *`, `DESCRIBE`, `information_schema`,
+`pondra.parts`, MCP's `describe` and an Ossie model leave it out, and a query that names it is refused as
+for a measure the view doesn't have (42703). The view's own definition keeps it, so `SHOW CREATE` writes it
+back. `private` is said of a measure only: said of a dimension it is refused (42809). `private = false`
+makes it an ordinary measure again.
 
 ## Measures of several views
 
@@ -512,11 +542,11 @@ lists the keys:
 | `hierarchy` | columns, coarsest first: 'a > b; c > d' | tables and views | its drill levels, coarsest first, which dashboards and agents break a number down along |
 | `instructions` | text | columns, tables, views, schemas and every other kind | guidance for agents (only paid orders count; the fiscal year starts in April) |
 | `label` | text | columns, tables, views, schemas and every other kind | the name people see (Net revenue) |
-| `over_time` | one of 'last', 'first' or 'avg' | columns | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
+| `over_time` | one of 'last', 'first' or 'avg' | measures | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
+| `private` | true or false | measures | a measure only the view's other measures read: queries, SELECT * and the listings (find, describe, MCP, the published metrics) don't show it |
 | `synonyms` | a list of text | columns, tables, views, schemas and every other kind | other words people use for it, which find matches |
 | `time` | a column | views | its time column, a dimension of the view: running and rolling totals (AT (WHERE day &lt;= CURRENT day)) take their periods from its calendar, so a period with no rows is still one |
 | `unit` | text | columns | what a number counts (USD, ms, orders) |
-| `private` | text | columns | a measure only other measures read; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
 {/* /about:options */}
 
 `comment` is a key of every one of them too: `SET (comment = '…')` writes what `COMMENT ON` writes, so
@@ -608,6 +638,7 @@ what to write instead:
 | `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) GROUP BY region` (no fact on `support`) | `views with measures join on dimensions that link to one key: support.region has no link to regions.code, as sales.region has: ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED` | Add the fact the message names |
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) WHERE status = 'paid' GROUP BY region` | `WHERE sales.status: status is a dimension of sales alone, …` | Filter `sales` alone first, in a `WITH` query |
+| `CREATE VIEW … AS WITH RECURSIVE r AS (…) SELECT n, count(*) AS MEASURE c FROM r` | `a view with measures has no WITH RECURSIVE: make the recursive part a view of its own` | A plain view of the recursive query, and the view with measures over it |
 
 <Aside type="caution">
 A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,

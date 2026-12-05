@@ -1405,7 +1405,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    snapshot of its first statement. `tools/harness.py begin`; `tools/bench/pgbench.py`.
 187. **A key lookup isn't planned, on any door** (ADR-036 §6): `serve::point` recognises one (a
    literal or a parameter); Postgres answers it before anything else in `pg::run`, its `Describe`
-   and parameter types from it too; in a transaction `txn::point_read`; a one-key UPDATE of a keyed
+   and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE of a keyed
    table is `txn::point_change`, in a transaction or not.
 188. **A session's settings are checked as they are set, and travel with its queries only**
    (`set.rs`, round 31): `SET datafusion.*` is validated against DataFusion's options and
