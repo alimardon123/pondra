@@ -1,0 +1,8 @@
++75_000
+
+Room above main again, as the README keeps it (128 KB above main's module). Measured on CI at brotli 11 as
+web_check.mjs runs it: main's newest module, the train car through a5cb124a (run 47490659225), is 10,185,840 B, only
+56,732 B under the line of 10,242,572 B. #1239 (drill-across and pondra.bus_matrix(), S3-5 and S3-8) on main
+(run 47493832771) is 10,271,149 B for 70,158 more wasm bytes (63,521,901 B), which fits its gate (tools/web-wasm/: the
+line follows main by 256 KB) but goes 28,577 B past this ceiling. This puts the line at 10,317,572 B, 131,732 B above
+main's module and 46,423 B above #1239's.
