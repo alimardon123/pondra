@@ -45,6 +45,7 @@ linux-x64 170800000 61600000
 # units inlining differently together, as on 11-09 and 12-01. Again about 2%.
 # 12-05, #1235 on f0ca61e5's main (the train's run 47497255130): 352,389,496 bytes, its download 103,561,490, 61 KB past the
 # line. The same branch on 07:05's main (run of 7b92867b) was 103,159,755, so 402 KB of it is main's own growth in the hour
-# since (#1194, #1220, #1231 among it); #1235's own bytes are its commit's followers (`index::followed`, `objects::followed`).
+# since (five merges: L1's pacer and GROUP BY views, L6's calendar and DuckDB forms, L7's speed gate); #1235's own
+# bytes are its commit's followers (`index::followed`, `objects::followed`).
 # Again about 2%.
 linux-x64-release 359500000 105600000
