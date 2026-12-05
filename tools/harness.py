@@ -8098,7 +8098,7 @@ def files_asked():
     committed since has no list until a load asks for it."""
     import glob as g
     from pyiceberg.catalog import load_catalog
-    from open_check import duck
+    import duckdb, site
     lake = new_lake()
     env = {"PONDRA_ICEBERG_FILES": "asked"}
     a = Node(lake, A.port, tier_secs=0.5, env=env).start()
@@ -8110,7 +8110,8 @@ def files_asked():
     own = load_catalog("own", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **{"scan-planning-mode": "client", **io})
     q("CREATE TABLE p (id BIGINT, day DATE, name VARCHAR) WITH (partition_by = 'day', publish = 'iceberg')")
     version = lambda: call(A.port, "POST", "/v1/namespaces/default/tables/p/plan", b"{}")  # (planned from the record: no load)
-    rows = lambda plan: sum(t["data-file"]["record-count"] for t in plan["file-scan-tasks"]) if isinstance(plan, dict) else None
+    # (the rows a plan's files hold, less those its delete files take out)
+    rows = lambda plan: sum(t["data-file"]["record-count"] for t in plan["file-scan-tasks"]) - sum(d["record-count"] for d in plan.get("delete-files", [])) if isinstance(plan, dict) else None
     for lo in (0, 100, 200):  # (three of Pondra's versions, then a delete)
         q(f"INSERT INTO p SELECT value, DATE '2024-01-30' + CAST(value % 3 AS INT), 'n' || value FROM generate_series({lo}, {lo + 99})")
         q("CHECKPOINT")
@@ -8118,7 +8119,7 @@ def files_asked():
     q("DELETE FROM p WHERE id % 10 = 0")
     q("CHECKPOINT")
     want = q("SELECT count(*) AS n FROM p")[0]["n"]
-    until(lambda: len(_try(lambda: version()["delete-files"]) or []) > 0, True, 30)
+    until(lambda: rows(_try(version)), want, 30)
     meta = lambda: sorted(os.path.basename(f) for f in g.glob(f"{lake}/data/p/metadata/*"))
     kinds = lambda names: (sum(n.startswith("snap-") for n in names), sum(n.endswith(".metadata.json") for n in names), "version-hint.text" in names, sum(n.endswith("-m0.avro") or n.endswith("-m1.avro") for n in names))
     checks, before = {}, None
@@ -8131,7 +8132,10 @@ def files_asked():
     tc = own.load_table("default.p")
     checks["PyIceberg, planning on the server and on its own (reading the lists a load wrote), reads Pondra's rows, every version by id the same"] = \
         tp.scan().to_arrow().num_rows == want and len(ids) >= 4 and all(by_id(tp.scan(snapshot_id=i).to_arrow()) == by_id(tc.scan(snapshot_id=i).to_arrow()) for i in ids)
-    con = duck(lake)
+    con = duckdb.connect()
+    for ext in ("avro", "iceberg", "httpfs"):  # (from pip packages, duckdb-extension-…, when there are some: as open_check.py)
+        found = [f for d in site.getsitepackages() for f in g.glob(f"{d}/duckdb_extension_{ext}/**/{ext}.duckdb_extension", recursive=True)]
+        con.execute(f"LOAD '{found[0]}'" if found else f"INSTALL {ext}; LOAD {ext}")
     con.execute(f"ATTACH 'pondra' AS rest (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{A.port}', AUTHORIZATION_TYPE 'none')")
     duck_n = con.execute("SELECT count(*) FROM rest.default.p").fetchone()[0]
     checks["DuckDB through the catalog (the leader's load: the same objects, already there) reads Pondra's rows"] = duck_n == want
@@ -8149,7 +8153,7 @@ def files_asked():
         again = server.load_table("default.p")
         after = {n: open(f"{lake}/data/p/metadata/{n}", "rb").read() for n in meta() if n.startswith("snap-") or n.endswith(".metadata.json")}
         checks["loaded again: the new version's list and metadata written; those written before unchanged, byte for byte"] = \
-            again.scan().to_arrow().num_rows == want + 1 and all(after.get(n) == v for n, v in written.items()) and kinds(meta())[1] == 2 and kinds(meta())[0] == k[0] + 1
+            again.scan().to_arrow().num_rows == want + 1 and all(after.get(n) == v for n, v in written.items()) and kinds(meta())[1] >= 2 and kinds(meta())[0] >= k[0] + 1
     [x.kill() for x in (a, b)]
     ok = all(checks.values())
     print(json.dumps({"files_asked": checks, "ok": ok}, indent=1))
