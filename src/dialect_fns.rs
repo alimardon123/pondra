@@ -609,6 +609,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::unnest_deep::register(ctx);
     crate::list_reduce::register(ctx); // list_reduce(l, (acc, x) -> …): a list folded by a lambda of two
     crate::duck_scalars::register(ctx);
+    crate::duck_lists::register(ctx);
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:

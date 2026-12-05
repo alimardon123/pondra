@@ -204,6 +204,8 @@ FORMS = {
     "IN a list": "SELECT 2 IN [1, 2] AS a",
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
+    "length and concat of lists": "SELECT length([1, 2, 3]) AS a, char_length([[1, 2], [3]]) AS b, concat([1, 2], NULL, [3]) AS c, concat(NULL::INT[], NULL::INT[]) AS d",
+    "list_distinct leaves NULL out": "SELECT list_sort(list_distinct([1, 1, NULL, -3, 5])) AS a",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
     "sign": "SELECT sign(-3.5) AS a, sign(0) AS b, sign(7) AS c",
     "strlen": "SELECT strlen('héllo') AS a, strlen('') AS b",
