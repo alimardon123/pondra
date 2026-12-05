@@ -271,6 +271,7 @@ pub static VIEW: crate::outside::View = crate::outside::View {
     carries: |t| schema_string(&[(String::new(), t.to_string())]).is_some(),
     waits: |_| false,
     publish: publish_view,
+    in_use: crate::outside::none_in_use,
 };
 
 fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
