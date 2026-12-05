@@ -167,6 +167,36 @@ each with a last column naming its group, and answers their new states. `merge` 
 from other nodes the same way, and `finish(name, states)` answers each group's value. `tests/extensions/folds` is a
 whole example. An aggregate works with `GROUP BY`, without it, and over a window's frame.
 
+## File formats
+
+An extension can add a file format. Its `describe()` names it, the endings of its files' names, and the options it takes:
+
+```json
+"file_formats": [{"name": "csvw", "suffixes": ["csvw"], "options": ["delim", "header"], "about": "CSV in an extension"}]
+```
+
+and it exports `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`, `write-batch` and `write-finish` (the
+`extension-with-file-formats` world in `wit/extension.wit`). Once it is installed, its files are read as Parquet's and
+CSV's are, at every door:
+
+```sql norun
+SELECT * FROM 'sales.csvw';
+SELECT * FROM read_csvw('exports/', delim => ';');
+CREATE EXTERNAL TABLE sales STORED AS csvw LOCATION 'exports/';
+COPY (SELECT * FROM orders) TO 's3://bucket/out/' (FORMAT csvw, PARTITION_BY region);
+```
+
+A file's columns come from `infer`, given the first 1 MiB of the first file. Each file is then read whole by one instance
+of the extension: Pondra reads it in pieces of 8 MiB and passes each to `read-chunk`, which answers the rows those bytes
+complete as Arrow IPC. A row cut by a piece's end waits in the extension for the next piece, so a read holds one piece and
+a row, whatever the file's size. A format's name and endings can't be ones Pondra reads already (`csv`, `.parquet`, `.gz`),
+and its files aren't read compressed.
+
+`COPY … TO` writes the format as it writes CSV: one file (`'out.csvw'`), a folder of files (`'out/'`), or folders by
+value (`PARTITION_BY`), with the format's own options. Each file is written by one instance: `write-open`, then
+`write-batch` for each batch of rows, whose bytes are appended to the file, and `write-finish` for its last bytes. A file
+whose write fails isn't put. `tests/extensions/csvw` is a whole example.
+
 ## Limits
 
 | Variable | Default | What it limits |

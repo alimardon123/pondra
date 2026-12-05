@@ -428,22 +428,33 @@ async fn join_keys(lake: &Lake, query: &ast::Query) -> Result<HashMap<String, Ve
     for join in select.from.iter().flat_map(|item| item.joins.iter()) {
         let TableFactor::Table { name, .. } = &join.relation else { continue };
         let full = object(name);
-        let (other, local) = crate::ddl::resolve(lake, &full).await?;
-        let owner: &Lake = other.as_deref().unwrap_or(lake);
-        let mut found = Vec::new();
-        if let Some(meta) = owner.cat.get::<TableMeta>(&table_key(&local)).await? {
-            let meta = meta.logical_ref();
-            if !meta.key.is_empty() {
-                found.push(meta.key.clone());
-            }
-            found.extend(meta.constraints.iter().filter(|c| matches!(c.kind, Kind::PrimaryKey | Kind::Unique)).map(|c| c.columns.clone()));
-        }
-        if let Some(view) = owner.cat.get::<StoredView>(&query_key(&local)).await? {
-            found.extend(view.facts.iter().filter(|c| matches!(c.kind, Kind::PrimaryKey | Kind::Unique)).map(|c| c.columns.clone())); // (a view's key facts: ADR-065 §2)
-        }
+        let found = keys_of(lake, &full).await?;
         keys.insert(full, found);
     }
     Ok(keys)
+}
+
+/// The keys of a table or view by its name (`crm.customers`, an attached lake's `l.t`): its PRIMARY KEY and UNIQUE
+/// columns, a view's key facts (`key_facts_in`). None found: no key.
+pub async fn keys_of(lake: &Lake, full: &str) -> Result<Vec<Vec<String>>> {
+    let (other, local) = crate::ddl::resolve(lake, full).await?;
+    let facts = key_facts_in(other.as_deref().unwrap_or(lake), &local).await?.unwrap_or_default();
+    Ok(facts.into_iter().filter(|c| matches!(c.kind, Kind::PrimaryKey | Kind::Unique)).map(|c| c.columns).collect())
+}
+
+/// The key facts of a table or a view of `lake` by its local name, under SQL's names: a table's constraints, its own key
+/// first as a PRIMARY KEY (an upsert table's, which no constraint lists), or a view's facts (ADR-065 §2). None: neither.
+/// What CREATE VIEW checks a view with measures' joins by, and the front's `Host::key_facts`.
+pub async fn key_facts_in(lake: &Lake, local: &str) -> Result<Option<Vec<crate::table_record::Constraint>>> {
+    if let Some(meta) = lake.cat.meta(&table_key(local)).await? {
+        let meta = meta.logical_ref();
+        let mut facts = meta.constraints.clone();
+        if !meta.key.is_empty() && !facts.iter().any(|c| c.kind == Kind::PrimaryKey && c.columns == meta.key) {
+            facts.insert(0, crate::table_record::Constraint { name: format!("{}_pkey", local.rsplit('.').next().unwrap_or(local)), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true });
+        }
+        return Ok(Some(facts));
+    }
+    Ok(lake.cat.get::<StoredView>(&query_key(local)).await?.map(|v| v.facts))
 }
 
 #[cfg(test)]

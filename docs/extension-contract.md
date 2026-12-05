@@ -11,15 +11,16 @@ Kept by every 1.x and checked by `docs/surface.json` (`tools/surface.py`): once 
 removes or changes one of these fails.
 
 - **The world** `pondra:extension@1.0.0` (`wit/extension.wit`): `describe`, `call`, in `extension-with-tables` `open`,
-  `next` and `close`, in `extension-with-statements` `statement`, and in `extension-with-aggregates` `update`, `merge`
-  and `finish`. A later world adds exports and keeps these.
+  `next` and `close`, in `extension-with-statements` `statement`, in `extension-with-aggregates` `update`, `merge`
+  and `finish`, and in `extension-with-file-formats` `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`,
+  `write-batch` and `write-finish`. A later world adds exports and keeps these.
 - **Each import at `@1`:** `pondra:log/log@1.0.0` and `pondra:clock/clock@1.0.0` today; `request`, `http`, `secret`,
   `files` and `settings` as step 15 adds them (`wit/deps/`).
 - **`describe()`'s JSON:** `name`, `version`, each function's `name`, `arguments`, `returns`, `volatile` and `columns`
   (each `name` and `type`), a type written as Arrow's `DataType` displays it; each aggregate's `name`, `arguments`,
   `returns` and `state` (the types of the columns a group's state is kept in); each kind's `name`, `about` and `schema`
-  (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); and each
-  statement's `words` and `about`. The JSON only grows, and a host passes over fields it doesn't know, so an extension
+  (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); each
+  statement's `words` and `about`; and each file format's `name`, `suffixes`, `options` and `about`. The JSON only grows, and a host passes over fields it doesn't know, so an extension
   may say more than the host it runs on reads.
 - **How an aggregate is called:** the host keeps each group's state, a row of the `state` columns, NULL in every column
   for a new group, and the extension keeps nothing between calls. `update(name, states, rows)` is given the states of the
@@ -27,6 +28,11 @@ removes or changes one of these fails.
   each row's group; `merge(name, states, partials)` the same with other partial aggregates' state columns for rows;
   `finish(name, states)` answers one column of `returns`, a row per state. Each is Arrow IPC stream bytes, as `call` is,
   and each answers the groups' new states. One call a batch, never one a row or a group.
+- **How a file format is called:** a host makes an instance for each file it reads or writes and drops it after.
+  `infer(format, head, options)` answers the columns as JSON (`[{"name", "type"}]`) from the file's first 1 MiB (the whole
+  file when it is smaller); `read-chunk(handle, bytes, last)` is given the file's bytes in order, in pieces, and answers
+  the rows they complete as Arrow IPC stream bytes, keeping a row a piece cuts until the next; `write-batch` answers the
+  bytes that write a batch, and `write-finish` the file's last bytes. `options` are the caller's, a JSON object of strings.
 - **What `statement` answers:** `{"sql": […]}`, run in order as the caller; `{"put": {"kind", "name", "definition"}}`; or
   `{"drop": {"kind", "name"}}`. Later answers are additions.
 - **SQL and the request API**, as ADR-068 keeps them: what an extension says to Pondra through `request@1` is what a

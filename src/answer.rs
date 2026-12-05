@@ -409,11 +409,15 @@ impl Answer {
 /// What a door takes of a statement's answer (`statement::run`): written in a format, by one rule for every door that
 /// asks for one (HTTP's `?format=`, the console's typed first page of `rows` rows, Flight's Arrow); or the rows, which
 /// its caller takes whole or writes itself (a runner inside the node, MCP's tools, Flight's writes and kept answers).
-/// Only an answer in a format is remembered by the results cache, and only one may go to its door in pieces.
+/// Only an answer in a format, or rows kept as Arrow's (`KeptRows`, the Postgres door's), is remembered by the results
+/// cache; only one in a format may go to its door in pieces.
 #[derive(Clone, Copy, Debug)]
 pub enum Takes<'a> {
     Format { format: Option<&'a str>, rows: Option<usize> },
     Rows,
+    /// Rows as they are (`Rows`), that the results cache keeps as HTTP's Arrow answer: its key (`kept_as`) and bytes
+    /// (`statement::run_once`), so an answer either door kept is the other's. The Postgres door's, which encodes them itself.
+    KeptRows,
 }
 
 impl Takes<'_> {
@@ -421,16 +425,20 @@ impl Takes<'_> {
     pub fn format(&self) -> Option<&str> {
         match self {
             Takes::Format { format, .. } => *format,
-            Takes::Rows => None,
+            Takes::Rows | Takes::KeptRows => None,
         }
     }
 
     /// The results cache's name for this encoding (a key's start): the format, JSON when none is given, then a typed
     /// first page's rows; an agent answer's budget is its session's, so one cut to another budget is never this one.
-    /// None for rows, which nothing keeps.
+    /// None for `Rows`, which nothing keeps. `KeptRows`: Arrow's.
     pub fn kept_as(&self) -> Option<std::borrow::Cow<'_, str>> {
         use std::borrow::Cow;
-        let Takes::Format { format, rows } = self else { return None };
+        let (format, rows) = match self {
+            Takes::Format { format, rows } => (format, rows),
+            Takes::KeptRows => return Some(Cow::Borrowed("arrow")),
+            Takes::Rows => return None,
+        };
         let format = match format.unwrap_or("json") {
             "agent" => Cow::Owned(format!("agent:{}", agent_budget())),
             format => Cow::Borrowed(format),
@@ -438,6 +446,15 @@ impl Takes<'_> {
         Some(match rows {
             None => format,
             Some(n) => Cow::Owned(format!("{format}:{n}")),
+        })
+    }
+
+    /// An answer the results cache kept for it (`kept_as`'s bytes), as it takes one: for `KeptRows` its rows, read back from
+    /// their Arrow; else the bytes as they were written.
+    pub fn kept(&self, body: bytes::Bytes) -> Result<Answer> {
+        Ok(match self {
+            Takes::KeptRows => Answer::rows(read_ipc(&body)?),
+            _ => Answer::written(self.format(), Arc::new(Schema::empty()), body),
         })
     }
 
@@ -1006,6 +1023,14 @@ pub fn ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     Ok(w.into_inner()?)
 }
 
+/// An Arrow IPC stream's batches (none for no bytes).
+pub fn read_ipc(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
+    if bytes.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)?.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// The schema an answer's Arrow stream is written with, on every door: each field as Flight's encoder sends it
 /// (`sent_field`), and every column nullable. The plan's nullability and the run's differ where the optimizer folds an
 /// expression (`upper('x')` becomes a literal, never NULL), and where the plan says NOT NULL the run gives NULL (a scalar
@@ -1021,7 +1046,8 @@ pub fn arrow_schema(schema: &Schema) -> Schema {
 /// nullability and metadata stay as they are.
 fn sent_field(f: &Field) -> Field { Field::new(f.name(), sent_type(f.data_type()), f.is_nullable()).with_metadata(f.metadata().clone()) }
 
-fn sent_type(t: &DataType) -> DataType {
+/// A type as the encoder sends it (`sent_field`'s). It is also how the Postgres door types a column (`pg::pg_type`).
+pub(crate) fn sent_type(t: &DataType) -> DataType {
     match t {
         DataType::Dictionary(_, values) => sent_type(values),
         DataType::Utf8View => DataType::Utf8,
@@ -1419,6 +1445,20 @@ mod tests {
         let texts = StringViewArray::from_iter((0..rows).map(|i| Some(if i % 7 == 0 { "a, \"quoted\"" } else { "plain" })));
         let floats = Float64Array::from_iter((0..rows).map(|i| (i % 5 != 0).then_some(i as f64 / 4.0)));
         RecordBatch::try_new(Arc::new(schema), vec![Arc::new(ints) as ArrayRef, Arc::new(texts) as ArrayRef, Arc::new(floats) as ArrayRef]).unwrap()
+    }
+
+    /// `KeptRows` keeps the Arrow answer `Takes::Format { format: Some("arrow") }` keeps, and reads its rows back; the
+    /// Arrow answer kept is one body, with no rows to take whole.
+    #[tokio::test]
+    async fn kept_rows_share_the_arrow_answer() -> Result<()> {
+        assert_eq!(Takes::KeptRows.kept_as(), Takes::Format { format: Some("arrow"), rows: None }.kept_as());
+        let schema = Schema::new(vec![Field::new("n", DataType::Int64, true), Field::new("s", DataType::Utf8View, true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef, Arc::new(StringViewArray::from(vec!["a", "bc"])) as ArrayRef])?;
+        let body = render(&[batch.clone()], Some("arrow"), &|_| None)?;
+        let rows = Takes::KeptRows.kept(body.clone())?.whole().await?.rows;
+        assert_eq!(pretty_format_batches(&rows)?.to_string(), pretty_format_batches(&[batch])?.to_string());
+        assert!(Takes::Format { format: Some("arrow"), rows: None }.kept(body)?.whole().await.is_err());
+        Ok(())
     }
 
     /// The pieces of an answer, written one by one, as `stream` writes them.
