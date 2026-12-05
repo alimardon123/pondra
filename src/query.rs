@@ -1887,7 +1887,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                     }
                     Some((_, name)) => {
                         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
-                        let sql = crate::routines::expand_stored(lake, &v.sql, scope).await?; // (macros as they are now, as `stored_views`)
+                        let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await?); // (macros as they are now, as `stored_views`)
                         pending.push(sql.clone());
                         named.views.push((name.to_string(), sql));
                     }
@@ -2489,7 +2489,7 @@ pub async fn stored_views(lake: &Lake, sql: &str, listing: bool, scope: &crate::
         }
         for (k, raw) in more {
             let v: crate::ddl::StoredView = serde_json::from_slice(raw)?;
-            let sql = crate::routines::expand_stored(lake, &v.sql, scope).await?; // (macros as they are now; the path it was made under is in its text)
+            let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await?); // (macros as they are now; the path it was made under is in its text)
             text.push_str(&format!(" {sql}"));
             views.push((k[2..].to_string(), sql));
         }
@@ -2508,7 +2508,7 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
             continue;
         }
         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
-        let sql = crate::routines::expand_stored(other, &v.sql, scope).await?;
+        let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(other, &v.sql, scope).await?); // (its private measures left out: `about::hidden`)
         out.push((name.to_string(), crate::redirect::redirect(&host, sql, ns.to_string(), 0).await?));
     }
     Ok(out)

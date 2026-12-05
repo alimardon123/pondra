@@ -15,7 +15,7 @@
 //!   `PONDRA`, so a model read back in (S1-8c) is made exactly again, labels, formats, tags and questions too.
 //!
 //! What Ossie can't hold is said in comments at the document's head, never left out unsaid (a link to another schema's
-//! table, a link to a table with no key, a semi-additive measure).
+//! table, a link to a table with no key, a semi-additive measure, a measure at a changed context or naming one).
 
 use crate::measures::Definition;
 use crate::publish::{Entity, Model};
@@ -114,6 +114,13 @@ fn dataset(m: &Model, e: &Entity, said: &mut Vec<String>) -> Result<Y> {
         if let Some(how) = c.about.as_ref().and_then(|a| a.get("over_time")).and_then(|v| v.as_str()).filter(|_| c.is_measure) {
             said.push(format!("measure {} of {}: its value over time is the one at a group's {} (over_time = '{how}'), which an Ossie metric can't say; the {VENDOR} extension makes it again",
                 c.name, e.name, match how { "first" => "first time", "avg" => "times, averaged", _ => "last time" }));
+            continue;
+        }
+        // So is a measure at a changed context (`AT (…)`), or one naming such a measure or a semi-additive one: it is worked
+        // out over other rows than its group's
+        if c.is_measure && definition.as_ref().is_some_and(|d| crate::at::measure_holds_at(d, &c.name)) {
+            said.push(format!("measure {} of {}: it is worked out over other rows than its group's (AT, or a measure over time), which an Ossie metric can't say; the {VENDOR} extension makes it again",
+                c.name, e.name));
             continue;
         }
         let mut f = Mapping::new();
@@ -916,6 +923,22 @@ mod tests {
         assert_eq!(joined["source"], text("lake.shop.joined"));
         assert_eq!(joined["fields"][0]["expression"]["sql"], text("email"));
         assert_eq!(joined["metrics"][0]["expression"]["sql"], text("AGG(source.spent)"));
+    }
+
+    #[test]
+    fn a_measure_at_a_changed_context_is_no_metric_and_the_head_says_so() {
+        let mut m = shop();
+        m.entities[2].columns.extend([measure("day_total", "DECIMAL(20,2)", "revenue AT (ALL region)"), measure("share", "DECIMAL(38,10)", "revenue / day_total")]);
+        m.entities[2].sql = Some(stored("SELECT upper(o.status) AS region, o.day, sum(o.amount) AS MEASURE revenue@, count(*) AS MEASURE orders_n@, \
+            revenue / orders_n AS MEASURE per_order@, pondra_at(revenue, pondra_all(region)) AS MEASURE day_total@, revenue / day_total AS MEASURE share@ \
+            FROM shop.orders AS o WHERE o.status <> 'void'"));
+        let doc = ossie(&m).unwrap();
+        for name in ["day_total", "share"] {
+            assert!(doc.contains(&format!("# left out: measure {name} of sales: it is worked out over other rows than its group's (AT")), "{doc}");
+        }
+        let y: serde_yaml::Value = serde_yaml::from_str(&doc).unwrap();
+        let metrics: Vec<&str> = y["datasets"][2]["metrics"].as_sequence().unwrap().iter().filter_map(|m| m["name"].as_str()).collect();
+        assert_eq!(metrics, ["revenue", "orders_n", "per_order"]);
     }
 
     #[test]

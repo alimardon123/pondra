@@ -3397,6 +3397,28 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
    waits for a big compaction. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to
    check or history to tidy, do it all under the lock. `cargo test --lib a_merge_runs_outside`
+490. **A view's rows read the tables it joins as of the commit they were packed as of** (`Flush::packed`, M18b2). A GROUP
+   BY view that joins other tables (`View::looks_up`) derives an append's rows from them as its node has them; a flush
+   packed before one of them was written since goes back to be packed again (`log::commit`, `Owes::joins`), and so does
+   a write to one that works the view's groups out again when the view's source was written since it was packed. While
+   such a write is packed and sequenced, the source's appends wait (`views::holding`: a `Sequencer::hold` that its own
+   flush passes), so it is never sent back for long. Rows for a joined table through a door (`Log::queued`) take the
+   leader's checked path (`constraints::queue`) and its lock, as an enforced UNIQUE's do, and rework the view there.
+   `cargo test --lib a_write_packed_before`
+491. **A row view of the tables it joins keeps each row's source row id** (`views::by_source`, M18c). A view without GROUP BY
+   over inner joins of this lake's plain tables gets `View::looks_up`, as a GROUP BY one does (M18b), and its `$deleted`
+   when made: its rows carry their source row's `_row_id` and `_created_at`, one source row's as many as it matched. A
+   change of its source, or a write to a table it joins, works the source rows it touches out again in its commit
+   (`rework_rows`: `rerun::after_writes` keyed by `_row_id`, the ids carried through the query): the rows it holds of
+   them go to `{view}$deleted` by the versions read from its table, never a version guessed from the source's, and
+   their rows now take their place. A row view of it carries those ids on. An outer join or a subquery keeps the lookup
+   as each write arrives (ADR-059 §2), except a LEFT JOIN of other tables to its source (M18d): each row still holds one
+   source row, and a write to the other table works out the source rows its written rows join, before or after
+   (`rerun::matched_through`: that join made inner, the filters above it left out). Whether a view's joins are plain is
+   read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
+   hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
+   views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
+   joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
 
 ```bash
 cargo build --release
