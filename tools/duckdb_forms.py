@@ -153,6 +153,7 @@ FORMS = {
     "struct_insert": "SELECT struct_insert({'a': 1}, b := 2) AS b, struct_insert(s, c := id) AS c FROM t WHERE id < 2",
     "age, Postgres's too": "SELECT age(TIMESTAMP '2026-12-01', TIMESTAMP '2026-01-01') AS a, age(TIMESTAMP '2026-12-01 10:00', TIMESTAMP '2026-01-15 12:00') AS b, age(DATE '2026-01-15', DATE '2026-03-01') AS c",
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
+    "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -167,7 +168,6 @@ GAPS = {
     "IN a list": ("SELECT 2 IN [1, 2] AS a", "2027-01-15", "refused", "x IN [list]"),
     "TRY(expr)": ("SELECT TRY(CAST('x' AS INTEGER)) AS a", "2027-01-15", "refused", "TRY(expression): NULL where it fails"),
     "MAP(VARCHAR, INTEGER) column type": (["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1})", "SELECT m['a'] AS a FROM mt"], "2027-01-15", "refused", "DuckDB's MAP(k, v) as a column's type: DataFusion's SQL reads no MAP type, so it waits for Pondra's own type names (STRUCT(…) is read as STRUCT<…>)"),
-    "SHOW TABLES": ("SHOW TABLES", "2026-12-15", "differs", "SHOW TABLES lists every schema's tables, information_schema's too, in four columns; DuckDB's lists the current schema's names"),
     "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
     "unnest recursive": ("SELECT unnest([[1, 2], [3]], recursive := true) AS v", "2027-01-15", "refused", "unnest(…, recursive := true)"),
     "kurtosis, skewness, entropy": ("SELECT kurtosis(x) AS a, skewness(x) AS b, entropy(k) AS c FROM t", "2027-01-15", "refused", "kurtosis, skewness, entropy"),

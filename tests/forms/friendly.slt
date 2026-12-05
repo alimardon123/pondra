@@ -34,3 +34,19 @@ query I
 SELECT x * 10 AS big FROM f WHERE big > 20 ORDER BY big
 ----
 50
+
+# SHOW TABLES, as DuckDB answers it
+statement ok
+CREATE SCHEMA st_other
+
+statement ok
+CREATE TABLE st_other.st_hidden (a INT)
+
+statement ok
+CREATE TABLE st_shown (a INT)
+
+query T rowsort
+SHOW TABLES
+----
+f
+st_shown

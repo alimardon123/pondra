@@ -676,11 +676,19 @@ fn show_defined(sql: &str) -> Option<String> {
 /// `SHOW SCHEMAS`, `SHOW DATABASES`, `SHOW SECRETS`, `SHOW EXTENSIONS`, `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`
 /// (`[LIKE 'pattern']`; shares and recipients: `show_shares`): this lake's own, from `pondra.routines`, `pondra.tasks`, `pondra.tables`,
 /// `information_schema.schemata`, `secrets()`, `pondra.users` and `pondra.grants`, as Snowflake has them. (`SHOW FUNCTIONS` is every function a query may call,
-/// as DataFusion lists them: its own, and the Python ones; `SHOW TABLES` is DataFusion's.)
+/// as DataFusion lists them: its own, and the Python ones.) `SHOW TABLES` answers as DuckDB does: the current schema's
+/// tables and views by name; `SHOW ALL TABLES` every schema's, with their columns and types (`pondra.tables`, `information_schema.columns`).
 pub(crate) fn show(sql: &str) -> Option<String> {
     // (SHOW, and DESCRIBE / DESC SHARE: the only words the regexes below can start with; any other statement skips them.)
     if !matches!(crate::text::head(sql).as_str(), "show" | "describe" | "desc") {
         return None;
+    }
+    static TABLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(all\s+)?tables\s*;?\s*$").expect("a regex"));
+    if let Some(m) = TABLES.captures(sql) {
+        return Some(match m.get(1) {
+            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
+            None => "SELECT name FROM pondra.tables WHERE lake = current_database() AND schema = current_schema() ORDER BY name".to_string(),
+        });
     }
     if let Some(q) = crate::set::show(sql) {
         return Some(q); // (`SHOW search_path`, `SHOW application_name`: the session's)
@@ -1648,5 +1656,13 @@ mod tests {
         assert_eq!(named_apart("SELECT id + 1, id + 1, id + 1 FROM t").unwrap(), "SELECT id + 1, id + 1 AS \"id + 1\", id + 1 AS \"id + 1_1\" FROM t");
         assert_eq!(named_apart("INSERT INTO t SELECT value, NULL, NULL FROM r").unwrap(), "INSERT INTO t SELECT value, NULL, NULL AS \"NULL_1\" FROM r");
         assert_eq!(named_apart("SELECT count(*), count(*) FROM t").unwrap(), "SELECT count(*), count(*) AS \"count(*)_1\" FROM t");
+    }
+
+    /// SHOW TABLES is the current schema's tables and views by name, as DuckDB answers it; SHOW ALL TABLES every schema's.
+    #[test]
+    fn show_tables_answers_as_duckdb() {
+        assert_eq!(show("SHOW TABLES").unwrap(), "SELECT name FROM pondra.tables WHERE lake = current_database() AND schema = current_schema() ORDER BY name");
+        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
+        assert_eq!(show("SHOW TABLES LIKE 'a%'"), None);
     }
 }

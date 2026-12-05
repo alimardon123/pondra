@@ -4448,7 +4448,7 @@ def schemas():
     full = err("DROP SCHEMA dbo", 1)
     q("DROP SCHEMA dbo CASCADE", 1)
     time.sleep(0.5)
-    shown = {(r["table_schema"], r["table_name"]) for r in q("SHOW TABLES", 2)}
+    shown = {(r["schema"], r["name"]) for r in q("SHOW ALL TABLES", 2)}
     checks["DROP SCHEMA refused while it holds tables; CASCADE drops them all"] = "isn't empty" in (full or "") and not any(s == "dbo" for s, _ in shown) \
         and ("public", "t") in shown and err("SELECT * FROM dbo.t") is not None and err("CREATE TABLE dbo.t (a BIGINT)") is not None
     # ATTACH in SQL: kept in the lake, so every node attaches it (after a restart too, and in
@@ -12660,7 +12660,7 @@ def users():
         "flows": as_(A.port, vee, "SELECT name, definition, follows, reads FROM pondra.flows WHERE name = 'sales.m_orders'"),
         "boss_flows": as_(A.port, boss, "SELECT name, definition, follows FROM pondra.flows WHERE name = 'sales.m_orders'"),
         "location": as_(A.port, vee, "SELECT location FROM pondra.databases"), "boss_location": as_(A.port, boss, "SELECT location FROM pondra.databases"),
-        "show_tables": as_(A.port, vee, "SHOW TABLES"),
+        "show_tables": as_(A.port, vee, "SHOW ALL TABLES"),
         "info_tables": as_(A.port, vee, "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'sales' ORDER BY 1"),
         "info_views": as_(A.port, vee, "SELECT table_name, definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
         "boss_info_views": as_(A.port, boss, "SELECT table_name, definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
@@ -12682,7 +12682,7 @@ def users():
     rows = lambda r: r if isinstance(r, list) and all(isinstance(x, dict) for x in r) else []  # (an error answers a string: no rows)
     mcp_tables = lambda r: {t["table"]: t.get("view") for t in json.loads(r["result"]["content"][0]["text"])["tables"]} if isinstance(r, dict) and "result" in r else {}
     vee_mcp, boss_mcp = mcp_tables(w50["mcp"]), mcp_tables(w50["boss_mcp"])
-    shown_listing = {(x.get("table_schema"), x.get("table_name")) for x in rows(w50["show_tables"])}
+    shown_listing = {(x.get("schema"), x.get("name")) for x in rows(w50["show_tables"])}
     checks["W50: a user granted a view alone is shown its name and columns, not its query, base table or filter (SHOW CREATE, pondra.objects, pondra.tables, pg_views, pg_matviews, information_schema, MCP); an admin is shown all of it"] = \
         "shown to an admin" in str(w50["show_create"]) and "item = 'tea'" not in str(w50["show_create"]) and "item = 'tea'" in str(w50["boss_show_create"]) \
         and w50["objects"] == [{"name": "v_orders"}] and "item = 'tea'" in str(w50["boss_objects"]) \
@@ -12698,7 +12698,7 @@ def users():
     checks["W50: pondra.databases' location is NULL for a user, and set for an admin (the server's folder)"] = \
         len(rows(w50["location"])) == 1 and "location" not in rows(w50["location"])[0] \
         and len(rows(w50["boss_location"])) == 1 and bool(rows(w50["boss_location"])[0].get("location"))
-    checks["W50: SHOW TABLES, information_schema.tables and SHOW COLUMNS FROM v list the granted view and its columns, and its unread base table not at all; a granted materialized view reads its rows"] = \
+    checks["W50: SHOW ALL TABLES, information_schema.tables and SHOW COLUMNS FROM v list the granted view and its columns, and its unread base table not at all; a granted materialized view reads its rows"] = \
         {("sales", "v_orders"), ("sales", "m_orders")} <= shown_listing and ("sales", "orders") not in shown_listing \
         and [r.get("table_name") for r in rows(w50["info_tables"])] == ["m_orders", "v_orders"] and {r.get("table_name"): r.get("table_type") for r in rows(w50["info_tables"])}.get("v_orders") == "VIEW" \
         and {r.get("table_name"): r.get("definition") for r in rows(w50["info_views"])} == {"m_orders": None, "v_orders": None} \
@@ -26192,7 +26192,7 @@ def rejects():
 def listings():
     """Step 6's gate for rights (`rights::Scope`): every door's listing shows a user with grants exactly the tables and views
     it may read, and of a table granted in part only the columns granted; a superuser all of them. The doors' listings:
-    pondra.tables, pondra.objects, information_schema.tables and SHOW TABLES over HTTP, GET /objects, MCP's list_tables,
+    pondra.tables, pondra.objects, information_schema.tables and SHOW ALL TABLES over HTTP, GET /objects, MCP's list_tables,
     Iceberg REST's tables, Postgres's pg_class, pg_tables and information_schema.tables, Flight SQL's GetTables (ADBC's
     get_objects), and pondra.find. Their columns: pondra.parts, information_schema.columns, SHOW COLUMNS and DESCRIBE over
     HTTP, Postgres's information_schema.columns, pg_attribute and DESCRIBE, MCP's list_tables and Flight SQL's GetTables.
@@ -26292,7 +26292,7 @@ def listings():
                 "pondra.tables": rows("SELECT schema, name FROM pondra.tables", lambda x: (x["schema"], x["name"])),
                 "pondra.objects": rows("SELECT schema, name FROM pondra.objects WHERE kind IN ('table', 'view')", lambda x: (x["schema"], x["name"])),
                 "information_schema.tables": rows("SELECT table_schema AS s, table_name AS t FROM information_schema.tables WHERE table_schema IN ('public', 'sales')", lambda x: (x["s"], x["t"])),
-                "SHOW TABLES": rows("SHOW TABLES", lambda x: (x["table_schema"], x["table_name"])),
+                "SHOW ALL TABLES": (lambda got: ours(got) if isinstance(got, set) else got)(rows("SHOW ALL TABLES", lambda x: (x["schema"], x["name"]))),  # (every schema's: the public and sales ones here)
                 "GET /objects": {(o["schema"], o["name"]) for o in objects["objects"]} if isinstance(objects, dict) else str(objects)[:300],
                 "MCP list_tables": {split(t["table"]) for t in by_mcp} if isinstance(by_mcp, list) else by_mcp,
                 "Postgres pg_class": pg("SELECT n.nspname, c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname IN ('public', 'sales') AND c.relkind IN ('r', 'v', 'm')"),
