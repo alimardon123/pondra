@@ -757,6 +757,7 @@ mod tests {
         for (sql, answer) in [
             ("SELECT arrow_typeof(CAST(MAP {'a': 1} AS MAP(VARCHAR, BIGINT))) = arrow_typeof(MAP {'a': 1})", "true"),
             ("SELECT CAST(MAP {'a': 1} AS MAP(VARCHAR, INT))['a'] + 1", "2"),
+            ("SELECT arrow_typeof(CAST(MAP {'a': ['x']} AS MAP(VARCHAR, VARCHAR[]))) = arrow_typeof(MAP {'a': ['x']})", "true"),
             ("SELECT CAST(MAP {1: MAP {'a': [1.5]}} AS MAP(INT, MAP(VARCHAR, DOUBLE[])))[1]['a'][1]", "1.5"),
             ("SELECT CAST(NULL AS MAP(VARCHAR, INT))", "NULL"),
         ] {
