@@ -2874,6 +2874,8 @@ def clients():
     past = admin.at(version=first)
     checks["db.at(version=n).sql: a query reads its table at that commit (the first commit's top 3 ids, descending)"] = \
         past.sql("SELECT id FROM at_t ORDER BY id DESC LIMIT 3").rows() == [{"id": 3}, {"id": 2}, {"id": 1}]
+    checks["db.at(version=n).sql: a bare ORDER BY, with no LIMIT, keeps its order through the client's wrap (3, 2, 1)"] = \
+        past.sql("SELECT id FROM at_t ORDER BY id DESC").rows() == [{"id": 3}, {"id": 2}, {"id": 1}]
     checks["db.at(version=n).table: the table as that commit (3 rows, not the 5 it has now)"] = len(past.table("at_t").rows()) == 3
     checks["db.at(version=n).sql refuses a statement: AT reads a query"] = "AT reads a query" in _raises_text(lambda: past.sql("INSERT INTO at_t VALUES (99)"))
     # db.at(offset=s): seconds back, as `pondra sql --at -30` reads them, in Python and in JS; a version that is no whole number,
